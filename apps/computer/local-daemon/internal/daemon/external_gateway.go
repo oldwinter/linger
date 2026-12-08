@@ -63,9 +63,12 @@ type ExternalGatewayService struct {
 	logger            *slog.Logger
 	requireLiveOnTake bool
 
-	mu     sync.Mutex
-	proxy  *localmodels.ExternalGatewayProxy
-	closed bool
+	stateMu      sync.Mutex
+	mu           sync.Mutex
+	proxy        *localmodels.ExternalGatewayProxy
+	portProber   *localmodels.ExternalGatewayProber
+	portProberAt int
+	closed       bool
 }
 
 // NewExternalGatewayService creates a daemon-scoped external gateway coordinator.
@@ -128,8 +131,59 @@ func (s *ExternalGatewayService) Close() {
 	s.closed = true
 	proxy := s.proxy
 	s.proxy = nil
+	s.portProber = nil
+	s.portProberAt = 0
 	s.mu.Unlock()
 	proxy.Close()
+}
+
+func (s *ExternalGatewayService) newPortProber(port int) *localmodels.ExternalGatewayProber {
+	return localmodels.NewExternalGatewayProber(localmodels.ExternalGatewayProberOptions{
+		HostHome:     s.hostHome,
+		Env:          s.env,
+		PortOverride: port,
+		Logger:       s.logger,
+	})
+}
+
+func (s *ExternalGatewayService) cachedProberForPort(port int) *localmodels.ExternalGatewayProber {
+	if !localmodels.ValidExternalGatewayPort(port) {
+		return s.prober
+	}
+	if s.prober != nil && s.prober.PortOverride() == port {
+		return s.prober
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.portProber != nil && s.portProberAt == port {
+		return s.portProber
+	}
+	prober := s.newPortProber(port)
+	s.portProber = prober
+	s.portProberAt = port
+	return prober
+}
+
+func (s *ExternalGatewayService) setCachedPortProberLocked(port int, prober *localmodels.ExternalGatewayProber) {
+	if prober == nil || !localmodels.ValidExternalGatewayPort(port) {
+		s.portProber = nil
+		s.portProberAt = 0
+		return
+	}
+	if s.prober != nil && s.prober.PortOverride() == port {
+		s.portProber = nil
+		s.portProberAt = 0
+		return
+	}
+	s.portProber = prober
+	s.portProberAt = port
+}
+
+func (s *ExternalGatewayService) proberForState(state *localmodels.ExternalGatewayState) *localmodels.ExternalGatewayProber {
+	if state != nil && state.Enabled && localmodels.ValidExternalGatewayPort(state.Port) {
+		return s.cachedProberForPort(state.Port)
+	}
+	return s.prober
 }
 
 func (s *ExternalGatewayService) airlockActive() bool {
@@ -179,25 +233,26 @@ func (s *ExternalGatewayService) StatusPayload(ctx context.Context, rawPayload j
 			}
 		}
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, defaultExternalGatewayControlTimeout)
-	defer cancel()
-
-	var probe localmodels.ExternalGatewayProbeResult
-	if req.Force {
-		probe = s.prober.ForceProbe(probeCtx)
-	} else {
-		probe = s.prober.Probe(probeCtx)
-	}
-
 	state, stateErr := localmodels.ReadExternalGatewayState(s.stateDir)
 	if stateErr != nil {
 		s.logger.Warn("external_gateway.state_read_failed", "error", redact.Text(stateErr.Error()))
 		state = nil
 	}
+	activeProber := s.proberForState(state)
+
+	probeCtx, cancel := context.WithTimeout(ctx, defaultExternalGatewayControlTimeout)
+	defer cancel()
+
+	var probe localmodels.ExternalGatewayProbeResult
+	if req.Force {
+		probe = activeProber.ForceProbe(probeCtx)
+	} else {
+		probe = activeProber.Probe(probeCtx)
+	}
 
 	modelCount := 0
 	if probe.Ready {
-		if models, err := s.prober.ListModels(probeCtx); err == nil {
+		if models, err := activeProber.ListModels(probeCtx); err == nil {
 			modelCount = len(models)
 		}
 	}
@@ -289,10 +344,17 @@ func (s *ExternalGatewayService) ModelsPayload(ctx context.Context) (map[string]
 			Message: "Local gateway state directory is not configured on this Computer.",
 		}
 	}
+	state, stateErr := localmodels.ReadExternalGatewayState(s.stateDir)
+	if stateErr != nil {
+		s.logger.Warn("external_gateway.state_read_failed", "error", redact.Text(stateErr.Error()))
+		state = nil
+	}
+	activeProber := s.proberForState(state)
+
 	probeCtx, cancel := context.WithTimeout(ctx, defaultExternalGatewayControlTimeout)
 	defer cancel()
 
-	probe := s.prober.Probe(probeCtx)
+	probe := activeProber.Probe(probeCtx)
 	if !probe.Ready {
 		return nil, &ExternalGatewayActionError{
 			Code:      localmodels.ExternalGatewayErrUpstreamUnavailable,
@@ -300,7 +362,7 @@ func (s *ExternalGatewayService) ModelsPayload(ctx context.Context) (map[string]
 			Retryable: true,
 		}
 	}
-	models, err := s.prober.ListModels(probeCtx)
+	models, err := activeProber.ListModels(probeCtx)
 	if err != nil {
 		return nil, &ExternalGatewayActionError{
 			Code:      localmodels.ExternalGatewayErrUpstreamUnavailable,
@@ -355,6 +417,12 @@ func (s *ExternalGatewayService) TakeoverPayload(ctx context.Context, rawPayload
 			Message: "Port must be an integer between 1 and 65535.",
 		}
 	}
+	if !localmodels.ValidExternalGatewayFallbackPolicy(req.FallbackPolicy) {
+		return nil, &ExternalGatewayActionError{
+			Code:    "EXTGW_INVALID_REQUEST",
+			Message: localmodels.ErrExternalGatewayInvalidFallback.Error(),
+		}
+	}
 	airlockOn := s.airlockActive()
 
 	// Default to all currently eligible Tier 1 runtimes when caller omits runtimes.
@@ -391,17 +459,26 @@ func (s *ExternalGatewayService) TakeoverPayload(ctx context.Context, rawPayload
 		}
 	}
 
+	existingState, existingErr := localmodels.ReadExternalGatewayState(s.stateDir)
+	if existingErr != nil {
+		s.logger.Warn("external_gateway.state_read_failed", "phase", "takeover", "error", redact.Text(existingErr.Error()))
+		existingState = nil
+	}
+
 	probeCtx, cancel := context.WithTimeout(ctx, defaultExternalGatewayControlTimeout)
 	defer cancel()
 
 	activeProber := s.prober
 	if req.Port != 0 {
-		activeProber = localmodels.NewExternalGatewayProber(localmodels.ExternalGatewayProberOptions{
-			HostHome:     s.hostHome,
-			Env:          s.env,
-			PortOverride: req.Port,
-			Logger:       s.logger,
-		})
+		if s.prober != nil && s.prober.PortOverride() == req.Port {
+			activeProber = s.prober
+		} else if existingState != nil && existingState.Enabled && existingState.Port == req.Port {
+			activeProber = s.cachedProberForPort(req.Port)
+		} else {
+			activeProber = s.newPortProber(req.Port)
+		}
+	} else if existingState != nil && existingState.Enabled && localmodels.ValidExternalGatewayPort(existingState.Port) {
+		activeProber = s.cachedProberForPort(existingState.Port)
 	}
 	probe := activeProber.ForceProbe(probeCtx)
 	if s.requireLiveOnTake && !probe.Ready {
@@ -426,24 +503,57 @@ func (s *ExternalGatewayService) TakeoverPayload(ctx context.Context, rawPayload
 		}
 	}
 
+	// Persist validated state before touching the live loopback proxy so invalid
+	// takeover requests can never leak a new listener or mutate an active port.
+	s.stateMu.Lock()
 	s.mu.Lock()
-	proxy, proxyErr := s.ensureProxyLocked(port)
+	closed := s.closed
 	s.mu.Unlock()
-	if proxyErr != nil {
+	if closed {
+		s.stateMu.Unlock()
 		return nil, &ExternalGatewayActionError{
 			Code:      "EXTGW_PROXY_FAILED",
 			Message:   "Could not start the local multi-protocol gateway proxy.",
 			Retryable: true,
 		}
 	}
-
+	prevState, prevReadErr := localmodels.ReadExternalGatewayState(s.stateDir)
 	state, err := localmodels.TakeoverExternalGateway(s.stateDir, port, requestedRuntimes, req.FallbackPolicy)
 	if err != nil {
+		s.stateMu.Unlock()
 		var msErr *localmodels.ModelSourceError
 		if errors.As(err, &msErr) {
 			return nil, &ExternalGatewayActionError{Code: msErr.Code, Message: msErr.Message, Retryable: msErr.Retryable}
 		}
 		return nil, &ExternalGatewayActionError{Code: "EXTGW_INVALID_REQUEST", Message: err.Error()}
+	}
+
+	s.mu.Lock()
+	proxy, proxyErr := s.ensureProxyLocked(port)
+	if proxyErr == nil {
+		if activeProber.PortOverride() == port {
+			s.setCachedPortProberLocked(port, activeProber)
+		} else {
+			s.setCachedPortProberLocked(port, s.newPortProber(port))
+		}
+	}
+	s.mu.Unlock()
+	if proxyErr != nil {
+		if prevReadErr == nil {
+			if prevState != nil {
+				if rbErr := localmodels.WriteExternalGatewayState(s.stateDir, *prevState); rbErr != nil {
+					s.logger.Warn("external_gateway.state_rollback_failed", "error", redact.Text(rbErr.Error()))
+				}
+			} else if rbErr := os.Remove(localmodels.ExternalGatewayStatePath(s.stateDir)); rbErr != nil && !errors.Is(rbErr, os.ErrNotExist) {
+				s.logger.Warn("external_gateway.state_rollback_failed", "error", redact.Text(rbErr.Error()))
+			}
+		}
+		s.stateMu.Unlock()
+		return nil, &ExternalGatewayActionError{
+			Code:      "EXTGW_PROXY_FAILED",
+			Message:   "Could not start the local multi-protocol gateway proxy.",
+			Retryable: true,
+		}
 	}
 
 	piSyncedCount := 0
@@ -466,7 +576,10 @@ func (s *ExternalGatewayService) TakeoverPayload(ctx context.Context, rawPayload
 		} else {
 			piSyncedCount = written
 		}
+	} else if removeErr := localmodels.RemoveExternalGatewayPiProvider(s.stateDir, state.PreTakeover); removeErr != nil {
+		s.logger.Warn("external_gateway.pi_cleanup_failed", "error", redact.Text(removeErr.Error()))
 	}
+	s.stateMu.Unlock()
 
 	recycled, stopErr := s.stopResidents()
 	if stopErr != nil {
@@ -492,8 +605,10 @@ func (s *ExternalGatewayService) RestorePayload(ctx context.Context) (map[string
 			Message: "Local gateway state directory is not configured on this Computer.",
 		}
 	}
+	s.stateMu.Lock()
 	restored, snapshot, err := localmodels.RestoreExternalGateway(s.stateDir)
 	if err != nil {
+		s.stateMu.Unlock()
 		return nil, &ExternalGatewayActionError{
 			Code:    "EXTGW_RESTORE_FAILED",
 			Message: "Could not restore previous model provider configuration.",
@@ -504,7 +619,10 @@ func (s *ExternalGatewayService) RestorePayload(ctx context.Context) (map[string
 	s.mu.Lock()
 	proxy := s.proxy
 	s.proxy = nil
+	s.portProber = nil
+	s.portProberAt = 0
 	s.mu.Unlock()
+	s.stateMu.Unlock()
 	proxy.Close()
 
 	recycled, stopErr := s.stopResidents()
@@ -536,7 +654,9 @@ func (s *ExternalGatewayService) BindOperation(spec *provider.OperationSpec) (fa
 	}
 	state, readErr := localmodels.ReadExternalGatewayState(s.stateDir)
 	if readErr != nil {
-		return "", nil //nolint:nilerr // Fall back to direct runtime execution when local-gateway state cannot be read.
+		// Fall back to direct runtime execution when local-gateway state cannot be read.
+		s.logger.Warn("external_gateway.state_read_failed", "phase", "bind_operation", "error", redact.Text(readErr.Error()))
+		return "", nil
 	}
 	if !localmodels.ExternalGatewayTakesOverRuntime(state, spec.Provider) {
 		return "", nil

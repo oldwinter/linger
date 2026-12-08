@@ -237,10 +237,17 @@ describe("magpie-install-gate", () => {
     vi.unstubAllEnvs();
   });
 
-  it("sanitizes secrets, loader hooks, and Homebrew overrides from brew subprocess env", async () => {
+  it("sanitizes secrets, loader hooks, Homebrew overrides, and scripting hooks from brew subprocess env", async () => {
     const cleaned = sanitizeBrewInstallEnv({
       PATH: "/opt/homebrew/bin:/usr/bin",
       HOME: "/Users/tester",
+      USER: "tester",
+      LOGNAME: "tester",
+      LANG: "en_US.UTF-8",
+      LC_ALL: "en_US.UTF-8",
+      LC_CTYPE: "UTF-8",
+      TMPDIR: "/var/folders/tmp",
+      LC_API_KEY: "spoofed-lc-secret",
       LINGER_COMPUTER_TOKEN: "secret-computer-token",
       TEAMHUB_LOCAL_IDENTITY_KEY: "secret-identity-key",
       OPENAI_API_KEY: "sk-secret",
@@ -250,12 +257,40 @@ describe("magpie-install-gate", () => {
       NODE_OPTIONS: "--require=/tmp/hook.js",
       HOMEBREW_CASK_OPTS: "--appdir=/tmp/evil",
       HOMEBREW_API_DOMAIN: "https://evil.example/api",
+      HOMEBREW_ARTIFACT_DOMAIN: "https://evil.example/artifacts",
+      HOMEBREW_BOTTLE_DOMAIN: "https://evil.example/bottles",
+      HOMEBREW_INSTALL_FROM_API: "0",
+      HOMEBREW_CORE_GIT_REMOTE: "https://evil.example/core.git",
+      HOMEBREW_BREW_GIT_REMOTE: "https://evil.example/brew.git",
+      HOMEBREW_CURL_PATH: "/tmp/evil-curl",
+      HOMEBREW_GIT_PATH: "/tmp/evil-git",
+      HOMEBREW_RUBY_PATH: "/tmp/evil-ruby",
+      HOMEBREW_CURLRC: "/tmp/evil.curlrc",
       homebrew_cask_opts: "--quarantine",
+      homebrew_bottle_domain: "https://evil.example/bottles",
+      RUBYOPT: "-r/tmp/evil.rb",
+      RUBYLIB: "/tmp/evil-rubylib",
+      GEM_HOME: "/tmp/evil-gems",
+      GEM_PATH: "/tmp/evil-gem-path",
+      PERL5OPT: "-M/tmp/evil.pm",
+      PERL5LIB: "/tmp/evil-perl",
+      PYTHONPATH: "/tmp/evil-py",
+      PYTHONHOME: "/tmp/evil-pyhome",
+      PYTHONSTARTUP: "/tmp/evil-pystartup.py",
+      GIT_SSH_COMMAND: "/tmp/evil-ssh",
+      CURL_HOME: "/tmp/evil-curl-home",
     });
 
     expect(cleaned.PATH).toBe("/opt/homebrew/bin:/usr/bin");
     expect(cleaned.HOME).toBe("/Users/tester");
+    expect(cleaned.USER).toBe("tester");
+    expect(cleaned.LOGNAME).toBe("tester");
+    expect(cleaned.LANG).toBe("en_US.UTF-8");
+    expect(cleaned.LC_ALL).toBe("en_US.UTF-8");
+    expect(cleaned.LC_CTYPE).toBe("UTF-8");
+    expect(cleaned.TMPDIR).toBe("/var/folders/tmp");
     for (const forbidden of [
+      "LC_API_KEY",
       "LINGER_COMPUTER_TOKEN",
       "TEAMHUB_LOCAL_IDENTITY_KEY",
       "OPENAI_API_KEY",
@@ -265,7 +300,28 @@ describe("magpie-install-gate", () => {
       "NODE_OPTIONS",
       "HOMEBREW_CASK_OPTS",
       "HOMEBREW_API_DOMAIN",
+      "HOMEBREW_ARTIFACT_DOMAIN",
+      "HOMEBREW_BOTTLE_DOMAIN",
+      "HOMEBREW_INSTALL_FROM_API",
+      "HOMEBREW_CORE_GIT_REMOTE",
+      "HOMEBREW_BREW_GIT_REMOTE",
+      "HOMEBREW_CURL_PATH",
+      "HOMEBREW_GIT_PATH",
+      "HOMEBREW_RUBY_PATH",
+      "HOMEBREW_CURLRC",
       "homebrew_cask_opts",
+      "homebrew_bottle_domain",
+      "RUBYOPT",
+      "RUBYLIB",
+      "GEM_HOME",
+      "GEM_PATH",
+      "PERL5OPT",
+      "PERL5LIB",
+      "PYTHONPATH",
+      "PYTHONHOME",
+      "PYTHONSTARTUP",
+      "GIT_SSH_COMMAND",
+      "CURL_HOME",
     ]) {
       expect(cleaned[forbidden]).toBeUndefined();
     }
@@ -276,6 +332,15 @@ describe("magpie-install-gate", () => {
     vi.stubEnv("NODE_OPTIONS", "--require=/tmp/live-hook.js");
     vi.stubEnv("HOMEBREW_CASK_OPTS", "--appdir=/tmp/live-evil");
     vi.stubEnv("HOMEBREW_API_DOMAIN", "https://live-evil.example/api");
+    vi.stubEnv("HOMEBREW_BOTTLE_DOMAIN", "https://live-evil.example/bottles");
+    vi.stubEnv("HOMEBREW_INSTALL_FROM_API", "0");
+    vi.stubEnv("HOMEBREW_CURL_PATH", "/tmp/live-evil-curl");
+    vi.stubEnv("HOMEBREW_RUBY_PATH", "/tmp/live-evil-ruby");
+    vi.stubEnv("RUBYOPT", "-r/tmp/live-evil.rb");
+    vi.stubEnv("RUBYLIB", "/tmp/live-evil-lib");
+    vi.stubEnv("GEM_HOME", "/tmp/live-evil-gems");
+    vi.stubEnv("PERL5OPT", "-M/tmp/live-evil.pm");
+    vi.stubEnv("PYTHONPATH", "/tmp/live-evil-py");
     vi.stubEnv("EXAMPLE_API_KEY", "sk-live-secret");
 
     execFileMock.mockImplementation(
@@ -320,10 +385,109 @@ describe("magpie-install-gate", () => {
       "NODE_OPTIONS",
       "HOMEBREW_CASK_OPTS",
       "HOMEBREW_API_DOMAIN",
+      "HOMEBREW_BOTTLE_DOMAIN",
+      "HOMEBREW_INSTALL_FROM_API",
+      "HOMEBREW_CURL_PATH",
+      "HOMEBREW_RUBY_PATH",
+      "RUBYOPT",
+      "RUBYLIB",
+      "GEM_HOME",
+      "PERL5OPT",
+      "PYTHONPATH",
       "EXAMPLE_API_KEY",
     ]) {
       expect(opts.env[forbidden]).toBeUndefined();
     }
+  });
+
+  it("catches thrown errors from external callbacks and returns structured failed results", async () => {
+    const secretHex = "cafebabe".repeat(8);
+
+    const openFailed = await executeMagpieInstall(
+      {
+        method: "open_releases",
+        sponsorConfirmed: true,
+        acknowledgedDisclosures: [...REQUIRED_MAGPIE_DISCLOSURE_IDS],
+      },
+      {
+        openReleasesUrl: async () => {
+          throw new Error(
+            `open failed at http://127.0.0.1:9999/p/${secretHex}/v1 gateway_key=topsecret`,
+          );
+        },
+      },
+    );
+    expect(openFailed).toMatchObject({
+      ok: false,
+      method: "open_releases",
+      status: "failed",
+      code: "OPEN_RELEASES_FAILED",
+      releasesUrl: MAGPIE_RELEASES_URL,
+    });
+    expect(openFailed.message).not.toContain(secretHex);
+    expect(openFailed.message).not.toContain("topsecret");
+
+    const dialogFailed = await executeMagpieInstall(
+      {
+        method: "homebrew_cask",
+        sponsorConfirmed: true,
+        acknowledgedDisclosures: [...REQUIRED_MAGPIE_DISCLOSURE_IDS],
+      },
+      {
+        platform: "darwin",
+        confirmWithSponsor: async () => {
+          throw new Error("dialog crashed");
+        },
+      },
+    );
+    expect(dialogFailed).toMatchObject({
+      ok: false,
+      method: "homebrew_cask",
+      status: "failed",
+      code: "SPONSOR_DIALOG_FAILED",
+      releasesUrl: MAGPIE_RELEASES_URL,
+    });
+
+    const runnerFailed = await executeMagpieInstall(
+      {
+        method: "homebrew_cask",
+        sponsorConfirmed: true,
+        acknowledgedDisclosures: [...REQUIRED_MAGPIE_DISCLOSURE_IDS],
+      },
+      {
+        platform: "darwin",
+        confirmWithSponsor: async () => true,
+        runBrewInstall: async () => {
+          throw new Error(
+            `brew threw http://127.0.0.1:9999/p/${secretHex}/v1 gateway_key=topsecret`,
+          );
+        },
+      },
+    );
+    expect(runnerFailed).toMatchObject({
+      ok: false,
+      method: "homebrew_cask",
+      status: "failed",
+      code: "HOMEBREW_INSTALL_FAILED",
+      releasesUrl: MAGPIE_RELEASES_URL,
+    });
+    expect(runnerFailed.message).not.toContain(secretHex);
+    expect(runnerFailed.message).not.toContain("topsecret");
+
+    // In-flight lock must be released after thrown callback errors.
+    const followUp = await executeMagpieInstall(
+      {
+        method: "homebrew_cask",
+        sponsorConfirmed: true,
+        acknowledgedDisclosures: [...REQUIRED_MAGPIE_DISCLOSURE_IDS],
+      },
+      {
+        platform: "darwin",
+        confirmWithSponsor: async () => true,
+        runBrewInstall: async () => ({ exitCode: 0, output: "ok" }),
+      },
+    );
+    expect(followUp).toMatchObject({ ok: true, status: "installed" });
   });
 
   it("enforces an in-process single-flight lock for concurrent homebrew install attempts", async () => {
