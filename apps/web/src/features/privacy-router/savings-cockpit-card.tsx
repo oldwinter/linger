@@ -78,6 +78,7 @@ export function SavingsCockpitCard({
   const cloudPct = hasTrackedCalls ? Math.round((100 - localPct) * 10) / 10 : 0;
 
   const perTask = Array.isArray(snapshot?.per_task) ? snapshot.per_task : [];
+  const safePricingModels = Array.isArray(pricingModels) ? pricingModels : [];
   const activeRows = [...perTask]
     .filter(
       (row) =>
@@ -108,14 +109,16 @@ export function SavingsCockpitCard({
             />
             <span>{t(m.savingsHeading)}</span>
             <span className="text-muted-foreground">·</span>
-            <span>{t(m.savingsMonthLabel, { month: snapshot.monthKey })}</span>
+            <span>
+              {t(m.savingsMonthLabel, { month: snapshot?.monthKey ?? "" })}
+            </span>
           </div>
           <div className="flex flex-wrap items-baseline gap-3">
             <span
               className="text-3xl font-bold tracking-tight tabular-nums text-app-ink"
               data-savings-usd="true"
             >
-              {formatUsdAmount(snapshot.month_saved_usd)}
+              {formatUsdAmount(snapshot?.month_saved_usd ?? 0)}
             </span>
             <span
               className="inline-flex items-center gap-1 rounded-full bg-(--app-status-success-surface) px-2.5 py-0.5 text-xs font-medium tabular-nums text-app-success"
@@ -124,7 +127,7 @@ export function SavingsCockpitCard({
               <Icon icon={CpuIcon} size={12} />
               {t(m.savingsTokensOffloaded, {
                 tokens: formatTokenVolume(
-                  snapshot.total_saved_tokens,
+                  snapshot?.total_saved_tokens ?? 0,
                   tokenUnit,
                 ),
               })}
@@ -132,7 +135,7 @@ export function SavingsCockpitCard({
           </div>
         </div>
 
-        {onSelectReferenceModel && pricingModels.length > 0 ? (
+        {onSelectReferenceModel && safePricingModels.length > 0 ? (
           <div className="flex w-full flex-col gap-1 sm:w-auto">
             <span className="text-[11px] font-medium text-app-muted">
               {t(m.savingsReferenceModelLabel)}
@@ -142,10 +145,10 @@ export function SavingsCockpitCard({
                 aria-label={t(m.savingsReferenceModelAria)}
                 disabled={isUpdatingReferenceModel}
                 onValueChange={onSelectReferenceModel}
-                value={snapshot.referenceModelId}
+                value={snapshot?.referenceModelId ?? ""}
                 variant="pill"
               >
-                {pricingModels.map((model) => (
+                {safePricingModels.map((model) => (
                   <SelectItem key={model.modelId} value={model.modelId}>
                     {model.displayName}
                   </SelectItem>
@@ -230,26 +233,26 @@ export function SavingsCockpitCard({
         ) : (
           <div className="overflow-x-auto rounded-xl border border-border">
             <table
-              className="w-full min-w-[420px] text-left text-xs"
+              className="block w-full text-left text-xs sm:table sm:min-w-[420px]"
               data-savings-breakdown-table="true"
             >
-              <thead className="bg-muted/50 text-[11px] text-app-muted">
+              <thead className="hidden bg-muted/50 text-[11px] text-app-muted sm:table-header-group">
                 <tr>
-                  <th className="whitespace-nowrap px-2 py-2 font-medium sm:px-3">
+                  <th className="whitespace-nowrap px-3 py-2 font-medium">
                     {t(m.savingsColWorkload)}
                   </th>
-                  <th className="whitespace-nowrap px-2 py-2 text-right font-medium sm:px-3">
+                  <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
                     {t(m.savingsColCalls)}
                   </th>
-                  <th className="whitespace-nowrap px-2 py-2 text-right font-medium sm:px-3">
+                  <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
                     {t(m.savingsColTokens)}
                   </th>
-                  <th className="whitespace-nowrap px-2 py-2 text-right font-medium sm:px-3">
+                  <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
                     {t(m.savingsColSaved)}
                   </th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-border">
+              <tbody className="block divide-y divide-border sm:table-row-group">
                 {activeRows.map((row) => {
                   const localTokens =
                     safeNonNegativeCount(row.localInputTokens) +
@@ -257,18 +260,29 @@ export function SavingsCockpitCard({
                   const rowLocalCalls = safeNonNegativeCount(row.localCalls);
                   const rowCloudCalls = safeNonNegativeCount(row.cloudCalls);
                   return (
-                    <tr key={row.taskKind}>
-                      <td className="whitespace-nowrap px-2 py-2 font-medium text-app-ink sm:px-3">
+                    <tr
+                      className="grid grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2.5 sm:table-row sm:p-0"
+                      key={row.taskKind}
+                    >
+                      <td className="order-1 min-w-0 truncate font-medium text-app-ink sm:order-none sm:table-cell sm:whitespace-nowrap sm:px-3 sm:py-2">
                         {formatWorkloadLabel(row.taskKind, t)}
                       </td>
-                      <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums text-app-muted sm:px-3">
-                        {rowLocalCalls.toLocaleString(locale)} /{" "}
-                        {rowCloudCalls.toLocaleString(locale)}
+                      <td className="order-3 min-w-0 tabular-nums text-app-muted sm:order-none sm:table-cell sm:whitespace-nowrap sm:px-3 sm:py-2 sm:text-right">
+                        <span className="block text-[11px] font-normal text-muted-foreground sm:hidden">
+                          {t(m.savingsColCalls)}
+                        </span>
+                        <span>
+                          {rowLocalCalls.toLocaleString(locale)} /{" "}
+                          {rowCloudCalls.toLocaleString(locale)}
+                        </span>
                       </td>
-                      <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums text-app-muted sm:px-3">
-                        {formatTokenVolume(localTokens, tokenUnit)}
+                      <td className="order-4 min-w-0 text-right tabular-nums text-app-muted sm:order-none sm:table-cell sm:whitespace-nowrap sm:px-3 sm:py-2">
+                        <span className="block text-[11px] font-normal text-muted-foreground sm:hidden">
+                          {t(m.savingsColTokens)}
+                        </span>
+                        <span>{formatTokenVolume(localTokens, tokenUnit)}</span>
                       </td>
-                      <td className="whitespace-nowrap px-2 py-2 text-right font-medium tabular-nums text-app-success sm:px-3">
+                      <td className="order-2 whitespace-nowrap text-right font-medium tabular-nums text-app-success sm:order-none sm:table-cell sm:px-3 sm:py-2">
                         {formatUsdAmount(row.savedUsd)}
                       </td>
                     </tr>

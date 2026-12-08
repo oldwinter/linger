@@ -46,7 +46,8 @@ export function QueuedMessagesBar({
   showTargetAgents = false,
 }: QueuedMessagesBarProps) {
   const t = useT();
-  if (items.length === 0 && !actionError) return null;
+  const safeItems = Array.isArray(items) ? items : [];
+  if (safeItems.length === 0 && !actionError) return null;
 
   return (
     <div
@@ -55,29 +56,36 @@ export function QueuedMessagesBar({
       data-testid="queued-messages-bar"
     >
       <div className="rounded-xl border border-border bg-app-surface-soft/75 px-2.5 py-1.5 text-xs">
-        {items.length > 0 ? (
+        {safeItems.length > 0 ? (
           <>
             <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-app-muted">
               <Icon icon={Clock01Icon} size={12} />
               <span>
                 {t(composerMessages.queuedMessagesCount, {
-                  count: items.length,
+                  count: safeItems.length,
                 })}
               </span>
             </div>
             <ul className="max-h-28 space-y-1 overflow-y-auto">
-              {items.map((item) => {
+              {safeItems.map((item) => {
                 const pendingAction = pendingActionByMessageId[item.message_id];
                 const canControl =
                   canManageAll ||
-                  Boolean(currentActorId && item.author.id === currentActorId);
-                const preview = summarizeQueuedMessage(item.raw_message);
+                  Boolean(currentActorId && item.author?.id === currentActorId);
+                const preview = summarizeQueuedMessage(
+                  typeof item.raw_message === "string" ? item.raw_message : "",
+                );
+                const targetAgents: TeamHubRoomQueuedMessage["target_agents"] =
+                  Array.isArray(item.target_agents) ? item.target_agents : [];
                 const agentNames = showTargetAgents
-                  ? item.target_agents
-                      .map(
-                        (agent) =>
-                          actorDisplayNames?.[agent.id] ?? agent.display_name,
+                  ? targetAgents
+                      .map((agent) =>
+                        agent
+                          ? (actorDisplayNames?.[agent.id] ??
+                            agent.display_name)
+                          : "",
                       )
+                      .filter(Boolean)
                       .join(", ")
                   : "";
                 return (

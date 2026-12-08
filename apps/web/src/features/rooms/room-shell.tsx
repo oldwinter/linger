@@ -417,9 +417,11 @@ const notRunningStatuses = new Set<string>([
 
 /** The Profile names the space after the Account's Actor; the rail matches it. */
 function spaceOwnerNameFor(identity: TeamHubCurrentIdentity, tenantId: string) {
+  const actors = Array.isArray(identity?.actors) ? identity.actors : [];
   return (
-    identity.actors.find((actor) => actor.tenant_id === tenantId)
-      ?.display_name || identity.account.email
+    actors.find((actor) => actor?.tenant_id === tenantId)?.display_name ||
+    identity?.account?.email ||
+    ""
   );
 }
 
@@ -701,37 +703,44 @@ function RoomShellContent({
     routeLayoutKey(pendingPathname!) !== routeLayoutKey(location.pathname);
   const loadingPathname = changingPage ? pendingPathname! : location.pathname;
 
+  const safeIdentity = useMemo(
+    () =>
+      Array.isArray(identity?.actors) ? identity : { ...identity, actors: [] },
+    [identity],
+  );
+  const currentActorId = safeIdentity.actors.find(
+    (actor) => actor?.tenant_id === tenantId,
+  )?.id;
+
   return (
-    <ActorAvatarImageProvider identity={identity} tenantId={tenantId}>
+    <ActorAvatarImageProvider identity={safeIdentity} tenantId={tenantId}>
       <OpenMobileNavigationContext value={openMobileNavigation}>
         {/* Inside the avatar provider so the window can show Another Me. */}
         <RecordingWindowHost tenantId={tenantId} />
         <Suspense fallback={null}>
-          <PocketNoteHost accountId={identity.account.id} />
+          <PocketNoteHost accountId={safeIdentity.account.id} />
         </Suspense>
         <VoiceModeWindowHost
           anotherMeActorId={anotherMeActorId}
-          currentActorId={
-            identity.actors.find((actor) => actor.tenant_id === tenantId)?.id
-          }
+          currentActorId={currentActorId}
         />
         <div
           className="app-shell relative flex h-dvh min-h-0 overflow-hidden bg-app-canvas text-app-ink"
           inert={inert}
         >
           <RoomNavigation
-            accountId={identity.account.id}
+            accountId={safeIdentity.account.id}
             actionCenterOpen={actionCenterOpen}
             actionCenterTabRequest={actionCenterTabRequest}
             autoListCollapsed={autoListCollapsed}
             chatListToggleHost={chatListToggleHost}
-            username={spaceOwnerNameFor(identity, tenantId)}
+            username={spaceOwnerNameFor(safeIdentity, tenantId)}
             accountMenu={
               <>
                 <DesktopUpdateEntry />
                 <AccountMenu
                   hideUpdateDot={hasDesktopUpdateBridge()}
-                  identity={identity}
+                  identity={safeIdentity}
                   tenantId={tenantId}
                   isPending={logout.isPending}
                   onLogout={logout.mutate}

@@ -1027,4 +1027,90 @@ describe("AmbientRecallPage", () => {
       screen.getByText("New invoice downloaded: acme-nov-invoice.pdf"),
     ).toBeVisible();
   });
+
+  it("filters non-http(s) Screen Recall URLs, renders custom retention TTL fallback, and uses touch-sized chip remove buttons (#668, #669)", async () => {
+    const { api } = createFakeAmbientRecallApi({ recallEnabled: true });
+    const customApi: AmbientRecallApi = {
+      ...api,
+      screenRecall: {
+        ...api.screenRecall,
+        getSnapshot: async () => {
+          const base = await api.screenRecall.getSnapshot();
+          const unsafeUrls = [
+            "https://docs.example.com/guide",
+            "https://docs.example.com/guide",
+            "javascript:window.__r13_xss=true",
+            "file:///etc/passwd",
+          ];
+          return {
+            ...base,
+            config: {
+              ...base.config,
+              rawFrameRetentionHours: 12,
+            },
+            recentRecords: [
+              {
+                ...base.recentRecords[0]!,
+                urls: unsafeUrls,
+              },
+            ],
+          };
+        },
+        search: async () => ({
+          items: [
+            {
+              ...(await api.screenRecall.getSnapshot()).recentRecords[0]!,
+              urls: [
+                "https://docs.example.com/guide",
+                "https://docs.example.com/guide",
+                "javascript:window.__r13_xss=true",
+                "file:///etc/passwd",
+              ],
+            },
+          ],
+          total: 1,
+          availableApps: ["Figma"],
+          availableTags: ["design"],
+          availableColors: ["cream"],
+        }),
+      },
+    };
+
+    renderPage({ api: customApi, initialTab: "screen-recall" });
+    expect(await screen.findByText("100% Local Screen Recall")).toBeVisible();
+
+    const safeLinks = screen.getAllByRole("link", {
+      name: "https://docs.example.com/guide",
+    });
+    expect(safeLinks).toHaveLength(2);
+    expect(safeLinks[0]).toHaveAttribute(
+      "href",
+      "https://docs.example.com/guide",
+    );
+
+    expect(
+      screen.queryByRole("link", { name: "file:///etc/passwd" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("link", { name: "javascript:window.__r13_xss=true" }),
+    ).toBeNull();
+    expect(screen.getByText("file:///etc/passwd").tagName).toBe("SPAN");
+    expect(screen.getByText("javascript:window.__r13_xss=true").tagName).toBe(
+      "SPAN",
+    );
+
+    const ttlSelect = screen.getByRole("combobox", {
+      name: "Raw-frame retention TTL",
+    });
+    expect(ttlSelect).toHaveTextContent("12h");
+
+    const removeAppBtn = screen.getByRole("button", {
+      name: "Remove KeepassXC",
+    });
+    const removePatternBtn = screen.getByRole("button", {
+      name: "Remove Payroll",
+    });
+    expect(removeAppBtn.className).toContain("size-11");
+    expect(removePatternBtn.className).toContain("size-11");
+  });
 });

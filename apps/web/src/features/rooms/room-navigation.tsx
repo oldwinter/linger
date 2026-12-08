@@ -200,9 +200,9 @@ export function RoomNavigation({
     ...teamHubIdentityQueryOptions(client),
     enabled: typeof client.api?.GET === "function",
   });
-  const actorId = identity.data?.actors.find(
-    (actor) => actor.tenant_id === tenant.id,
-  )?.id;
+  const actorId = (
+    Array.isArray(identity.data?.actors) ? identity.data.actors : []
+  ).find((actor) => actor?.tenant_id === tenant.id)?.id;
   const document = useQuery({
     ...documentQueryOptions(client, tenant.id, documentId ?? ""),
     enabled: Boolean(documentId),

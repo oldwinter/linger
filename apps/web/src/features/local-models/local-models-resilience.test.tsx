@@ -1,14 +1,17 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { Suspense } from "react";
+import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { isAgentUsingModel, usedByAgentNames } from "./local-model-agents";
+import { ModelsPage } from "./local-models-page";
 import type { LocalModelsView } from "./local-models-queries";
 import {
   diskStorageSummary,
@@ -226,5 +229,65 @@ describe("local-models chaos resilience (#593)", () => {
     );
 
     expect(screen.getByText("warming_up")).toBeVisible();
+  });
+
+  it("renders ModelsPage safely when local-models response omits computer object (#668)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const computer = runtime.seed.localComputers[0]!;
+    const partialView = {
+      available: true,
+      computer: undefined,
+      models: [],
+      observed_at: "2026-12-08T00:00:00Z",
+      pools: [],
+      viewer_is_owner: true,
+    } as unknown as LocalModelsView;
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models",
+      () => partialView,
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models",
+      () => partialView,
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    await queryClient.ensureQueryData(
+      localComputersQueryOptions(runtime.client, "tenant-northstar"),
+    );
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <Suspense fallback={<p>Loading</p>}>
+              <ModelsPage />
+            </Suspense>
+          ),
+          path: "/t/:tenantId/settings/models",
+        },
+      ],
+      {
+        initialEntries: [
+          `/t/tenant-northstar/settings/models?computer=${encodeURIComponent(computer.computer_id)}`,
+        ],
+      },
+    );
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "Models & Keys" }),
+    ).toBeVisible();
   });
 });

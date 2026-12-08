@@ -172,4 +172,31 @@ describe("SavingsCockpitCard", () => {
     );
     expect(screen.getByText("voice synthesis")).toBeInTheDocument();
   });
+
+  it("handles undefined or null pricingModels without crashing and renders responsive stacked mobile table cells (#668, #669)", () => {
+    const onSelectReferenceModel = vi.fn();
+    render(
+      <SavingsCockpitCard
+        onSelectReferenceModel={onSelectReferenceModel}
+        pricingModels={undefined as unknown as readonly ModelPricingRate[]}
+        snapshot={sampleSnapshot()}
+      />,
+    );
+
+    expect(screen.getByText("$42.75")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("combobox", {
+        name: "Select reference cloud pricing model",
+      }),
+    ).toBeNull();
+
+    const table = document.querySelector<HTMLElement>(
+      "[data-savings-breakdown-table]",
+    );
+    expect(table?.className).toContain("block");
+    expect(table?.className).toContain("sm:table");
+    const firstRow = table?.querySelector("tbody tr");
+    expect(firstRow?.className).toContain("grid-cols-2");
+    expect(firstRow?.className).toContain("sm:table-row");
+  });
 });

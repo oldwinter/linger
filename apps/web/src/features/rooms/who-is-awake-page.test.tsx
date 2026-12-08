@@ -7,6 +7,7 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+import { tenantAgentAvailabilityQueryKey } from "./room-queries";
 import { WhoIsAwakePage } from "./who-is-awake-page";
 
 function availability(
@@ -108,5 +109,78 @@ describe("Who is awake", () => {
     fail = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("1 is awake.")).toBeVisible();
+  });
+
+  it("handles null items slices and stacks long unspaced agent names cleanly for 390px viewports (#669)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const longName = "SuperLongUnspacedAutonomousCodeReviewerAgentV20261208";
+    const baseAgent = runtime.seed.tenantAgents[0]!;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [
+        {
+          ...baseAgent,
+          actor: {
+            ...baseAgent.actor,
+            display_name: longName,
+            id: "actor-long-awake",
+          },
+        },
+      ],
+      page: { has_more: false },
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agent-availability",
+      () => ({
+        items: [availability("actor-long-awake", "online", "Online · Idle")],
+        page: { has_more: false },
+      }),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+      items: [
+        {
+          ...runtime.seed.rooms[0]!,
+          archived_at: undefined,
+          direct_peer: {
+            display_name: longName,
+            id: "actor-long-awake",
+            kind: "agent" as const,
+            tenant_id: "tenant-northstar",
+          },
+          id: "room-dm-long",
+          participation: "joined" as const,
+        },
+      ],
+      page: { has_more: false },
+    }));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    // Exercise the component's own null-items guard even before refetch completes.
+    queryClient.setQueryData(
+      tenantAgentAvailabilityQueryKey("tenant-northstar"),
+      { items: null, page: { has_more: false } },
+    );
+    const router = createMemoryRouter(
+      [{ element: <WhoIsAwakePage />, path: "/t/:tenantId/awake" }],
+      { initialEntries: ["/t/tenant-northstar/awake"] },
+    );
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const talkLink = await screen.findByRole("link", {
+      name: `Talk to ${longName}`,
+    });
+    expect(talkLink.className).toContain("max-w-full");
+    expect(talkLink.className).toContain("min-h-11");
+    expect(talkLink.querySelector(".truncate")).not.toBeNull();
+    const row = talkLink.closest("li");
+    expect(row?.className).toContain("flex-col");
+    expect(row?.className).toContain("sm:flex-row");
   });
 });

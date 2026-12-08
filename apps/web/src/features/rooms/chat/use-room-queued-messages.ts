@@ -19,6 +19,7 @@ import {
 import { composerMessages } from "./composer.messages";
 
 const EMPTY_QUEUED_MESSAGES: readonly TeamHubRoomQueuedMessage[] = [];
+const EMPTY_RUN_STATUSES: readonly TeamHubRunStatus[] = [];
 
 export type QueuedMessagePendingAction = "steer" | "cancel";
 
@@ -41,20 +42,24 @@ export function useRoomQueuedMessages({
   tenantId: string;
 }) {
   const queryClient = useQueryClient();
-  const hasWorkingRun = runStatuses.some(isRunWorking);
-  const hasRunningRun = runStatuses.some(
+  const safeRunStatuses = useMemo(
+    () => (Array.isArray(runStatuses) ? runStatuses : EMPTY_RUN_STATUSES),
+    [runStatuses],
+  );
+  const hasWorkingRun = safeRunStatuses.some(isRunWorking);
+  const hasRunningRun = safeRunStatuses.some(
     (status) => isRunWorking(status) && !status.queued,
   );
   const runStatusesSignature = useMemo(
     () =>
-      runStatuses
+      safeRunStatuses
         .map(
           (status) =>
             `${status.id}:${status.status}:${status.queued ? 1 : 0}:${status.revision}:${status.replied ? 1 : 0}`,
         )
         .sort()
         .join("|"),
-    [runStatuses],
+    [safeRunStatuses],
   );
   const canQuery =
     enabled &&
@@ -76,19 +81,22 @@ export function useRoomQueuedMessages({
     });
   }, [canQuery, queryClient, roomId, runStatusesSignature, tenantId]);
 
+  const activeRoomRef = useRef(roomId);
   const [pendingActionByMessageId, setPendingActionByMessageId] = useState<
     Readonly<Record<string, QueuedMessagePendingAction>>
   >({});
   const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
+    activeRoomRef.current = roomId;
     setActionError(null);
     setPendingActionByMessageId({});
   }, [roomId]);
 
-  const items = canQuery
-    ? (query.data?.items ?? EMPTY_QUEUED_MESSAGES)
-    : EMPTY_QUEUED_MESSAGES;
+  const items =
+    canQuery && Array.isArray(query.data?.items)
+      ? query.data.items
+      : EMPTY_QUEUED_MESSAGES;
 
   // Hide a solitary idle-starting message (no active running Run yet) so a
   // normal first send in an idle Room does not flash the queue bar before claim.
@@ -99,30 +107,31 @@ export function useRoomQueuedMessages({
   }, [hasRunningRun, items]);
 
   const refreshAfterMutation = useCallback(
-    async (refreshMessages: boolean) => {
+    async (refreshMessages: boolean, targetRoomId: string) => {
       const invalidations = [
         queryClient.invalidateQueries({
-          queryKey: roomQueuedMessagesQueryKey(tenantId, roomId),
+          queryKey: roomQueuedMessagesQueryKey(tenantId, targetRoomId),
         }),
         queryClient.invalidateQueries({
-          queryKey: roomRunStatusesQueryKey(tenantId, roomId),
+          queryKey: roomRunStatusesQueryKey(tenantId, targetRoomId),
         }),
       ];
       if (refreshMessages) {
         invalidations.push(
           queryClient.invalidateQueries({
-            queryKey: roomMessagesQueryKey(tenantId, roomId),
+            queryKey: roomMessagesQueryKey(tenantId, targetRoomId),
           }),
         );
       }
       await Promise.all(invalidations);
     },
-    [queryClient, roomId, tenantId],
+    [queryClient, tenantId],
   );
 
   const steerMessage = useCallback(
     async (messageId: string) => {
-      if (!roomId) return;
+      const targetRoomId = roomId;
+      if (!targetRoomId) return;
       setActionError(null);
       setPendingActionByMessageId((prev) => ({
         ...prev,
@@ -133,31 +142,37 @@ export function useRoomQueuedMessages({
           client.api.POST(
             "/v0/rooms/{roomId}/queued-messages/{messageId}/steer",
             {
-              params: { path: { roomId, messageId } },
+              params: { path: { roomId: targetRoomId, messageId } },
             },
           ),
         );
-        if (result.status === "already_claimed") {
-          setActionError(
-            translate(composerMessages.queuedMessageAlreadyClaimed),
-          );
-        } else if (result.status === "not_running") {
-          setActionError(translate(composerMessages.queuedMessageNotRunning));
+        if (activeRoomRef.current === targetRoomId) {
+          if (result?.status === "already_claimed") {
+            setActionError(
+              translate(composerMessages.queuedMessageAlreadyClaimed),
+            );
+          } else if (result?.status === "not_running") {
+            setActionError(translate(composerMessages.queuedMessageNotRunning));
+          }
         }
-        await refreshAfterMutation(result.status === "steered");
+        await refreshAfterMutation(result?.status === "steered", targetRoomId);
       } catch (cause) {
-        setActionError(
-          cause instanceof Error && cause.message.trim()
-            ? cause.message
-            : translate(composerMessages.queuedMessageActionFailed),
-        );
+        if (activeRoomRef.current === targetRoomId) {
+          setActionError(
+            cause instanceof Error && cause.message.trim()
+              ? cause.message
+              : translate(composerMessages.queuedMessageActionFailed),
+          );
+        }
       } finally {
-        setPendingActionByMessageId((prev) => {
-          if (!(messageId in prev)) return prev;
-          const next = { ...prev };
-          delete next[messageId];
-          return next;
-        });
+        if (activeRoomRef.current === targetRoomId) {
+          setPendingActionByMessageId((prev) => {
+            if (!(messageId in prev)) return prev;
+            const next = { ...prev };
+            delete next[messageId];
+            return next;
+          });
+        }
       }
     },
     [client, refreshAfterMutation, roomId],
@@ -165,7 +180,8 @@ export function useRoomQueuedMessages({
 
   const cancelMessage = useCallback(
     async (messageId: string) => {
-      if (!roomId) return;
+      const targetRoomId = roomId;
+      if (!targetRoomId) return;
       setActionError(null);
       setPendingActionByMessageId((prev) => ({
         ...prev,
@@ -175,28 +191,35 @@ export function useRoomQueuedMessages({
         const result = await teamHubData(
           client.api.POST(
             "/v0/rooms/{roomId}/queued-messages/{messageId}/cancel",
-            { params: { path: { roomId, messageId } } },
+            { params: { path: { roomId: targetRoomId, messageId } } },
           ),
         );
-        if (result.status === "already_claimed") {
+        if (
+          activeRoomRef.current === targetRoomId &&
+          result?.status === "already_claimed"
+        ) {
           setActionError(
             translate(composerMessages.queuedMessageAlreadyClaimed),
           );
         }
-        await refreshAfterMutation(false);
+        await refreshAfterMutation(false, targetRoomId);
       } catch (cause) {
-        setActionError(
-          cause instanceof Error && cause.message.trim()
-            ? cause.message
-            : translate(composerMessages.queuedMessageActionFailed),
-        );
+        if (activeRoomRef.current === targetRoomId) {
+          setActionError(
+            cause instanceof Error && cause.message.trim()
+              ? cause.message
+              : translate(composerMessages.queuedMessageActionFailed),
+          );
+        }
       } finally {
-        setPendingActionByMessageId((prev) => {
-          if (!(messageId in prev)) return prev;
-          const next = { ...prev };
-          delete next[messageId];
-          return next;
-        });
+        if (activeRoomRef.current === targetRoomId) {
+          setPendingActionByMessageId((prev) => {
+            if (!(messageId in prev)) return prev;
+            const next = { ...prev };
+            delete next[messageId];
+            return next;
+          });
+        }
       }
     },
     [client, refreshAfterMutation, roomId],

@@ -30,25 +30,34 @@ export function WhoIsAwakePage() {
     refetchInterval: 5_000,
   });
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
+  const roomItems = Array.isArray(rooms.data?.items) ? rooms.data.items : [];
+  const agentItems = Array.isArray(agents.data?.items) ? agents.data.items : [];
+  const availabilityItems = Array.isArray(availability.data?.items)
+    ? availability.data.items
+    : [];
   const roomByActor = new Map(
-    (rooms.data?.items ?? []).flatMap((room) =>
-      room.direct_peer && !room.archived_at && room.participation !== "left"
+    roomItems.flatMap((room) =>
+      room?.direct_peer && !room.archived_at && room.participation !== "left"
         ? [[room.direct_peer.id, room.id] as const]
         : [],
     ),
   );
   const people = arrangeAwakeAgents(
-    (agents.data?.items ?? []).map((agent): AwakeAgent => {
-      const snapshot = availability.data?.items.find(
-        (item) => item.actor_id === agent.actor.id,
+    agentItems.flatMap((agent): AwakeAgent[] => {
+      if (!agent?.actor?.id) return [];
+      const snapshot = availabilityItems.find(
+        (item) => item?.actor_id === agent.actor.id,
       );
-      return {
-        actorId: agent.actor.id,
-        label: snapshot?.availability.label ?? t(m.whoIsAwakeStatusUnavailable),
-        name: agent.actor.display_name,
-        online: snapshot?.availability.status === "online",
-        roomId: roomByActor.get(agent.actor.id),
-      };
+      return [
+        {
+          actorId: agent.actor.id,
+          label:
+            snapshot?.availability?.label ?? t(m.whoIsAwakeStatusUnavailable),
+          name: agent.actor.display_name,
+          online: snapshot?.availability?.status === "online",
+          roomId: roomByActor.get(agent.actor.id),
+        },
+      ];
     }),
   );
   const loading = agents.isPending || availability.isPending || rooms.isPending;
@@ -103,29 +112,37 @@ export function WhoIsAwakePage() {
               aria-label={t(m.whoIsAwakeAgentsList)}
               className="flex flex-col gap-2"
             >
-              {people.map((agent) => (
-                <li
-                  className="flex items-center justify-between gap-3 rounded-2xl border border-border px-4 py-3"
-                  key={agent.actorId}
-                >
-                  <span className="min-w-0">
-                    <span className="block text-sm text-foreground">
-                      {agent.name}
+              {people.map((agent) => {
+                const talkLabel = t(m.whoIsAwakeTalkTo, { name: agent.name });
+                return (
+                  <li
+                    className="flex flex-col items-start gap-2 overflow-hidden rounded-2xl border border-border px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-3"
+                    key={agent.actorId}
+                  >
+                    <span className="w-full min-w-0 sm:flex-1">
+                      <span
+                        className="block truncate text-sm font-medium text-foreground"
+                        title={agent.name}
+                      >
+                        {agent.name}
+                      </span>
+                      <span className="block truncate text-sm text-muted-foreground">
+                        {agent.label}
+                      </span>
                     </span>
-                    <span className="block text-sm text-muted-foreground">
-                      {agent.label}
-                    </span>
-                  </span>
-                  {agent.roomId ? (
-                    <Link
-                      className="shrink-0 text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(agent.roomId)}/chat`}
-                    >
-                      {t(m.whoIsAwakeTalkTo, { name: agent.name })}
-                    </Link>
-                  ) : null}
-                </li>
-              ))}
+                    {agent.roomId ? (
+                      <Link
+                        aria-label={talkLabel}
+                        className="inline-flex min-h-11 max-w-full items-center text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-0 sm:max-w-[14rem] sm:shrink-0"
+                        title={talkLabel}
+                        to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(agent.roomId)}/chat`}
+                      >
+                        <span className="truncate">{talkLabel}</span>
+                      </Link>
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
           </>
         )}

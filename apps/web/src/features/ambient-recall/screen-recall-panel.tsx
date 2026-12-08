@@ -52,6 +52,50 @@ import type {
 const THIRTY_MINUTES_MS = 30 * 60_000;
 const HOUR_MS = 60 * 60_000;
 const DAY_MS = 24 * HOUR_MS;
+const PRESET_RETENTION_HOURS = new Set([0, 1, 6, 24, 72]);
+
+function resolveRetentionHours(
+  config: ScreenRecallSnapshot["config"] | undefined,
+): number {
+  const direct = config?.rawFrameRetentionHours;
+  if (typeof direct === "number" && Number.isFinite(direct) && direct >= 0) {
+    return direct;
+  }
+  const legacyTtlMs = (config as { rawFrameTtlMs?: unknown } | undefined)
+    ?.rawFrameTtlMs;
+  if (
+    typeof legacyTtlMs === "number" &&
+    Number.isFinite(legacyTtlMs) &&
+    legacyTtlMs >= 0
+  ) {
+    const hours = legacyTtlMs / HOUR_MS;
+    return Number.isInteger(hours) ? hours : Number(hours.toFixed(2));
+  }
+  return 24;
+}
+
+function formatCustomRetentionLabel(hours: number): string {
+  if (hours > 0 && hours < 1) {
+    return `${Math.max(1, Math.round(hours * 60))}m`;
+  }
+  const rounded = Number.isInteger(hours) ? hours : Number(hours.toFixed(1));
+  return `${rounded}h`;
+}
+
+function safeExternalHttpUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 type DateRangePreset = "all" | "last_hour" | "today" | "last_7_days";
 
@@ -160,10 +204,16 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
   );
 
   const { config, paused, pausedUntil, running } = snapshot;
+  const retentionHours = resolveRetentionHours(config);
+  const retentionValue = String(retentionHours);
+  const hasCustomRetention = !PRESET_RETENTION_HOURS.has(retentionHours);
+  const indexingModeValue = config?.indexingMode ?? "native_ocr";
+  const hasCustomIndexingMode =
+    indexingModeValue !== "native_ocr" && indexingModeValue !== "local_vlm";
   const builtinProtections = safeArray(snapshot.builtinProtections);
-  const blockedApps = safeArray(config.exclusions?.blockedApps);
+  const blockedApps = safeArray(config?.exclusions?.blockedApps);
   const blockedTitlePatterns = safeArray(
-    config.exclusions?.blockedTitlePatterns,
+    config?.exclusions?.blockedTitlePatterns,
   );
   const records = safeArray(searchResult.data?.items ?? snapshot.recentRecords);
   const totalMatches = searchResult.data?.total ?? records.length;
@@ -192,6 +242,8 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
         return t(m.recallReasonVisualDelta);
       case "manual":
         return t(m.recallReasonManual);
+      default:
+        return String(reason ?? "");
     }
   }
 
@@ -378,7 +430,7 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                       );
                     }
                   }}
-                  value={config.indexingMode ?? "native_ocr"}
+                  value={indexingModeValue}
                   variant="pill"
                 >
                   <SelectItem value="native_ocr">
@@ -387,6 +439,11 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                   <SelectItem value="local_vlm">
                     {t(m.indexingModeLocalVlm)}
                   </SelectItem>
+                  {hasCustomIndexingMode ? (
+                    <SelectItem value={indexingModeValue}>
+                      {indexingModeValue}
+                    </SelectItem>
+                  ) : null}
                 </Select>
               </div>
             </div>
@@ -410,7 +467,7 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                       );
                     }
                   }}
-                  value={String(config.rawFrameRetentionHours)}
+                  value={retentionValue}
                   variant="pill"
                 >
                   <SelectItem data-voice-risk="never" value="0">
@@ -420,6 +477,11 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                   <SelectItem value="6">{t(m.retention6h)}</SelectItem>
                   <SelectItem value="24">{t(m.retention24h)}</SelectItem>
                   <SelectItem value="72">{t(m.retention72h)}</SelectItem>
+                  {hasCustomRetention ? (
+                    <SelectItem value={retentionValue}>
+                      {formatCustomRetentionLabel(retentionHours)}
+                    </SelectItem>
+                  ) : null}
                 </Select>
               </div>
             </div>
@@ -625,17 +687,29 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
 
                 {safeArray(record.urls).length > 0 ? (
                   <div className="mt-2 flex min-w-0 flex-wrap gap-2">
-                    {safeArray(record.urls).map((url) => (
-                      <a
-                        className="block max-w-full truncate text-xs text-app-link underline-offset-2 hover:underline"
-                        href={url}
-                        key={url}
-                        rel="noopener noreferrer"
-                        target="_blank"
-                      >
-                        {url}
-                      </a>
-                    ))}
+                    {safeArray(record.urls).map((url, index) => {
+                      const safeHref = safeExternalHttpUrl(url);
+                      const urlKey = `${String(index)}-${String(url)}`;
+                      return safeHref ? (
+                        <a
+                          className="block max-w-full truncate text-xs text-app-link underline-offset-2 hover:underline"
+                          href={safeHref}
+                          key={urlKey}
+                          rel="noopener noreferrer"
+                          target="_blank"
+                        >
+                          {url}
+                        </a>
+                      ) : (
+                        <span
+                          className="block max-w-full truncate text-xs text-muted-foreground"
+                          data-unsafe-url-text="true"
+                          key={urlKey}
+                        >
+                          {String(url)}
+                        </span>
+                      );
+                    })}
                   </div>
                 ) : null}
               </li>
@@ -717,16 +791,16 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
               {t(m.privacyNoBlockedApps)}
             </p>
           ) : (
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap gap-2">
               {blockedApps.map((appName) => (
                 <span
-                  className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-muted/60 px-2.5 py-0.5 text-xs text-foreground"
+                  className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-muted/60 pl-3 pr-0.5 text-xs text-foreground"
                   key={appName}
                 >
                   <span className="truncate">{appName}</span>
                   <button
                     aria-label={t(m.privacyRemove, { item: appName })}
-                    className="shrink-0 rounded-full p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                    className="inline-flex size-11 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 sm:size-8"
                     data-voice-risk="never"
                     disabled={removeBlockedApp.isPending}
                     onClick={() => {
@@ -737,7 +811,7 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                     }}
                     type="button"
                   >
-                    <Icon icon={Cancel01Icon} size={12} />
+                    <Icon icon={Cancel01Icon} size={13} />
                   </button>
                 </span>
               ))}
@@ -778,16 +852,16 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
               {t(m.privacyNoBlockedPatterns)}
             </p>
           ) : (
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap gap-2">
               {blockedTitlePatterns.map((pattern) => (
                 <span
-                  className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-muted/60 px-2.5 py-0.5 font-mono text-xs text-foreground"
+                  className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-muted/60 pl-3 pr-0.5 font-mono text-xs text-foreground"
                   key={pattern}
                 >
                   <span className="truncate">{pattern}</span>
                   <button
                     aria-label={t(m.privacyRemove, { item: pattern })}
-                    className="shrink-0 rounded-full p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                    className="inline-flex size-11 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 sm:size-8"
                     data-voice-risk="never"
                     disabled={removeBlockedPattern.isPending}
                     onClick={() => {
@@ -798,7 +872,7 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                     }}
                     type="button"
                   >
-                    <Icon icon={Cancel01Icon} size={12} />
+                    <Icon icon={Cancel01Icon} size={13} />
                   </button>
                 </span>
               ))}

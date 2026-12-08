@@ -55,12 +55,17 @@ export function ActorAvatarImageProvider({
   );
   const { data: agents } = useQuery(tenantAgentsQueryOptions(client, tenantId));
   const avatarImage = profile?.avatar_image;
-  const actors = identity.actors;
+  const actors = useMemo(
+    () => (Array.isArray(identity?.actors) ? identity.actors : []),
+    [identity?.actors],
+  );
   const images = useMemo(() => {
     const entries = new Map<string, string>();
     if (!avatarImage) return entries;
     for (const actor of actors) {
-      entries.set(actor.id, avatarImage);
+      if (actor?.id) {
+        entries.set(actor.id, avatarImage);
+      }
     }
     return entries;
   }, [actors, avatarImage]);
@@ -68,10 +73,19 @@ export function ActorAvatarImageProvider({
   const agentRecords = useMemo(
     () =>
       new Map(
-        (agents?.items ?? []).map((agent) => [
-          agent.actor.id,
-          { avatarKey: agent.avatar_key, image: agent.avatar_image_url },
-        ]),
+        (Array.isArray(agents?.items) ? agents.items : []).flatMap((agent) =>
+          agent?.actor?.id
+            ? [
+                [
+                  agent.actor.id,
+                  {
+                    avatarKey: agent.avatar_key,
+                    image: agent.avatar_image_url,
+                  },
+                ] as const,
+              ]
+            : [],
+        ),
       ),
     [agents],
   );

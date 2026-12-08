@@ -428,4 +428,32 @@ describe("PrivacyRouterPage and client", () => {
       ).toBeVisible();
     });
   });
+
+  it("renders safely when pricing_models/pending_decisions/glossary are null or omitted and exposes touch-sized privacy shortcut (#668, #669)", async () => {
+    const partialOverview = {
+      ...makeOverview(),
+      glossary: null as unknown as PrivacyRouterOverview["glossary"],
+      pending_decisions:
+        null as unknown as PrivacyRouterOverview["pending_decisions"],
+      pricing_models:
+        undefined as unknown as PrivacyRouterOverview["pricing_models"],
+    };
+    const client: PrivacyRouterClient = {
+      getOverview: vi.fn().mockResolvedValue(partialOverview),
+      updatePrivacyPolicy: vi.fn(),
+      updateGlossary: vi.fn(),
+      purgeSessionVault: vi.fn(),
+      submitDecision: vi.fn(),
+      updateRoutingPolicy: vi.fn(),
+      setReferenceModel: vi.fn(),
+    };
+
+    renderPage(client);
+
+    expect(await screen.findByText("$19.50")).toBeInTheDocument();
+    const shortcut = screen.getByRole("button", {
+      name: "Open Privacy Airlock settings",
+    });
+    expect(shortcut.className).toContain("min-h-11");
+  });
 });

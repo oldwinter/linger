@@ -9,6 +9,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { HandOffPage } from "./hand-off-page";
+import { roomMembersQueryKey } from "./room-queries";
 
 it("hands a named job to someone else in the room", async () => {
   const runtime = createTestTeamHubRuntime();
@@ -140,6 +141,84 @@ it("shows a retryable alert instead of an empty candidate state when members fai
   expect(
     await screen.findByRole("button", { name: "Hand it to Maya Chen" }),
   ).toBeVisible();
+});
+
+it("handles null actors/members slices safely, wraps input in ui-field-frame, and constrains long candidate names (#668, #669)", async () => {
+  const runtime = createTestTeamHubRuntime();
+  const longName = "SuperLongUnspacedAutonomousCodeReviewerAgentV20261208";
+  runtime.server.on("GET", "/v0/me", () => ({
+    ...runtime.seed.identity,
+    actors: null as never,
+  }));
+
+  const nilMembersClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  nilMembersClient.setQueryData(
+    roomMembersQueryKey("tenant-northstar", "room-gtm-launch"),
+    {
+      items: null,
+      page: { has_more: false },
+    },
+  );
+  // Prevent refetch from overwriting the injected Go nil-slice cache entry.
+  runtime.server.on("GET", "/v0/rooms/{roomId}/members", () => ({
+    items: [],
+    page: { has_more: false },
+  }));
+
+  const { unmount } = render(
+    <QueryClientProvider client={nilMembersClient}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <RouterProvider
+          router={createMemoryRouter(
+            [
+              {
+                element: <HandOffPage />,
+                path: "/t/:tenantId/rooms/:roomId/hand-off",
+              },
+            ],
+            {
+              initialEntries: [
+                "/t/tenant-northstar/rooms/room-gtm-launch/hand-off",
+              ],
+            },
+          )}
+        />
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+
+  expect(
+    await screen.findByText("There is no one else here to hand work to."),
+  ).toBeVisible();
+  const input = screen.getByLabelText("What needs doing");
+  expect(input.closest(".ui-field-frame")).not.toBeNull();
+  unmount();
+
+  const seedMember = runtime.seed.membersByRoom.get("room-gtm-launch")![0]!;
+  runtime.server.on("GET", "/v0/rooms/{roomId}/members", () => ({
+    items: [
+      {
+        ...seedMember,
+        actor: {
+          ...seedMember.actor,
+          display_name: longName,
+          id: "actor-long",
+          kind: "agent" as const,
+          tenant_id: "tenant-northstar",
+        },
+      },
+    ],
+    page: { has_more: false },
+  }));
+  renderPage(runtime, "/t/tenant-northstar/rooms/room-gtm-launch/hand-off");
+
+  const longBtn = await screen.findByRole("button", {
+    name: `Hand it to ${longName}`,
+  });
+  expect(longBtn.className).toContain("max-w-full");
+  expect(longBtn.querySelector(".truncate")).not.toBeNull();
 });
 
 function renderPage(

@@ -396,10 +396,16 @@ a[href][aria-disabled="true"],
     border-color: var(--app-field-border-hover);
   }
 
+  .ui-field-control:focus,
   .ui-field-control:focus-visible,
   .ui-field-control[aria-expanded="true"] {
-    border-color: var(--app-field-focus);
-    box-shadow: 0 0 0 2px var(--app-ring);
+    outline: none;
+  }
+
+  .ui-field-control:focus-visible,
+  .ui-field-control[aria-expanded="true"] {
+    border-color: color-mix(in srgb, var(--app-field-focus) 70%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--app-ring) 45%, transparent);
   }
 
   .ui-field-control:disabled {

@@ -735,8 +735,10 @@ export function poolOf(view: LocalModelsView, poolId: string | undefined) {
 }
 
 function gpuName(view: LocalModelsView, pool: LocalModelPool) {
-  return view.computer.host?.gpus.find((gpu) => gpu.index === pool.gpu_index)
-    ?.name;
+  const gpus = Array.isArray(view.computer?.host?.gpus)
+    ? view.computer.host.gpus
+    : [];
+  return gpus.find((gpu) => gpu.index === pool.gpu_index)?.name;
 }
 
 /** A pool's full name: "GPU 0 · RTX 4090", "System memory", "Unified memory". */
@@ -839,14 +841,17 @@ export function poolReclaimableBytes(pool: LocalModelPool) {
 function maxHardwareCapacity(view: LocalModelsView) {
   const gpus = view.pools.filter((pool) => pool.kind === "gpu");
   if (gpus.length) {
+    const hostGpus = Array.isArray(view.computer?.host?.gpus)
+      ? view.computer.host.gpus
+      : [];
     return Math.max(
       ...gpus.map((pool) => pool.total_bytes),
-      ...(view.computer.host?.gpus.map((gpu) => gpu.total_bytes) ?? [0]),
+      ...(hostGpus.length ? hostGpus.map((gpu) => gpu.total_bytes) : [0]),
     );
   }
   const unifiedOrSystem = view.pools.map((pool) => pool.total_bytes);
   return Math.max(
-    view.computer.host?.ram_total_bytes ?? 0,
+    view.computer?.host?.ram_total_bytes ?? 0,
     ...unifiedOrSystem,
     0,
   );
@@ -870,7 +875,7 @@ export function memoryReclaimable(
   if (reason.memory_kind === "ram") {
     const systemPools = view.pools.filter((pool) => pool.kind === "system");
     const ramCapacity = Math.max(
-      view.computer.host?.ram_total_bytes ?? 0,
+      view.computer?.host?.ram_total_bytes ?? 0,
       ...systemPools.map((pool) => pool.total_bytes),
       0,
     );
