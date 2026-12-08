@@ -62,6 +62,8 @@ function gateCheckIcon(id: IdleGateCheckView["id"]): IconSvgElement {
       return ThermometerIcon;
     case "memory":
       return HardDriveIcon;
+    default:
+      return Activity01Icon;
   }
 }
 
@@ -107,9 +109,10 @@ export function LoraForgePanel({
 
   const overview = overviewQuery.data;
   const idleGate = overview?.idleGate;
+  const idleGateChecks = Array.isArray(idleGate?.checks) ? idleGate.checks : [];
   const dataset = overview?.latestDataset ?? null;
   const activeJob = overview?.activeJob ?? null;
-  const adapters = overview?.adapters ?? [];
+  const adapters = Array.isArray(overview?.adapters) ? overview.adapters : [];
 
   const resolvedSandboxAdapterId =
     selectedSandboxAdapterId || adapters[0]?.id || "";
@@ -126,6 +129,8 @@ export function LoraForgePanel({
         return t(m.forgeCheckThermal);
       case "memory":
         return t(m.forgeCheckMemory);
+      default:
+        return String(id ?? "");
     }
   }
 
@@ -319,7 +324,7 @@ export function LoraForgePanel({
             className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5"
             data-testid="idle-gate-checks-grid"
           >
-            {idleGate.checks.map((check) => (
+            {idleGateChecks.map((check) => (
               <div
                 className={cn(
                   "min-w-0 rounded-lg border p-2.5",
@@ -762,81 +767,85 @@ export function LoraForgePanel({
                   : t(m.forgeSandboxRecMoreSamples)}
             </FormFeedback>
 
-            {sandboxRun.items.map((item) => (
-              <div
-                className="rounded-xl border border-border bg-card p-3"
-                key={item.promptId}
-              >
-                <div className="text-xs font-semibold text-app-ink">
-                  {item.prompt}
-                </div>
-                <div className="mt-2.5 grid gap-3 md:grid-cols-2">
-                  <div className="min-w-0 rounded-lg border border-border bg-app-surface-soft p-3">
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-semibold text-app-ink">
-                        {t(m.forgeSandboxBaseTitle)}
-                      </span>
-                      <span className="shrink-0 tabular-nums text-muted-foreground">
-                        {t(m.battleLatencyLabel, { ms: item.baseLatencyMs })}
-                      </span>
-                    </div>
-                    <p className="mt-2 whitespace-pre-wrap break-words text-xs leading-5 text-foreground">
-                      {item.baseOutput}
-                    </p>
+            {(Array.isArray(sandboxRun.items) ? sandboxRun.items : []).map(
+              (item) => (
+                <div
+                  className="rounded-xl border border-border bg-card p-3"
+                  key={item.promptId}
+                >
+                  <div className="text-xs font-semibold text-app-ink">
+                    {item.prompt}
                   </div>
-                  <div className="min-w-0 rounded-lg border border-app-accent-border bg-app-surface-soft p-3">
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-semibold text-app-accent-text">
-                        {t(m.forgeSandboxLoraTitle)}
-                      </span>
-                      <span className="shrink-0 tabular-nums text-muted-foreground">
-                        {t(m.battleLatencyLabel, { ms: item.loraLatencyMs })}
-                      </span>
+                  <div className="mt-2.5 grid gap-3 md:grid-cols-2">
+                    <div className="min-w-0 rounded-lg border border-border bg-app-surface-soft p-3">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-app-ink">
+                          {t(m.forgeSandboxBaseTitle)}
+                        </span>
+                        <span className="shrink-0 tabular-nums text-muted-foreground">
+                          {t(m.battleLatencyLabel, { ms: item.baseLatencyMs })}
+                        </span>
+                      </div>
+                      <p className="mt-2 whitespace-pre-wrap break-words text-xs leading-5 text-foreground">
+                        {item.baseOutput}
+                      </p>
                     </div>
-                    <p className="mt-2 whitespace-pre-wrap break-words text-xs leading-5 text-foreground">
-                      {item.loraOutput}
-                    </p>
+                    <div className="min-w-0 rounded-lg border border-app-accent-border bg-app-surface-soft p-3">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-app-accent-text">
+                          {t(m.forgeSandboxLoraTitle)}
+                        </span>
+                        <span className="shrink-0 tabular-nums text-muted-foreground">
+                          {t(m.battleLatencyLabel, { ms: item.loraLatencyMs })}
+                        </span>
+                      </div>
+                      <p className="mt-2 whitespace-pre-wrap break-words text-xs leading-5 text-foreground">
+                        {item.loraOutput}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="mt-3 flex flex-wrap justify-end gap-2">
+                    <Button
+                      aria-pressed={item.rating === "base_better"}
+                      disabled={rateSandboxMutation.isPending}
+                      onClick={() =>
+                        void handleRateSandbox(item.promptId, "base_better")
+                      }
+                      size="compact"
+                      tone={
+                        item.rating === "base_better" ? "primary" : "secondary"
+                      }
+                    >
+                      {t(m.forgeSandboxPreferBase)}
+                    </Button>
+                    <Button
+                      aria-pressed={item.rating === "tie"}
+                      disabled={rateSandboxMutation.isPending}
+                      onClick={() =>
+                        void handleRateSandbox(item.promptId, "tie")
+                      }
+                      size="compact"
+                      tone={item.rating === "tie" ? "primary" : "secondary"}
+                    >
+                      {t(m.forgeSandboxTie)}
+                    </Button>
+                    <Button
+                      aria-pressed={item.rating === "lora_better"}
+                      disabled={rateSandboxMutation.isPending}
+                      onClick={() =>
+                        void handleRateSandbox(item.promptId, "lora_better")
+                      }
+                      size="compact"
+                      tone={
+                        item.rating === "lora_better" ? "primary" : "secondary"
+                      }
+                    >
+                      {t(m.forgeSandboxPreferLora)}
+                    </Button>
                   </div>
                 </div>
-                <div className="mt-3 flex flex-wrap justify-end gap-2">
-                  <Button
-                    aria-pressed={item.rating === "base_better"}
-                    disabled={rateSandboxMutation.isPending}
-                    onClick={() =>
-                      void handleRateSandbox(item.promptId, "base_better")
-                    }
-                    size="compact"
-                    tone={
-                      item.rating === "base_better" ? "primary" : "secondary"
-                    }
-                  >
-                    {t(m.forgeSandboxPreferBase)}
-                  </Button>
-                  <Button
-                    aria-pressed={item.rating === "tie"}
-                    disabled={rateSandboxMutation.isPending}
-                    onClick={() => void handleRateSandbox(item.promptId, "tie")}
-                    size="compact"
-                    tone={item.rating === "tie" ? "primary" : "secondary"}
-                  >
-                    {t(m.forgeSandboxTie)}
-                  </Button>
-                  <Button
-                    aria-pressed={item.rating === "lora_better"}
-                    disabled={rateSandboxMutation.isPending}
-                    onClick={() =>
-                      void handleRateSandbox(item.promptId, "lora_better")
-                    }
-                    size="compact"
-                    tone={
-                      item.rating === "lora_better" ? "primary" : "secondary"
-                    }
-                  >
-                    {t(m.forgeSandboxPreferLora)}
-                  </Button>
-                </div>
-              </div>
-            ))}
+              ),
+            )}
           </div>
         ) : null}
       </section>

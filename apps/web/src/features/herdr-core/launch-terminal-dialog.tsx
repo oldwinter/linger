@@ -281,6 +281,7 @@ export function LaunchTerminalDialog({
     const form = formRef.current;
     if (!form) return;
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
         event.preventDefault();
         form.requestSubmit();

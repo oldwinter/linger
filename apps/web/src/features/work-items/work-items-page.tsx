@@ -584,7 +584,8 @@ function WorkItemsLoadedView({
       matchesWorkItemText(item, filters.text) &&
       roomFilter.matches(item, filters.room) &&
       (!filters.state || item.state === filters.state) &&
-      (filters.assignment !== "unassigned" || item.assignees.length === 0),
+      (filters.assignment !== "unassigned" ||
+        (Array.isArray(item.assignees) ? item.assignees.length === 0 : true)),
   );
   const orderedItems = sortWorkItems(filteredItems, sort);
   const activeItems = orderedItems.filter((item) => item.state !== "resolved");
@@ -2439,7 +2440,7 @@ function WorkItemColumn({
                       {item.created_by.display_name}
                     </span>
                   </span>
-                  {item.assignees.length ? (
+                  {Array.isArray(item.assignees) && item.assignees.length ? (
                     <span
                       aria-label={t(m.assignedTo, {
                         names: item.assignees

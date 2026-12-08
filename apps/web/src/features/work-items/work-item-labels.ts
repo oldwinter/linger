@@ -49,9 +49,21 @@ export function workItemStateLabel(
   item: Pick<TeamHubWorkItem, "resolution" | "state">,
   t: Translate = translate,
 ) {
-  const state = t(workItemStateMessages[item.state]);
+  const stateMessage = Object.hasOwn(workItemStateMessages, item.state)
+    ? workItemStateMessages[item.state]
+    : undefined;
+  const state = stateMessage ? t(stateMessage) : String(item.state ?? "");
   if (!item.resolution) return state;
-  return `${state} · ${t(workItemResolutionMessages[item.resolution])}`;
+  const resolutionMessage = Object.hasOwn(
+    workItemResolutionMessages,
+    item.resolution,
+  )
+    ? workItemResolutionMessages[item.resolution]
+    : undefined;
+  const resolution = resolutionMessage
+    ? t(resolutionMessage)
+    : String(item.resolution);
+  return `${state} · ${resolution}`;
 }
 
 /** Every priority TeamHub accepts, in the order the app offers them. */
@@ -67,7 +79,10 @@ export function workItemPriorityLabel(
   priority: TeamHubWorkItemPriority,
   t: Translate = translate,
 ) {
-  return t(workItemPriorityMessages[priority]);
+  const message = Object.hasOwn(workItemPriorityMessages, priority)
+    ? workItemPriorityMessages[priority]
+    : undefined;
+  return message ? t(message) : String(priority ?? "");
 }
 
 /** Semantic priority badge classes shared between board cards and peek. */
@@ -81,6 +96,7 @@ export function workItemPriorityBadgeClassName(
       return "border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text)";
     case "medium":
     case "low":
+    default:
       return "border-app-border-strong bg-transparent text-app-muted";
   }
 }

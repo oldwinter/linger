@@ -84,6 +84,8 @@ export function MagpieCockpit({
         return t(m.bottleneckThermalThrottled);
       case "prefill_compute_bound":
         return t(m.bottleneckPrefillComputeBound);
+      default:
+        return String(kind ?? "");
     }
   }
 

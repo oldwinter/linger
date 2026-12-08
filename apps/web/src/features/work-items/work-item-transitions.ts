@@ -37,10 +37,12 @@ export interface DrawerStatusOption {
 
 /** Maps a Work Item's persisted state and resolution to its raw Dashboard column. */
 export function dashboardColumnFor(item: TeamHubWorkItem): DashboardColumnId {
-  if (item.state === "open") return "todo";
+  if (item.state === "resolved") {
+    return item.resolution === "completed" ? "done" : "closed";
+  }
   if (item.state === "in_progress") return "in-progress";
   if (item.state === "waiting") return "waiting";
-  return item.resolution === "completed" ? "done" : "closed";
+  return "todo";
 }
 
 /**
@@ -188,10 +190,19 @@ export function drawerStatusOptions(
             { resolution: "completed", state: "resolved" },
             { resolution: "not_planned", state: "resolved" },
           ]
-        : [
-            { resolution: item.resolution, state: "resolved" },
-            { state: "open" },
-          ];
+        : item.state === "resolved"
+          ? [
+              { resolution: item.resolution, state: "resolved" },
+              { state: "open" },
+            ]
+          : [
+              { state: item.state },
+              { state: "open" },
+              { state: "in_progress" },
+              { state: "waiting" },
+              { resolution: "completed", state: "resolved" },
+              { resolution: "not_planned", state: "resolved" },
+            ];
 
   const seen = new Set<string>();
   const options: DrawerStatusOption[] = [];
@@ -217,10 +228,12 @@ function statusOptionLabel(
   if (state === "open") return t(vm.statusTodo);
   if (state === "in_progress") return t(vm.statusInProgress);
   if (state === "waiting") return t(vm.statusWaiting);
+  if (state !== "resolved") return String(state ?? "");
   if (resolution === "completed" || !resolution) return t(vm.statusDone);
   if (resolution === "failed") return t(vm.statusClosedFailed);
   if (resolution === "duplicate") return t(vm.statusClosedDuplicate);
-  return t(vm.statusClosedNotPlanned);
+  if (resolution === "not_planned") return t(vm.statusClosedNotPlanned);
+  return String(resolution);
 }
 
 export interface BoardTransitionVariables {

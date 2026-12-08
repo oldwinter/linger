@@ -74,10 +74,13 @@ export interface UnifiedMultimodalBudget {
 
 /** Returns true when a Computer exposes a unified memory pool or MLX/oMLX runtime. */
 export function hasUnifiedMultimodalHost(view: LocalModelsView): boolean {
-  if (!view.available) return false;
-  const hasUnifiedPool = view.pools.some((pool) => pool.kind === "unified");
-  const hasMlxModel = view.models.some(
-    (entry) => entry.model.engine === "omlx" || entry.model.engine === "mlx",
+  if (!view?.available) return false;
+  const pools = Array.isArray(view.pools) ? view.pools : [];
+  const models = Array.isArray(view.models) ? view.models : [];
+  const hasUnifiedPool = pools.some((pool) => pool?.kind === "unified");
+  const hasMlxModel = models.some(
+    (entry) =>
+      entry?.model?.engine === "omlx" || entry?.model?.engine === "mlx",
   );
   return hasUnifiedPool || hasMlxModel;
 }
@@ -148,13 +151,15 @@ export function computeUnifiedMultimodalBudget(
     return null;
   }
 
-  const unifiedPool = view.pools.find((pool) => pool.kind === "unified");
+  const pools = Array.isArray(view.pools) ? view.pools : [];
+  const models = Array.isArray(view.models) ? view.models : [];
+  const unifiedPool = pools.find((pool) => pool?.kind === "unified");
   const liveConnected = Boolean(liveStatus?.online && liveStatus?.available);
   const liveArbiter = liveConnected ? liveStatus?.arbiter : undefined;
   const liveImage = liveConnected ? liveStatus?.image : undefined;
   const liveVideo = liveConnected ? liveStatus?.video : undefined;
 
-  const hostRamBytes = view.computer.host?.ram_total_bytes ?? 0;
+  const hostRamBytes = view.computer?.host?.ram_total_bytes ?? 0;
   const poolTotalBytes = unifiedPool?.total_bytes ?? 0;
   const liveHostTotalBytes = liveArbiter?.host_total_memory_bytes ?? 0;
   const totalBytes =
@@ -168,7 +173,10 @@ export function computeUnifiedMultimodalBudget(
       : deriveSafeCeilingBytes(totalBytes, poolTotalBytes);
   const hostReserveBytes = Math.max(0, totalBytes - safeCeilingBytes);
 
-  const componentBytes = (unifiedPool?.holders ?? [])
+  const poolHolders = Array.isArray(unifiedPool?.holders)
+    ? unifiedPool.holders
+    : [];
+  const componentBytes = poolHolders
     .filter((holder) => holder.kind === "component")
     .reduce((sum, holder) => sum + Math.max(0, holder.bytes), 0);
   const livePinnedBytes = liveArbiter?.pinned_bytes ?? 0;
@@ -177,14 +185,14 @@ export function computeUnifiedMultimodalBudget(
       ? livePinnedBytes
       : Math.max(PINNED_RETRIEVAL_BYTES, componentBytes);
 
-  const loadedModels = view.models.filter(
-    (entry) => entry.model.state === "loaded",
+  const loadedModels = models.filter(
+    (entry) => entry?.model?.state === "loaded",
   );
   const loadedLlmBytesFromModels = loadedModels.reduce(
     (sum, entry) => sum + Math.max(0, entry.model.memory_bytes),
     0,
   );
-  const loadedLlmBytesFromPool = (unifiedPool?.holders ?? [])
+  const loadedLlmBytesFromPool = poolHolders
     .filter((holder) => holder.kind === "model")
     .reduce((sum, holder) => sum + Math.max(0, holder.bytes), 0);
   const snapshotLlmBytes =
@@ -192,7 +200,9 @@ export function computeUnifiedMultimodalBudget(
       ? loadedLlmBytesFromModels
       : loadedLlmBytesFromPool;
   const yieldedToModality = liveArbiter?.yielded_to_modality?.trim() || null;
-  const yieldedModels = liveArbiter?.yielded_models ?? [];
+  const yieldedModels = Array.isArray(liveArbiter?.yielded_models)
+    ? liveArbiter.yielded_models
+    : [];
   const loadedLlmBytes =
     liveArbiter &&
     (liveArbiter.loaded_llm_bytes > 0 || Boolean(yieldedToModality))

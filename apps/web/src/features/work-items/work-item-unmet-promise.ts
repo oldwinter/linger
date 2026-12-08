@@ -10,10 +10,11 @@ export function isUnmetPromise(
   actorId: string | undefined,
   now: Date,
 ): boolean {
-  if (!actorId || item.state !== "open" || item.created_by.id !== actorId) {
+  if (!actorId || item.state !== "open" || item.created_by?.id !== actorId) {
     return false;
   }
-  if (!item.assignees.some((assignment) => assignment.actor.id === actorId)) {
+  const assignees = Array.isArray(item.assignees) ? item.assignees : [];
+  if (!assignees.some((assignment) => assignment?.actor?.id === actorId)) {
     return false;
   }
   const created = new Date(item.created_at);

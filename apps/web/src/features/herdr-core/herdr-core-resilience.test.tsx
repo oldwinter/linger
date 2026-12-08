@@ -1,0 +1,241 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { HerdrCoreClient } from "./api";
+import { HerdrCoreWorkbench } from "./herdr-core-workbench";
+import { LaunchTerminalDialog } from "./launch-terminal-dialog";
+import {
+  buildHerdrAppAdoption,
+  filterTerminals,
+  groupTerminalsBySpace,
+} from "./tree";
+import type { HerdrCoreTerminal } from "./types";
+import { WorktreeDiffStepInView } from "./worktree-diff-view";
+
+function makeTerminal(
+  overrides: Partial<HerdrCoreTerminal> = {},
+): HerdrCoreTerminal {
+  return {
+    address: "gpu-mini/term-error-3",
+    cols: 100,
+    created_ms: 1_700_000_000_000,
+    cwd: "/worktrees/chaos",
+    labels: null as never,
+    name: "oMLX 24GB stress controller",
+    rows: 30,
+    state: "live",
+    status: { msg: "Running check", state: "working" },
+    ...overrides,
+  };
+}
+
+function makeClient(overrides: Partial<HerdrCoreClient> = {}): HerdrCoreClient {
+  return {
+    buildAttachWsUrl: () => "ws://127.0.0.1:0/attach",
+    computerId: "comp-1",
+    directBridge: null,
+    getDoc: vi
+      .fn()
+      .mockResolvedValue({ name: "herdr-app", value: {}, version: 1 }),
+    getStatus: vi.fn().mockResolvedValue({
+      available: true,
+      installed: true,
+      running: true,
+      version: "1.0.0",
+    }),
+    getTerminal: vi.fn(),
+    interruptTerminal: vi.fn(),
+    killTerminal: vi.fn(),
+    labelTerminal: vi.fn(),
+    launchTerminal: vi.fn(),
+    listMachines: vi.fn().mockResolvedValue({ machines: [] }),
+    listTemplates: vi.fn().mockResolvedValue({ templates: [] }),
+    listTerminals: vi.fn().mockResolvedValue({ terminals: [makeTerminal()] }),
+    putDoc: vi.fn(),
+    putFile: vi.fn(),
+    readTerminal: vi.fn().mockResolvedValue({
+      address: "gpu-mini/term-error-3",
+      lines: ["ready"],
+      text: "ready",
+    }),
+    removeTerminal: vi.fn(),
+    sendKeys: vi.fn(),
+    sendPrompt: vi.fn(),
+    transportMode: "teamhub_relay",
+    ...overrides,
+  };
+}
+
+function makeQueryClient() {
+  return new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+}
+
+afterEach(() => {
+  cleanup();
+});
+
+describe("herdr-core chaos resilience and UX polish (#597, #598)", () => {
+  it("handles null and undefined terminal labels in tree helpers", () => {
+    const nullLabels = makeTerminal({
+      address: "t-null",
+      labels: null as never,
+    });
+    const missingLabels = makeTerminal({
+      address: "t-undef",
+      labels: undefined as never,
+    });
+
+    expect(
+      filterTerminals([nullLabels, missingLabels], {
+        machine: "all",
+        roomId: "room-1",
+        roomOnly: true,
+        search: "stress",
+        showFinished: false,
+        status: "all",
+        workItemId: "",
+      }),
+    ).toEqual([]);
+
+    expect(
+      filterTerminals([nullLabels, missingLabels], {
+        machine: "all",
+        roomOnly: false,
+        search: "stress",
+        showFinished: false,
+        status: "all",
+        workItemId: "",
+      }).map((term) => term.address),
+    ).toEqual(["t-null", "t-undef"]);
+
+    expect(
+      groupTerminalsBySpace([nullLabels], { raw: {}, spaces: [] }),
+    ).toHaveLength(1);
+    expect(
+      buildHerdrAppAdoption({
+        doc: { raw: {}, spaces: [] },
+        spaceName: "Core",
+        terminal: nullLabels,
+      }).labels,
+    ).toEqual({
+      "herdr.space": "core",
+      "herdr.tab": "tab-t-null",
+    });
+  });
+
+  it("renders workbench with null labels and enforces wrapping header constraints (#597, #598)", async () => {
+    const client = makeClient();
+
+    render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <HerdrCoreWorkbench client={client} computerId="comp-1" />
+      </QueryClientProvider>,
+    );
+
+    const copyBtn = await screen.findByTestId("herdr-copy-address");
+    expect(copyBtn).toBeVisible();
+    expect(copyBtn.className).toContain("max-w-[180px]");
+    expect(copyBtn.querySelector("span")?.className).toContain("truncate");
+    expect(copyBtn.parentElement?.className).toContain("overflow-hidden");
+    expect(copyBtn.parentElement?.className).toContain(
+      "min-w-[min(100%,280px)]",
+    );
+  });
+
+  it("renders WorktreeDiffStepInView safely when status files/diff and tree entries are null (#597)", async () => {
+    const client = makeClient({
+      getWorktreeStatus: vi.fn().mockResolvedValue({
+        ahead: 0,
+        behind: 0,
+        branch: "main",
+        diff: null,
+        dirty_count: 0,
+        files: null,
+        head_sha: "abc1234",
+        head_subject: "init",
+        is_git: true,
+        worktree: {
+          branch: "main",
+          dirty_count: 0,
+          head_sha: "abc1234",
+          id: "wt-1",
+          is_main: true,
+          managed: false,
+          path: "/repos/linger",
+          repo_path: "/repos/linger",
+        },
+      }),
+      getWorktreeTree: vi.fn().mockResolvedValue({
+        entries: null,
+        path: "",
+      }),
+    });
+
+    render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <WorktreeDiffStepInView
+          client={client}
+          isDesktopLocalComputer={false}
+          onRefreshWorkbench={vi.fn()}
+          terminal={makeTerminal({ address: "t-local", labels: null as never })}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByTestId("worktree-clean-state")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("worktree-subtab-files"));
+    await waitFor(() =>
+      expect(client.getWorktreeTree).toHaveBeenCalledTimes(1),
+    );
+    expect(screen.queryByTestId("worktree-clean-state")).toBeNull();
+  });
+
+  it("ignores Cmd/Ctrl+Enter shortcut while IME composition is active (#598)", () => {
+    const onLaunch = vi.fn();
+
+    render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <LaunchTerminalDialog
+          defaultCwd="/repos/linger"
+          machines={[]}
+          onClose={vi.fn()}
+          onLaunch={onLaunch}
+          templates={[]}
+        />
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole("dialog");
+    const form = dialog.querySelector("form")!;
+
+    const composingEvent = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      isComposing: true,
+      key: "Enter",
+      metaKey: true,
+    });
+    form.dispatchEvent(composingEvent);
+
+    const keyCode229Event = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      ctrlKey: true,
+      key: "Enter",
+    });
+    Object.defineProperty(keyCode229Event, "keyCode", { value: 229 });
+    form.dispatchEvent(keyCode229Event);
+
+    expect(onLaunch).not.toHaveBeenCalled();
+  });
+});

@@ -95,9 +95,8 @@ describe("AgentExternalChannelsSection", () => {
     const syntheticSecret = "sig_" + "test_secret_9876543210";
 
     fireEvent.click(screen.getByRole("button", { name: "Connect channel" }));
-    fireEvent.change(screen.getByLabelText("Provider"), {
-      target: { value: "github" },
-    });
+    fireEvent.click(screen.getByLabelText("Provider"));
+    fireEvent.click(await screen.findByRole("option", { name: "GitHub" }));
     fireEvent.change(screen.getByLabelText("Workspace / repo / org ID"), {
       target: { value: "acme/core" },
     });
@@ -340,5 +339,136 @@ describe("AgentExternalChannelsSection", () => {
     renderSection(runtime);
 
     expect(await screen.findByText("Null Creds Workspace")).toBeVisible();
+  });
+
+  it("uses the shared Select combobox instead of native select elements in forms", async () => {
+    const { container } = (() => {
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      return render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AgentExternalChannelsSection
+              agentId="agent-codex"
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+    })();
+
+    expect(
+      await screen.findByText(/Only you can trigger this Agent externally/),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Allow person" }));
+    fireEvent.click(screen.getByRole("button", { name: "Connect channel" }));
+
+    expect(container.querySelectorAll("select")).toHaveLength(0);
+    expect(screen.getAllByRole("combobox")).toHaveLength(2);
+  });
+
+  it("handles missing deep_link and unknown providers without crashing or rendering undefined", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-askers",
+        () => ({
+          active_count: 1,
+          items: [
+            {
+              agent_id: "agent-codex",
+              created_at: "2026-12-01T00:00:00Z",
+              display_name: "Casey",
+              external_user_id: "disc-1",
+              granted_by_actor_id: "actor-owner",
+              id: "asker-discord",
+              provider: "discord" as never,
+              status: "active" as const,
+              tenant_id: runtime.seed.tenant.id,
+              updated_at: "2026-12-01T00:00:00Z",
+              workspace_id: "guild-42",
+            },
+          ],
+          max_active: 200,
+        }),
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        () => ({
+          items: [
+            {
+              agent_id: "agent-codex",
+              created_at: "2026-12-01T00:00:00Z",
+              credentials: { has_signing_secret: false },
+              enabled: true,
+              id: "binding-discord",
+              provider: "discord" as never,
+              relay_route_id: "route-disc",
+              tenant_id: runtime.seed.tenant.id,
+              updated_at: "2026-12-01T00:00:00Z",
+              workspace_id: "guild-42",
+              workspace_name: "Discord Guild",
+            },
+          ],
+        }),
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-threads",
+        () => ({
+          items: [
+            {
+              agent_id: "agent-codex",
+              channel_id: "ch-1",
+              created_at: "2026-12-04T09:00:00Z",
+              deep_link: null as never,
+              id: "link-null-deep",
+              provider: "discord" as never,
+              room_id: "room-ext-2",
+              tenant_id: runtime.seed.tenant.id,
+              thread_id: "th-1",
+              trigger_display_name: "Casey",
+              trigger_external_user_id: "disc-1",
+              triggered_by_owner: false,
+              updated_at: "2026-12-04T09:30:00Z",
+              workspace_id: "guild-42",
+            },
+            {
+              agent_id: "agent-codex",
+              channel_id: "ch-2",
+              created_at: "2026-12-04T09:00:00Z",
+              deep_link: undefined as never,
+              id: "link-missing-deep",
+              provider: "slack" as const,
+              room_id: "room-ext-3",
+              tenant_id: runtime.seed.tenant.id,
+              thread_id: "th-2",
+              trigger_display_name: "Owner",
+              trigger_external_user_id: "u-owner",
+              triggered_by_owner: true,
+              updated_at: "2026-12-04T09:30:00Z",
+              workspace_id: "T012345",
+            },
+          ],
+        }),
+      );
+
+    renderSection(runtime);
+
+    expect(
+      await screen.findByText("discord · guild-42 · disc-1"),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/discord · guild-42 · Relay route: route-disc/),
+    ).toBeVisible();
+    expect(screen.getByText("discord · ch-1 · th-1")).toBeVisible();
+    expect(screen.getByText("Slack · ch-2 · th-2")).toBeVisible();
+    expect(screen.queryByText(/undefined/i)).toBeNull();
+    expect(screen.queryByRole("link", { name: "Open in Linger" })).toBeNull();
   });
 });

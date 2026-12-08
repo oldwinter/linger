@@ -21,13 +21,17 @@ export function workItemMarkdown({
   item: WorkItemMarkdownItem;
   link: string;
 }): string {
-  const assignees = item.assignees.map(({ actor }) => actor.display_name);
+  const assignees = (Array.isArray(item.assignees) ? item.assignees : []).map(
+    ({ actor }) => actor.display_name,
+  );
+  const description =
+    typeof item.description === "string" ? item.description.trim() : "";
   const facts = [
     workItemStateLabel(item),
     workItemPriorityLabel(item.priority),
     ...(assignees.length ? [`Assigned to ${assignees.join(", ")}`] : []),
   ];
-  return [`# ${item.title}`, facts.join(" · "), item.description.trim(), link]
+  return [`# ${item.title}`, facts.join(" · "), description, link]
     .filter(Boolean)
     .join("\n\n");
 }

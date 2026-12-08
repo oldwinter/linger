@@ -37,6 +37,7 @@ function stageBadgeTone(stage: SystemTelemetryRequest["stage"]): string {
     case "queued":
       return "bg-app-warning/15 text-app-warning";
     case "completed":
+    default:
       return "bg-muted text-muted-foreground";
   }
 }
@@ -44,26 +45,30 @@ function stageBadgeTone(stage: SystemTelemetryRequest["stage"]): string {
 function resolveDisplayedSlots(
   inference: SystemTelemetryInference,
 ): readonly SystemTelemetrySlot[] {
-  if (inference.slots.length > 0) {
-    return inference.slots.slice(0, 8);
+  const slots = Array.isArray(inference.slots) ? inference.slots : [];
+  if (slots.length > 0) {
+    return slots.slice(0, 8);
   }
-  if (inference.total_slots <= 0) {
+  if (!(inference.total_slots > 0)) {
     return [];
   }
+  const requests = Array.isArray(inference.requests) ? inference.requests : [];
+  const loadedModels = Array.isArray(inference.loaded_models)
+    ? inference.loaded_models
+    : [];
   return Array.from(
     { length: Math.min(8, inference.total_slots) },
     (_, index) => {
-      const matchingReq = inference.requests.find(
+      const matchingReq = requests.find(
         (request) =>
           request.slot_id === index &&
           (request.stage === "prefilling" || request.stage === "decoding"),
       );
       return {
         id: index,
-        model_id:
-          matchingReq?.model_id ?? inference.loaded_models[0]?.id ?? "local",
+        model_id: matchingReq?.model_id ?? loadedModels[0]?.id ?? "local",
         busy: Boolean(matchingReq),
-        n_ctx: inference.loaded_models[0]?.context_window ?? null,
+        n_ctx: loadedModels[0]?.context_window ?? null,
         prompt_tokens: matchingReq?.prompt_tokens ?? null,
         prompt_processed: matchingReq?.prompt_processed ?? null,
         cached_prompt_tokens: matchingReq?.cached_prompt_tokens ?? null,
@@ -81,8 +86,9 @@ export function InferenceLedgerPanel({
   readonly inference: SystemTelemetryInference;
 }) {
   const { language, t } = useTranslation();
+  const requests = Array.isArray(inference.requests) ? inference.requests : [];
   const [expandedReqId, setExpandedReqId] = useState<string | null>(
-    () => inference.requests[0]?.id ?? null,
+    () => requests[0]?.id ?? null,
   );
   const displayedSlots = resolveDisplayedSlots(inference);
 
@@ -107,9 +113,9 @@ export function InferenceLedgerPanel({
         slots={displayedSlots}
       />
 
-      {inference.requests.length > 0 ? (
+      {requests.length > 0 ? (
         <div className="mt-3 divide-y divide-border overflow-hidden rounded-xl border border-border">
-          {inference.requests.slice(0, 8).map((request) => (
+          {requests.slice(0, 8).map((request) => (
             <RequestLedgerRow
               isOpen={expandedReqId === request.id}
               key={request.id}
@@ -154,12 +160,14 @@ function SlotStripGrid({
   return (
     <div className="mt-3 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
       {slots.map((slot) => {
+        const loadedModels = Array.isArray(inference.loaded_models)
+          ? inference.loaded_models
+          : [];
         const cap =
           slot.n_ctx && slot.n_ctx > 0
             ? slot.n_ctx
-            : (inference.loaded_models.find(
-                (model) => model.id === slot.model_id,
-              )?.context_window ?? 32_768);
+            : (loadedModels.find((model) => model.id === slot.model_id)
+                ?.context_window ?? 32_768);
         const cached = slot.cached_prompt_tokens ?? 0;
         const processed = slot.prompt_processed ?? 0;
         const decoded = slot.decoded_tokens ?? 0;
@@ -238,7 +246,9 @@ function RequestLedgerRow({
         ? t(m.stagePrefilling)
         : request.stage === "decoding"
           ? t(m.stageDecoding)
-          : t(m.stageCompleted);
+          : request.stage === "completed"
+            ? t(m.stageCompleted)
+            : String(request.stage ?? "");
 
   const gw = Math.max(0, request.gateway_ms);
   const pre = Math.max(0, request.prefill_ms);

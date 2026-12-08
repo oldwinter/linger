@@ -88,8 +88,11 @@ export function WorkItemSubscriptionsSection({
         queryKey,
         (current) => {
           if (!current) return { items: [updated] };
+          const currentItems = Array.isArray(current.items)
+            ? current.items
+            : [];
           return {
-            items: current.items.map((entry) =>
+            items: currentItems.map((entry) =>
               entry.id === updated.id ? updated : entry,
             ),
           };
@@ -110,7 +113,9 @@ export function WorkItemSubscriptionsSection({
     );
   }
 
-  const items = subscriptionsQuery.data?.items ?? [];
+  const items = Array.isArray(subscriptionsQuery.data?.items)
+    ? subscriptionsQuery.data.items
+    : [];
   if (items.length === 0) return null;
 
   return (
@@ -142,7 +147,9 @@ export function WorkItemSubscriptionsSection({
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                    {t(sourceLabel[sub.source_type])}
+                    {Object.hasOwn(sourceLabel, sub.source_type)
+                      ? t(sourceLabel[sub.source_type])
+                      : String(sub.source_type ?? "")}
                   </span>
                   <span
                     className={
