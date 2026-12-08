@@ -433,7 +433,7 @@ type DecisionRequest struct {
 	Links               []string                       `json:"links,omitempty"`
 }
 
-// DecisionRequestedMessageCard represents any of the 13 interactive Linger decision card kinds.
+// DecisionRequestedMessageCard represents any of the 14 interactive Linger decision card kinds.
 type DecisionRequestedMessageCard struct {
 	CardType              string               `json:"card_type"`
 	DecisionID            string               `json:"decision_id"`
@@ -451,6 +451,7 @@ type DecisionRequestedMessageCard struct {
 	Answer                *DecisionAnswer      `json:"answer,omitempty"`
 	AgentChange           json.RawMessage      `json:"agent_change,omitempty"`
 	BrowserConnection     json.RawMessage      `json:"browser_connection,omitempty"`
+	CliActionConfirmation json.RawMessage      `json:"cli_action_confirmation,omitempty"`
 	ComputerPermission    json.RawMessage      `json:"computer_permission,omitempty"`
 	ConnectionAuth        json.RawMessage      `json:"connection_auth,omitempty"`
 	ConnectorWrite        json.RawMessage      `json:"connector_write,omitempty"`

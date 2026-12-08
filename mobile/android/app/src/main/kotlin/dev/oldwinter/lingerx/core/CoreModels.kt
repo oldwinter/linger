@@ -280,10 +280,12 @@ data class DecisionCardDto(
     @SerialName("decision_owner") val decisionOwner: MessageCardActorRefDto = MessageCardActorRefDto(),
     val outcome: String? = null,
     @SerialName("decided_at") val decidedAt: String? = null,
+    @SerialName("expires_at") val expiresAt: String? = null,
     @SerialName("runtime_permission") val runtimePermission: JsonElement? = null,
     @SerialName("computer_permission") val computerPermission: JsonElement? = null,
     @SerialName("connector_write") val connectorWrite: JsonElement? = null,
     @SerialName("external_access_request") val externalAccessRequest: JsonElement? = null,
+    @SerialName("cli_action_confirmation") val cliActionConfirmation: JsonElement? = null,
 ) {
     val isPending: Boolean get() = status == "pending"
 

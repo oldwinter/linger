@@ -1,11 +1,14 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
+	"sort"
+	"strings"
 	"time"
 )
 
-// --- Typed Views for All 12 TeamHub Decision Cards ---
+// --- Typed Views for All 14 TeamHub Decision Cards ---
 
 type RuntimePermissionPage struct {
 	URL        string  `json:"url"`
@@ -159,6 +162,120 @@ type ExternalAccessRequestDecisionView struct {
 	ThreadID            string `json:"thread_id,omitempty"`
 	ExternalURL         string `json:"external_url,omitempty"`
 	MessagePreview      string `json:"message_preview,omitempty"`
+}
+
+// CliActionDiffItem displays one server-computed before/after field transition
+// on a Tier C cli_action_confirmation decision card.
+type CliActionDiffItem struct {
+	Field  string `json:"field"`
+	Before string `json:"before,omitempty"`
+	After  string `json:"after,omitempty"`
+}
+
+// CliActionRiskFlags captures optional server-frozen risk flags on a Tier C
+// cli_action_confirmation card. The canonical wire representation is a JSON
+// string array (e.g. ["security_downgrade", "irreversible"]); object encoding
+// (e.g. {"security_downgrade": true}) is also accepted defensively.
+type CliActionRiskFlags struct {
+	SecurityDowngrade bool     `json:"security_downgrade,omitempty"`
+	Irreversible      bool     `json:"irreversible,omitempty"`
+	Extra             []string `json:"-"`
+}
+
+// HasAny reports whether any known or extra risk flag is set.
+func (f CliActionRiskFlags) HasAny() bool {
+	return f.SecurityDowngrade || f.Irreversible || len(f.Extra) > 0
+}
+
+// MarshalJSON encodes risk flags using the canonical string-array format.
+func (f CliActionRiskFlags) MarshalJSON() ([]byte, error) {
+	out := make([]string, 0, 2+len(f.Extra))
+	if f.SecurityDowngrade {
+		out = append(out, "security_downgrade")
+	}
+	if f.Irreversible {
+		out = append(out, "irreversible")
+	}
+	for _, extra := range f.Extra {
+		if norm := strings.ToLower(strings.TrimSpace(extra)); norm != "" && norm != "security_downgrade" && norm != "irreversible" {
+			out = append(out, norm)
+		}
+	}
+	return json.Marshal(out)
+}
+
+// UnmarshalJSON parses the canonical JSON string array format and defensively
+// supports boolean-object encoding as well as null/empty values.
+func (f *CliActionRiskFlags) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = CliActionRiskFlags{}
+		return nil
+	}
+	var parsed CliActionRiskFlags
+	seenExtra := map[string]struct{}{}
+	addFlag := func(raw string) {
+		norm := strings.ToLower(strings.TrimSpace(raw))
+		switch norm {
+		case "":
+			return
+		case "security_downgrade":
+			parsed.SecurityDowngrade = true
+		case "irreversible":
+			parsed.Irreversible = true
+		default:
+			if _, ok := seenExtra[norm]; !ok {
+				seenExtra[norm] = struct{}{}
+				parsed.Extra = append(parsed.Extra, norm)
+			}
+		}
+	}
+	switch trimmed[0] {
+	case '[':
+		var list []string
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return err
+		}
+		for _, item := range list {
+			addFlag(item)
+		}
+	case '{':
+		var obj map[string]bool
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return err
+		}
+		keys := make([]string, 0, len(obj))
+		for k, enabled := range obj {
+			if enabled {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			addFlag(k)
+		}
+	default:
+		// Ignore unexpected forward scalar types instead of failing the whole card decode.
+		*f = CliActionRiskFlags{}
+		return nil
+	}
+	*f = parsed
+	return nil
+}
+
+// CliActionConfirmationDecisionView is the server-frozen Sponsor-facing view
+// serialized onto a Tier C cli_action_confirmation decision card.
+type CliActionConfirmationDecisionView struct {
+	ActionCode     string              `json:"action_code"`
+	Domain         string              `json:"domain"`
+	RiskLevel      string              `json:"risk_level"` // "high" | "critical"
+	FrozenDiff     []CliActionDiffItem `json:"frozen_diff,omitempty"`
+	AgentRationale string              `json:"agent_rationale,omitempty"`
+	TargetSummary  string              `json:"target_summary,omitempty"`
+	ActionDigest   string              `json:"action_digest"`
+	CanRemember    bool                `json:"can_remember"` // Always ignored/disabled on client.
+	CommandPreview string              `json:"command_preview,omitempty"`
+	RiskFlags      CliActionRiskFlags  `json:"risk_flags,omitempty"`
 }
 
 // --- Mail Canvas ---

@@ -49,6 +49,7 @@ type NavigationHooks struct {
 	OnOpenWorkspaces          func(preferredCwd string)
 	OnOpenBriefing            func()
 	OnAuthenticate            func(ctx context.Context, reason string) error
+	Now                       func() time.Time
 	ShowToast                 func(msg string)
 	ShellHandlesOfflineBanner bool
 }
@@ -198,6 +199,10 @@ type Controller struct {
 	focusTriage              *edgemodel.DecisionTriageResult
 	focusTriageCancel        context.CancelFunc
 	focusDetailsInspected    bool
+	focusRationaleExpanded   bool
+	focusExpireTimer         *time.Timer
+	focusExpireTarget        time.Time
+	focusExpireScheduledAt   time.Time
 	focusAuthBusy            bool
 	focusBusyAction          string
 	focusErr                 string
@@ -257,10 +262,23 @@ func (ctl *Controller) Close() {
 	ctl.mu.Lock()
 	ctl.closed = true
 	cancel := ctl.bgCancel
+	if ctl.focusExpireTimer != nil {
+		ctl.focusExpireTimer.Stop()
+		ctl.focusExpireTimer = nil
+		ctl.focusExpireTarget = time.Time{}
+		ctl.focusExpireScheduledAt = time.Time{}
+	}
+	states := make([]*components.DecisionCardState, 0, len(ctl.decisionStates))
+	for _, st := range ctl.decisionStates {
+		states = append(states, st)
+	}
 	ctl.pkgTrial.resetLocked()
 	ctl.pkgTrial.openReq = false
 	ctl.pkgTrial.open = false
 	ctl.mu.Unlock()
+	for _, st := range states {
+		st.StopTimers()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -315,6 +333,16 @@ func (ctl *Controller) ResetForHostChange() {
 	triageCancel := ctl.focusTriageCancel
 	ctl.focusTriageCancel = nil
 	ctl.focusDetailsInspected = false
+	ctl.focusRationaleExpanded = false
+	if ctl.focusExpireTimer != nil {
+		ctl.focusExpireTimer.Stop()
+		ctl.focusExpireTimer = nil
+		ctl.focusExpireTarget = time.Time{}
+		ctl.focusExpireScheduledAt = time.Time{}
+	}
+	for _, st := range ctl.decisionStates {
+		st.StopTimers()
+	}
 	ctl.focusAuthBusy = false
 	ctl.focusBusyAction = ""
 	ctl.focusErr = ""
@@ -409,6 +437,16 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 	triageCancel := ctl.focusTriageCancel
 	ctl.focusTriageCancel = nil
 	ctl.focusDetailsInspected = false
+	ctl.focusRationaleExpanded = false
+	if ctl.focusExpireTimer != nil {
+		ctl.focusExpireTimer.Stop()
+		ctl.focusExpireTimer = nil
+		ctl.focusExpireTarget = time.Time{}
+		ctl.focusExpireScheduledAt = time.Time{}
+	}
+	for _, st := range ctl.decisionStates {
+		st.StopTimers()
+	}
 	ctl.focusAuthBusy = false
 	ctl.focusBusyAction = ""
 	ctl.focusErr = ""

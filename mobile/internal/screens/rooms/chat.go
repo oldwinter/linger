@@ -1257,6 +1257,8 @@ func (ctl *Controller) decisionCallbacks(snap state.Snapshot) components.Decisio
 		OnOpenSettingsKey: ctl.nav.OnOpenSettingsKey,
 		OnOpenCompute:     ctl.nav.OnOpenCompute,
 		OnZoomImage:       ctl.openZoom,
+		CurrentActorID:    currentActorIDForTenant(snap),
+		OnExpireNotify:    ctl.store.Notify,
 	}
 	if snap.Prefs.EdgeAI.DecisionTriageEnabled() && ctl.store.EdgeModel() != nil {
 		cb.TriageCard = func(card api.DecisionRequestedMessageCard) *edgemodel.DecisionTriageResult {

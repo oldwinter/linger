@@ -245,7 +245,7 @@ func StatusLabel(raw string) string {
 	}
 }
 
-// DecisionKindLabel returns the localized category label for any of the 13 decision card kinds.
+// DecisionKindLabel returns the localized category label for any of the 14 decision card kinds.
 func DecisionKindLabel(kind string) string {
 	switch kind {
 	case "runtime_permission":
@@ -274,6 +274,8 @@ func DecisionKindLabel(kind string) string {
 		return T("decision.kind.profile_setup_sources")
 	case "external_access_request":
 		return T("decision.kind.external_access_request")
+	case "cli_action_confirmation":
+		return T("decision.kind.cli_action_confirmation")
 	default:
 		return kind
 	}
@@ -906,4 +908,298 @@ func PrivacyTaskKindLabel(kind string) string {
 		parts = append(parts, string(unicode.ToUpper(r))+p[size:])
 	}
 	return strings.Join(parts, " ")
+}
+
+// CliActionPresentation holds the authoritative client-localized labels and
+// default safety posture for a canonical Tier C cli_action_confirmation code.
+type CliActionPresentation struct {
+	Known             bool
+	Title             string
+	ApproveLabel      string
+	DenyLabel         string
+	DefaultCritical   bool
+	SecurityDowngrade bool
+	Irreversible      bool
+}
+
+type cliActionCatalogMeta struct {
+	titleKey          string
+	approveKey        string
+	denyKey           string
+	defaultCritical   bool
+	securityDowngrade bool
+	irreversible      bool
+}
+
+var canonicalCliActionCatalog = map[string]cliActionCatalogMeta{
+	"privacy.policy.downgrade": {
+		titleKey:          "decision.cli_action.action.privacy_policy_downgrade.title",
+		approveKey:        "decision.cli_action.action.privacy_policy_downgrade.approve",
+		denyKey:           "decision.cli_action.action.privacy_policy_downgrade.deny",
+		defaultCritical:   true,
+		securityDowngrade: true,
+	},
+	"privacy.routing.downgrade": {
+		titleKey:          "decision.cli_action.action.privacy_routing_downgrade.title",
+		approveKey:        "decision.cli_action.action.privacy_routing_downgrade.approve",
+		denyKey:           "decision.cli_action.action.privacy_routing_downgrade.deny",
+		defaultCritical:   true,
+		securityDowngrade: true,
+	},
+	"privacy.glossary.remove_or_clear": {
+		titleKey:          "decision.cli_action.action.privacy_glossary_remove_or_clear.title",
+		approveKey:        "decision.cli_action.action.privacy_glossary_remove_or_clear.approve",
+		denyKey:           "decision.cli_action.action.privacy_glossary_remove_or_clear.deny",
+		defaultCritical:   true,
+		securityDowngrade: true,
+		irreversible:      true,
+	},
+	"privacy.vault.clear": {
+		titleKey:        "decision.cli_action.action.privacy_vault_clear.title",
+		approveKey:      "decision.cli_action.action.privacy_vault_clear.approve",
+		denyKey:         "decision.cli_action.action.privacy_vault_clear.deny",
+		defaultCritical: true,
+		irreversible:    true,
+	},
+	"models.download": {
+		titleKey:   "decision.cli_action.action.models_download.title",
+		approveKey: "decision.cli_action.action.models_download.approve",
+		denyKey:    "decision.cli_action.action.models_download.deny",
+	},
+	"models.remove": {
+		titleKey:        "decision.cli_action.action.models_remove.title",
+		approveKey:      "decision.cli_action.action.models_remove.approve",
+		denyKey:         "decision.cli_action.action.models_remove.deny",
+		defaultCritical: true,
+		irreversible:    true,
+	},
+	"models.load.force_memory": {
+		titleKey:        "decision.cli_action.action.models_load_force_memory.title",
+		approveKey:      "decision.cli_action.action.models_load_force_memory.approve",
+		denyKey:         "decision.cli_action.action.models_load_force_memory.deny",
+		defaultCritical: true,
+	},
+	"models.kit.apply": {
+		titleKey:   "decision.cli_action.action.models_kit_apply.title",
+		approveKey: "decision.cli_action.action.models_kit_apply.approve",
+		denyKey:    "decision.cli_action.action.models_kit_apply.deny",
+	},
+	"models.source.switch": {
+		titleKey:          "decision.cli_action.action.models_source_switch.title",
+		approveKey:        "decision.cli_action.action.models_source_switch.approve",
+		denyKey:           "decision.cli_action.action.models_source_switch.deny",
+		defaultCritical:   true,
+		securityDowngrade: true,
+	},
+	"models.magpie.takeover": {
+		titleKey:        "decision.cli_action.action.models_magpie_takeover.title",
+		approveKey:      "decision.cli_action.action.models_magpie_takeover.approve",
+		denyKey:         "decision.cli_action.action.models_magpie_takeover.deny",
+		defaultCritical: true,
+	},
+	"models.magpie.restore": {
+		titleKey:   "decision.cli_action.action.models_magpie_restore.title",
+		approveKey: "decision.cli_action.action.models_magpie_restore.approve",
+		denyKey:    "decision.cli_action.action.models_magpie_restore.deny",
+	},
+	"ambient.recall.enable": {
+		titleKey:        "decision.cli_action.action.ambient_recall_enable.title",
+		approveKey:      "decision.cli_action.action.ambient_recall_enable.approve",
+		denyKey:         "decision.cli_action.action.ambient_recall_enable.deny",
+		defaultCritical: true,
+	},
+	"ambient.recall.delete_recent": {
+		titleKey:        "decision.cli_action.action.ambient_recall_delete_recent.title",
+		approveKey:      "decision.cli_action.action.ambient_recall_delete_recent.approve",
+		denyKey:         "decision.cli_action.action.ambient_recall_delete_recent.deny",
+		defaultCritical: true,
+		irreversible:    true,
+	},
+	"widgets.desktop_pin": {
+		titleKey:        "decision.cli_action.action.widgets_desktop_pin.title",
+		approveKey:      "decision.cli_action.action.widgets_desktop_pin.approve",
+		denyKey:         "decision.cli_action.action.widgets_desktop_pin.deny",
+		defaultCritical: true,
+	},
+	"room.archive": {
+		titleKey:   "decision.cli_action.action.room_archive.title",
+		approveKey: "decision.cli_action.action.room_archive.approve",
+		denyKey:    "decision.cli_action.action.room_archive.deny",
+	},
+	"prefs.security.change": {
+		titleKey:          "decision.cli_action.action.prefs_security_change.title",
+		approveKey:        "decision.cli_action.action.prefs_security_change.approve",
+		denyKey:           "decision.cli_action.action.prefs_security_change.deny",
+		defaultCritical:   true,
+		securityDowngrade: true,
+	},
+}
+
+// CanonicalCliActionCodes returns the sorted list of the 16 canonical Tier C
+// CLI action codes localized by the Mobile client.
+func CanonicalCliActionCodes() []string {
+	codes := make([]string, 0, len(canonicalCliActionCatalog))
+	for code := range canonicalCliActionCatalog {
+		codes = append(codes, code)
+	}
+	for i := 1; i < len(codes); i++ {
+		for j := i; j > 0 && codes[j] < codes[j-1]; j-- {
+			codes[j], codes[j-1] = codes[j-1], codes[j]
+		}
+	}
+	return codes
+}
+
+func sanitizeCliActionCode(raw string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r < 0x20 || (r >= 0x7F && r <= 0x9F) || r == 0x061C || r == 0x200E || r == 0x200F ||
+			(r >= 0x2028 && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+			return -1
+		}
+		return r
+	}, raw)
+	cleaned = strings.ToLower(strings.TrimSpace(cleaned))
+	if runes := []rune(cleaned); len(runes) > 96 {
+		cleaned = string(runes[:96])
+	}
+	return cleaned
+}
+
+// CliActionPresentationForCode resolves the authoritative client-localized
+// title, approve/deny labels, and default safety flags for a Tier C action code.
+// Untrusted text is never mixed into the title; unknown codes fall back cleanly.
+func CliActionPresentationForCode(actionCode string) CliActionPresentation {
+	code := sanitizeCliActionCode(actionCode)
+	if meta, ok := canonicalCliActionCatalog[code]; ok {
+		return CliActionPresentation{
+			Known:             true,
+			Title:             T(meta.titleKey),
+			ApproveLabel:      T(meta.approveKey),
+			DenyLabel:         T(meta.denyKey),
+			DefaultCritical:   meta.defaultCritical,
+			SecurityDowngrade: meta.securityDowngrade,
+			Irreversible:      meta.irreversible,
+		}
+	}
+	title := T("decision.cli_action.fallback_title_empty")
+	if code != "" {
+		title = Tf("decision.cli_action.fallback_title", map[string]any{"action_code": code})
+	}
+	return CliActionPresentation{
+		Known:           false,
+		Title:           title,
+		ApproveLabel:    T("decision.cli_action.fallback_approve"),
+		DenyLabel:       T("decision.cli_action.fallback_deny"),
+		DefaultCritical: false,
+	}
+}
+
+// CliActionDiffFieldLabel translates canonical frozen_diff[].field English keys
+// into localized Mobile labels, falling back to rune-safe title-casing.
+func CliActionDiffFieldLabel(field string) string {
+	trimmed := strings.TrimSpace(field)
+	if trimmed == "" {
+		return ""
+	}
+	if !utf8.ValidString(trimmed) {
+		trimmed = strings.ToValidUTF8(trimmed, "\uFFFD")
+	}
+	norm := strings.ToLower(strings.ReplaceAll(trimmed, "-", "_"))
+	switch norm {
+	case "privacy_mode":
+		return T("decision.cli_action.diff_field.privacy_mode")
+	case "task_kind":
+		return T("decision.cli_action.diff_field.task_kind")
+	case "routing_tier":
+		return T("decision.cli_action.diff_field.routing_tier")
+	case "require_airlock":
+		return T("decision.cli_action.diff_field.require_airlock")
+	case "glossary_count":
+		return T("decision.cli_action.diff_field.glossary_count")
+	case "vault_entries":
+		return T("decision.cli_action.diff_field.vault_entries")
+	case "model_id":
+		return T("decision.cli_action.diff_field.model_id")
+	case "disk_size":
+		return T("decision.cli_action.diff_field.disk_size")
+	case "memory_guard":
+		return T("decision.cli_action.diff_field.memory_guard")
+	case "gateway_target":
+		return T("decision.cli_action.diff_field.gateway_target")
+	case "gateway_port":
+		return T("decision.cli_action.diff_field.gateway_port")
+	case "screen_recall":
+		return T("decision.cli_action.diff_field.screen_recall")
+	case "time_window":
+		return T("decision.cli_action.diff_field.time_window")
+	case "desktop_pinned":
+		return T("decision.cli_action.diff_field.desktop_pinned")
+	case "room_state":
+		return T("decision.cli_action.diff_field.room_state")
+	case "setting_key":
+		return T("decision.cli_action.diff_field.setting_key")
+	case "computer":
+		return T("decision.cli_action.diff_field.computer")
+	case "model_source":
+		return T("decision.cli_action.diff_field.model_source")
+	case "kit_version":
+		return T("decision.cli_action.diff_field.kit_version")
+	}
+	rawParts := strings.Split(strings.ReplaceAll(trimmed, "-", "_"), "_")
+	parts := make([]string, 0, len(rawParts))
+	for _, p := range rawParts {
+		if p == "" {
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(p)
+		parts = append(parts, string(unicode.ToUpper(r))+p[size:])
+	}
+	return strings.Join(parts, " ")
+}
+
+// CliActionDiffValueLabel localizes well-known enum values in frozen_diff
+// before/after cells while preserving literal identifiers and numeric metrics.
+func CliActionDiffValueLabel(field, raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	normField := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(field), "-", "_"))
+	if normField == "task_kind" {
+		return PrivacyTaskKindLabel(trimmed)
+	}
+	normVal := strings.ToLower(strings.ReplaceAll(trimmed, "-", "_"))
+	switch normVal {
+	case "strict":
+		return T("decision.cli_action.val.strict")
+	case "balanced":
+		return T("decision.cli_action.val.balanced")
+	case "standard":
+		return T("decision.cli_action.val.standard")
+	case "off", "false", "disabled":
+		if normField == "privacy_mode" || normField == "require_airlock" || normField == "memory_guard" || normField == "screen_recall" || normField == "desktop_pinned" {
+			return T("decision.cli_action.val.off")
+		}
+	case "on", "true", "enabled":
+		if normField == "privacy_mode" || normField == "require_airlock" || normField == "memory_guard" || normField == "screen_recall" || normField == "desktop_pinned" {
+			return T("decision.cli_action.val.on")
+		}
+	case "local_only":
+		return T("decision.cli_action.val.local_only")
+	case "local_first_escalate":
+		return T("decision.cli_action.val.local_first_escalate")
+	case "cloud_with_airlock":
+		return T("decision.cli_action.val.cloud_with_airlock")
+	case "cloud_direct":
+		return T("decision.cli_action.val.cloud_direct")
+	case "active":
+		if normField == "room_state" {
+			return T("decision.cli_action.val.active")
+		}
+	case "archived":
+		if normField == "room_state" {
+			return T("decision.cli_action.val.archived")
+		}
+	}
+	return trimmed
 }

@@ -56,6 +56,8 @@ func (ctl *Controller) OpenApprovalFocus(decisionID, roomID string) {
 	var prevTriageCancel context.CancelFunc
 	if !sameTarget {
 		ctl.focusDetailsInspected = false
+		ctl.focusRationaleExpanded = false
+		ctl.stopFocusExpireTimerLocked()
 		ctl.focusAuthBusy = false
 		ctl.focusBusyAction = ""
 		ctl.focusErr = ""
@@ -89,6 +91,8 @@ func (ctl *Controller) CloseApprovalFocus() {
 	ctl.mu.Lock()
 	ctl.approvalFocusOpen = false
 	ctl.approvalFocusWasOpen = false
+	ctl.focusRationaleExpanded = false
+	ctl.stopFocusExpireTimerLocked()
 	ctl.focusAuthBusy = false
 	ctl.focusBusyAction = ""
 	prevTriageCancel := ctl.focusTriageCancel
@@ -102,6 +106,81 @@ func (ctl *Controller) CloseApprovalFocus() {
 		ctl.focusHighRiskConfirmOpen = false
 	})
 	ctl.store.Notify()
+}
+
+func (ctl *Controller) now() time.Time {
+	if ctl.nav.Now != nil {
+		return ctl.nav.Now()
+	}
+	return time.Now()
+}
+
+func currentActorIDForTenant(snap state.Snapshot) string {
+	if snap.Identity == nil || len(snap.Identity.Actors) == 0 {
+		return ""
+	}
+	for _, a := range snap.Identity.Actors {
+		if snap.TenantID != "" && a.TenantID == snap.TenantID {
+			return a.ID
+		}
+	}
+	return snap.Identity.Actors[0].ID
+}
+
+func (ctl *Controller) stopFocusExpireTimerLocked() {
+	if ctl.focusExpireTimer != nil {
+		ctl.focusExpireTimer.Stop()
+		ctl.focusExpireTimer = nil
+		ctl.focusExpireTarget = time.Time{}
+		ctl.focusExpireScheduledAt = time.Time{}
+	}
+}
+
+func (ctl *Controller) syncFocusExpirationTimer(card api.DecisionRequestedMessageCard, now time.Time) {
+	if card.ExpiresAt == nil || card.ExpiresAt.IsZero() || !state.IsDecisionPending(card.Status) {
+		ctl.mu.Lock()
+		ctl.stopFocusExpireTimerLocked()
+		ctl.mu.Unlock()
+		return
+	}
+	delay, ok := components.NextExpirationTickDelay(card.ExpiresAt, now)
+	if !ok {
+		ctl.mu.Lock()
+		ctl.stopFocusExpireTimerLocked()
+		ctl.mu.Unlock()
+		return
+	}
+	target := *card.ExpiresAt
+	scheduledAt := now.Add(delay)
+
+	ctl.mu.Lock()
+	if ctl.closed {
+		ctl.stopFocusExpireTimerLocked()
+		ctl.mu.Unlock()
+		return
+	}
+	if ctl.focusExpireTimer != nil && ctl.focusExpireTarget.Equal(target) && now.Before(ctl.focusExpireScheduledAt) {
+		ctl.mu.Unlock()
+		return
+	}
+	ctl.stopFocusExpireTimerLocked()
+	ctl.focusExpireTarget = target
+	ctl.focusExpireScheduledAt = scheduledAt
+	var created *time.Timer
+	created = time.AfterFunc(delay, func() {
+		ctl.mu.Lock()
+		active := !ctl.closed && ctl.focusExpireTimer == created
+		if active {
+			ctl.focusExpireTimer = nil
+			ctl.focusExpireScheduledAt = time.Time{}
+		}
+		ctl.mu.Unlock()
+		if active {
+			ctl.store.Notify()
+		}
+	})
+	ctl.focusExpireTimer = created
+	ctl.mu.Unlock()
 }
 
 // IsApprovalFocusOpen reports whether the deep-linked Approval Focus sheet is open.
@@ -385,28 +464,81 @@ func (ctl *Controller) viewApprovalFocusBody(c *ui.Context, snap state.Snapshot)
 						return
 					}
 
+					// Decision summary card header.
+					card := item.Card
+					now := ctl.now()
+					ctl.syncFocusExpirationTimer(card, now)
+					effectiveStatus := components.EffectiveDecisionStatus(card, now)
+					isCliAction := card.Kind == "cli_action_confirmation"
+					var cliResolved components.CliActionResolved
+					displayTitle := card.Title
+					if isCliAction {
+						cliResolved, _ = components.ParseCliActionConfirmation(card)
+						displayTitle = cliResolved.Title
+					}
+					statusTone := components.ToneBrand
+					if strings.EqualFold(effectiveStatus, "expired") {
+						statusTone = components.ToneDanger
+					}
+
 					// Traffic-light Edge Risk Triage banner (<500ms).
 					ctl.viewApprovalRiskBanner(c, *triage, availCardInnerW)
 
-					// Decision summary card header.
-					card := item.Card
 					summaryCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(18).Padding(14, 16).Gap(8)
 					components.ApplyCardElevation(summaryCard, t)
 					summaryCard.Children(func() {
 						ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(6).Children(func() {
 							if card.Requester.DisplayName != "" {
-								components.AvatarBadge(c, card.Requester.DisplayName, 22)
+								avatarName := card.Requester.DisplayName
+								if isCliAction {
+									avatarName = components.SanitizeCliActionLabel(avatarName, 80)
+								}
+								if avatarName != "" {
+									components.AvatarBadge(c, avatarName, 22)
+								}
 							}
 							components.StatusPill(c, i18n.DecisionKindLabel(card.Kind), components.ToneNeutral)
-							components.StatusDotPill(c, i18n.StatusLabel(card.Status), components.ToneBrand)
-						})
-						ui.Text(c, card.Title).FontSize(16).FontWeight(600).LineHeight(1.32).TextColor(t.Text)
-						if card.Requester.DisplayName != "" {
-							meta := i18n.Tf("decision.requested_by", map[string]any{"actor": card.Requester.DisplayName})
-							if strings.TrimSpace(card.Intent) != "" && card.Intent != card.Title {
-								meta += " \u00b7 " + strings.TrimSpace(card.Intent)
+							components.StatusDotPill(c, i18n.StatusLabel(effectiveStatus), statusTone)
+							if isCliAction && !components.IsDecisionExpired(card, now) {
+								if cdLbl, cdTone, show := components.CliActionExpiryCountdownLabel(card.ExpiresAt, now); show {
+									components.StatusDotPill(c, cdLbl, cdTone)
+								}
 							}
-							ui.Text(c, meta).FontSize(12.5).LineHeight(1.38).TextColor(t.TextMuted)
+						})
+						if isCliAction {
+							ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(6).Children(func() {
+								if cliResolved.Critical {
+									components.StatusPill(c, i18n.T("decision.cli_action.risk_critical"), components.ToneDanger)
+								} else {
+									components.StatusPill(c, i18n.T("decision.cli_action.risk_high"), components.ToneWarning)
+								}
+								if cliResolved.SecurityDowngrade {
+									components.StatusPill(c, i18n.T("decision.cli_action.flag_security_downgrade"), components.ToneDanger)
+								}
+								if cliResolved.Irreversible {
+									components.StatusPill(c, i18n.T("decision.cli_action.flag_irreversible"), components.ToneDanger)
+								}
+								if cliResolved.ActionCode != "" {
+									components.StatusPill(c, cliResolved.ActionCode, components.ToneNeutral)
+								}
+							})
+						}
+						ui.Text(c, displayTitle).FontSize(16).FontWeight(600).LineHeight(1.32).TextColor(t.Text)
+						if card.Requester.DisplayName != "" {
+							if isCliAction {
+								reqKey := "decision.requested_by"
+								if strings.EqualFold(card.Requester.Kind, "agent") {
+									reqKey = "decision.cli_action.requested_by_agent"
+								}
+								ui.Text(c, i18n.Tf(reqKey, map[string]any{"actor": components.SanitizeCliActionLabel(card.Requester.DisplayName, 80)})).
+									FontSize(12.5).LineHeight(1.38).TextColor(t.TextMuted)
+							} else {
+								meta := i18n.Tf("decision.requested_by", map[string]any{"actor": card.Requester.DisplayName})
+								if strings.TrimSpace(card.Intent) != "" && card.Intent != card.Title {
+									meta += " \u00b7 " + strings.TrimSpace(card.Intent)
+								}
+								ui.Text(c, meta).FontSize(12.5).LineHeight(1.38).TextColor(t.TextMuted)
+							}
 						}
 					})
 
@@ -435,7 +567,7 @@ func (ctl *Controller) viewApprovalFocusBody(c *ui.Context, snap state.Snapshot)
 					if errMsg != "" {
 						components.StatusBanner(c, components.ToneDanger, errMsg, "", nil)
 					}
-					ctl.viewApprovalFocusDock(c, item, *triage, inspected, authBusy, busyAction, m.Width)
+					ctl.viewApprovalFocusDock(c, snap, item, *triage, inspected, authBusy, busyAction, m.Width)
 				})
 			})
 		}
@@ -804,6 +936,86 @@ func (ctl *Controller) viewDecisionFullDetails(c *ui.Context, card api.DecisionR
 			pills = append(pills, v.Apps...)
 			pills = append(pills, v.MoreApps...)
 		}
+	case "cli_action_confirmation":
+		resolved, _ := components.ParseCliActionConfirmation(card)
+		// Render Layer 2 server-frozen details + Layer 3 collapsed plain-text rationale.
+		box := ui.Column(c).FillWidth().Background(t.Surface).Radius(16).Padding(12, 14).Gap(8).Clip()
+		components.ApplyCardElevation(box, t)
+		box.Children(func() {
+			if resolved.TargetSummary != "" || len(resolved.FrozenDiff) > 0 || resolved.CommandPreview != "" {
+				ui.Text(c, i18n.T("decision.cli_action.verified_details")).
+					FontSize(11).FontWeight(700).TextColor(ex.TextSubtle)
+				if resolved.TargetSummary != "" {
+					ui.Column(c).FillWidth().Gap(2).Children(func() {
+						ui.Text(c, i18n.T("decision.cli_action.target_label")).
+							FontSize(11).FontWeight(600).TextColor(t.TextMuted)
+						ui.Text(c, resolved.TargetSummary).
+							FontSize(13).LineHeight(1.38).TextColor(t.Text)
+					})
+				}
+				for i, item := range resolved.FrozenDiff {
+					ui.Column(c.Key(fmt.Sprintf("cli_diff_%d", i))).FillWidth().Padding(8, 10).Radius(10).
+						Background(ex.MutedBg).Gap(3).Children(func() {
+						if item.FieldLabel != "" {
+							ui.Text(c, item.FieldLabel).FontSize(11).FontWeight(600).TextColor(t.TextMuted)
+						}
+						if item.Before != "" {
+							ui.Text(c, "- "+item.Before).FontSize(12.5).TextColor(t.Danger)
+						}
+						if item.After != "" {
+							ui.Text(c, "+ "+item.After).FontSize(12.5).FontWeight(500).TextColor(t.Success)
+						}
+					})
+				}
+				if resolved.CommandPreview != "" {
+					plate := theme.TerminalPlateColors(t)
+					ui.Column(c).FillWidth().Padding(10, 12).Radius(10).
+						Background(plate.Bg).Border(1, plate.Border).Gap(4).Children(func() {
+						ui.Text(c, i18n.T("decision.cli_action.command_preview")).
+							FontSize(11).FontWeight(600).TextColor(plate.Muted)
+						ui.Text(c, resolved.CommandPreview).
+							Font("monospace").FontSize(12).LineHeight(1.38).TextColor(plate.Ink)
+					})
+				}
+			}
+
+			if resolved.AgentRationale != "" {
+				ctl.mu.Lock()
+				rationaleExpanded := ctl.focusRationaleExpanded
+				ctl.mu.Unlock()
+				ui.Column(c).FillWidth().Padding(4, 12, 8, 12).Radius(12).
+					Background(t.Background).Border(1, ex.SubtleBorder).Gap(6).Children(func() {
+					toggle := ui.Row(c.Key("focus_cli_l3_toggle")).FillWidth().
+						MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).
+						Role(ui.RoleButton).Label(i18n.T("decision.cli_action.rationale_toggle_a11y"))
+					toggle.Children(func() {
+						ui.Text(c, i18n.T("decision.cli_action.rationale_title")).
+							FontSize(12).FontWeight(500).TextColor(t.TextMuted).Grow(1).Basis(0)
+						lbl := i18n.T("decision.cli_action.rationale_show")
+						iconFn := theme.IconChevronRight
+						if rationaleExpanded {
+							lbl = i18n.T("decision.cli_action.rationale_hide")
+							iconFn = theme.IconChevronDown
+						}
+						ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
+							ui.Text(c, lbl).FontSize(12).FontWeight(600).TextColor(ex.TextSubtle).NoWrap()
+							theme.IconBox(c, 12, ex.TextSubtle, iconFn)
+						})
+					})
+					if toggle.Clicked() {
+						components.HapticLight()
+						ctl.mu.Lock()
+						ctl.focusRationaleExpanded = !ctl.focusRationaleExpanded
+						ctl.mu.Unlock()
+						ctl.store.Notify()
+					}
+					if rationaleExpanded {
+						ui.Text(c, resolved.AgentRationale).FontSize(12.5).LineHeight(1.4).TextColor(t.TextMuted)
+					}
+				})
+			}
+		})
+		return
 	case "question":
 		var v api.QuestionDecisionView
 		if len(card.Question) > 0 && json.Unmarshal(card.Question, &v) == nil {
@@ -850,14 +1062,41 @@ func (ctl *Controller) viewDecisionFullDetails(c *ui.Context, card api.DecisionR
 
 func (ctl *Controller) viewApprovalFocusDock(
 	c *ui.Context,
+	snap state.Snapshot,
 	item state.PendingDecisionItem,
 	triage edgemodel.DecisionTriageResult,
 	inspected, authBusy bool,
 	busyAction string,
 	viewportW float32,
 ) {
+	now := ctl.now()
+	if components.IsDecisionExpired(item.Card, now) {
+		components.StatusBanner(c, components.ToneDanger, i18n.T("decision.cli_action.expired_notice"), "", nil)
+		closeBtn := components.SecondaryTouchButton(c, i18n.T("common.close"), false)
+		closeBtn.FillWidth().MinHeight(approvalDockButtonMinH)
+		if closeBtn.Clicked() {
+			components.HapticLight()
+			ctl.CloseApprovalFocus()
+		}
+		return
+	}
+
+	isCliAction := item.Card.Kind == "cli_action_confirmation"
+	if isCliAction && !components.CanDecideCliAction(item.Card, currentActorIDForTenant(snap)) {
+		ownerMsg := i18n.T("decision.cli_action.owner_only_generic")
+		if ownerName := components.SanitizeCliActionLabel(item.Card.DecisionOwner.DisplayName, 80); ownerName != "" {
+			ownerMsg = i18n.Tf("decision.cli_action.owner_only", map[string]any{"owner": ownerName})
+		}
+		components.StatusBanner(c, components.ToneNeutral, ownerMsg, "", nil)
+		return
+	}
+
 	busy := authBusy || busyAction != ""
 	stackHighRisk := triage.Risk == edgemodel.RiskHigh && viewportW > 0 && viewportW < 370
+	var cliResolved components.CliActionResolved
+	if isCliAction {
+		cliResolved, _ = components.ParseCliActionConfirmation(item.Card)
+	}
 
 	renderButtons := func() {
 		if triage.Risk == edgemodel.RiskHigh {
@@ -880,10 +1119,18 @@ func (ctl *Controller) viewApprovalFocusDock(
 				}
 			} else {
 				approveLbl := i18n.T("handoff.approval.verify_approve_btn")
+				if isCliAction && cliResolved.ApproveLabel != "" {
+					approveLbl = cliResolved.ApproveLabel
+				}
 				if busyAction == "approve" {
 					approveLbl = i18n.T("decision.approving")
 				}
-				verifyBtn := components.PrimaryTouchButton(c, approveLbl, busy)
+				var verifyBtn ui.Element
+				if isCliAction && cliResolved.RequiresTwoStep {
+					verifyBtn = components.DangerTouchButton(c, approveLbl, busy)
+				} else {
+					verifyBtn = components.PrimaryTouchButton(c, approveLbl, busy)
+				}
 				if stackHighRisk {
 					verifyBtn.FillWidth().MinHeight(approvalDockButtonMinH)
 				} else {
@@ -908,10 +1155,18 @@ func (ctl *Controller) viewApprovalFocusDock(
 		}
 
 		denyLbl := i18n.T("decision.deny")
+		if isCliAction && cliResolved.DenyLabel != "" {
+			denyLbl = cliResolved.DenyLabel
+		}
 		if busyAction == "deny" {
 			denyLbl = i18n.T("decision.denying")
 		}
-		denyBtn := components.DangerTouchButton(c, denyLbl, busy)
+		var denyBtn ui.Element
+		if isCliAction {
+			denyBtn = components.SecondaryTouchButton(c, denyLbl, busy)
+		} else {
+			denyBtn = components.DangerTouchButton(c, denyLbl, busy)
+		}
 		if stackHighRisk {
 			denyBtn.FillWidth().MinHeight(approvalDockButtonMinH)
 		} else {
@@ -931,6 +1186,14 @@ func (ctl *Controller) viewApprovalFocusDock(
 }
 
 func (ctl *Controller) triggerHighRiskBiometricApprove(item state.PendingDecisionItem) {
+	if components.IsDecisionExpired(item.Card, ctl.now()) {
+		ctl.store.Notify()
+		return
+	}
+	if item.Card.Kind == "cli_action_confirmation" && !components.CanDecideCliAction(item.Card, currentActorIDForTenant(ctl.store.Snapshot())) {
+		ctl.store.Notify()
+		return
+	}
 	ctl.mu.Lock()
 	if ctl.focusAuthBusy || ctl.focusBusyAction != "" || !ctl.focusDetailsInspected {
 		ctl.mu.Unlock()
@@ -986,13 +1249,18 @@ func (ctl *Controller) viewHighRiskFallbackConfirm(c *ui.Context, _ state.Snapsh
 	ctl.mu.Lock()
 	target := ctl.focusHighRiskTarget
 	ctl.mu.Unlock()
-	if strings.TrimSpace(target.Card.DecisionID) == "" {
+	if strings.TrimSpace(target.Card.DecisionID) == "" || components.IsDecisionExpired(target.Card, ctl.now()) {
 		ctl.focusHighRiskConfirmOpen = false
 		return
 	}
+	confirmTitle := target.Card.Title
+	if target.Card.Kind == "cli_action_confirmation" {
+		resolved, _ := components.ParseCliActionConfirmation(target.Card)
+		confirmTitle = resolved.Title
+	}
 	components.ActionSheet(c, &ctl.focusHighRiskConfirmOpen, mobile.ActionSheetOptions{
 		Title:   i18n.T("handoff.approval.confirm_title"),
-		Message: i18n.Tf("handoff.approval.confirm_body", map[string]any{"title": target.Card.Title}),
+		Message: i18n.Tf("handoff.approval.confirm_body", map[string]any{"title": confirmTitle}),
 		Cancel:  i18n.T("common.cancel"),
 	}, mobile.Action{
 		Label:       i18n.T("handoff.approval.confirm_btn"),
@@ -1005,6 +1273,17 @@ func (ctl *Controller) viewHighRiskFallbackConfirm(c *ui.Context, _ state.Snapsh
 }
 
 func (ctl *Controller) submitFocusedDecision(item state.PendingDecisionItem, decision string) {
+	if components.IsDecisionExpired(item.Card, ctl.now()) {
+		ctl.mu.Lock()
+		ctl.focusErr = i18n.T("decision.cli_action.expired_notice")
+		ctl.mu.Unlock()
+		ctl.store.Notify()
+		return
+	}
+	if item.Card.Kind == "cli_action_confirmation" && !components.CanDecideCliAction(item.Card, currentActorIDForTenant(ctl.store.Snapshot())) {
+		ctl.store.Notify()
+		return
+	}
 	ctl.mu.Lock()
 	if ctl.focusBusyAction != "" {
 		ctl.mu.Unlock()
@@ -1021,6 +1300,8 @@ func (ctl *Controller) submitFocusedDecision(item state.PendingDecisionItem, dec
 		_, err := ctl.store.DecideCard(ctx, item.RoomID, item.Card.DecisionID, api.DecisionRequest{
 			Decision:        decision,
 			ExpectedVersion: item.Card.Version,
+			Remember:        false,
+			ApprovalScope:   "",
 		})
 		ctl.mu.Lock()
 		ctl.focusBusyAction = ""
