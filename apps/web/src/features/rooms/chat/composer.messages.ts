@@ -123,19 +123,16 @@ export const composerMessages = defineMessages("composer", {
     other: "{names} are not available in this Room. Exit to review the draft.",
   },
 
-  // Thinking effort, shown on the model pill and in the Agent's settings.
+  // Thinking depth labels shown in tooltips and Agent runtime settings.
   effortOff: "Off",
   effortNone: "None",
   effortMinimal: "Minimal",
   effortLow: "Low",
   effortMedium: "Medium",
   effortHigh: "High",
-  effortExtraHigh: "Extra high",
+  effortExtraHigh: "Extra",
   effortMaximum: "Maximum",
   effortUltra: "Ultra",
-  loadingSettings: "Loading settings…",
-  switchModelCurrent: "Switch model (current: {model})",
-  switchModelCurrentWithEffort: "Switch model (current: {model}, {effort})",
 
   // Notices above the input.
   agentsUnavailable: "Your agents are unavailable",

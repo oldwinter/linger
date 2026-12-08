@@ -58,10 +58,9 @@ describe("Direct Agent runtime settings", () => {
     }));
     renderSwitch({ updateTenantAgent });
     fireEvent.click(
-      await screen.findByRole("button", {
-        name: "Switch model (current: 5.4 Sol)",
-      }),
+      await screen.findByRole("button", { name: "5.4 Sol · Thinking: Medium" }),
     );
+    expect(screen.queryByRole("status")).toBeNull();
     expect(
       await screen.findByRole("dialog", { name: "Runtime settings" }),
     ).toBeVisible();
@@ -71,11 +70,11 @@ describe("Direct Agent runtime settings", () => {
       ).toHaveTextContent("Codex"),
     );
     fireEvent.click(screen.getByRole("combobox", { name: "Agent model" }));
-    fireEvent.click(await screen.findByRole("option", { name: "5.4 Luna" }));
-    fireEvent.click(
-      screen.getByRole("combobox", { name: "Agent reasoning effort" }),
-    );
-    fireEvent.click(await screen.findByRole("option", { name: "High" }));
+    fireEvent.click(await screen.findByRole("option", { name: /5\.4 Luna/u }));
+    const thinking = screen.getByRole("radiogroup", {
+      name: "Agent thinking depth",
+    });
+    fireEvent.click(within(thinking).getByRole("radio", { name: "High" }));
     expect(updateTenantAgent).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Save Runtime" }));
     await waitFor(() =>
@@ -100,29 +99,29 @@ describe("Direct Agent runtime settings", () => {
     );
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
-  it("keeps the effort outside the model label that shortens", async () => {
+  it("keeps the composer pill clean and moves thinking depth into the tooltip and aria-label", async () => {
     renderSwitch({});
     const trigger = await screen.findByRole("button", {
-      name: "Switch model (current: 5.4 Sol)",
+      name: "5.4 Sol · Thinking: Medium",
     });
-    expect(trigger).toHaveAttribute(
-      "title",
-      "Switch model (current: 5.4 Sol, Medium)",
-    );
     const label = within(trigger).getByText("5.4 Sol");
     expect(label).toHaveClass("agent-model-switch-trigger-label");
-    expect(label).not.toHaveTextContent("Medium");
-    expect(within(trigger).getByText("Medium")).toHaveClass(
-      "agent-model-switch-trigger-effort",
-    );
+    expect(trigger).toHaveTextContent("5.4 Sol");
+    expect(trigger).not.toHaveTextContent("Medium");
+    expect(trigger).toHaveAttribute("title", "5.4 Sol · Thinking: Medium");
+    expect(
+      trigger.querySelector(".agent-model-switch-trigger-chevron"),
+    ).not.toBeNull();
+    // Hovering and focusing silently preloads without rendering inline loading text.
+    fireEvent.pointerEnter(trigger);
+    fireEvent.focus(trigger);
+    expect(screen.queryByRole("status")).toBeNull();
   });
   it("allows inspecting while busy but disables saving", async () => {
     const updateTenantAgent = vi.fn();
     renderSwitch({ updateTenantAgent, busy: true });
     fireEvent.click(
-      await screen.findByRole("button", {
-        name: "Switch model (current: 5.4 Sol)",
-      }),
+      await screen.findByRole("button", { name: "5.4 Sol · Thinking: Medium" }),
     );
     // The settings dialog is a lazy chunk on its first open.
     expect(
@@ -191,7 +190,7 @@ describe("Direct Agent runtime settings", () => {
 
     expect(
       await screen.findByRole("button", {
-        name: "Switch model (current: Qwen3 Coder 30B)",
+        name: "Qwen3 Coder 30B",
       }),
     ).toBeVisible();
   });
@@ -304,7 +303,7 @@ describe("Direct Agent runtime settings", () => {
     );
 
     const trigger = await screen.findByRole("button", {
-      name: "Switch model (current: Inkling 2 Mini (UD-Q4_K_XL))",
+      name: "Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
     });
     expect(trigger).toBeVisible();
     const labelSpan = within(trigger).getByText("Inkling 2 Mini (UD-Q4_K_XL)");
@@ -447,7 +446,7 @@ describe("Direct Agent runtime settings", () => {
       );
 
       const trigger = await screen.findByRole("button", {
-        name: "Switch model (current: Inkling 2 Mini (UD-Q4_K_XL))",
+        name: "Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
       });
       expect(trigger).toBeVisible();
       expect(trigger).toHaveTextContent(
@@ -547,15 +546,15 @@ describe("Direct Agent runtime settings", () => {
     );
 
     const trigger = await screen.findByRole("button", {
-      name: "Switch model (current: Inkling 2 Mini)",
+      name: "Inkling 2 Mini · PolyStrata · Thinking: Medium",
     });
-    expect(trigger).toHaveTextContent("Inkling 2 Mini · PolyStrata Medium");
     expect(within(trigger).getByText("Inkling 2 Mini")).toHaveClass(
       "agent-model-switch-trigger-label",
     );
+    expect(trigger).not.toHaveTextContent("Medium");
     expect(trigger).toHaveAttribute(
       "title",
-      "Inkling 2 Mini · High-fidelity compact · GSQ-RCO-IQ3_S · PolyStrata · 128K · Loaded",
+      "Inkling 2 Mini · High-fidelity compact · GSQ-RCO-IQ3_S · PolyStrata · 128K · Loaded · Thinking: Medium",
     );
   });
   it("lets Another Me save Runtime=Pi when its saved workspace grant is stale", async () => {
@@ -647,7 +646,7 @@ describe("Direct Agent runtime settings", () => {
 
     fireEvent.click(
       await screen.findByRole("button", {
-        name: "Switch model (current: gpt-5.6-terra)",
+        name: "GPT-5.6 Terra · Thinking: Medium",
       }),
     );
     expect(
@@ -667,7 +666,7 @@ describe("Direct Agent runtime settings", () => {
     await waitFor(() =>
       expect(
         screen.getByRole("combobox", { name: "Agent model" }),
-      ).toHaveTextContent("qwen3.8-flash-next-nvfp4-nvfp4-qad"),
+      ).toHaveTextContent("Qwen 3.8 Flash Next NVFP4 NVFP4 Qad"),
     );
 
     const save = screen.getByRole("button", { name: "Save Runtime" });
@@ -698,34 +697,32 @@ describe("Direct Agent runtime settings", () => {
 
   it.each([
     {
-      expectedButtonName: "Switch model (current: Neon)",
-      expectedEffort: "Extra high",
+      expectedButtonName: "Neon · Thinking: Extra",
+      expectedEffort: "Extra",
       expectedLabel: "Neon",
-      expectedTitle: "Switch model (current: Neon, Extra high)",
+      expectedTitle: "Neon · Thinking: Extra",
       model: "neon",
       reasoningEffort: "xhigh" as const,
       runtimeType: "antigravity" as const,
     },
     {
-      expectedButtonName: "Switch model (current: Claude Sonnet 4.6)",
+      expectedButtonName: "Claude Sonnet 4.6",
       expectedLabel: "Claude Sonnet 4.6",
-      expectedTitle: "Switch model (current: Claude Sonnet 4.6)",
       model: "claude-sonnet-4-6",
       runtimeType: "claude" as const,
     },
     {
-      expectedButtonName: "Switch model (current: 5.4 Sol)",
+      expectedButtonName: "5.4 Sol · Thinking: Medium",
       expectedEffort: "Medium",
       expectedLabel: "5.4 Sol",
-      expectedTitle: "Switch model (current: 5.4 Sol, Medium)",
+      expectedTitle: "5.4 Sol · Thinking: Medium",
       model: "gpt-5.4",
       reasoningEffort: "medium" as const,
       runtimeType: "codex" as const,
     },
     {
-      expectedButtonName: "Switch model (current: GPT-5.4)",
+      expectedButtonName: "GPT-5.4",
       expectedLabel: "GPT-5.4",
-      expectedTitle: "Switch model (current: GPT-5.4)",
       model: "localmodels-byok/gpt-5.4",
       runtimeType: "pi" as const,
     },
@@ -874,7 +871,11 @@ describe("Direct Agent runtime settings", () => {
       const trigger = await screen.findByRole("button", {
         name: expectedButtonName,
       });
-      expect(trigger).toHaveAttribute("title", expectedTitle);
+      if (expectedTitle) {
+        expect(trigger).toHaveAttribute("title", expectedTitle);
+      } else {
+        expect(trigger).not.toHaveAttribute("title");
+      }
       expect(within(trigger).getByText(expectedLabel)).toHaveClass(
         "agent-model-switch-trigger-label",
       );
@@ -883,9 +884,7 @@ describe("Direct Agent runtime settings", () => {
         trigger.querySelector(".agent-model-switch-trigger-engine"),
       ).toBeNull();
       if (expectedEffort) {
-        expect(within(trigger).getByText(expectedEffort)).toHaveClass(
-          "agent-model-switch-trigger-effort",
-        );
+        expect(trigger).not.toHaveTextContent(expectedEffort);
       }
     },
   );
@@ -1000,28 +999,28 @@ describe("Direct Agent runtime settings", () => {
     );
 
     const trigger = await screen.findByRole("button", {
-      name: "Switch model (current: Inkling 2 Mini)",
+      name: "Inkling 2 Mini · PolyStrata · Thinking: Medium",
     });
-    expect(trigger).toHaveTextContent("Inkling 2 Mini · PolyStrata Medium");
+    expect(trigger).toHaveTextContent("Inkling 2 Mini · PolyStrata");
+    expect(trigger).not.toHaveTextContent("Medium");
     expect(trigger).toHaveAttribute(
       "title",
-      "Inkling 2 Mini · High-fidelity compact · UD-Q4_K_XL · PolyStrata · 128K · Loaded",
+      "Inkling 2 Mini · High-fidelity compact · UD-Q4_K_XL · PolyStrata · 128K · Loaded · Thinking: Medium",
     );
   });
 
   it("localizes the trigger accessible name and tooltip in zh-CN", async () => {
     await setLanguage("zh-CN");
     const { unmount } = renderSwitch({});
-    const expectedLabel = zhCN.composer.switchModelCurrent.replace(
-      "{model}",
-      "5.4 Sol",
-    );
-    const expectedTitle = zhCN.composer.switchModelCurrentWithEffort
-      .replace("{model}", "5.4 Sol")
-      .replace("{effort}", zhCN.composer.effortMedium);
-    const trigger = await screen.findByRole("button", { name: expectedLabel });
-    expect(trigger).toHaveAttribute("title", expectedTitle);
-    expect(screen.queryByRole("button", { name: /Switch model/i })).toBeNull();
+    const expectedSummary = `5.4 Sol · ${zhCN.agentRuntime.thinkingTooltip.replace(
+      "{effort}",
+      zhCN.composer.effortMedium,
+    )}`;
+    const trigger = await screen.findByRole("button", {
+      name: expectedSummary,
+    });
+    expect(trigger).toHaveAttribute("title", expectedSummary);
+    expect(screen.queryByRole("button", { name: /Thinking:/i })).toBeNull();
     unmount();
 
     const withoutEffort: TeamHubTenantAgent = {
@@ -1033,9 +1032,9 @@ describe("Direct Agent runtime settings", () => {
     };
     renderSwitch({ registration: withoutEffort });
     const plainTrigger = await screen.findByRole("button", {
-      name: expectedLabel,
+      name: "5.4 Sol",
     });
-    expect(plainTrigger).toHaveAttribute("title", expectedLabel);
+    expect(plainTrigger).not.toHaveAttribute("title");
   });
 
   it("keeps non-Pi and BYOK Agents on their real labels when local-models cache holds uninstalled absent models", async () => {
@@ -1122,14 +1121,12 @@ describe("Direct Agent runtime settings", () => {
     );
 
     const nonPiTrigger = await screen.findByRole("button", {
-      name: "Switch model (current: 5.4 Sol)",
+      name: "5.4 Sol · Thinking: Extra",
     });
-    expect(nonPiTrigger).toHaveTextContent("5.4 Sol Extra high");
+    expect(nonPiTrigger).toHaveTextContent("5.4 Sol");
+    expect(nonPiTrigger).not.toHaveTextContent("Extra");
     expect(nonPiTrigger).not.toHaveTextContent("Ornith 1.5 9B");
-    expect(nonPiTrigger).toHaveAttribute(
-      "title",
-      "Switch model (current: 5.4 Sol, Extra high)",
-    );
+    expect(nonPiTrigger).toHaveAttribute("title", "5.4 Sol · Thinking: Extra");
 
     // Opening the runtime dialog for a non-Pi Agent with an empty model must
     // also ignore absent local-models cache rows.
@@ -1186,14 +1183,25 @@ describe("Direct Agent runtime settings", () => {
       </MemoryRouter>,
     );
     const byokTrigger = await screen.findByRole("button", {
-      name: "Switch model (current: Qwen4 35B)",
+      name: "Qwen4 35B · Thinking: Medium",
     });
-    expect(byokTrigger).toHaveTextContent("Qwen4 35B Medium");
+    expect(byokTrigger).toHaveTextContent("Qwen4 35B");
+    expect(byokTrigger).not.toHaveTextContent("Medium");
     expect(byokTrigger).not.toHaveTextContent("Ornith 1.5 9B");
     expect(byokTrigger).toHaveAttribute(
       "title",
-      "Switch model (current: Qwen4 35B, Medium)",
+      "Qwen4 35B · Thinking: Medium",
     );
+    // Repeated hover/focus on a BYOK Pi Agent must not spam local-models fetches.
+    const localModelsFetch = vi.fn(() => macView());
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models",
+      localModelsFetch,
+    );
+    fireEvent.pointerEnter(byokTrigger);
+    fireEvent.focus(byokTrigger);
+    expect(localModelsFetch).not.toHaveBeenCalled();
   });
 });
 
