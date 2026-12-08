@@ -2,6 +2,7 @@ package corebridge
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,12 +20,19 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/pushbridge"
+	"github.com/oldwinter/linger/mobile/internal/qrscan"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/updater"
 	"github.com/oldwinter/linger/mobile/internal/voice"
 )
 
-const defaultDispatchTimeout = 30 * time.Second
+const (
+	defaultDispatchTimeout = 30 * time.Second
+	maxQRDecodeGrayDim     = 4096
+	maxQRDecodeGrayBytes   = 12 * 1024 * 1024
+	maxQRDecodeImageBytes  = 16 * 1024 * 1024
+	maxQRDecodedTextBytes  = 4096
+)
 
 // Runtime owns one isolated AppStore and host-adapter lifecycle inside the process.
 type Runtime struct {
@@ -459,6 +467,71 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 	case "discovery.stop":
 		r.store.StopDiscovery()
 		return map[string]any{"stopped": true}, "", nil
+
+	// --- Offline QR decoding (CameraX Y-plane / PNG / JPEG, zero GMS) ---
+	case "qr.decodeGray":
+		var p struct {
+			Width      int    `json:"width"`
+			Height     int    `json:"height"`
+			LumaBase64 string `json:"luma_base64"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if p.Width <= 0 || p.Height <= 0 {
+			return nil, "INVALID_PAYLOAD", errors.New("corebridge: qr.decodeGray requires positive width and height")
+		}
+		if p.Width > maxQRDecodeGrayDim || p.Height > maxQRDecodeGrayDim {
+			return nil, "FRAME_TOO_LARGE", qrscan.ErrFrameTooLarge
+		}
+		needed := int64(p.Width) * int64(p.Height)
+		if needed > maxQRDecodeGrayBytes {
+			return nil, "FRAME_TOO_LARGE", qrscan.ErrFrameTooLarge
+		}
+		luma, code, err := decodeBoundedBase64(p.LumaBase64, maxQRDecodeGrayBytes)
+		if err != nil {
+			return nil, code, err
+		}
+		if int64(len(luma)) < needed {
+			return nil, "INVALID_PAYLOAD", qrscan.ErrEmptyFrame
+		}
+		text, err := qrscan.DecodeGray(p.Width, p.Height, luma[:int(needed)])
+		if errors.Is(err, qrscan.ErrNoQRCode) {
+			return QRDecodeResultDTO{Found: false}, "", nil
+		}
+		if err != nil {
+			if errors.Is(err, qrscan.ErrFrameTooLarge) {
+				return nil, "FRAME_TOO_LARGE", err
+			}
+			return nil, "INVALID_PAYLOAD", err
+		}
+		return classifyQRPayload(text), "", nil
+
+	case "qr.decodeImage":
+		var p struct {
+			ImageBase64 string `json:"image_base64"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		raw, code, err := decodeBoundedBase64(p.ImageBase64, maxQRDecodeImageBytes)
+		if err != nil {
+			return nil, code, err
+		}
+		if len(raw) == 0 {
+			return nil, "INVALID_PAYLOAD", qrscan.ErrEmptyFrame
+		}
+		text, err := qrscan.DecodeBytes(raw)
+		if errors.Is(err, qrscan.ErrNoQRCode) {
+			return QRDecodeResultDTO{Found: false}, "", nil
+		}
+		if err != nil {
+			if errors.Is(err, qrscan.ErrFrameTooLarge) {
+				return nil, "FRAME_TOO_LARGE", err
+			}
+			return nil, "INVALID_IMAGE", err
+		}
+		return classifyQRPayload(text), "", nil
 
 	// --- Pairing & Auth ---
 	case "pair.withUri":
@@ -1692,4 +1765,103 @@ func nonNilSlice[T any](in []T) []T {
 		return []T{}
 	}
 	return in
+}
+
+func decodeBoundedBase64(encoded string, maxBytes int) ([]byte, string, error) {
+	trimmed := strings.TrimSpace(encoded)
+	if trimmed == "" {
+		return nil, "INVALID_PAYLOAD", qrscan.ErrEmptyFrame
+	}
+	// Strip line breaks allowed by MIME/Android Base64.DEFAULT callers before bounds check.
+	if strings.ContainsAny(trimmed, "\r\n") {
+		trimmed = strings.NewReplacer("\r", "", "\n", "").Replace(trimmed)
+	}
+	if maxBytes > 0 {
+		// Each 4 base64 chars produce at most 3 decoded bytes. Allow 2 trailing padding bytes.
+		if (len(trimmed)/4)*3-2 > maxBytes {
+			return nil, "FRAME_TOO_LARGE", qrscan.ErrFrameTooLarge
+		}
+	}
+	raw, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", fmt.Errorf("corebridge: invalid base64 payload: %w", err)
+	}
+	if maxBytes > 0 && len(raw) > maxBytes {
+		return nil, "FRAME_TOO_LARGE", qrscan.ErrFrameTooLarge
+	}
+	return raw, "", nil
+}
+
+func containsControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyQRPayload(raw string) QRDecodeResultDTO {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return QRDecodeResultDTO{Found: false}
+	}
+	if len(trimmed) > maxQRDecodedTextBytes {
+		return QRDecodeResultDTO{
+			Found:        true,
+			IsPairingURI: false,
+			Error:        "QR payload exceeds maximum length",
+		}
+	}
+	if containsControlChar(trimmed) {
+		return QRDecodeResultDTO{
+			Found:        true,
+			IsPairingURI: false,
+			Error:        "QR payload contains invalid control characters",
+		}
+	}
+	if discovery.IsRelayPairingURI(trimmed) {
+		rp, err := discovery.ParseRelayPairingURI(trimmed)
+		if err == nil {
+			return QRDecodeResultDTO{
+				Found:        true,
+				Text:         trimmed,
+				IsPairingURI: true,
+				Mode:         "relay",
+				Kind:         string(deeplink.KindPair),
+				HostName:     rp.Name,
+			}
+		}
+		return QRDecodeResultDTO{
+			Found:        true,
+			Text:         trimmed,
+			IsPairingURI: false,
+			Error:        err.Error(),
+		}
+	}
+	if cp, err := discovery.ParsePairingURI(trimmed); err == nil {
+		return QRDecodeResultDTO{
+			Found:        true,
+			Text:         trimmed,
+			IsPairingURI: true,
+			Mode:         "companion",
+			Kind:         string(deeplink.KindPair),
+			HostName:     cp.Name,
+		}
+	} else {
+		if link, dErr := deeplink.Parse(trimmed); dErr == nil && link.Kind != deeplink.KindPair {
+			return QRDecodeResultDTO{
+				Found:        true,
+				Text:         trimmed,
+				IsPairingURI: false,
+				Kind:         string(link.Kind),
+			}
+		}
+		return QRDecodeResultDTO{
+			Found:        true,
+			Text:         trimmed,
+			IsPairingURI: false,
+			Error:        err.Error(),
+		}
+	}
 }

@@ -1,3 +1,5 @@
+//go:build !corebridge
+
 // Package qrscan provides live mobile camera QR code scanning, OS camera
 // permission handling, pure-Go QR frame decoding, and lifecycle-safe state
 // management for LingerX Desktop pairing.

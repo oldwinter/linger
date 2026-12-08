@@ -47,15 +47,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"unsafe"
 
 	"github.com/oldwinter/linger/mobile/corebridge"
 )
 
+// maxCABIInputBytes caps C-to-Go buffer copies well below math.MaxInt32 to prevent
+// C.int truncation panics and unbounded mobile heap allocations.
+const maxCABIInputBytes = 64 << 20
+
 var (
-	runtimeMu sync.RWMutex
-	activeRT  *corebridge.Runtime
+	errPayloadTooLarge = errors.New("liblingercore: payload exceeds maximum allowed size")
+
+	// lifecycleMu serializes linger_start and linger_stop so concurrent swaps
+	// cannot double-stop or leak an initialized Runtime.
+	lifecycleMu sync.Mutex
+	runtimeMu   sync.RWMutex
+	activeRT    *corebridge.Runtime
 )
 
 type cHostBridge struct {
@@ -90,6 +100,9 @@ func (h cHostBridge) CallHost(reqJSON []byte) ([]byte, error) {
 		return nil, nil
 	}
 	defer C.free(unsafe.Pointer(resp.ptr))
+	if resp.len > C.size_t(maxCABIInputBytes) || resp.len > C.size_t(math.MaxInt32) {
+		return nil, errPayloadTooLarge
+	}
 	return C.GoBytes(unsafe.Pointer(resp.ptr), C.int(resp.len)), nil
 }
 
@@ -104,11 +117,14 @@ func bytesToBuf(b []byte) C.LingerBuf {
 	}
 }
 
-func cInputToBytes(ptr *C.char, length C.size_t) []byte {
+func cInputToBytes(ptr *C.char, length C.size_t) ([]byte, error) {
 	if ptr == nil || length == 0 {
-		return nil
+		return nil, nil
 	}
-	return C.GoBytes(unsafe.Pointer(ptr), C.int(length))
+	if length > C.size_t(maxCABIInputBytes) || length > C.size_t(math.MaxInt32) {
+		return nil, errPayloadTooLarge
+	}
+	return C.GoBytes(unsafe.Pointer(ptr), C.int(length)), nil
 }
 
 func marshalErrorEnvelope(code, message string) []byte {
@@ -148,6 +164,14 @@ func linger_start(
 		}
 	}()
 
+	cfgBytes, err := cInputToBytes(cfg, cfgLen)
+	if err != nil {
+		if errOut != nil {
+			*errOut = bytesToBuf(marshalErrorEnvelope("PAYLOAD_TOO_LARGE", err.Error()))
+		}
+		return -1
+	}
+
 	var host corebridge.HostBridge
 	if onEvent != nil || callHost != nil {
 		host = cHostBridge{
@@ -157,7 +181,10 @@ func linger_start(
 		}
 	}
 
-	rt, err := corebridge.Start(cInputToBytes(cfg, cfgLen), host)
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
+
+	rt, err := corebridge.Start(cfgBytes, host)
 	if err != nil {
 		if errOut != nil {
 			*errOut = bytesToBuf(marshalErrorEnvelope("START_FAILED", err.Error()))
@@ -192,7 +219,11 @@ func linger_dispatch(action *C.char, length C.size_t) (out C.LingerBuf) {
 	if rt == nil {
 		return bytesToBuf(marshalErrorEnvelope("NOT_STARTED", "corebridge runtime is not started"))
 	}
-	resp, err := rt.Dispatch(cInputToBytes(action, length))
+	actionBytes, err := cInputToBytes(action, length)
+	if err != nil {
+		return bytesToBuf(marshalErrorEnvelope("PAYLOAD_TOO_LARGE", err.Error()))
+	}
+	resp, err := rt.Dispatch(actionBytes)
 	if len(resp) > 0 {
 		return bytesToBuf(resp)
 	}
@@ -219,7 +250,11 @@ func linger_snapshot(scope *C.char, length C.size_t) (out C.LingerBuf) {
 	if rt == nil {
 		return bytesToBuf(marshalErrorEnvelope("NOT_STARTED", "corebridge runtime is not started"))
 	}
-	resp, err := rt.Snapshot(cInputToBytes(scope, length))
+	scopeBytes, err := cInputToBytes(scope, length)
+	if err != nil {
+		return bytesToBuf(marshalErrorEnvelope("PAYLOAD_TOO_LARGE", err.Error()))
+	}
+	resp, err := rt.Snapshot(scopeBytes)
 	if len(resp) > 0 {
 		return bytesToBuf(resp)
 	}
@@ -238,6 +273,9 @@ func linger_stop() (rc C.int32_t) {
 			rc = -2
 		}
 	}()
+
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
 
 	runtimeMu.Lock()
 	rt := activeRT

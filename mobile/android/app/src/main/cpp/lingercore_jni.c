@@ -16,6 +16,7 @@
 
 #include "liblingercore.h"
 
+static pthread_mutex_t g_lifecycle_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
 static JavaVM* g_jvm = NULL;
 static jobject g_host_bridge = NULL;
@@ -92,8 +93,11 @@ static jbyteArray consume_linger_buf(JNIEnv* env, LingerBuf buf) {
     return out;
 }
 
-static char* copy_jbyte_array(JNIEnv* env, jbyteArray arr, size_t* out_len) {
+static char* copy_jbyte_array(JNIEnv* env, jbyteArray arr, size_t* out_len, int* out_failed) {
     *out_len = 0;
+    if (out_failed != NULL) {
+        *out_failed = 0;
+    }
     if (env == NULL || arr == NULL) {
         return NULL;
     }
@@ -104,12 +108,18 @@ static char* copy_jbyte_array(JNIEnv* env, jbyteArray arr, size_t* out_len) {
     size_t len = (size_t)jlen;
     char* copy = (char*)malloc(len);
     if (copy == NULL) {
+        if (out_failed != NULL) {
+            *out_failed = 1;
+        }
         return NULL;
     }
     (*env)->GetByteArrayRegion(env, arr, 0, jlen, (jbyte*)copy);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
         free(copy);
+        if (out_failed != NULL) {
+            *out_failed = 1;
+        }
         return NULL;
     }
     *out_len = len;
@@ -203,13 +213,17 @@ static LingerBuf c_call_host(void* ctx, const char* req, size_t len) {
 
             if (resp_arr != NULL) {
                 size_t resp_len = 0;
-                char* resp_copy = copy_jbyte_array(env, resp_arr, &resp_len);
+                int copy_failed = 0;
+                char* resp_copy = copy_jbyte_array(env, resp_arr, &resp_len, &copy_failed);
                 (*env)->DeleteLocalRef(env, resp_arr);
-                if (resp_copy != NULL && resp_len > 0) {
+                if (!copy_failed && resp_copy != NULL && resp_len > 0) {
                     /* Freed by Go's cHostBridge.CallHost via C.free(). */
                     result.ptr = resp_copy;
                     result.len = resp_len;
                 } else {
+                    if (copy_failed) {
+                        LINGER_LOG_ERR("Failed to copy HostBridge.callHost response bytes");
+                    }
                     free(resp_copy);
                 }
             }
@@ -271,7 +285,17 @@ Java_dev_oldwinter_lingerx_core_CoreBridge_nativeStart(
     }
 
     size_t cfg_len = 0;
-    char* cfg_buf = copy_jbyte_array(env, cfg_json, &cfg_len);
+    int copy_failed = 0;
+    char* cfg_buf = copy_jbyte_array(env, cfg_json, &cfg_len, &copy_failed);
+    if (copy_failed) {
+        if (new_bridge != NULL) {
+            (*env)->DeleteGlobalRef(env, new_bridge);
+        }
+        const char* msg = "{\"v\":1,\"ok\":false,\"code\":\"JNI_OOM\",\"message\":\"Failed to copy start config bytes\"}";
+        return bytes_to_jbyte_array(env, msg, strlen(msg));
+    }
+
+    pthread_mutex_lock(&g_lifecycle_mu);
 
     pthread_mutex_lock(&g_state_mu);
     jobject prev_bridge = g_host_bridge;
@@ -300,6 +324,7 @@ Java_dev_oldwinter_lingerx_core_CoreBridge_nativeStart(
         g_on_event_mid = prev_on_event;
         g_call_host_mid = prev_call_host;
         pthread_mutex_unlock(&g_state_mu);
+        pthread_mutex_unlock(&g_lifecycle_mu);
         if (new_bridge != NULL) {
             (*env)->DeleteGlobalRef(env, new_bridge);
         }
@@ -313,6 +338,7 @@ Java_dev_oldwinter_lingerx_core_CoreBridge_nativeStart(
         return bytes_to_jbyte_array(env, fallback, strlen(fallback));
     }
 
+    pthread_mutex_unlock(&g_lifecycle_mu);
     if (prev_bridge != NULL) {
         (*env)->DeleteGlobalRef(env, prev_bridge);
     }
@@ -330,7 +356,12 @@ Java_dev_oldwinter_lingerx_core_CoreBridge_nativeDispatch(
 ) {
     (void)thiz;
     size_t len = 0;
-    char* buf = copy_jbyte_array(env, action_json, &len);
+    int copy_failed = 0;
+    char* buf = copy_jbyte_array(env, action_json, &len, &copy_failed);
+    if (copy_failed) {
+        const char* msg = "{\"v\":1,\"ok\":false,\"code\":\"JNI_OOM\",\"message\":\"Failed to copy action bytes\"}";
+        return bytes_to_jbyte_array(env, msg, strlen(msg));
+    }
     LingerBuf resp = linger_dispatch(buf, len);
     free(buf);
     return consume_linger_buf(env, resp);
@@ -344,7 +375,12 @@ Java_dev_oldwinter_lingerx_core_CoreBridge_nativeSnapshot(
 ) {
     (void)thiz;
     size_t len = 0;
-    char* buf = copy_jbyte_array(env, scope_json, &len);
+    int copy_failed = 0;
+    char* buf = copy_jbyte_array(env, scope_json, &len, &copy_failed);
+    if (copy_failed) {
+        const char* msg = "{\"v\":1,\"ok\":false,\"code\":\"JNI_OOM\",\"message\":\"Failed to copy snapshot scope bytes\"}";
+        return bytes_to_jbyte_array(env, msg, strlen(msg));
+    }
     LingerBuf resp = linger_snapshot(buf, len);
     free(buf);
     return consume_linger_buf(env, resp);
@@ -356,6 +392,7 @@ Java_dev_oldwinter_lingerx_core_CoreBridge_nativeStop(
     jobject thiz
 ) {
     (void)thiz;
+    pthread_mutex_lock(&g_lifecycle_mu);
     int32_t rc = linger_stop();
 
     pthread_mutex_lock(&g_state_mu);
@@ -364,6 +401,7 @@ Java_dev_oldwinter_lingerx_core_CoreBridge_nativeStop(
     g_on_event_mid = NULL;
     g_call_host_mid = NULL;
     pthread_mutex_unlock(&g_state_mu);
+    pthread_mutex_unlock(&g_lifecycle_mu);
 
     if (old_bridge != NULL) {
         (*env)->DeleteGlobalRef(env, old_bridge);

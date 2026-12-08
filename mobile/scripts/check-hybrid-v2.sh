@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Verify Mobile Hybrid v2 invariants:
+#   1. Zero forbidden MyGo/WebRTC/Opus/purego imports across corebridge packages
+#   2. Race-enabled Go unit tests under -tags corebridge
+#   3. Host C ABI shared library smoke build (./cmd/liblingercore)
+#   4. Android EN vs zh-rCN strings.xml key/format parity & ASCII-clean base strings
+#   5. Canonical 24 agent avatars present under mobile/android/app/src/main/res/drawable-nodpi/
+#
+# Optional standalone modes:
+#   --verify-elf <path.so>   Verify ELF64 PT_LOAD p_align >= 16384 (16 KB Android page alignment)
+#   --verify-apk <path.apk>  Verify uncompressed liblingercore*.so + 16 KB ELF alignment inside APK
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MOBILE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${MOBILE_DIR}/.." && pwd)"
+
+verify_elf_16k() {
+  local so_path="$1"
+  python3 - "$so_path" <<'PY'
+import struct, sys
+
+path = sys.argv[1]
+with open(path, "rb") as f:
+    ehdr = f.read(64)
+if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF":
+    sys.exit(f"ERROR: {path} is not a valid ELF file")
+ei_class = ehdr[4]
+ei_data = ehdr[5]
+if ei_class != 2:
+    sys.exit(f"ERROR: {path} is not ELF64 (class={ei_class})")
+endian = "<" if ei_data == 1 else ">"
+e_phoff, = struct.unpack_from(endian + "Q", ehdr, 32)
+e_phentsize, e_phnum = struct.unpack_from(endian + "HH", ehdr, 54)
+if e_phnum == 0 or e_phentsize < 56:
+    sys.exit(f"ERROR: {path} has invalid program headers (phnum={e_phnum}, phentsize={e_phentsize})")
+
+pt_load_count = 0
+min_align = None
+with open(path, "rb") as f:
+    for i in range(e_phnum):
+        f.seek(e_phoff + i * e_phentsize)
+        ph = f.read(56)
+        p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack(
+            endian + "IIQQQQQQ", ph
+        )
+        if p_type == 1:  # PT_LOAD
+            pt_load_count += 1
+            if min_align is None or p_align < min_align:
+                min_align = p_align
+            if p_align < 16384 or (p_align % 16384) != 0:
+                sys.exit(
+                    f"ERROR: {path} PT_LOAD[{i}] p_align={p_align} ({hex(p_align)}) < 16384 (16 KB)"
+                )
+if pt_load_count == 0:
+    sys.exit(f"ERROR: {path} has zero PT_LOAD segments")
+print(f"OK: {path} ({pt_load_count} PT_LOAD segments, min p_align={min_align} bytes)")
+PY
+}
+
+verify_apk_native_libs() {
+  local apk_path="$1"
+  local abi="${2:-arm64-v8a}"
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "${tmp_dir}"' RETURN
+
+  python3 - "$apk_path" "$abi" "$tmp_dir" <<'PY'
+import os, sys, zipfile
+
+apk_path, abi, tmp_dir = sys.argv[1:4]
+required = [
+    f"lib/{abi}/liblingercore.so",
+    f"lib/{abi}/liblingercore_jni.so",
+]
+with zipfile.ZipFile(apk_path, "r") as zf:
+    names = set(zf.namelist())
+    for entry in required:
+        if entry not in names:
+            sys.exit(f"ERROR: Missing required native library in APK: {entry}")
+        info = zf.getinfo(entry)
+        if info.compress_type != zipfile.ZIP_STORED:
+            sys.exit(
+                f"ERROR: {entry} must be stored uncompressed (ZIP_STORED) for 16 KB Android page alignment, got compress_type={info.compress_type}"
+            )
+        if info.file_size == 0:
+            sys.exit(f"ERROR: {entry} is empty")
+        dst = os.path.join(tmp_dir, os.path.basename(entry))
+        with zf.open(info, "r") as src, open(dst, "wb") as out:
+            out.write(src.read())
+        print(f"OK: APK contains uncompressed {entry} ({info.file_size} bytes)")
+PY
+
+  verify_elf_16k "${tmp_dir}/liblingercore.so"
+  verify_elf_16k "${tmp_dir}/liblingercore_jni.so"
+}
+
+if [[ "${1:-}" == "--verify-elf" ]]; then
+  if [[ $# -ne 2 ]]; then
+    echo "Usage: $0 --verify-elf <path.so>" >&2
+    exit 2
+  fi
+  verify_elf_16k "$2"
+  exit 0
+fi
+
+if [[ "${1:-}" == "--verify-apk" ]]; then
+  if [[ $# -lt 2 || $# -gt 3 ]]; then
+    echo "Usage: $0 --verify-apk <path.apk> [abi]" >&2
+    exit 2
+  fi
+  verify_apk_native_libs "$2" "${3:-arm64-v8a}"
+  exit 0
+fi
+
+echo "==> [1/5] Checking -tags corebridge dependency isolation..."
+python3 - "${MOBILE_DIR}" <<'PY'
+import subprocess, sys
+
+mobile_dir = sys.argv[1]
+packages = [
+    "./corebridge",
+    "./cmd/liblingercore",
+    "./internal/api",
+    "./internal/cache",
+    "./internal/config",
+    "./internal/deeplink",
+    "./internal/discovery",
+    "./internal/edgemodel",
+    "./internal/i18n",
+    "./internal/pushbridge",
+    "./internal/qrscan",
+    "./internal/realtime",
+    "./internal/relaytransport",
+    "./internal/state",
+    "./internal/updater",
+    "./internal/voice",
+]
+forbidden = (
+    "github.com/egoist/mygo",
+    "livekit/server-sdk-go",
+    "pion/webrtc",
+    "ebitengine/purego",
+    "opus",
+)
+
+failed = False
+for pkg in packages:
+    res = subprocess.run(
+        ["go", "list", "-tags", "corebridge", "-f", '{{join .Deps "\\n"}}', pkg],
+        cwd=mobile_dir,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        print(f"ERROR: go list failed for {pkg}:\n{res.stderr}", file=sys.stderr)
+        failed = True
+        continue
+    leaks = [d for d in res.stdout.splitlines() if any(f in d for f in forbidden)]
+    if leaks:
+        print(f"ERROR: {pkg} leaks forbidden deps under -tags corebridge: {leaks[:8]}", file=sys.stderr)
+        failed = True
+if failed:
+    sys.exit(1)
+print(f"OK: {len(packages)} corebridge packages have zero forbidden imports")
+PY
+
+echo "==> [2/5] Running -tags corebridge Go vet & race tests..."
+(
+  cd "${MOBILE_DIR}"
+  go vet -tags corebridge ./corebridge/... ./cmd/liblingercore/... ./internal/qrscan/...
+  go test -race -count=1 -tags corebridge \
+    ./internal/i18n/... \
+    ./internal/config/... \
+    ./internal/cache/... \
+    ./internal/deeplink/... \
+    ./internal/discovery/... \
+    ./internal/pushbridge/... \
+    ./internal/qrscan/... \
+    ./internal/relaytransport/... \
+    ./internal/updater/... \
+    ./internal/state/... \
+    ./corebridge/...
+)
+
+echo "==> [3/5] Smoke-building host C ABI shared library (./cmd/liblingercore)..."
+SMOKE_DIR="$(mktemp -d)"
+trap 'rm -rf "${SMOKE_DIR}"' EXIT
+case "$(uname -s)" in
+  Darwin) SMOKE_LIB="${SMOKE_DIR}/liblingercore.dylib" ;;
+  *) SMOKE_LIB="${SMOKE_DIR}/liblingercore.so" ;;
+esac
+(
+  cd "${MOBILE_DIR}"
+  CGO_ENABLED=1 go build -tags corebridge -buildmode=c-shared -o "${SMOKE_LIB}" ./cmd/liblingercore
+)
+if [[ ! -s "${SMOKE_LIB}" || ! -s "${SMOKE_DIR}/liblingercore.h" ]]; then
+  echo "ERROR: Missing C ABI smoke build output or generated header" >&2
+  exit 1
+fi
+echo "OK: Built ${SMOKE_LIB} ($(wc -c < "${SMOKE_LIB}" | tr -d ' ') bytes) + liblingercore.h"
+
+echo "==> [4/5] Checking Android strings.xml EN vs zh-rCN parity..."
+python3 - "${MOBILE_DIR}/android/app/src/main/res" <<'PY'
+import os, re, sys
+import xml.etree.ElementTree as ET
+
+res_dir = sys.argv[1]
+en_path = os.path.join(res_dir, "values", "strings.xml")
+zh_path = os.path.join(res_dir, "values-zh-rCN", "strings.xml")
+
+raw_en = open(en_path, "r", encoding="utf-8").read()
+cjk_re = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+if cjk_re.search(raw_en):
+    sys.exit("ERROR: values/strings.xml contains raw CJK characters (use XML entities for autonyms)")
+
+def load_strings(path):
+    tree = ET.parse(path)
+    out = {}
+    for el in tree.getroot().findall("string"):
+        name = el.attrib["name"]
+        if name in out:
+            sys.exit(f"ERROR: duplicate string key {name!r} in {path}")
+        out[name] = "".join(el.itertext())
+    return out
+
+en = load_strings(en_path)
+zh = load_strings(zh_path)
+missing_zh = sorted(set(en) - set(zh))
+extra_zh = sorted(set(zh) - set(en))
+if missing_zh or extra_zh:
+    sys.exit(f"ERROR: strings.xml key drift: missing_in_zh={missing_zh}, extra_in_zh={extra_zh}")
+
+fmt_re = re.compile(r"%(?:\d+\$)?[-#+ 0,(]*\d*(?:\.\d+)?[a-zA-Z%]")
+for key in sorted(en):
+    fe = sorted(m for m in fmt_re.findall(en[key]) if m != "%%")
+    fz = sorted(m for m in fmt_re.findall(zh[key]) if m != "%%")
+    if fe != fz:
+        sys.exit(f"ERROR: format placeholder mismatch for {key!r}: EN={fe} vs ZH={fz}")
+    if not en[key].strip() or not zh[key].strip():
+        sys.exit(f"ERROR: empty translation value for {key!r}")
+
+print(f"OK: {len(en)} Android strings verified in strict 1:1 EN/zh-rCN parity")
+PY
+
+echo "==> [5/5] Checking canonical 24 Android agent avatar assets..."
+python3 - "${REPO_ROOT}" <<'PY'
+import os, sys
+
+repo_root = sys.argv[1]
+dst_dir = os.path.join(repo_root, "mobile/android/app/src/main/res/drawable-nodpi")
+src_dir = os.path.join(repo_root, "apps/web/public/agent-avatars")
+canonical = [
+    "panther", "pelican", "chameleon", "dandelion", "hermit_crab", "polar_bear",
+    "giraffe", "fox", "stingray", "kiwi", "lavender", "moose",
+    "axolotl", "crane", "narwhal", "cotton_boll", "octopus", "pitcher_plant",
+    "zebra", "whale", "broccoli", "meerkat", "starfish", "frog",
+]
+for name in canonical:
+    dst = os.path.join(dst_dir, f"avatar_{name}.webp")
+    if not os.path.isfile(dst) or os.path.getsize(dst) == 0:
+        sys.exit(f"ERROR: Missing or empty Android avatar asset: {dst}")
+    src = os.path.join(src_dir, f"{name}.webp")
+    if os.path.isfile(src) and os.path.getsize(src) != os.path.getsize(dst):
+        sys.exit(f"ERROR: Avatar asset drift for {name}: web={os.path.getsize(src)}B vs android={os.path.getsize(dst)}B")
+print(f"OK: {len(canonical)} canonical agent avatar assets verified")
+PY
+
+echo "All Mobile Hybrid v2 checks passed."

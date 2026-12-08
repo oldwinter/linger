@@ -306,3 +306,14 @@ type VoicePreparedSessionDTO struct {
 	DataTopic       string    `json:"data_topic"`
 	Demo            bool      `json:"demo,omitempty"`
 }
+
+// QRDecodeResultDTO is returned by qr.decodeGray and qr.decodeImage.
+type QRDecodeResultDTO struct {
+	Found        bool   `json:"found"`
+	Text         string `json:"text,omitempty"`
+	IsPairingURI bool   `json:"is_pairing_uri"`
+	Mode         string `json:"mode,omitempty"` // "companion" | "relay" when IsPairingURI is true
+	Kind         string `json:"kind,omitempty"` // validated deeplink kind when recognized
+	HostName     string `json:"host_name,omitempty"`
+	Error        string `json:"error,omitempty"` // validation detail when a non-pairing QR is decoded
+}

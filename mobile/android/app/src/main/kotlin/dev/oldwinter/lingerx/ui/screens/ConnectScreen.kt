@@ -4,8 +4,13 @@ import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.SystemClock
+import android.util.Size as AndroidSize
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview as CameraXPreview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.LinearEasing
@@ -45,9 +50,12 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,6 +86,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.DiscoveredHostDto
 import dev.oldwinter.lingerx.core.LingerAppViewModel
+import dev.oldwinter.lingerx.core.QrDecodeResultDto
+import dev.oldwinter.lingerx.core.QrFrameSampler
+import dev.oldwinter.lingerx.core.QrScanCooldown
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
@@ -86,6 +97,16 @@ import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
+import kotlinx.coroutines.delay
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+private enum class QrScanNotice {
+    NONE,
+    DETECTED,
+    UNRECOGNIZED,
+}
 
 private enum class ConnectSheetMode {
     NONE,
@@ -119,6 +140,7 @@ fun ConnectScreen(
     onSelectLanguage: (String) -> Unit,
     onEnterDemo: () -> Unit,
     onRequestCameraPermission: () -> Unit = {},
+    onDecodeQrFrame: ((width: Int, height: Int, luma: ByteArray) -> QrDecodeResultDto?)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
@@ -127,6 +149,15 @@ fun ConnectScreen(
     var flashOn by remember { mutableStateOf(false) }
     var activeSheet by remember { mutableStateOf(ConnectSheetMode.NONE) }
     var selectedPinHost by remember { mutableStateOf(discovered.firstOrNull()) }
+    var scanNotice by remember { mutableStateOf(QrScanNotice.NONE) }
+    var scanNoticeSeq by remember { mutableStateOf(0) }
+
+    LaunchedEffect(scanNoticeSeq) {
+        if (scanNotice != QrScanNotice.NONE) {
+            delay(2_400L)
+            scanNotice = QrScanNotice.NONE
+        }
+    }
 
     val primaryHost = discovered.firstOrNull()
     val isCameraGranted = remember(context, cameraPermissionGranted) {
@@ -154,6 +185,20 @@ fun ConnectScreen(
             OptionalCameraPreview(
                 flashEnabled = flashOn,
                 cameraGranted = isCameraGranted,
+                scanningEnabled = !busy && activeSheet == ConnectSheetMode.NONE && onDecodeQrFrame != null,
+                onDecodeQrFrame = onDecodeQrFrame,
+                onQrResult = { decoded ->
+                    if (decoded.isPairingUri && decoded.text.isNotBlank()) {
+                        haptics?.confirm()
+                        scanNotice = QrScanNotice.DETECTED
+                        scanNoticeSeq += 1
+                        onPairWithUri(decoded.text, false)
+                    } else if (decoded.found) {
+                        haptics?.tick()
+                        scanNotice = QrScanNotice.UNRECOGNIZED
+                        scanNoticeSeq += 1
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
             )
 
@@ -255,10 +300,11 @@ fun ConnectScreen(
                         ) {
                             Text(
                                 text = stringResource(
-                                    if (isCameraGranted) {
-                                        R.string.connect_camera_active_hint
-                                    } else {
-                                        R.string.connect_camera_tap_prompt
+                                    when {
+                                        !isCameraGranted -> R.string.connect_camera_tap_prompt
+                                        scanNotice == QrScanNotice.DETECTED -> R.string.connect_qr_detected
+                                        scanNotice == QrScanNotice.UNRECOGNIZED -> R.string.connect_qr_unrecognized
+                                        else -> R.string.connect_camera_active_hint
                                     },
                                 ),
                                 style = TownTheme.typography.meta.copy(
@@ -738,13 +784,17 @@ private fun QrViewfinderReticle(
 }
 
 /**
- * Optional CameraX PreviewView that activates only when CAMERA permission is granted
- * and degrades silently to the calm dark studio canvas on emulators / previews.
+ * Optional CameraX PreviewView + offline ImageAnalysis QR scanner that activates
+ * only when CAMERA permission is granted and degrades silently to the calm dark
+ * studio canvas on emulators / previews without GMS dependencies.
  */
 @Composable
 private fun OptionalCameraPreview(
     flashEnabled: Boolean,
     cameraGranted: Boolean,
+    scanningEnabled: Boolean,
+    onDecodeQrFrame: ((width: Int, height: Int, luma: ByteArray) -> QrDecodeResultDto?)?,
+    onQrResult: (QrDecodeResultDto) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     if (!cameraGranted) return
@@ -752,6 +802,21 @@ private fun OptionalCameraPreview(
     val lifecycleOwner = LocalLifecycleOwner.current
     var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var activeCamera by remember { mutableStateOf<androidx.camera.core.Camera?>(null) }
+    val disposed = remember { AtomicBoolean(false) }
+    val scanningRef = remember { AtomicBoolean(scanningEnabled) }
+    val decodeRef = remember { AtomicReference(onDecodeQrFrame) }
+    val latestOnQrResult by rememberUpdatedState(onQrResult)
+    val cooldown = remember { QrScanCooldown() }
+    val analysisExecutor = remember {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "linger-qr-analyzer").apply { isDaemon = true }
+        }
+    }
+
+    SideEffect {
+        scanningRef.set(scanningEnabled)
+        decodeRef.set(onDecodeQrFrame)
+    }
 
     DisposableEffect(flashEnabled, activeCamera) {
         runCatching { activeCamera?.cameraControl?.enableTorch(flashEnabled) }
@@ -759,34 +824,92 @@ private fun OptionalCameraPreview(
     }
 
     DisposableEffect(Unit) {
+        disposed.set(false)
         onDispose {
+            disposed.set(true)
+            scanningRef.set(false)
             runCatching { cameraProvider?.unbindAll() }
+            analysisExecutor.shutdown()
         }
     }
 
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
+            val mainExecutor = ContextCompat.getMainExecutor(ctx)
             PreviewView(ctx).apply {
                 scaleType = PreviewView.ScaleType.FILL_CENTER
                 val future = ProcessCameraProvider.getInstance(ctx)
                 future.addListener(
                     {
+                        if (disposed.get()) return@addListener
                         runCatching {
                             val provider = future.get()
+                            if (disposed.get()) return@addListener
                             cameraProvider = provider
+                            val selector = when {
+                                runCatching { provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) }.getOrDefault(true) ->
+                                    CameraSelector.DEFAULT_BACK_CAMERA
+                                runCatching { provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrDefault(false) ->
+                                    CameraSelector.DEFAULT_FRONT_CAMERA
+                                else -> return@addListener
+                            }
                             val preview = CameraXPreview.Builder().build().also {
                                 it.surfaceProvider = surfaceProvider
+                            }
+                            val resolutionSelector = ResolutionSelector.Builder()
+                                .setResolutionStrategy(
+                                    ResolutionStrategy(
+                                        AndroidSize(QrFrameSampler.DEFAULT_MAX_DIMENSION, 720),
+                                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                                    ),
+                                )
+                                .build()
+                            val analysis = ImageAnalysis.Builder()
+                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                                .setResolutionSelector(resolutionSelector)
+                                .build()
+                            analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                                try {
+                                    if (disposed.get() || !scanningRef.get()) return@setAnalyzer
+                                    val decoder = decodeRef.get() ?: return@setAnalyzer
+                                    val nowMs = SystemClock.elapsedRealtime()
+                                    if (!cooldown.tryAcquireFrameSlot(nowMs)) return@setAnalyzer
+                                    val plane = imageProxy.planes.firstOrNull() ?: return@setAnalyzer
+                                    val sampled = QrFrameSampler.packAndDownscaleLuma(
+                                        width = imageProxy.width,
+                                        height = imageProxy.height,
+                                        rowStride = plane.rowStride,
+                                        pixelStride = plane.pixelStride,
+                                        buffer = plane.buffer,
+                                    ) ?: return@setAnalyzer
+                                    val result = decoder(sampled.width, sampled.height, sampled.luma)
+                                        ?: return@setAnalyzer
+                                    if (!result.found) return@setAnalyzer
+                                    val dedupKey = result.text.ifBlank { result.error ?: "invalid" }
+                                    if (!cooldown.shouldEmitPayload(dedupKey, SystemClock.elapsedRealtime())) {
+                                        return@setAnalyzer
+                                    }
+                                    mainExecutor.execute {
+                                        if (!disposed.get() && scanningRef.get()) {
+                                            latestOnQrResult(result)
+                                        }
+                                    }
+                                } finally {
+                                    imageProxy.close()
+                                }
                             }
                             provider.unbindAll()
                             activeCamera = provider.bindToLifecycle(
                                 lifecycleOwner,
-                                CameraSelector.DEFAULT_BACK_CAMERA,
+                                selector,
                                 preview,
+                                analysis,
                             )
                         }
                     },
-                    ContextCompat.getMainExecutor(ctx),
+                    mainExecutor,
                 )
             }
         },
