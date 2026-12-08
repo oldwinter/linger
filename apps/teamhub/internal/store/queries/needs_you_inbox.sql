@@ -70,7 +70,8 @@ WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
       'room_creation'::text,
       'computer_permission'::text,
       'search_key'::text,
-      'external_access_request'::text
+      'external_access_request'::text,
+      'cli_action_confirmation'::text
   ])
   AND (
       decision.decider_actor_id = sqlc.arg(caller_actor_id)::text
@@ -356,7 +357,8 @@ WITH decision_counts AS (
           'room_creation'::text,
           'computer_permission'::text,
           'search_key'::text,
-          'external_access_request'::text
+          'external_access_request'::text,
+          'cli_action_confirmation'::text
       ])
       AND (
           decision.decider_actor_id = sqlc.arg(caller_actor_id)::text

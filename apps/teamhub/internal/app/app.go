@@ -201,6 +201,12 @@ type App struct {
 	connectorAccountList           func(ctx context.Context, token string) ([]agentconnectedapps.ConnectedApp, error)
 	connectorBindTools             func(ctx context.Context, token string, input agentconnectedapps.BindToolsInput) ([]agentconnectedapps.AppTool, error)
 	connectorCreateDecision        func(ctx context.Context, roomID, agentID, key string, digest []byte, command typedcard.DecisionCommand) (typedcard.CreateResult, error)
+	cliActions                     *CliActionRegistry
+	cliOwnershipVerifier           func(ctx context.Context, tenantID, agentActorID, sponsorActorID, computerID string) error
+	hostOwnerAccountResolver       func(ctx context.Context) (string, error)
+	agentPlacementResolver         func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerActorID string, err error)
+	cliCreateDecision              func(ctx context.Context, roomID, agentID, key string, digest []byte, command typedcard.DecisionCommand) (typedcard.CreateResult, error)
+	cliConfirmationRoom            func(ctx context.Context, auth agentauth.Authorization) (string, error)
 	memory                         *memoryclient.Client
 	documents                      *document.Service
 	collaboration                  *collaboration.Service
@@ -581,6 +587,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 		localSessionNonces:     localidentity.NewNonceCache(),
 		benchmarkHandler:       benchmark.NewHandler(benchmark.NewService(benchmark.NewPostgresRepository(queries))),
 		localAiLab:             localailab.NewService(queries),
+		cliActions:             NewCliActionRegistry(),
 	}
 	broker.SetRoomTenantLookup(application.roomTenants.Lookup)
 	return application

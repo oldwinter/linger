@@ -48,6 +48,7 @@ const (
 	DecisionKindComputerPermission    = "computer_permission"
 	DecisionKindSearchKey             = "search_key"
 	DecisionKindExternalAccessRequest = "external_access_request"
+	DecisionKindCliActionConfirmation = "cli_action_confirmation"
 )
 
 // decisionTTL bounds how long a Connector write or Agent change waits for its
@@ -59,7 +60,9 @@ const decisionTTL = 24 * time.Hour
 // decisionRuns reports whether an approved decision of the kind runs an
 // executor.
 func decisionRuns(kind string) bool {
-	return kind == DecisionKindConnectorWrite || kind == DecisionKindAgentChange
+	return kind == DecisionKindConnectorWrite ||
+		kind == DecisionKindAgentChange ||
+		kind == DecisionKindCliActionConfirmation
 }
 
 // DecisionCommand opens a decision card for one Human in a Room.
@@ -74,15 +77,16 @@ type DecisionCommand struct {
 	// permission card of an AlterEgo Context sets it from the Context.
 	AlterEgoTaskID string
 	// Exactly one kind is set.
-	ConnectorWrite     *ConnectorWriteDecision
-	AgentChange        *AgentChangeDecision
-	Question           *QuestionDecision
-	RuntimePermission  *RuntimePermissionDecision
-	ConnectionAuth     *ConnectionAuthDecision
-	ProviderKey        *ProviderKeyDecision
-	BrowserConnection  *BrowserConnectionDecision
-	ComputerPermission *ComputerPermissionDecision
-	SearchKey          *SearchKeyDecision
+	ConnectorWrite        *ConnectorWriteDecision
+	AgentChange           *AgentChangeDecision
+	Question              *QuestionDecision
+	RuntimePermission     *RuntimePermissionDecision
+	ConnectionAuth        *ConnectionAuthDecision
+	ProviderKey           *ProviderKeyDecision
+	BrowserConnection     *BrowserConnectionDecision
+	ComputerPermission    *ComputerPermissionDecision
+	SearchKey             *SearchKeyDecision
+	CliActionConfirmation *CliActionConfirmationDecision
 }
 
 // decisionDraft is a command's card before it is stored.
@@ -103,7 +107,8 @@ func (command DecisionCommand) draft() (decisionDraft, error) {
 	set := 0
 	for _, present := range []bool{command.ConnectorWrite != nil, command.AgentChange != nil, command.Question != nil,
 		command.RuntimePermission != nil, command.ConnectionAuth != nil, command.ProviderKey != nil,
-		command.BrowserConnection != nil, command.ComputerPermission != nil, command.SearchKey != nil} {
+		command.BrowserConnection != nil, command.ComputerPermission != nil, command.SearchKey != nil,
+		command.CliActionConfirmation != nil} {
 		if present {
 			set++
 		}
@@ -155,6 +160,8 @@ func (command DecisionCommand) draft() (decisionDraft, error) {
 		return command.ComputerPermission.draft()
 	case command.SearchKey != nil:
 		return command.SearchKey.draft()
+	case command.CliActionConfirmation != nil:
+		return command.CliActionConfirmation.draft()
 	default:
 		permission := command.RuntimePermission
 		if permission.ContextKey == "" || permission.ActionDigest == "" || len(permission.Runtime) == 0 || strings.TrimSpace(permission.Card.Title) == "" {
@@ -236,6 +243,12 @@ func (s *Service) CreateDecision(
 	if err != nil {
 		return CreateResult{}, err
 	}
+	if command.CliActionConfirmation != nil {
+		if strings.TrimSpace(command.DeciderActorID) == "" ||
+			command.DeciderActorID != command.CliActionConfirmation.Request.SponsorActorID {
+			return CreateResult{}, ErrForbidden
+		}
+	}
 	if permission := command.RuntimePermission; permission != nil {
 		if ref, err := agentruntimestate.DecodeContextKey(permission.ContextKey); err == nil && ref.Kind == "alter_ego" {
 			command.AlterEgoTaskID = ref.TaskID
@@ -289,7 +302,7 @@ func (s *Service) CreateDecision(
 		}
 	}
 	if found {
-		if replay.DecisionID, err = decisionOfMessage(ctx, tx, replay.MessageID); err != nil {
+		if replay.DecisionID, replay.ExpiresAt, err = decisionMetaOfMessage(ctx, tx, replay.MessageID); err != nil {
 			return CreateResult{}, err
 		}
 		return replay, tx.Commit(ctx)
@@ -304,6 +317,21 @@ func (s *Service) CreateDecision(
 	}
 	if err != nil {
 		return CreateResult{}, err
+	}
+	if command.CliActionConfirmation != nil {
+		var actualSponsor string
+		err := tx.QueryRow(ctx, `SELECT created_by_actor_id FROM agent_registrations
+ WHERE actor_id=$1 AND tenant_id=$2 AND status='active'`,
+			author.ID, authority.TenantID).Scan(&actualSponsor)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return CreateResult{}, ErrNotFound
+		}
+		if err != nil {
+			return CreateResult{}, err
+		}
+		if actualSponsor != decider.ID || actualSponsor != command.CliActionConfirmation.Request.SponsorActorID {
+			return CreateResult{}, ErrForbidden
+		}
 	}
 	// A repeated request reuses the card still waiting for it instead of
 	// flooding the chat.
@@ -321,6 +349,9 @@ func (s *Service) CreateDecision(
 		pending, found, err = reusePendingComputerPermission(ctx, tx, authority.TenantID, authority.RoomID, author.ID, decider.ID, *command.ComputerPermission, command.AlterEgoTaskID)
 	case command.SearchKey != nil:
 		pending, found, err = reusePendingSearchKey(ctx, tx, queries, authority.TenantID, authority.RoomID, author.ID, decider.ID, command.AlterEgoTaskID, requestJSON, viewJSON)
+	case command.CliActionConfirmation != nil:
+		cliReq := draft.request.(CliActionConfirmationRequest)
+		pending, found, err = reusePendingCliActionConfirmation(ctx, tx, queries, authority.TenantID, authority.RoomID, author.ID, decider.ID, cliReq.ActionDigest, command.AlterEgoTaskID)
 	}
 	if err != nil {
 		return CreateResult{}, err
@@ -375,18 +406,14 @@ func (s *Service) CreateDecision(
 	if err := tx.Commit(ctx); err != nil {
 		return CreateResult{}, err
 	}
-	return CreateResult{
-		Status: http.StatusCreated, Body: published.Payload, MessageID: published.Message.ID, DecisionID: insert.ID,
-	}, nil
-}
-
-func decisionOfMessage(ctx context.Context, tx pgx.Tx, messageID string) (string, error) {
-	var id string
-	err := tx.QueryRow(ctx, `SELECT id FROM decisions WHERE message_id=$1`, messageID).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", ErrIdempotencyConflict
+	var expiresAtPtr *time.Time
+	if expiresAt.Valid {
+		exp := expiresAt.Time.UTC()
+		expiresAtPtr = &exp
 	}
-	return id, err
+	return CreateResult{
+		Status: http.StatusCreated, Body: published.Payload, MessageID: published.Message.ID, DecisionID: insert.ID, ExpiresAt: expiresAtPtr,
+	}, nil
 }
 
 func optionalText(value string) pgtype.Text {
@@ -512,6 +539,18 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 			return decisionAnswer{Decision: "deny", Comment: command.Comment}, "denied", nil
 		}
 		return decisionAnswer{}, "", ErrInvalid
+	case DecisionKindCliActionConfirmation:
+		if command.Remember || command.ApprovalScope != "" {
+			return decisionAnswer{}, "", ErrInvalid
+		}
+		if command.Decision != "approve" && command.Decision != "deny" || command.Decision == "approve" && command.Comment != "" {
+			return decisionAnswer{}, "", ErrInvalid
+		}
+		status := "denied"
+		if command.Decision == "approve" {
+			status = "approved"
+		}
+		return decisionAnswer{Decision: command.Decision, Comment: command.Comment}, status, nil
 	case DecisionKindConnectorWrite, DecisionKindAgentChange, DecisionKindRuntimePermission:
 		if command.Decision != "approve" && command.Decision != "deny" || command.Decision == "approve" && command.Comment != "" {
 			return decisionAnswer{}, "", ErrInvalid
@@ -732,6 +771,20 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 		}
 		if status == "authorizing" {
 			lifetime = connectionAuthorizationTTL.Seconds()
+		}
+	case authority.Kind == DecisionKindCliActionConfirmation:
+		var sponsorActorID string
+		err := tx.QueryRow(ctx, `SELECT created_by_actor_id FROM agent_registrations
+ WHERE actor_id=$1 AND tenant_id=$2 AND status='active'`,
+			authority.RequestedByActorID, authority.TenantID).Scan(&sponsorActorID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return decisionOutcome{}, ErrNotFound
+		}
+		if err != nil {
+			return decisionOutcome{}, err
+		}
+		if authority.CallerActorID != sponsorActorID || authority.DeciderActorID != sponsorActorID {
+			return decisionOutcome{}, ErrForbidden
 		}
 	case authority.Kind == DecisionKindExternalAccessRequest:
 		outcomeText, err := applyExternalAccessRequestDecision(ctx, tx, queries, authority, answer)
@@ -1158,6 +1211,12 @@ func decisionNoticeText(decisionID string, decision decisionRecord) (string, err
 		return computerPermissionNoticeText(decisionID, view, decision.Status), nil
 	case DecisionKindSearchKey:
 		return searchKeyNoticeText(decisionID, decision, answer, result)
+	case DecisionKindCliActionConfirmation:
+		var view CliActionConfirmationView
+		if err := json.Unmarshal(decision.View, &view); err != nil {
+			return "", err
+		}
+		return cliActionConfirmationNoticeText(decisionID, view, decision.Status, answer.Comment, result), nil
 	case DecisionKindProfileSetupApps, DecisionKindProfileSetupSources, DecisionKindRoomCreation, DecisionKindExternalAccessRequest:
 		return "", nil
 	default:
@@ -1203,6 +1262,7 @@ type decisionCard struct {
 	ComputerPermission    json.RawMessage `json:"computer_permission,omitempty"`
 	SearchKey             json.RawMessage `json:"search_key,omitempty"`
 	ExternalAccessRequest json.RawMessage `json:"external_access_request,omitempty"`
+	CliActionConfirmation json.RawMessage `json:"cli_action_confirmation,omitempty"`
 }
 
 // encodeDecisionCard projects one decision card. decidedBy is the Human who
@@ -1304,6 +1364,13 @@ func encodeDecisionCard(
 		}
 		card.Title = view.Prompt
 		card.ExternalAccessRequest = decision.View
+	case DecisionKindCliActionConfirmation:
+		var view CliActionConfirmationView
+		if err := json.Unmarshal(decision.View, &view); err != nil {
+			return nil, err
+		}
+		card.Title = cliActionConfirmationTitle(view)
+		card.CliActionConfirmation = decision.View
 	default:
 		return nil, fmt.Errorf("unsupported decision kind %q", decision.Kind)
 	}
