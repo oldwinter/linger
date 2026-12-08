@@ -52,10 +52,6 @@ type piCatalogFile struct {
 type PiCatalog struct {
 	path string
 	mu   sync.Mutex
-	// lastPersonal caches non-local, non-BYOK models last observed when Pi
-	// probed the user's personal agent directory, so switching to local mode
-	// preserves OAuth/env-key models even without a personal models.json.
-	lastPersonal []provider.RuntimeModel
 	// libraryOnly is whether the last merge reported Pi ready only because
 	// library models filled its empty catalog.
 	libraryOnly atomic.Bool
@@ -148,15 +144,12 @@ func (c *PiCatalog) MergeWithContext(
 	}
 	var managedLocal []provider.RuntimeModel
 	var managedByok []provider.RuntimeModel
-	if !managedProbe {
-		c.recordPersonalModels(pi)
-		if stateDir != "" {
-			for _, model := range ManagedPiCatalogModels(stateDir, source) {
-				if IsByokRuntimeModel(model.ID) {
-					managedByok = append(managedByok, model)
-				} else if IsLocalRuntimeModel(model.ID) {
-					managedLocal = append(managedLocal, model)
-				}
+	if !managedProbe && stateDir != "" {
+		for _, model := range ManagedPiCatalogModels(stateDir, source) {
+			if IsByokRuntimeModel(model.ID) {
+				managedByok = append(managedByok, model)
+			} else if IsLocalRuntimeModel(model.ID) {
+				managedLocal = append(managedLocal, model)
 			}
 		}
 	}
@@ -325,13 +318,7 @@ func (c *PiCatalog) MergeWithContext(
 	}
 	supplementary := make([]provider.RuntimeModel, 0, len(managedByok))
 	supplementary = append(supplementary, managedByok...)
-	if managedProbe && (source == nil || source.Mode != "byok") {
-		personal := PersonalPiCatalogModels(baseEnv, stateDir)
-		if len(personal) == 0 {
-			personal = c.personalModelsSnapshot()
-		}
-		supplementary = append(supplementary, personal...)
-	}
+	_ = baseEnv
 	for _, entry := range supplementary {
 		if entry.ID == "" || len([]rune(entry.ID)) > provider.MaxRuntimeModelTextRunes ||
 			slices.ContainsFunc(models, func(model provider.RuntimeModel) bool { return sameLocalPiModel(model.ID, entry.ID) }) {
@@ -396,46 +383,6 @@ func lastEvictableExternalGatewayIndex(models []provider.RuntimeModel) int {
 		}
 	}
 	return -1
-}
-
-func (c *PiCatalog) recordPersonalModels(pi provider.RuntimeDiagnostic) {
-	if pi.Status == "authentication_required" && len(pi.Models) == 0 {
-		c.mu.Lock()
-		c.lastPersonal = nil
-		c.mu.Unlock()
-		return
-	}
-	if pi.Status != "ready" {
-		return
-	}
-	personal := make([]provider.RuntimeModel, 0, len(pi.Models))
-	for _, model := range pi.Models {
-		if IsLocalRuntimeModel(model.ID) || IsByokRuntimeModel(model.ID) || IsExternalGatewayRuntimeModel(model.ID) {
-			continue
-		}
-		copied := model
-		copied.IsDefault = false
-		copied.AllowedReasoningEffort = slices.Clone(model.AllowedReasoningEffort)
-		personal = append(personal, copied)
-	}
-	c.mu.Lock()
-	c.lastPersonal = personal
-	c.mu.Unlock()
-}
-
-func (c *PiCatalog) personalModelsSnapshot() []provider.RuntimeModel {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.lastPersonal) == 0 {
-		return nil
-	}
-	out := make([]provider.RuntimeModel, len(c.lastPersonal))
-	for i, model := range c.lastPersonal {
-		copied := model
-		copied.AllowedReasoningEffort = slices.Clone(model.AllowedReasoningEffort)
-		out[i] = copied
-	}
-	return out
 }
 
 func clampContextWindowTokens(tokens uint64) int {

@@ -339,7 +339,6 @@ export const setupChoices: readonly SetupChoice[] = [
   "local-models",
   "codex",
   "claude",
-  "pi",
 ];
 
 function defaultEstimate(budget?: SetupEstimate): SetupEstimate {
@@ -456,10 +455,10 @@ export async function inspectSetup(
           : {}),
         timeoutMs: 120000,
       }),
-      // Omit includeBundled during setup inspection so non-local machines
-      // without Claude or Codex do not recommend bundled Pi.
+      // Probe only subscription runtimes during setup inspection; Pi is
+      // strictly Linger-managed for Local Models and BYOK.
       probeRuntimes({
-        runtimes: ["codex", "claude", "pi"],
+        runtimes: ["codex", "claude"],
         env: probeEnv,
         daemonExecutable: options.daemonExecutable,
         platform: options.platform,

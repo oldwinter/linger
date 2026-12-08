@@ -80,6 +80,7 @@ import {
 
 const EMPTY_LABELS: Readonly<Record<string, string>> = {};
 const EMPTY_ACTOR_KINDS: Readonly<Record<string, "human" | "agent">> = {};
+const EMPTY_DOCUMENT_IDS: ReadonlySet<string> = new Set();
 const EMPTY_DOCUMENT_METADATA: Readonly<Record<string, DocumentCardMetadata>> =
   {};
 const EMPTY_RUN_STATUSES: TeamHubRunStatus[] = [];
@@ -103,6 +104,7 @@ interface MessageTimelineProps {
   documentTitles?: Readonly<Record<string, string>>;
   documentMetadata?: Readonly<Record<string, DocumentCardMetadata>>;
   emptyState?: ReactNode;
+  loadingDocumentIds?: ReadonlySet<string>;
   loadingOlder: boolean;
   linkedSource?: LinkedSourceMessage;
   messageFilePreview?: "enabled" | "disabled";
@@ -179,6 +181,7 @@ export function MessageTimeline({
   documentTitles = EMPTY_LABELS,
   documentMetadata = EMPTY_DOCUMENT_METADATA,
   emptyState,
+  loadingDocumentIds = EMPTY_DOCUMENT_IDS,
   loadingOlder,
   linkedSource,
   messageFilePreview = "enabled",
@@ -423,6 +426,7 @@ export function MessageTimeline({
           currentActorId={currentActorId}
           documentTitles={referenceTitles}
           documentMetadata={documentMetadata}
+          loadingDocumentIds={loadingDocumentIds}
           message={message}
           messageFilePreview={messageFilePreview}
           canMentionAuthor={mentionableActorIds.has(message.author.id)}
@@ -467,6 +471,7 @@ export function MessageTimeline({
           currentActorId={currentActorId}
           documentTitles={referenceTitles}
           documentMetadata={documentMetadata}
+          loadingDocumentIds={loadingDocumentIds}
           linkedSource={linkedSource}
           messageFilePreview={messageFilePreview}
           memberActorIds={memberActorIds}
@@ -693,6 +698,7 @@ function LinkedSourceMessagePanel({
   currentActorId,
   documentTitles,
   documentMetadata,
+  loadingDocumentIds,
   linkedSource,
   messageFilePreview,
   memberActorIds,
@@ -716,6 +722,7 @@ function LinkedSourceMessagePanel({
   currentActorId?: string;
   documentTitles: Readonly<Record<string, string>>;
   documentMetadata: Readonly<Record<string, DocumentCardMetadata>>;
+  loadingDocumentIds: ReadonlySet<string>;
   linkedSource: LinkedSourceMessage;
   messageFilePreview: "enabled" | "disabled";
   memberActorIds: ReadonlySet<string>;
@@ -794,6 +801,7 @@ function LinkedSourceMessagePanel({
             currentActorId={currentActorId}
             documentTitles={documentTitles}
             documentMetadata={documentMetadata}
+            loadingDocumentIds={loadingDocumentIds}
             messageFilePreview={messageFilePreview}
             message={linkedSource.message}
             onOpenUrl={onOpenUrl}

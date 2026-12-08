@@ -2276,8 +2276,6 @@
     "piLoadingTitle": "正在加载本地模型",
     "piNeedsModelBody": "{computer} 上还没有本地模型。下载一个，或在<link>设置 › 模型</link>中设置模型来源。",
     "piNeedsModelTitle": "Pi 需要先配置模型",
-    "piSignIn": "也可以在 Pi 中输入 /login。",
-    "piStandaloneCliToggle": "改用独立安装的 Pi CLI？",
     "runInPowerShell": "在要连接的电脑上，用 PowerShell 运行以下命令。",
     "runInTerminal": "在要连接的电脑上，用终端运行以下命令。",
     "runtimeCheckFailedBody": "请检查 {computer} 上的 {app}，或在<link>设置 › 电脑</link>中查看状态。",
@@ -2301,7 +2299,8 @@
     "updateRuntime": "请以运行 Local Computer 的系统用户身份，在 {computer} 上更新 Runtime。更新后一分钟内会显示在这里。",
     "updateRuntimePowerShell": "请以运行 Local Computer 的系统用户身份，在 {computer} 上用 PowerShell 更新 Runtime。更新后一分钟内会显示在这里。",
     "waitingNewTitle": "正在等待新电脑",
-    "waitingTitle": "正在等待你的电脑"
+    "waitingTitle": "正在等待你的电脑",
+    "piManagedUpdateBody": "Pi 由 LingerX 托管。请在 {computer} 上更新或重新安装 LingerX，以更新内置的 Pi Runtime。"
   },
   "computers": {
     "access": "访问权限",
@@ -2433,7 +2432,7 @@
     "foldersCount": {
       "other": "{count} 个文件夹"
     },
-    "gateIntro": "你的 Agent 通过 Claude Code、Codex 或 Pi 在你自己的电脑上运行。先连接一台电脑再开始。",
+    "gateIntro": "你的 Agent 通过 Claude Code、Codex、Antigravity 或本地模型在你自己的电脑上运行。先连接一台电脑再开始。",
     "gateReady": "你的电脑已就绪，正在创建你的 Another Me…",
     "gateTitle": "连接你的电脑",
     "inUse": "使用中",
@@ -2464,7 +2463,7 @@
     "moveFailed": "失败：{message}",
     "moved": "已移动",
     "moving": "正在移动…",
-    "needAiApp": "Agent 需要这台电脑上装有 Claude Code、Codex 或 Pi",
+    "needAiApp": "Agent 需要这台电脑上装有 Claude Code、Codex 或 Antigravity",
     "needsNewerLinger": "需要更新 LingerX",
     "needsNewerLingerHint": "在 {computer} 上更新 LingerX 后才能添加 {app}",
     "noAgents": "这台电脑上还没有 Agent，可以在“消息”中创建。",
@@ -2501,7 +2500,6 @@
     "permissionStepFailed": "此操作未能完成。",
     "permissionUnknown": "未知",
     "permissionsReadError": "无法读取权限状态。",
-    "piLoginHint": "然后在 Pi 中输入 /login",
     "power": "电源",
     "preventSleep": "防止休眠",
     "preventSleepFailed": "无法更新休眠设置，请重试。",
@@ -3009,7 +3007,6 @@
     "alreadyLatestCheckpoint": "已是最新版本",
     "backToLibrary": "返回资料库",
     "breadcrumb": "路径",
-    "byOwner": "作者：{name}",
     "checkpointEmpty": "这个版本没有内容。",
     "checkpointIdentical": "这个版本与上一个版本相同。",
     "closePageHistory": "关闭页面历史",
@@ -3036,7 +3033,6 @@
     "duplicateFailed": "无法创建文档副本。",
     "durableAckConflict": "此文档与服务器状态不一致。请重新加载以继续编辑。",
     "durableSaveFailed": "最近的编辑未能持久保存。为保护你的内容，编辑已暂停。",
-    "editMode": "编辑模式",
     "exportFailed": "无法导出文档。",
     "highlightChanges": "突出显示更改",
     "historicalContent": "文档历史内容",
@@ -3076,7 +3072,6 @@
     "previewLoadFailed": "无法加载文档预览。",
     "previewUnavailable": "这个版本无法预览。",
     "read": "阅读",
-    "readMode": "阅读模式",
     "readOnly": "只读",
     "recoveryCopy": "恢复副本",
     "reloadDocument": "重新加载文档",

@@ -842,7 +842,7 @@ describe("daemon-setup JSONL line buffer, parseLastJsonObject, checkSetupModel, 
     );
   });
 
-  it("readModelSourceRuntimeHints rejects relative paths and legacy Bifrost homes (exact or nested) for codex/claude while keeping pi", async () => {
+  it("readModelSourceRuntimeHints rejects relative paths and legacy Bifrost homes (exact or nested) for codex/claude while ignoring external pi runtime_paths", async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom("byok-home", "gateway-home"),
@@ -885,7 +885,7 @@ describe("daemon-setup JSONL line buffer, parseLastJsonObject, checkSetupModel, 
           expect(hints.runtimePaths.codex).toBe(
             makeRelative ? undefined : "/usr/local/bin/codex",
           );
-          expect(hints.runtimePaths.pi).toBe("/usr/local/bin/pi");
+          expect(hints.runtimePaths.pi).toBeUndefined();
         },
       ),
       { numRuns: 15 },

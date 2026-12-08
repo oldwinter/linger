@@ -22,7 +22,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
-	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -832,24 +831,6 @@ func ReadUserPiModelsReadOnly(userHomeDir string) (map[string]piProviderEntry, e
 	return out, nil
 }
 
-func managedPiMissingUserProviders(stateDir, userHomeDir string) bool {
-	if stateDir == "" || strings.TrimSpace(userHomeDir) == "" {
-		return false
-	}
-	userProviders, err := ReadUserPiModelsReadOnly(userHomeDir)
-	if err != nil || len(userProviders) == 0 {
-		return false
-	}
-	managed := readManagedPiModels(ManagedPiDir(stateDir))
-	for id := range userProviders {
-		entry, ok := managed[id]
-		if !ok || len(entry.Models) == 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // logPiCatalogWritten records provider-level add/remove/keep diffs whenever
 // managed pi-home/.pi/agent/models.json is written (Issue #497 observability).
 // Strictly logs provider IDs and integer counts — never API keys or URLs.
@@ -1039,7 +1020,7 @@ func writeByokPiProfile(stateDir string, creds ByokCredentials, piBaseURL, piAPI
 		if _, already := existingProviders[id]; already {
 			continue
 		}
-		if id == ExternalGatewayProviderMagpie || isPreservableUserPiProvider(id) {
+		if id == ExternalGatewayProviderMagpie {
 			var entry piProviderEntry
 			if json.Unmarshal(rawEntry, &entry) == nil && len(entry.Models) > 0 {
 				existingProviders[id] = entry
@@ -1057,7 +1038,7 @@ func writeByokPiProfile(stateDir string, creds ByokCredentials, piBaseURL, piAPI
 			providers[id] = upgradedEntry
 		} else if isManagedLocalPiProvider(id) || isLegacyLocalPiProvider(id) {
 			delete(doc.rawProviders, id)
-		} else if id == ExternalGatewayProviderMagpie || isPreservableUserPiProvider(id) {
+		} else if id == ExternalGatewayProviderMagpie {
 			providers[id] = entry
 		}
 	}
@@ -1184,7 +1165,7 @@ func syncLocalPiProfileInternal(stateDir, userHomeDir string, specs []DirectPiMo
 		if _, already := existingProviders[id]; already {
 			continue
 		}
-		if id == ExternalGatewayProviderMagpie || isPreservableUserPiProvider(id) {
+		if id == ExternalGatewayProviderMagpie {
 			var entry piProviderEntry
 			if json.Unmarshal(rawEntry, &entry) == nil && len(entry.Models) > 0 {
 				existingProviders[id] = entry
@@ -1192,28 +1173,13 @@ func syncLocalPiProfileInternal(stateDir, userHomeDir string, specs []DirectPiMo
 		}
 	}
 	providers := make(map[string]piProviderEntry, len(sortedSpecs)+len(existingProviders)+1)
-	// Preserve existing external gateway and merged user providers by provider key.
+	// Preserve existing Linger-managed external gateway provider by key.
 	for id, entry := range existingProviders {
-		if (id == ExternalGatewayProviderMagpie || isPreservableUserPiProvider(id)) && len(entry.Models) > 0 {
+		if id == ExternalGatewayProviderMagpie && len(entry.Models) > 0 {
 			providers[id] = entry
 		}
 	}
-	if userHomeDir != "" {
-		if userProviders, userErr := ReadUserPiModelsReadOnly(userHomeDir); userErr == nil {
-			for id, entry := range userProviders {
-				if isPreservableUserPiProvider(id) {
-					mergedUserRaw, encErr := mergeProviderEntryIntoRaw(doc.rawProviders[id], entry)
-					if encErr != nil {
-						return "", "", encErr
-					}
-					doc.rawProviders[id] = mergedUserRaw
-					providers[id] = entry
-				}
-			}
-		} else {
-			slog.Warn("local_models.user_pi_models_skipped", "reason", "safety_or_parse_check")
-		}
-	}
+	_ = userHomeDir
 	if existingByok, ok := existingProviders[byokPiProviderID]; ok && len(existingByok.Models) > 0 {
 		// Preserve existing BYOK provider raw JSON untouched during local model sync.
 		providers[byokPiProviderID] = existingByok
@@ -1457,64 +1423,10 @@ func IsManagedPiDir(stateDir, candidate string) bool {
 	return isManagedProfilePath(stateDir, candidate, managedProfileHomes...)
 }
 
-// ManagedPiProfileHasActiveProviders reports whether pi-home/.pi/agent/models.json
-// currently holds at least one usable provider (loaded local model or active BYOK).
-func ManagedPiProfileHasActiveProviders(stateDir string, overlay *OverlayState) bool {
-	return managedPiProfileHasActiveProviders(stateDir, overlay)
-}
-
-// PersonalPiDir returns the user's non-managed Pi agent directory derived from
-// base: an explicit non-managed PI_CODING_AGENT_DIR when set, otherwise
-// <HOME>/.pi/agent (or <USERPROFILE>/.pi/agent on Windows when HOME is unset).
-func PersonalPiDir(base map[string]string, stateDir string) string {
-	if explicit := strings.TrimSpace(localworkspace.EnvLookup(base, "PI_CODING_AGENT_DIR")); explicit != "" &&
-		filepath.IsAbs(explicit) && !IsManagedPiDir(stateDir, explicit) {
-		return filepath.Clean(explicit)
-	}
-	home := strings.TrimSpace(localworkspace.EnvLookup(base, "HOME"))
-	if home == "" && runtime.GOOS == "windows" {
-		home = strings.TrimSpace(localworkspace.EnvLookup(base, "USERPROFILE"))
-	}
-	if home == "" || !filepath.IsAbs(home) {
-		return ""
-	}
-	return filepath.Join(filepath.Clean(home), ".pi", "agent")
-}
-
-// HasPersonalPiProfile reports whether the user has a personal Pi profile
-// (non-managed providers in models.json or a non-empty auth.json file, without
-// reading credentials from auth.json) that OverlayEnvironment must not shadow
-// when loading a local model or configuring BYOK in nil/subscription modes.
-func HasPersonalPiProfile(base map[string]string, stateDir string) bool {
-	dir := PersonalPiDir(base, stateDir)
-	if dir == "" {
-		return false
-	}
-	if len(readNonSecretPiModelsCatalog(dir, false, nil)) > 0 {
-		return true
-	}
-	// Never read auth.json bytes; any valid non-empty JSON object (e.g. {"a":1})
-	// is larger than an empty "{}\n" placeholder.
-	if info, err := os.Stat(filepath.Join(dir, "auth.json")); err == nil && info.Mode().IsRegular() && info.Size() > 4 {
-		return true
-	}
-	return false
-}
-
-// PersonalPiCatalogModels returns non-secret model catalog entries declared in
-// the user's personal models.json (excluding Daemon-managed local/BYOK
-// providers). API keys, headers, and auth.json are never read.
-func PersonalPiCatalogModels(base map[string]string, stateDir string) []provider.RuntimeModel {
-	dir := PersonalPiDir(base, stateDir)
-	if dir == "" {
-		return nil
-	}
-	return readNonSecretPiModelsCatalog(dir, false, nil)
-}
-
 // ManagedPiCatalogModels returns non-secret model catalog entries for active
 // Daemon-managed providers currently materialized in pi-home/.pi/agent/models.json
-// (loaded localmodels-lib-* models and active localmodels-byok entries).
+// (loaded localmodels-lib-* models, active localmodels-byok entries, and
+// extgw-magpie external gateway entries).
 func ManagedPiCatalogModels(stateDir string, overlay *OverlayState) []provider.RuntimeModel {
 	piDir := ManagedPiDir(stateDir)
 	if piDir == "" {
@@ -1526,6 +1438,9 @@ func ManagedPiCatalogModels(stateDir string, overlay *OverlayState) []provider.R
 		}
 		if providerID == byokPiProviderID {
 			return isActiveByokProvider(stateDir, baseURL, overlay)
+		}
+		if providerID == ExternalGatewayProviderMagpie {
+			return true
 		}
 		return false
 	})
@@ -1542,37 +1457,6 @@ func ManagedPiHasModel(stateDir, qualifiedModel string) bool {
 		return false
 	}
 	return providerHasModel(readManagedPiModels(ManagedPiDir(stateDir)), providerID, modelID)
-}
-
-// managedPiMissingPersonalProfile reports whether pointing PI_CODING_AGENT_DIR
-// at managed pi-home would hide any personal Pi configuration: a non-empty
-// auth.json (never copied into pi-home), an unmerged user provider/model in
-// <HOME>/.pi/agent/models.json, or an explicit non-managed PI_CODING_AGENT_DIR.
-func managedPiMissingPersonalProfile(base map[string]string, stateDir string) bool {
-	dir := PersonalPiDir(base, stateDir)
-	if dir == "" {
-		return false
-	}
-	// Never read auth.json bytes; any valid non-empty JSON object (e.g. {"a":1})
-	// is larger than an empty "{}\n" placeholder.
-	if info, err := os.Stat(filepath.Join(dir, "auth.json")); err == nil && info.Mode().IsRegular() && info.Size() > 4 {
-		return true
-	}
-	if managedPiMissingUserProviders(stateDir, resolveUserHomeFromEnv(base)) {
-		return true
-	}
-	personal := readNonSecretPiModelsCatalog(dir, false, nil)
-	if len(personal) == 0 {
-		return false
-	}
-	managed := readManagedPiModels(ManagedPiDir(stateDir))
-	for _, model := range personal {
-		providerID, modelID, ok := strings.Cut(model.ID, "/")
-		if !ok || !providerHasModel(managed, providerID, modelID) {
-			return true
-		}
-	}
-	return false
 }
 
 func isActiveByokProvider(stateDir, baseURL string, overlay *OverlayState) bool {
@@ -1737,36 +1621,6 @@ func runtimeEffortsFromThinkingLevelMap(reasoning bool, levels map[string]*strin
 	return allowed, defaultEffort
 }
 
-// managedPiProfileHasActiveProviders reports whether pi-home/.pi/agent/models.json
-// currently holds at least one usable provider (loaded local model or active BYOK).
-// A stopped loopback-proxy BYOK entry is not counted so Pi is never hijacked to
-// a closed loopback port.
-func managedPiProfileHasActiveProviders(stateDir string, overlay *OverlayState) bool {
-	piDir := ManagedPiDir(stateDir)
-	providers := readManagedPiModels(piDir)
-	for id, entry := range providers {
-		if len(entry.Models) == 0 {
-			continue
-		}
-		if strings.HasPrefix(id, localPiProviderPrefix) {
-			return true
-		}
-		if id == byokPiProviderID {
-			if !isActiveByokProvider(stateDir, entry.BaseURL, overlay) {
-				continue
-			}
-			return true
-		}
-		if id == ExternalGatewayProviderMagpie {
-			if gw, err := ReadExternalGatewayState(stateDir); err == nil && ExternalGatewayTakesOverRuntime(gw, "pi") {
-				return true
-			}
-			continue
-		}
-	}
-	return false
-}
-
 func readBeforeByokDelete(after map[string]piProviderEntry, key string, entry piProviderEntry) map[string]piProviderEntry {
 	before := make(map[string]piProviderEntry, len(after)+1)
 	for k, v := range after {
@@ -1776,59 +1630,9 @@ func readBeforeByokDelete(after map[string]piProviderEntry, key string, entry pi
 	return before
 }
 
-// MergeUserPiModelsIntoManagedProfile performs a read-only merge of third-party
-// providers from <userHomeDir>/.pi/agent/models.json into <stateDir>/pi-home/.pi/agent/models.json
-// without overwriting Linger-managed providers (localmodels-lib-*, localmodels-byok,
-// extgw-magpie) and without touching the user's personal Pi files.
-func MergeUserPiModelsIntoManagedProfile(stateDir, userHomeDir string) (int, error) {
-	piDir := ManagedPiDir(stateDir)
-	if piDir == "" || strings.TrimSpace(userHomeDir) == "" {
-		return 0, nil
-	}
-	userProviders, err := ReadUserPiModelsReadOnly(userHomeDir)
-	if err != nil || len(userProviders) == 0 {
-		return 0, err
-	}
-	piProfileMu.Lock()
-	defer piProfileMu.Unlock()
-	if err := privatefs.EnsureDir(piDir); err != nil {
-		return 0, err
-	}
-	modelsPath := filepath.Join(piDir, "models.json")
-	unlockModels, err := acquirePiFileLock(modelsPath)
-	if err != nil {
-		return 0, err
-	}
-	defer unlockModels()
-
-	existing := readManagedPiModels(piDir)
-	next := make(map[string]piProviderEntry, len(existing)+len(userProviders))
-	for id, entry := range existing {
-		if isLegacyLocalPiProvider(id) {
-			continue
-		}
-		next[id] = entry
-	}
-	added := 0
-	for id, entry := range userProviders {
-		if !isPreservableUserPiProvider(id) {
-			continue
-		}
-		if _, present := next[id]; !present {
-			added++
-		}
-		next[id] = entry
-	}
-	if err := writePrivateJSON(modelsPath, piModelsFile{Providers: next}); err != nil {
-		return 0, err
-	}
-	logPiCatalogWritten("user_pi_merge", existing, next)
-	return added, nil
-}
-
 // SyncExternalGatewayPiProfile merges the isolated "extgw-magpie" provider into
 // <stateDir>/pi-home/.pi/agent/models.json by provider key while preserving all
-// localmodels-lib-* entries, localmodels-byok, and read-only user providers.
+// localmodels-lib-* entries and localmodels-byok.
 // Serialized output is bounded under maxManagedPiModelsBytes (512 KiB).
 func SyncExternalGatewayPiProfile(
 	stateDir, userHomeDir string,
@@ -1837,6 +1641,7 @@ func SyncExternalGatewayPiProfile(
 	setDefault bool,
 	defaultModelID string,
 ) (piDir string, written int, err error) {
+	_ = userHomeDir
 	piDir = ManagedPiDir(stateDir)
 	if piDir == "" {
 		return "", 0, &ModelSourceError{Code: CodeToolFailed, Message: "Model source state directory is not configured."}
@@ -1865,17 +1670,8 @@ func SyncExternalGatewayPiProfile(
 	existing := readManagedPiModels(piDir)
 	providers := make(map[string]piProviderEntry, len(existing)+2)
 	for id, entry := range existing {
-		if strings.HasPrefix(id, localPiProviderPrefix) || id == byokPiProviderID || isPreservableUserPiProvider(id) {
+		if strings.HasPrefix(id, localPiProviderPrefix) || id == byokPiProviderID {
 			providers[id] = entry
-		}
-	}
-	if userHomeDir != "" {
-		if userProviders, userErr := ReadUserPiModelsReadOnly(userHomeDir); userErr == nil {
-			for id, entry := range userProviders {
-				if isPreservableUserPiProvider(id) {
-					providers[id] = entry
-				}
-			}
 		}
 	}
 
@@ -1982,8 +1778,8 @@ func SyncExternalGatewayPiProfile(
 }
 
 // RemoveExternalGatewayPiProvider deletes only the isolated "extgw-magpie"
-// provider from managed pi-home/models.json, preserving all localmodels-lib-*,
-// localmodels-byok, and user providers, and restores the pre-takeover default
+// provider from managed pi-home/models.json, preserving all localmodels-lib-*
+// and localmodels-byok providers, and restores the pre-takeover default
 // in settings.json when extgw-magpie was active.
 func RemoveExternalGatewayPiProvider(stateDir string, restore *ExternalGatewaySnapshot) error {
 	piDir := ManagedPiDir(stateDir)
@@ -2038,7 +1834,6 @@ func RemoveExternalGatewayPiProvider(stateDir string, restore *ExternalGatewaySn
 	}
 	return nil
 }
-
 func managedPiMatchesByok(stateDir string, creds ByokCredentials, piBaseURL, piAPI string) bool {
 	piDir := ManagedPiDir(stateDir)
 	providers := readManagedPiModels(piDir)

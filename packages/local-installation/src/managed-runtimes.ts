@@ -159,7 +159,7 @@ function unavailable(failed?: {
     if (code === "RUNTIME_EXTENSIONS_FAILED")
       return Object.assign(
         new Error(
-          "Pi cannot load extensions, which Linger needs on every run. If you installed Pi yourself, update or remove it, then try again.",
+          "Pi cannot load extensions, which Linger needs on every run. Reinstall or update Linger and try again.",
         ),
         { code },
       );
@@ -408,9 +408,15 @@ export async function readModelSourceRuntimeHints(
           continue;
         }
         const val = (parsed.runtime_paths as Record<string, unknown>)[runtime];
-        if (typeof val === "string" && path.isAbsolute(val)) {
-          runtimePaths[runtime] = val;
+        if (typeof val !== "string" || !path.isAbsolute(val)) continue;
+        if (
+          runtime === "pi" &&
+          !isManagedExecutable(home, val) &&
+          !isStableBundledPiExecutable(home, val)
+        ) {
+          continue;
         }
+        runtimePaths[runtime] = val;
       }
     }
     return { environment, runtimePaths };

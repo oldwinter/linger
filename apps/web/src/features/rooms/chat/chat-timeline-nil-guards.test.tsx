@@ -90,7 +90,8 @@ describe("Core chat timeline Go nil-slice guards (#612)", () => {
       { wrapper },
     );
 
-    expect(result.current).toEqual({});
+    expect(result.current.metadata).toEqual({});
+    expect(result.current.loadingIds.size).toBe(0);
   });
 
   it("guards null segments, blocks, and attachments in messageBodyBlocks / messageBodyRuns", () => {

@@ -66,8 +66,8 @@ import { RoomDocumentSaveIndicator } from "./unified-document-body";
 const LINK_COPIED_MS = 1200;
 
 interface UnifiedDocumentPageHeaderProps {
-  /** Only the actions, for the byline row under the page title, which
-      already names the Document. */
+  /** Only the save status and actions, for the top-right bar above a page
+      whose title already names the Document. */
   byline?: boolean;
   documentContentRef: MutableRefObject<HTMLDivElement | null>;
   isWikiPage: boolean;
@@ -486,6 +486,9 @@ function UnifiedDocumentHeader({
         {breadcrumb}
         {treeButton}
         {markMomentLink}
+        {session ? (
+          <RoomDocumentSaveIndicator isEditing={isEditing} session={session} />
+        ) : null}
         {actions}
         {rename.dialog}
       </div>
@@ -730,6 +733,8 @@ function RoomDocumentActions({
       initialFocusIndex={isEditing ? 0 : 1}
       itemClassName="flex min-h-9 w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-sm outline-none hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus disabled:pointer-events-none disabled:opacity-45"
       label={t(m.documentMode)}
+      menuClassName="app-popover-card fixed z-[100] w-[128px] p-1"
+      placement="bottom-start"
       items={[
         {
           label: t(commonMessages.edit),
@@ -765,7 +770,7 @@ function RoomDocumentActions({
       ]}
       trigger={
         <>
-          <span>{isEditing ? t(m.editMode) : t(m.readMode)}</span>
+          <span>{isEditing ? t(commonMessages.edit) : t(m.read)}</span>
           <Icon icon={ArrowDown01Icon} size={14} />
         </>
       }

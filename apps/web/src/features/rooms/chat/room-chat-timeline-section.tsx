@@ -70,6 +70,7 @@ export function RoomChatTimelineSection({
     documentMetadata,
     documentTitles,
     interactions,
+    loadingDocumentIds,
     linkedPresentedMessage,
     mentionOptions,
     onboarding,
@@ -272,6 +273,7 @@ export function RoomChatTimelineSection({
         currentActorId={currentActorId}
         documentTitles={documentTitles}
         documentMetadata={documentMetadata}
+        loadingDocumentIds={loadingDocumentIds}
         initialScrollReady={timeline.initialScrollReady}
         loadingOlder={messages.isFetchingNextPage}
         linkedSource={linkedSource}

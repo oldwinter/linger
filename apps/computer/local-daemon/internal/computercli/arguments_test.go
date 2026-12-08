@@ -177,11 +177,12 @@ func TestParsedCommandShapes(t *testing.T) {
 }
 
 func TestBYORRuntimeHelpAndValidationMessagesListAllEightRuntimes(t *testing.T) {
-	wantPipeList := "codex|claude|pi|antigravity|gemini|cursor|opencode|hermes"
-	contains(t, commandHelp["runtime"], "runtime check ["+wantPipeList+"]")
-	contains(t, commandHelp["runtime"], "runtime login <"+wantPipeList+">")
-	contains(t, commandHelp["runtime check"], "runtime check ["+wantPipeList+"]")
-	contains(t, commandHelp["runtime login"], "runtime login <"+wantPipeList+">")
+	wantCheckPipeList := "codex|claude|pi|antigravity|gemini|cursor|opencode|hermes"
+	wantLoginPipeList := "codex|claude|antigravity|gemini|cursor|opencode|hermes"
+	contains(t, commandHelp["runtime"], "runtime check ["+wantCheckPipeList+"]")
+	contains(t, commandHelp["runtime"], "runtime login <"+wantLoginPipeList+">")
+	contains(t, commandHelp["runtime check"], "runtime check ["+wantCheckPipeList+"]")
+	contains(t, commandHelp["runtime login"], "runtime login <"+wantLoginPipeList+">")
 	for _, flag := range []string{"--gemini-path", "--cursor-path", "--opencode-path", "--hermes-path"} {
 		contains(t, commandHelp["runtime check"], flag)
 		contains(t, commandHelp["doctor"], flag)

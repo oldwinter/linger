@@ -344,7 +344,7 @@ describe("Local Computer gate", () => {
     ).toBeVisible();
   });
 
-  it("shows the Node.js hint once when both outdated and missing npm runtimes are listed", async () => {
+  it("shows subscription runtime update and install commands without offering standalone Pi", async () => {
     await renderShell({
       ...newMac,
       platform: "darwin",
@@ -374,13 +374,15 @@ describe("Local Computer gate", () => {
       await within(gate).findByText("npm install -g @openai/codex"),
     ).toBeVisible();
     expect(
-      within(gate).getByText("npm install -g @earendil-works/pi-coding-agent"),
-    ).toBeVisible();
-    expect(within(gate).getAllByText("Needs Node.js.")).toHaveLength(1);
+      within(gate).queryByText(
+        "npm install -g @earendil-works/pi-coding-agent",
+      ),
+    ).not.toBeInTheDocument();
+    expect(within(gate).queryByText("Needs Node.js.")).not.toBeInTheDocument();
     expect(gate).toHaveClass("overflow-x-hidden");
-    expect(
-      within(gate).getByText("npm install -g @earendil-works/pi-coding-agent"),
-    ).toHaveClass("[overflow-wrap:anywhere]");
+    expect(within(gate).getByText("npm install -g @openai/codex")).toHaveClass(
+      "[overflow-wrap:anywhere]",
+    );
   });
 
   it("lets the user browse in read-only mode with a top banner and reopen the gate", async () => {

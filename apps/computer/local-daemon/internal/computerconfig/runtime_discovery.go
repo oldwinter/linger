@@ -42,6 +42,7 @@ func SelectedRuntimePath(environment map[string]string, runtimeType string) stri
 // stateless `probe-runtimes` command.
 type RuntimeDiscoveryRequest struct {
 	ConfiguredPaths  map[string]string
+	ManagedPaths     map[string]string
 	BundledPaths     map[string]string
 	Environment      map[string]string
 	Runtimes         []string
@@ -96,6 +97,7 @@ func RuntimeDiscoveryOptions(request RuntimeDiscoveryRequest) (provider.Discover
 	}
 	return provider.DiscoveryOptions{
 		ConfiguredPaths:  selected,
+		ManagedPaths:     request.ManagedPaths,
 		BundledPaths:     request.BundledPaths,
 		Environment:      filteredEnv,
 		Runtimes:         request.Runtimes,

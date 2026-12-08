@@ -1904,33 +1904,31 @@ func baseNonManagedPiDir(baseEnvironment map[string]string, localModelsStateDir 
 
 // reconcilePiProviderAfterUnload updates Pi's cached ProviderInstallation
 // immediately when a local model unloads so Operations admitted before the
-// asynchronous Runtime discovery completes no longer carry a stale managed
-// PI_CODING_AGENT_DIR or unloaded DefaultModel.
+// asynchronous Runtime discovery completes no longer carry an unloaded
+// DefaultModel while keeping PI_CODING_AGENT_DIR pinned to managed pi-home.
 func reconcilePiProviderAfterUnload(providerCatalog *lingercontext.ProviderCatalog, environment map[string]string, localModelsStateDir, modelID string) {
 	if providerCatalog == nil {
 		return
 	}
 	gateway := localmodels.GatewayRuntime(environment, localModelsStateDir, "pi")
 	nextPiDir := strings.TrimSpace(environment["PI_CODING_AGENT_DIR"])
+	if nextPiDir == "" {
+		nextPiDir = localmodels.ManagedPiDir(localModelsStateDir)
+	}
 	providerCatalog.Update("pi", func(install *lingercontext.ProviderInstallation) {
 		if install.Environment == nil {
 			install.Environment = make(map[string]string)
 		}
 		if nextPiDir != "" {
 			setEnvFold(install.Environment, "PI_CODING_AGENT_DIR", nextPiDir)
-		} else {
-			for key, value := range install.Environment {
-				if strings.EqualFold(key, "PI_CODING_AGENT_DIR") && localmodels.IsManagedPiDir(localModelsStateDir, value) {
-					delete(install.Environment, key)
-				}
-			}
 		}
 		install.ModelGateway = gateway
 		if localmodels.IsLocalRuntimeModel(install.DefaultModel) &&
 			(!gateway || !localmodels.ManagedPiHasModel(localModelsStateDir, install.DefaultModel)) {
 			install.DefaultModel = ""
 			for _, model := range install.Models {
-				if model.IsDefault && !localmodels.IsLocalRuntimeModel(model.ID) && !localmodels.IsByokRuntimeModel(model.ID) {
+				if model.IsDefault && !localmodels.IsLocalRuntimeModel(model.ID) &&
+					(localmodels.IsByokRuntimeModel(model.ID) || localmodels.IsExternalGatewayRuntimeModel(model.ID)) {
 					install.DefaultModel = model.ID
 					break
 				}

@@ -447,7 +447,10 @@ func TestExecutorExternalGatewaySkipsSubscriptionPoolAndReleasesOnEarlyReturn(t 
 			OwnerActorID:     "u1",
 			AgentID:          "a1",
 			ScopeID:          "s1",
-			Environment:      map[string]string{"HOME": hostHome},
+			Environment: map[string]string{
+				"HOME":                hostHome,
+				"PI_CODING_AGENT_DIR": sharedPiDir,
+			},
 			ExternalGateway: &ExternalGatewayBinding{
 				ProviderID:     "extgw-magpie",
 				OpenAIBaseURL:  proxyA + "/v1",

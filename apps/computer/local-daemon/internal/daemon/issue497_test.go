@@ -63,15 +63,15 @@ func TestApplyLocalModelPiProfileFourStepLoadSwitchUnloadRegression(t *testing.T
 		t.Fatalf("step 1 local run PI_CODING_AGENT_DIR = %q, want %q", got, managedPiDir)
 	}
 
-	// Step 2: Switch back to personal remote model while local model is still loaded -> strips managed pi-home.
-	remoteRun := &provider.OperationSpec{
+	// Step 2: Managed extgw-magpie run stays on managed pi-home.
+	gatewayRun := &provider.OperationSpec{
 		Provider:    "pi",
-		Model:       "magpie/cursor/grok-4.7@500k",
+		Model:       "extgw-magpie/cursor/grok-4.7@500k",
 		Environment: map[string]string{"PI_CODING_AGENT_DIR": managedPiDir},
 	}
-	d.applyLocalModelPiProfile(remoteRun)
-	if got := remoteRun.Environment["PI_CODING_AGENT_DIR"]; got != personalPiDir {
-		t.Fatalf("step 2 remote run PI_CODING_AGENT_DIR = %q, want %q", got, personalPiDir)
+	d.applyLocalModelPiProfile(gatewayRun)
+	if got := gatewayRun.Environment["PI_CODING_AGENT_DIR"]; got != managedPiDir {
+		t.Fatalf("step 2 gateway run PI_CODING_AGENT_DIR = %q, want %q", got, managedPiDir)
 	}
 
 	// Step 3: Unload local model -> managed models.json has no active local providers.
@@ -79,7 +79,7 @@ func TestApplyLocalModelPiProfileFourStepLoadSwitchUnloadRegression(t *testing.T
 		t.Fatalf("SyncLocalPiProfile(unload): %v", err)
 	}
 
-	// Step 4: Unnamed default Pi run admitted with stale managed PI_CODING_AGENT_DIR strips it cleanly.
+	// Step 4: Unnamed default Pi run clears unloaded local DefaultModel while keeping managed pi-home pinned.
 	afterUnload := &provider.OperationSpec{
 		Provider:     "pi",
 		Model:        "",
@@ -87,8 +87,8 @@ func TestApplyLocalModelPiProfileFourStepLoadSwitchUnloadRegression(t *testing.T
 		Environment:  map[string]string{"PI_CODING_AGENT_DIR": managedPiDir},
 	}
 	d.applyLocalModelPiProfile(afterUnload)
-	if got := afterUnload.Environment["PI_CODING_AGENT_DIR"]; got != personalPiDir {
-		t.Fatalf("step 4 after-unload PI_CODING_AGENT_DIR = %q, want %q", got, personalPiDir)
+	if got := afterUnload.Environment["PI_CODING_AGENT_DIR"]; got != managedPiDir {
+		t.Fatalf("step 4 after-unload PI_CODING_AGENT_DIR = %q, want %q", got, managedPiDir)
 	}
 	if afterUnload.DefaultModel != "" {
 		t.Fatalf("step 4 after-unload DefaultModel = %q, want empty", afterUnload.DefaultModel)

@@ -581,8 +581,12 @@ func TestPropertySource1b268196aOverlayBYORRuntimeSupport(t *testing.T) {
 				t.Fatalf("expected non-nil overlay for schema=%q mode=%q runtime=%q", schema, mode, rt)
 				return
 			}
-			if overlay.Runtime != rt || overlay.Mode != mode {
-				t.Fatalf("overlay mismatch: got (%q, %q) want (%q, %q)", overlay.Mode, overlay.Runtime, mode, rt)
+			wantRuntime := rt
+			if mode == "subscription" && rt == "pi" {
+				wantRuntime = "claude"
+			}
+			if overlay.Runtime != wantRuntime || overlay.Mode != mode {
+				t.Fatalf("overlay mismatch: got (%q, %q) want (%q, %q)", overlay.Mode, overlay.Runtime, mode, wantRuntime)
 			}
 			if overlay.RuntimePaths["pi"] != filepath.Clean(absBin) {
 				t.Fatalf("expected cleaned absolute pi path %q, got %q", filepath.Clean(absBin), overlay.RuntimePaths["pi"])
@@ -607,8 +611,14 @@ func TestPropertySource1b268196aOverlayBYORRuntimeSupport(t *testing.T) {
 		})
 		defer ms.Close()
 
-		// Exhaustively verify every supported runtime (including all BYOR runtimes) round-trips through Apply and ReadOverlay.
-		for _, goodRT := range supportedRuntimes {
+		// Exhaustively verify every supported subscription runtime (including all BYOR runtimes, excluding managed-only pi) round-trips through Apply and ReadOverlay.
+		subscriptionRuntimes := make([]string, 0, len(supportedRuntimes))
+		for _, rt := range supportedRuntimes {
+			if rt != "pi" {
+				subscriptionRuntimes = append(subscriptionRuntimes, rt)
+			}
+		}
+		for _, goodRT := range subscriptionRuntimes {
 			status, err := ms.Apply(context.Background(), ModelSourceApply{
 				Mode:    "subscription",
 				Runtime: goodRT,
@@ -625,12 +635,24 @@ func TestPropertySource1b268196aOverlayBYORRuntimeSupport(t *testing.T) {
 			}
 		}
 
+		// Pi is Linger-managed for local models and BYOK only and must be rejected for subscription mode.
+		{
+			_, err := ms.Apply(context.Background(), ModelSourceApply{
+				Mode:    "subscription",
+				Runtime: "pi",
+			})
+			var msErr *ModelSourceError
+			if !errors.As(err, &msErr) || msErr.Code != "MODEL_SOURCE_INVALID" {
+				t.Fatalf("expected MODEL_SOURCE_INVALID for subscription+pi, got %v", err)
+			}
+		}
+
 		rapid.Check(t, func(t *rapid.T) {
-			// Any unsupported non-empty runtime must be rejected with MODEL_SOURCE_INVALID.
+			// Any unsupported non-empty runtime (including pi in subscription mode) must be rejected with MODEL_SOURCE_INVALID.
 			badRT := rapid.OneOf(
-				rapid.SampledFrom([]string{"unknown", "CLAUDE", "Gemini", "aider", "bad-runtime", "PI"}),
+				rapid.SampledFrom([]string{"unknown", "CLAUDE", "Gemini", "aider", "bad-runtime", "PI", "pi"}),
 				rapid.StringMatching(`[a-zA-Z0-9_-]{1,16}`).Filter(func(s string) bool {
-					return !slices.Contains(supportedRuntimes, s)
+					return !slices.Contains(subscriptionRuntimes, s)
 				}),
 			).Draw(t, "badRT")
 			_, err := ms.Apply(context.Background(), ModelSourceApply{
@@ -642,9 +664,9 @@ func TestPropertySource1b268196aOverlayBYORRuntimeSupport(t *testing.T) {
 				t.Fatalf("expected MODEL_SOURCE_INVALID for runtime %q, got %v", badRT, err)
 			}
 
-			// Periodically exercise randomized supported-runtime Apply writes as well.
+			// Periodically exercise randomized supported subscription runtime Apply writes as well.
 			if rapid.IntRange(0, 7).Draw(t, "applyValid") == 0 {
-				goodRT := rapid.SampledFrom(supportedRuntimes).Draw(t, "goodRT")
+				goodRT := rapid.SampledFrom(subscriptionRuntimes).Draw(t, "goodRT")
 				status, err := ms.Apply(context.Background(), ModelSourceApply{
 					Mode:    "subscription",
 					Runtime: goodRT,
