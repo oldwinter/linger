@@ -134,4 +134,42 @@ export const wikiLivingMessages = defineMessages("wikiLiving", {
   gardenDownloadSanitized: "Download .md",
   gardenConfirmHint:
     "Review the sanitization diff above before copying or downloading for public release.",
+  gardenRedactionInternalFrontmatter:
+    "Stripped internal LingerX sync frontmatter metadata",
+  gardenRedactionTeamhubLinks: "Stripped internal teamhub:// private links",
+  gardenRedactionInternalCitations:
+    "Stripped internal workspace room and document citation links",
+  gardenRedactionPersonalEmails: "Redacted personal email addresses",
+  gardenRedactionPhoneNumbers: "Redacted phone numbers",
+  gardenRedactionInternalIds:
+    "Redacted internal room, actor, document, and work-item IDs",
+  gardenRedactionInternalAddresses:
+    "Redacted private intranet URLs and internal IP addresses",
+  gardenRedactionPrivateContacts: "Anonymized private contact references",
+  gardenRedactionPrivateSourceEntries:
+    "Removed private conversation and email source bullets",
+  gardenSeverityCritical: "Critical",
+  gardenSeverityHigh: "High",
+  gardenSeverityMedium: "Medium",
+  gardenSeverityLow: "Low",
+  gardenMaskedChars: "[redacted {count} chars]",
+  gardenRuleOpenaiApiKey: "OpenAI API key",
+  gardenRuleAnthropicApiKey: "Anthropic API key",
+  gardenRuleGithubToken: "GitHub token",
+  gardenRuleSlackToken: "Slack token",
+  gardenRuleAwsAccessKey: "AWS access key",
+  gardenRulePrivateKey: "Private key block",
+  gardenRuleLingerCredential: "LingerX credential",
+  gardenRuleJwtToken: "JWT token",
+  gardenRuleBearerToken: "Bearer token",
+  gardenRuleUrlCredentials: "URL credentials",
+  gardenRuleUrlSecretParam: "URL secret parameter",
+  gardenRuleEnvSecret: "Environment secret assignment",
+  gardenRuleHighEntropy: "High-entropy secret",
+  gardenRuleEncodedSecret: "Encoded secret",
+  gardenRuleContextToken: "LingerX context token",
+  gardenRulePlaywrightToken: "Playwright extension token",
+  gardenRuleCookieHeader: "HTTP cookie header",
+  gardenRuleProxyAuthHeader: "Proxy authorization header",
+  gardenRuleInlineSecretBlob: "Inline base64 secret blob",
 });
