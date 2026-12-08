@@ -27,6 +27,7 @@ export interface SideChatContextMenuItem {
   onSelect: () => void;
   separatorBefore?: boolean;
   testId: string;
+  voiceClose?: boolean;
   voiceRisk?: "confirm" | "never";
 }
 
@@ -222,10 +223,7 @@ export function SideChatContextMenu({
       {items.map((item) => (
         <div key={item.id}>
           {item.separatorBefore ? (
-            <div
-              className="-mx-1 my-1 border-t border-border"
-              role="separator"
-            />
+            <hr className="-mx-1 my-1 border-0 border-t border-border" />
           ) : null}
           <button
             className={cn(
@@ -233,6 +231,7 @@ export function SideChatContextMenu({
               item.danger ? "text-destructive" : "text-foreground",
             )}
             data-testid={item.testId}
+            data-voice-close={item.voiceClose || undefined}
             data-voice-risk={item.voiceRisk}
             disabled={item.disabled}
             onClick={(event) => {

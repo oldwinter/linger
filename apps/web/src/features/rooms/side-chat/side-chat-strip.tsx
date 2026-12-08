@@ -535,6 +535,7 @@ export function SideChatStrip({
             archiveMultipleSideChats(activeItems.map((item) => item.id)),
           separatorBefore: items.length > 0,
           testId: "side-chat-context-close-all",
+          voiceClose: true,
           voiceRisk: "never",
         });
       }
@@ -588,6 +589,7 @@ export function SideChatStrip({
         onSelect: () => archiveSideChat(item.id),
         separatorBefore: true,
         testId: "side-chat-context-close",
+        voiceClose: true,
         voiceRisk: "never",
       });
       if (activeItems.length >= 2) {
@@ -604,6 +606,7 @@ export function SideChatStrip({
           label: t(sideChatMessages.closeOtherSideChats),
           onSelect: () => archiveMultipleSideChats(otherIds),
           testId: "side-chat-context-close-others",
+          voiceClose: true,
           voiceRisk: "never",
         });
       }
@@ -1157,6 +1160,7 @@ function SideChatTabPill({
               : "opacity-0 group-hover:opacity-80 group-focus-within:opacity-80 hover:!opacity-100",
           )}
           data-testid={`side-chat-tab-close-${item.id}`}
+          data-voice-close=""
           data-voice-risk="never"
           disabled={closing}
           onClick={(event) => {
