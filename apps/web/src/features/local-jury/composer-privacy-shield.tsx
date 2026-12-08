@@ -611,14 +611,17 @@ export function ComposerPrivacyShield({
   const tokenUnit = t(privacyRouterStrings.tokenUnit);
 
   return (
-    <div className="relative inline-flex shrink-0" ref={containerRef}>
+    <div
+      className="relative inline-flex max-w-full shrink-0"
+      ref={containerRef}
+    >
       <button
         aria-controls={open ? dialogId : undefined}
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-label={t(m.shieldTriggerAria)}
         className={cn(
-          "inline-flex h-7 items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          "inline-flex h-7 max-w-full items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
           hasDanger
             ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
             : isOff
@@ -630,8 +633,12 @@ export function ComposerPrivacyShield({
         ref={triggerRef}
         type="button"
       >
-        <Icon icon={hasDanger ? ShieldAlertIcon : ShieldCheckIcon} size={13} />
-        <span className="tabular-nums">
+        <Icon
+          className="shrink-0"
+          icon={hasDanger ? ShieldAlertIcon : ShieldCheckIcon}
+          size={13}
+        />
+        <span className="truncate tabular-nums">
           {pendingCount > 0
             ? t(m.shieldTriggerPending, { count: pendingCount })
             : isOff
