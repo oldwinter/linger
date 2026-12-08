@@ -5,13 +5,15 @@
 // them whole and rejects any directory that no entry owns.
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -70,11 +72,104 @@ const runnerGatewayOutput = `${typescriptGeneratedDirectory}/runner-gateway`;
 // OpenAPI server dependencies of the main generated Go module.
 export const runnerGatewayGoOutput = "go/runnergateway";
 
-const DEFAULT_OAPI_CODEGEN_ARGS = [
-  "go",
-  "run",
-  "github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.7.1",
-] as const;
+const OAPI_CODEGEN_VERSION = "v2.7.1";
+const OAPI_CODEGEN_PACKAGE = `github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@${OAPI_CODEGEN_VERSION}`;
+
+let cachedOapiCodegenBinary: string | undefined;
+
+function readPinnedGoToolchain(root = repositoryRoot): string | undefined {
+  try {
+    const goMod = readFileSync(path.join(root, "apps/teamhub/go.mod"), "utf8");
+    const match = /^toolchain\s+(go\S+)\s*$/m.exec(goMod);
+    return match?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+function goMinorPrefix(version: string): string | undefined {
+  const match = /^(go\d+\.\d+)\./.exec(version.trim());
+  return match?.[1];
+}
+
+export function resolveOapiCodegenToolsDir(
+  env: NodeJS.ProcessEnv = process.env,
+  root: string = repositoryRoot,
+): string {
+  if (env.CI === "true") {
+    return path.join(root, ".cache", "contracts-tools");
+  }
+  const xdg = env.XDG_CACHE_HOME?.trim();
+  if (xdg && path.isAbsolute(xdg)) {
+    return path.join(xdg, "linger", "teamhub-tools");
+  }
+  const home = env.HOME?.trim() || homedir();
+  if (home && path.isAbsolute(home)) {
+    return path.join(home, ".cache", "linger", "teamhub-tools");
+  }
+  return path.join(root, ".cache", "contracts-tools");
+}
+
+function resolveGoBuildEnvironment(): {
+  env: NodeJS.ProcessEnv;
+  goVersion: string;
+} {
+  const env: NodeJS.ProcessEnv = { ...process.env, CGO_ENABLED: "0" };
+  const hostVersion = execFileSync("go", ["env", "GOVERSION"], {
+    cwd: repositoryRoot,
+    encoding: "utf8",
+    env,
+  }).trim();
+  const requested = env.GOTOOLCHAIN?.trim();
+  const pinned = readPinnedGoToolchain();
+  const pinnedMinor = pinned ? goMinorPrefix(pinned) : undefined;
+  if (
+    (!requested || requested === "auto") &&
+    pinned &&
+    pinnedMinor &&
+    !hostVersion.startsWith(`${pinnedMinor}.`)
+  ) {
+    env.GOTOOLCHAIN = pinned;
+    return { env, goVersion: pinned };
+  }
+  return { env, goVersion: hostVersion };
+}
+
+function ensureOapiCodegenBinary(): string {
+  if (cachedOapiCodegenBinary && existsSync(cachedOapiCodegenBinary)) {
+    return cachedOapiCodegenBinary;
+  }
+  const { env, goVersion } = resolveGoBuildEnvironment();
+  const toolsDir = resolveOapiCodegenToolsDir();
+  const exe = process.platform === "win32" ? ".exe" : "";
+  const binaryPath = path.join(
+    toolsDir,
+    `oapi-codegen-${OAPI_CODEGEN_VERSION}-${goVersion}${exe}`,
+  );
+  if (existsSync(binaryPath)) {
+    cachedOapiCodegenBinary = binaryPath;
+    return binaryPath;
+  }
+  mkdirSync(toolsDir, { recursive: true });
+  const installDir = mkdtempSync(path.join(toolsDir, "install."));
+  try {
+    execFileSync("go", ["install", "-trimpath", OAPI_CODEGEN_PACKAGE], {
+      cwd: repositoryRoot,
+      env: { ...env, GOBIN: installDir },
+      stdio: "inherit",
+    });
+    const builtBinary = path.join(installDir, `oapi-codegen${exe}`);
+    try {
+      renameSync(builtBinary, binaryPath);
+    } catch (error) {
+      if (!existsSync(binaryPath)) throw error;
+    }
+  } finally {
+    rmSync(installDir, { force: true, recursive: true });
+  }
+  cachedOapiCodegenBinary = binaryPath;
+  return binaryPath;
+}
 
 function run(command: string, args: string[]) {
   execFileSync(command, args, { cwd: repositoryRoot, stdio: "inherit" });
@@ -87,10 +182,7 @@ function runNodeTool(relativeScript: string, args: string[]) {
 function runOapiCodegen(args: string[]) {
   const configured = process.env.OAPI_CODEGEN_COMMAND?.trim();
   if (!configured) {
-    run(DEFAULT_OAPI_CODEGEN_ARGS[0], [
-      ...DEFAULT_OAPI_CODEGEN_ARGS.slice(1),
-      ...args,
-    ]);
+    run(ensureOapiCodegenBinary(), args);
     return;
   }
   if (!/[|&;<>()$`\\"'\n]/u.test(configured)) {
