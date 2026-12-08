@@ -2833,11 +2833,14 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
     const store = new BundleStoreModule({ home, target: "darwin-arm64" });
     const watchdog = new HealthWatchdogModule();
     const config = new ConfigStore(path.join(home, "config.json"));
+    // Pin the clock so setup I/O can never consume the 80ms cooldown window
+    // before applyStaged runs (the CI runner can stall for >70ms here).
+    const cooldownNowMs = Date.now();
     config.update({
       autoInstallUpdatesWhenIdle: true,
       lastUpdateInstall: {
         version: "0.3.6",
-        installedAt: new Date(Date.now() - 10).toISOString(),
+        installedAt: new Date(cooldownNowMs - 10).toISOString(),
         forced: false,
       },
     });
@@ -2853,6 +2856,7 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       rollbackPauseMs: 0,
       idleDebounceMs: 1_000,
       updateCooldownMs: 80,
+      now: () => cooldownNowMs,
       healthGateTimeoutMs: 60,
       healthGateIntervalMs: 15,
     });
@@ -2916,11 +2920,14 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
     const store = new BundleStoreModule({ home, target: "darwin-arm64" });
     const watchdog = new HealthWatchdogModule();
     const config = new ConfigStore(path.join(home, "config.json"));
+    // Pin the clock so setup I/O can never consume the 60ms cooldown window
+    // before applyStaged runs (the CI runner can stall for >50ms here).
+    const cooldownNowMs = Date.now();
     config.update({
       autoInstallUpdatesWhenIdle: true,
       lastUpdateInstall: {
         version: "0.3.6",
-        installedAt: new Date(Date.now() - 10).toISOString(),
+        installedAt: new Date(cooldownNowMs - 10).toISOString(),
         forced: false,
       },
     });
@@ -2935,6 +2942,7 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       rollbackPauseMs: 0,
       idleDebounceMs: 60_000,
       updateCooldownMs: 60,
+      now: () => cooldownNowMs,
       healthGateTimeoutMs: 60,
       healthGateIntervalMs: 15,
     });
