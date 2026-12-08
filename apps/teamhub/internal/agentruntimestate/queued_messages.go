@@ -102,6 +102,8 @@ func (s *Service) PromoteQueuedRoomMessageToSteer(ctx context.Context, tenantID,
 					}
 					changed, err := queries.PromoteQueuedInboxInputToSteer(ctx, store.PromoteQueuedInboxInputToSteerParams{
 						SteerGroupID: ids.Prefixed("steer-"),
+						TargetRunID:  activeRun.RunID,
+						SteerActorID: callerActorID,
 						ContextKey:   contextKey,
 						InputID:      input.InputID,
 					})
