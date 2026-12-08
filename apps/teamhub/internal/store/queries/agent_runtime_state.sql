@@ -595,6 +595,18 @@ WHERE context_key=sqlc.arg(context_key)::text
   AND status='steering'
   AND steer_group_id=sqlc.arg(steer_group_id)::text;
 
+-- name: GetAgentContextActiveExternalTaint :one
+SELECT agent_context_active_external_taint(sqlc.arg(context_key)::text)::jsonb AS external_taint;
+
+-- name: DoesAgentLocalRunMatchInbox :one
+SELECT agent_local_run_matches_inbox(sqlc.arg(run_id)::text, sqlc.arg(inbox_id)::text)::boolean;
+
+-- name: GetMessageSteerSafety :one
+SELECT message_kind, delivery_mode, external_trigger, external_non_owner
+FROM messages
+WHERE id = sqlc.arg(message_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;
+
 -- name: CompleteAgentRuntimeSteerInput :execrows
 UPDATE agent_runtime_inputs
 SET status='handled',selection_result=sqlc.arg(selection_result)::jsonb,
