@@ -5,11 +5,14 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,7 +26,7 @@ type bridgeTestClient struct {
 	scanner *bufio.Scanner
 }
 
-func dialBridgeClient(t *testing.T, socketPath string) *bridgeTestClient {
+func dialBridgeClientRaw(t *testing.T, socketPath string) *bridgeTestClient {
 	t.Helper()
 	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(t.Context(), "unix", socketPath)
 	if err != nil {
@@ -33,6 +36,34 @@ func dialBridgeClient(t *testing.T, socketPath string) *bridgeTestClient {
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	return &bridgeTestClient{conn: conn, scanner: scanner}
+}
+
+func readBridgeToken(t *testing.T, socketPath string) string {
+	t.Helper()
+	raw, err := os.ReadFile(desktopBridgeTokenPath(socketPath))
+	if err != nil {
+		t.Fatalf("read desktop bridge token: %v", err)
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func dialBridgeClient(t *testing.T, socketPath string, features ...string) *bridgeTestClient {
+	t.Helper()
+	client := dialBridgeClientRaw(t, socketPath)
+	token := readBridgeToken(t, socketPath)
+	payload := map[string]any{
+		"type":       "hello",
+		"auth_token": token,
+	}
+	if len(features) > 0 {
+		payload["features"] = features
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal hello: %v", err)
+	}
+	client.send(t, string(encoded))
+	return client
 }
 
 func (c *bridgeTestClient) send(t *testing.T, line string) {
@@ -131,6 +162,17 @@ func TestDesktopBridgeDetachReconnectPermissionsAndShutdown(t *testing.T) {
 	if sockInfo.Mode()&os.ModeSocket == 0 || sockInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("socket mode = %v (%o), want socket 0600", sockInfo.Mode(), sockInfo.Mode().Perm())
 	}
+	tokenPath := desktopBridgeTokenPath(socketPath)
+	tokenInfo, err := os.Lstat(tokenPath)
+	if err != nil {
+		t.Fatalf("lstat token: %v", err)
+	}
+	if !tokenInfo.Mode().IsRegular() || tokenInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("token mode = %v (%o), want regular file 0600", tokenInfo.Mode(), tokenInfo.Mode().Perm())
+	}
+	if token := readBridgeToken(t, socketPath); len(token) != 64 {
+		t.Fatalf("token length = %d, want 64 hex chars", len(token))
+	}
 
 	// Client 1 connects and immediately receives status with identity fields.
 	client1 := dialBridgeClient(t, socketPath)
@@ -216,6 +258,9 @@ func TestDesktopBridgeDetachReconnectPermissionsAndShutdown(t *testing.T) {
 	}
 	if _, err := os.Lstat(socketPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("socket still exists after Close: %v", err)
+	}
+	if _, err := os.Lstat(tokenPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("token still exists after Close: %v", err)
 	}
 }
 
@@ -407,7 +452,7 @@ func TestDesktopBridgeSecurityChecksAndStaleSocketCleanup(t *testing.T) {
 		rejectNext = true
 		mu.Unlock()
 
-		rejected := dialBridgeClient(t, socketPath)
+		rejected := dialBridgeClientRaw(t, socketPath)
 		_ = rejected.conn.SetReadDeadline(time.Now().Add(time.Second))
 		if rejected.scanner.Scan() {
 			t.Fatalf("rejected peer unexpectedly received data: %q", rejected.scanner.Text())
@@ -464,5 +509,267 @@ func TestDesktopBridgePrepareShutdownPreservesReasonUntilShutdown(t *testing.T) 
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("shutdown callback did not fire")
+	}
+}
+
+func TestDesktopBridgeTokenHandshakeRejectsUnauthorizedWithoutEvictingActiveClient(t *testing.T) {
+	dir := shortTempSocketDir(t)
+	socketPath := filepath.Join(dir, "desktop-bridge.sock")
+
+	source := &fakeStatusSource{state: "connecting", active: 1}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	shutdownReasons := make(chan string, 1)
+	bridge := newDesktopBridge(desktopBridgeOptions{
+		SocketPath:        socketPath,
+		StatusInterval:    10 * time.Millisecond,
+		OrphanTimeout:     time.Minute,
+		PermissionTimeout: 5 * time.Second,
+		HandshakeTimeout:  120 * time.Millisecond,
+	})
+	if err := bridge.Start(ctx, source, func(reason string) {
+		shutdownReasons <- reason
+		cancel()
+	}); err != nil {
+		t.Fatalf("bridge.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = bridge.Close() })
+
+	// Legitimate client1 authenticates with the 0600 token and announces permissions.v1.
+	client1 := dialBridgeClient(t, socketPath, desktopPermissionsFeature)
+	_ = client1.nextStatus(t, 2*time.Second)
+
+	// Start an in-flight permission request on client1 so any unintended eviction
+	// immediately fails or interrupts the RPC.
+	type permResult struct {
+		perms []localtools.LingerPermission
+		err   error
+	}
+	permCh := make(chan permResult, 1)
+	go func() {
+		perms, err := bridge.LingerPermissions(t.Context(), "status", "")
+		permCh <- permResult{perms: perms, err: err}
+	}()
+	var permReqID string
+	for {
+		msg := client1.nextJSON(t, 2*time.Second)
+		if msg["type"] == "permission.request" {
+			permReqID = msg["id"].(string)
+			break
+		}
+	}
+
+	assertRejected := func(name string, sendPayload string) {
+		t.Helper()
+		attacker := dialBridgeClientRaw(t, socketPath)
+		if sendPayload != "" {
+			attacker.send(t, sendPayload)
+		}
+		_ = attacker.conn.SetReadDeadline(time.Now().Add(time.Second))
+		if attacker.scanner.Scan() {
+			t.Fatalf("%s unexpectedly received data: %q", name, attacker.scanner.Text())
+		}
+	}
+
+	assertRejected("missing auth_token", `{"type":"hello","features":["permissions.v1"]}`)
+	assertRejected("wrong auth_token", `{"type":"hello","auth_token":"`+strings.Repeat("0", 64)+`","features":["permissions.v1"]}`)
+	assertRejected("unauthenticated shutdown", `{"type":"shutdown","reason":"hijack"}`)
+	assertRejected("invalid json", `{not-valid-json`)
+	assertRejected("silent handshake timeout", "")
+
+	// None of the unauthorized peers may have triggered shutdown.
+	select {
+	case reason := <-shutdownReasons:
+		t.Fatalf("unauthorized peer triggered shutdown: %q", reason)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// client1 must still be active and complete the pending permission RPC and status updates.
+	client1.send(t, `{"type":"permission.response","id":"`+permReqID+`","ok":true,"permissions":[{"id":"accessibility","state":"granted","relaunch_required":false}]}`)
+	select {
+	case res := <-permCh:
+		if res.err != nil || len(res.perms) != 1 || res.perms[0].State != "granted" {
+			t.Fatalf("permission round-trip after unauthorized attempts = %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("permission RPC did not complete on client1")
+	}
+
+	source.set("connected", 2)
+	updated := client1.nextStatus(t, 2*time.Second)
+	if updated.GatewayState != "connected" || updated.ActiveOperations != 2 {
+		t.Fatalf("client1 status after unauthorized attempts = %+v", updated)
+	}
+
+	// A legitimate authenticated client2 cleanly replaces client1.
+	client2 := dialBridgeClient(t, socketPath, desktopPermissionsFeature)
+	got2 := client2.nextStatus(t, 2*time.Second)
+	if got2.GatewayState != "connected" || got2.ActiveOperations != 2 {
+		t.Fatalf("client2 status = %+v", got2)
+	}
+	_ = client1.conn.SetReadDeadline(time.Now().Add(time.Second))
+	if client1.scanner.Scan() {
+		t.Fatalf("expected replaced client1 to observe EOF, got %q", client1.scanner.Text())
+	}
+}
+
+func TestDesktopBridgeSocketPathSymmetryAndFallbackHierarchy(t *testing.T) {
+	uid := os.Geteuid()
+	uidPtr := &uid
+
+	// Short state directory stays co-located.
+	shortState := "/tmp/linger/state"
+	got, err := desktopBridgeSocketPath(shortState, &desktopBridgeSocketPathOptions{UID: uidPtr, Env: map[string]string{}})
+	if err != nil {
+		t.Fatalf("desktopBridgeSocketPath(short): %v", err)
+	}
+	if got != filepath.Join(shortState, desktopBridgeSocketName) {
+		t.Fatalf("short path = %q, want %q", got, filepath.Join(shortState, desktopBridgeSocketName))
+	}
+
+	// Shared cross-language test vector matching Desktop vitest test.
+	longState := "/opt/linger/" + strings.Repeat("segment-", 16) + "state"
+	sum := sha256.Sum256([]byte(longState))
+	wantDigest := hex.EncodeToString(sum[:])[:16]
+
+	base := shortTempSocketDir(t)
+	xdgDir := filepath.Join(base, "xdg")
+	tmpPrivateDir := filepath.Join(base, "tmpd")
+	homeDir := filepath.Join(base, "home")
+	for _, d := range []string{xdgDir, tmpPrivateDir, homeDir} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(homeDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	// Priority 1: owned 0700 XDG_RUNTIME_DIR wins over TMPDIR and HOME.
+	p1, err := desktopBridgeSocketPath(longState, &desktopBridgeSocketPathOptions{
+		UID: uidPtr,
+		Env: map[string]string{
+			"XDG_RUNTIME_DIR": xdgDir,
+			"TMPDIR":          tmpPrivateDir,
+			"HOME":            homeDir,
+		},
+		TmpDir: base,
+	})
+	if err != nil {
+		t.Fatalf("priority 1: %v", err)
+	}
+	wantP1 := filepath.Join(xdgDir, "lx-db-"+strconv.Itoa(uid)+"-"+wantDigest, desktopBridgeSocketName)
+	if p1 != wantP1 || len([]byte(p1)) > 100 {
+		t.Fatalf("priority 1 = %q (len %d), want %q", p1, len([]byte(p1)), wantP1)
+	}
+
+	// Broad XDG_RUNTIME_DIR (0755) or symlink is skipped -> Priority 2 (owned 0700 TMPDIR).
+	broadXDG := filepath.Join(base, "xdg-broad")
+	if err := os.Mkdir(broadXDG, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(broadXDG, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p2, err := desktopBridgeSocketPath(longState, &desktopBridgeSocketPathOptions{
+		UID: uidPtr,
+		Env: map[string]string{
+			"XDG_RUNTIME_DIR": broadXDG,
+			"TMPDIR":          tmpPrivateDir,
+			"HOME":            homeDir,
+		},
+		TmpDir: base,
+	})
+	if err != nil {
+		t.Fatalf("priority 2: %v", err)
+	}
+	wantP2 := filepath.Join(tmpPrivateDir, "lx-db-"+strconv.Itoa(uid)+"-"+wantDigest, desktopBridgeSocketName)
+	if p2 != wantP2 {
+		t.Fatalf("priority 2 = %q, want %q", p2, wantP2)
+	}
+
+	// Symlink TMPDIR is skipped -> Priority 3 (owned 0750 HOME).
+	linkTMP := filepath.Join(base, "tmp-link")
+	if err := os.Symlink(tmpPrivateDir, linkTMP); err != nil {
+		t.Fatal(err)
+	}
+	p3, err := desktopBridgeSocketPath(longState, &desktopBridgeSocketPathOptions{
+		UID: uidPtr,
+		Env: map[string]string{
+			"XDG_RUNTIME_DIR": broadXDG,
+			"TMPDIR":          linkTMP,
+			"HOME":            homeDir,
+		},
+		TmpDir: base,
+	})
+	if err != nil {
+		t.Fatalf("priority 3: %v", err)
+	}
+	wantP3 := filepath.Join(homeDir, ".lx-db-"+strconv.Itoa(uid)+"-"+wantDigest, desktopBridgeSocketName)
+	if p3 != wantP3 {
+		t.Fatalf("priority 3 = %q, want %q", p3, wantP3)
+	}
+
+	// Group-writable HOME is skipped -> Priority 4 (sticky / private tmpDir).
+	writableHome := filepath.Join(base, "home-writable")
+	if err := os.Mkdir(writableHome, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(writableHome, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	stickyTmp := filepath.Join(base, "sticky")
+	if err := os.Mkdir(stickyTmp, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stickyTmp, os.ModeSticky|0o777); err != nil {
+		t.Fatal(err)
+	}
+	p4, err := desktopBridgeSocketPath(longState, &desktopBridgeSocketPathOptions{
+		UID: uidPtr,
+		Env: map[string]string{
+			"HOME": writableHome,
+		},
+		TmpDir: stickyTmp,
+	})
+	if err != nil {
+		t.Fatalf("priority 4: %v", err)
+	}
+	wantP4 := filepath.Join(stickyTmp, "lx-db-"+strconv.Itoa(uid)+"-"+wantDigest, desktopBridgeSocketName)
+	if p4 != wantP4 {
+		t.Fatalf("priority 4 = %q, want %q", p4, wantP4)
+	}
+
+	// Pre-existing broad-permission fallback subdir under stickyTmp is rejected (fail-closed).
+	squattedDir := filepath.Dir(wantP4)
+	if err := os.Mkdir(squattedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(squattedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := desktopBridgeSocketPath(longState, &desktopBridgeSocketPathOptions{
+		UID:    uidPtr,
+		Env:    map[string]string{},
+		TmpDir: stickyTmp,
+	}); err == nil {
+		t.Fatal("expected fail-closed error for broad-permission pre-existing fallback subdir")
+	}
+
+	// Non-sticky world-writable tmpDir is rejected (fail-closed).
+	nonStickyTmp := filepath.Join(base, "world")
+	if err := os.Mkdir(nonStickyTmp, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nonStickyTmp, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := desktopBridgeSocketPath(longState, &desktopBridgeSocketPathOptions{
+		UID:    uidPtr,
+		Env:    map[string]string{},
+		TmpDir: nonStickyTmp,
+	}); err == nil {
+		t.Fatal("expected fail-closed error for non-sticky world-writable tmpDir")
 	}
 }
