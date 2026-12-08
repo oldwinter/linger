@@ -733,6 +733,12 @@ func run(args []string) (resultErr error) {
 		hasGitBash := resolvedGitBashPath != ""
 		daemonWindowsGitBash = &hasGitBash
 	}
+	desktopBridgeSocket := strings.TrimSpace(parsed.desktopSocket)
+	if desktopBridgeSocket != "" {
+		if absSocket, absErr := filepath.Abs(desktopBridgeSocket); absErr == nil {
+			desktopBridgeSocket = absSocket
+		}
+	}
 	localDaemon, err = daemon.New(daemon.Options{
 		ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
 		Runtimes:           runtimes,
@@ -750,6 +756,8 @@ func run(args []string) (resultErr error) {
 		IdentityStore: transport.IdentityFileStore{Path: filepath.Join(computer.StateDirectory, "daemon-identity.json")},
 		Executor: provider.Executor{
 			TempBase: operationTempBase, RuntimeHomeRoot: filepath.Join(computer.StateDirectory, "runtime-homes"),
+			StateDirectory:        computer.StateDirectory,
+			DesktopBridgeSocket:   desktopBridgeSocket,
 			CodexModelSessionHome: codexModelSessions.Home(),
 			PiMCPExtension:        piExtension,
 			WindowsGitBashPath:    resolvedGitBashPath,
