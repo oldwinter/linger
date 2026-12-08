@@ -74,6 +74,7 @@ const (
 	KindSystemTelemetry      = "system_telemetry"
 	KindLocalAiControl       = "local_ai_control"
 	KindSubscriptionPoolSync = "subscription_pool_sync"
+	KindAntigravityVault     = "antigravity_vault"
 	KindGoogleDirect         = "google_direct"
 	TargetOperation          = "operation"
 	TargetProvider           = "provider"
@@ -125,6 +126,7 @@ var AgentToDaemonMessages = []Message{
 	{Name: "CapabilitySystemTelemetry", Type: "execute", Match: map[string]string{"kind": "system_telemetry"}},
 	{Name: "CapabilityLocalAiControl", Type: "execute", Match: map[string]string{"kind": "local_ai_control"}},
 	{Name: "CapabilitySubscriptionPoolSync", Type: "execute", Match: map[string]string{"kind": "subscription_pool_sync"}},
+	{Name: "CapabilityAntigravityVault", Type: "execute", Match: map[string]string{"kind": "antigravity_vault"}},
 	{Name: "CapabilityGoogleDirect", Type: "execute", Match: map[string]string{"kind": "google_direct"}},
 	{Name: "OperationPrepare", Type: "prepare", Match: map[string]string{"target": "operation"}},
 	{Name: "ProviderPrepare", Type: "prepare", Match: map[string]string{"target": "provider"}},
@@ -189,6 +191,8 @@ var DaemonToAgentMessages = []Message{
 	{Name: "CapabilityLocalAiControlFailed", Type: "executed", Match: map[string]string{"kind": "local_ai_control", "outcome": "failed"}},
 	{Name: "CapabilitySubscriptionPoolSyncSucceeded", Type: "executed", Match: map[string]string{"kind": "subscription_pool_sync", "outcome": "succeeded"}},
 	{Name: "CapabilitySubscriptionPoolSyncFailed", Type: "executed", Match: map[string]string{"kind": "subscription_pool_sync", "outcome": "failed"}},
+	{Name: "CapabilityAntigravityVaultSucceeded", Type: "executed", Match: map[string]string{"kind": "antigravity_vault", "outcome": "succeeded"}},
+	{Name: "CapabilityAntigravityVaultFailed", Type: "executed", Match: map[string]string{"kind": "antigravity_vault", "outcome": "failed"}},
 	{Name: "CapabilityGoogleDirectSucceeded", Type: "executed", Match: map[string]string{"kind": "google_direct", "outcome": "succeeded"}},
 	{Name: "CapabilityGoogleDirectFailed", Type: "executed", Match: map[string]string{"kind": "google_direct", "outcome": "failed"}},
 	{Name: "OperationPrepared", Type: "prepared", Match: map[string]string{"target": "operation"}},
@@ -1638,13 +1642,14 @@ func (SubscriptionProfileConfig) RequiredFields() []string {
 
 // SubscriptionProfileRuntimeState mirrors the SubscriptionProfileRuntimeState schema shape.
 type SubscriptionProfileRuntimeState struct {
-	ID            string                   `json:"id"`
-	Runtime       string                   `json:"runtime"`
-	Status        string                   `json:"status"`
-	CooldownUntil string                   `json:"cooldown_until,omitempty"`
-	LastError     string                   `json:"last_error,omitempty"`
-	Usage         SubscriptionProfileUsage `json:"usage"`
-	UpdatedAt     string                   `json:"updated_at,omitempty"`
+	ID              string                   `json:"id"`
+	Runtime         string                   `json:"runtime"`
+	Status          string                   `json:"status"`
+	CooldownUntil   string                   `json:"cooldown_until,omitempty"`
+	BucketCooldowns json.RawMessage          `json:"bucket_cooldowns,omitempty"`
+	LastError       string                   `json:"last_error,omitempty"`
+	Usage           SubscriptionProfileUsage `json:"usage"`
+	UpdatedAt       string                   `json:"updated_at,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a SubscriptionProfileRuntimeState.
@@ -1748,6 +1753,159 @@ func (RunnerSubscriptionPool) FixedFields() map[string]string {
 // RequiredFields lists the keys a RunnerSubscriptionPool must carry.
 func (RunnerSubscriptionPool) RequiredFields() []string {
 	return []string{"type", "protocol_version", "runner_id", "sent_at", "revision", "profiles"}
+}
+
+// AntigravityVaultCurrentAccount mirrors the AntigravityVaultCurrentAccount schema shape.
+type AntigravityVaultCurrentAccount struct {
+	Present        bool   `json:"present"`
+	Saved          bool   `json:"saved"`
+	AccountID      string `json:"account_id,omitempty"`
+	Email          string `json:"email,omitempty"`
+	DisplayName    string `json:"display_name,omitempty"`
+	Subject        string `json:"subject,omitempty"`
+	AuthMethod     string `json:"auth_method,omitempty"`
+	AccountKeyHash string `json:"account_key_hash,omitempty"`
+	StorageMode    string `json:"storage_mode"`
+	Revision       string `json:"revision,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a AntigravityVaultCurrentAccount.
+func (AntigravityVaultCurrentAccount) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a AntigravityVaultCurrentAccount must carry.
+func (AntigravityVaultCurrentAccount) RequiredFields() []string {
+	return []string{"present", "saved", "storage_mode"}
+}
+
+// AntigravityVaultAccount mirrors the AntigravityVaultAccount schema shape.
+type AntigravityVaultAccount struct {
+	ID              string                   `json:"id"`
+	Email           string                   `json:"email,omitempty"`
+	DisplayName     string                   `json:"display_name"`
+	Subject         string                   `json:"subject,omitempty"`
+	AuthMethod      string                   `json:"auth_method,omitempty"`
+	AccountKeyHash  string                   `json:"account_key_hash"`
+	IsActive        bool                     `json:"is_active"`
+	StorageMode     string                   `json:"storage_mode"`
+	Priority        uint64                   `json:"priority"`
+	Enabled         bool                     `json:"enabled"`
+	Status          string                   `json:"status"`
+	CooldownUntil   string                   `json:"cooldown_until,omitempty"`
+	BucketCooldowns json.RawMessage          `json:"bucket_cooldowns,omitempty"`
+	LastError       string                   `json:"last_error,omitempty"`
+	Usage           SubscriptionProfileUsage `json:"usage"`
+	CreatedAt       string                   `json:"created_at"`
+	UpdatedAt       string                   `json:"updated_at"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a AntigravityVaultAccount.
+func (AntigravityVaultAccount) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a AntigravityVaultAccount must carry.
+func (AntigravityVaultAccount) RequiredFields() []string {
+	return []string{"id", "display_name", "account_key_hash", "is_active", "storage_mode", "priority", "enabled", "status", "usage", "created_at", "updated_at"}
+}
+
+// AntigravityVaultSnapshot mirrors the AntigravityVaultSnapshot schema shape.
+type AntigravityVaultSnapshot struct {
+	StorageMode     string                         `json:"storage_mode"`
+	Revision        string                         `json:"revision,omitempty"`
+	CurrentAccount  AntigravityVaultCurrentAccount `json:"current_account"`
+	Accounts        []AntigravityVaultAccount      `json:"accounts"`
+	Changed         *bool                          `json:"changed,omitempty"`
+	Deduplicated    *bool                          `json:"deduplicated,omitempty"`
+	TargetAccountID string                         `json:"target_account_id,omitempty"`
+	InvalidatedOk   *bool                          `json:"invalidated_ok,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a AntigravityVaultSnapshot.
+func (AntigravityVaultSnapshot) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a AntigravityVaultSnapshot must carry.
+func (AntigravityVaultSnapshot) RequiredFields() []string {
+	return []string{"storage_mode", "current_account", "accounts"}
+}
+
+// CapabilityAntigravityVault mirrors the CapabilityAntigravityVault schema shape.
+type CapabilityAntigravityVault struct {
+	ProtocolVersion  string   `json:"protocol_version"`
+	CommandID        string   `json:"command_id"`
+	RunnerID         string   `json:"runner_id"`
+	TenantID         string   `json:"tenant_id"`
+	OwnerActorID     string   `json:"owner_actor_id"`
+	ConnectionEpoch  uint64   `json:"connection_epoch"`
+	ExpiresAt        string   `json:"expires_at"`
+	Type             string   `json:"type"`
+	Kind             string   `json:"kind"`
+	Action           string   `json:"action"`
+	AccountID        string   `json:"account_id,omitempty"`
+	DisplayName      string   `json:"display_name,omitempty"`
+	Priority         *uint64  `json:"priority,omitempty"`
+	Enabled          *bool    `json:"enabled,omitempty"`
+	AccountIDs       []string `json:"account_ids,omitempty"`
+	ExpectedRevision string   `json:"expected_revision,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityAntigravityVault.
+func (CapabilityAntigravityVault) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "execute", "kind": "antigravity_vault"}
+}
+
+// RequiredFields lists the keys a CapabilityAntigravityVault must carry.
+func (CapabilityAntigravityVault) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "action"}
+}
+
+// CapabilityAntigravityVaultSucceeded mirrors the CapabilityAntigravityVaultSucceeded schema shape.
+type CapabilityAntigravityVaultSucceeded struct {
+	ProtocolVersion string                   `json:"protocol_version"`
+	CommandID       string                   `json:"command_id"`
+	RunnerID        string                   `json:"runner_id"`
+	TenantID        string                   `json:"tenant_id"`
+	OwnerActorID    string                   `json:"owner_actor_id"`
+	ConnectionEpoch uint64                   `json:"connection_epoch"`
+	ExpiresAt       string                   `json:"expires_at"`
+	Type            string                   `json:"type"`
+	Kind            string                   `json:"kind"`
+	Action          string                   `json:"action"`
+	Outcome         string                   `json:"outcome"`
+	Snapshot        AntigravityVaultSnapshot `json:"snapshot"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityAntigravityVaultSucceeded.
+func (CapabilityAntigravityVaultSucceeded) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "antigravity_vault", "outcome": "succeeded"}
+}
+
+// RequiredFields lists the keys a CapabilityAntigravityVaultSucceeded must carry.
+func (CapabilityAntigravityVaultSucceeded) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "action", "outcome", "snapshot"}
+}
+
+// CapabilityAntigravityVaultFailed mirrors the CapabilityAntigravityVaultFailed schema shape.
+type CapabilityAntigravityVaultFailed struct {
+	ProtocolVersion string           `json:"protocol_version"`
+	CommandID       string           `json:"command_id"`
+	RunnerID        string           `json:"runner_id"`
+	TenantID        string           `json:"tenant_id"`
+	OwnerActorID    string           `json:"owner_actor_id"`
+	ConnectionEpoch uint64           `json:"connection_epoch"`
+	ExpiresAt       string           `json:"expires_at"`
+	Type            string           `json:"type"`
+	Kind            string           `json:"kind"`
+	Action          string           `json:"action"`
+	Outcome         string           `json:"outcome"`
+	Error           AgentRunnerError `json:"error"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityAntigravityVaultFailed.
+func (CapabilityAntigravityVaultFailed) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "antigravity_vault", "outcome": "failed"}
+}
+
+// RequiredFields lists the keys a CapabilityAntigravityVaultFailed must carry.
+func (CapabilityAntigravityVaultFailed) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "action", "outcome", "error"}
 }
 
 // GoogleDirectTokenHealth mirrors the GoogleDirectTokenHealth schema shape.

@@ -446,6 +446,15 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 				slog.Warn("subscription_pool.sync_outcome_not_sent", "error", err)
 			}
 		}()
+	case protocol.CommandCapabilityAntigravityVault:
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
+			return errors.New("Antigravity account vault command uses a stale connection epoch")
+		}
+		go func() {
+			if err := d.handleAntigravityVaultCommand(connectionCtx, stream, command); err != nil {
+				slog.Warn("antigravity_vault.outcome_not_sent", "error", err)
+			}
+		}()
 	case protocol.CommandCapabilityGoogleDirect:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Direct Google OAuth command uses a stale connection epoch")
@@ -512,6 +521,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.quotaLimitMetadata.Store(slices.Contains(command.ServiceFeatures, serviceFeatureQuotaLimitMetadata))
 	subscriptionPoolSync := slices.Contains(command.ServiceFeatures, serviceFeatureSubscriptionPoolSync)
 	d.subscriptionPoolSync.Store(subscriptionPoolSync)
+	d.antigravityVault.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityVault))
 	d.googleDirect.Store(slices.Contains(command.ServiceFeatures, serviceFeatureGoogleDirect))
 	d.operationBackgroundWait.Store(slices.Contains(command.ServiceFeatures, serviceFeatureOperationBackgroundWait))
 	d.dynamicReasoningEfforts.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDynamicReasoningEfforts))
@@ -815,6 +825,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.subscriptionPoolSync.Store(false)
 	}
 	if cleared {
+		d.antigravityVault.Store(false)
 		d.googleDirect.Store(false)
 	}
 	d.connectionMu.Unlock()

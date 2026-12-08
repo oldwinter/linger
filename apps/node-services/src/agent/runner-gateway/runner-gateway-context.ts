@@ -65,6 +65,7 @@ import type { ModelQueue } from "./model-queue.js";
 import type { RunnerModelInvocation } from "./runner-model-invocation.js";
 import type { RunnerSessionCompaction } from "./runner-session-compaction.js";
 import type { RunnerSubscriptionPool } from "./runner-subscription-pool.js";
+import type { RunnerAntigravityVault } from "./runner-antigravity-vault.js";
 import type { RunnerGoogleDirect } from "./runner-google-direct.js";
 import type { TeamHubSubscriptionPoolClient } from "./teamhub-subscription-pool-client.js";
 
@@ -459,6 +460,7 @@ export interface RunnerGatewayControllers {
   readonly localSpeech: () => RunnerLocalSpeech;
   readonly localTts: () => RunnerLocalTts;
   readonly subscriptionPool: () => RunnerSubscriptionPool;
+  readonly antigravityVault: () => RunnerAntigravityVault;
   readonly googleDirect: () => RunnerGoogleDirect;
   readonly contextViewContent: () => ContextViewContent | undefined;
 }

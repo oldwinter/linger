@@ -121,6 +121,37 @@ func ParseAntigravityNativeCredential(raw []byte) (AntigravityAccountSummary, er
 	return summary, nil
 }
 
+// AntigravityCredentialAccessToken extracts the transient OAuth access_token
+// from raw for host-local userinfo enrichment when id_token claims lack email
+// or subject. Callers must never persist, log, or transmit the returned token.
+func AntigravityCredentialAccessToken(raw []byte) string {
+	decoded := bytes.TrimSpace(DecodeAntigravityKeychainSecret(raw))
+	if len(decoded) == 0 || len(decoded) > antigravitySeedFileLimit {
+		return ""
+	}
+	var root map[string]any
+	if err := json.Unmarshal(decoded, &root); err != nil || root == nil {
+		return ""
+	}
+	tokenObj := unwrapAntigravityCredentialObject(root)
+	return firstJSONString(tokenObj, "access_token", "accessToken")
+}
+
+// ComputeAntigravityAccountKeyHash recomputes the deterministic redacted
+// account key hash after optional userinfo enrichment of subject or email.
+func ComputeAntigravityAccountKeyHash(subject, email string, raw []byte) string {
+	decoded := bytes.TrimSpace(DecodeAntigravityKeychainSecret(raw))
+	refreshToken := ""
+	if len(decoded) > 0 && len(decoded) <= antigravitySeedFileLimit {
+		var root map[string]any
+		if json.Unmarshal(decoded, &root) == nil && root != nil {
+			tokenObj := unwrapAntigravityCredentialObject(root)
+			refreshToken = firstJSONString(tokenObj, "refresh_token", "refreshToken")
+		}
+	}
+	return computeAntigravityAccountKeyHash(strings.TrimSpace(subject), strings.TrimSpace(email), refreshToken, decoded)
+}
+
 func parseAntigravityNativeCredentialNormalized(raw []byte) ([]byte, AntigravityAccountSummary, error) {
 	if len(raw) == 0 || len(raw) > antigravitySeedFileLimit {
 		return nil, AntigravityAccountSummary{}, ErrAntigravityCredentialInvalid

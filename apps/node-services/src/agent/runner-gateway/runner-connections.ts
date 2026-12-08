@@ -42,6 +42,7 @@ import {
   FIRST_LOCAL_VOICE_TTS_COMPUTER_VERSION,
   FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
   FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION,
+  FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION,
   FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
   FIRST_SERVICE_FEATURES_COMPUTER_VERSION,
   resolveSupportedReasoningEffort,
@@ -79,6 +80,7 @@ import {
   isLocalTtsSynthesizeOutcome,
 } from "./runner-local-tts.js";
 import { isSubscriptionPoolSyncOutcome } from "./runner-subscription-pool.js";
+import { isAntigravityVaultOutcome } from "./runner-antigravity-vault.js";
 import { isGoogleDirectOutcome } from "./runner-google-direct.js";
 import {
   RunnerGatewayError,
@@ -140,6 +142,7 @@ export class RunnerConnections {
       | "localSpeech"
       | "localTts"
       | "subscriptionPool"
+      | "antigravityVault"
       | "googleDirect"
       | "operations"
       | "preparation"
@@ -622,6 +625,12 @@ export class RunnerConnections {
                 : []),
               ...(isComputerVersionAtLeast(
                 connection.hello.daemon_version,
+                FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION,
+              )
+                ? (["antigravity_vault"] as const)
+                : []),
+              ...(isComputerVersionAtLeast(
+                connection.hello.daemon_version,
                 FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
               )
                 ? (["google_direct"] as const)
@@ -1040,6 +1049,10 @@ export class RunnerConnections {
       this.owners.subscriptionPool().receiveOutcome(connection, envelope);
       return;
     }
+    if (isAntigravityVaultOutcome(envelope)) {
+      this.owners.antigravityVault().receiveOutcome(connection, envelope);
+      return;
+    }
     if (isGoogleDirectOutcome(envelope)) {
       this.owners.googleDirect().receiveOutcome(connection, envelope);
       return;
@@ -1420,6 +1433,7 @@ export class RunnerConnections {
     this.owners.localSpeech().disconnected(connection);
     this.owners.localTts().disconnected(connection);
     this.owners.subscriptionPool().disconnected(connection);
+    this.owners.antigravityVault().disconnected(connection);
     this.owners.googleDirect().disconnected(connection);
     this.owners.computerTools().disconnected(connection);
     this.owners.herdrCore().disconnected(connection);

@@ -845,11 +845,21 @@ func run(args []string) (resultErr error) {
 		BasePiAgentDir:      baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
 		DownloadSourceFile:  downloadSourceFile,
 		DownloadSourceEnv:   baseProviderEnvironment,
-		LocalSpeech:         localSpeech,
-		LocalTts:            localTts,
-		ModelSource:         modelSource,
-		SystemTelemetry:     telemetryCollector,
-		TelemetryTracker:    telemetryCollector.Tracker(),
+		AntigravityEnv:      currentProviderEnvironment,
+		OnAntigravityAccountSwitched: func() {
+			if inventory.rejected != nil && inventory.rejected.Expire() {
+				go inventory.republish()
+			}
+			select {
+			case runtimeRefresh <- struct{}{}:
+			default:
+			}
+		},
+		LocalSpeech:      localSpeech,
+		LocalTts:         localTts,
+		ModelSource:      modelSource,
+		SystemTelemetry:  telemetryCollector,
+		TelemetryTracker: telemetryCollector.Tracker(),
 		ModelInvoker: provider.ModelInvoker{
 			TempBase:            operationTempBase,
 			StableWorkDir:       filepath.Join(computer.StateDirectory, "model-invoke", "work"),

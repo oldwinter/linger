@@ -55,7 +55,7 @@ func (d *Daemon) PublishSubscriptionPool(profiles []provider.SubscriptionProfile
 		RunnerID:        d.computerID,
 		SentAt:          sentAt.Format(time.RFC3339Nano),
 		Revision:        d.subscriptionPoolRevision,
-		Profiles:        wireSubscriptionRuntimeStates(profiles),
+		Profiles:        wireSubscriptionRuntimeStates(profiles, d.antigravityVault.Load()),
 	}
 	payload, err := json.Marshal(frame)
 	if err == nil {
@@ -89,10 +89,12 @@ func (d *Daemon) publishInitialSubscriptionPoolSnapshot() {
 // sweepSubscriptionPoolCooldowns checks for expired rate-limit cooldowns on
 // heartbeat ticks so profiles auto-recover to ready and notify TeamHub promptly.
 func (d *Daemon) sweepSubscriptionPoolCooldowns() {
-	if d.subscriptionPool == nil {
-		return
+	if d.subscriptionPool != nil {
+		d.subscriptionPool.SweepExpiredCooldowns()
 	}
-	d.subscriptionPool.SweepExpiredCooldowns()
+	if d.antigravityVaultSvc != nil {
+		d.antigravityVaultSvc.SweepExpiredCooldowns()
+	}
 }
 
 func (d *Daemon) handleSubscriptionPoolSyncCommand(ctx context.Context, stream transport.Stream, command protocol.Command) error {
@@ -185,7 +187,7 @@ func (d *Daemon) handleSubscriptionPoolSyncCommand(ctx context.Context, stream t
 		Type:            wire.TypeExecuted,
 		Kind:            wire.KindSubscriptionPoolSync,
 		Outcome:         wire.OutcomeSucceeded,
-		Profiles:        wireSubscriptionRuntimeStates(reconciled),
+		Profiles:        wireSubscriptionRuntimeStates(reconciled, d.antigravityVault.Load()),
 	}
 	payload, err := json.Marshal(frame)
 	if err != nil {
@@ -204,7 +206,7 @@ func (d *Daemon) handleSubscriptionPoolSyncCommand(ctx context.Context, stream t
 	})
 }
 
-func wireSubscriptionRuntimeStates(profiles []provider.SubscriptionProfile) []wire.SubscriptionProfileRuntimeState {
+func wireSubscriptionRuntimeStates(profiles []provider.SubscriptionProfile, includeBucketCooldowns bool) []wire.SubscriptionProfileRuntimeState {
 	out := make([]wire.SubscriptionProfileRuntimeState, 0, len(profiles))
 	for _, profile := range profiles {
 		usage := wire.SubscriptionProfileUsage{
@@ -231,6 +233,9 @@ func wireSubscriptionRuntimeStates(profiles []provider.SubscriptionProfile) []wi
 		}
 		if profile.CooldownUntil != nil {
 			item.CooldownUntil = profile.CooldownUntil.UTC().Format(time.RFC3339Nano)
+		}
+		if includeBucketCooldowns && len(profile.BucketCooldowns) > 0 {
+			item.BucketCooldowns = encodeWireBucketCooldowns(profile.BucketCooldowns)
 		}
 		if !profile.UpdatedAt.IsZero() {
 			item.UpdatedAt = profile.UpdatedAt.UTC().Format(time.RFC3339Nano)

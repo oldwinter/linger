@@ -52,6 +52,12 @@ import {
   type LocalSubscriptionPoolSyncResult,
 } from "./runner-subscription-pool.js";
 import {
+  LocalAntigravityVaultError,
+  type LocalAntigravityVaultAction,
+  type LocalAntigravityVaultCommand,
+  type LocalAntigravityVaultResult,
+} from "./runner-antigravity-vault.js";
+import {
   LocalGoogleDirectError,
   type LocalGoogleDirectAction,
   type LocalGoogleDirectCommand,
@@ -59,9 +65,13 @@ import {
 } from "./runner-google-direct.js";
 
 export {
+  LocalAntigravityVaultError,
   LocalGoogleDirectError,
   LocalLookAroundSweepError,
   LocalSubscriptionPoolSyncError,
+  type LocalAntigravityVaultAction,
+  type LocalAntigravityVaultCommand,
+  type LocalAntigravityVaultResult,
   type LocalGoogleDirectAction,
   type LocalGoogleDirectCommand,
   type LocalGoogleDirectResult,
@@ -213,6 +223,11 @@ export const FIRST_LOCAL_MODELS_ENGINE_UPGRADE_COMPUTER_VERSION = "0.76.0";
 // `ByokConfigInput` and reports it on `ByokSummary` and `RuntimeModel` once
 // welcomed with `byok_concurrency`.
 export const FIRST_BYOK_CONCURRENCY_COMPUTER_VERSION = "0.77.0";
+
+// The first release that understands the `antigravity_vault` welcome feature,
+// handles `execute:antigravity_vault` RPCs, and reports optional
+// `bucket_cooldowns` on `runner.subscription_pool`.
+export const FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION = "0.78.0";
 
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
@@ -400,6 +415,10 @@ export interface LocalComputerManagement {
   syncSubscriptionPool?(
     command: LocalSubscriptionPoolSyncCommand,
   ): Promise<LocalSubscriptionPoolSyncResult>;
+
+  executeAntigravityVault?(
+    command: LocalAntigravityVaultCommand,
+  ): Promise<LocalAntigravityVaultResult>;
 
   executeGoogleDirect?(
     command: LocalGoogleDirectCommand,

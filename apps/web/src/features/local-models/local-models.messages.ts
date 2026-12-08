@@ -263,6 +263,54 @@ export const localModelsMessages = defineMessages("localModels", {
   subscriptionPoolLoadFailed: "Couldn't load the subscription account pool.",
   subscriptionPoolActionFailed:
     "Couldn't update the subscription account pool.",
+  subscriptionPoolBucketGemini: "Gemini",
+  subscriptionPoolBucketThirdParty: "3P (Claude/GPT)",
+  subscriptionPoolBucketReady: "{bucket} · Ready",
+  subscriptionPoolBucketCooling: "{bucket} · Cooling ({countdown})",
+  subscriptionPoolStorageKeychain: "macOS Keychain",
+  subscriptionPoolStorageSecretService: "Secret Service",
+  subscriptionPoolStorageFileStore: "File store",
+  subscriptionPoolStorageIsolatedHome: "Isolated home",
+  antigravityVaultHeading: "Antigravity native accounts",
+  antigravityVaultDescription:
+    "Save and switch native Antigravity logins on this computer with zero manual directory setup. Gemini and 3P (Claude/GPT) quotas cool down and fail over independently.",
+  antigravityVaultCurrentLabel: "Current active native account",
+  antigravityVaultCurrentSaved: "Saved in vault",
+  antigravityVaultCurrentUnsaved: "Not saved yet",
+  antigravityVaultCurrentUnsigned:
+    "No active native Antigravity login detected. Sign in with Antigravity CLI, then click Save current account.",
+  antigravityVaultCurrentUnknown: "Signed in on this computer",
+  antigravityVaultSaveCurrent: "Save current account",
+  antigravityVaultRefresh: "Refresh",
+  antigravityVaultActiveBadge: "Active",
+  antigravityVaultSwitchButton: "Switch to this account",
+  antigravityVaultSwitchAria: "Switch to {label}",
+  antigravityVaultSwitchedNotice:
+    "Switched to {label}. New conversations take effect immediately; active turns switch on the next message.",
+  antigravityVaultSavedNotice:
+    "Saved {label} to the host-local Antigravity vault.",
+  antigravityVaultUpdatedSnapshotNotice: "Updated saved snapshot for {label}.",
+  antigravityVaultRenamedNotice: "Renamed account to {label}.",
+  antigravityVaultRemovedNotice: "Removed {label} from the Antigravity vault.",
+  antigravityVaultRename: "Rename",
+  antigravityVaultRenameAria: "Rename {label}",
+  antigravityVaultRenamePlaceholder: "Account display name",
+  antigravityVaultRenameSave: "Save name",
+  antigravityVaultActiveRemoveHint:
+    "Switch to another account before removing the currently active account.",
+  antigravityVaultRemoveConfirmTitle: "Remove {label}?",
+  antigravityVaultRemoveConfirmDescription:
+    "Removes the saved credential snapshot for {label} from this computer's local vault. You can save it again anytime by signing into that account.",
+  antigravityVaultRemoveConfirmAction: "Remove account",
+  antigravityVaultEmpty:
+    "No saved Antigravity accounts yet. Click Save current account to store your active login locally, then sign into another account to add it for one-click switching.",
+  antigravityVaultLoading: "Loading Antigravity native accounts…",
+  antigravityVaultLoadFailed: "Couldn't load native Antigravity accounts.",
+  antigravityVaultUnsupported:
+    "Update this computer's LingerX daemon to manage native Antigravity accounts.",
+  antigravityVaultOfflineHint:
+    "This computer is offline. Account switching and saving will be available when it reconnects.",
+  antigravityVaultActionFailed: "Couldn't update Antigravity native accounts.",
   leaveSubscriptionTitle: "Switch away from Subscription?",
   leaveSubscriptionDescription:
     "Switch {computer} from Subscription ({runtime}) to {target}? You can return to Subscription anytime from the Subscription tab.",

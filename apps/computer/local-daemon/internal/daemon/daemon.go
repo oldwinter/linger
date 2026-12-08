@@ -24,6 +24,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -126,6 +127,17 @@ type Options struct {
 	// telemetry. When nil and StateDirectory is set, Daemon initializes a
 	// default pool under <StateDirectory>/subscription-accounts.json.
 	SubscriptionPool *provider.SubscriptionPool
+	// AntigravityVault manages host-local native Antigravity accounts, bucketed
+	// cooldowns, and serialized CAS switching. When nil and StateDirectory is
+	// set, Daemon initializes a default private 0700/0600 Vault under
+	// <StateDirectory>/antigravity-accounts.
+	AntigravityVault *provider.AntigravityVault
+	// AntigravityEnv resolves the live host environment for native Antigravity
+	// credential reads and switches.
+	AntigravityEnv func() map[string]string
+	// OnAntigravityAccountSwitched optionally notifies the caller (for example
+	// main.go's runtime monitor) after a native Antigravity account switch.
+	OnAntigravityAccountSwitched func()
 	// GoogleOAuth manages local Direct Google OAuth credentials, token refresh,
 	// and SSRF-locked Gmail/Calendar/Drive REST calls. When nil and
 	// StateDirectory is set, Daemon initializes a default encrypted FileStore
@@ -301,6 +313,11 @@ type Daemon struct {
 	subscriptionPool         *provider.SubscriptionPool
 	subscriptionPoolMu       sync.Mutex
 	subscriptionPoolRevision uint64
+	// antigravityVault holds whether the current Agent Service declared
+	// serviceFeatureAntigravityVault in its welcome.
+	antigravityVault    atomic.Bool
+	antigravityVaultSvc *provider.AntigravityVault
+	antigravityEnv      func() map[string]string
 	// googleDirect holds whether the current Agent Service declared
 	// serviceFeatureGoogleDirect in its welcome.
 	googleDirect atomic.Bool
@@ -516,16 +533,47 @@ func New(options Options) (*Daemon, error) {
 	if executor.QuotaCooldown == nil {
 		executor.QuotaCooldown = provider.NewQuotaCooldownTracker(executor.Now)
 	}
+	var d *Daemon
+	antigravityVault := options.AntigravityVault
+	if antigravityVault == nil && options.StateDirectory != "" {
+		switcher := provider.NewAntigravityAccountSwitcher(provider.AntigravityAccountSwitcherOptions{
+			Cooldown: executor.QuotaCooldown,
+			AfterInvalidated: func(_ localworkspace.AntigravityCredentialSwitchResult) error {
+				if d != nil {
+					d.InvalidateAntigravityResidents("account_switched")
+				}
+				if options.OnAntigravityAccountSwitched != nil {
+					options.OnAntigravityAccountSwitched()
+				}
+				return nil
+			},
+		})
+		var vaultErr error
+		antigravityVault, vaultErr = provider.NewAntigravityVault(provider.AntigravityVaultOptions{
+			Dir:         filepath.Join(options.StateDirectory, provider.AntigravityVaultDirname),
+			Switcher:    switcher,
+			Cooldown:    executor.QuotaCooldown,
+			Environment: options.AntigravityEnv,
+		})
+		if vaultErr != nil {
+			slog.Warn("antigravity_vault.init_failed", "error", vaultErr)
+		}
+	}
+	if executor.AntigravityVault == nil && antigravityVault != nil {
+		executor.AntigravityVault = antigravityVault
+	}
 	var windowsGitBash *bool
 	if options.WindowsGitBash != nil {
 		enabled := *options.WindowsGitBash
 		windowsGitBash = &enabled
 	}
-	d := &Daemon{
+	d = &Daemon{
 		controlPlane:          options.ControlPlane,
 		identityStore:         options.IdentityStore,
 		executor:              executor,
 		subscriptionPool:      subPool,
+		antigravityVaultSvc:   antigravityVault,
+		antigravityEnv:        options.AntigravityEnv,
 		googleOAuth:           resolveGoogleOAuthManager(options.GoogleOAuth, options.StateDirectory),
 		protocolVersion:       protocol.Version,
 		computerID:            options.ComputerID,

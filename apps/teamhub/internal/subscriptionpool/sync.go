@@ -60,6 +60,7 @@ type ProfileRuntimeTelemetry struct {
 	Runtime         string
 	Status          string
 	CooldownUntil   *time.Time
+	BucketCooldowns map[string]time.Time
 	LastError       string
 	InputTokens     int64
 	OutputTokens    int64
@@ -256,20 +257,22 @@ func (s *Service) ReconcileRuntimeTelemetry(
 			`UPDATE local_computer_subscription_accounts
 			 SET status=$1::text,
 			     cooldown_until=$2::timestamptz,
-			     last_error=$3::text,
-			     input_tokens=GREATEST(input_tokens, $4::bigint),
-			     output_tokens=GREATEST(output_tokens, $5::bigint),
-			     cache_read_tokens=GREATEST(cache_read_tokens, $6::bigint),
-			     requests_count=GREATEST(requests_count, $7::bigint),
-			     window_reset_at=$8::timestamptz,
-			     usage_updated_at=$9::timestamptz,
+			     bucket_cooldowns=$3::jsonb,
+			     last_error=$4::text,
+			     input_tokens=GREATEST(input_tokens, $5::bigint),
+			     output_tokens=GREATEST(output_tokens, $6::bigint),
+			     cache_read_tokens=GREATEST(cache_read_tokens, $7::bigint),
+			     requests_count=GREATEST(requests_count, $8::bigint),
+			     window_reset_at=$9::timestamptz,
+			     usage_updated_at=$10::timestamptz,
 			     updated_at=clock_timestamp()
-			 WHERE id=$10::text
-			   AND computer_id=$11::text
-			   AND tenant_id=$12::text
-			   AND owner_actor_id=$13::text`,
+			 WHERE id=$11::text
+			   AND computer_id=$12::text
+			   AND tenant_id=$13::text
+			   AND owner_actor_id=$14::text`,
 			merged.status,
 			merged.cooldownUntil,
+			merged.bucketCooldownsJSON,
 			merged.lastError,
 			merged.inputTokens,
 			merged.outputTokens,
@@ -404,17 +407,18 @@ func mergeDuplicateTelemetry(prev, next ProfileRuntimeTelemetry) ProfileRuntimeT
 }
 
 type mergedTelemetryState struct {
-	status           string
-	cooldownUntil    pgtype.Timestamptz
-	lastError        string
-	inputTokens      int64
-	outputTokens     int64
-	cacheReadTokens  int64
-	requestsCount    int64
-	windowResetAt    pgtype.Timestamptz
-	usageUpdatedAt   pgtype.Timestamptz
-	changed          bool
-	recoveredToReady bool
+	status              string
+	cooldownUntil       pgtype.Timestamptz
+	bucketCooldownsJSON []byte
+	lastError           string
+	inputTokens         int64
+	outputTokens        int64
+	cacheReadTokens     int64
+	requestsCount       int64
+	windowResetAt       pgtype.Timestamptz
+	usageUpdatedAt      pgtype.Timestamptz
+	changed             bool
+	recoveredToReady    bool
 }
 
 func reconcileProfileTelemetryState(
@@ -426,6 +430,8 @@ func reconcileProfileTelemetryState(
 	status := existing.Status
 	cooldown := existing.CooldownUntil
 	lastError := existing.LastError
+	existingBuckets := parseActiveBucketCooldownsJSON(existing.BucketCooldowns, now)
+	buckets := existingBuckets
 
 	reportedStatus := normalizeTelemetryStatus(reported.Status)
 	reportTime := reported.ObservedAt
@@ -437,16 +443,20 @@ func reconcileProfileTelemetryState(
 		// TeamHub owns disabled state: Daemon telemetry never re-enables a profile.
 		status = StatusDisabled
 		cooldown = pgtype.Timestamptz{}
+		buckets = nil
 	} else if reportedStatus != "" && reportedStatus != StatusDisabled {
 		// Preserve a manual cooldown reset in TeamHub when TeamHub's update
 		// timestamp is strictly newer than the Daemon's stale failure observation.
+		reportedActiveBuckets := filterFutureBucketCooldowns(reported.BucketCooldowns, now)
 		keepManualReset := existing.Status == StatusReady &&
-			(reportedStatus == StatusRateLimited || reportedStatus == StatusAuthExpired) &&
+			len(existingBuckets) == 0 &&
+			(reportedStatus == StatusRateLimited || reportedStatus == StatusAuthExpired || len(reportedActiveBuckets) > 0) &&
 			reportTime != nil &&
 			existing.UpdatedAt.Valid &&
 			existing.UpdatedAt.Time.After(reportTime.UTC())
 
 		if !keepManualReset {
+			buckets = reportedActiveBuckets
 			switch reportedStatus {
 			case StatusRateLimited:
 				if reported.CooldownUntil != nil && !reported.CooldownUntil.UTC().After(now) {
@@ -465,11 +475,16 @@ func reconcileProfileTelemetryState(
 			case StatusAuthExpired:
 				status = StatusAuthExpired
 				cooldown = pgtype.Timestamptz{}
+				buckets = nil
 				lastError = truncateLastError(reported.LastError)
 			case StatusReady:
 				status = StatusReady
 				cooldown = pgtype.Timestamptz{}
-				lastError = ""
+				if len(buckets) == 0 {
+					lastError = ""
+				} else {
+					lastError = truncateLastError(reported.LastError)
+				}
 			}
 		}
 	}
@@ -496,8 +511,10 @@ func reconcileProfileTelemetryState(
 		usageUpdatedAt = pgtype.Timestamptz{Time: now, Valid: true}
 	}
 
+	bucketsJSON := encodeBucketCooldownsJSON(buckets)
 	changed := status != existing.Status ||
 		!sameTimestamptz(cooldown, existing.CooldownUntil) ||
+		!sameBucketCooldownMaps(buckets, existingBuckets) ||
 		lastError != existing.LastError ||
 		inputTokens != existing.InputTokens ||
 		outputTokens != existing.OutputTokens ||
@@ -509,17 +526,18 @@ func reconcileProfileTelemetryState(
 	recoveredToReady := existing.Enabled && existing.Status != StatusReady && status == StatusReady
 
 	return mergedTelemetryState{
-		status:           status,
-		cooldownUntil:    cooldown,
-		lastError:        lastError,
-		inputTokens:      inputTokens,
-		outputTokens:     outputTokens,
-		cacheReadTokens:  cacheReadTokens,
-		requestsCount:    requestsCount,
-		windowResetAt:    windowResetAt,
-		usageUpdatedAt:   usageUpdatedAt,
-		changed:          changed,
-		recoveredToReady: recoveredToReady,
+		status:              status,
+		cooldownUntil:       cooldown,
+		bucketCooldownsJSON: bucketsJSON,
+		lastError:           lastError,
+		inputTokens:         inputTokens,
+		outputTokens:        outputTokens,
+		cacheReadTokens:     cacheReadTokens,
+		requestsCount:       requestsCount,
+		windowResetAt:       windowResetAt,
+		usageUpdatedAt:      usageUpdatedAt,
+		changed:             changed,
+		recoveredToReady:    recoveredToReady,
 	}
 }
 
@@ -583,13 +601,14 @@ type wireProfileUsage struct {
 }
 
 type wireProfileRuntimeState struct {
-	ID            string           `json:"id"`
-	Runtime       string           `json:"runtime"`
-	Status        string           `json:"status"`
-	CooldownUntil string           `json:"cooldown_until,omitempty"`
-	LastError     string           `json:"last_error,omitempty"`
-	Usage         wireProfileUsage `json:"usage"`
-	UpdatedAt     string           `json:"updated_at,omitempty"`
+	ID              string            `json:"id"`
+	Runtime         string            `json:"runtime"`
+	Status          string            `json:"status"`
+	CooldownUntil   string            `json:"cooldown_until,omitempty"`
+	BucketCooldowns map[string]string `json:"bucket_cooldowns,omitempty"`
+	LastError       string            `json:"last_error,omitempty"`
+	Usage           wireProfileUsage  `json:"usage"`
+	UpdatedAt       string            `json:"updated_at,omitempty"`
 }
 
 type nodeServicesSyncResponse struct {
@@ -729,6 +748,9 @@ func telemetryFromWire(items []wireProfileRuntimeState) []ProfileRuntimeTelemetr
 		if ts := parseOptionalRFC3339(item.CooldownUntil); ts != nil {
 			entry.CooldownUntil = ts
 		}
+		if len(item.BucketCooldowns) > 0 {
+			entry.BucketCooldowns = ParseBucketCooldownsStringMap(item.BucketCooldowns)
+		}
 		if ts := parseOptionalRFC3339(item.Usage.WindowResetAt); ts != nil {
 			entry.WindowResetAt = ts
 		}
@@ -794,4 +816,78 @@ func sameTimestamptz(a, b pgtype.Timestamptz) bool {
 		return true
 	}
 	return a.Time.UTC().Equal(b.Time.UTC())
+}
+
+// ParseBucketCooldownsStringMap parses a wire string map of bucket -> RFC3339
+// timestamps into normalized UTC times.
+func ParseBucketCooldownsStringMap(raw map[string]string) map[string]time.Time {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Time, len(raw))
+	for bucket, tsRaw := range raw {
+		key := strings.ToLower(strings.TrimSpace(bucket))
+		if key == "" {
+			continue
+		}
+		if ts := parseOptionalRFC3339(tsRaw); ts != nil {
+			out[key] = ts.UTC()
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func filterFutureBucketCooldowns(raw map[string]time.Time, now time.Time) map[string]time.Time {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Time, len(raw))
+	for bucket, ts := range raw {
+		key := strings.ToLower(strings.TrimSpace(bucket))
+		if key == "" || !ts.After(now) {
+			continue
+		}
+		out[key] = ts.UTC()
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func encodeBucketCooldownsJSON(buckets map[string]time.Time) []byte {
+	if len(buckets) == 0 {
+		return []byte("{}")
+	}
+	formatted := make(map[string]string, len(buckets))
+	for bucket, ts := range buckets {
+		if ts.IsZero() {
+			continue
+		}
+		formatted[bucket] = ts.UTC().Format(time.RFC3339Nano)
+	}
+	if len(formatted) == 0 {
+		return []byte("{}")
+	}
+	encoded, err := json.Marshal(formatted)
+	if err != nil {
+		return []byte("{}")
+	}
+	return encoded
+}
+
+func sameBucketCooldownMaps(a, b map[string]time.Time) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || !va.UTC().Equal(vb.UTC()) {
+			return false
+		}
+	}
+	return true
 }

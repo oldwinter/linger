@@ -189,3 +189,287 @@ usage:
         $ref: "../components/common.yaml#/components/responses/Unauthenticated"
       "404":
         $ref: "../components/common.yaml#/components/responses/NotFound"
+
+antigravityCollection:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Computers]
+    operationId: listLocalComputerAntigravityAccounts
+    summary: List saved native Antigravity Vault accounts and zero-prompt active login status for a Local Computer (owner only).
+    responses:
+      "200":
+        description: Native Antigravity Account Vault view.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/subscription-accounts.yaml#/components/schemas/AntigravityNativeVaultView"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+antigravitySaveCurrent:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Computers]
+    operationId: saveCurrentLocalComputerAntigravityAccount
+    summary: Save the currently signed-in native Antigravity login into the Computer's private host-local Account Vault (owner only).
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/subscription-accounts.yaml#/components/schemas/AntigravityNativeSaveCurrentRequest"
+    responses:
+      "200":
+        description: Updated native Antigravity Account Vault view.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/subscription-accounts.yaml#/components/schemas/AntigravityNativeVaultView"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+antigravitySelect:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Computers]
+    operationId: selectLocalComputerAntigravityAccount
+    summary: Switch the Computer's active native Antigravity account via serialized CAS write and evict parked agy residents (owner only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/subscription-accounts.yaml#/components/schemas/AntigravityNativeSelectRequest"
+    responses:
+      "200":
+        description: Updated native Antigravity Account Vault view after account switch.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/subscription-accounts.yaml#/components/schemas/AntigravityNativeVaultView"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+antigravityReorder:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Computers]
+    operationId: reorderLocalComputerAntigravityAccounts
+    summary: Atomically reorder failover priorities across saved native Antigravity Vault accounts (owner only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/subscription-accounts.yaml#/components/schemas/AntigravityNativeReorderRequest"
+    responses:
+      "200":
+        description: Updated native Antigravity Account Vault view with new priority ordering.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/subscription-accounts.yaml#/components/schemas/AntigravityNativeVaultView"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+antigravityResetCooldown:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Computers]
+    operationId: resetLocalComputerAntigravityAccountCooldown
+    summary: Clear bucketed quota cooldowns or auth-expired state on a saved native Antigravity Vault account (owner only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/subscription-accounts.yaml#/components/schemas/AntigravityNativeResetCooldownRequest"
+    responses:
+      "200":
+        description: Updated native Antigravity Account Vault view after cooldown reset.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/subscription-accounts.yaml#/components/schemas/AntigravityNativeVaultView"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+antigravityItem:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: accountId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Local Computers]
+    operationId: updateLocalComputerAntigravityAccount
+    summary: Rename, re-prioritize, or enable/disable a saved native Antigravity Vault account (owner only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/subscription-accounts.yaml#/components/schemas/AntigravityNativeUpdateRequest"
+    responses:
+      "200":
+        description: Updated native Antigravity Account Vault view.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/subscription-accounts.yaml#/components/schemas/AntigravityNativeVaultView"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  delete:
+    tags: [Local Computers]
+    operationId: deleteLocalComputerAntigravityAccount
+    summary: Remove a non-active saved native Antigravity account from the Computer's private Account Vault (owner only).
+    responses:
+      "200":
+        description: Updated native Antigravity Account Vault view after account removal.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/subscription-accounts.yaml#/components/schemas/AntigravityNativeVaultView"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

@@ -23,6 +23,16 @@ components:
         - SubscriptionAccountStatusAuthExpired
         - SubscriptionAccountStatusDisabled
 
+    SubscriptionAccountStorageMode:
+      description: Credential storage backend used by a subscription account or native Antigravity credential store.
+      type: string
+      enum: [keychain, secret_service, file_store, isolated_home]
+      x-enum-varnames:
+        - SubscriptionAccountStorageModeKeychain
+        - SubscriptionAccountStorageModeSecretService
+        - SubscriptionAccountStorageModeFileStore
+        - SubscriptionAccountStorageModeIsolatedHome
+
     SubscriptionAccountUsage:
       description: Cumulative token and request usage telemetry for a subscription account profile.
       type: object
@@ -99,6 +109,29 @@ components:
         cooldown_until:
           type: string
           format: date-time
+        bucket_cooldowns:
+          description: Active per-bucket quota cooldown reset timestamps (for example gemini, 3p, or all).
+          type: object
+          additionalProperties:
+            type: string
+            format: date-time
+          readOnly: true
+        account_email:
+          description: Redacted account email metadata when known for a native account.
+          type: string
+          maxLength: 320
+          readOnly: true
+        account_subject:
+          description: Redacted OIDC subject identifier when known for a native account.
+          type: string
+          maxLength: 256
+          readOnly: true
+        is_native_active:
+          description: Whether this account currently matches the host Computer's active native credential store.
+          type: boolean
+          readOnly: true
+        storage_mode:
+          $ref: "#/components/schemas/SubscriptionAccountStorageMode"
         last_error:
           type: string
           maxLength: 500
@@ -237,6 +270,218 @@ components:
         config_ref:
           type: string
           maxLength: 256
+        priority:
+          type: integer
+          minimum: 1
+          maximum: 1000
+        enabled:
+          type: boolean
+
+    AntigravityNativeCurrentAccount:
+      description: Strictly secret-free metadata describing the currently active native Antigravity login on a Local Computer.
+      type: object
+      additionalProperties: false
+      required: [present, saved, storage_mode]
+      properties:
+        present:
+          type: boolean
+        saved:
+          type: boolean
+        account_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        email:
+          type: string
+          maxLength: 320
+        display_name:
+          type: string
+          maxLength: 120
+        subject:
+          type: string
+          maxLength: 256
+        auth_method:
+          type: string
+          maxLength: 64
+        account_key_hash:
+          type: string
+          maxLength: 128
+        storage_mode:
+          $ref: "#/components/schemas/SubscriptionAccountStorageMode"
+        revision:
+          type: string
+          maxLength: 128
+
+    AntigravityNativeAccount:
+      description: Strictly secret-free metadata for one saved account in the Local Computer's private native Antigravity Account Vault.
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - display_name
+        - account_key_hash
+        - is_active
+        - storage_mode
+        - priority
+        - enabled
+        - status
+        - usage
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        email:
+          type: string
+          maxLength: 320
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        subject:
+          type: string
+          maxLength: 256
+        auth_method:
+          type: string
+          maxLength: 64
+        account_key_hash:
+          type: string
+          minLength: 1
+          maxLength: 128
+        is_active:
+          type: boolean
+        storage_mode:
+          $ref: "#/components/schemas/SubscriptionAccountStorageMode"
+        priority:
+          type: integer
+          minimum: 1
+          maximum: 1000
+        enabled:
+          type: boolean
+        status:
+          $ref: "#/components/schemas/SubscriptionAccountStatus"
+        cooldown_until:
+          type: string
+          format: date-time
+        bucket_cooldowns:
+          description: Active per-bucket quota cooldown reset timestamps (gemini, 3p, or all).
+          type: object
+          additionalProperties:
+            type: string
+            format: date-time
+        last_error:
+          type: string
+          maxLength: 1000
+        usage:
+          $ref: "#/components/schemas/SubscriptionAccountUsage"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    AntigravityNativeVaultView:
+      description: Computer-Owner view of the host-local native Antigravity Account Vault and current active native account.
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - viewer_is_owner
+        - storage_mode
+        - current_account
+        - accounts
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        viewer_is_owner:
+          type: boolean
+        storage_mode:
+          $ref: "#/components/schemas/SubscriptionAccountStorageMode"
+        revision:
+          type: string
+          maxLength: 128
+        current_account:
+          $ref: "#/components/schemas/AntigravityNativeCurrentAccount"
+        accounts:
+          type: array
+          items:
+            $ref: "#/components/schemas/AntigravityNativeAccount"
+        changed:
+          type: boolean
+        deduplicated:
+          type: boolean
+        target_account_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        invalidated_ok:
+          type: boolean
+
+    AntigravityNativeSaveCurrentRequest:
+      description: Optional payload when saving the currently signed-in native Antigravity account into the host-local Vault.
+      type: object
+      additionalProperties: false
+      properties:
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+
+    AntigravityNativeSelectRequest:
+      description: Request payload to switch the host Computer's native Antigravity credential store to a saved Vault account.
+      type: object
+      additionalProperties: false
+      required: [account_id]
+      properties:
+        account_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        expected_revision:
+          type: string
+          maxLength: 128
+
+    AntigravityNativeReorderRequest:
+      description: Request payload to atomically reorder failover priorities across saved native Antigravity Vault accounts.
+      type: object
+      additionalProperties: false
+      required: [account_ids]
+      properties:
+        account_ids:
+          type: array
+          minItems: 1
+          maxItems: 64
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+
+    AntigravityNativeResetCooldownRequest:
+      description: Request payload to clear bucketed cooldown or auth-expired state on a saved native Antigravity Vault account.
+      type: object
+      additionalProperties: false
+      required: [account_id]
+      properties:
+        account_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+
+    AntigravityNativeUpdateRequest:
+      description: Patch payload to rename, re-prioritize, or enable/disable a saved native Antigravity Vault account.
+      type: object
+      additionalProperties: false
+      properties:
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
         priority:
           type: integer
           minimum: 1

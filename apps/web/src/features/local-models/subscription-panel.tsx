@@ -148,6 +148,12 @@ export function SubscriptionPanel({
     resolved.activeRuntime && resolved.activeRuntime !== "pi"
       ? resolved.activeRuntime
       : (readySubscriptionRuntime ?? "claude");
+  const antigravityAvailable = Boolean(
+    resolved.activeRuntime === "antigravity" ||
+    runtimes.some(
+      (item) => item.type === "antigravity" && item.status !== "not_installed",
+    ),
+  );
 
   return (
     <section
@@ -286,9 +292,11 @@ export function SubscriptionPanel({
       </div>
 
       <SubscriptionAccountsPanel
+        antigravityAvailable={antigravityAvailable}
         computerId={computer?.computer_id}
         defaultRuntime={defaultPoolRuntime}
         disabled={disabled}
+        offline={offline}
         tenantId={tenantId}
       />
       {footerSlot}

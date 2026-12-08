@@ -26,6 +26,7 @@ export type AgentToDaemonEnvelope =
   | CapabilitySystemTelemetry
   | CapabilityLocalAiControl
   | CapabilitySubscriptionPoolSync
+  | CapabilityAntigravityVault
   | CapabilityGoogleDirect
   | OperationPrepare
   | ProviderPrepare
@@ -79,6 +80,7 @@ export type ServiceFeature =
   | "local_models_download_source"
   | "quota_limit_metadata"
   | "subscription_pool_sync"
+  | "antigravity_vault"
   | "google_direct"
   | "local_models_forward_compat"
   | "local_speech_forward_compat"
@@ -384,6 +386,35 @@ export type SubscriptionRuntime =
   | "opencode"
   | "hermes";
 /**
+ * Runs one Computer-Owner-authorized native Antigravity Account Vault command on the host Computer without transmitting raw OAuth credentials.
+ */
+export type CapabilityAntigravityVault = LocalSkillCommandIdentity & {
+  type: "execute";
+  kind: "antigravity_vault";
+  action: AntigravityVaultAction;
+  account_id?: Id;
+  display_name?: string;
+  priority?: number;
+  enabled?: boolean;
+  /**
+   * @minItems 1
+   * @maxItems 64
+   */
+  account_ids?: [Id, ...Id[]];
+  expected_revision?: string;
+};
+/**
+ * Owner-authorized native Antigravity Account Vault command executed locally on the Computer.
+ */
+export type AntigravityVaultAction =
+  | "list"
+  | "save_current"
+  | "select"
+  | "update"
+  | "reorder"
+  | "remove"
+  | "reset_cooldown";
+/**
  * Runs one authorized Direct Google OAuth read or post-confirmation write action on the owner's Local Computer using locally encrypted credentials.
  */
 export type CapabilityGoogleDirect = LocalSkillCommandIdentity & {
@@ -554,6 +585,8 @@ export type DaemonToAgentEnvelope =
   | CapabilityLocalAiControlFailed
   | CapabilitySubscriptionPoolSyncSucceeded
   | CapabilitySubscriptionPoolSyncFailed
+  | CapabilityAntigravityVaultSucceeded
+  | CapabilityAntigravityVaultFailed
   | CapabilityGoogleDirectSucceeded
   | CapabilityGoogleDirectFailed
   | OperationPrepared
@@ -1323,6 +1356,34 @@ export type CapabilitySubscriptionPoolSyncSucceeded =
 export type CapabilitySubscriptionPoolSyncFailed = LocalSkillCommandIdentity & {
   type: "executed";
   kind: "subscription_pool_sync";
+  outcome: "failed";
+  error: AgentRunnerError;
+};
+/**
+ * Returns the strictly secret-free Antigravity Account Vault snapshot after an owner-authorized Vault command.
+ */
+export type CapabilityAntigravityVaultSucceeded = LocalSkillCommandIdentity & {
+  type: "executed";
+  kind: "antigravity_vault";
+  action: AntigravityVaultAction;
+  outcome: "succeeded";
+  snapshot: AntigravityVaultSnapshot;
+};
+/**
+ * Native Antigravity credential backing store detected or used on the host Computer.
+ */
+export type AntigravityStorageMode =
+  | "keychain"
+  | "secret_service"
+  | "file_store"
+  | "isolated_home";
+/**
+ * Reports why the Daemon could not execute an Antigravity Account Vault command.
+ */
+export type CapabilityAntigravityVaultFailed = LocalSkillCommandIdentity & {
+  type: "executed";
+  kind: "antigravity_vault";
+  action: AntigravityVaultAction;
   outcome: "failed";
   error: AgentRunnerError;
 };
@@ -3393,6 +3454,9 @@ export interface SubscriptionProfileRuntimeState {
   runtime: SubscriptionRuntime;
   status: SubscriptionProfileStatus;
   cooldown_until?: Timestamp;
+  bucket_cooldowns?: {
+    [k: string]: Timestamp;
+  };
   last_error?: string;
   usage: SubscriptionProfileUsage;
   updated_at?: Timestamp;
@@ -4129,6 +4193,61 @@ export interface SystemTelemetryBottleneck {
   severity: "healthy" | "info" | "warning" | "critical";
   dominant_factor_pct?: number;
   reason_code: string;
+}
+/**
+ * Secret-free snapshot of the Computer's native Antigravity Account Vault and current active login detection.
+ */
+export interface AntigravityVaultSnapshot {
+  storage_mode: AntigravityStorageMode;
+  revision?: string;
+  current_account: AntigravityVaultCurrentAccount;
+  /**
+   * @maxItems 64
+   */
+  accounts: AntigravityVaultAccount[];
+  changed?: boolean;
+  deduplicated?: boolean;
+  target_account_id?: Id;
+  invalidated_ok?: boolean;
+}
+/**
+ * Strictly secret-free metadata describing the currently active native Antigravity login on the host Computer.
+ */
+export interface AntigravityVaultCurrentAccount {
+  present: boolean;
+  saved: boolean;
+  account_id?: Id;
+  email?: string;
+  display_name?: string;
+  subject?: string;
+  auth_method?: string;
+  account_key_hash?: string;
+  storage_mode: AntigravityStorageMode;
+  revision?: string;
+}
+/**
+ * Strictly secret-free metadata for one saved account inside the Computer's host-local Antigravity Account Vault. Raw OAuth tokens never leave the host.
+ */
+export interface AntigravityVaultAccount {
+  id: Id;
+  email?: string;
+  display_name: string;
+  subject?: string;
+  auth_method?: string;
+  account_key_hash: string;
+  is_active: boolean;
+  storage_mode: AntigravityStorageMode;
+  priority: number;
+  enabled: boolean;
+  status: SubscriptionProfileStatus;
+  cooldown_until?: Timestamp;
+  bucket_cooldowns?: {
+    [k: string]: Timestamp;
+  };
+  last_error?: string;
+  usage: SubscriptionProfileUsage;
+  created_at: Timestamp;
+  updated_at: Timestamp;
 }
 /**
  * Secret-free Direct Google OAuth token health and expiry snapshot observed on the owner's Local Computer.

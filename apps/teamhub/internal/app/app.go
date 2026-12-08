@@ -286,6 +286,9 @@ type Deps struct {
 	// SubscriptionPoolSyncPusher delivers authoritative subscription profile
 	// snapshots from TeamHub to connected Local Computer Daemons.
 	SubscriptionPoolSyncPusher subscriptionpool.SyncPusher
+	// AntigravityVaultCaller dispatches owner-authorized native Antigravity
+	// Account Vault RPCs to connected Local Computer Daemons via Node Services.
+	AntigravityVaultCaller subscriptionpool.AntigravityVaultCaller
 	// LocalMedia overrides the local multimodal image generation relay service.
 	LocalMedia *localmedia.Service
 	// RealtimeBroker lets a test watch committed-event wakes.
