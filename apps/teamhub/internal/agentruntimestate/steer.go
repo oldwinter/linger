@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -115,6 +116,9 @@ func (s *Service) AssignSteerRun(ctx context.Context, input AssignSteerRunInput)
 		}
 		if !sameRuntimeInputAuthority(hint, rows) {
 			return false, ErrConflict
+		}
+		if err := verifySteerAssignmentBoundary(ctx, queries, contextRow, run, rows); err != nil {
+			return false, err
 		}
 		ordinal, err := queries.NextAgentLocalRunSteerOrdinal(ctx, input.RunID)
 		if err != nil {
@@ -358,6 +362,116 @@ func enqueueSteerRows(
 		return "", err
 	}
 	return runID, nil
+}
+
+func verifySteerAssignmentBoundary(
+	ctx context.Context,
+	queries *store.Queries,
+	contextRow contextRecord,
+	run store.AgentLocalRun,
+	rows []store.AgentRuntimeInput,
+) error {
+	runTaint := agentcredential.ParseExternalTaintJSON(run.ExternalTaint)
+	contextTaintRaw, err := queries.GetAgentContextActiveExternalTaint(ctx, contextRow.ContextKey)
+	if err != nil && !isNoRows(err) {
+		return err
+	}
+	contextTaint := agentcredential.ParseExternalTaintJSON(contextTaintRaw)
+	if contextTaint.Tainted {
+		if !runTaint.Tainted {
+			return ErrConflict
+		}
+		if contextTaint.LinkID != "" && runTaint.LinkID != "" && runTaint.LinkID != contextTaint.LinkID {
+			return ErrConflict
+		}
+	}
+
+	for _, row := range rows {
+		if !steerPayloadAllowed(row.Payload) {
+			return ErrConflict
+		}
+		if row.SourceKind == "inbox" {
+			inboxID := strings.TrimSpace(row.SourceInboxID.String)
+			if inboxID == "" {
+				var payload struct {
+					SourceInboxIDs []string `json:"sourceInboxIds"`
+				}
+				if json.Unmarshal(row.Payload, &payload) == nil && len(payload.SourceInboxIDs) > 0 {
+					inboxID = strings.TrimSpace(payload.SourceInboxIDs[0])
+				}
+			}
+			if inboxID != "" {
+				matches, err := queries.DoesAgentLocalRunMatchInbox(ctx, store.DoesAgentLocalRunMatchInboxParams{
+					RunID:   run.RunID,
+					InboxID: inboxID,
+				})
+				if err != nil {
+					return err
+				}
+				if !matches {
+					return ErrConflict
+				}
+			}
+			if row.SourceMessageID.Valid && row.SourceMessageID.String != "" && !strings.HasPrefix(inboxID, "taskmeta:") {
+				safety, err := queries.GetMessageSteerSafety(ctx, store.GetMessageSteerSafetyParams{
+					MessageID: row.SourceMessageID.String,
+					TenantID:  contextRow.TenantID,
+				})
+				if err != nil && !isNoRows(err) {
+					return err
+				}
+				if err == nil {
+					if safety.ExternalNonOwner || safety.ExternalTrigger {
+						return ErrConflict
+					}
+					if safety.MessageKind == "conversation" && safety.DeliveryMode != "steer" {
+						return ErrConflict
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func steerPayloadAllowed(raw []byte) bool {
+	var payload struct {
+		ExternalTrigger      bool   `json:"externalTrigger"`
+		ExternalNonOwner     bool   `json:"externalNonOwner"`
+		DeliveryMode         string `json:"deliveryMode"`
+		AcceptedNotification *struct {
+			InboxID  string `json:"inboxId"`
+			Messages []struct {
+				MessageKind      string `json:"messageKind"`
+				DeliveryMode     string `json:"deliveryMode"`
+				HumanWaiting     bool   `json:"humanWaiting"`
+				ExternalTrigger  bool   `json:"externalTrigger"`
+				ExternalNonOwner bool   `json:"externalNonOwner"`
+			} `json:"messages"`
+		} `json:"acceptedNotification"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return false
+	}
+	if payload.ExternalNonOwner || payload.ExternalTrigger || payload.DeliveryMode == "queue" {
+		return false
+	}
+	if payload.AcceptedNotification == nil {
+		return true
+	}
+	isTaskCallback := strings.HasPrefix(payload.AcceptedNotification.InboxID, "taskmeta:")
+	for _, msg := range payload.AcceptedNotification.Messages {
+		if msg.ExternalNonOwner || msg.ExternalTrigger || msg.DeliveryMode == "queue" {
+			return false
+		}
+		if isTaskCallback {
+			continue
+		}
+		if msg.MessageKind == "conversation" && msg.DeliveryMode != "steer" {
+			return false
+		}
+	}
+	return true
 }
 
 func trustedInboxSteerGroup(rows []store.AgentRuntimeInput) (bool, error) {

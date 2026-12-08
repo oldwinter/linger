@@ -147,8 +147,95 @@ describe("allowsSteerDelivery", () => {
       ]),
     ).toBe(true);
     expect(
+      allowsSteerDelivery([
+        inbox("room:r", {
+          authorType: "agent",
+          messageKind: "task_terminal_notice",
+        }),
+      ]),
+    ).toBe(true);
+    expect(
       allowsSteerDelivery([inbox("taskmeta:task-1", { authorType: "agent" })]),
     ).toBe(true);
     expect(allowsSteerDelivery([followUp])).toBe(true);
+  });
+
+  it("blocks external triggers, external non-Owner inputs, queue mode, and bare agent_runtime wakes", () => {
+    expect(
+      allowsSteerDelivery([
+        inbox("room:r", {
+          authorType: "user",
+          messageKind: "agent_runtime",
+          externalTrigger: true,
+          externalNonOwner: true,
+          deliveryMode: "queue",
+        }),
+      ]),
+    ).toBe(false);
+    // Even if deliveryMode or humanWaiting were forged on an external non-Owner
+    // origin, allowsSteerDelivery fails closed.
+    expect(
+      allowsSteerDelivery([
+        inbox("room:r", {
+          authorType: "user",
+          messageKind: "agent_runtime",
+          externalNonOwner: true,
+          deliveryMode: "steer",
+          humanWaiting: true,
+        }),
+      ]),
+    ).toBe(false);
+    expect(
+      allowsSteerDelivery([
+        inbox("room:r", {
+          authorType: "user",
+          messageKind: "agent_runtime",
+          externalTrigger: true,
+          deliveryMode: "steer",
+        }),
+      ]),
+    ).toBe(false);
+    expect(
+      allowsSteerDelivery([
+        inbox("room:r", {
+          authorType: "user",
+          messageKind: "agent_runtime",
+          humanWaiting: true,
+          deliveryMode: "queue",
+        }),
+      ]),
+    ).toBe(false);
+    expect(
+      allowsSteerDelivery([
+        inbox("room:r", {
+          authorType: "user",
+          messageKind: "agent_runtime",
+        }),
+      ]),
+    ).toBe(false);
+    expect(
+      allowsSteerDelivery([
+        inbox("room:r", {
+          authorType: "user",
+          messageKind: "agent_runtime",
+          firedRoutine: true,
+        }),
+      ]),
+    ).toBe(false);
+    // Mixed batches fail closed if any message disallows steering.
+    expect(
+      allowsSteerDelivery([
+        inbox("room:r", {
+          authorType: "user",
+          messageKind: "conversation",
+          deliveryMode: "steer",
+        }),
+        inbox("room:r", {
+          authorType: "user",
+          messageKind: "agent_runtime",
+          externalNonOwner: true,
+        }),
+      ]),
+    ).toBe(false);
   });
 });

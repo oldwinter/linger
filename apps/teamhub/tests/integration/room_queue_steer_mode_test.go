@@ -285,7 +285,9 @@ func TestUniversalQueueSteerAcrossSessions(t *testing.T) {
 	if cn3Status != http.StatusOK {
 		t.Fatalf("cancel M3 status=%d", cn3Status)
 	}
-	// Verify Thread Room supports default queue, queued-messages list, and explicit steer.
+	// Verify Thread Room enforces same-Inbox isolation while parent Room Run is
+	// active (queued in Thread with can_steer=false, no cross-Thread steer), then
+	// supports explicit steer once the Thread's own Run is running.
 	thStatus, _, thBody := env.request(alice, http.MethodPost, "/v0/rooms/"+roomID+"/messages/"+rootMsg.ID+"/thread", nil, "qs-open-thread")
 	if thStatus != http.StatusOK && thStatus != http.StatusCreated {
 		t.Fatalf("open thread status=%d body=%s", thStatus, thBody)
@@ -302,13 +304,13 @@ func TestUniversalQueueSteerAcrossSessions(t *testing.T) {
 	if thQueuedIn.Status != "handled" || thQueuedIn.RunID == "" {
 		t.Fatalf("thread default reply did not queue: %+v", thQueuedIn)
 	}
-	if got := listQueued(alice, threadRoomID); len(got.Items) != 1 || got.Items[0].MessageID != thQueued.ID || !got.Items[0].CanSteer {
-		t.Fatalf("thread queued list=%+v", got)
+	if got := listQueued(alice, threadRoomID); len(got.Items) != 1 || got.Items[0].MessageID != thQueued.ID || got.Items[0].CanSteer {
+		t.Fatalf("thread queued list while parent Room Run is active should have can_steer=false: %+v", got)
 	}
-	thSteer := postMsg(alice, threadRoomID, "thread steer reply", "steer", true, "qs-thread-2")
-	thSteerIn := queuedRuntimeInbox(t, env.pool, roomKey, thSteer.ID)
-	if thSteerIn.Status != "steering" || thSteerIn.SteerGroupID == "" {
-		t.Fatalf("thread explicit steer did not steer: %+v", thSteerIn)
+	thCrossSteer := postMsg(alice, threadRoomID, "thread cross-inbox steer attempt", "steer", true, "qs-thread-2")
+	thCrossSteerIn := queuedRuntimeInbox(t, env.pool, roomKey, thCrossSteer.ID)
+	if thCrossSteerIn.Status != "handled" || thCrossSteerIn.SteerGroupID != "" || thCrossSteerIn.RunID == "" {
+		t.Fatalf("thread explicit steer while parent Room Run is active must not cross-steer parent Run: %+v", thCrossSteerIn)
 	}
 
 	// Finish room root Run and verify M4's shared Run is claimed with only M4 (not canceled M3).
@@ -322,5 +324,22 @@ func TestUniversalQueueSteerAcrossSessions(t *testing.T) {
 	})
 	if err != nil || claimedM4.Run == nil || claimedM4.Run.RunID != m4In.RunID || len(claimedM4.Run.Inputs) != 1 || claimedM4.Run.Inputs[0].SourceMessageID != m4.ID {
 		t.Fatalf("expected M4-only claim for run %s, got %+v err=%v", m4In.RunID, claimedM4, err)
+	}
+	if _, err := runtime.FinishLocalRun(t.Context(), agentruntimestate.FinishLocalRunInput{
+		ContextKey: roomKey, Epoch: epoch, RunID: claimedM4.Run.RunID, Terminal: json.RawMessage(`{"type":"succeeded"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Claim the Thread's own Run and verify same-Thread explicit steer succeeds.
+	claimedThread, err := runtime.ClaimLocalRun(t.Context(), agentruntimestate.ClaimLocalRunInput{
+		ClaimID: "qs-claim-thread", ContextKey: roomKey, Epoch: epoch,
+	})
+	if err != nil || claimedThread.Run == nil || claimedThread.Run.RunID != thQueuedIn.RunID {
+		t.Fatalf("expected thread run %s claim, got %+v err=%v", thQueuedIn.RunID, claimedThread, err)
+	}
+	thSteer := postMsg(alice, threadRoomID, "thread same-inbox steer reply", "steer", true, "qs-thread-3")
+	thSteerIn := queuedRuntimeInbox(t, env.pool, roomKey, thSteer.ID)
+	if thSteerIn.Status != "steering" || thSteerIn.SteerGroupID == "" {
+		t.Fatalf("thread same-inbox explicit steer did not steer active Thread Run: %+v", thSteerIn)
 	}
 }

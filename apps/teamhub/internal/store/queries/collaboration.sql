@@ -365,13 +365,100 @@ SELECT count(*) FROM active_room_members WHERE room_id=$1 AND role='owner';
 -- clock_timestamp keeps Messages written in one transaction in write order.
 -- Contexts and attachments arrive already validated, in their order.
 INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, card_context_message_id, message_kind, delivery_mode, local_run_id, notice, card_title, card_kind, created_at,
-                     reply_to_message_id, context_message_ids, attachments, fired_routine_id, fired_routine_instruction, human_waiting, continues)
+                     reply_to_message_id, context_message_ids, attachments, fired_routine_id, fired_routine_instruction, human_waiting, continues, external_trigger, external_non_owner)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, coalesce(nullif(sqlc.arg(delivery_mode)::text,''),'queue'), $9, sqlc.narg(notice)::jsonb, sqlc.narg(card_title), sqlc.narg(card_kind), clock_timestamp(),
         sqlc.narg(reply_to_message_id), coalesce(sqlc.narg(context_message_ids)::text[],'{}'),
         coalesce(sqlc.narg(attachments)::jsonb,'[]'::jsonb), sqlc.narg(fired_routine_id), sqlc.narg(fired_routine_instruction),
-        sqlc.arg(human_waiting)::boolean, sqlc.arg(continues)::boolean)
+        sqlc.arg(human_waiting)::boolean, sqlc.arg(continues)::boolean, sqlc.arg(external_trigger)::boolean, sqlc.arg(external_non_owner)::boolean)
 RETURNING id, tenant_id, room_id, author_actor_id, body, segments,
           card_context_message_id, message_kind, delivery_mode, created_at, local_run_id, card_title;
+
+-- name: CanHumanSteerRoomInbox :one
+-- Reports whether caller_actor_id may submit delivery_mode='steer' in inbox_id
+-- of collaboration room_id. Room owners and 1:1 Direct Room humans retain
+-- steer privilege; other members may steer only when targeting a sponsored
+-- Agent or their own active running Run on the exact same Inbox, and never
+-- when an unauthorized running Run serves that Inbox.
+WITH target_contexts AS (
+    SELECT ctx.context_key, ctx.agent_actor_id
+    FROM agent_execution_contexts ctx
+    JOIN active_room_members agent_member
+      ON agent_member.room_id = ctx.room_id
+     AND agent_member.tenant_id = ctx.tenant_id
+     AND agent_member.actor_id = ctx.agent_actor_id
+     AND agent_member.membership_epoch_id = ctx.membership_epoch_id
+    WHERE ctx.tenant_id = sqlc.arg(tenant_id)::text
+      AND ctx.context_kind = 'meta'
+      AND ctx.room_id = sqlc.arg(room_id)::text
+      AND ctx.terminal_reason IS NULL
+      AND (
+          cardinality(sqlc.arg(mentioned_agent_ids)::text[]) = 0
+          OR ctx.agent_actor_id = ANY(sqlc.arg(mentioned_agent_ids)::text[])
+      )
+),
+matching_running AS (
+    SELECT ctx.context_key, run.run_id
+    FROM target_contexts ctx
+    JOIN agent_local_runs run
+      ON run.context_key = ctx.context_key
+     AND run.status = 'running'
+     AND NOT run.cancellation_requested
+    WHERE agent_local_run_matches_inbox(run.run_id, sqlc.arg(inbox_id)::text)
+)
+SELECT (
+    EXISTS (
+        SELECT 1
+        FROM active_room_members member
+        WHERE member.room_id = sqlc.arg(room_id)::text
+          AND member.tenant_id = sqlc.arg(tenant_id)::text
+          AND member.actor_id = sqlc.arg(caller_actor_id)::text
+          AND member.role = 'owner'
+    )
+    OR EXISTS (
+        SELECT 1
+        FROM rooms direct_room
+        WHERE direct_room.id = sqlc.arg(room_id)::text
+          AND direct_room.tenant_id = sqlc.arg(tenant_id)::text
+          AND direct_room.direct_human_actor_id = sqlc.arg(caller_actor_id)::text
+    )
+    OR (
+        EXISTS (
+            SELECT 1
+            FROM target_contexts ctx
+            JOIN agent_registrations reg
+              ON reg.actor_id = ctx.agent_actor_id
+             AND reg.tenant_id = sqlc.arg(tenant_id)::text
+             AND reg.status = 'active'
+             AND (
+                 reg.created_by_actor_id = sqlc.arg(caller_actor_id)::text
+                 OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = sqlc.arg(caller_actor_id)::text)
+             )
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM matching_running mr
+            WHERE NOT agent_actor_can_steer_run(
+                sqlc.arg(tenant_id)::text,
+                mr.context_key,
+                mr.run_id,
+                sqlc.arg(caller_actor_id)::text
+            )
+        )
+    )
+    OR (
+        EXISTS (SELECT 1 FROM matching_running)
+        AND NOT EXISTS (
+            SELECT 1
+            FROM matching_running mr
+            WHERE NOT agent_actor_can_steer_run(
+                sqlc.arg(tenant_id)::text,
+                mr.context_key,
+                mr.run_id,
+                sqlc.arg(caller_actor_id)::text
+            )
+        )
+    )
+)::boolean;
 
 -- A Run an Agent request names owns the Message only while it runs, belongs
 -- to the author and shows its status in the Message's collaboration Room.

@@ -287,9 +287,22 @@ describe("Universal Queue / Steer Composer", () => {
     );
   });
 
-  it("hides queued item action buttons for non-author non-owner members and prepends @mention in thread LiveRunDetailsPanel", async () => {
+  it("hides queued item action buttons when currentActorId is unavailable or caller is neither author nor owner, and prepends @mention in thread LiveRunDetailsPanel", async () => {
     const runtime = createTestTeamHubRuntime();
-    renderWithQuery(
+    const { rerender } = renderWithQuery(
+      <QueuedMessagesBar
+        canManageAll={false}
+        currentActorId={undefined}
+        items={[makeQueuedItem({ message_id: "msg-alice" })]}
+        onCancel={vi.fn()}
+        onSteer={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Check deployment logs next")).toBeVisible();
+    expect(screen.queryByTestId("queued-message-steer-msg-alice")).toBeNull();
+    expect(screen.queryByTestId("queued-message-cancel-msg-alice")).toBeNull();
+
+    rerender(
       <QueuedMessagesBar
         canManageAll={false}
         currentActorId="actor-bob"

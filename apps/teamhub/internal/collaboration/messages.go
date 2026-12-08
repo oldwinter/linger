@@ -173,11 +173,37 @@ func (s *Service) CreateMessage(ctx context.Context, accountID, roomID string, r
 	if err != nil {
 		return idempotency.Result{}, err
 	}
+	deliveryMode := content.deliveryMode
+	if deliveryMode == string(httpapi.MessageDeliveryModeSteer) {
+		inboxID := "room:" + room.ID
+		if room.ParentRoomID.Valid {
+			inboxID = "thread:" + room.ID
+		}
+		mentionedAgentIDs := make([]string, 0, len(mentionTargets))
+		for _, target := range mentionTargets {
+			if target.Kind == "agent" {
+				mentionedAgentIDs = append(mentionedAgentIDs, target.ID)
+			}
+		}
+		canSteer, err := queries.CanHumanSteerRoomInbox(ctx, store.CanHumanSteerRoomInboxParams{
+			RoomID:            collaborationRoomID,
+			TenantID:          room.TenantID,
+			CallerActorID:     actor.ID,
+			MentionedAgentIds: mentionedAgentIDs,
+			InboxID:           inboxID,
+		})
+		if err != nil {
+			return idempotency.Result{}, err
+		}
+		if !canSteer {
+			deliveryMode = string(httpapi.MessageDeliveryModeQueue)
+		}
+	}
 	// The Human front checked the content against the Message contract and its
 	// skills, and admitted the mentioned Actors above.
 	message, err := messagecreation.Persist(ctx, queries, messagecreation.Draft{
 		ID: messageID, TenantID: room.TenantID, RoomID: room.ID, Author: actor,
-		DeliveryMode:      content.deliveryMode,
+		DeliveryMode:      deliveryMode,
 		Content:           messagecreation.Content{RawMessage: content.rawMessage, Segments: segments},
 		ContextMessageIDs: content.contextMessageIDs, Attachments: attachments,
 		Validated: true, Mentions: mentionTargets, SuppressMentionSignals: content.voiceLiveTurn != nil,

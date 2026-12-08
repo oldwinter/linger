@@ -247,6 +247,20 @@ SELECT m.id AS message_id,
            WHERE active_run.context_key = run.context_key
              AND active_run.status = 'running'
              AND NOT active_run.cancellation_requested
+             AND input.source_inbox_id IS NOT NULL
+             AND agent_local_run_matches_inbox(active_run.run_id, input.source_inbox_id)
+             AND (
+                 agent_context_active_external_taint(run.context_key) IS NULL
+                 OR (
+                     active_run.external_taint IS NOT NULL
+                     AND (active_run.external_taint->>'tainted')::boolean IS TRUE
+                     AND (
+                         agent_context_active_external_taint(run.context_key)->>'link_id' IS NULL
+                         OR active_run.external_taint->>'link_id' = agent_context_active_external_taint(run.context_key)->>'link_id'
+                     )
+                 )
+             )
+             AND agent_actor_can_steer_run(context.tenant_id, run.context_key, active_run.run_id, caller.id)
        )::boolean AS has_running_run
 FROM rooms room
 JOIN actors caller
@@ -261,6 +275,8 @@ JOIN messages m
   ON m.room_id = room.id
  AND m.tenant_id = room.tenant_id
  AND m.message_kind = 'conversation'
+ AND NOT m.external_trigger
+ AND NOT m.external_non_owner
 JOIN actors author
   ON author.id = m.author_actor_id
  AND author.tenant_id = m.tenant_id
@@ -303,6 +319,7 @@ SELECT m.id AS message_id,
        m.tenant_id,
        m.room_id,
        caller.id AS caller_actor_id,
+       (membership.role = 'owner')::boolean AS is_room_owner,
        (m.author_actor_id = caller.id OR membership.role = 'owner')::boolean AS allowed
 FROM rooms room
 JOIN actors caller
@@ -318,6 +335,8 @@ JOIN messages m
  AND m.room_id = room.id
  AND m.tenant_id = room.tenant_id
  AND m.message_kind = 'conversation'
+ AND NOT m.external_trigger
+ AND NOT m.external_non_owner
 JOIN actors author
   ON author.id = m.author_actor_id
  AND author.tenant_id = m.tenant_id
@@ -341,6 +360,7 @@ ORDER BY input.context_key;
 SELECT input.input_id,
        input.status AS input_status,
        input.local_run_id,
+       coalesce(input.source_inbox_id, '')::text AS source_inbox_id,
        coalesce(run.run_id, '')::text AS linked_run_id,
        coalesce(run.status, '')::text AS linked_run_status,
        coalesce(run.cancellation_requested, false)::boolean AS linked_run_cancellation_requested
@@ -357,14 +377,34 @@ WHERE input.context_key = sqlc.arg(context_key)::text
   AND input.source_kind = 'inbox'
 ORDER BY input.input_sequence, input.input_id;
 
--- name: HasActiveRunningRunInContext :one
-SELECT EXISTS (
-    SELECT 1
-    FROM agent_local_runs run
-    WHERE run.context_key = sqlc.arg(context_key)::text
-      AND run.status = 'running'
-      AND NOT run.cancellation_requested
-)::boolean;
+-- name: GetActiveRunningRunForInboxSteer :one
+-- Finds the active running Run in context_key matching inbox_id, reporting
+-- whether actor_id is authorized to steer it and whether its external taint
+-- boundary permits steering.
+SELECT run.run_id,
+       agent_actor_can_steer_run(
+           sqlc.arg(tenant_id)::text,
+           run.context_key,
+           run.run_id,
+           sqlc.arg(actor_id)::text
+       )::boolean AS actor_allowed,
+       (
+           agent_context_active_external_taint(run.context_key) IS NULL
+           OR (
+               run.external_taint IS NOT NULL
+               AND (run.external_taint->>'tainted')::boolean IS TRUE
+               AND (
+                   agent_context_active_external_taint(run.context_key)->>'link_id' IS NULL
+                   OR run.external_taint->>'link_id' = agent_context_active_external_taint(run.context_key)->>'link_id'
+               )
+           )
+       )::boolean AS taint_compatible
+FROM agent_local_runs run
+WHERE run.context_key = sqlc.arg(context_key)::text
+  AND run.status = 'running'
+  AND NOT run.cancellation_requested
+  AND agent_local_run_matches_inbox(run.run_id, sqlc.arg(inbox_id)::text)
+LIMIT 1;
 
 -- name: PromoteQueuedInboxInputToSteer :execrows
 WITH updated_payload AS (
@@ -378,6 +418,11 @@ WITH updated_payload AS (
     WHERE context_key = sqlc.arg(context_key)::text
       AND input_id = sqlc.arg(input_id)::text
       AND status = 'handled'
+      AND jsonb_typeof(payload->'acceptedNotification'->'messages') = 'array'
+      AND jsonb_array_length(payload->'acceptedNotification'->'messages') = 1
+      AND payload->'acceptedNotification'->'messages'->0->>'messageKind' = 'conversation'
+      AND COALESCE((payload->'acceptedNotification'->'messages'->0->>'externalTrigger')::boolean, false) = false
+      AND COALESCE((payload->'acceptedNotification'->'messages'->0->>'externalNonOwner')::boolean, false) = false
 )
 UPDATE agent_runtime_inputs input
 SET status = 'steering',
@@ -429,6 +474,9 @@ SET delivery_mode = 'steer'
 WHERE id = sqlc.arg(message_id)::text
   AND room_id = sqlc.arg(room_id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
+  AND message_kind = 'conversation'
+  AND NOT external_trigger
+  AND NOT external_non_owner
   AND delivery_mode <> 'steer';
 
 -- name: PublishAgentInboxWake :exec

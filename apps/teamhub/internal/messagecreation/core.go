@@ -55,7 +55,14 @@ type Draft struct {
 	Kind string
 	// DeliveryMode is "queue" (default) or "steer" for Human conversation
 	// Messages when an Agent already has a running Run.
-	DeliveryMode         string
+	DeliveryMode string
+	// ExternalTrigger marks a Message injected by an external bridge or inbound
+	// webhook; external triggers always queue rather than steering an active Run.
+	ExternalTrigger bool
+	// ExternalNonOwner marks an external channel Message triggered by a
+	// non-Owner external asker; it must stay in queue mode and never steer an
+	// untainted Owner Run.
+	ExternalNonOwner     bool
 	ReplyToMessageID     string
 	CardContextMessageID string
 	// ContextMessageIDs quote earlier Messages of the same Room.
@@ -170,6 +177,9 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 	if deliveryMode != "queue" && deliveryMode != "steer" {
 		return Persisted{}, ErrInvalid
 	}
+	if draft.ExternalNonOwner && (!draft.ExternalTrigger || deliveryMode != "queue") {
+		return Persisted{}, ErrInvalid
+	}
 	if draft.TenantID == "" || draft.RoomID == "" || draft.Author.TenantID != draft.TenantID ||
 		kind != "conversation" && kind != "agent_runtime" && kind != "task_terminal_notice" && kind != "room_notice" ||
 		!validCardTitle(draft.CardTitle, kind) || draft.CardKind != "" && (draft.CardKind != "profile" || draft.CardTitle == "") ||
@@ -258,6 +268,8 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 		FiredRoutineInstruction: firedRoutineInstruction,
 		HumanWaiting:            draft.HumanWaiting,
 		Continues:               draft.Continues,
+		ExternalTrigger:         draft.ExternalTrigger,
+		ExternalNonOwner:        draft.ExternalNonOwner,
 	})
 	if err != nil {
 		return Persisted{}, err
