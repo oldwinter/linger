@@ -4,6 +4,7 @@ import {
   Copy01Icon,
   Download04Icon,
   RefreshIcon,
+  Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useQuery } from "@tanstack/react-query";
@@ -37,6 +38,128 @@ type PreviewTab = "diff" | "markdown";
 type CopyState = "idle" | "copied" | "failed";
 
 const COPY_FEEDBACK_MS = 1800;
+
+function redactionKindMessage(kind: string) {
+  switch (kind) {
+    case "internal_frontmatter":
+      return m.gardenRedactionInternalFrontmatter;
+    case "teamhub_links":
+      return m.gardenRedactionTeamhubLinks;
+    case "internal_citations":
+      return m.gardenRedactionInternalCitations;
+    case "personal_emails":
+      return m.gardenRedactionPersonalEmails;
+    case "phone_numbers":
+      return m.gardenRedactionPhoneNumbers;
+    case "internal_ids":
+      return m.gardenRedactionInternalIds;
+    case "internal_addresses":
+      return m.gardenRedactionInternalAddresses;
+    case "private_contacts":
+      return m.gardenRedactionPrivateContacts;
+    case "private_source_entries":
+      return m.gardenRedactionPrivateSourceEntries;
+    default:
+      return null;
+  }
+}
+
+function severityMessage(severity: string) {
+  switch (severity.trim().toLowerCase()) {
+    case "critical":
+      return m.gardenSeverityCritical;
+    case "high":
+      return m.gardenSeverityHigh;
+    case "medium":
+      return m.gardenSeverityMedium;
+    case "low":
+      return m.gardenSeverityLow;
+    default:
+      return null;
+  }
+}
+
+function secretRuleMessage(rule: string) {
+  switch (rule.trim().toLowerCase()) {
+    case "openai_api_key":
+      return m.gardenRuleOpenaiApiKey;
+    case "anthropic_api_key":
+      return m.gardenRuleAnthropicApiKey;
+    case "github_token":
+      return m.gardenRuleGithubToken;
+    case "slack_token":
+      return m.gardenRuleSlackToken;
+    case "aws_access_key":
+      return m.gardenRuleAwsAccessKey;
+    case "pem_private_key":
+    case "private_key_block":
+      return m.gardenRulePrivateKey;
+    case "linger_credential":
+      return m.gardenRuleLingerCredential;
+    case "jwt_token":
+      return m.gardenRuleJwtToken;
+    case "bearer_token":
+      return m.gardenRuleBearerToken;
+    case "url_credentials":
+      return m.gardenRuleUrlCredentials;
+    case "url_secret_query_param":
+      return m.gardenRuleUrlSecretParam;
+    case "env_secret_assignment":
+      return m.gardenRuleEnvSecret;
+    case "high_entropy_secret":
+      return m.gardenRuleHighEntropy;
+    case "encoded_secret":
+      return m.gardenRuleEncodedSecret;
+    case "linger_context_token":
+      return m.gardenRuleContextToken;
+    case "playwright_extension_token":
+      return m.gardenRulePlaywrightToken;
+    case "http_cookie_header":
+      return m.gardenRuleCookieHeader;
+    case "proxy_authorization_header":
+      return m.gardenRuleProxyAuthHeader;
+    case "inline_data_uri_secret_blob":
+      return m.gardenRuleInlineSecretBlob;
+    default:
+      return null;
+  }
+}
+
+function formatMaskedLocation(raw: string, t: ReturnType<typeof useT>): string {
+  return raw.replace(/\[redacted (\d+) chars\]/giu, (_, count: string) =>
+    t(m.gardenMaskedChars, { count }),
+  );
+}
+
+function GardenOptionCheckbox({
+  checked,
+  label,
+  onChange,
+}: {
+  checked: boolean;
+  label: string;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <label className="inline-flex min-h-9 cursor-pointer select-none items-center gap-2 text-app-ink sm:min-h-8">
+      <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+        <input
+          checked={checked}
+          className="peer sr-only"
+          onChange={(event) => onChange(event.target.checked)}
+          type="checkbox"
+        />
+        <span
+          aria-hidden="true"
+          className="inline-flex size-4 items-center justify-center rounded border border-app-border bg-app-surface text-primary-foreground transition-colors peer-checked:border-primary peer-checked:bg-primary peer-focus-visible:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-1 peer-focus-visible:ring-offset-background"
+        >
+          {checked ? <Icon icon={Tick02Icon} size={11} /> : null}
+        </span>
+      </span>
+      <span>{label}</span>
+    </label>
+  );
+}
 
 function extractBlockedGardenPayload(
   candidate: unknown,
@@ -166,8 +289,13 @@ export function WikiGardenExportDialog({
   const outcome = exportQuery.data;
   const safePage = outcome && !outcome.blocked ? outcome.page : null;
   const blockedResponse = outcome && outcome.blocked ? outcome.response : null;
-  const totalRedactions =
-    safePage?.redactions.reduce((sum, item) => sum + item.count, 0) ?? 0;
+  const redactions = Array.isArray(safePage?.redactions)
+    ? safePage.redactions
+    : [];
+  const findings = Array.isArray(blockedResponse?.findings)
+    ? blockedResponse.findings
+    : [];
+  const totalRedactions = redactions.reduce((sum, item) => sum + item.count, 0);
 
   const handleCopy = async () => {
     if (!safePage) return;
@@ -198,8 +326,15 @@ export function WikiGardenExportDialog({
         </span>
       }
       footer={
-        <div className="flex w-full flex-wrap items-center justify-between gap-2">
+        <div
+          className={
+            safePage
+              ? "grid w-full grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:justify-between"
+              : "flex w-full flex-wrap items-center justify-between gap-2"
+          }
+        >
           <Button
+            className="w-full sm:w-auto"
             data-voice-close
             onClick={onClose}
             size="compact"
@@ -207,8 +342,9 @@ export function WikiGardenExportDialog({
           >
             {t(commonMessages.close)}
           </Button>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="contents sm:flex sm:flex-wrap sm:items-center sm:gap-2">
             <Button
+              className="w-full sm:w-auto"
               disabled={exportQuery.isFetching}
               onClick={() => void exportQuery.refetch()}
               size="compact"
@@ -220,6 +356,7 @@ export function WikiGardenExportDialog({
             {safePage ? (
               <>
                 <Button
+                  className="w-full sm:w-auto"
                   data-voice-risk="never"
                   onClick={() => void handleCopy()}
                   size="compact"
@@ -233,7 +370,7 @@ export function WikiGardenExportDialog({
                     }
                     size={14}
                   />
-                  <span>
+                  <span className="truncate">
                     {copyState === "copied"
                       ? t(m.gardenCopied)
                       : copyState === "failed"
@@ -242,13 +379,16 @@ export function WikiGardenExportDialog({
                   </span>
                 </Button>
                 <Button
+                  className="w-full sm:w-auto"
                   data-voice-risk="never"
                   onClick={handleDownload}
                   size="compact"
                   tone="primary"
                 >
                   <Icon icon={Download04Icon} size={14} />
-                  <span>{t(m.gardenDownloadSanitized)}</span>
+                  <span className="truncate">
+                    {t(m.gardenDownloadSanitized)}
+                  </span>
                 </Button>
               </>
             ) : null}
@@ -259,19 +399,19 @@ export function WikiGardenExportDialog({
       size="xl"
       title={t(m.gardenExportTitle)}
     >
-      <div className="flex max-h-[72vh] min-h-[20rem] flex-col gap-3 overflow-hidden">
+      <div className="flex max-h-[76vh] min-h-[20rem] flex-col gap-3 overflow-y-auto sm:max-h-[72vh] sm:overflow-hidden">
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2 text-xs">
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <span className="font-medium text-app-muted">
               {t(m.gardenLinkFormatLabel)}
             </span>
-            <div className="inline-flex rounded-md border border-app-border bg-app-surface p-0.5">
+            <div className="inline-flex rounded-lg border border-app-border bg-app-surface p-0.5">
               <button
                 aria-pressed={linkFormat === "markdown"}
                 className={
                   linkFormat === "markdown"
-                    ? "rounded px-2 py-0.5 font-medium text-app-ink bg-app-surface-soft"
-                    : "rounded px-2 py-0.5 text-app-muted hover:text-app-ink"
+                    ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-2.5 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                    : "inline-flex min-h-9 items-center rounded-md px-2.5 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                 }
                 onClick={() => setLinkFormat("markdown")}
                 type="button"
@@ -282,8 +422,8 @@ export function WikiGardenExportDialog({
                 aria-pressed={linkFormat === "obsidian"}
                 className={
                   linkFormat === "obsidian"
-                    ? "rounded px-2 py-0.5 font-medium text-app-ink bg-app-surface-soft"
-                    : "rounded px-2 py-0.5 text-app-muted hover:text-app-ink"
+                    ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-2.5 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                    : "inline-flex min-h-9 items-center rounded-md px-2.5 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                 }
                 onClick={() => setLinkFormat("obsidian")}
                 type="button"
@@ -293,23 +433,17 @@ export function WikiGardenExportDialog({
             </div>
           </div>
 
-          <label className="inline-flex cursor-pointer items-center gap-1.5 text-app-ink">
-            <input
-              checked={includeFrontmatter}
-              onChange={(event) => setIncludeFrontmatter(event.target.checked)}
-              type="checkbox"
-            />
-            <span>{t(m.gardenIncludeFrontmatter)}</span>
-          </label>
+          <GardenOptionCheckbox
+            checked={includeFrontmatter}
+            label={t(m.gardenIncludeFrontmatter)}
+            onChange={setIncludeFrontmatter}
+          />
 
-          <label className="inline-flex cursor-pointer items-center gap-1.5 text-app-ink">
-            <input
-              checked={anonymizeContacts}
-              onChange={(event) => setAnonymizeContacts(event.target.checked)}
-              type="checkbox"
-            />
-            <span>{t(m.gardenAnonymizeContacts)}</span>
-          </label>
+          <GardenOptionCheckbox
+            checked={anonymizeContacts}
+            label={t(m.gardenAnonymizeContacts)}
+            onChange={setAnonymizeContacts}
+          />
         </div>
 
         {exportQuery.isPending ? (
@@ -338,7 +472,7 @@ export function WikiGardenExportDialog({
                   </p>
                   <span className="rounded-full border border-current/30 px-2 py-0.5 text-[11px] font-medium">
                     {t(m.gardenFindingCount, {
-                      count: blockedResponse.findings.length,
+                      count: findings.length,
                     })}
                   </span>
                 </div>
@@ -348,17 +482,29 @@ export function WikiGardenExportDialog({
               </div>
             </div>
             <ul className="space-y-1.5 text-xs">
-              {blockedResponse.findings.map((finding) => (
-                <li
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-current/20 bg-app-surface/70 px-3 py-2 font-mono text-app-ink"
-                  key={`${finding.file}:${finding.line}:${finding.column}:${finding.rule}`}
-                >
-                  <span className="font-medium">{finding.masked_location}</span>
-                  <span className="rounded bg-[var(--app-status-danger-border)] px-1.5 py-0.5 text-[11px] uppercase text-[var(--app-status-danger-text)]">
-                    {finding.severity} &middot; {finding.rule}
-                  </span>
-                </li>
-              ))}
+              {findings.map((finding) => {
+                const sevMsg = severityMessage(finding.severity ?? "");
+                const ruleMsg = secretRuleMessage(finding.rule ?? "");
+                const sevLabel = sevMsg ? t(sevMsg) : finding.severity;
+                const ruleLabel = ruleMsg ? t(ruleMsg) : finding.rule;
+                return (
+                  <li
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-current/20 bg-app-surface/70 px-3 py-2 text-app-ink"
+                    data-rule={finding.rule}
+                    key={`${finding.file}:${finding.line}:${finding.column}:${finding.rule}`}
+                  >
+                    <span className="font-mono font-medium [overflow-wrap:anywhere]">
+                      {formatMaskedLocation(finding.masked_location ?? "", t)}
+                    </span>
+                    <span
+                      className="rounded bg-[var(--app-status-danger-border)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--app-status-danger-text)]"
+                      title={finding.rule}
+                    >
+                      {sevLabel} &middot; {ruleLabel}
+                    </span>
+                  </li>
+                );
+              })}
             </ul>
           </div>
         ) : safePage ? (
@@ -376,13 +522,13 @@ export function WikiGardenExportDialog({
                 </span>
               </div>
 
-              <div className="inline-flex rounded-md border border-app-border bg-app-surface p-0.5 text-xs">
+              <div className="inline-flex rounded-lg border border-app-border bg-app-surface p-0.5 text-xs">
                 <button
                   aria-pressed={previewTab === "diff"}
                   className={
                     previewTab === "diff"
-                      ? "rounded bg-app-surface-soft px-2.5 py-1 font-medium text-app-ink"
-                      : "rounded px-2.5 py-1 text-app-muted hover:text-app-ink"
+                      ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-3 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                      : "inline-flex min-h-9 items-center rounded-md px-3 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                   }
                   onClick={() => setPreviewTab("diff")}
                   type="button"
@@ -393,8 +539,8 @@ export function WikiGardenExportDialog({
                   aria-pressed={previewTab === "markdown"}
                   className={
                     previewTab === "markdown"
-                      ? "rounded bg-app-surface-soft px-2.5 py-1 font-medium text-app-ink"
-                      : "rounded px-2.5 py-1 text-app-muted hover:text-app-ink"
+                      ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-3 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                      : "inline-flex min-h-9 items-center rounded-md px-3 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                   }
                   onClick={() => setPreviewTab("markdown")}
                   type="button"
@@ -404,21 +550,28 @@ export function WikiGardenExportDialog({
               </div>
             </div>
 
-            {safePage.redactions.length > 0 ? (
-              <div className="flex flex-wrap gap-1.5">
-                {safePage.redactions.map((item) => (
-                  <span
-                    className="rounded-md border border-app-border bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-muted"
-                    key={item.kind}
-                    title={item.description}
-                  >
-                    {item.description} ({item.count})
-                  </span>
-                ))}
+            {redactions.length > 0 ? (
+              <div
+                className="flex flex-nowrap gap-1.5 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible sm:pb-0"
+                data-testid="garden-redaction-pills"
+              >
+                {redactions.map((item) => {
+                  const kindMsg = redactionKindMessage(item.kind);
+                  const label = kindMsg ? t(kindMsg) : item.description;
+                  return (
+                    <span
+                      className="shrink-0 whitespace-nowrap rounded-md border border-app-border bg-app-surface-soft px-2 py-1 text-[11px] text-app-muted"
+                      key={item.kind}
+                      title={label}
+                    >
+                      {label} ({item.count})
+                    </span>
+                  );
+                })}
               </div>
             ) : null}
 
-            <div className="min-h-0 flex-1 overflow-y-auto">
+            <div className="min-h-[16rem] flex-1 overflow-y-auto sm:min-h-0">
               {previewTab === "diff" ? (
                 <WikiMarkdownDiffView
                   after={safePage.sanitized_markdown}
