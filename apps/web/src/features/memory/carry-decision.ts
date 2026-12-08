@@ -38,10 +38,15 @@ export function carryRoomTitle(room: TeamHubRoomListItem) {
   return room.direct_peer?.display_name ?? room.name;
 }
 
-/** Threads are messages inside a room, not a place that receives a decision. */
+/** Threads, archived rooms, and left rooms cannot receive a carried decision. */
 export function roomsThatCanReceive(rooms: readonly TeamHubRoomListItem[]) {
   return rooms
-    .filter((room) => room.kind !== "thread")
+    .filter(
+      (room) =>
+        room.kind !== "thread" &&
+        !room.archived_at &&
+        room.participation !== "left",
+    )
     .slice()
     .sort((left, right) =>
       carryRoomTitle(left).localeCompare(carryRoomTitle(right)),

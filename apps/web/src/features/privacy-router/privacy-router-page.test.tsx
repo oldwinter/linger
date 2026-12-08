@@ -379,4 +379,53 @@ describe("PrivacyRouterPage and client", () => {
       expect(updatePrivacyPolicy).toHaveBeenCalledWith({ mode: "standard" });
     });
   });
+
+  it("surfaces pending decision count in header and tab and shows feedback after recording a decision", async () => {
+    const baseOverview = makeOverview();
+    const withPending: PrivacyRouterOverview = {
+      ...baseOverview,
+      pending_decisions: [
+        {
+          decision_id: "dec-42",
+          session_id: "sess-live",
+          endpoint: "/v1/messages",
+          reason: "blocked_category:PRIVATE_KEY",
+          entity_counts: { PRIVATE_KEY: 1 },
+          choices: ["pseudonymize_and_send", "fallback_local", "abort"],
+          created_at: "2026-12-02T16:31:00Z",
+        },
+      ],
+    };
+    const submitDecision = vi.fn().mockResolvedValue(undefined);
+    const client: PrivacyRouterClient = {
+      getOverview: vi.fn().mockResolvedValue(withPending),
+      updatePrivacyPolicy: vi.fn(),
+      updateGlossary: vi.fn(),
+      purgeSessionVault: vi.fn(),
+      submitDecision,
+      updateRoutingPolicy: vi.fn(),
+      setReferenceModel: vi.fn(),
+    };
+
+    renderPage(client);
+
+    const shortcut = await screen.findByRole("button", {
+      name: "Open Privacy Airlock settings",
+    });
+    expect(shortcut).toHaveTextContent("1 pending");
+    const privacyTab = screen.getByRole("tab", { name: "Privacy airlock (1)" });
+    fireEvent.click(privacyTab);
+
+    expect(screen.getByText("blocked_category:PRIVATE_KEY")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Fallback to local" }));
+
+    await waitFor(() => {
+      expect(submitDecision).toHaveBeenCalledWith("dec-42", "fallback_local");
+      expect(
+        screen.getByText(
+          "Decision saved. Retry the paused request within 5 minutes.",
+        ),
+      ).toBeVisible();
+    });
+  });
 });

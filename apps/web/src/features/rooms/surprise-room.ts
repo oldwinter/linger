@@ -8,10 +8,15 @@ export function surpriseRoomTitle(room: TeamHubRoomListItem) {
   return room.direct_peer?.display_name ?? room.name;
 }
 
-/** Threads are a message inside a room, not a place the spin can land. */
+/** Threads, archived rooms, and left rooms are not places the spin should land. */
 export function roomsToSpin(rooms: readonly TeamHubRoomListItem[]) {
   return rooms
-    .filter((room) => room.kind !== "thread")
+    .filter(
+      (room) =>
+        room.kind !== "thread" &&
+        !room.archived_at &&
+        room.participation !== "left",
+    )
     .slice()
     .sort((left, right) =>
       surpriseRoomTitle(left).localeCompare(surpriseRoomTitle(right)),

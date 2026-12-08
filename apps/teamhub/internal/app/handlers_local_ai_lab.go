@@ -399,6 +399,9 @@ func (a *App) getPrivacyRouterOverview(c *gin.Context) {
 			if models, exists := routerSnap["pricing_models"]; exists {
 				overview["pricing_models"] = models
 			}
+			if avail, exists := routerSnap["runtime_availability"]; exists {
+				overview["runtime_availability"] = avail
+			}
 		}
 	}
 

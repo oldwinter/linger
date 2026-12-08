@@ -11,6 +11,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Field } from "@/components/ui/field";
+import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
@@ -127,6 +128,7 @@ export interface PrivacyAirlockControlsProps {
   readonly isUpdatingGlossary?: boolean;
   readonly isPurging?: boolean;
   readonly isSubmittingDecision?: boolean;
+  readonly decisionNotice?: string | null;
   readonly compact?: boolean;
 }
 
@@ -136,6 +138,7 @@ export interface PrivacyAirlockControlsProps {
  */
 export function PrivacyAirlockControls({
   compact = false,
+  decisionNotice = null,
   glossary,
   isPurging = false,
   isSubmittingDecision = false,
@@ -229,6 +232,10 @@ export function PrivacyAirlockControls({
         <span>{t(m.shieldVolatileNotice)}</span>
       </div>
 
+      {decisionNotice ? (
+        <FormFeedback tone="info">{decisionNotice}</FormFeedback>
+      ) : null}
+
       {pendingDecisions.length > 0 ? (
         <section
           aria-label={t(m.shieldPendingTitle)}
@@ -268,6 +275,14 @@ export function PrivacyAirlockControls({
                   </StatusPill>
                 ))}
               </div>
+              {decision.reason.trim() ? (
+                <p
+                  className="break-words text-xs text-app-muted"
+                  data-privacy-decision-reason="true"
+                >
+                  {decision.reason}
+                </p>
+              ) : null}
               {onSubmitDecision ? (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Button
@@ -642,9 +657,11 @@ export function PrivacyShieldPopover(props: PrivacyShieldPopoverProps) {
         />
         <span>{t(m.shieldBadgeLabel)}</span>
         <span className="font-mono tabular-nums">
-          {totalMasked > 0
-            ? t(m.shieldActiveCount, { count: totalMasked })
-            : t(m.shieldClean)}
+          {hasPendingBlock
+            ? t(m.shieldPendingCount, { count: props.pendingDecisions.length })
+            : totalMasked > 0
+              ? t(m.shieldActiveCount, { count: totalMasked })
+              : t(m.shieldClean)}
         </span>
       </button>
 

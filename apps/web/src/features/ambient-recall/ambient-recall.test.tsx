@@ -941,4 +941,48 @@ describe("AmbientRecallPage", () => {
       await screen.findByRole("button", { name: "Pause 30m" }),
     ).toBeVisible();
   });
+
+  it("renders Screen Recall safely when a partial desktop snapshot omits optional arrays", async () => {
+    const { api } = createFakeAmbientRecallApi({ recallEnabled: true });
+    const partialApi: AmbientRecallApi = {
+      ...api,
+      screenRecall: {
+        ...api.screenRecall,
+        getSnapshot: async () => {
+          const base = await api.screenRecall.getSnapshot();
+          return {
+            ...base,
+            config: {
+              ...base.config,
+              exclusions: {} as ScreenRecallSnapshot["config"]["exclusions"],
+            },
+            builtinProtections:
+              undefined as unknown as ScreenRecallSnapshot["builtinProtections"],
+            recentRecords: [
+              {
+                ...base.recentRecords[0]!,
+                visual_tags: undefined as unknown as readonly string[],
+                dominant_colors: undefined as unknown as readonly string[],
+                urls: undefined as unknown as readonly string[],
+              },
+            ],
+            availableApps: undefined as unknown as readonly string[],
+            availableColors: undefined as unknown as readonly string[],
+            availableTags: undefined as unknown as readonly string[],
+          };
+        },
+        search: async () => ({
+          items: undefined as unknown as readonly RecallRecord[],
+          total: 0,
+          availableApps: undefined as unknown as readonly string[],
+          availableColors: undefined as unknown as readonly string[],
+          availableTags: undefined as unknown as readonly string[],
+        }),
+      },
+    };
+
+    renderPage({ api: partialApi, initialTab: "screen-recall" });
+    expect(await screen.findByText("100% Local Screen Recall")).toBeVisible();
+    expect(screen.getByText("No custom blocked apps added.")).toBeVisible();
+  });
 });

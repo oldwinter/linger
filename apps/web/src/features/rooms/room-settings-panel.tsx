@@ -8,6 +8,7 @@ import {
   Link01Icon,
   Logout01Icon,
   PencilEdit02Icon,
+  UserGroupIcon,
 } from "@hugeicons/core-free-icons";
 import {
   inlineNameButtonClassName,
@@ -15,6 +16,7 @@ import {
 } from "@/components/ui/inline-name";
 import { Icon } from "@/components/ui/icon";
 import { Suspense, useEffect, useRef, useState } from "react";
+import { Link, useInRouterContext } from "react-router";
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
@@ -41,6 +43,7 @@ import { RoomMembersSection } from "./members/room-members-section";
 import { RoomDeleteDialog } from "./room-delete-dialog";
 import { useRoomParticipation, RoomRejoinBanner } from "./room-participation";
 import { isArchivableRoom, useRoomArchive } from "./use-room-archive";
+import { whoManagesPath } from "./who-manages";
 import type {
   TeamHubActorRef,
   TeamHubRoom,
@@ -121,6 +124,7 @@ function RoomSettingsContent({
   const leave = useRoomParticipation(room);
   const archive = useRoomArchive(room.tenant_id);
   const t = useT();
+  const insideRouter = useInRouterContext();
   const groupRoom = room.kind === "room";
   const canManageLifecycle = owner && isArchivableRoom(room);
   const isArchived = Boolean(room.archived_at);
@@ -129,7 +133,8 @@ function RoomSettingsContent({
       ? room.direct_peer.display_name
       : room.name;
   const hasFooterActions =
-    groupRoom && (room.participation !== "left" || Boolean(onOpenRoutines));
+    groupRoom &&
+    (room.participation !== "left" || Boolean(onOpenRoutines) || insideRouter);
   return (
     <div
       className={`agent-settings-column workspace-scrollbar flex h-full min-h-0 flex-col gap-8 overflow-y-auto bg-sidebar/50 [scrollbar-gutter:stable_both-edges] ${hasFooterActions ? "" : "pb-4"}`}
@@ -248,6 +253,15 @@ function RoomSettingsContent({
       ) : null}
       {hasFooterActions ? (
         <PanelFooterActions label={t(m.roomActions)}>
+          {insideRouter ? (
+            <Link
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] font-normal text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.055] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              to={whoManagesPath(room.tenant_id, room.id)}
+            >
+              <Icon icon={UserGroupIcon} size={14} />
+              {t(roomSurfaceMessages.whoCanManage)}
+            </Link>
+          ) : null}
           {onOpenRoutines ? (
             <PanelFooterAction onClick={onOpenRoutines}>
               <Icon icon={Clock01Icon} size={14} />

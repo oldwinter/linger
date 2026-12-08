@@ -7,6 +7,7 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   refreshAction: "Refresh",
   tabRouting: "Hybrid routing",
   tabPrivacy: "Privacy airlock",
+  tabPrivacyPending: "Privacy airlock ({count})",
   loading: "Loading privacy router telemetry",
   loadErrorTitle: "Unable to load privacy router telemetry.",
   retryAction: "Try again",
@@ -22,6 +23,10 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   shieldActiveCount: {
     one: "{count} masked",
     other: "{count} masked",
+  },
+  shieldPendingCount: {
+    one: "{count} pending",
+    other: "{count} pending",
   },
   shieldClean: "Clean",
   shieldPopoverTitle: "Session Privacy Shield",
@@ -62,6 +67,8 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   decisionPseudonymizeAndSend: "Pseudonymize & send",
   decisionFallbackLocal: "Fallback to local",
   decisionAbort: "Abort",
+  decisionRecordedNotice:
+    "Decision saved. Retry the paused request within 5 minutes.",
   glossaryHeading: "Custom protected glossary",
   glossaryHint:
     "Project codenames, internal companies, or client names to mask before cloud calls.",

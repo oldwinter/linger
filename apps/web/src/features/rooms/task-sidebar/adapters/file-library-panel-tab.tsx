@@ -1,9 +1,11 @@
 import {
   Copy01Icon,
   File01Icon,
+  FileAddIcon,
   FolderOpenIcon,
 } from "@hugeicons/core-free-icons";
 import { useMemo, useState } from "react";
+import { Link, useInRouterContext, useParams } from "react-router";
 
 import { formatLocale } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
@@ -11,6 +13,7 @@ import { useT } from "@/i18n/use-translation";
 import { dateTimeFormat } from "@/lib/date-format";
 
 import { ActionMenu } from "@/components/ui/action-menu";
+import { buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { documentDetailPath } from "@/features/rooms/files/document-detail-routes";
 import {
@@ -21,6 +24,8 @@ import { filePreviewMessages } from "@/features/rooms/files/file-preview.message
 import { useFileDownload } from "@/features/rooms/files/use-file-download";
 import { writeDocumentLinkClipboard } from "@/features/rooms/files/document-clipboard-link";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
+import { roomAddDocumentPath } from "@/features/rooms/room-add-document";
+import { roomSurfaceMessages } from "@/features/rooms/room-surface.messages";
 
 import { documentFileName } from "@/features/library/document-display-name";
 import { WorkspaceFileIcon } from "@/features/library/workspace-file-icon";
@@ -100,6 +105,7 @@ export function FileLibraryPanelTab({
       inert={hidden || undefined}
     >
       <PanelCollectionChrome
+        action={<AddDocumentLink />}
         icon={FolderOpenIcon}
         subtitle={
           rows.length === 0
@@ -146,6 +152,27 @@ export function FileLibraryPanelTab({
         )}
       </nav>
     </div>
+  );
+}
+
+function AddDocumentLink() {
+  const insideRouter = useInRouterContext();
+  if (!insideRouter) return null;
+  return <AddDocumentRouteLink />;
+}
+
+function AddDocumentRouteLink() {
+  const t = useT();
+  const { roomId, tenantId } = useParams();
+  if (!tenantId || !roomId) return null;
+  return (
+    <Link
+      className={buttonClassName({ size: "compact", tone: "ghost" })}
+      to={roomAddDocumentPath(tenantId, roomId)}
+    >
+      <Icon icon={FileAddIcon} size={13} />
+      {t(roomSurfaceMessages.addDocumentAction)}
+    </Link>
   );
 }
 

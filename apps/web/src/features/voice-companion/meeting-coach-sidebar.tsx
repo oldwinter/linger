@@ -16,7 +16,8 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { StatusPill } from "@/components/ui/status-pill";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import type {
@@ -26,6 +27,21 @@ import type {
 } from "./types";
 import { voiceCompanionStrings as m } from "./voice-companion.messages";
 import { formatTimeMs } from "./wav-utils";
+
+const EPOCH_MS_THRESHOLD = 1_000_000_000_000;
+
+function formatCoachCardTime(ms: number, locale: string): string {
+  if (!Number.isFinite(ms) || ms < 0) return formatTimeMs(0);
+  if (ms >= EPOCH_MS_THRESHOLD) {
+    return new Intl.DateTimeFormat(locale, {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(new Date(ms));
+  }
+  return formatTimeMs(ms);
+}
 
 type CoachFilter = "all" | CoachCardCategory;
 
@@ -212,7 +228,8 @@ function CoachCardRow({
     pinned: boolean,
   ) => Promise<void> | void;
 }) {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const meta = categoryMeta(t, card.category);
 
   return (
@@ -232,7 +249,7 @@ function CoachCardRow({
             {card.speaker}
           </span>
           <span className="text-xs tabular-nums text-app-muted">
-            {formatTimeMs(card.createdAtMs)}
+            {formatCoachCardTime(card.createdAtMs, locale)}
           </span>
         </div>
 

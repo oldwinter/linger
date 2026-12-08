@@ -32,7 +32,9 @@ export function WhoIsAwakePage() {
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const roomByActor = new Map(
     (rooms.data?.items ?? []).flatMap((room) =>
-      room.direct_peer ? [[room.direct_peer.id, room.id] as const] : [],
+      room.direct_peer && !room.archived_at && room.participation !== "left"
+        ? [[room.direct_peer.id, room.id] as const]
+        : [],
     ),
   );
   const people = arrangeAwakeAgents(
