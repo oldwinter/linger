@@ -8,6 +8,7 @@ import {
   createVoiceCompanionLogger,
   fetchLoopbackWithLimit,
   normalizeLoopbackChatCompletionsUrl,
+  normalizeLoopbackModelsUrl,
   parseSafeJson,
   sanitizeErrorForLog,
   VoiceCompanionError,
@@ -37,8 +38,44 @@ export const MAX_PLAYBACK_RATE = 2.0;
 
 const WORDS_PER_MINUTE = 150;
 const MAX_LLM_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_MODELS_RESPONSE_BYTES = 256 * 1024;
+const DEFAULT_MODELS_CACHE_TTL_MS = 30_000;
+const MODEL_DISCOVERY_TIMEOUT_MS = 3_000;
 const MAX_PAUSE_BETWEEN_CHAPTERS_MS = 10_000;
 const MAX_CONCATENATED_WAV_SAMPLES = 64 * 1024 * 1024;
+
+const NON_CHAT_MODEL_ID_PATTERN =
+  /(?:^|[-_/.:])(?:embed|embedding|embeddings|bge|rerank|reranker|whisper|sensevoice|kokoro|parakeet|tts|asr|flux|wan2|sdxl|stable-diffusion)(?:$|[-_/.:])/iu;
+
+const openAiModelsResponseSchema = z.object({
+  data: z.array(
+    z.object({
+      id: z.string(),
+    }),
+  ),
+});
+
+function isAutoModelSentinel(model: string): boolean {
+  const normalized = model.trim().toLowerCase();
+  return normalized === "" || normalized === "default" || normalized === "auto";
+}
+
+function selectPreferredChatModelId(
+  models: readonly { readonly id: string }[],
+): string | undefined {
+  let firstNonEmpty: string | undefined;
+  for (const entry of models) {
+    const id = entry.id.trim();
+    if (!id) continue;
+    if (firstNonEmpty === undefined) {
+      firstNonEmpty = id;
+    }
+    if (!NON_CHAT_MODEL_ID_PATTERN.test(id)) {
+      return id;
+    }
+  }
+  return firstNonEmpty;
+}
 
 export interface BriefingAwayRecapItem {
   readonly roomName: string;
@@ -104,6 +141,8 @@ export interface HttpLoopbackLlmClientOptions {
   readonly model: string;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
+  readonly modelsCacheTtlMs?: number;
+  readonly now?: () => number;
   readonly logger?: JsonLogger;
 }
 
@@ -283,7 +322,13 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
   readonly #model: string;
   readonly #fetchImpl: typeof fetch;
   readonly #timeoutMs: number;
+  readonly #modelsCacheTtlMs: number;
+  readonly #now: () => number;
   readonly #logger: JsonLogger;
+  #discoveredModel: {
+    readonly id: string;
+    readonly expiresAtMs: number;
+  } | null = null;
 
   constructor(options: HttpLoopbackLlmClientOptions) {
     const validated = assertLoopbackEndpoint(options.endpointUrl, {
@@ -293,7 +338,78 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     this.#model = options.model;
     this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.#timeoutMs = options.timeoutMs ?? 20_000;
+    this.#modelsCacheTtlMs =
+      options.modelsCacheTtlMs ?? DEFAULT_MODELS_CACHE_TTL_MS;
+    this.#now = options.now ?? (() => Date.now());
     this.#logger = options.logger ?? createVoiceCompanionLogger("local-llm");
+  }
+
+  async #resolveModelId(signal?: AbortSignal): Promise<{
+    readonly modelId: string;
+    readonly autoDiscovered: boolean;
+  }> {
+    if (!isAutoModelSentinel(this.#model)) {
+      return { modelId: this.#model.trim(), autoDiscovered: false };
+    }
+    const nowMs = this.#now();
+    if (
+      this.#discoveredModel !== null &&
+      this.#discoveredModel.expiresAtMs > nowMs
+    ) {
+      return { modelId: this.#discoveredModel.id, autoDiscovered: true };
+    }
+    const modelsUrl = normalizeLoopbackModelsUrl(this.endpointUrl, {
+      label: "local LLM models endpoint",
+    });
+    try {
+      const { response, body } = await fetchLoopbackWithLimit({
+        url: modelsUrl,
+        label: "local LLM models endpoint",
+        errorCode: "local_llm_failed",
+        init: {
+          method: "GET",
+          headers: { accept: "application/json" },
+        },
+        fetchImpl: this.#fetchImpl,
+        timeoutMs: Math.min(MODEL_DISCOVERY_TIMEOUT_MS, this.#timeoutMs),
+        maxResponseBytes: MAX_MODELS_RESPONSE_BYTES,
+        callerSignal: signal,
+      });
+      if (response.ok) {
+        const parsedJson = parseSafeJson(body.toString("utf8"), {
+          code: "local_llm_failed",
+          message: "Local LLM models list returned invalid JSON.",
+        });
+        const validated = openAiModelsResponseSchema.safeParse(parsedJson);
+        if (validated.success) {
+          const picked = selectPreferredChatModelId(validated.data.data);
+          if (picked) {
+            this.#discoveredModel = {
+              id: picked,
+              expiresAtMs: nowMs + this.#modelsCacheTtlMs,
+            };
+            return { modelId: picked, autoDiscovered: true };
+          }
+        }
+      }
+    } catch (error) {
+      if (
+        error instanceof VoiceCompanionError &&
+        error.code === "privacy_non_loopback_endpoint"
+      ) {
+        throw error;
+      }
+      if (signal?.aborted) {
+        throw error;
+      }
+      this.#logger.log("debug", "voice_companion.local_llm_models_fallback", {
+        error: sanitizeErrorForLog(error),
+      });
+    }
+    return {
+      modelId: this.#model.trim() || "default",
+      autoDiscovered: false,
+    };
   }
 
   async completeJson(input: {
@@ -307,6 +423,9 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
       this.endpointUrl,
       { label: "local LLM endpoint" },
     );
+    const { modelId, autoDiscovered } = await this.#resolveModelId(
+      input.signal,
+    );
 
     const { response, body } = await fetchLoopbackWithLimit({
       url: completionUrl,
@@ -319,7 +438,7 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
           "X-oMLX-Cache-Store": "off",
         },
         body: JSON.stringify({
-          model: this.#model,
+          model: modelId,
           temperature: input.temperature ?? 0.3,
           max_tokens: input.maxTokens ?? 1_600,
           response_format: { type: "json_object" },
@@ -336,6 +455,14 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     });
 
     if (!response.ok) {
+      if (
+        autoDiscovered &&
+        (response.status === 400 || response.status === 404)
+      ) {
+        // Clear stale auto-discovered model cache so model swaps in oMLX
+        // self-heal on the next request.
+        this.#discoveredModel = null;
+      }
       this.#logger.log("warn", "voice_companion.local_llm_http_error", {
         status: response.status,
       });

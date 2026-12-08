@@ -288,4 +288,48 @@ describe("WikiGardenExportDialog", () => {
       resetLanguageForTest();
     }
   });
+
+  it("handles null redactions, null slug, and null markdown without throwing on render or download (#607)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-export",
+      () => ({
+        blocked: false,
+        pages: [
+          {
+            document_id: "doc-wiki-nulls",
+            title: "Null Safe Page",
+            slug: null,
+            original_markdown: null,
+            sanitized_markdown: null,
+            redactions: null,
+          },
+        ],
+      }),
+    );
+
+    const createObjectURL = vi.fn(() => "blob:null-safe-wiki");
+    const revokeObjectURL = vi.fn();
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = createObjectURL;
+    URL.revokeObjectURL = revokeObjectURL;
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+
+    try {
+      renderDialog(runtime);
+      expect(await screen.findByText("Secret scan passed")).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: /Download \.md/i }));
+      expect(createObjectURL).toHaveBeenCalledTimes(1);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      clickSpy.mockRestore();
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
 });

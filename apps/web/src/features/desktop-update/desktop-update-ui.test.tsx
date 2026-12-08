@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
 import {
   act,
   fireEvent,
@@ -502,5 +505,60 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
       await within(cachedDialog).findByText(/Incremental hot updates:/),
     ).toBeVisible();
     expect(getChangelog).toHaveBeenCalledTimes(4);
+  });
+
+  it("defines Town Dark overrides, non-truncating menu width, wrapping footer, and scrollable error footnote (#627)", () => {
+    const globalsCss = readFileSync(
+      path.resolve(import.meta.dirname, "../../app/globals.css"),
+      "utf8",
+    );
+    const updateCss = readFileSync(
+      path.resolve(import.meta.dirname, "./desktop-update.css"),
+      "utf8",
+    );
+
+    // Porcelain menus, Finder rename, inline name input, and confirm dialogs have Town Dark overrides.
+    expect(globalsCss).toMatch(
+      /:root\[data-theme="dark"\]\s+\.app-dialog\.porcelain-confirm-dialog\s*\{/,
+    );
+    expect(globalsCss).toMatch(
+      /:root\[data-theme="dark"\]\s+\.app-dialog\.porcelain-confirm-dialog::backdrop\s*\{/,
+    );
+    expect(globalsCss).toMatch(
+      /:root\[data-theme="dark"\]\s+\.room-nav-action-menu\s*\{/,
+    );
+    expect(globalsCss).toMatch(
+      /:root\[data-theme="dark"\]\s+\.room-nav-row-renaming\s*\{/,
+    );
+    expect(globalsCss).toMatch(
+      /:root\[data-theme="dark"\]\s+\.inline-name-input\s*\{/,
+    );
+    // Sidebar context menu is wide enough not to truncate distinct snooze items into identical labels.
+    expect(globalsCss).not.toMatch(
+      /\.room-nav-action-menu\s*\{[^}]*width:\s*172px/,
+    );
+    expect(globalsCss).toMatch(
+      /\.room-nav-action-menu\s*\{[^}]*min-width:\s*224px/,
+    );
+    // Confirm rename button uses semantic foreground contrast on hover instead of hardcoded white.
+    expect(globalsCss).toMatch(
+      /\.room-nav-rename-btn-confirm:hover\s*\{[^}]*hsl\(var\(--town-primary-foreground\)\)/,
+    );
+
+    // v12 desktop updater orb, tooltip, and sheet support Town Dark and responsive layout safety.
+    expect(updateCss).toMatch(
+      /:root\[data-theme="dark"\]\s+\.linger-upd-orb\s*\{/,
+    );
+    expect(updateCss).toMatch(
+      /:root\[data-theme="dark"\]\s+\.app-dialog\.linger-upd-sheet\s*\{/,
+    );
+    expect(updateCss).toMatch(
+      /:root\[data-theme="dark"\]\s+\.app-dialog\.linger-upd-sheet::backdrop\s*\{/,
+    );
+    expect(updateCss).toMatch(/\.linger-upd-footer\s*\{[^}]*flex-wrap:\s*wrap/);
+    expect(updateCss).toMatch(
+      /\.linger-upd-err-footnote\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/s,
+    );
+    expect(updateCss).toMatch(/\.linger-upd-close::before\s*\{/);
   });
 });

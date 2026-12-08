@@ -7,6 +7,8 @@ export {
   isLoopbackHostHeader,
   isLoopbackHostname,
   isLoopbackOriginHeader,
+  normalizeLoopbackChatCompletionsUrl,
+  normalizeLoopbackModelsUrl,
   parseSafeJson,
   readResponseBufferWithLimit,
   sanitizeErrorForLog,

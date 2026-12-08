@@ -442,6 +442,12 @@ func ExternalGatewayCanFallbackToLocalOMLX(state *ExternalGatewayState, runtimeN
 	return normalizeFallbackPolicy(state.FallbackPolicy) == ExternalGatewayFallbackLocalOMLX
 }
 
+// ValidExternalGatewayFallbackPolicy reports whether raw is empty (defaulting
+// to fail_fast) or one of the supported fallback policy values.
+func ValidExternalGatewayFallbackPolicy(raw string) bool {
+	return normalizeFallbackPolicy(raw) != ""
+}
+
 func normalizeFallbackPolicy(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", ExternalGatewayFallbackFailFast:
@@ -1105,6 +1111,15 @@ func (p *ExternalGatewayProber) Probe(ctx context.Context) ExternalGatewayProbeR
 // refresh actions while still coalescing concurrent callers via single-flight.
 func (p *ExternalGatewayProber) ForceProbe(ctx context.Context) ExternalGatewayProbeResult {
 	return p.probe(ctx, true)
+}
+
+// PortOverride returns the explicit loopback port override configured on this
+// prober, or 0 when the prober discovers Magpie's port dynamically.
+func (p *ExternalGatewayProber) PortOverride() int {
+	if p == nil {
+		return 0
+	}
+	return p.portOverride
 }
 
 // ResetBackoff clears any cached negative probe state.

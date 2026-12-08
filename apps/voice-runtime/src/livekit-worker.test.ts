@@ -1038,4 +1038,149 @@ describe("VoiceTrackWorker identities", () => {
     });
     expect(currentAttributes["linger.voice_asr_loading"]).toBe("");
   });
+
+  it("forwards only non-empty final recording transcripts to onFinalTranscript and never blocks or leaks dictation", async () => {
+    const observations: Array<{ kind: string; text?: string }> = [];
+    const client = {
+      reportObservation: async (obs: { kind: string; text?: string }) => {
+        observations.push(obs);
+        return { accepted: true, voice_session_status: "active" };
+      },
+    };
+    const forwarded: Array<{
+      id?: string;
+      speaker: string;
+      text: string;
+      timestampMs: number;
+      isFinal?: boolean;
+    }> = [];
+    const worker = new VoiceTrackWorker(
+      client as never,
+      {
+        open: async () => {
+          throw new Error("unused");
+        },
+      },
+      undefined,
+      {
+        onFinalTranscript: (chunk) => {
+          forwarded.push(chunk);
+          if (chunk.text.includes("throw")) {
+            throw new Error("best-effort listener failure");
+          }
+        },
+      },
+    );
+    (worker as unknown as { sessionCreatedAtMs: number }).sessionCreatedAtMs =
+      10_000;
+
+    const stream: ASRStream = {
+      sendPCM: async () => undefined,
+      finish: async () => undefined,
+      close: async () => undefined,
+      async *events() {
+        yield {
+          kind: "progress",
+          startOffsetMs: 0,
+          endOffsetMs: 500,
+          committedThroughMs: 500,
+        };
+        yield {
+          kind: "partial",
+          startOffsetMs: 500,
+          endOffsetMs: 900,
+          text: "interim hypothesis",
+        };
+        yield {
+          kind: "final",
+          startOffsetMs: 500,
+          endOffsetMs: 1_200,
+          text: "   ",
+        };
+        yield {
+          kind: "final",
+          startOffsetMs: 1_200,
+          endOffsetMs: 2_000,
+          text: "We need SOC 2 before Q3.",
+          speakerId: "spk_1",
+        };
+        yield {
+          kind: "final",
+          startOffsetMs: 2_100,
+          endOffsetMs: 2_800,
+          text: "Second chunk triggers throw safely.",
+        };
+      },
+    };
+
+    await (
+      worker as unknown as {
+        forwardEvents(
+          voiceSessionId: string,
+          epoch: number,
+          epochStartMs: number,
+          stream: ASRStream,
+          signal: AbortSignal,
+        ): Promise<void>;
+      }
+    ).forwardEvents(
+      "voice_session_coach",
+      0,
+      1_000,
+      stream,
+      new AbortController().signal,
+    );
+
+    expect(observations).toHaveLength(5);
+    expect(forwarded).toEqual([
+      expect.objectContaining({
+        speaker: "spk_1",
+        text: "We need SOC 2 before Q3.",
+        timestampMs: 12_200,
+        isFinal: true,
+      }),
+      expect.objectContaining({
+        speaker: "Speaker",
+        text: "Second chunk triggers throw safely.",
+        timestampMs: 13_100,
+        isFinal: true,
+      }),
+    ]);
+
+    // Dictation sessions must never forward utterances to Meeting Coach.
+    const dictationForwarded: unknown[] = [];
+    const dictationWorker = new VoiceTrackWorker(
+      client as never,
+      {
+        open: async () => {
+          throw new Error("unused");
+        },
+      },
+      undefined,
+      {
+        onFinalTranscript: (chunk) => {
+          dictationForwarded.push(chunk);
+        },
+      },
+    );
+    (dictationWorker as unknown as { dictation: boolean }).dictation = true;
+    await (
+      dictationWorker as unknown as {
+        forwardEvents(
+          voiceSessionId: string,
+          epoch: number,
+          epochStartMs: number,
+          stream: ASRStream,
+          signal: AbortSignal,
+        ): Promise<void>;
+      }
+    ).forwardEvents(
+      "voice_session_dictation",
+      0,
+      0,
+      stream,
+      new AbortController().signal,
+    );
+    expect(dictationForwarded).toHaveLength(0);
+  });
 });

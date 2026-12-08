@@ -31,6 +31,7 @@ import {
   parseClientDictationTtsPacket,
   type DictationTtsController,
 } from "./dictation-tts.js";
+import type { MeetingCoachTranscriptChunk } from "./meeting-coach-forwarder.js";
 import {
   SileroSpeechActivityDetector,
   type SpeechActivityDetector,
@@ -100,6 +101,9 @@ export class VoiceTrackWorker {
   private readonly asrFlushTimeoutMs: number;
   private readonly dictationFlushTimeoutMs?: number;
   private readonly dictationTts?: DictationTtsController;
+  private readonly onFinalTranscript?: (
+    chunk: MeetingCoachTranscriptChunk,
+  ) => void;
   private readonly createBargeInVad: () => Promise<
     SpeechActivityDetector | undefined
   >;
@@ -113,6 +117,7 @@ export class VoiceTrackWorker {
     options?: {
       readonly asrFlushTimeoutMs?: number;
       readonly dictationTts?: DictationTtsController;
+      readonly onFinalTranscript?: (chunk: MeetingCoachTranscriptChunk) => void;
       readonly createBargeInVad?: () => Promise<
         SpeechActivityDetector | undefined
       >;
@@ -122,6 +127,7 @@ export class VoiceTrackWorker {
       options?.asrFlushTimeoutMs ?? defaultAsrFlushTimeoutMs;
     this.dictationFlushTimeoutMs = options?.asrFlushTimeoutMs;
     this.dictationTts = options?.dictationTts;
+    this.onFinalTranscript = options?.onFinalTranscript;
     this.createBargeInVad =
       options?.createBargeInVad ??
       (() =>
@@ -810,16 +816,17 @@ export class VoiceTrackWorker {
         event.kind === "progress"
           ? epochStartMs
           : epochStartMs + event.startOffsetMs;
+      const observedEventId = eventId(
+        voiceSessionId,
+        epoch,
+        event.kind,
+        startOffsetMs,
+        epochStartMs + event.endOffsetMs,
+        event.text,
+        event.committedThroughMs,
+      );
       await this.report({
-        eventId: eventId(
-          voiceSessionId,
-          epoch,
-          event.kind,
-          startOffsetMs,
-          epochStartMs + event.endOffsetMs,
-          event.text,
-          event.committedThroughMs,
-        ),
+        eventId: observedEventId,
         voiceSessionId,
         mediaEpoch: epoch,
         lane: "live",
@@ -833,6 +840,22 @@ export class VoiceTrackWorker {
         text: event.text,
         speakerId: event.speakerId,
       });
+      if (!this.dictation && event.kind === "final" && this.onFinalTranscript) {
+        const trimmedText = event.text?.trim();
+        if (trimmedText) {
+          try {
+            this.onFinalTranscript({
+              id: observedEventId,
+              speaker: event.speakerId?.trim() || "Speaker",
+              text: trimmedText,
+              timestampMs: this.sessionCreatedAtMs + startOffsetMs,
+              isFinal: true,
+            });
+          } catch {
+            // Meeting coach forwarding is best-effort and must never disturb live ASR delivery.
+          }
+        }
+      }
       if (current && event.committedThroughMs !== undefined)
         current.confirmedThroughMs = epochStartMs + event.committedThroughMs;
     }

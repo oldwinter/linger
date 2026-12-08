@@ -1,9 +1,19 @@
+import { ClipboardCopyIcon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { sameLocalPiModel } from "@linger/service-kit/local-pi-model";
 import { useQuery } from "@tanstack/react-query";
-import { type FormEvent, type ReactNode, useId } from "react";
+import {
+  type FormEvent,
+  type ReactNode,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { SelectItem } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
@@ -24,7 +34,17 @@ import {
   type PiLocalModelsState,
   PiRuntimeSetupGuidance,
 } from "@/features/local-computer/pi-runtime-setup-guidance";
+import {
+  formatMagpieAttributionId,
+  isExternalGatewayPiModel,
+  isLocalLibraryPiModel,
+  isMagpieRouteGroupModel,
+  localGatewayModelsQueryOptions,
+  localGatewayQueryOptions,
+  stripExternalGatewayPiPrefix,
+} from "@/features/local-models/local-gateway-queries";
 import { localModelsQueryOptions } from "@/features/local-models/local-models-queries";
+import { magpieGatewayMessages } from "@/features/local-models/magpie-gateway.messages";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubLocalRuntimeType,
@@ -100,8 +120,17 @@ export function EditAgentRuntimeDialog({
     refetchInterval: 5_000,
   });
   const selection = useAgentMoveTarget(registration, computers.data?.items);
-  const { computer, grant, localReady, model, moving, runtime, target } =
-    selection;
+  const {
+    computer,
+    grant,
+    localReady,
+    model,
+    modelOptions,
+    moving,
+    runtime,
+    runtimeType,
+    target,
+  } = selection;
   const modelIsAvailable = Boolean(selection.selectedModel);
   const piAuthRequiredOnComputer = Boolean(
     computer?.runtimes.some(
@@ -120,6 +149,125 @@ export function EditAgentRuntimeDialog({
       (selection.runtimeType === "pi" || piAuthRequiredOnComputer),
     ),
   });
+  const localGateway = useQuery({
+    ...localGatewayQueryOptions(
+      client as TeamHubClient,
+      tenantId,
+      selection.computerId,
+    ),
+    enabled: Boolean(client.api && selection.computerId && computer),
+  });
+  const hasMagpiePiModels = useMemo(
+    () =>
+      runtimeType === "pi" &&
+      modelOptions.some((item) => isExternalGatewayPiModel(item.id)),
+    [modelOptions, runtimeType],
+  );
+  const localGatewayModels = useQuery({
+    ...localGatewayModelsQueryOptions(
+      client as TeamHubClient,
+      tenantId,
+      selection.computerId,
+    ),
+    enabled: Boolean(
+      client.api &&
+      selection.computerId &&
+      hasMagpiePiModels &&
+      localGateway.data?.supported !== false,
+    ),
+  });
+  const routeGroupModelIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const entry of localGatewayModels.data?.models ?? []) {
+      if (isMagpieRouteGroupModel(entry)) {
+        ids.add(entry.id.trim().toLowerCase());
+      }
+    }
+    return ids;
+  }, [localGatewayModels.data?.models]);
+  const groupedModelOptions = useMemo(() => {
+    if (!hasMagpiePiModels) {
+      return modelOptions.map((item) => ({
+        group: undefined as string | undefined,
+        item,
+      }));
+    }
+    const routeGroups: typeof modelOptions = [];
+    const magpieModels: typeof modelOptions = [];
+    const localOmlx: typeof modelOptions = [];
+    const others: typeof modelOptions = [];
+    for (const item of modelOptions) {
+      if (isExternalGatewayPiModel(item.id)) {
+        const bareId = stripExternalGatewayPiPrefix(item.id).toLowerCase();
+        if (routeGroupModelIds.has(bareId)) {
+          routeGroups.push(item);
+        } else {
+          magpieModels.push(item);
+        }
+      } else if (isLocalLibraryPiModel(normalizeLocalPiModel(item.id))) {
+        localOmlx.push(item);
+      } else {
+        others.push(item);
+      }
+    }
+    return [
+      ...routeGroups.map((item) => ({
+        group: t(magpieGatewayMessages.modelGroupRouteGroups),
+        item,
+      })),
+      ...magpieModels.map((item) => ({
+        group: t(magpieGatewayMessages.modelGroupMagpieModels),
+        item,
+      })),
+      ...localOmlx.map((item) => ({
+        group: t(magpieGatewayMessages.modelGroupLocalOmlx),
+        item,
+      })),
+      ...others.map((item) => ({
+        group: t(magpieGatewayMessages.modelGroupOther),
+        item,
+      })),
+    ];
+  }, [hasMagpiePiModels, modelOptions, routeGroupModelIds, t]);
+  const gatewayStatus =
+    localGateway.data?.supported !== false
+      ? localGateway.data?.status
+      : undefined;
+  const showMagpieAttribution = Boolean(
+    gatewayStatus?.enabled &&
+    selection.runtimeType &&
+    (selection.runtimeType === "pi"
+      ? isExternalGatewayPiModel(model)
+      : gatewayStatus.taken_over_runtimes.includes(selection.runtimeType)),
+  );
+  const attributionId = useMemo(
+    () => formatMagpieAttributionId(registration.actor.id),
+    [registration.actor.id],
+  );
+  const [attributionCopied, setAttributionCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    },
+    [],
+  );
+  async function copyAttributionId() {
+    try {
+      await navigator.clipboard?.writeText(attributionId);
+      setAttributionCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setAttributionCopied(false);
+      }, 2_000);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts.
+    }
+  }
   const piModelsState = classifyPiLocalModelsState(localModels.data);
   const localPiModels =
     selection.runtimeType === "pi"
@@ -301,13 +449,14 @@ export function EditAgentRuntimeDialog({
                     })}
               </SelectItem>
             ) : null}
-            {selection.modelOptions.map((item) => {
+            {groupedModelOptions.map(({ group, item }) => {
               const localModel = localPiModels?.get(
                 normalizeLocalPiModel(item.id),
               );
               const formatted = formatRuntimeModel(item, t);
               return (
                 <SelectItem
+                  group={group}
                   key={item.id}
                   triggerLabel={
                     <RuntimeModelTriggerLabel
@@ -350,6 +499,40 @@ export function EditAgentRuntimeDialog({
             savedUnavailableEffort={selection.savedUnavailableEffort}
             value={selection.reasoningEffort}
           />
+          {showMagpieAttribution ? (
+            <div
+              className="flex items-center gap-3 py-1.5"
+              data-gateway="extgw-magpie"
+              data-magpie-attribution-row=""
+            >
+              <span className="w-28 shrink-0 whitespace-nowrap pl-2.5 text-sm text-muted-foreground">
+                {t(magpieGatewayMessages.attributionRowLabel)}
+              </span>
+              <div className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/35 px-2.5 py-1.5">
+                <code
+                  className="min-w-0 truncate font-mono text-xs text-foreground"
+                  data-magpie-attribution-id=""
+                >
+                  {attributionId}
+                </code>
+                <button
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md bg-muted/75 px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+                  onClick={() => void copyAttributionId()}
+                  type="button"
+                >
+                  <Icon
+                    icon={attributionCopied ? Tick02Icon : ClipboardCopyIcon}
+                    size={12}
+                  />
+                  {t(
+                    attributionCopied
+                      ? magpieGatewayMessages.copiedAttribution
+                      : magpieGatewayMessages.copyAttributionAction,
+                  )}
+                </button>
+              </div>
+            </div>
+          ) : null}
           <div className="space-y-3 px-2.5 pb-2 pt-2 empty:hidden">
             <EditAgentRuntimeFeedback
               busy={busy}

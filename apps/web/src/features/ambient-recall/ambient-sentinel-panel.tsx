@@ -61,6 +61,16 @@ export interface AmbientSentinelPanelProps {
   ) => void | Promise<void>;
 }
 
+function safeArray<T>(value: readonly T[] | undefined | null): readonly T[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function safeNonNegativeCount(value: number | null | undefined): number {
+  return Number.isFinite(value) && (value as number) >= 0
+    ? Math.round(value as number)
+    : 0;
+}
+
 function sourceIcon(source: SentinelSourceKind): IconSvgElement {
   switch (source) {
     case "clipboard":
@@ -71,6 +81,8 @@ function sourceIcon(source: SentinelSourceKind): IconSvgElement {
       return ComputerTerminal01Icon;
     case "browser":
       return Globe02Icon;
+    default:
+      return Notification01Icon;
   }
 }
 
@@ -84,20 +96,21 @@ function formatShortTime(iso: string, language: Language): string {
 }
 
 function summarizeRuleTokens(rule: CompiledRule): readonly string[] {
+  const predicates = rule?.predicates;
   const chips: string[] = [];
-  for (const ext of rule.predicates.fileExtensions) {
+  for (const ext of safeArray(predicates?.fileExtensions)) {
     chips.push(`ext:${ext}`);
   }
-  for (const domain of rule.predicates.urlDomains) {
+  for (const domain of safeArray(predicates?.urlDomains)) {
     chips.push(`domain:${domain}`);
   }
-  for (const kw of rule.predicates.keywords.slice(0, 4)) {
+  for (const kw of safeArray(predicates?.keywords).slice(0, 4)) {
     chips.push(`kw:${kw}`);
   }
-  for (const pattern of rule.predicates.regexSources.slice(0, 2)) {
+  for (const pattern of safeArray(predicates?.regexSources).slice(0, 2)) {
     chips.push(`/${pattern}/`);
   }
-  if (rule.predicates.requireTerminalError) {
+  if (predicates?.requireTerminalError) {
     chips.push("terminal:error");
   }
   return chips;
@@ -141,16 +154,22 @@ export function AmbientSentinelPanel({
     setMutationError(errorMessage(error) || t(m.actionFailed));
   }
 
-  const { config, stats, rules, recentTriggers, paused, running } = snapshot;
+  const { config, paused, running } = snapshot;
+  const rules = safeArray(snapshot.rules);
+  const recentTriggers = safeArray(snapshot.recentTriggers);
+  const eventsSeen = safeNonNegativeCount(snapshot.stats?.eventsSeen);
+  const silentlyDropped = safeNonNegativeCount(snapshot.stats?.silentlyDropped);
+  const triggeredCount = safeNonNegativeCount(snapshot.stats?.triggered);
+  const cloudCallsAvoided = safeNonNegativeCount(
+    snapshot.stats?.cloudCallsAvoided,
+  );
 
   const activeSourceCount = (
     ["clipboard", "downloads", "terminal", "browser"] as const
-  ).filter((source) => config.sources[source]).length;
+  ).filter((source) => Boolean(config?.sources?.[source])).length;
 
   const dropPct =
-    stats.eventsSeen > 0
-      ? Math.round((stats.silentlyDropped / stats.eventsSeen) * 100)
-      : 100;
+    eventsSeen > 0 ? Math.round((silentlyDropped / eventsSeen) * 100) : 100;
 
   const sourceRows: readonly {
     readonly key: SentinelSourceKind;
@@ -336,20 +355,20 @@ export function AmbientSentinelPanel({
         <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
           <MetricTile
             label={t(m.metricEventsSeen)}
-            value={stats.eventsSeen.toLocaleString(locale)}
+            value={eventsSeen.toLocaleString(locale)}
           />
           <MetricTile
             label={t(m.metricSilentlyDropped)}
-            value={stats.silentlyDropped.toLocaleString(locale)}
+            value={silentlyDropped.toLocaleString(locale)}
           />
           <MetricTile
             label={t(m.metricTriggered)}
-            value={stats.triggered.toLocaleString(locale)}
+            value={triggeredCount.toLocaleString(locale)}
           />
           <MetricTile
             emphasis
             label={t(m.metricCloudAvoided)}
-            value={stats.cloudCallsAvoided.toLocaleString(locale)}
+            value={cloudCallsAvoided.toLocaleString(locale)}
           />
         </div>
 
@@ -384,7 +403,7 @@ export function AmbientSentinelPanel({
           >
             <SettingsRowText description={row.description} title={row.title} />
             <AmbientToggleSwitch
-              checked={config.sources[row.key]}
+              checked={Boolean(config?.sources?.[row.key])}
               disabled={!config.enabled || updateConfig.isPending}
               label={row.title}
               onCheckedChange={(checked) => {
@@ -420,7 +439,11 @@ export function AmbientSentinelPanel({
               const chips = summarizeRuleTokens(rule);
               const cooldownMinutes = Math.max(
                 1,
-                Math.round(rule.cooldownMs / 60_000),
+                Math.round(
+                  (Number.isFinite(rule.cooldownMs)
+                    ? rule.cooldownMs
+                    : 60_000) / 60_000,
+                ),
               );
               return (
                 <li
@@ -449,7 +472,7 @@ export function AmbientSentinelPanel({
                             minutes: String(cooldownMinutes),
                           })}
                         </span>
-                        {rule.predicates.frequency ? (
+                        {rule.predicates?.frequency ? (
                           <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
                             {t(m.ruleFrequencyBadge, {
                               count: String(
@@ -627,7 +650,13 @@ export function AmbientSentinelPanel({
                       <p className="text-xs tabular-nums text-muted-foreground">
                         {formatShortTime(trigger.createdAt, language)} ·{" "}
                         {t(m.triggerConfidence, {
-                          pct: String(Math.round(trigger.confidence * 100)),
+                          pct: String(
+                            Math.round(
+                              (Number.isFinite(trigger.confidence)
+                                ? trigger.confidence
+                                : 0) * 100,
+                            ),
+                          ),
                         })}
                       </p>
                     </div>

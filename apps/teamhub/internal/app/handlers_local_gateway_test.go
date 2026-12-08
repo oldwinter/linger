@@ -6,7 +6,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
@@ -96,5 +100,74 @@ func TestDispatchLocalGatewayControlForwardsStructuredErrorAndResult(t *testing.
 	var upErr *localGatewayUpstreamError
 	if !errors.As(err, &upErr) || upErr.Status != http.StatusConflict || upErr.Code != "PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL" {
 		t.Fatalf("unexpected error: %#v", err)
+	}
+}
+
+func TestDispatchLocalGatewayControlRejectsNullAndInvalidResultPayloads(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "json_null", body: `null`},
+		{name: "null_result_field", body: `{"action":"local_gateway_models","result":null}`},
+		{name: "non_object_result_field", body: `{"action":"local_gateway_models","result":"bad"}`},
+		{name: "json_array", body: `[]`},
+	}
+
+	comp := agentruntimestate.LocalComputer{
+		ComputerID: "comp_123",
+		Owner:      agentruntimestate.LocalComputerOwner{TenantID: "ten_1", OwnerActorID: "actor_1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer fakeNode.Close()
+
+			a := &App{cfg: config.Config{NodeServicesURL: fakeNode.URL, NodeServicesInternalToken: "tok-test"}}
+			res, err := a.dispatchLocalGatewayControl(context.Background(), comp, "local_gateway_models", nil)
+			if err == nil || res != nil {
+				t.Fatalf("expected BAD_GATEWAY error and nil result for body=%s, got res=%#v err=%v", tc.body, res, err)
+			}
+			var upErr *localGatewayUpstreamError
+			if !errors.As(err, &upErr) || upErr.Status != http.StatusBadGateway || upErr.Code != "BAD_GATEWAY" {
+				t.Fatalf("unexpected error for body=%s: %#v", tc.body, err)
+			}
+		})
+	}
+}
+
+func TestListLocalComputerLocalGatewayModelsReturnsBadGatewayOnUpstreamNull(t *testing.T) {
+	fakeNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`null`))
+	}))
+	defer fakeNode.Close()
+
+	application := newLocalAiLabTestApp(fakeNode.URL, "secret-token")
+	now := time.Now().UTC()
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_online": {
+			ComputerID: "comp_online",
+			Status:     "online",
+			LastSeenAt: &now,
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+	}, "account_alice")
+
+	params := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_online"}}
+	c, rec := localAiTestContext(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_online/local-gateway/models", nil, params)
+	application.listLocalComputerLocalGatewayModels(c)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status=%d want 502 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "BAD_GATEWAY") {
+		t.Fatalf("expected BAD_GATEWAY response body, got %s", rec.Body.String())
 	}
 }

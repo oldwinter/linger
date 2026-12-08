@@ -39,7 +39,7 @@ export interface HybridRoutingMatrixProps {
   readonly pendingTaskKind?: HybridTaskKind | null;
 }
 
-export function workloadLabelMessage(kind: HybridTaskKind) {
+function workloadLabelMessageOrUndefined(kind: string) {
   switch (kind) {
     case "background_memory":
       return m.workloadBackgroundMemory;
@@ -59,7 +59,22 @@ export function workloadLabelMessage(kind: HybridTaskKind) {
       return m.workloadDeepCoding;
     case "task_delegation":
       return m.workloadTaskDelegation;
+    default:
+      return undefined;
   }
+}
+
+export function workloadLabelMessage(kind: HybridTaskKind) {
+  return workloadLabelMessageOrUndefined(kind) ?? m.workloadInteractiveChat;
+}
+
+export function formatWorkloadLabel(
+  kind: string | null | undefined,
+  t: ReturnType<typeof useT>,
+): string {
+  if (typeof kind !== "string" || !kind.trim()) return "";
+  const message = workloadLabelMessageOrUndefined(kind);
+  return message ? t(message) : kind.replaceAll("_", " ");
 }
 
 function workloadDescMessage(kind: HybridTaskKind) {
@@ -82,6 +97,8 @@ function workloadDescMessage(kind: HybridTaskKind) {
       return m.workloadDeepCodingDesc;
     case "task_delegation":
       return m.workloadTaskDelegationDesc;
+    default:
+      return undefined;
   }
 }
 
@@ -95,6 +112,8 @@ function tierLabelMessage(tier: RoutingTier) {
       return m.tierCloudWithAirlock;
     case "cloud_direct":
       return m.tierCloudDirect;
+    default:
+      return undefined;
   }
 }
 
@@ -129,10 +148,19 @@ function parseStrictDecimal(raw: string): number | null {
 }
 
 function draftFromPolicy(policy: TaskRoutingPolicy): ThresholdDraft {
+  const latency = Number.isFinite(policy.latencyBudgetMs)
+    ? policy.latencyBudgetMs
+    : 15_000;
+  const confidence = Number.isFinite(policy.minConfidence)
+    ? policy.minConfidence
+    : 0.7;
+  const maxErrors = Number.isFinite(policy.maxConsecutiveToolErrors)
+    ? policy.maxConsecutiveToolErrors
+    : 2;
   return {
-    latencyBudgetMs: String(policy.latencyBudgetMs),
-    minConfidencePct: String(Math.round(policy.minConfidence * 100)),
-    maxConsecutiveToolErrors: String(policy.maxConsecutiveToolErrors),
+    latencyBudgetMs: String(latency),
+    minConfidencePct: String(Math.round(confidence * 100)),
+    maxConsecutiveToolErrors: String(maxErrors),
   };
 }
 
@@ -235,8 +263,10 @@ export function HybridRoutingMatrix({
     <SettingsGroup footer={t(m.routingDescription)} label={t(m.routingHeading)}>
       <div className="divide-y divide-border" data-hybrid-routing-matrix="true">
         {HYBRID_TASK_KINDS.map((kind) => {
-          const policy = policies[kind];
-          const workloadName = t(workloadLabelMessage(kind));
+          const policy = policies?.[kind];
+          if (!policy) return null;
+          const workloadName = formatWorkloadLabel(kind, t);
+          const workloadDescMsg = workloadDescMessage(kind);
           const isSaving = pendingTaskKind === kind;
           const isExpanded =
             expandedKind === kind && policy.tier === "local_first_escalate";
@@ -269,7 +299,7 @@ export function HybridRoutingMatrix({
               <SettingsRow icon={<Icon icon={rowIcon} size={16} />}>
                 <div className="flex min-w-0 flex-1 flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
                   <SettingsRowText
-                    description={t(workloadDescMessage(kind))}
+                    description={workloadDescMsg ? t(workloadDescMsg) : ""}
                     title={workloadName}
                   />
 
@@ -307,11 +337,14 @@ export function HybridRoutingMatrix({
                         }}
                         value={policy.tier}
                       >
-                        {ROUTING_TIERS.map((tier) => (
-                          <SelectItem key={tier} value={tier}>
-                            {t(tierLabelMessage(tier))}
-                          </SelectItem>
-                        ))}
+                        {ROUTING_TIERS.map((tier) => {
+                          const labelMsg = tierLabelMessage(tier);
+                          return (
+                            <SelectItem key={tier} value={tier}>
+                              {labelMsg ? t(labelMsg) : tier}
+                            </SelectItem>
+                          );
+                        })}
                       </Select>
                     </div>
                   </div>

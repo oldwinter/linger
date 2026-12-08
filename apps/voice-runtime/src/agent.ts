@@ -27,6 +27,10 @@ import {
   voiceSpeechFromMetadata,
   voiceTrackFailureCode,
 } from "./livekit-worker.js";
+import {
+  createMeetingCoachChunkForwarder,
+  type MeetingCoachChunkForwarder,
+} from "./meeting-coach-forwarder.js";
 import type { ASRRecovery } from "./recovering-asr.js";
 import { SileroSpeechActivityDetector } from "./voice-activity.js";
 
@@ -155,10 +159,51 @@ export default defineAgent({
       }
     }
 
+    let meetingCoachForwarder: MeetingCoachChunkForwarder | undefined;
+    if (
+      !dictation &&
+      speech?.provider === "local" &&
+      config.nodeServicesInternalUrl &&
+      config.nodeServicesInternalToken
+    ) {
+      try {
+        meetingCoachForwarder = createMeetingCoachChunkForwarder({
+          baseUrl: config.nodeServicesInternalUrl,
+          token: config.nodeServicesInternalToken,
+          onDrop: (reason, status) => {
+            log().debug(
+              {
+                reason,
+                ...(status !== undefined ? { status } : {}),
+                roomName: ctx.job.room?.name,
+              },
+              "Voice Runtime skipped forwarding local transcript chunk to Meeting Coach",
+            );
+          },
+        });
+      } catch {
+        log().warn(
+          { roomName: ctx.job.room?.name },
+          "Voice Runtime disabled local Meeting Coach forwarding due to non-loopback internal relay URL",
+        );
+      }
+    }
+
     // The SDK logs rejected shutdown callbacks but otherwise exits the job with 0.
-    await new VoiceTrackWorker(client, asr, () => process.exit(1), {
-      asrFlushTimeoutMs: flushTimeoutMs,
-      dictationTts,
-    }).run(ctx);
+    try {
+      await new VoiceTrackWorker(client, asr, () => process.exit(1), {
+        asrFlushTimeoutMs: flushTimeoutMs,
+        dictationTts,
+        ...(meetingCoachForwarder
+          ? {
+              onFinalTranscript: (chunk) => {
+                meetingCoachForwarder.enqueue(chunk);
+              },
+            }
+          : {}),
+      }).run(ctx);
+    } finally {
+      meetingCoachForwarder?.close();
+    }
   },
 });

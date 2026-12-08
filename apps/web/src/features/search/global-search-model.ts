@@ -428,27 +428,29 @@ export function matchRank(query: string, name: string) {
 }
 
 function messageRoomLabel(
-  room: TeamHubMessageSearchHit["room"],
+  room: TeamHubMessageSearchHit["room"] | null | undefined,
   roomNames: Map<string, string>,
   t: Translate = translate,
 ) {
+  if (!room) return "";
   if (room.kind === "thread") {
     const parentName = room.parent_room_id
       ? roomNames.get(room.parent_room_id)
       : undefined;
-    return t(m.threadIn, { name: parentName ?? room.name });
+    return t(m.threadIn, { name: parentName ?? room.name ?? "" });
   }
-  if (room.kind === "direct") return room.name;
-  return `#${room.name}`;
+  if (room.kind === "direct") return room.name ?? "";
+  return room.name ? `#${room.name}` : "";
 }
 
 function documentLocationLabel(
   document: TeamHubDocument,
   t: Translate = translate,
 ) {
-  if (document.from.length === 0) return t(m.library);
+  const from = Array.isArray(document.from) ? document.from : [];
+  if (from.length === 0) return t(m.library);
   return documentSourceLabels(
-    document.from,
+    from,
     t,
     (binding) => `${binding.binding_kind}:${binding.context_id}`,
   ).join(", ");
@@ -467,12 +469,21 @@ function threadPath(
   return `${roomChatPath(tenantId, parentRoomId)}?${params.toString()}`;
 }
 
-function actorTarget(actor: {
-  display_name: string;
-  id: string;
-  kind: "agent" | "human";
-}): SearchTargetActor {
-  return { id: actor.id, kind: actor.kind, name: actor.display_name };
+function actorTarget(
+  actor:
+    | {
+        display_name?: string | null;
+        id?: string | null;
+        kind?: "agent" | "human" | null;
+      }
+    | null
+    | undefined,
+): SearchTargetActor {
+  return {
+    id: actor?.id ?? "",
+    kind: actor?.kind === "agent" ? "agent" : "human",
+    name: actor?.display_name ?? "",
+  };
 }
 
 /** How a spoken request can name a result: its name, file name, or a message's room and text. */
@@ -493,24 +504,26 @@ export function resultTarget(
       const { message, room } = result.hit;
       return {
         author: actorTarget(message.author),
-        createdAt: message.created_at,
+        createdAt: message.created_at ?? "",
         id: message.id,
         kind: "message",
         path:
-          room.kind === "thread" && room.parent_room_id && room.root_message_id
+          room?.kind === "thread" && room.parent_room_id && room.root_message_id
             ? threadPath(
                 tenantId,
                 room.parent_room_id,
                 room.root_message_id,
                 message.id,
               )
-            : `${roomChatPath(tenantId, room.id)}?message=${encodeURIComponent(message.id)}`,
+            : room?.id
+              ? `${roomChatPath(tenantId, room.id)}?message=${encodeURIComponent(message.id)}`
+              : `/t/${encodeURIComponent(tenantId)}/rooms`,
         roomLabel: messageRoomLabel(room, roomNames, t),
-        text: markdownPlainText(message.raw_message).slice(
+        text: markdownPlainText(message.raw_message ?? "").slice(
           0,
           MESSAGE_PREVIEW_LENGTH,
         ),
-        ...(room.archived_at ? { archived: true } : {}),
+        ...(room?.archived_at ? { archived: true } : {}),
       };
     }
     case "document": {
@@ -523,20 +536,23 @@ export function resultTarget(
         id: document.id,
         kind: "document",
         location: documentLocationLabel(document, t),
-        ownerName: document.owner.display_name,
+        ownerName: document.owner?.display_name ?? "",
         path: documentDetailPath({ documentId: document.id, tenantId }),
         updatedAt: document.updated_at,
       };
     }
     case "agent": {
       const { agent } = result;
-      const directRoomId = directRoomIdByPeer.get(agent.actor.id);
+      const actorId = agent.actor?.id ?? "";
+      const directRoomId = actorId
+        ? directRoomIdByPeer.get(actorId)
+        : undefined;
       return {
         agentType: agent.agent_type,
         description: agent.description,
-        id: agent.actor.id,
+        id: actorId,
         kind: "agent",
-        name: agent.actor.display_name,
+        name: agent.actor?.display_name ?? "",
         ...(directRoomId ? { path: roomChatPath(tenantId, directRoomId) } : {}),
         ...(agent.avatar_key ? { avatarKey: agent.avatar_key } : {}),
       };

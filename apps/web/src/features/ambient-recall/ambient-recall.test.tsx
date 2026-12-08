@@ -985,4 +985,46 @@ describe("AmbientRecallPage", () => {
     expect(await screen.findByText("100% Local Screen Recall")).toBeVisible();
     expect(screen.getByText("No custom blocked apps added.")).toBeVisible();
   });
+
+  it("renders Ambient Sentinel safely when rule predicates contain null arrays or triggers use unknown source enums (#607)", async () => {
+    const { api } = createFakeAmbientRecallApi({ sentinelEnabled: true });
+    const partialApi: AmbientRecallApi = {
+      ...api,
+      sentinel: {
+        ...api.sentinel,
+        getSnapshot: async () => {
+          const base = await api.sentinel.getSnapshot();
+          return {
+            ...base,
+            rules: [
+              {
+                ...base.rules[0]!,
+                predicates: {
+                  ...base.rules[0]!.predicates,
+                  fileExtensions: null as unknown as readonly string[],
+                  urlDomains: null as unknown as readonly string[],
+                  keywords: null as unknown as readonly string[],
+                  regexSources: null as unknown as readonly string[],
+                },
+              },
+            ],
+            recentTriggers: [
+              {
+                ...base.recentTriggers[0]!,
+                source: "calendar" as never,
+              },
+            ],
+          };
+        },
+      },
+    };
+
+    renderPage({ api: partialApi, initialTab: "sentinel" });
+    expect(
+      await screen.findByText("24/7 Local Ambient Sentinel"),
+    ).toBeVisible();
+    expect(
+      screen.getByText("New invoice downloaded: acme-nov-invoice.pdf"),
+    ).toBeVisible();
+  });
 });

@@ -240,4 +240,17 @@ describe("HybridRoutingMatrix", () => {
       ),
     ).toBeNull();
   });
+
+  it("renders cleanly when routing_policies omits newer workload keys (#607)", () => {
+    const partialPolicies = { ...makePolicies() } as Record<string, unknown>;
+    delete partialPolicies.task_delegation;
+    render(
+      <HybridRoutingMatrix
+        onUpdatePolicy={vi.fn()}
+        policies={partialPolicies as unknown as ReturnType<typeof makePolicies>}
+      />,
+    );
+    expect(screen.getByText("Background memory")).toBeVisible();
+    expect(screen.queryByText("Task delegation")).toBeNull();
+  });
 });

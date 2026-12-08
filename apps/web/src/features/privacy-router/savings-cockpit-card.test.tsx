@@ -141,4 +141,35 @@ describe("SavingsCockpitCard", () => {
     expect(screen.getByText("Cloud 0%")).toBeInTheDocument();
     expect(screen.queryByText("Cloud 100%")).toBeNull();
   });
+
+  it("handles null per_task arrays and unknown forward-added taskKind enums cleanly (#607)", () => {
+    const { rerender } = render(
+      <SavingsCockpitCard
+        pricingModels={pricingModels}
+        snapshot={{
+          ...sampleSnapshot(),
+          per_task: null as unknown as SavingsCockpitSnapshot["per_task"],
+        }}
+      />,
+    );
+    expect(
+      screen.getByText(/No model calls recorded yet for this month/i),
+    ).toBeInTheDocument();
+
+    rerender(
+      <SavingsCockpitCard
+        pricingModels={pricingModels}
+        snapshot={{
+          ...sampleSnapshot(),
+          per_task: [
+            {
+              ...sampleSnapshot().per_task[0]!,
+              taskKind: "voice_synthesis" as never,
+            },
+          ],
+        }}
+      />,
+    );
+    expect(screen.getByText("voice synthesis")).toBeInTheDocument();
+  });
 });

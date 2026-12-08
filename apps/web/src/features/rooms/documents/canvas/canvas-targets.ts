@@ -46,7 +46,10 @@ export function isMailCanvasTarget(target: string | null | undefined) {
 
 /** The mail app a mail canvas target sends from, by name. */
 export function mailCanvasAppName(target: string | null | undefined) {
-  return canvasTargets[target ?? "gmail"]?.label ?? "Gmail";
+  const key = target ?? "gmail";
+  return Object.hasOwn(canvasTargets, key)
+    ? (canvasTargets[key]?.label ?? "Gmail")
+    : "Gmail";
 }
 
 /** Fields every canvas shares, whatever its target. */

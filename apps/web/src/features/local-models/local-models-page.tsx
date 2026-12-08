@@ -161,6 +161,16 @@ import {
   SubscriptionPanel,
 } from "./subscription-panel";
 import {
+  localGatewayQueryKey,
+  localGatewayQueryOptions,
+  shouldPromoteMagpieBanner,
+} from "./local-gateway-queries";
+import {
+  MagpieGatewayCard,
+  MagpieSubscriptionEntry,
+} from "./magpie-gateway-card";
+import { magpieGatewayMessages } from "./magpie-gateway.messages";
+import {
   modelSourceQueryKey,
   modelSourceQueryOptions,
   type ModelSourceStatus,
@@ -531,6 +541,10 @@ function ComputerModels({
         ? offlinePollIntervalMs
         : false,
   });
+  const localGateway = useQuery({
+    ...localGatewayQueryOptions(client, tenantId, computerId),
+    enabled: hasOwnedSource,
+  });
   const sourceOffline = isModelSourceOffline(source.data, source.error);
   const query = useQuery({
     ...localModelsQueryOptions(client, tenantId, computerId),
@@ -567,6 +581,9 @@ function ComputerModels({
       if (hasOwnedSource) {
         void queryClient.invalidateQueries({
           queryKey: modelSourceQueryKey(tenantId, computerId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: localGatewayQueryKey(tenantId, computerId),
         });
       }
     }
@@ -629,6 +646,7 @@ function ComputerModels({
     setTab(null);
   }
   const [byokVisited, setByokVisited] = useState(false);
+  const [gatewayRestored, setGatewayRestored] = useState(false);
   const effectiveRequestedTab =
     requestedTab === "voice" && !localSpeechEnabled ? undefined : requestedTab;
   const shownTab: ModelsPageTab = keysTabActive
@@ -857,6 +875,7 @@ function ComputerModels({
       onKeysTabChange(false);
     }
     setRefreshError(null);
+    setGatewayRestored(false);
     switcher.clearFeedback();
     if (next === "local") {
       void queryClient.invalidateQueries({
@@ -868,6 +887,16 @@ function ComputerModels({
   const showHeaderUtilities = Boolean(view?.available) && shownTab === "local";
   const showTabsSkeleton =
     !status && hasOwnedSource && !offline && source.isPending;
+  const gatewayView = localGateway.data;
+  const gatewaySupported = Boolean(
+    hasOwnedSource && gatewayView?.supported !== false && gatewayView?.status,
+  );
+  const promoteGatewayBanner = Boolean(
+    hasOwnedSource && shouldPromoteMagpieBanner(gatewayView),
+  );
+  const showByokGatewayOnboarding = Boolean(
+    gatewaySupported && !promoteGatewayBanner,
+  );
 
   const unsavedDialogOpen =
     byokNavigationBlocker.state === "blocked" || pendingComputerAction !== null;
@@ -1046,6 +1075,30 @@ function ComputerModels({
         </p>
       ) : null}
       {shownTab !== "keys" ? feedback : null}
+      {shownTab !== "keys" && gatewayRestored ? (
+        <div className="mt-4">
+          <FormFeedback tone="success">
+            {t(magpieGatewayMessages.restoredNotice)}
+          </FormFeedback>
+        </div>
+      ) : null}
+      {promoteGatewayBanner && shownTab !== "voice" && shownTab !== "keys" ? (
+        <MagpieGatewayCard
+          computerId={computerId}
+          computerName={computerName}
+          isLocalDesktop={isLocalDesktop}
+          offline={offline}
+          onRestored={() => setGatewayRestored(true)}
+          onSwitchToLocal={
+            shownTab === "local" ? undefined : () => changeTab("local")
+          }
+          onTakenOver={() => setGatewayRestored(false)}
+          placement="banner"
+          tenantId={tenantId}
+          view={gatewayView}
+          viewerIsOwner={hasOwnedSource}
+        />
+      ) : null}
       {shownTab === "keys" ? (
         <div className="mt-5">
           <ApiKeysSettings hideHeading />
@@ -1087,6 +1140,14 @@ function ComputerModels({
             computer={computer}
             computerName={computerName}
             disabled={switching || offline}
+            footerSlot={
+              showByokGatewayOnboarding ? (
+                <MagpieSubscriptionEntry
+                  disabled={switching || offline}
+                  onOpenGuide={() => changeTab("byok")}
+                />
+              ) : null
+            }
             offline={offline}
             status={status}
             switcher={switcher}
@@ -1115,7 +1176,23 @@ function ComputerModels({
               </FormFeedback>
             </div>
           ) : null}
+          {shownTab === "byok" && showByokGatewayOnboarding ? (
+            <MagpieGatewayCard
+              computerId={computerId}
+              computerName={computerName}
+              isLocalDesktop={isLocalDesktop}
+              offline={offline}
+              onRestored={() => setGatewayRestored(true)}
+              onSwitchToLocal={() => changeTab("local")}
+              onTakenOver={() => setGatewayRestored(false)}
+              placement="byok"
+              tenantId={tenantId}
+              view={gatewayView}
+              viewerIsOwner={hasOwnedSource}
+            />
+          ) : null}
           <ByokPanel
+            collapsibleManual={showByokGatewayOnboarding}
             computerId={computerId}
             disabled={switching || offline}
             draft={activeByokDraft}
