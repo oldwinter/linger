@@ -155,7 +155,7 @@ export function EditAgentRuntimeDialog({
       tenantId,
       selection.computerId,
     ),
-    enabled: Boolean(client.api && selection.computerId),
+    enabled: Boolean(client.api && selection.computerId && computer),
   });
   const hasMagpiePiModels = useMemo(
     () =>
@@ -233,15 +233,12 @@ export function EditAgentRuntimeDialog({
     localGateway.data?.supported !== false
       ? localGateway.data?.status
       : undefined;
-  const isDirectLocalPiSelected =
-    selection.runtimeType === "pi" &&
-    isLocalLibraryPiModel(normalizeLocalPiModel(model));
   const showMagpieAttribution = Boolean(
     gatewayStatus?.enabled &&
     selection.runtimeType &&
-    !isDirectLocalPiSelected &&
-    (gatewayStatus.taken_over_runtimes.includes(selection.runtimeType) ||
-      (selection.runtimeType === "pi" && isExternalGatewayPiModel(model))),
+    (selection.runtimeType === "pi"
+      ? isExternalGatewayPiModel(model)
+      : gatewayStatus.taken_over_runtimes.includes(selection.runtimeType)),
   );
   const attributionId = useMemo(
     () => formatMagpieAttributionId(registration.actor.id),

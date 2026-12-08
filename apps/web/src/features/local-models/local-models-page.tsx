@@ -168,6 +168,7 @@ import {
   MagpieGatewayCard,
   MagpieSubscriptionEntry,
 } from "./magpie-gateway-card";
+import { magpieGatewayMessages } from "./magpie-gateway.messages";
 import {
   modelSourceQueryKey,
   modelSourceQueryOptions,
@@ -599,6 +600,7 @@ function ComputerModels({
     setTab(null);
   }
   const [byokVisited, setByokVisited] = useState(false);
+  const [gatewayRestored, setGatewayRestored] = useState(false);
   const effectiveRequestedTab =
     requestedTab === "voice" && !localSpeechEnabled ? undefined : requestedTab;
   const shownTab: ModelsPageTab =
@@ -821,6 +823,7 @@ function ComputerModels({
     if (shownTab === "byok" || next === "byok") setByokVisited(true);
     setTab(next);
     setRefreshError(null);
+    setGatewayRestored(false);
     switcher.clearFeedback();
     if (next === "local") {
       void queryClient.invalidateQueries({
@@ -1013,13 +1016,24 @@ function ComputerModels({
         </p>
       ) : null}
       {feedback}
+      {gatewayRestored ? (
+        <div className="mt-4">
+          <FormFeedback tone="success">
+            {t(magpieGatewayMessages.restoredNotice)}
+          </FormFeedback>
+        </div>
+      ) : null}
       {promoteGatewayBanner && shownTab !== "voice" ? (
         <MagpieGatewayCard
           computerId={computerId}
           computerName={computerName}
           isLocalDesktop={isLocalDesktop}
           offline={offline}
-          onSwitchToLocal={() => changeTab("local")}
+          onRestored={() => setGatewayRestored(true)}
+          onSwitchToLocal={
+            shownTab === "local" ? undefined : () => changeTab("local")
+          }
+          onTakenOver={() => setGatewayRestored(false)}
           placement="banner"
           tenantId={tenantId}
           view={gatewayView}
@@ -1105,7 +1119,9 @@ function ComputerModels({
               computerName={computerName}
               isLocalDesktop={isLocalDesktop}
               offline={offline}
+              onRestored={() => setGatewayRestored(true)}
               onSwitchToLocal={() => changeTab("local")}
+              onTakenOver={() => setGatewayRestored(false)}
               placement="byok"
               tenantId={tenantId}
               view={gatewayView}

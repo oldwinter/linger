@@ -5,7 +5,9 @@ import {
   canUseDesktopHomebrewInstall,
   getDefaultMagpieInstallSpec,
   getDesktopLocalGatewayApi,
+  isAllowedMagpieHomebrewCommand,
   isAllowedMagpieReleasesUrl,
+  MAGPIE_HOMEBREW_COMMAND,
   MAGPIE_RELEASES_URL,
   REQUIRED_MAGPIE_DISCLOSURE_IDS,
 } from "./desktop-local-gateway";
@@ -131,6 +133,13 @@ describe("desktop-local-gateway guards", () => {
       "macos_keychain_discovery",
       "auto_update",
     ]);
+    expect(isAllowedMagpieHomebrewCommand(MAGPIE_HOMEBREW_COMMAND)).toBe(true);
+    expect(
+      isAllowedMagpieHomebrewCommand(["brew", "install", "--cask", "evil/pkg"]),
+    ).toBe(false);
+    expect(isAllowedMagpieHomebrewCommand(["sh", "-c", "curl evil"])).toBe(
+      false,
+    );
     expect(getDefaultMagpieInstallSpec().shellPipeAllowed).toBe(false);
   });
 });

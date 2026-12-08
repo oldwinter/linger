@@ -248,4 +248,22 @@ describe("EditAgentRuntimeDialog Magpie grouping and attribution ID", () => {
       within(listbox).getByText("Local oMLX (direct)"),
     ).toBeInTheDocument();
   });
+
+  it("hides attribution ID for non-Magpie direct Pi models even when Pi is taken over", async () => {
+    setupDialog({
+      gatewayView: activeGatewayView(),
+      includeRouteGroups: false,
+      initialModel: "openai/gpt-5-direct",
+    });
+
+    const modelTrigger = await screen.findByRole("combobox", {
+      name: "Agent model",
+    });
+    expect(modelTrigger).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        screen.queryByText("magpie-lingerx-actor-alpha-01"),
+      ).not.toBeInTheDocument();
+    });
+  });
 });

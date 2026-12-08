@@ -108,6 +108,17 @@ export function isAllowedMagpieReleasesUrl(
   return url === MAGPIE_RELEASES_URL;
 }
 
+/** Verifies that a displayed Homebrew argv strictly matches the fixed Magpie cask command. */
+export function isAllowedMagpieHomebrewCommand(
+  command: readonly string[] | null | undefined,
+): command is typeof MAGPIE_HOMEBREW_COMMAND {
+  return (
+    Array.isArray(command) &&
+    command.length === MAGPIE_HOMEBREW_COMMAND.length &&
+    command.every((arg, index) => arg === MAGPIE_HOMEBREW_COMMAND[index])
+  );
+}
+
 /**
  * Typed bridge to `window.lingerDesktop.localGateway`.
  *

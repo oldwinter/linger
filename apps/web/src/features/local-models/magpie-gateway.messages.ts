@@ -20,7 +20,7 @@ export const magpieGatewayMessages = defineMessages("magpieGateway", {
   badgeDirectOnly: "Direct",
   badgeTakenOver: "Managed",
   badgeAvailable: "Eligible",
-  badgePaused: "Paused",
+  badgePaused: "Not routed",
 
   // S1: Not installed (BYOK onboarding card).
   notInstalledTitle: "Route multiple subscriptions through Magpie",
@@ -53,12 +53,19 @@ export const magpieGatewayMessages = defineMessages("magpieGateway", {
     "The local health check timed out without affecting your existing sign-ins. Try checking again once Magpie finishes starting.",
 
   // S4: Ready (Aha headline with real model count).
+  chatModelCount: {
+    one: "{count} chat model",
+    other: "{count} chat models",
+  },
+  routeGroupCount: {
+    one: "{count} route group",
+    other: "{count} route groups",
+  },
   readyTitleModels: {
     one: "Magpie detected · {count} chat model",
     other: "Magpie detected · {count} chat models",
   },
-  readyTitleModelsAndGroups:
-    "Magpie detected · {models} chat models · {groups} route groups",
+  readyTitleModelsAndGroups: "Magpie detected · {models} (including {groups})",
   readyTitleNoCount: "Magpie detected and ready",
   readyDescription:
     "Switch eligible runtimes to Magpie in one click without changing global CLI configs. Direct-only runtimes and local oMLX remain untouched.",
@@ -70,7 +77,7 @@ export const magpieGatewayMessages = defineMessages("magpieGateway", {
     other: "Magpie active · {count} chat models",
   },
   takenOverTitleModelsAndGroups:
-    "Magpie active · {models} chat models · {groups} route groups",
+    "Magpie active · {models} (including {groups})",
   takenOverTitleNoCount: "Magpie active",
   takenOverSummary:
     "Eligible runtimes route through the local proxy with per-Agent attribution. Local oMLX models remain direct.",
@@ -92,10 +99,10 @@ export const magpieGatewayMessages = defineMessages("magpieGateway", {
     "Reconnect {computer} to check Magpie status or change gateway routing.",
   gatewayOfflineTitle: "Magpie is currently unreachable",
   gatewayOfflineAirlockDescription:
-    "Routing is paused fail-fast because Privacy Airlock blocks unproxied cloud fallback. Recheck Magpie, switch to local oMLX, or restore your previous setup.",
+    "Routing is paused immediately because Privacy Airlock blocks unproxied cloud fallback. Recheck Magpie, use local oMLX, or restore your previous setup.",
   gatewayOfflineDescription:
-    "Routing is paused fail-fast rather than silently switching providers. Recheck Magpie, switch to local oMLX, or restore your previous setup.",
-  switchLocalOmlxAction: "Switch to local oMLX",
+    "Routing is paused immediately rather than silently switching providers. Recheck Magpie, use local oMLX, or restore your previous setup.",
+  switchLocalOmlxAction: "Go to local models",
 
   // Shared / Read-only & error feedback.
   sharedReadOnlyHint:
@@ -109,15 +116,14 @@ export const magpieGatewayMessages = defineMessages("magpieGateway", {
   runtimesHeading: "Runtime routing",
   directRuntimesPreNotice: "Stays direct and unaffected: {runtimes}.",
   reasonGeminiAirlock:
-    "Privacy Airlock does not inspect the Gemini protocol yet, so Gemini stays direct by safety policy.",
-  reasonGeminiUnsupported:
-    "The local gateway proxy does not enable Gemini protocol forwarding yet, so Gemini stays direct.",
+    "Privacy Airlock does not inspect the Gemini protocol yet, so Magpie takeover is skipped by safety policy (Gemini keeps its original direct setup without Airlock redaction).",
+  reasonGeminiUnsupported: "Not routed (keeps original direct setup).",
   reasonHermesDirect:
     "Hermes stays connected directly under isolated workspace settings.",
   reasonProprietaryDirect:
     "Uses native provider sign-in and stays connected directly.",
   fallbackPolicyLabel: "Offline policy",
-  fallbackFailFast: "Pause requests (fail-fast)",
+  fallbackFailFast: "Pause requests immediately",
   fallbackLocalOmlx: "Allow local oMLX",
   fallbackDirect: "Allow direct fallback",
   routingPathLabel: "Traffic path",
@@ -165,6 +171,8 @@ export const magpieGatewayMessages = defineMessages("magpieGateway", {
     "Homebrew installation is only available on macOS. Open official Releases instead.",
   installFailedFallback:
     "Homebrew could not install Magpie. You can download it from official Releases instead.",
+  releasesOpenFailed:
+    "Could not open the official Magpie Releases page automatically. Please open it in your browser manually.",
   installInProgressNotice: "A Magpie installation is already running.",
 
   // Active-run confirmation dialog (honest single option: Apply to new sessions).
