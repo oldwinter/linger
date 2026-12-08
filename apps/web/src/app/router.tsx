@@ -400,9 +400,11 @@ export function createAppRoutes(
         },
         {
           ErrorBoundary: PanelRouteErrorSurface,
-          loader: ({ params }) => {
+          loader: ({ params, request }) => {
             const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
-            throw redirect(`/t/${tenantId}/settings/account`);
+            throw redirect(
+              `/t/${tenantId}/settings/general${new URL(request.url).search}`,
+            );
           },
           path: "profile",
         },
@@ -921,7 +923,7 @@ function createLibraryRoute(): RouteObject {
 
 /** Settings is a page in the Space shell; each section owns its address. */
 function createSettingsRoute(): RouteObject {
-  function openProfile({
+  function openGeneral({
     params,
     request,
   }: {
@@ -930,7 +932,7 @@ function createSettingsRoute(): RouteObject {
   }): never {
     const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
     throw redirect(
-      `/t/${tenantId}/settings/account${new URL(request.url).search}`,
+      `/t/${tenantId}/settings/general${new URL(request.url).search}`,
     );
   }
 
@@ -973,8 +975,8 @@ function createSettingsRoute(): RouteObject {
 
   return {
     children: [
-      { index: true, loader: openProfile },
-      { lazy: lazySettingsRoute("account"), path: "account" },
+      { index: true, loader: openGeneral },
+      { lazy: lazySettingsRoute("general"), path: "general" },
       { lazy: lazySettingsRoute("my-rules-review"), path: "my-rules/review" },
       { lazy: lazySettingsRoute("my-rules"), path: "my-rules" },
       { lazy: lazySettingsRoute("shortcuts"), path: "shortcuts" },
@@ -995,11 +997,12 @@ function createSettingsRoute(): RouteObject {
       // Legacy settings URL redirects to the top-level Briefing workspace.
       { loader: openBriefing, path: "voice-companion" },
       { lazy: lazySettingsRoute("model-arena"), path: "model-arena" },
-      { lazy: lazySettingsRoute("language"), path: "language" },
+      { loader: openGeneral, path: "account" },
+      { loader: openGeneral, path: "language" },
       { loader: openModels, path: "local-models" },
-      { loader: openProfile, path: "administration" },
-      // Security merged into Account; old links land there.
-      { loader: openProfile, path: "security" },
+      { loader: openGeneral, path: "administration" },
+      // Security merged into General / Models & Keys; old links land on General.
+      { loader: openGeneral, path: "security" },
     ],
     ErrorBoundary: PanelRouteErrorSurface,
     // Settings is reachable from every surface, so it stays out of the shell

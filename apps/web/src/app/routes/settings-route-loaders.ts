@@ -2,7 +2,7 @@ import type { ComponentType } from "react";
 
 export type SettingsRouteKey =
   | "layout"
-  | "account"
+  | "general"
   | "my-rules-review"
   | "my-rules"
   | "shortcuts"
@@ -15,8 +15,7 @@ export type SettingsRouteKey =
   | "system"
   | "privacy-router"
   | "ambient-recall"
-  | "model-arena"
-  | "language";
+  | "model-arena";
 
 export async function loadSettingsRoute(
   key: SettingsRouteKey,
@@ -27,7 +26,7 @@ export async function loadSettingsRoute(
         Component: (await import("@/features/settings/settings-page"))
           .SettingsLayout,
       };
-    case "account":
+    case "general":
       return {
         Component: (await import("@/features/settings/account-settings-page"))
           .AccountSettingsPage,
@@ -102,11 +101,6 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/model-arena-forge/model-arena-forge-page")
         ).ModelArenaForgePage,
-      };
-    case "language":
-      return {
-        Component: (await import("@/features/settings/language-settings-page"))
-          .LanguageSettingsPage,
       };
   }
 }

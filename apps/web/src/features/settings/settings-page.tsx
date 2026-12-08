@@ -7,14 +7,13 @@ import {
   EyeIcon,
   Idea01Icon,
   KeyboardIcon,
-  LanguageSkillIcon,
   LaptopIcon,
   Mic01Icon,
   Shield01Icon,
   SmartPhone01Icon,
   UserIcon,
 } from "@hugeicons/core-free-icons";
-import { Icon } from "@/components/ui/icon";
+import { useQuery } from "@tanstack/react-query";
 import {
   Suspense,
   useCallback,
@@ -23,9 +22,13 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { NavLink, Outlet, useLocation } from "react-router";
+import { NavLink, Outlet, useLocation, useParams } from "react-router";
 
+import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
+import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import { teamHubSessionQueryOptions } from "@/features/rooms/room-queries";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -34,6 +37,7 @@ import {
   setLocalAiLabEnabled,
   useLocalAiLabEnabled,
 } from "./local-ai-lab-toggle";
+import { pairedPhonesQueryOptions } from "./phone-queries";
 import { settingsMessages } from "./settings.messages";
 
 type NavScrollFade = "none" | "left" | "right" | "both";
@@ -57,9 +61,11 @@ function computeNavScrollFade(nav: HTMLElement): NavScrollFade {
   return "none";
 }
 
-/** Settings is a page in the Space shell: its own sections beside the rail. */
+/** Settings is a page in the Space shell: its own grouped sections beside the rail. */
 export function SettingsLayout() {
   const { pathname } = useLocation();
+  const tenantId = useParams().tenantId;
+  const { client } = useTeamHubRuntime();
   const t = useT();
   const labOptedIn = useLocalAiLabEnabled();
   const onLabRoute = isLocalAiLabPath(pathname);
@@ -105,13 +111,31 @@ export function SettingsLayout() {
     };
   }, [syncNavScrollFade]);
 
+  const computers = useQuery({
+    ...localComputersQueryOptions(client, tenantId ?? ""),
+    enabled: Boolean(tenantId),
+    retry: false,
+  });
+  const session = useQuery({
+    ...teamHubSessionQueryOptions(client),
+    retry: false,
+  });
+  const phones = useQuery({
+    ...pairedPhonesQueryOptions(client),
+    enabled: session.data?.mobile_enabled === true,
+    retry: false,
+  });
+
+  const computerCount = computers.data?.items.length;
+  const phoneCount = phones.data?.items.length;
+
   return (
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       <aside
         aria-label={t(settingsMessages.navigation)}
         className="flex shrink-0 flex-row items-center gap-2 border-b border-border px-3 py-2 md:w-[228px] md:flex-col md:items-stretch md:gap-0 md:border-r md:border-b-0 md:py-4"
       >
-        <div className="flex shrink-0 items-center border-r border-border pr-2 md:border-r-0 md:pt-0.5 md:pr-0 md:pb-3.5">
+        <div className="flex shrink-0 items-center border-r border-border pr-2 md:border-r-0 md:px-2 md:pt-0.5 md:pb-3.5">
           <p className="whitespace-nowrap text-sm font-medium text-foreground md:text-lg">
             {t(settingsMessages.title)}
           </p>
@@ -119,59 +143,71 @@ export function SettingsLayout() {
         <nav
           aria-label={t(settingsMessages.sections)}
           className={cn(
-            "workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scroll-px-6 pb-1 [scrollbar-width:thin] md:flex-col md:items-stretch md:gap-0.5 md:overflow-x-visible md:overflow-y-auto md:scroll-px-0 md:pb-0",
+            "workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scroll-px-6 pb-1 [scrollbar-width:thin] md:flex-col md:items-stretch md:gap-3.5 md:overflow-x-visible md:overflow-y-auto md:scroll-px-0 md:pb-0",
             NAV_SCROLL_FADE_CLASS[navScrollFade],
           )}
           data-scroll-fade={navScrollFade}
           onScroll={syncNavScrollFade}
           ref={navRef}
         >
-          <SettingsLink
-            icon={<Icon icon={UserIcon} size={14} />}
-            label={t(settingsMessages.account)}
-            to="account"
-          />
-          <SettingsLink
-            icon={<Icon icon={Idea01Icon} size={14} />}
-            label={t(settingsMessages.myRules)}
-            to="my-rules"
-          />
-          <SettingsLink
-            icon={<Icon icon={KeyboardIcon} size={14} />}
-            label={t(settingsMessages.shortcuts)}
-            to="shortcuts"
-          />
-          <SettingsLink
-            icon={<Icon icon={LaptopIcon} size={14} />}
-            label={t(settingsMessages.computers)}
-            to="computers"
-          />
-          <SettingsLink
-            icon={<Icon icon={AiChipIcon} size={14} />}
-            label={t(settingsMessages.models)}
-            to="models"
-          />
-          <SettingsLink
-            icon={<Icon icon={SmartPhone01Icon} size={14} />}
-            label={t(settingsMessages.phones)}
-            to="phones"
-          />
-          <SettingsLink
-            icon={<Icon icon={Mic01Icon} size={14} />}
-            label={t(settingsMessages.voice)}
-            to="voice"
-          />
-          <SettingsLink
-            icon={<Icon icon={Activity01Icon} size={14} />}
-            label={t(settingsMessages.system)}
-            to="system"
-          />
-          <SettingsLink
-            icon={<Icon icon={LanguageSkillIcon} size={14} />}
-            label={t(settingsMessages.language)}
-            to="language"
-          />
-          <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-2 md:ml-0 md:block md:border-t md:border-l-0 md:pt-2 md:pl-0">
+          <div className="contents md:flex md:flex-col md:gap-0.5">
+            <SettingsLink
+              icon={<Icon icon={UserIcon} size={14} />}
+              label={t(settingsMessages.general)}
+              to="general"
+            />
+            <SettingsLink
+              icon={<Icon icon={Idea01Icon} size={14} />}
+              label={t(settingsMessages.myRules)}
+              to="my-rules"
+            />
+            <SettingsLink
+              icon={<Icon icon={KeyboardIcon} size={14} />}
+              label={t(settingsMessages.shortcuts)}
+              to="shortcuts"
+            />
+          </div>
+
+          <div className="contents md:flex md:flex-col md:gap-0.5">
+            <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
+              {t(settingsMessages.groupDevices)}
+            </div>
+            <SettingsLink
+              count={computerCount}
+              icon={<Icon icon={LaptopIcon} size={14} />}
+              label={t(settingsMessages.computers)}
+              to="computers"
+            />
+            <SettingsLink
+              count={phoneCount}
+              icon={<Icon icon={SmartPhone01Icon} size={14} />}
+              label={t(settingsMessages.phones)}
+              to="phones"
+            />
+          </div>
+
+          <div className="contents md:flex md:flex-col md:gap-0.5">
+            <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
+              {t(settingsMessages.groupAiAndVoice)}
+            </div>
+            <SettingsLink
+              icon={<Icon icon={AiChipIcon} size={14} />}
+              label={t(settingsMessages.models)}
+              to="models"
+            />
+            <SettingsLink
+              icon={<Icon icon={Mic01Icon} size={14} />}
+              label={t(settingsMessages.voice)}
+              to="voice"
+            />
+            <SettingsLink
+              icon={<Icon icon={Activity01Icon} size={14} />}
+              label={t(settingsMessages.system)}
+              to="system"
+            />
+          </div>
+
+          <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-0 md:ml-0 md:block md:border-t md:border-l-0 md:pt-2 md:pl-0">
             <button
               aria-expanded={showLocalAiLab}
               aria-label={t(settingsMessages.localAiLabToggleLabel)}
@@ -254,10 +290,12 @@ function SettingsSectionLoading({ computers }: { computers: boolean }) {
 }
 
 function SettingsLink({
+  count,
   icon,
   label,
   to,
 }: {
+  count?: number;
   icon: ReactNode;
   label: string;
   to: string;
@@ -265,16 +303,24 @@ function SettingsLink({
   return (
     <NavLink
       className={({ isActive }) =>
-        `flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-[13px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none md:gap-2 md:px-2 md:text-sm ${
+        `flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-[13px] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none md:gap-2 md:px-2 md:text-sm ${
           isActive
-            ? "bg-app-hover text-app-ink"
+            ? "bg-app-hover font-medium text-app-ink"
             : "text-app-muted hover:bg-app-hover hover:text-app-ink"
         }`
       }
       to={to}
     >
       {icon}
-      {label}
+      <span className="truncate">{label}</span>
+      {count !== undefined && count > 0 ? (
+        <span
+          aria-hidden="true"
+          className="ml-auto hidden text-xs text-muted-foreground/75 tabular-nums md:inline"
+        >
+          {count}
+        </span>
+      ) : null}
     </NavLink>
   );
 }

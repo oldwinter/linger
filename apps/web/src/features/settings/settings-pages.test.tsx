@@ -37,6 +37,7 @@ import { VoiceSettingsPage } from "@/features/voice-settings/voice-settings-page
 
 import { DisconnectAccountDialog } from "./account-disconnect-dialogs";
 import { AccountSettingsPage } from "./account-settings-page";
+import { ApiKeysSettings } from "./api-keys-settings";
 import { SettingsLayout } from "./settings-page";
 import { ShortcutsSettingsPage } from "./shortcuts-settings-page";
 
@@ -122,15 +123,17 @@ describe("Settings surfaces", () => {
 
   it("switches Settings sections through their own addresses and supports browser Back", async () => {
     const runtime = await testRuntime();
-    renderSettings(runtime, "/t/tenant-northstar/settings/language");
+    renderSettings(runtime, "/t/tenant-northstar/settings/voice");
 
-    expect(await screen.findByText("Language page")).toBeVisible();
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Voice" }),
+    ).toBeVisible();
     expect(screen.getByRole("main")).toBeVisible();
 
     fireEvent.click(
       within(
         await screen.findByRole("navigation", { name: "Settings sections" }),
-      ).getByRole("link", { name: "Account" }),
+      ).getByRole("link", { name: "General" }),
     );
 
     expect(
@@ -138,20 +141,22 @@ describe("Settings surfaces", () => {
     ).toBeVisible();
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
     expect(
-      screen.getByRole("heading", { level: 1, name: "Account" }),
+      screen.getByRole("heading", { level: 1, name: "General" }),
     ).toBeVisible();
     expect(screen.getByTestId("location")).toHaveTextContent(
-      "/t/tenant-northstar/settings/account",
+      "/t/tenant-northstar/settings/general",
     );
-    expect(screen.getByRole("link", { name: "Account" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "General" })).toHaveAttribute(
       "aria-current",
       "page",
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Browser back" }));
-    expect(await screen.findByText("Language page")).toBeVisible();
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Voice" }),
+    ).toBeVisible();
     expect(screen.getByTestId("location")).toHaveTextContent(
-      "/t/tenant-northstar/settings/language",
+      "/t/tenant-northstar/settings/voice",
     );
   });
 
@@ -176,12 +181,12 @@ describe("Settings surfaces", () => {
     );
   });
 
-  it("presents Account as the profile card, the password and the API keys", async () => {
+  it("presents General with the profile card and preferences under the grouped v4 sidebar", async () => {
     const runtime = await testRuntime();
     renderSettings(runtime);
 
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Account" }),
+      await screen.findByRole("heading", { level: 1, name: "General" }),
     ).toBeVisible();
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
     expect(screen.getByText("Settings")).toBeVisible();
@@ -189,21 +194,31 @@ describe("Settings surfaces", () => {
     const settingsNav = screen.getByRole("complementary", {
       name: "Settings navigation",
     });
+    expect(within(settingsNav).getByText("Devices")).toBeInTheDocument();
+    expect(within(settingsNav).getByText("AI & Voice")).toBeInTheDocument();
     expect(
       within(settingsNav)
         .getAllByRole("link")
-        .map((link) => link.textContent?.replace(/\s+/g, " ").trim()),
+        .map((link) => link.getAttribute("href")),
     ).toEqual([
-      "Account",
-      "My Rules",
-      "Shortcuts",
-      "Computers",
-      "Models",
-      "Phones",
-      "Voice",
-      "System",
-      "Language",
+      "/t/tenant-northstar/settings/general",
+      "/t/tenant-northstar/settings/my-rules",
+      "/t/tenant-northstar/settings/shortcuts",
+      "/t/tenant-northstar/settings/computers",
+      "/t/tenant-northstar/settings/phones",
+      "/t/tenant-northstar/settings/models",
+      "/t/tenant-northstar/settings/voice",
+      "/t/tenant-northstar/settings/system",
     ]);
+    expect(
+      within(settingsNav).queryByRole("link", { name: "Language" }),
+    ).toBeNull();
+    expect(
+      within(settingsNav).queryByRole("button", { name: "Save diagnostics…" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("heading", { level: 1, name: "General" }),
+    ).toBeVisible();
     const profile = await accountProfile(runtime);
     expect(
       await screen.findByRole("heading", { level: 2, name: profile.name }),
@@ -224,7 +239,13 @@ describe("Settings surfaces", () => {
       screen.getByRole("button", { name: "Change password" }),
     ).toBeVisible();
     expect(screen.queryByText("Default")).toBeNull();
-    expect(await screen.findByText("Composio")).toBeVisible();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "Preferences" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("combobox", { name: "Interface language" }),
+    ).toBeVisible();
+    expect(screen.queryByText("Composio")).toBeNull();
     expect(screen.queryByLabelText("Bio")).toBeNull();
     expect(screen.queryByLabelText("Organization")).toBeNull();
     expect(screen.queryByRole("heading", { name: "Insights" })).toBeNull();
@@ -328,12 +349,15 @@ describe("Settings surfaces", () => {
     fireEvent.click(submit);
 
     expect(await screen.findByText("Password changed")).toBeVisible();
-    // Status banner renders directly beneath the password card, above API keys.
+    // Status banner renders directly beneath the password card, above Preferences.
     const status = screen.getByText("Password changed");
-    const apiKeysHeading = screen.getByText("API keys");
+    const preferencesHeading = screen.getByRole("heading", {
+      level: 2,
+      name: "Preferences",
+    });
     expect(
       Boolean(
-        status.compareDocumentPosition(apiKeysHeading) &
+        status.compareDocumentPosition(preferencesHeading) &
         Node.DOCUMENT_POSITION_FOLLOWING,
       ),
     ).toBe(true);
@@ -415,18 +439,15 @@ describe("Settings surfaces", () => {
     expect(nav).not.toHaveClass("flex-wrap");
 
     const links = within(nav).getAllByRole("link");
-    expect(
-      links.map((link) => link.textContent?.replace(/\s+/g, " ").trim()),
-    ).toEqual([
-      "Account",
-      "My Rules",
-      "Shortcuts",
-      "Computers",
-      "Models",
-      "Phones",
-      "Voice",
-      "System",
-      "Language",
+    expect(links.map((link) => link.getAttribute("href"))).toEqual([
+      "/t/tenant-northstar/settings/general",
+      "/t/tenant-northstar/settings/my-rules",
+      "/t/tenant-northstar/settings/shortcuts",
+      "/t/tenant-northstar/settings/computers",
+      "/t/tenant-northstar/settings/phones",
+      "/t/tenant-northstar/settings/models",
+      "/t/tenant-northstar/settings/voice",
+      "/t/tenant-northstar/settings/system",
     ]);
     for (const link of links) {
       expect(link).toHaveClass("shrink-0", "whitespace-nowrap");
@@ -437,7 +458,7 @@ describe("Settings surfaces", () => {
     const scrollIntoView = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
     try {
       const runtime = await testRuntime();
-      renderSettings(runtime, "/t/tenant-northstar/settings/language");
+      renderSettings(runtime, "/t/tenant-northstar/settings/voice");
 
       const aside = await screen.findByRole("complementary", {
         name: "Settings navigation",
@@ -470,7 +491,7 @@ describe("Settings surfaces", () => {
       );
       expect(nav).not.toHaveClass("flex-wrap");
 
-      const activeLink = within(nav).getByRole("link", { name: "Language" });
+      const activeLink = within(nav).getByRole("link", { name: "Voice" });
       expect(activeLink).toHaveAttribute("aria-current", "page");
       expect(scrollIntoView).toHaveBeenCalledWith({
         block: "nearest",
@@ -673,7 +694,7 @@ describe("Browser preferences", () => {
     const runtime = await testRuntime();
     renderSettings(runtime);
 
-    await screen.findByRole("heading", { level: 1, name: "Account" });
+    await screen.findByRole("heading", { level: 1, name: "General" });
     const viewport = document.querySelector(".workspace-content-viewport");
     expect(viewport).toHaveClass(
       "min-h-0",
@@ -705,7 +726,7 @@ describe("Browser preferences", () => {
         name: "Settings navigation",
       });
       expect(
-        within(settingsNav).getByRole("link", { name: "Language" }),
+        within(settingsNav).getByRole("link", { name: "General" }),
       ).toBeVisible();
       expect(
         screen.queryByRole("button", { name: /save diagnostics/i }),
@@ -736,7 +757,7 @@ describe("Voice API keys", () => {
         saved = true;
         return { source: "stored", can_save: true };
       });
-    renderSettings(runtime);
+    renderSettings(runtime, "/t/tenant-northstar/settings/models");
 
     const addSoniox = await screen.findByRole("button", {
       name: "Add Soniox key",
@@ -766,7 +787,7 @@ describe("Voice API keys", () => {
     ).toBeVisible();
   });
 
-  it("saves a Soniox key in Account settings without overwriting local-only speech_provider when voice_media_supported stays false", async () => {
+  it("saves a Soniox key in Models & Keys settings without overwriting local-only speech_provider when voice_media_supported stays false", async () => {
     const runtime = await testRuntime();
     let saved = false;
     runtime.server
@@ -788,7 +809,7 @@ describe("Voice API keys", () => {
         saved = true;
         return { source: "stored", can_save: true };
       });
-    renderSettings(runtime);
+    renderSettings(runtime, "/t/tenant-northstar/settings/models");
 
     fireEvent.click(
       await screen.findByRole("button", { name: "Add Soniox key" }),
@@ -816,7 +837,7 @@ describe("Voice API keys", () => {
       "/v0/tenants/{tenantId}/voice-media-policy",
       () => ({ voice_available: false, voice_media_supported: false }),
     );
-    renderSettings(runtime);
+    renderSettings(runtime, "/t/tenant-northstar/settings/models");
 
     expect(await screen.findByText("Composio")).toBeVisible();
     await act(async () => undefined);
@@ -837,7 +858,7 @@ describe("Voice API keys", () => {
         provider_key: { can_save: true, source: "none" },
       };
     });
-    renderSettings(runtime, "/t/tenant-northstar/settings/account");
+    renderSettings(runtime, "/t/tenant-northstar/settings/models");
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Could not load Composio key status. Try again.",
@@ -853,7 +874,7 @@ describe("Voice API keys", () => {
 
   it("links Account settings directly to Settings › Models for BYOK provider keys", async () => {
     const runtime = await testRuntime();
-    renderSettings(runtime, "/t/tenant-northstar/settings/account");
+    renderSettings(runtime, "/t/tenant-northstar/settings/general");
 
     const byokCard = await screen.findByRole("region", {
       name: "Model provider API keys (BYOK)",
@@ -948,7 +969,7 @@ async function testRuntime() {
 
 function renderSettings(
   runtime: ReturnType<typeof createTestTeamHubRuntime>,
-  initialEntry = "/t/tenant-northstar/settings/account",
+  initialEntry = "/t/tenant-northstar/settings/general",
   queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   }),
@@ -962,7 +983,8 @@ function renderSettings(
               { element: <p>Signed out</p>, path: "/login" },
               {
                 children: [
-                  { element: <AccountSettingsPage />, path: "account" },
+                  { element: <AccountSettingsPage />, path: "general" },
+                  { element: <ApiKeysSettings hideHeading />, path: "models" },
                   { element: <ShortcutsSettingsPage />, path: "shortcuts" },
                   { element: <VoiceSettingsPage />, path: "voice" },
                   {
@@ -971,7 +993,6 @@ function renderSettings(
                     ),
                     path: "model-arena",
                   },
-                  { element: <p>Language page</p>, path: "language" },
                   {
                     element: <p>Privacy router page</p>,
                     path: "privacy-router",

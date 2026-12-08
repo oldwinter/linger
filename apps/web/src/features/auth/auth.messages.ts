@@ -4,8 +4,6 @@ export const authMessages = defineMessages("auth", {
   loginTitle: "Log in",
   loginSubtitle: "Welcome back to LingerX.",
   sessionExpired: "Your session has expired. Sign in again to continue.",
-  localAccountSignIn: "Sign in with this computer's account",
-  or: "or",
   email: "Email",
   emailPlaceholder: "you@company.com",
   password: "Password",
@@ -39,4 +37,12 @@ export const authMessages = defineMessages("auth", {
   logoutUnsavedDocumentsTitle: "Unsaved Document edits",
   logoutStay: "Stay",
   logoutAnyway: "Log out anyway",
+  localOpeningTitle: "Opening your workspace…",
+  localOpeningSubtitle: "Connecting directly to LingerX on this computer.",
+  localWaitingTitle: "Waiting for local service",
+  localWaitingSubtitle:
+    "LingerX on this computer isn't responding yet. Your local data is safe.",
+  retryConnection: "Retry connection",
+  saveDiagnostics: "Save diagnostics",
+  saveDiagnosticsFailed: "Diagnostics could not be saved. Try again.",
 });

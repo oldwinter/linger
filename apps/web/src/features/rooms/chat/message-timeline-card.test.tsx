@@ -1256,7 +1256,7 @@ describe("Room Message timeline cards", () => {
     expect(container.querySelectorAll(".message-row-actions")).toHaveLength(1);
   });
 
-  it("shows a folder and a Document as the same file item", () => {
+  it("shows folders as interactive fan cards alongside delivered Documents", async () => {
     const message = ordinaryAgentMessage();
     message.segments = [
       {
@@ -1288,6 +1288,7 @@ describe("Room Message timeline cards", () => {
     ];
     const onOpenArtifact = vi.fn();
     const onOpenMessageFile = vi.fn();
+    // Intentionally render outside TeamHubRuntimeProvider to guard runtime-free expansion.
     const { container } = renderTimeline(message, {
       onOpenArtifact,
       onOpenMessageFile,
@@ -1304,8 +1305,11 @@ describe("Room Message timeline cards", () => {
       3,
     );
     expect(container.querySelector(".room-message-bubble")).toBeNull();
-    expect(screen.getByText("7 files · 3 folders · 80 KB")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Preview deck" }));
+    expect(screen.getByText("7 files \u00b7 80 KB")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Expand folder deck" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Preview deck" }),
+    );
     expect(onOpenArtifact).toHaveBeenCalledWith({
       current_version: { id: "version-index" },
       id: "document-index",
@@ -1314,10 +1318,12 @@ describe("Room Message timeline cards", () => {
     expect(screen.getByText("Online document")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Open Launch plan" }));
     expect(onOpenMessageFile).toHaveBeenCalledWith(message.segments[1]);
-    // A folder without an entry page has nothing to open.
-    expect(screen.getByRole("group", { name: "assets" })).toHaveTextContent(
-      "1 file · 1 folder · 20 B",
-    );
+    // A folder without an HTML entry page is still interactive (expandable fan card).
+    const assetsTrigger = screen.getByRole("button", {
+      name: "Expand folder assets",
+    });
+    expect(assetsTrigger).toHaveTextContent("1 file \u00b7 20 B");
+    expect(assetsTrigger).toHaveAttribute("data-legacy-fan", "true");
   });
 
   it("renders a delivered Document as the shared attachment card", () => {

@@ -51,6 +51,7 @@ import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useVoiceMediaPolicy } from "@/features/rooms/voice-control/use-voice-media-policy";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { ApiKeysSettings } from "@/features/settings/api-keys-settings";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { VoiceLocalModelsSection } from "@/features/voice-settings/voice-local-models-section";
 import { VoiceLocalTtsModelsSection } from "@/features/voice-settings/voice-tts-section";
@@ -233,6 +234,23 @@ export function ModelsPage() {
   );
   const desktop = useDesktopComputer();
   const [searchParams, setSearchParams] = useSearchParams();
+  const keysTabActive = searchParams.get("tab") === "keys";
+  const setKeysTabInUrl = useCallback(
+    (active: boolean) => {
+      setSearchParams(
+        (current) => {
+          const hasKeys = current.get("tab") === "keys";
+          if (hasKeys === active) return current;
+          const next = new URLSearchParams(current);
+          if (active) next.set("tab", "keys");
+          else next.delete("tab");
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
   const computers = inventory.items;
   const linkedId = searchParams.get("computer");
   const requestedTab = parseModelsTab(searchParams.get("tab"));
@@ -284,6 +302,8 @@ export function ModelsPage() {
           computerId={sharedId}
           defaultComputerName={defaultComputer?.display_name}
           key={sharedId}
+          keysTabActive={keysTabActive}
+          onKeysTabChange={setKeysTabInUrl}
           onOpenDefaultComputer={
             defaultComputer
               ? () => select(defaultComputer.computer_id)
@@ -304,6 +324,8 @@ export function ModelsPage() {
             desktop.status.computerId === computer.computer_id,
           )}
           key={computer.computer_id}
+          keysTabActive={keysTabActive}
+          onKeysTabChange={setKeysTabInUrl}
           onSelectComputer={select}
           ownedComputers={computers}
           requestedTab={requestedTab}
@@ -312,16 +334,36 @@ export function ModelsPage() {
       ) : (
         <>
           <h1 className="text-2xl text-foreground">{t(m.title)}</h1>
-          <EmptyState title={t(m.noComputersTitle)}>
-            <RichMessage
-              message={m.noComputersBody}
-              tags={{
-                link: (text) => (
-                  <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
-                ),
-              }}
-            />
-          </EmptyState>
+          <div
+            className="mt-5 flex flex-wrap items-start justify-between gap-x-3 gap-y-2"
+            data-models-toolbar=""
+          >
+            <div className="flex min-h-8.5 items-center">
+              <ModelSourceTabs
+                keysLabel={t(m.tabApiKeys)}
+                onChange={(next) => setKeysTabInUrl(next === "keys")}
+                showKeysTab
+                showSourceTabs={false}
+                value={keysTabActive ? "keys" : "local"}
+              />
+            </div>
+          </div>
+          {keysTabActive ? (
+            <div className="mt-5">
+              <ApiKeysSettings hideHeading />
+            </div>
+          ) : (
+            <EmptyState title={t(m.noComputersTitle)}>
+              <RichMessage
+                message={m.noComputersBody}
+                tags={{
+                  link: (text) => (
+                    <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
+                  ),
+                }}
+              />
+            </EmptyState>
+          )}
         </>
       )}
     </div>
@@ -452,6 +494,8 @@ function ComputerModels({
   defaultComputerName,
   displayName,
   isLocalDesktop = false,
+  keysTabActive,
+  onKeysTabChange,
   onOpenDefaultComputer,
   onSelectComputer,
   ownedComputers,
@@ -464,6 +508,8 @@ function ComputerModels({
   /** Absent for a Computer outside the viewer's own inventory. */
   displayName?: string;
   isLocalDesktop?: boolean;
+  keysTabActive: boolean;
+  onKeysTabChange: (active: boolean) => void;
   onOpenDefaultComputer?: () => void;
   onSelectComputer: (computerId: string) => void;
   ownedComputers: readonly InventoryComputer[];
@@ -576,7 +622,7 @@ function ComputerModels({
           voicePolicy.local_speech_ready
         ? "in-use"
         : undefined;
-  const [tab, setTab] = useState<ModelsPageTab | null>(null);
+  const [tab, setTab] = useState<Exclude<ModelsPageTab, "keys"> | null>(null);
   const [lastRequestedTab, setLastRequestedTab] = useState(requestedTab);
   if (lastRequestedTab !== requestedTab) {
     setLastRequestedTab(requestedTab);
@@ -585,14 +631,15 @@ function ComputerModels({
   const [byokVisited, setByokVisited] = useState(false);
   const effectiveRequestedTab =
     requestedTab === "voice" && !localSpeechEnabled ? undefined : requestedTab;
-  const shownTab: ModelsPageTab =
-    tab ??
-    effectiveRequestedTab ??
-    (status?.mode === "byok"
-      ? "byok"
-      : status?.mode === "subscription"
-        ? "subscription"
-        : "local");
+  const shownTab: ModelsPageTab = keysTabActive
+    ? "keys"
+    : (tab ??
+      effectiveRequestedTab ??
+      (status?.mode === "byok"
+        ? "byok"
+        : status?.mode === "subscription"
+          ? "subscription"
+          : "local"));
   const piPrewarmedRef = useRef(false);
   const triggerPiPrewarm = useCallback(
     (reason: "byok" | "local") => {
@@ -803,7 +850,12 @@ function ComputerModels({
 
   function changeTab(next: ModelsPageTab) {
     if (shownTab === "byok" || next === "byok") setByokVisited(true);
-    setTab(next);
+    if (next === "keys") {
+      onKeysTabChange(true);
+    } else {
+      setTab(next);
+      onKeysTabChange(false);
+    }
     setRefreshError(null);
     switcher.clearFeedback();
     if (next === "local") {
@@ -906,42 +958,49 @@ function ComputerModels({
         ) : null}
       </header>
 
-      {status || showTabsSkeleton ? (
-        <div
-          className="mt-5 flex flex-wrap items-start justify-between gap-x-3 gap-y-2"
-          data-models-toolbar=""
-        >
-          <div className="flex min-h-8.5 items-center">
-            {status ? (
-              <ModelSourceTabs
-                active={status.mode}
-                activeSummary={
-                  resolvedSubscription?.activeRuntimeReady
-                    ? activeSourceLabel(status, t)
-                    : undefined
-                }
-                onChange={changeTab}
-                showVoiceTab={localSpeechEnabled}
-                value={shownTab}
-                voiceLabel={t(voiceSettingsMessages.modelsTabVoice)}
-                voiceStatus={voiceStatus}
-              />
-            ) : (
-              <div
-                aria-hidden
-                className="flex"
-                data-model-source-tabs-loading=""
-              >
-                <div className="inline-flex h-8 items-center gap-0.5 rounded-lg bg-muted p-0.5">
-                  <Skeleton className="h-7 w-[88px] rounded-md" />
-                  <Skeleton className="h-7 w-[58px] rounded-md opacity-50" />
-                </div>
+      <div
+        className="mt-5 flex flex-wrap items-start justify-between gap-x-3 gap-y-2"
+        data-models-toolbar=""
+      >
+        <div className="flex min-h-8.5 items-center">
+          {status ? (
+            <ModelSourceTabs
+              active={status.mode}
+              activeSummary={
+                resolvedSubscription?.activeRuntimeReady
+                  ? activeSourceLabel(status, t)
+                  : undefined
+              }
+              keysLabel={t(m.tabApiKeys)}
+              onChange={changeTab}
+              showKeysTab
+              showVoiceTab={localSpeechEnabled}
+              value={shownTab}
+              voiceLabel={t(voiceSettingsMessages.modelsTabVoice)}
+              voiceStatus={voiceStatus}
+            />
+          ) : showTabsSkeleton ? (
+            <div aria-hidden className="flex" data-model-source-tabs-loading="">
+              <div className="inline-flex h-8 items-center gap-0.5 rounded-lg bg-muted p-0.5">
+                <Skeleton className="h-7 w-[88px] rounded-md" />
+                <Skeleton className="h-7 w-[58px] rounded-md opacity-50" />
               </div>
-            )}
-          </div>
+            </div>
+          ) : (
+            <ModelSourceTabs
+              keysLabel={t(m.tabApiKeys)}
+              onChange={changeTab}
+              showKeysTab
+              showSourceTabs={false}
+              value={shownTab === "keys" ? "keys" : "local"}
+            />
+          )}
         </div>
-      ) : null}
-      {source.isError && !switcher.failure && !offline ? (
+      </div>
+      {shownTab !== "keys" &&
+      source.isError &&
+      !switcher.failure &&
+      !offline ? (
         <div className="mt-4">
           <FormFeedback tone="danger">
             <span className="flex flex-wrap items-center gap-2">
@@ -965,19 +1024,19 @@ function ComputerModels({
           </FormFeedback>
         </div>
       ) : null}
-      {switcher.failure ? (
+      {shownTab !== "keys" && switcher.failure ? (
         <div className="mt-4">
           <FormFeedback tone="danger">{switcher.failure}</FormFeedback>
         </div>
       ) : null}
-      {refreshError ? (
+      {shownTab !== "keys" && refreshError ? (
         <div className="mt-4">
           <FormFeedback tone="danger">
             {actionErrorCopy(refreshError, t)}
           </FormFeedback>
         </div>
       ) : null}
-      {switching ? (
+      {shownTab !== "keys" && switching ? (
         <p
           className="mt-4 flex items-center gap-2 text-sm text-muted-foreground"
           role="status"
@@ -986,8 +1045,12 @@ function ComputerModels({
           {t(m.switchingComputer, { computer: computerName })}
         </p>
       ) : null}
-      {feedback}
-      {status && shownTab === "voice" ? (
+      {shownTab !== "keys" ? feedback : null}
+      {shownTab === "keys" ? (
+        <div className="mt-5">
+          <ApiKeysSettings hideHeading />
+        </div>
+      ) : status && shownTab === "voice" ? (
         <div className="mt-5 space-y-6">
           <VoiceLocalModelsSection
             compact

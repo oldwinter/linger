@@ -273,6 +273,23 @@ export interface VoiceWindowBoundsResult {
   };
 }
 
+export type ArtifactFolderActionCode =
+  | "INVALID_REQUEST"
+  | "NOT_AVAILABLE"
+  | "NOT_FOUND"
+  | "DOWNLOAD_FAILED"
+  | "INVALID_ARCHIVE"
+  | "CANCELLED"
+  | "OPEN_FAILED";
+
+export type ArtifactFolderActionResult =
+  | { readonly ok: true; readonly path: string }
+  | {
+      readonly ok: false;
+      readonly code: ArtifactFolderActionCode;
+      readonly message?: string;
+    };
+
 export interface LingerDesktopApi {
   readonly version: string;
   readonly platform: "darwin" | "win32" | "linux";
@@ -464,6 +481,16 @@ export interface LingerDesktopApi {
   readonly localModelsStorage?: {
     openFolder(): Promise<LocalModelsStorageActionResult>;
     revealPath(targetPath: string): Promise<LocalModelsStorageActionResult>;
+  };
+  // Downloads (when not already cached) and reveals a published artifact_tree
+  // folder inside the OS file manager (Finder / Explorer / xdg-open). All cache
+  // paths are fixed inside the main process.
+  readonly artifactFolders?: {
+    openFolder(request: {
+      readonly publicationGroupId: string;
+      readonly rootPath: string;
+      readonly roomId?: string;
+    }): Promise<ArtifactFolderActionResult>;
   };
   // Silently prewarms the bundled Pi CLI once when the user opens a Pi-backed
   // Settings › Models tab for this computer. Older desktop apps lack it, so
@@ -670,6 +697,7 @@ export const IPC = {
   herdrCoreOpenWorktreeInApp: "herdr-core.open-worktree-in-app",
   localModelsStorageOpenFolder: "local-models-storage.open-folder",
   localModelsStorageRevealPath: "local-models-storage.reveal-path",
+  artifactFoldersOpen: "artifact-folders.open",
   piRuntimePrewarm: "pi-runtime.prewarm",
   localAccountAvailable: "local-account.available",
   localAccountSignIn: "local-account.sign-in",
