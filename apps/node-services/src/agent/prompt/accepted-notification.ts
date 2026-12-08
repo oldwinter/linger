@@ -21,6 +21,8 @@ interface AcceptedNotification {
     author: string;
     mentioned: boolean;
     deliveryMode?: "queue" | "steer";
+    externalTrigger?: boolean;
+    externalNonOwner?: boolean;
     contextMessageIds?: readonly string[];
     resourceReferences?: readonly InboxResourceReference[];
     teamProtocol?: string;
