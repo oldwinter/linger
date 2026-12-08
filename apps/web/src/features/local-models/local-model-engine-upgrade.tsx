@@ -13,45 +13,14 @@ import {
   type AssignableLocalModelAgent,
   usedByAgentNames,
 } from "./local-model-agents";
-import { engineNameCopy } from "./local-model-engine";
 import { modelErrorCopy } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
 import type {
-  LocalModel,
   LocalModelEngineUpdate,
   LocalModelsView,
 } from "./local-models-queries";
 import { joinList, type ModelEntry } from "./local-models-rules";
-
-/** Returns whether the collapsed engine pill should display the subtle update dot. */
-export function hasVisibleEngineUpgrade(
-  model: LocalModel,
-  viewerIsOwner: boolean,
-  offline: boolean,
-): boolean {
-  if (!viewerIsOwner || offline) return false;
-  if (model.state !== "loaded" && model.state !== "idle") return false;
-  return Boolean(model.engine_update?.available);
-}
-
-/** Tooltip text for the collapsed engine pill when an engine update is available. */
-export function engineUpgradePillTooltip(
-  model: LocalModel,
-  t: Translate,
-): string | undefined {
-  const update = model.engine_update;
-  if (!update?.available) return undefined;
-  const installed =
-    update.installed_label ??
-    model.engine_label ??
-    engineNameCopy(model) ??
-    update.installed_version;
-  const target = update.target_version ?? update.target_label;
-  if (!installed) return undefined;
-  return target
-    ? t(m.engineUpgradeTooltip, { installed, target })
-    : t(m.engineUpgradeTooltipGeneric, { installed });
-}
+import { useSteadyModelDownload } from "./steady-download";
 
 /** Extracts busy Agent names from a 409 AGENT_HAS_ACTIVE_RUNS error detail list. */
 export function parseBusyAgentNames(
@@ -67,17 +36,6 @@ export function parseBusyAgentNames(
     }
   }
   return names;
-}
-
-/** Subtle dot rendered inside the collapsed model row's engine pill. */
-export function EngineUpgradeIndicatorDot() {
-  return (
-    <span
-      aria-hidden
-      className="size-1.5 shrink-0 rounded-full bg-app-info"
-      data-engine-upgrade-dot="true"
-    />
-  );
 }
 
 function blockedReasonCopy(
@@ -118,28 +76,23 @@ function upgradeActionLabel(
     : t(m.engineUpgradeActionGeneric);
 }
 
-function stagingProgressPercent(update: LocalModelEngineUpdate): number {
-  const progress = update.progress;
-  if (!progress || !progress.total_bytes) return 0;
-  return Math.max(
-    0,
-    Math.min(
-      100,
-      Math.round((progress.done_bytes / progress.total_bytes) * 100),
-    ),
-  );
-}
-
 function EngineUpgradeStagingView({
+  modelId,
   modelName,
   update,
 }: {
+  modelId: string;
   modelName: string;
   update: LocalModelEngineUpdate;
 }) {
   const t = useT();
-  const percent = stagingProgressPercent(update);
-  const progress = update.progress;
+  const { download: steadyProgress, steady } = useSteadyModelDownload(
+    modelId,
+    "downloading",
+    update.progress,
+  );
+  const progress = steadyProgress ?? update.progress;
+  const percent = steady?.percent ?? 0;
   const totalBytes = progress?.total_bytes ?? update.download_bytes ?? 0;
   const doneBytes = progress?.done_bytes ?? 0;
   const speedBps = progress?.bytes_per_second;
@@ -227,7 +180,13 @@ export function LocalModelEngineUpgradeSection({
   const canAct = view.viewer_is_owner && !offline && !disabled;
 
   if (state === "staging") {
-    return <EngineUpgradeStagingView modelName={model.name} update={update} />;
+    return (
+      <EngineUpgradeStagingView
+        modelId={model.id}
+        modelName={model.name}
+        update={update}
+      />
+    );
   }
 
   if (state === "waiting_for_idle") {

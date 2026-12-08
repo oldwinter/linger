@@ -287,7 +287,7 @@ describe("local-models chaos resilience (#593)", () => {
     );
 
     expect(
-      await screen.findByRole("heading", { name: "Models & Keys" }),
+      await screen.findByRole("heading", { name: "Models" }),
     ).toBeVisible();
   });
 });

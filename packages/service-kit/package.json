@@ -62,6 +62,11 @@
       "linger-production": "./dist/prompt-fence.js",
       "default": "./src/prompt-fence.ts"
     },
+    "./steady-download": {
+      "types": "./src/steady-download.ts",
+      "linger-production": "./dist/steady-download.js",
+      "default": "./src/steady-download.ts"
+    },
     "./windows-private": {
       "types": "./src/windows-private.ts",
       "linger-production": "./dist/windows-private.js",

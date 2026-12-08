@@ -973,6 +973,18 @@ function createSettingsRoute(): RouteObject {
     );
   }
 
+  function openServicesForKeysTab({
+    params,
+    request,
+  }: {
+    params: { tenantId?: string };
+    request: Request;
+  }): null {
+    if (new URL(request.url).searchParams.get("tab") !== "keys") return null;
+    const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
+    throw redirect(`/t/${tenantId}/settings/services`);
+  }
+
   return {
     children: [
       { index: true, loader: openGeneral },
@@ -986,9 +998,15 @@ function createSettingsRoute(): RouteObject {
         path: "computers/:computerId/can-do",
       },
       { lazy: lazySettingsRoute("computers"), path: "computers" },
-      { lazy: lazySettingsRoute("models"), path: "models" },
+      {
+        lazy: lazySettingsRoute("models"),
+        // Service API keys live on Services; a `?tab=keys` link lands there.
+        loader: openServicesForKeysTab,
+        path: "models",
+      },
       { lazy: lazySettingsRoute("phones"), path: "phones" },
       { lazy: lazySettingsRoute("voice"), path: "voice" },
+      { lazy: lazySettingsRoute("services"), path: "services" },
       { lazy: lazySettingsRoute("system"), path: "system" },
       // Retired Silicon Arena & Mesh route redirects to Arena & LoRA Forge.
       { loader: openModelArena, path: "local-arena" },
@@ -1001,7 +1019,7 @@ function createSettingsRoute(): RouteObject {
       { loader: openGeneral, path: "language" },
       { loader: openModels, path: "local-models" },
       { loader: openGeneral, path: "administration" },
-      // Security merged into General / Models & Keys; old links land on General.
+      // Security merged into General; old links land on General.
       { loader: openGeneral, path: "security" },
     ],
     ErrorBoundary: PanelRouteErrorSurface,

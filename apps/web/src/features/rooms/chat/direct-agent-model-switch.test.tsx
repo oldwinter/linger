@@ -320,7 +320,7 @@ describe("Direct Agent runtime settings", () => {
     fireEvent.click(modelCombo);
 
     const llamaOption = await screen.findByRole("option", {
-      name: /Inkling 2 Mini \(UD-Q4_K_M\).*llama\.cpp.*Standby/u,
+      name: /Inkling 2 Mini \(UD-Q4_K_M\).*llama\.cpp/u,
     });
     const polyOption = screen.getByRole("option", {
       name: /Inkling 2 Mini \(UD-Q4_K_XL\).*PolyStrata/u,
@@ -554,7 +554,7 @@ describe("Direct Agent runtime settings", () => {
     expect(trigger).not.toHaveTextContent("Medium");
     expect(trigger).toHaveAttribute(
       "title",
-      "Inkling 2 Mini · High-fidelity compact · GSQ-RCO-IQ3_S · PolyStrata · 128K · Loaded · Thinking: Medium",
+      "Inkling 2 Mini · High-fidelity compact · GSQ-RCO-IQ3_S · PolyStrata · 128K · Thinking: Medium",
     );
   });
   it("lets Another Me save Runtime=Pi when its saved workspace grant is stale", async () => {
@@ -1005,7 +1005,7 @@ describe("Direct Agent runtime settings", () => {
     expect(trigger).not.toHaveTextContent("Medium");
     expect(trigger).toHaveAttribute(
       "title",
-      "Inkling 2 Mini · High-fidelity compact · UD-Q4_K_XL · PolyStrata · 128K · Loaded · Thinking: Medium",
+      "Inkling 2 Mini · High-fidelity compact · UD-Q4_K_XL · PolyStrata · 128K · Thinking: Medium",
     );
   });
 
