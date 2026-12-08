@@ -239,7 +239,7 @@ func TestExternalGatewayHarnessInjectionIsolationAndSandboxXDG(t *testing.T) {
 				WorkingDirectory: t.TempDir(),
 				Environment:      map[string]string{"HOME": hostHome, "XDG_CONFIG_HOME": hostXDG},
 			},
-			false, hostHome, "", "", "", nil,
+			false, hostHome, "", "", "", "", "", nil,
 		)
 		wantDefault := filepath.Join(hostHome, ".config", "magpie")
 		wantXDG := filepath.Join(hostXDG, "magpie")
