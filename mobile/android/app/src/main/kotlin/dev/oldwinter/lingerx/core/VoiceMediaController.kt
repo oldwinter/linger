@@ -1,8 +1,16 @@
 package dev.oldwinter.lingerx.core
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 data class VoiceLiveState(
     val connected: Boolean = false,
@@ -10,10 +18,26 @@ data class VoiceLiveState(
     val speakerOn: Boolean = true,
     val captionsVisible: Boolean = true,
     val agentSpeaking: Boolean = true,
-    val previousUserUtterance: String = "Did the corebridge race tests pass? Are we clear to ship today?",
-    val activeAgentCaption: String = "Audio pipeline and race checks are green. Once the final go test is allowed, we can tag the build.",
-    val elapsedSeconds: Int = 138,
-)
+    val previousUserUtterance: String = DEFAULT_DEMO_CAPTION_TURNS[0].first,
+    val activeAgentCaption: String = DEFAULT_DEMO_CAPTION_TURNS[0].second,
+    val elapsedSeconds: Int = 0,
+    val isDemo: Boolean = false,
+    val demoCaptionStep: Int = 0,
+    val sessionId: String? = null,
+) {
+    companion object {
+        const val DEMO_CAPTION_COUNT: Int = 3
+
+        val DEFAULT_DEMO_CAPTION_TURNS: List<Pair<String, String>> = listOf(
+            "Did the corebridge race tests pass? Are we clear to ship today?" to
+                "Audio pipeline and race checks are green. Once the final go test is allowed, we can tag the build.",
+            "How is the arm64-v8a binary size looking after the NDK r27c bump?" to
+                "Stripped liblingercore.so holds at 8.3 MB with 16 KB page alignment verified on Pixel 9 Pro.",
+            "Keep watching Studio Mac while I review the Rooms inbox." to
+                "Copy that. Minimize anytime and I will keep the session warm while monitoring the keystore prompt.",
+        )
+    }
+}
 
 /**
  * Native WebRTC media seam for Phase 2 livekit-android integration.
@@ -31,34 +55,123 @@ interface VoiceMediaController {
 
 /**
  * Local in-memory implementation used when running demo mode or before livekit-android is linked.
+ * Owns a cancellable 1-second coroutine ticker so elapsedSeconds and demoCaptionStep progress
+ * smoothly and survive minimizing until disconnect() is called.
  */
-class PreviewVoiceMediaController : VoiceMediaController {
-    private val _state = MutableStateFlow(VoiceLiveState(connected = true))
+class PreviewVoiceMediaController(
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+) : VoiceMediaController {
+    private val _state = MutableStateFlow(VoiceLiveState(connected = false))
     override val state: StateFlow<VoiceLiveState> = _state.asStateFlow()
 
+    private var tickerJob: Job? = null
+    private var activeSessionKey: String? = null
+
     override fun connect(session: VoicePreparedSessionDto) {
-        _state.value = _state.value.copy(
-            connected = session.allowed,
-            agentSpeaking = session.allowed,
-        )
+        val key = "${session.sessionId.orEmpty()}:${session.roomId}"
+        if (activeSessionKey == key && _state.value.connected && tickerJob?.isActive == true) {
+            return
+        }
+
+        tickerJob?.cancel()
+        tickerJob = null
+
+        if (!session.allowed) {
+            activeSessionKey = null
+            _state.update {
+                it.copy(
+                    connected = false,
+                    agentSpeaking = false,
+                    isDemo = session.demo,
+                    sessionId = session.sessionId,
+                )
+            }
+            return
+        }
+
+        activeSessionKey = key
+        val initialCaptions = if (session.demo) {
+            VoiceLiveState.DEFAULT_DEMO_CAPTION_TURNS[0]
+        } else {
+            "" to ""
+        }
+        _state.update {
+            it.copy(
+                connected = true,
+                muted = false,
+                agentSpeaking = true,
+                elapsedSeconds = 0,
+                isDemo = session.demo,
+                demoCaptionStep = 0,
+                sessionId = session.sessionId,
+                previousUserUtterance = initialCaptions.first,
+                activeAgentCaption = initialCaptions.second,
+            )
+        }
+
+        tickerJob = scope.launch {
+            while (isActive) {
+                delay(1_000L)
+                _state.update { st ->
+                    if (!st.connected) {
+                        st
+                    } else {
+                        val nextElapsed = st.elapsedSeconds + 1
+                        val nextStep = if (st.isDemo && !st.muted) {
+                            (nextElapsed / 6) % VoiceLiveState.DEMO_CAPTION_COUNT
+                        } else {
+                            st.demoCaptionStep
+                        }
+                        val speaking = if (st.muted) false else (nextElapsed % 7) !in 5..6
+                        val captions = if (st.isDemo) {
+                            VoiceLiveState.DEFAULT_DEMO_CAPTION_TURNS[nextStep]
+                        } else {
+                            st.previousUserUtterance to st.activeAgentCaption
+                        }
+                        st.copy(
+                            elapsedSeconds = nextElapsed,
+                            demoCaptionStep = nextStep,
+                            agentSpeaking = speaking,
+                            previousUserUtterance = captions.first,
+                            activeAgentCaption = captions.second,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     override fun setMuted(muted: Boolean) {
-        _state.value = _state.value.copy(
-            muted = muted,
-            agentSpeaking = !muted && _state.value.agentSpeaking,
-        )
+        _state.update { st ->
+            st.copy(
+                muted = muted,
+                agentSpeaking = if (muted) false else st.connected,
+            )
+        }
     }
 
     override fun setSpeakerOn(enabled: Boolean) {
-        _state.value = _state.value.copy(speakerOn = enabled)
+        _state.update { it.copy(speakerOn = enabled) }
     }
 
     override fun setCaptionsVisible(visible: Boolean) {
-        _state.value = _state.value.copy(captionsVisible = visible)
+        _state.update { it.copy(captionsVisible = visible) }
     }
 
     override fun disconnect() {
-        _state.value = _state.value.copy(connected = false, agentSpeaking = false)
+        tickerJob?.cancel()
+        tickerJob = null
+        activeSessionKey = null
+        _state.update {
+            it.copy(
+                connected = false,
+                muted = false,
+                agentSpeaking = false,
+                elapsedSeconds = 0,
+                demoCaptionStep = 0,
+                isDemo = false,
+                sessionId = null,
+            )
+        }
     }
 }

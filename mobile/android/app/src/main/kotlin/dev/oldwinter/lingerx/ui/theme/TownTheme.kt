@@ -13,8 +13,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
@@ -375,10 +380,31 @@ data class TownTypography(
 /** Returns a copy of this TextStyle with tabular numerals enabled for timestamps and counts. */
 fun TextStyle.tabular(): TextStyle = copy(fontFeatureSettings = "tnum")
 
+/**
+ * Tactile feedback wrapper governed by the user's haptics preference.
+ * Quietly no-ops when disabled so callers can trigger feedback unconditionally.
+ */
+@Stable
+class TownHaptics(
+    private val enabled: Boolean,
+    private val platform: HapticFeedback,
+) {
+    fun tick() {
+        if (!enabled) return
+        platform.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    }
+
+    fun confirm() {
+        if (!enabled) return
+        platform.performHapticFeedback(HapticFeedbackType.LongPress)
+    }
+}
+
 val LocalTownColors = staticCompositionLocalOf { TownLightColors }
 val LocalTownShapes = staticCompositionLocalOf { TownShapes() }
 val LocalTownTypography = staticCompositionLocalOf { TownTypography() }
 val LocalTownSpacing = staticCompositionLocalOf { TownSpacing() }
+val LocalTownHaptics = staticCompositionLocalOf<TownHaptics?> { null }
 
 object TownTheme {
     val colors: TownColors
@@ -400,17 +426,27 @@ object TownTheme {
         @Composable
         @ReadOnlyComposable
         get() = LocalTownSpacing.current
+
+    val haptics: TownHaptics?
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalTownHaptics.current
 }
 
 @Composable
 fun TownTheme(
     darkTheme: Boolean,
+    hapticsEnabled: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val colors = if (darkTheme) TownDarkColors else TownLightColors
     val shapes = TownShapes()
     val typography = TownTypography()
     val spacing = TownSpacing()
+    val platformHaptics = LocalHapticFeedback.current
+    val haptics = remember(hapticsEnabled, platformHaptics) {
+        TownHaptics(enabled = hapticsEnabled, platform = platformHaptics)
+    }
 
     // Override Material 3 defaults strictly to neutral Town ink-on-paper;
     // surfaceTint = Color.Transparent kills purple/blue tonal elevation wash.
@@ -489,6 +525,7 @@ fun TownTheme(
         LocalTownShapes provides shapes,
         LocalTownTypography provides typography,
         LocalTownSpacing provides spacing,
+        LocalTownHaptics provides haptics,
         LocalRippleConfiguration provides quietRipple,
     ) {
         MaterialTheme(

@@ -383,10 +383,148 @@ data class LiveScopeDto(
 )
 
 @Serializable
+data class WorkItemDto(
+    val id: String = "",
+    val title: String = "",
+    val status: String = "open", // "open" | "in_progress" | "done"
+    @SerialName("assignee_id") val assigneeId: String? = null,
+    @SerialName("assignee_name") val assigneeName: String? = null,
+    @SerialName("room_id") val roomId: String? = null,
+    @SerialName("updated_at") val updatedAt: String = "",
+    val category: String = "task", // "task" | "routine" | "note"
+) {
+    val isDone: Boolean get() = status == "done"
+}
+
+@Serializable
+data class LibraryDocDto(
+    val id: String = "",
+    val title: String = "",
+    val kind: String = "doc",
+    @SerialName("updated_at") val updatedAt: String = "",
+    val summary: String = "",
+)
+
+@Serializable
+data class RemoteWorkItemAssignmentDto(
+    val actor: ActorRefDto = ActorRefDto(),
+)
+
+@Serializable
+data class RemoteWorkItemDto(
+    val id: String = "",
+    val kind: String = "task",
+    val title: String = "",
+    val state: String = "open",
+    @SerialName("origin_room_id") val originRoomId: String? = null,
+    @SerialName("work_room_id") val workRoomId: String? = null,
+    val assignees: List<RemoteWorkItemAssignmentDto> = emptyList(),
+    @SerialName("updated_at") val updatedAt: String = "",
+) {
+    fun toUiModel(): WorkItemDto {
+        val assignee = assignees.firstOrNull()?.actor
+        val normalizedStatus = when (state.lowercase()) {
+            "done", "completed", "closed", "resolved" -> "done"
+            "in_progress", "running", "active", "working" -> "in_progress"
+            else -> "open"
+        }
+        return WorkItemDto(
+            id = id,
+            title = title,
+            status = normalizedStatus,
+            assigneeId = assignee?.id?.takeIf { it.isNotBlank() },
+            assigneeName = assignee?.displayName?.takeIf { it.isNotBlank() },
+            roomId = workRoomId?.takeIf { it.isNotBlank() } ?: originRoomId?.takeIf { it.isNotBlank() },
+            updatedAt = updatedAt,
+            category = "task",
+        )
+    }
+}
+
+@Serializable
+data class RemoteRoutineDto(
+    val id: String = "",
+    @SerialName("room_id") val roomId: String = "",
+    val name: String = "",
+    val instruction: String = "",
+    val enabled: Boolean = true,
+    @SerialName("mention_actor_id") val mentionActorId: String? = null,
+    @SerialName("updated_at") val updatedAt: String = "",
+) {
+    fun toUiModel(actorNamesById: Map<String, String> = emptyMap()): WorkItemDto = WorkItemDto(
+        id = id,
+        title = name.ifBlank { instruction },
+        status = if (enabled) "in_progress" else "done",
+        assigneeId = mentionActorId?.takeIf { it.isNotBlank() },
+        assigneeName = mentionActorId?.let { actorNamesById[it] },
+        roomId = roomId.takeIf { it.isNotBlank() },
+        updatedAt = updatedAt,
+        category = "routine",
+    )
+}
+
+@Serializable
+data class RemotePocketNoteDto(
+    val date: String = "",
+    val text: String = "",
+    @SerialName("updated_at") val updatedAt: String = "",
+) {
+    fun toUiModel(index: Int): WorkItemDto = WorkItemDto(
+        id = "pocket_${date.ifBlank { index.toString() }}_$index",
+        title = text.trim(),
+        status = "open",
+        assigneeId = null,
+        assigneeName = null,
+        roomId = null,
+        updatedAt = updatedAt.ifBlank { date },
+        category = "note",
+    )
+}
+
+@Serializable
+data class WorkScopeDto(
+    @SerialName("work_items") val workItems: List<RemoteWorkItemDto> = emptyList(),
+    val routines: List<RemoteRoutineDto> = emptyList(),
+    @SerialName("pocket_notes") val pocketNotes: List<RemotePocketNoteDto> = emptyList(),
+) {
+    val isEmpty: Boolean
+        get() = workItems.isEmpty() && routines.isEmpty() && pocketNotes.isEmpty()
+
+    fun toUiWorkItems(actorNamesById: Map<String, String> = emptyMap()): List<WorkItemDto> = buildList {
+        workItems.forEach { add(it.toUiModel()) }
+        routines.forEach { add(it.toUiModel(actorNamesById)) }
+        pocketNotes.forEachIndexed { idx, note ->
+            if (note.text.isNotBlank()) {
+                add(note.toUiModel(idx))
+            }
+        }
+    }
+}
+
+@Serializable
+data class RemoteDocumentDto(
+    val id: String = "",
+    val title: String = "",
+    val format: String = "",
+    @SerialName("representation_format") val representationFormat: String = "",
+    val status: String = "",
+    @SerialName("updated_at") val updatedAt: String = "",
+) {
+    fun toLibraryDocDto(): LibraryDocDto = LibraryDocDto(
+        id = id,
+        title = title,
+        kind = format.ifBlank { representationFormat }.ifBlank { "doc" },
+        updatedAt = updatedAt,
+        summary = status.ifBlank { "Workspace document" },
+    )
+}
+
+@Serializable
 data class LibraryScopeDto(
     val agents: List<TenantAgentDto> = emptyList(),
     val actors: List<ActorDto> = emptyList(),
     @SerialName("actor_avatars") val actorAvatars: Map<String, ResolvedAvatarDto> = emptyMap(),
+    val documents: List<RemoteDocumentDto> = emptyList(),
 )
 
 @Serializable

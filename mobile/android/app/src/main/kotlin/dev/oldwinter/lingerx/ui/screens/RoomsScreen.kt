@@ -5,50 +5,56 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -64,12 +70,18 @@ import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
+import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
+import dev.oldwinter.lingerx.ui.components.TownTabItem
+import dev.oldwinter.lingerx.ui.components.TownTextField
+import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 
-private enum class RoomsFilter(@StringRes val labelRes: Int) {
+private enum class RoomsFilter(@param:StringRes val labelRes: Int) {
     ALL(R.string.rooms_filter_all),
     UNREAD(R.string.rooms_filter_unread),
     WORKING(R.string.rooms_filter_working),
@@ -79,36 +91,46 @@ private enum class RoomsFilter(@StringRes val labelRes: Int) {
 
 /**
  * Locked Hybrid v2 Rooms screen (Arm A + Arm B):
- * Full-bleed warm-paper LazyColumn with 0.5dp text-edge inset hairlines, inline expandable
- * search, underline text-only filter tabs, single quiet catch-up whisper row, real .webp
- * animal avatars, native SwipeToDismissBox pin/read actions, and a floating ambient
- * pending-approval whisper bar right above the bottom tab bar.
+ * Full-bleed warm-paper LazyColumn with PullToRefreshBox, 0.5dp text-edge inset hairlines,
+ * tappable host status chip, auto-focused expandable search, TownUnderlineTabs, quiet catch-up
+ * row with undoable Mark All Read, real .webp animal avatars, haptic SwipeToDismissBox pin/unread
+ * actions with undo toast, TownModalSheet room creation, and a floating ambient pending-approval bar.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RoomsScreen(
     hostName: String,
     online: Boolean,
+    isDemo: Boolean,
+    isRefreshing: Boolean,
     scope: RoomsScopeDto,
+    onRefresh: () -> Unit,
     onOpenRoom: (String) -> Unit,
     onTogglePin: (roomId: String, pinned: Boolean) -> Unit,
-    onMarkRead: (String) -> Unit,
+    onToggleUnread: (roomId: String) -> Unit,
+    onRestoreUnread: (roomId: String, previousUnread: Long) -> Unit,
     onMarkAllRead: () -> Unit,
+    onRestoreAllUnread: (Map<String, Long>) -> Unit,
     onCreateRoom: (name: String, description: String) -> Unit,
     onOpenLiveApprovals: () -> Unit,
     onOpenHostConnect: () -> Unit,
+    onShowToast: (message: String, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val focusManager = LocalFocusManager.current
     var filter by remember { mutableStateOf(RoomsFilter.ALL) }
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
-    var showCreateDialog by remember { mutableStateOf(false) }
+    var showCreateSheet by remember { mutableStateOf(false) }
 
     val pendingRoomIds = remember(scope.pendingDecisions) {
         scope.pendingDecisions.map { it.roomId }.toSet()
     }
     val unreadCount = remember(scope.rooms) { scope.rooms.count { it.unreadMessageCount > 0L } }
 
+    // Preserve server/recency order within pinned & unpinned; never reorder on read/unread toggle.
     val visibleRooms = remember(scope.rooms, scope.workingRoomIds, pendingRoomIds, filter, searchQuery) {
         val q = searchQuery.trim().lowercase()
         scope.rooms
@@ -126,13 +148,38 @@ fun RoomsScreen(
                     rm.name.lowercase().contains(q) ||
                     (rm.latestMessage?.rawMessage?.lowercase()?.contains(q) == true)
             }
-            .sortedWith(
-                compareByDescending<RoomListItemDto> { it.isPinned }
-                    .thenByDescending { it.unreadMessageCount > 0L },
-            )
+            .sortedWith(compareByDescending<RoomListItemDto> { it.isPinned })
     }
 
     val topPending = scope.pendingDecisions.firstOrNull()
+    val hostChipLabel = if (isDemo) {
+        stringResource(R.string.rooms_host_demo)
+    } else {
+        hostName.ifBlank { stringResource(R.string.status_offline) }
+    }
+    val hostDotColor = when {
+        isDemo -> colors.inkSubtle
+        online -> colors.successDot
+        else -> colors.dangerDot
+    }
+
+    val justNowLabel = stringResource(R.string.common_just_now)
+    val undoLabel = stringResource(R.string.common_undo)
+    val markedAllReadMsg = stringResource(R.string.rooms_marked_all_read_toast)
+    val markedReadMsg = stringResource(R.string.rooms_marked_read_toast)
+    val markedUnreadMsg = stringResource(R.string.rooms_marked_unread_toast)
+    val pinnedMsg = stringResource(R.string.rooms_pinned_toast)
+    val unpinnedMsg = stringResource(R.string.rooms_unpinned_toast)
+
+    val filterTabs = RoomsFilter.entries.map { tab ->
+        TownTabItem(
+            key = tab.name,
+            label = stringResource(tab.labelRes),
+            count = if (tab == RoomsFilter.UNREAD && unreadCount > 0) unreadCount else null,
+        )
+    }
+
+    val pullRefreshState = rememberPullToRefreshState()
 
     Box(
         modifier = modifier
@@ -144,36 +191,68 @@ fun RoomsScreen(
                 .fillMaxSize()
                 .statusBarsPadding(),
         ) {
-            // Airy root header: title + quiet online dot + search & compose icons
+            // Airy root header: title + clearly tappable host status chip + search & compose actions
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 4.dp),
+                    .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onOpenHostConnect,
-                        ),
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
                         text = stringResource(R.string.rooms_title),
                         style = TownTheme.typography.rootHeader,
                         color = colors.ink,
+                        maxLines = 1,
                     )
-                    if (hostName.isNotBlank()) {
-                        Box(
+
+                    // Quiet tappable host status chip inside a 44dp touch box
+                    Box(
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .heightIn(min = TownTheme.spacing.touchTarget)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(role = Role.Button) {
+                                haptics?.tick()
+                                onOpenHostConnect()
+                            },
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Row(
                             modifier = Modifier
-                                .size(6.5.dp)
-                                .clip(CircleShape)
-                                .background(if (online) colors.successDot else colors.inkSubtle),
-                        )
+                                .defaultMinSize(minHeight = 32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.muted)
+                                .border(0.5.dp, colors.borderHairline, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(hostDotColor),
+                            )
+                            Text(
+                                text = hostChipLabel,
+                                style = TownTheme.typography.badge.tabular(),
+                                color = colors.inkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            TownIcon(
+                                resId = R.drawable.ic_town_chevron_right,
+                                contentDescription = null,
+                                size = 11.dp,
+                                tint = colors.inkSubtle,
+                            )
+                        }
                     }
                 }
 
@@ -181,27 +260,40 @@ fun RoomsScreen(
                     iconRes = if (searchOpen) R.drawable.ic_town_close else R.drawable.ic_town_search,
                     contentDescription = stringResource(R.string.rooms_search_a11y),
                     onClick = {
+                        haptics?.tick()
                         searchOpen = !searchOpen
-                        if (!searchOpen) searchQuery = ""
+                        if (!searchOpen) {
+                            searchQuery = ""
+                            focusManager.clearFocus()
+                        }
                     },
                 )
                 TownCompactIconButton(
                     iconRes = R.drawable.ic_town_compose,
                     contentDescription = stringResource(R.string.rooms_compose_a11y),
-                    onClick = { showCreateDialog = true },
+                    onClick = {
+                        haptics?.tick()
+                        showCreateSheet = true
+                    },
                 )
             }
 
-            // Inline expandable search field (not permanently glued above the list)
+            // Inline expandable search field with auto-focus and trailing clear action
             AnimatedVisibility(visible = searchOpen) {
+                val searchFocusRequester = remember { FocusRequester() }
+                LaunchedEffect(Unit) {
+                    runCatching { searchFocusRequester.requestFocus() }
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 6.dp)
-                        .height(38.dp)
+                        .height(40.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(colors.muted)
-                        .padding(horizontal = 12.dp),
+                        .border(0.75.dp, colors.borderHairline, RoundedCornerShape(10.dp))
+                        .padding(start = 12.dp, end = if (searchQuery.isNotEmpty()) 4.dp else 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -211,12 +303,14 @@ fun RoomsScreen(
                         size = 16.dp,
                         tint = colors.inkMuted,
                     )
-                    Box(modifier = Modifier.weight(1f)) {
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                         if (searchQuery.isEmpty()) {
                             Text(
-                                text = stringResource(R.string.rooms_search_a11y),
+                                text = stringResource(R.string.rooms_search_placeholder),
                                 style = TownTheme.typography.meta,
                                 color = colors.inkSubtle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         BasicTextField(
@@ -225,136 +319,212 @@ fun RoomsScreen(
                             singleLine = true,
                             textStyle = TownTheme.typography.body.copy(color = colors.ink, fontSize = 14.sp),
                             cursorBrush = SolidColor(colors.ink),
-                            modifier = Modifier.fillMaxWidth(),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(searchFocusRequester),
                         )
                     }
-                }
-            }
-
-            // Underline text-only filter tabs (matches Web underline-tabs.tsx)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(18.dp),
-            ) {
-                RoomsFilter.entries.forEach { tab ->
-                    val selected = tab == filter
-                    val suffix = if (tab == RoomsFilter.UNREAD && unreadCount > 0) " $unreadCount" else ""
-                    Column(
-                        modifier = Modifier
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                role = Role.Tab,
-                                onClick = { filter = tab },
-                            )
-                            .padding(top = 6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text(
-                            text = stringResource(tab.labelRes) + suffix,
-                            style = TownTheme.typography.button.tabular().copy(
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                fontSize = 13.5.sp,
-                            ),
-                            color = if (selected) colors.ink else colors.inkMuted,
-                            maxLines = 1,
-                        )
-                        Spacer(Modifier.height(7.dp))
+                    if (searchQuery.isNotEmpty()) {
                         Box(
                             modifier = Modifier
-                                .width(22.dp)
-                                .height(2.dp)
+                                .size(34.dp)
                                 .clip(CircleShape)
-                                .background(if (selected) colors.ink else Color.Transparent),
-                        )
+                                .clickable(role = Role.Button) {
+                                    haptics?.tick()
+                                    searchQuery = ""
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            TownIcon(
+                                resId = R.drawable.ic_town_close,
+                                contentDescription = stringResource(R.string.common_clear),
+                                size = 15.dp,
+                                tint = colors.inkMuted,
+                            )
+                        }
                     }
                 }
             }
-            TownHairline(color = colors.borderHairline)
 
-            // Quiet single-line catch-up whisper (zero duplicated left/right label)
+            // Shared underline filter tabs (ALL / UNREAD / WORKING / DIRECT / GROUPS)
+            TownUnderlineTabs(
+                tabs = filterTabs,
+                selectedKey = filter.name,
+                onSelect = { key ->
+                    filter = RoomsFilter.entries.firstOrNull { it.name == key } ?: RoomsFilter.ALL
+                },
+            )
+
+            // Quiet single-line catch-up whisper row with explicit 44dp Mark All Read + Undo toast
             if (unreadCount > 0 && filter == RoomsFilter.ALL && searchQuery.isBlank()) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(role = Role.Button) { filter = RoomsFilter.UNREAD }
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    TownIcon(
-                        resId = R.drawable.ic_town_sparkles,
-                        contentDescription = null,
-                        size = 15.dp,
-                        tint = colors.inkMuted,
-                    )
-                    Text(
-                        text = "$unreadCount · ${stringResource(R.string.rooms_filter_unread)}",
-                        style = TownTheme.typography.meta.tabular(),
-                        color = colors.inkSecondary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = stringResource(R.string.rooms_catch_up_action),
-                        style = TownTheme.typography.badge,
-                        color = colors.inkMuted,
-                        modifier = Modifier.clickable(role = Role.Button, onClick = onMarkAllRead),
-                    )
-                    TownIcon(
-                        resId = R.drawable.ic_town_chevron_right,
-                        contentDescription = null,
-                        size = 14.dp,
-                        tint = colors.inkSubtle,
-                    )
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = TownTheme.spacing.touchTarget)
+                            .clickable(role = Role.Button) {
+                                haptics?.tick()
+                                filter = RoomsFilter.UNREAD
+                            }
+                            .padding(start = 16.dp, end = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TownIcon(
+                            resId = R.drawable.ic_town_sparkles,
+                            contentDescription = null,
+                            size = 15.dp,
+                            tint = colors.inkMuted,
+                        )
+                        Text(
+                            text = stringResource(R.string.rooms_catch_up_title, unreadCount),
+                            style = TownTheme.typography.meta.tabular(),
+                            color = colors.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        TownIcon(
+                            resId = R.drawable.ic_town_chevron_right,
+                            contentDescription = null,
+                            size = 13.dp,
+                            tint = colors.inkSubtle,
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .height(TownTheme.spacing.touchTarget)
+                            .clickable(role = Role.Button) {
+                                val prevCounts = scope.rooms
+                                    .filter { it.unreadMessageCount > 0L }
+                                    .associate { it.id to it.unreadMessageCount }
+                                onMarkAllRead()
+                                haptics?.confirm()
+                                onShowToast(markedAllReadMsg, undoLabel) {
+                                    onRestoreAllUnread(prevCounts)
+                                }
+                            }
+                            .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.rooms_mark_all_read),
+                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
+                            color = colors.inkSecondary,
+                            maxLines = 1,
+                        )
+                    }
                 }
                 TownHairline(color = colors.dividerInset)
             }
 
-            if (visibleRooms.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(32.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = stringResource(R.string.rooms_empty),
-                        style = TownTheme.typography.meta,
-                        color = colors.inkMuted,
+            PullToRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = onRefresh,
+                state = pullRefreshState,
+                indicator = {
+                    PullToRefreshDefaults.Indicator(
+                        state = pullRefreshState,
+                        isRefreshing = isRefreshing,
+                        containerColor = colors.surface,
+                        color = colors.ink,
+                        modifier = Modifier.align(Alignment.TopCenter),
                     )
-                }
-            } else {
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = if (topPending != null) 74.dp else 16.dp),
                 ) {
-                    itemsIndexed(
-                        items = visibleRooms,
-                        key = { _, item -> item.id },
-                    ) { index, room ->
-                        val isWorking = scope.workingRoomIds[room.id] == true
-                        val hasPending = pendingRoomIds.contains(room.id)
-                        val presence = when {
-                            hasPending -> AvatarPresence.WARNING
-                            isWorking -> AvatarPresence.WORKING
-                            else -> AvatarPresence.NONE
+                    if (visibleRooms.isEmpty()) {
+                        item(key = "rooms_empty_state") {
+                            Box(
+                                modifier = Modifier
+                                    .fillParentMaxSize()
+                                    .padding(32.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (searchQuery.isNotBlank()) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.rooms_search_empty),
+                                            style = TownTheme.typography.meta,
+                                            color = colors.inkMuted,
+                                            textAlign = TextAlign.Center,
+                                        )
+                                        TownSecondaryButton(
+                                            label = stringResource(R.string.rooms_search_clear),
+                                            onClick = { searchQuery = "" },
+                                        )
+                                    }
+                                } else {
+                                    Text(
+                                        text = stringResource(R.string.rooms_empty),
+                                        style = TownTheme.typography.meta,
+                                        color = colors.inkMuted,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            }
                         }
+                    } else {
+                        itemsIndexed(
+                            items = visibleRooms,
+                            key = { _, item -> item.id },
+                        ) { index, room ->
+                            val isWorking = scope.workingRoomIds[room.id] == true
+                            val hasPending = pendingRoomIds.contains(room.id)
+                            val presence = when {
+                                hasPending -> AvatarPresence.WARNING
+                                isWorking -> AvatarPresence.WORKING
+                                else -> AvatarPresence.NONE
+                            }
 
-                        SwipeableRoomRow(
-                            room = room,
-                            actorAvatars = scope.actorAvatars,
-                            presence = presence,
-                            isWorking = isWorking,
-                            onClick = { onOpenRoom(room.id) },
-                            onTogglePin = { onTogglePin(room.id, !room.isPinned) },
-                            onMarkRead = { onMarkRead(room.id) },
-                        )
+                            Column(modifier = Modifier.animateItem()) {
+                                SwipeableRoomRow(
+                                    room = room,
+                                    actorAvatars = scope.actorAvatars,
+                                    presence = presence,
+                                    isWorking = isWorking,
+                                    justNowLabel = justNowLabel,
+                                    onClick = { onOpenRoom(room.id) },
+                                    onTogglePin = { latestRoom ->
+                                        val nextPinned = !latestRoom.isPinned
+                                        onTogglePin(latestRoom.id, nextPinned)
+                                        onShowToast(
+                                            if (nextPinned) pinnedMsg else unpinnedMsg,
+                                            null,
+                                            null,
+                                        )
+                                    },
+                                    onToggleUnread = { latestRoom ->
+                                        val prevUnread = latestRoom.unreadMessageCount
+                                        onToggleUnread(latestRoom.id)
+                                        if (prevUnread > 0L) {
+                                            onShowToast(markedReadMsg, undoLabel) {
+                                                onRestoreUnread(latestRoom.id, prevUnread)
+                                            }
+                                        } else {
+                                            onShowToast(markedUnreadMsg, null, null)
+                                        }
+                                    },
+                                )
 
-                        if (index < visibleRooms.lastIndex) {
-                            TownHairline(startInset = TownTheme.spacing.roomDividerInset)
+                                if (index < visibleRooms.lastIndex) {
+                                    TownHairline(startInset = TownTheme.spacing.roomDividerInset)
+                                }
+                            }
                         }
                     }
                 }
@@ -367,7 +537,10 @@ fun RoomsScreen(
                 decision = topPending,
                 pendingCount = scope.pendingDecisions.size,
                 actorAvatars = scope.actorAvatars,
-                onClick = onOpenLiveApprovals,
+                onClick = {
+                    haptics?.tick()
+                    onOpenLiveApprovals()
+                },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -375,11 +548,11 @@ fun RoomsScreen(
         }
     }
 
-    if (showCreateDialog) {
-        CreateRoomDialog(
-            onDismiss = { showCreateDialog = false },
+    if (showCreateSheet) {
+        CreateRoomSheet(
+            onDismiss = { showCreateSheet = false },
             onConfirm = { name, desc ->
-                showCreateDialog = false
+                showCreateSheet = false
                 onCreateRoom(name, desc)
             },
         )
@@ -392,20 +565,28 @@ private fun SwipeableRoomRow(
     actorAvatars: Map<String, ResolvedAvatarDto>,
     presence: AvatarPresence,
     isWorking: Boolean,
+    justNowLabel: String,
     onClick: () -> Unit,
-    onTogglePin: () -> Unit,
-    onMarkRead: () -> Unit,
+    onTogglePin: (RoomListItemDto) -> Unit,
+    onToggleUnread: (RoomListItemDto) -> Unit,
 ) {
     val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val currentRoom by rememberUpdatedState(room)
+    val currentOnTogglePin by rememberUpdatedState(onTogglePin)
+    val currentOnToggleUnread by rememberUpdatedState(onToggleUnread)
+
     val dismissState = rememberSwipeToDismissBoxState(
         confirmValueChange = { value ->
             when (value) {
                 SwipeToDismissBoxValue.StartToEnd -> {
-                    onTogglePin()
+                    haptics?.tick()
+                    currentOnTogglePin(currentRoom)
                     false
                 }
                 SwipeToDismissBoxValue.EndToStart -> {
-                    onMarkRead()
+                    haptics?.tick()
+                    currentOnToggleUnread(currentRoom)
                     false
                 }
                 SwipeToDismissBoxValue.Settled -> false
@@ -423,6 +604,7 @@ private fun SwipeableRoomRow(
                 SwipeToDismissBoxValue.EndToStart -> colors.swipeRead
                 SwipeToDismissBoxValue.Settled -> colors.muted
             }
+            val isUnread = room.unreadMessageCount > 0L
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -435,7 +617,11 @@ private fun SwipeableRoomRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     TownIcon(
-                        resId = if (isStart) R.drawable.ic_town_pin else R.drawable.ic_town_check,
+                        resId = when {
+                            isStart -> R.drawable.ic_town_pin
+                            isUnread -> R.drawable.ic_town_check
+                            else -> R.drawable.ic_town_rooms
+                        },
                         contentDescription = null,
                         size = 16.dp,
                         tint = Color.White,
@@ -444,7 +630,7 @@ private fun SwipeableRoomRow(
                         text = if (isStart) {
                             stringResource(if (room.isPinned) R.string.rooms_swipe_unpin else R.string.rooms_swipe_pin)
                         } else {
-                            stringResource(R.string.rooms_swipe_read)
+                            stringResource(if (isUnread) R.string.rooms_swipe_read else R.string.rooms_swipe_unread)
                         },
                         style = TownTheme.typography.badge,
                         color = Color.White,
@@ -458,6 +644,7 @@ private fun SwipeableRoomRow(
             actorAvatars = actorAvatars,
             presence = presence,
             isWorking = isWorking,
+            justNowLabel = justNowLabel,
             onClick = onClick,
         )
     }
@@ -469,6 +656,7 @@ private fun FlushRoomRow(
     actorAvatars: Map<String, ResolvedAvatarDto>,
     presence: AvatarPresence,
     isWorking: Boolean,
+    justNowLabel: String,
     onClick: () -> Unit,
 ) {
     val colors = TownTheme.colors
@@ -528,7 +716,10 @@ private fun FlushRoomRow(
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    text = formatCompactTimestamp(room.latestMessage?.createdAt ?: room.updatedAt),
+                    text = formatCompactTimestamp(
+                        raw = room.latestMessage?.createdAt ?: room.updatedAt,
+                        justNowLabel = justNowLabel,
+                    ),
                     style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
                     color = colors.inkSubtle,
                     maxLines = 1,
@@ -651,50 +842,60 @@ private fun AmbientApprovalWhisperBar(
 }
 
 @Composable
-private fun CreateRoomDialog(
+private fun CreateRoomSheet(
     onDismiss: () -> Unit,
     onConfirm: (name: String, description: String) -> Unit,
 ) {
     var name by remember { mutableStateOf("") }
     var description by remember { mutableStateOf("") }
 
-    AlertDialog(
+    TownModalSheet(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.rooms_compose_a11y), style = TownTheme.typography.cardTitle) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Room name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = description,
-                    onValueChange = { description = it },
-                    label = { Text("Topic (optional)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(name, description) },
-                enabled = name.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = TownTheme.colors.ink,
-                    contentColor = TownTheme.colors.onPrimary,
+        title = stringResource(R.string.rooms_create_title),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            TownTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = stringResource(R.string.rooms_create_name_hint),
+                placeholder = stringResource(R.string.rooms_create_name_hint),
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+            )
+            TownTextField(
+                value = description,
+                onValueChange = { description = it },
+                label = stringResource(R.string.rooms_create_topic_hint),
+                placeholder = stringResource(R.string.rooms_create_topic_hint),
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        if (name.isNotBlank()) {
+                            onConfirm(name.trim(), description.trim())
+                        }
+                    },
                 ),
+            )
+            Spacer(Modifier.height(2.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("Create")
+                TownSecondaryButton(
+                    label = stringResource(R.string.common_cancel),
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                )
+                TownPrimaryButton(
+                    label = stringResource(R.string.common_create),
+                    enabled = name.isNotBlank(),
+                    onClick = { onConfirm(name.trim(), description.trim()) },
+                    modifier = Modifier.weight(1f),
+                )
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        },
-    )
+        }
+    }
 }
 
 @Preview(showBackground = true, widthDp = 390, heightDp = 844)
@@ -705,14 +906,20 @@ private fun RoomsScreenPreview() {
         RoomsScreen(
             hostName = "Studio Mac",
             online = true,
+            isDemo = true,
+            isRefreshing = false,
             scope = seed.roomsScope,
+            onRefresh = {},
             onOpenRoom = {},
             onTogglePin = { _, _ -> },
-            onMarkRead = {},
+            onToggleUnread = {},
+            onRestoreUnread = { _, _ -> },
             onMarkAllRead = {},
+            onRestoreAllUnread = {},
             onCreateRoom = { _, _ -> },
             onOpenLiveApprovals = {},
             onOpenHostConnect = {},
+            onShowToast = { _, _, _ -> },
         )
     }
 }

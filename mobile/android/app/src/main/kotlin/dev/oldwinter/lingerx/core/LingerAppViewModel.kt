@@ -8,11 +8,14 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.oldwinter.lingerx.BuildConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -20,7 +23,11 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import java.io.File
+import java.time.Instant
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 enum class RootTab(val index: Int) {
     ROOMS(0),
@@ -41,6 +48,21 @@ sealed interface AppRoute {
     data class Voice(val roomId: String, val roomName: String, val agentId: String) : AppRoute
 }
 
+data class MinimizedVoiceCall(
+    val roomId: String,
+    val roomName: String,
+    val agentId: String,
+    val agentName: String,
+)
+
+data class TownToast(
+    val id: Long,
+    val message: String,
+    val actionLabel: String? = null,
+    val isError: Boolean = false,
+    val onAction: (() -> Unit)? = null,
+)
+
 data class LingerUiState(
     val route: AppRoute = AppRoute.Main(RootTab.ROOMS),
     val nativeCoreActive: Boolean = false,
@@ -53,6 +75,11 @@ data class LingerUiState(
     val libraryScope: LibraryScopeDto = LibraryScopeDto(),
     val settingsScope: SettingsScopeDto = SettingsScopeDto(),
     val activeVoiceSession: VoicePreparedSessionDto? = null,
+    val minimizedVoice: MinimizedVoiceCall? = null,
+    val toast: TownToast? = null,
+    val workItems: List<WorkItemDto> = emptyList(),
+    val libraryDocs: List<LibraryDocDto> = emptyList(),
+    val isRefreshing: Boolean = false,
     val bannerError: String? = null,
     val busy: Boolean = false,
 ) {
@@ -73,12 +100,84 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private val _uiState = MutableStateFlow(seedPreviewState(osDark = false))
     val uiState: StateFlow<LingerUiState> = _uiState.asStateFlow()
 
+    val voiceController: VoiceMediaController = PreviewVoiceMediaController(scope = viewModelScope)
+
     private var bootStarted = false
-    private var localMsgSeq = 10L
-    private val localMessages = mutableMapOf<String, List<MessageDto>>()
+    private var localMsgSeq = 20L
+    private var localWorkSeq = 20L
+    private var localVoiceSeq = 0L
+    private var toastSeq = 0L
+    private var toastDismissJob: Job? = null
+    private var refreshJob: Job? = null
+
+    private val localMessages = ConcurrentHashMap<String, List<MessageDto>>()
+    private val localDemoRooms = ConcurrentHashMap<String, RoomListItemDto>()
+    private val roomDetailsCache = ConcurrentHashMap<String, RoomDetailScopeDto>()
+    private val demoUnreadOverrides = ConcurrentHashMap<String, Long>()
+    private val previousWorkStatuses = ConcurrentHashMap<String, String>()
 
     init {
-        localMessages.putAll(defaultPreviewMessages())
+        seedLocalDemoCaches(_uiState.value)
+    }
+
+    private fun seedLocalDemoCaches(seed: LingerUiState) {
+        val msgsByRoom = defaultPreviewMessages()
+        localMessages.clear()
+        localMessages.putAll(msgsByRoom)
+        roomDetailsCache.clear()
+        val avatars = seed.roomsScope.actorAvatars
+        seed.roomsScope.rooms.forEach { room ->
+            roomDetailsCache[room.id] = RoomDetailScopeDto(
+                roomId = room.id,
+                room = room,
+                messages = msgsByRoom[room.id].orEmpty(),
+                actorAvatars = avatars,
+            )
+        }
+    }
+
+    private fun clearDemoRuntimeCaches() {
+        localDemoRooms.clear()
+        demoUnreadOverrides.clear()
+        roomDetailsCache.clear()
+    }
+
+    private fun isLocalDemoRoom(roomId: String): Boolean = localDemoRooms.containsKey(roomId)
+
+    private fun buildCachedOrFallbackDetail(
+        roomId: String,
+        state: LingerUiState,
+    ): RoomDetailScopeDto {
+        val summary = state.roomsScope.rooms.firstOrNull { it.id == roomId }
+            ?: localDemoRooms[roomId]
+        val mergedAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars
+        val cached = roomDetailsCache[roomId]
+        if (cached != null) {
+            return cached.copy(
+                room = summary ?: cached.room,
+                actorAvatars = mergedAvatars + cached.actorAvatars,
+            )
+        }
+        val localMsgs = if (!state.nativeCoreActive || state.core.demoMode || isLocalDemoRoom(roomId)) {
+            localMessages[roomId].orEmpty()
+        } else {
+            emptyList()
+        }
+        return RoomDetailScopeDto(
+            roomId = roomId,
+            room = summary,
+            messages = localMsgs,
+            actorAvatars = mergedAvatars,
+        )
+    }
+
+    private fun resolveAgentName(state: LingerUiState, roomId: String, agentId: String): String {
+        val room = state.roomsScope.rooms.firstOrNull { it.id == roomId }
+        return room?.directPeer?.takeIf { it.id == agentId || agentId.isBlank() }?.displayName
+            ?: room?.memberPreview?.firstOrNull { it.id == agentId }?.displayName
+            ?: state.libraryScope.agents.firstOrNull { it.actor.id == agentId }?.actor?.displayName
+            ?: room?.directPeer?.displayName
+            ?: "Scout"
     }
 
     fun ensureStarted(osIsDark: Boolean, startInDemo: Boolean = true) {
@@ -114,16 +213,25 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             )
             val result = CoreBridge.start(cfg, hostBridge)
             if (result.isSuccess) {
+                if (!startInDemo) {
+                    clearDemoRuntimeCaches()
+                }
                 _uiState.update { it.copy(nativeCoreActive = true, bannerError = null) }
-                refreshScopes(listOf("core", "discovered", "rooms", "live", "library", "settings"))
+                val initialScopes = buildList {
+                    addAll(listOf("core", "discovered", "rooms", "live", "work", "library", "settings"))
+                    if (startInDemo) {
+                        addAll(DEMO_ROOM_IDS.map { "room:$it" })
+                    }
+                }
+                refreshScopes(initialScopes)
             } else {
                 // Keep interactive offline demo preview active when native .so is absent.
-                _uiState.update {
-                    seedPreviewState(osDark = osIsDark).copy(
-                        nativeCoreActive = false,
-                        route = if (startInDemo) AppRoute.Main(RootTab.ROOMS) else AppRoute.Connect,
-                    )
-                }
+                val seed = seedPreviewState(osDark = osIsDark).copy(
+                    nativeCoreActive = false,
+                    route = if (startInDemo) AppRoute.Main(RootTab.ROOMS) else AppRoute.Connect,
+                )
+                seedLocalDemoCaches(seed)
+                _uiState.value = seed
             }
         }
     }
@@ -139,7 +247,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 val currentRoomId = (_uiState.value.route as? AppRoute.RoomChat)?.roomId
                 val scopes = buildList {
                     addAll(dirty)
-                    if (currentRoomId != null && dirty.any { it == "rooms" || it == "room:$currentRoomId" }) {
+                    if (
+                        currentRoomId != null &&
+                        !isLocalDemoRoom(currentRoomId) &&
+                        dirty.any { it == "rooms" || it == "room:$currentRoomId" }
+                    ) {
                         add("room:$currentRoomId")
                     }
                 }.distinct()
@@ -160,11 +272,29 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val resp = CoreBridge.snapshot(scopes = scopes)
         if (!resp.ok || resp.unchanged) return
 
+        val decodedRoomDetails = mutableMapOf<String, RoomDetailScopeDto>()
+        resp.data.forEach { (key, el) ->
+            if (key.startsWith("room:")) {
+                runCatching { CoreBridgeJson.decodeFromJsonElement<RoomDetailScopeDto>(el) }
+                    .onSuccess { detail ->
+                        val resolvedId = detail.roomId.ifBlank { key.removePrefix("room:") }
+                        if (resolvedId.isNotBlank() && !isLocalDemoRoom(resolvedId)) {
+                            val normalized = detail.copy(roomId = resolvedId)
+                            decodedRoomDetails[resolvedId] = normalized
+                            roomDetailsCache[resolvedId] = normalized
+                        }
+                    }
+            }
+        }
+
         _uiState.update { prev ->
             var next = prev.copy(lastRev = resp.rev)
             resp.data["core"]?.let { el ->
                 runCatching { CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(el) }
                     .onSuccess { core ->
+                        if (prev.core.demoMode && !core.demoMode) {
+                            clearDemoRuntimeCaches()
+                        }
                         next = next.copy(
                             core = core,
                             bannerError = core.transientError?.takeIf { it.isNotBlank() },
@@ -175,17 +305,78 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 runCatching { CoreBridgeJson.decodeFromJsonElement<List<DiscoveredHostDto>>(el) }
                     .onSuccess { list -> next = next.copy(discovered = list) }
             }
+            resp.data["library"]?.let { el ->
+                runCatching { CoreBridgeJson.decodeFromJsonElement<LibraryScopeDto>(el) }
+                    .onSuccess { scope ->
+                        next = next.copy(libraryScope = scope)
+                        if (scope.documents.isNotEmpty()) {
+                            next = next.copy(libraryDocs = scope.documents.map { it.toLibraryDocDto() })
+                        } else if (!next.core.demoMode) {
+                            next = next.copy(libraryDocs = emptyList())
+                        }
+                    }
+            }
             resp.data["rooms"]?.let { el ->
                 runCatching { CoreBridgeJson.decodeFromJsonElement<RoomsScopeDto>(el) }
-                    .onSuccess { scope -> next = next.copy(roomsScope = scope) }
+                    .onSuccess { scope ->
+                        val mergedRooms = if (next.core.demoMode) {
+                            val extras = localDemoRooms.values.filter { local ->
+                                scope.rooms.none { it.id == local.id }
+                            }
+                            (extras + scope.rooms).map { rm ->
+                                val overrideUnread = demoUnreadOverrides[rm.id]
+                                if (overrideUnread != null) {
+                                    rm.copy(
+                                        unreadMessageCount = overrideUnread,
+                                        readThroughRoomSeq = (rm.latestRoomSeq - overrideUnread).coerceAtLeast(0L),
+                                    )
+                                } else {
+                                    rm
+                                }
+                            }
+                        } else {
+                            scope.rooms
+                        }
+                        val mergedScope = scope.copy(
+                            rooms = mergedRooms,
+                            actorAvatars = next.libraryScope.actorAvatars + scope.actorAvatars,
+                        )
+                        val totalUnread = mergedRooms.sumOf { it.unreadMessageCount }
+                        next = next.copy(
+                            roomsScope = mergedScope,
+                            core = if (next.core.demoMode && demoUnreadOverrides.isNotEmpty()) {
+                                next.core.copy(unreadRoomTotal = totalUnread)
+                            } else {
+                                next.core
+                            },
+                        )
+                        mergedRooms.forEach { rm ->
+                            roomDetailsCache[rm.id]?.let { existing ->
+                                roomDetailsCache[rm.id] = existing.copy(
+                                    room = rm,
+                                    actorAvatars = mergedScope.actorAvatars + existing.actorAvatars,
+                                )
+                            }
+                        }
+                    }
             }
             resp.data["live"]?.let { el ->
                 runCatching { CoreBridgeJson.decodeFromJsonElement<LiveScopeDto>(el) }
                     .onSuccess { scope -> next = next.copy(liveScope = scope) }
             }
-            resp.data["library"]?.let { el ->
-                runCatching { CoreBridgeJson.decodeFromJsonElement<LibraryScopeDto>(el) }
-                    .onSuccess { scope -> next = next.copy(libraryScope = scope) }
+            resp.data["work"]?.let { el ->
+                runCatching { CoreBridgeJson.decodeFromJsonElement<WorkScopeDto>(el) }
+                    .onSuccess { scope ->
+                        val actorNames = buildMap {
+                            next.libraryScope.actors.forEach { put(it.id, it.displayName) }
+                            next.libraryScope.agents.forEach { put(it.actor.id, it.actor.displayName) }
+                        }
+                        if (!scope.isEmpty) {
+                            next = next.copy(workItems = scope.toUiWorkItems(actorNames))
+                        } else if (!next.core.demoMode) {
+                            next = next.copy(workItems = emptyList())
+                        }
+                    }
             }
             resp.data["settings"]?.let { el ->
                 runCatching { CoreBridgeJson.decodeFromJsonElement<SettingsScopeDto>(el) }
@@ -193,9 +384,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             val openRoomId = (next.route as? AppRoute.RoomChat)?.roomId
             if (openRoomId != null) {
-                resp.data["room:$openRoomId"]?.let { el ->
-                    runCatching { CoreBridgeJson.decodeFromJsonElement<RoomDetailScopeDto>(el) }
-                        .onSuccess { detail -> next = next.copy(activeRoomDetail = detail) }
+                decodedRoomDetails[openRoomId]?.let { detail ->
+                    val mergedAvatars = next.roomsScope.actorAvatars + detail.actorAvatars
+                    val updated = detail.copy(actorAvatars = mergedAvatars)
+                    roomDetailsCache[openRoomId] = updated
+                    next = next.copy(activeRoomDetail = updated)
                 }
             }
             next
@@ -215,18 +408,28 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openRoom(roomId: String) {
         val state = _uiState.value
-        val summary = state.roomsScope.rooms.firstOrNull { it.id == roomId }
-        if (!state.nativeCoreActive) {
-            val msgs = localMessages[roomId].orEmpty()
+        val activeVoiceRoute = state.route as? AppRoute.Voice
+        val preservedMinimized = if (activeVoiceRoute != null && state.activeVoiceSession != null) {
+            MinimizedVoiceCall(
+                roomId = activeVoiceRoute.roomId,
+                roomName = activeVoiceRoute.roomName,
+                agentId = activeVoiceRoute.agentId,
+                agentName = resolveAgentName(state, activeVoiceRoute.roomId, activeVoiceRoute.agentId),
+            )
+        } else {
+            state.minimizedVoice
+        }
+
+        val seededDetail = buildCachedOrFallbackDetail(roomId, state)
+        roomDetailsCache[roomId] = seededDetail
+        demoUnreadOverrides.remove(roomId)
+
+        if (!state.nativeCoreActive || isLocalDemoRoom(roomId)) {
             _uiState.update {
                 it.copy(
                     route = AppRoute.RoomChat(roomId),
-                    activeRoomDetail = RoomDetailScopeDto(
-                        roomId = roomId,
-                        room = summary,
-                        messages = msgs,
-                        actorAvatars = it.roomsScope.actorAvatars,
-                    ),
+                    activeRoomDetail = seededDetail,
+                    minimizedVoice = preservedMinimized,
                 )
             }
             markRoomRead(roomId)
@@ -236,12 +439,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update {
             it.copy(
                 route = AppRoute.RoomChat(roomId),
-                activeRoomDetail = RoomDetailScopeDto(
-                    roomId = roomId,
-                    room = summary,
-                    messages = emptyList(),
-                    actorAvatars = it.roomsScope.actorAvatars,
-                ),
+                activeRoomDetail = seededDetail,
+                minimizedVoice = preservedMinimized,
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -256,26 +455,44 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openVoice(roomId: String) {
         val state = _uiState.value
+        if (state.minimizedVoice?.roomId == roomId && state.activeVoiceSession != null) {
+            resumeVoice()
+            return
+        }
+
+        // Cleanly close any existing minimized call for a different room before starting a new one.
+        val previousSessionId = state.activeVoiceSession?.sessionId
+        if (state.minimizedVoice != null || !previousSessionId.isNullOrBlank()) {
+            voiceController.disconnect()
+            if (!previousSessionId.isNullOrBlank()) {
+                dispatchAsync("voice.endSession", buildJsonObject { put("session_id", previousSessionId) })
+            }
+        }
+
         val room = state.roomsScope.rooms.firstOrNull { it.id == roomId }
         val roomName = room?.name ?: "Acme Launch"
         val agentId = room?.directPeer?.id
             ?: room?.memberPreview?.firstOrNull { it.kind == "agent" }?.id
             ?: "act_scout"
-        _uiState.update { it.copy(route = AppRoute.Voice(roomId, roomName, agentId)) }
+        _uiState.update {
+            it.copy(
+                route = AppRoute.Voice(roomId, roomName, agentId),
+                minimizedVoice = null,
+            )
+        }
 
         if (!state.nativeCoreActive) {
-            _uiState.update {
-                it.copy(
-                    activeVoiceSession = VoicePreparedSessionDto(
-                        allowed = true,
-                        sessionId = "vs_preview_1",
-                        roomId = roomId,
-                        purpose = "live",
-                        endpoint = "wss://demo.livekit.invalid",
-                        demo = true,
-                    ),
-                )
-            }
+            localVoiceSeq += 1
+            val session = VoicePreparedSessionDto(
+                allowed = true,
+                sessionId = "vs_preview_$localVoiceSeq",
+                roomId = roomId,
+                purpose = "live",
+                endpoint = "wss://demo.livekit.invalid",
+                demo = true,
+            )
+            _uiState.update { it.copy(activeVoiceSession = session) }
+            voiceController.connect(session)
             return
         }
 
@@ -286,20 +503,62 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             })
             if (resp.ok && resp.data != null) {
                 runCatching { CoreBridgeJson.decodeFromJsonElement<VoicePreparedSessionDto>(resp.data) }
-                    .onSuccess { session -> _uiState.update { it.copy(activeVoiceSession = session) } }
+                    .onSuccess { session ->
+                        _uiState.update { it.copy(activeVoiceSession = session) }
+                        voiceController.connect(session)
+                    }
             } else if (!resp.ok) {
                 _uiState.update { it.copy(bannerError = resp.message) }
             }
         }
     }
 
+    fun minimizeVoice() {
+        val state = _uiState.value
+        val voiceRoute = state.route as? AppRoute.Voice ?: return
+        val agentName = resolveAgentName(state, voiceRoute.roomId, voiceRoute.agentId)
+        val minimized = MinimizedVoiceCall(
+            roomId = voiceRoute.roomId,
+            roomName = voiceRoute.roomName,
+            agentId = voiceRoute.agentId,
+            agentName = agentName,
+        )
+        val seededDetail = buildCachedOrFallbackDetail(voiceRoute.roomId, state)
+        _uiState.update {
+            it.copy(
+                minimizedVoice = minimized,
+                route = AppRoute.RoomChat(voiceRoute.roomId),
+                activeRoomDetail = seededDetail,
+            )
+        }
+    }
+
+    fun resumeVoice() {
+        val minimized = _uiState.value.minimizedVoice ?: return
+        _uiState.update {
+            it.copy(
+                route = AppRoute.Voice(
+                    roomId = minimized.roomId,
+                    roomName = minimized.roomName,
+                    agentId = minimized.agentId,
+                ),
+                minimizedVoice = null,
+            )
+        }
+    }
+
     fun endVoice() {
-        val sessionId = _uiState.value.activeVoiceSession?.sessionId
-        val roomId = (_uiState.value.route as? AppRoute.Voice)?.roomId
+        voiceController.disconnect()
+        val state = _uiState.value
+        val sessionId = state.activeVoiceSession?.sessionId
+        val voiceRoute = state.route as? AppRoute.Voice
+        val seededDetail = voiceRoute?.let { buildCachedOrFallbackDetail(it.roomId, state) }
         _uiState.update {
             it.copy(
                 activeVoiceSession = null,
-                route = if (roomId != null) AppRoute.RoomChat(roomId) else AppRoute.Main(RootTab.ROOMS),
+                minimizedVoice = null,
+                route = if (voiceRoute != null) AppRoute.RoomChat(voiceRoute.roomId) else it.route,
+                activeRoomDetail = seededDetail ?: it.activeRoomDetail,
             )
         }
         if (!sessionId.isNullOrBlank()) {
@@ -310,7 +569,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     fun navigateBack(): Boolean {
         return when (_uiState.value.route) {
             is AppRoute.Voice -> {
-                endVoice()
+                minimizeVoice()
                 true
             }
             is AppRoute.RoomChat -> {
@@ -337,15 +596,64 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    // --- Global Toast / Feedback ---
+
+    fun showToast(
+        message: String,
+        actionLabel: String? = null,
+        isError: Boolean = false,
+        onAction: (() -> Unit)? = null,
+    ) {
+        val trimmed = message.trim()
+        if (trimmed.isEmpty()) return
+        toastDismissJob?.cancel()
+        val nextId = ++toastSeq
+        _uiState.update {
+            it.copy(
+                toast = TownToast(
+                    id = nextId,
+                    message = trimmed,
+                    actionLabel = actionLabel,
+                    isError = isError,
+                    onAction = onAction,
+                ),
+            )
+        }
+        toastDismissJob = viewModelScope.launch {
+            delay(TOAST_AUTO_DISMISS_MS)
+            _uiState.update { st ->
+                if (st.toast?.id == nextId) st.copy(toast = null) else st
+            }
+        }
+    }
+
+    fun dismissToast() {
+        toastDismissJob?.cancel()
+        toastDismissJob = null
+        _uiState.update { it.copy(toast = null) }
+    }
+
     // --- Rooms & Chat actions ---
 
     fun toggleRoomPin(roomId: String, pinned: Boolean) {
-        if (!_uiState.value.nativeCoreActive) {
+        val pinnedTimestamp = if (pinned) currentUtcIso() else null
+        if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
+            localDemoRooms[roomId]?.let { local ->
+                localDemoRooms[roomId] = local.copy(pinnedAt = pinnedTimestamp)
+            }
             _uiState.update { st ->
                 val updated = st.roomsScope.rooms.map { rm ->
-                    if (rm.id == roomId) rm.copy(pinnedAt = if (pinned) "2026-12-08T00:00:00Z" else null) else rm
+                    if (rm.id == roomId) rm.copy(pinnedAt = pinnedTimestamp) else rm
                 }
-                st.copy(roomsScope = st.roomsScope.copy(rooms = updated))
+                roomDetailsCache[roomId]?.let { cached ->
+                    roomDetailsCache[roomId] = cached.copy(room = cached.room?.copy(pinnedAt = pinnedTimestamp))
+                }
+                st.copy(
+                    roomsScope = st.roomsScope.copy(rooms = updated),
+                    activeRoomDetail = st.activeRoomDetail?.takeIf { it.roomId == roomId }?.let { detail ->
+                        detail.copy(room = detail.room?.copy(pinnedAt = pinnedTimestamp))
+                    } ?: st.activeRoomDetail,
+                )
             }
             return
         }
@@ -356,42 +664,146 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun markRoomRead(roomId: String) {
-        if (!_uiState.value.nativeCoreActive) {
-            _uiState.update { st ->
-                val updated = st.roomsScope.rooms.map { rm ->
-                    if (rm.id == roomId) rm.copy(unreadMessageCount = 0L, readThroughRoomSeq = rm.latestRoomSeq) else rm
-                }
-                val total = updated.sumOf { it.unreadMessageCount }
-                st.copy(
-                    core = st.core.copy(unreadRoomTotal = total),
-                    roomsScope = st.roomsScope.copy(rooms = updated),
-                )
+        demoUnreadOverrides.remove(roomId)
+        localDemoRooms[roomId]?.let { local ->
+            localDemoRooms[roomId] = local.copy(
+                unreadMessageCount = 0L,
+                readThroughRoomSeq = local.latestRoomSeq,
+            )
+        }
+        _uiState.update { st ->
+            val updated = st.roomsScope.rooms.map { rm ->
+                if (rm.id == roomId) rm.copy(unreadMessageCount = 0L, readThroughRoomSeq = rm.latestRoomSeq) else rm
             }
+            val total = updated.sumOf { it.unreadMessageCount }
+            st.copy(
+                core = st.core.copy(unreadRoomTotal = total),
+                roomsScope = st.roomsScope.copy(rooms = updated),
+            )
+        }
+        if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
             return
         }
         dispatchAsync("rooms.markRead", buildJsonObject { put("room_id", roomId) }, listOf("core", "rooms"))
     }
 
     fun markAllRoomsRead() {
-        if (!_uiState.value.nativeCoreActive) {
-            _uiState.update { st ->
-                val updated = st.roomsScope.rooms.map { it.copy(unreadMessageCount = 0L) }
-                st.copy(
-                    core = st.core.copy(unreadRoomTotal = 0L),
-                    roomsScope = st.roomsScope.copy(rooms = updated),
+        demoUnreadOverrides.clear()
+        localDemoRooms.keys.forEach { key ->
+            localDemoRooms[key]?.let { local ->
+                localDemoRooms[key] = local.copy(
+                    unreadMessageCount = 0L,
+                    readThroughRoomSeq = local.latestRoomSeq,
                 )
             }
+        }
+        _uiState.update { st ->
+            val updated = st.roomsScope.rooms.map {
+                it.copy(unreadMessageCount = 0L, readThroughRoomSeq = it.latestRoomSeq)
+            }
+            st.copy(
+                core = st.core.copy(unreadRoomTotal = 0L),
+                roomsScope = st.roomsScope.copy(rooms = updated),
+            )
+        }
+        if (!_uiState.value.nativeCoreActive) {
             return
         }
         dispatchAsync("rooms.markAllRead", null, listOf("core", "rooms"))
     }
 
-    fun setDraft(roomId: String, text: String) {
-        if (!_uiState.value.nativeCoreActive) {
-            _uiState.update { st ->
-                val detail = st.activeRoomDetail?.takeIf { it.roomId == roomId } ?: return@update st
-                st.copy(activeRoomDetail = detail.copy(draft = text))
+    fun restoreRoomUnread(roomId: String, previousUnread: Long) {
+        val clamped = previousUnread.coerceAtLeast(0L)
+        if (clamped == 0L) {
+            markRoomRead(roomId)
+            return
+        }
+        if (!_uiState.value.nativeCoreActive || _uiState.value.core.demoMode) {
+            demoUnreadOverrides[roomId] = clamped
+        }
+        localDemoRooms[roomId]?.let { local ->
+            localDemoRooms[roomId] = local.copy(
+                unreadMessageCount = clamped,
+                readThroughRoomSeq = (local.latestRoomSeq - clamped).coerceAtLeast(0L),
+            )
+        }
+        _uiState.update { st ->
+            val updated = st.roomsScope.rooms.map { rm ->
+                if (rm.id == roomId) {
+                    rm.copy(
+                        unreadMessageCount = clamped,
+                        readThroughRoomSeq = (rm.latestRoomSeq - clamped).coerceAtLeast(0L),
+                    )
+                } else {
+                    rm
+                }
             }
+            val total = updated.sumOf { it.unreadMessageCount }
+            st.copy(
+                core = st.core.copy(unreadRoomTotal = total),
+                roomsScope = st.roomsScope.copy(rooms = updated),
+            )
+        }
+    }
+
+    fun restoreAllRoomsUnread(previousCounts: Map<String, Long>) {
+        if (previousCounts.isEmpty()) return
+        val keepOverrides = !_uiState.value.nativeCoreActive || _uiState.value.core.demoMode
+        previousCounts.forEach { (id, count) ->
+            val clamped = count.coerceAtLeast(0L)
+            if (keepOverrides) {
+                if (clamped > 0L) {
+                    demoUnreadOverrides[id] = clamped
+                } else {
+                    demoUnreadOverrides.remove(id)
+                }
+            }
+            localDemoRooms[id]?.let { local ->
+                localDemoRooms[id] = local.copy(
+                    unreadMessageCount = clamped,
+                    readThroughRoomSeq = (local.latestRoomSeq - clamped).coerceAtLeast(0L),
+                )
+            }
+        }
+        _uiState.update { st ->
+            val updated = st.roomsScope.rooms.map { rm ->
+                val restored = previousCounts[rm.id]
+                if (restored != null) {
+                    val clamped = restored.coerceAtLeast(0L)
+                    rm.copy(
+                        unreadMessageCount = clamped,
+                        readThroughRoomSeq = (rm.latestRoomSeq - clamped).coerceAtLeast(0L),
+                    )
+                } else {
+                    rm
+                }
+            }
+            val total = updated.sumOf { it.unreadMessageCount }
+            st.copy(
+                core = st.core.copy(unreadRoomTotal = total),
+                roomsScope = st.roomsScope.copy(rooms = updated),
+            )
+        }
+    }
+
+    fun toggleRoomUnread(roomId: String) {
+        val room = _uiState.value.roomsScope.rooms.firstOrNull { it.id == roomId } ?: return
+        if (room.unreadMessageCount > 0L) {
+            markRoomRead(roomId)
+        } else {
+            restoreRoomUnread(roomId, 1L)
+        }
+    }
+
+    fun setDraft(roomId: String, text: String) {
+        roomDetailsCache[roomId]?.let { cached ->
+            roomDetailsCache[roomId] = cached.copy(draft = text)
+        }
+        _uiState.update { st ->
+            val detail = st.activeRoomDetail?.takeIf { it.roomId == roomId } ?: return@update st
+            st.copy(activeRoomDetail = detail.copy(draft = text))
+        }
+        if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
             return
         }
         dispatchAsync("rooms.setDraft", buildJsonObject {
@@ -403,17 +815,25 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     fun sendMessage(roomId: String, text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
-        if (!_uiState.value.nativeCoreActive) {
+        demoUnreadOverrides.remove(roomId)
+
+        if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
+            val timestamp = currentLocalHHmm()
             localMsgSeq += 1
             val msg = MessageDto(
                 id = "msg_local_$localMsgSeq",
-                tenantId = "ten_demo",
+                tenantId = _uiState.value.core.tenantId ?: "ten_demo",
                 roomId = roomId,
                 roomSeq = localMsgSeq,
-                author = ActorRefDto(id = "act_alex", tenantId = "ten_demo", kind = "human", displayName = "Alex"),
+                author = ActorRefDto(
+                    id = "act_alex",
+                    tenantId = _uiState.value.core.tenantId ?: "ten_demo",
+                    kind = "human",
+                    displayName = "Alex",
+                ),
                 messageKind = "conversation",
                 rawMessage = trimmed,
-                createdAt = "now",
+                createdAt = timestamp,
             )
             val updatedList = localMessages[roomId].orEmpty() + msg
             localMessages[roomId] = updatedList
@@ -426,21 +846,36 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                                 roomSeq = localMsgSeq,
                                 rawMessage = trimmed,
                                 author = msg.author,
-                                createdAt = "now",
+                                createdAt = timestamp,
                             ),
                             latestRoomSeq = localMsgSeq,
                             readThroughRoomSeq = localMsgSeq,
                             unreadMessageCount = 0L,
+                            updatedAt = timestamp,
                         )
-                    } else rm
+                    } else {
+                        rm
+                    }
                 }
-                val detail = st.activeRoomDetail?.takeIf { it.roomId == roomId }?.copy(
+                val updatedRoom = rooms.firstOrNull { it.id == roomId }
+                if (updatedRoom != null && isLocalDemoRoom(roomId)) {
+                    localDemoRooms[roomId] = updatedRoom
+                }
+                val updatedDetail = (st.activeRoomDetail?.takeIf { it.roomId == roomId }
+                    ?: buildCachedOrFallbackDetail(roomId, st)).copy(
+                    room = updatedRoom ?: st.activeRoomDetail?.room,
                     messages = updatedList,
                     draft = "",
                 )
+                roomDetailsCache[roomId] = updatedDetail
                 st.copy(
+                    core = st.core.copy(unreadRoomTotal = rooms.sumOf { it.unreadMessageCount }),
                     roomsScope = st.roomsScope.copy(rooms = rooms),
-                    activeRoomDetail = detail ?: st.activeRoomDetail,
+                    activeRoomDetail = if ((st.route as? AppRoute.RoomChat)?.roomId == roomId) {
+                        updatedDetail
+                    } else {
+                        st.activeRoomDetail
+                    },
                 )
             }
             return
@@ -452,14 +887,19 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun decideCard(roomId: String, decisionId: String, decision: String, expectedVersion: Long = 1L) {
-        if (!_uiState.value.nativeCoreActive) {
+        if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
             val msgs = localMessages[roomId].orEmpty().map { msg ->
                 val card = msg.card
                 if (card != null && card.decisionId == decisionId) {
-                    msg.copy(card = card.copy(status = "decided", outcome = decision))
-                } else msg
+                    msg.copy(card = card.copy(status = "decided", outcome = decision, decidedAt = currentLocalHHmm()))
+                } else {
+                    msg
+                }
             }
             localMessages[roomId] = msgs
+            roomDetailsCache[roomId]?.let { cached ->
+                roomDetailsCache[roomId] = cached.copy(messages = msgs)
+            }
             _uiState.update { st ->
                 val remaining = st.liveScope.pendingDecisions.filterNot { it.card.decisionId == decisionId }
                 val counts = NeedsYouInboxCountsDto(
@@ -509,28 +949,187 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     fun createRoom(name: String, description: String = "") {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return
-        if (!_uiState.value.nativeCoreActive) {
+        val state = _uiState.value
+        if (!state.nativeCoreActive || state.core.demoMode) {
+            val timestamp = currentLocalHHmm()
             val id = "room_local_${System.currentTimeMillis()}"
+            val scout = ActorRefDto("act_scout", state.core.tenantId ?: "ten_demo", "agent", "Scout")
             val newRoom = RoomListItemDto(
                 id = id,
-                tenantId = "ten_demo",
+                tenantId = state.core.tenantId ?: "ten_demo",
                 kind = "group",
                 name = trimmed,
                 description = description.takeIf { it.isNotBlank() },
-                memberPreview = listOf(ActorRefDto("act_scout", "ten_demo", "agent", "Scout")),
-                updatedAt = "now",
+                memberPreview = listOf(scout),
+                createdAt = timestamp,
+                updatedAt = timestamp,
             )
+            localDemoRooms[id] = newRoom
             localMessages[id] = emptyList()
+            roomDetailsCache[id] = RoomDetailScopeDto(
+                roomId = id,
+                room = newRoom,
+                messages = emptyList(),
+                actorAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars,
+            )
             _uiState.update { st ->
                 st.copy(roomsScope = st.roomsScope.copy(rooms = listOf(newRoom) + st.roomsScope.rooms))
             }
             openRoom(id)
             return
         }
-        dispatchAsync("rooms.create", buildJsonObject {
-            put("name", trimmed)
-            put("description", description)
-        }, scopes = listOf("rooms"))
+        viewModelScope.launch(Dispatchers.IO) {
+            val resp = CoreBridge.dispatch("rooms.create", buildJsonObject {
+                put("name", trimmed)
+                put("description", description)
+            })
+            refreshScopes(listOf("rooms"))
+            if (!resp.ok && !resp.message.isNullOrBlank()) {
+                _uiState.update { it.copy(bannerError = resp.message) }
+                return@launch
+            }
+            val createdRoom = (resp.data as? JsonObject)?.get("room")?.let { el ->
+                runCatching { CoreBridgeJson.decodeFromJsonElement<RoomListItemDto>(el) }.getOrNull()
+            }
+            if (createdRoom != null && createdRoom.id.isNotBlank()) {
+                withContext(Dispatchers.Main) {
+                    openRoom(createdRoom.id)
+                }
+            }
+        }
+    }
+
+    // --- Interactive Work & Library Flows ---
+
+    fun toggleWorkItemDone(id: String) {
+        val timestamp = currentLocalHHmm()
+        _uiState.update { st ->
+            val updated = st.workItems.map { item ->
+                if (item.id != id) {
+                    item
+                } else if (item.isDone) {
+                    val restored = previousWorkStatuses.remove(id) ?: "open"
+                    item.copy(status = restored, updatedAt = timestamp)
+                } else {
+                    previousWorkStatuses[id] = item.status
+                    item.copy(status = "done", updatedAt = timestamp)
+                }
+            }
+            st.copy(workItems = updated)
+        }
+    }
+
+    fun addPocketNote(title: String) {
+        val trimmed = title.trim()
+        if (trimmed.isEmpty()) return
+        localWorkSeq += 1
+        val note = WorkItemDto(
+            id = "note_local_$localWorkSeq",
+            title = trimmed,
+            status = "open",
+            assigneeId = "act_alex",
+            assigneeName = "Alex",
+            roomId = null,
+            updatedAt = currentLocalHHmm(),
+            category = "note",
+        )
+        _uiState.update { st ->
+            st.copy(workItems = listOf(note) + st.workItems)
+        }
+    }
+
+    fun openDirectRoomWithAgent(agentId: String, agentName: String) {
+        val cleanId = agentId.trim()
+        if (cleanId.isEmpty()) return
+        val state = _uiState.value
+        val existing = state.roomsScope.rooms.firstOrNull { rm ->
+            rm.isDirect && (rm.directPeer?.id == cleanId || rm.memberPreview.any { it.id == cleanId })
+        }
+        if (existing != null) {
+            openRoom(existing.id)
+            return
+        }
+
+        if (!state.nativeCoreActive || state.core.demoMode) {
+            val timestamp = currentLocalHHmm()
+            val tenantId = state.core.tenantId ?: "ten_demo"
+            val resolvedName = agentName.trim().ifBlank {
+                state.libraryScope.agents.firstOrNull { it.actor.id == cleanId }?.actor?.displayName ?: cleanId
+            }
+            val roomId = "room_direct_$cleanId"
+            val peer = ActorRefDto(id = cleanId, tenantId = tenantId, kind = "agent", displayName = resolvedName)
+            localMsgSeq += 1
+            val intro = MessageDto(
+                id = "msg_local_$localMsgSeq",
+                tenantId = tenantId,
+                roomId = roomId,
+                roomSeq = localMsgSeq,
+                author = peer,
+                messageKind = "conversation",
+                rawMessage = "Ready whenever you are. Share a task or question and we will pick it up right away.",
+                createdAt = timestamp,
+            )
+            val newRoom = RoomListItemDto(
+                id = roomId,
+                tenantId = tenantId,
+                kind = "direct",
+                name = resolvedName,
+                directPeer = peer,
+                memberPreview = listOf(peer),
+                latestMessage = LatestMessageSummaryDto(
+                    id = intro.id,
+                    roomSeq = localMsgSeq,
+                    rawMessage = intro.rawMessage,
+                    messageKind = "conversation",
+                    author = peer,
+                    createdAt = timestamp,
+                ),
+                latestRoomSeq = localMsgSeq,
+                readThroughRoomSeq = localMsgSeq,
+                unreadMessageCount = 0L,
+                createdAt = timestamp,
+                updatedAt = timestamp,
+            )
+            val mergedAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars
+            localDemoRooms[roomId] = newRoom
+            localMessages[roomId] = listOf(intro)
+            roomDetailsCache[roomId] = RoomDetailScopeDto(
+                roomId = roomId,
+                room = newRoom,
+                messages = listOf(intro),
+                actorAvatars = mergedAvatars,
+            )
+            _uiState.update { st ->
+                st.copy(
+                    roomsScope = st.roomsScope.copy(
+                        rooms = listOf(newRoom) + st.roomsScope.rooms,
+                        actorAvatars = mergedAvatars,
+                    ),
+                )
+            }
+            openRoom(roomId)
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val resp = CoreBridge.dispatch("rooms.openDirect", buildJsonObject {
+                put("peer_actor_id", cleanId)
+            })
+            refreshScopes(listOf("rooms"))
+            if (!resp.ok) {
+                val msg = resp.message ?: "Unable to open direct chat"
+                _uiState.update { it.copy(bannerError = msg) }
+                return@launch
+            }
+            val openedRoom = (resp.data as? JsonObject)?.get("room")?.let { el ->
+                runCatching { CoreBridgeJson.decodeFromJsonElement<RoomListItemDto>(el) }.getOrNull()
+            }
+            if (openedRoom != null && openedRoom.id.isNotBlank()) {
+                withContext(Dispatchers.Main) {
+                    openRoom(openedRoom.id)
+                }
+            }
+        }
     }
 
     // --- Pairing, Hosts & Demo ---
@@ -540,6 +1139,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update {
                 it.copy(
                     core = it.core.copy(demoMode = true, phase = "connected", online = true),
+                    workItems = it.workItems.ifEmpty { defaultWorkItems() },
+                    libraryDocs = it.libraryDocs.ifEmpty { defaultLibraryDocs() },
                     route = AppRoute.Main(RootTab.ROOMS),
                 )
             }
@@ -547,8 +1148,16 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
         viewModelScope.launch(Dispatchers.IO) {
             CoreBridge.dispatch("demo.enable")
-            refreshScopes(listOf("core", "discovered", "rooms", "live", "library", "settings"))
-            _uiState.update { it.copy(route = AppRoute.Main(RootTab.ROOMS)) }
+            val scopes = listOf("core", "discovered", "rooms", "live", "work", "library", "settings") +
+                DEMO_ROOM_IDS.map { "room:$it" }
+            refreshScopes(scopes)
+            _uiState.update {
+                it.copy(
+                    workItems = it.workItems.ifEmpty { defaultWorkItems() },
+                    libraryDocs = it.libraryDocs.ifEmpty { defaultLibraryDocs() },
+                    route = AppRoute.Main(RootTab.ROOMS),
+                )
+            }
         }
     }
 
@@ -565,7 +1174,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 put("uri", trimmed)
                 put("allow_plain_http", allowPlainHttp)
             })
-            refreshScopes(listOf("core", "rooms", "live", "settings"))
+            if (resp.ok) {
+                clearDemoRuntimeCaches()
+            }
+            refreshScopes(listOf("core", "rooms", "live", "work", "library", "settings"))
             _uiState.update {
                 it.copy(
                     busy = false,
@@ -592,7 +1204,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 put("confirmed_fp", confirmedFp)
                 put("allow_plain_http", allowPlainHttp)
             })
-            refreshScopes(listOf("core", "rooms", "live", "settings"))
+            if (resp.ok) {
+                clearDemoRuntimeCaches()
+            }
+            refreshScopes(listOf("core", "rooms", "live", "work", "library", "settings"))
             _uiState.update {
                 it.copy(
                     busy = false,
@@ -616,7 +1231,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 put("password", password)
                 put("allow_plain_http", allowPlainHttp)
             })
-            refreshScopes(listOf("core", "rooms", "live", "settings"))
+            if (resp.ok) {
+                clearDemoRuntimeCaches()
+            }
+            refreshScopes(listOf("core", "rooms", "live", "work", "library", "settings"))
             _uiState.update {
                 it.copy(
                     busy = false,
@@ -628,10 +1246,14 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun disconnectHost() {
+        voiceController.disconnect()
+        clearDemoRuntimeCaches()
         if (!_uiState.value.nativeCoreActive) {
             _uiState.update {
                 it.copy(
                     core = it.core.copy(phase = "disconnected", demoMode = false),
+                    activeVoiceSession = null,
+                    minimizedVoice = null,
                     route = AppRoute.Connect,
                 )
             }
@@ -641,12 +1263,46 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             CoreBridge.dispatch("demo.disable")
             CoreBridge.dispatch("host.disconnect")
             refreshScopes(listOf("core", "discovered", "settings"))
-            _uiState.update { it.copy(route = AppRoute.Connect) }
+            _uiState.update {
+                it.copy(
+                    activeVoiceSession = null,
+                    minimizedVoice = null,
+                    route = AppRoute.Connect,
+                )
+            }
         }
     }
 
     fun refreshAll() {
-        dispatchAsync("host.refresh", null, listOf("core", "rooms", "live", "library", "settings"))
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
+            _uiState.update { it.copy(isRefreshing = true) }
+            val startedAt = System.currentTimeMillis()
+            try {
+                if (_uiState.value.nativeCoreActive) {
+                    withContext(Dispatchers.IO) {
+                        val resp = CoreBridge.dispatch("host.refresh", null)
+                        if (!resp.ok && !resp.message.isNullOrBlank()) {
+                            _uiState.update { it.copy(bannerError = resp.message) }
+                        }
+                        val openRoomId = (_uiState.value.route as? AppRoute.RoomChat)?.roomId
+                        val scopes = buildList {
+                            addAll(listOf("core", "rooms", "live", "work", "library", "settings"))
+                            if (openRoomId != null && !isLocalDemoRoom(openRoomId)) {
+                                add("room:$openRoomId")
+                            }
+                        }
+                        refreshScopes(scopes)
+                    }
+                }
+                val remainingMs = REFRESH_MIN_SETTLE_MS - (System.currentTimeMillis() - startedAt)
+                if (remainingMs > 0L) {
+                    delay(remainingMs)
+                }
+            } finally {
+                _uiState.update { it.copy(isRefreshing = false) }
+            }
+        }
     }
 
     // --- Preferences & Lifecycle ---
@@ -732,11 +1388,29 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
+        toastDismissJob?.cancel()
+        refreshJob?.cancel()
+        voiceController.disconnect()
         CoreBridge.stop()
         super.onCleared()
     }
 
     companion object {
+        private const val TOAST_AUTO_DISMISS_MS: Long = 3_200L
+        private const val REFRESH_MIN_SETTLE_MS: Long = 350L
+        private val LOCAL_HHMM_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+        private val DEMO_ROOM_IDS: List<String> = listOf(
+            "room_acme",
+            "room_scout",
+            "room_release",
+            "room_design",
+            "room_notes",
+        )
+
+        private fun currentLocalHHmm(): String = LocalTime.now().format(LOCAL_HHMM_FORMATTER)
+
+        private fun currentUtcIso(): String = Instant.now().toString()
+
         private fun openExternalUrl(context: Context, url: String): Boolean {
             return runCatching {
                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
@@ -784,11 +1458,15 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             val scout = ActorRefDto("act_scout", "ten_demo", "agent", "Scout")
             val modeler = ActorRefDto("act_modeler", "ten_demo", "agent", "Deal Modeler")
             val analyst = ActorRefDto("act_analyst", "ten_demo", "agent", "Research Analyst")
+            val ops = ActorRefDto("act_ops", "ten_demo", "agent", "Release Ops")
+            val design = ActorRefDto("act_axolotl", "ten_demo", "agent", "Design Critic")
+            val notes = ActorRefDto("act_crane", "ten_demo", "agent", "Notes Clerk")
             val card = defaultApprovalCard()
             return mapOf(
                 "room_acme" to listOf(
                     MessageDto(
                         id = "msg_acme_1",
+                        tenantId = "ten_demo",
                         roomId = "room_acme",
                         roomSeq = 1L,
                         author = modeler,
@@ -797,6 +1475,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     ),
                     MessageDto(
                         id = "msg_acme_2",
+                        tenantId = "ten_demo",
                         roomId = "room_acme",
                         roomSeq = 2L,
                         author = analyst,
@@ -805,6 +1484,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     ),
                     MessageDto(
                         id = "msg_acme_3",
+                        tenantId = "ten_demo",
                         roomId = "room_acme",
                         roomSeq = 3L,
                         author = human,
@@ -817,6 +1497,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     ),
                     MessageDto(
                         id = "msg_acme_4",
+                        tenantId = "ten_demo",
                         roomId = "room_acme",
                         roomSeq = 4L,
                         author = scout,
@@ -831,15 +1512,225 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 "room_scout" to listOf(
                     MessageDto(
                         id = "msg_scout_1",
+                        tenantId = "ten_demo",
                         roomId = "room_scout",
                         roomSeq = 1L,
+                        author = human,
+                        rawMessage = "Morning Scout - what needs my attention before the Android build cut?",
+                        createdAt = "14:00",
+                    ),
+                    MessageDto(
+                        id = "msg_scout_2",
+                        tenantId = "ten_demo",
+                        roomId = "room_scout",
+                        roomSeq = 2L,
+                        author = scout,
+                        rawMessage = "Two items in Live: one runtime permission card in Acme Launch and one keystore prompt on Studio Mac.",
+                        createdAt = "14:04",
+                    ),
+                    MessageDto(
+                        id = "msg_scout_3",
+                        tenantId = "ten_demo",
+                        roomId = "room_scout",
+                        roomSeq = 3L,
                         author = scout,
                         rawMessage = "Indexing local cache changes and standing by for live voice briefing.",
                         createdAt = "14:08",
                     ),
                 ),
+                "room_release" to listOf(
+                    MessageDto(
+                        id = "msg_rel_1",
+                        tenantId = "ten_demo",
+                        roomId = "room_release",
+                        roomSeq = 1L,
+                        author = ops,
+                        rawMessage = "Cut candidate tag v0.4.0-rc2 and verified 16 KB ELF page alignment on arm64-v8a.",
+                        createdAt = "13:26",
+                    ),
+                    MessageDto(
+                        id = "msg_rel_2",
+                        tenantId = "ten_demo",
+                        roomId = "room_release",
+                        roomSeq = 2L,
+                        author = modeler,
+                        rawMessage = "Release artifact stays at 8.3 MB stripped, well inside our 12 MB mobile budget.",
+                        createdAt = "13:37",
+                    ),
+                    MessageDto(
+                        id = "msg_rel_3",
+                        tenantId = "ten_demo",
+                        roomId = "room_release",
+                        roomSeq = 3L,
+                        author = ops,
+                        rawMessage = "arm64-v8a build matrix synced to API 36 / NDK r27c.",
+                        createdAt = "13:44",
+                    ),
+                ),
+                "room_design" to listOf(
+                    MessageDto(
+                        id = "msg_des_1",
+                        tenantId = "ten_demo",
+                        roomId = "room_design",
+                        roomSeq = 1L,
+                        author = design,
+                        rawMessage = "Checked warm-paper contrast on Pixel 9 Pro; 0.5dp hairlines hold cleanly in both light and dark modes.",
+                        createdAt = "12:50",
+                    ),
+                    MessageDto(
+                        id = "msg_des_2",
+                        tenantId = "ten_demo",
+                        roomId = "room_design",
+                        roomSeq = 2L,
+                        author = human,
+                        rawMessage = "Looks sharp. Keep the inline composer borderless and preserve tabular numerals on timestamps.",
+                        createdAt = "13:02",
+                    ),
+                    MessageDto(
+                        id = "msg_des_3",
+                        tenantId = "ten_demo",
+                        roomId = "room_design",
+                        roomSeq = 3L,
+                        author = design,
+                        rawMessage = "Town Paper flush hairlines look clean at 390dp.",
+                        createdAt = "13:12",
+                    ),
+                ),
+                "room_notes" to listOf(
+                    MessageDto(
+                        id = "msg_not_1",
+                        tenantId = "ten_demo",
+                        roomId = "room_notes",
+                        roomSeq = 1L,
+                        author = notes,
+                        rawMessage = "Indexed 148 mobile architecture notes and tagged all SQLite cache benchmarks.",
+                        createdAt = "08:51",
+                    ),
+                    MessageDto(
+                        id = "msg_not_2",
+                        tenantId = "ten_demo",
+                        roomId = "room_notes",
+                        roomSeq = 2L,
+                        author = human,
+                        rawMessage = "Please archive the FTS5 vs RRF recall comparison under Library.",
+                        createdAt = "09:05",
+                    ),
+                    MessageDto(
+                        id = "msg_not_3",
+                        tenantId = "ten_demo",
+                        roomId = "room_notes",
+                        roomSeq = 3L,
+                        author = notes,
+                        rawMessage = "Archived SQLite FTS5 hybrid RRF benchmark notes.",
+                        createdAt = "09:15",
+                    ),
+                ),
             )
         }
+
+        private fun defaultWorkItems(): List<WorkItemDto> = listOf(
+            WorkItemDto(
+                id = "work_1",
+                title = "Verify Android arm64-v8a 16 KB ELF alignment",
+                status = "in_progress",
+                assigneeId = "act_ops",
+                assigneeName = "Release Ops",
+                roomId = "room_release",
+                updatedAt = "14:05",
+                category = "task",
+            ),
+            WorkItemDto(
+                id = "work_2",
+                title = "Approve corebridge race test permission",
+                status = "open",
+                assigneeId = "act_scout",
+                assigneeName = "Scout",
+                roomId = "room_acme",
+                updatedAt = "14:10",
+                category = "task",
+            ),
+            WorkItemDto(
+                id = "work_3",
+                title = "Audit Town Paper dark-mode hairline contrast",
+                status = "done",
+                assigneeId = "act_axolotl",
+                assigneeName = "Design Critic",
+                roomId = "room_design",
+                updatedAt = "13:12",
+                category = "task",
+            ),
+            WorkItemDto(
+                id = "routine_1",
+                title = "Morning briefing digest (09:00 daily)",
+                status = "in_progress",
+                assigneeId = "act_scout",
+                assigneeName = "Scout",
+                roomId = "room_scout",
+                updatedAt = "09:00",
+                category = "routine",
+            ),
+            WorkItemDto(
+                id = "routine_2",
+                title = "Weekly APK binary size and FTS5 check",
+                status = "open",
+                assigneeId = "act_ops",
+                assigneeName = "Release Ops",
+                roomId = "room_release",
+                updatedAt = "08:30",
+                category = "routine",
+            ),
+            WorkItemDto(
+                id = "note_1",
+                title = "Keep QR pairing strictly offline via CameraX + ZXing",
+                status = "open",
+                assigneeId = "act_alex",
+                assigneeName = "Alex",
+                roomId = "room_acme",
+                updatedAt = "13:48",
+                category = "note",
+            ),
+            WorkItemDto(
+                id = "note_2",
+                title = "Confirm minimized voice bar timer survives tab switch",
+                status = "open",
+                assigneeId = "act_alex",
+                assigneeName = "Alex",
+                roomId = "room_scout",
+                updatedAt = "12:20",
+                category = "note",
+            ),
+        )
+
+        private fun defaultLibraryDocs(): List<LibraryDocDto> = listOf(
+            LibraryDocDto(
+                id = "doc_1",
+                title = "Android Hybrid Architecture v2",
+                kind = "spec",
+                updatedAt = "14:00",
+                summary = "Go corebridge JNI seam, reactive snapshots, and Compose shell.",
+            ),
+            LibraryDocDto(
+                id = "doc_2",
+                title = "SQLite FTS5 Hybrid RRF Benchmarks",
+                kind = "research",
+                updatedAt = "09:15",
+                summary = "Offline recall latency and ranking comparison across 148 workspace notes.",
+            ),
+            LibraryDocDto(
+                id = "doc_3",
+                title = "Town Paper Design Tokens",
+                kind = "guide",
+                updatedAt = "13:12",
+                summary = "Warm flush hairlines, 390dp density budget, and light/dark contrast targets.",
+            ),
+            LibraryDocDto(
+                id = "doc_4",
+                title = "Q4 Pricing and Margin Rollout",
+                kind = "sheet",
+                updatedAt = "14:02",
+                summary = "Starter tier +4.2% gross margin reconciliation after Android distribution.",
+            ),
+        )
 
         fun seedPreviewState(osDark: Boolean): LingerUiState {
             val scout = ActorRefDto("act_scout", "ten_demo", "agent", "Scout")
@@ -876,8 +1767,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             val rooms = listOf(
                 RoomListItemDto(
                     id = "room_acme",
+                    tenantId = "ten_demo",
                     kind = "group",
                     name = "Acme Launch",
+                    description = "Android native release coordination",
                     memberPreview = listOf(scout, modeler, analyst, ops),
                     latestMessage = LatestMessageSummaryDto("msg_acme_4", 4L, "Waiting approval: Run mobile unit tests", "decision_requested", scout, "14:10"),
                     latestRoomSeq = 4L,
@@ -888,46 +1781,52 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 ),
                 RoomListItemDto(
                     id = "room_scout",
+                    tenantId = "ten_demo",
                     kind = "direct",
                     name = "Scout",
                     directPeer = scout,
                     memberPreview = listOf(scout),
-                    latestMessage = LatestMessageSummaryDto("msg_scout_1", 1L, "Indexing local cache changes and standing by for voice briefing.", "conversation", scout, "14:08"),
-                    latestRoomSeq = 1L,
-                    readThroughRoomSeq = 1L,
+                    latestMessage = LatestMessageSummaryDto("msg_scout_3", 3L, "Indexing local cache changes and standing by for live voice briefing.", "conversation", scout, "14:08"),
+                    latestRoomSeq = 3L,
+                    readThroughRoomSeq = 3L,
                     pinnedAt = "2026-12-07T23:00:00Z",
                     updatedAt = "14:08",
                 ),
                 RoomListItemDto(
                     id = "room_release",
+                    tenantId = "ten_demo",
                     kind = "group",
                     name = "Release Ops",
+                    description = "Android builds, signing, and CI checks",
                     memberPreview = listOf(ops, modeler),
-                    latestMessage = LatestMessageSummaryDto("msg_rel_1", 1L, "arm64-v8a build matrix synced to API 36 / NDK r27c.", "conversation", ops, "13:44"),
-                    latestRoomSeq = 1L,
+                    latestMessage = LatestMessageSummaryDto("msg_rel_3", 3L, "arm64-v8a build matrix synced to API 36 / NDK r27c.", "conversation", ops, "13:44"),
+                    latestRoomSeq = 3L,
+                    readThroughRoomSeq = 2L,
                     unreadMessageCount = 1L,
                     updatedAt = "13:44",
                 ),
                 RoomListItemDto(
                     id = "room_design",
+                    tenantId = "ten_demo",
                     kind = "direct",
                     name = "Design Review",
                     directPeer = design,
                     memberPreview = listOf(design),
-                    latestMessage = LatestMessageSummaryDto("msg_des_1", 1L, "Town Paper flush hairlines look clean at 390dp.", "conversation", design, "13:12"),
-                    latestRoomSeq = 1L,
-                    readThroughRoomSeq = 1L,
+                    latestMessage = LatestMessageSummaryDto("msg_des_3", 3L, "Town Paper flush hairlines look clean at 390dp.", "conversation", design, "13:12"),
+                    latestRoomSeq = 3L,
+                    readThroughRoomSeq = 3L,
                     updatedAt = "13:12",
                 ),
                 RoomListItemDto(
                     id = "room_notes",
+                    tenantId = "ten_demo",
                     kind = "direct",
                     name = "Research Notes",
                     directPeer = notes,
                     memberPreview = listOf(notes),
-                    latestMessage = LatestMessageSummaryDto("msg_not_1", 1L, "Archived SQLite FTS5 hybrid RRF benchmark notes.", "conversation", notes, "09:15"),
-                    latestRoomSeq = 1L,
-                    readThroughRoomSeq = 1L,
+                    latestMessage = LatestMessageSummaryDto("msg_not_3", 3L, "Archived SQLite FTS5 hybrid RRF benchmark notes.", "conversation", notes, "09:15"),
+                    latestRoomSeq = 3L,
+                    readThroughRoomSeq = 3L,
                     updatedAt = "09:15",
                 ),
             )
@@ -947,6 +1846,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     title = "Confirm APK signing keystore path? [y/N]",
                     roomId = "room_acme",
                     roomName = "Acme Launch",
+                    blockKind = "input_required",
+                    blockReason = "Waiting for keystore confirmation",
                     tail = "$ ./scripts/build-android-core.sh arm64-v8a\n  -> liblingercore.so (8.3 MB)\nConfirm APK signing keystore path? [y/N]",
                 ),
             )
@@ -1000,6 +1901,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     hosts = listOf(host),
                     activeHost = host,
                 ),
+                workItems = defaultWorkItems(),
+                libraryDocs = defaultLibraryDocs(),
             )
         }
     }

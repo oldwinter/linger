@@ -156,15 +156,128 @@ func newDemoState() *demoState {
 		CreatedAt:   now.Add(-2 * time.Minute),
 	}
 
-	mScout := api.Message{
+	mScout1 := api.Message{
 		ID:          "msg_scout_1",
 		TenantID:    demoTenantID,
 		RoomID:      "room_scout",
 		RoomSeq:     i64Ptr(1),
+		Author:      human,
+		MessageKind: "conversation",
+		RawMessage:  "Morning Scout - what needs my attention before the Android build cut?",
+		CreatedAt:   now.Add(-12 * time.Minute),
+	}
+	mScout2 := api.Message{
+		ID:          "msg_scout_2",
+		TenantID:    demoTenantID,
+		RoomID:      "room_scout",
+		RoomSeq:     i64Ptr(2),
+		Author:      scout,
+		MessageKind: "conversation",
+		RawMessage:  "Two items in Live: one runtime permission card in Acme Launch and one keystore prompt on Studio Mac.",
+		CreatedAt:   now.Add(-8 * time.Minute),
+	}
+	mScout3 := api.Message{
+		ID:          "msg_scout_3",
+		TenantID:    demoTenantID,
+		RoomID:      "room_scout",
+		RoomSeq:     i64Ptr(3),
 		Author:      scout,
 		MessageKind: "conversation",
 		RawMessage:  "Indexing local cache changes and standing by for live voice briefing.",
 		CreatedAt:   now.Add(-4 * time.Minute),
+	}
+
+	mRel1 := api.Message{
+		ID:          "msg_rel_1",
+		TenantID:    demoTenantID,
+		RoomID:      "room_release",
+		RoomSeq:     i64Ptr(1),
+		Author:      ops,
+		MessageKind: "conversation",
+		RawMessage:  "Cut candidate tag v0.4.0-rc2 and verified 16 KB ELF page alignment on arm64-v8a.",
+		CreatedAt:   now.Add(-46 * time.Minute),
+	}
+	mRel2 := api.Message{
+		ID:          "msg_rel_2",
+		TenantID:    demoTenantID,
+		RoomID:      "room_release",
+		RoomSeq:     i64Ptr(2),
+		Author:      modeler,
+		MessageKind: "conversation",
+		RawMessage:  "Release artifact stays at 8.3 MB stripped, well inside our 12 MB mobile budget.",
+		CreatedAt:   now.Add(-35 * time.Minute),
+	}
+	mRel3 := api.Message{
+		ID:          "msg_rel_3",
+		TenantID:    demoTenantID,
+		RoomID:      "room_release",
+		RoomSeq:     i64Ptr(3),
+		Author:      ops,
+		MessageKind: "conversation",
+		RawMessage:  "arm64-v8a build matrix synced to API 36 / NDK r27c.",
+		CreatedAt:   now.Add(-28 * time.Minute),
+	}
+
+	mDes1 := api.Message{
+		ID:          "msg_des_1",
+		TenantID:    demoTenantID,
+		RoomID:      "room_design",
+		RoomSeq:     i64Ptr(1),
+		Author:      design,
+		MessageKind: "conversation",
+		RawMessage:  "Checked warm-paper contrast on Pixel 9 Pro; 0.5dp hairlines hold cleanly in both light and dark modes.",
+		CreatedAt:   now.Add(-82 * time.Minute),
+	}
+	mDes2 := api.Message{
+		ID:          "msg_des_2",
+		TenantID:    demoTenantID,
+		RoomID:      "room_design",
+		RoomSeq:     i64Ptr(2),
+		Author:      human,
+		MessageKind: "conversation",
+		RawMessage:  "Looks sharp. Keep the inline composer borderless and preserve tabular numerals on timestamps.",
+		CreatedAt:   now.Add(-70 * time.Minute),
+	}
+	mDes3 := api.Message{
+		ID:          "msg_des_3",
+		TenantID:    demoTenantID,
+		RoomID:      "room_design",
+		RoomSeq:     i64Ptr(3),
+		Author:      design,
+		MessageKind: "conversation",
+		RawMessage:  "Town Paper flush hairlines look clean at 390dp.",
+		CreatedAt:   now.Add(-60 * time.Minute),
+	}
+
+	mNot1 := api.Message{
+		ID:          "msg_not_1",
+		TenantID:    demoTenantID,
+		RoomID:      "room_notes",
+		RoomSeq:     i64Ptr(1),
+		Author:      notes,
+		MessageKind: "conversation",
+		RawMessage:  "Indexed 148 mobile architecture notes and tagged all SQLite cache benchmarks.",
+		CreatedAt:   now.Add(-5*time.Hour - 24*time.Minute),
+	}
+	mNot2 := api.Message{
+		ID:          "msg_not_2",
+		TenantID:    demoTenantID,
+		RoomID:      "room_notes",
+		RoomSeq:     i64Ptr(2),
+		Author:      human,
+		MessageKind: "conversation",
+		RawMessage:  "Please archive the FTS5 vs RRF recall comparison under Library.",
+		CreatedAt:   now.Add(-5*time.Hour - 10*time.Minute),
+	}
+	mNot3 := api.Message{
+		ID:          "msg_not_3",
+		TenantID:    demoTenantID,
+		RoomID:      "room_notes",
+		RoomSeq:     i64Ptr(3),
+		Author:      notes,
+		MessageKind: "conversation",
+		RawMessage:  "Archived SQLite FTS5 hybrid RRF benchmark notes.",
+		CreatedAt:   now.Add(-5 * time.Hour),
 	}
 
 	rooms := []api.RoomListItem{
@@ -192,27 +305,28 @@ func newDemoState() *demoState {
 			CreatedBy:          human,
 			DirectPeer:         &scout,
 			MemberPreview:      []api.ActorRef{scout},
-			LatestMessage:      &api.LatestMessageSummary{ID: mScout.ID, RoomSeq: 1, RawMessage: mScout.RawMessage, MessageKind: "conversation", Author: scout, CreatedAt: mScout.CreatedAt},
-			LatestRoomSeq:      1,
-			ReadThroughRoomSeq: 1,
+			LatestMessage:      &api.LatestMessageSummary{ID: mScout3.ID, RoomSeq: 3, RawMessage: mScout3.RawMessage, MessageKind: "conversation", Author: scout, CreatedAt: mScout3.CreatedAt},
+			LatestRoomSeq:      3,
+			ReadThroughRoomSeq: 3,
 			UnreadMessageCount: 0,
 			PinnedAt:           timePtr(now.Add(-2 * time.Hour)),
 			CreatedAt:          now.Add(-48 * time.Hour),
-			UpdatedAt:          mScout.CreatedAt,
+			UpdatedAt:          mScout3.CreatedAt,
 		},
 		{
 			ID:                 "room_release",
 			TenantID:           demoTenantID,
 			Kind:               "group",
 			Name:               "Release Ops",
+			Description:        strPtr("Android builds, signing, and CI checks"),
 			CreatedBy:          human,
 			MemberPreview:      []api.ActorRef{ops, modeler},
-			LatestMessage:      &api.LatestMessageSummary{ID: "msg_rel_1", RoomSeq: 1, RawMessage: "arm64-v8a build matrix synced to API 36 / NDK r27c.", Author: ops, CreatedAt: now.Add(-28 * time.Minute)},
-			LatestRoomSeq:      1,
-			ReadThroughRoomSeq: 0,
+			LatestMessage:      &api.LatestMessageSummary{ID: mRel3.ID, RoomSeq: 3, RawMessage: mRel3.RawMessage, MessageKind: "conversation", Author: ops, CreatedAt: mRel3.CreatedAt},
+			LatestRoomSeq:      3,
+			ReadThroughRoomSeq: 2,
 			UnreadMessageCount: 1,
 			CreatedAt:          now.Add(-36 * time.Hour),
-			UpdatedAt:          now.Add(-28 * time.Minute),
+			UpdatedAt:          mRel3.CreatedAt,
 		},
 		{
 			ID:                 "room_design",
@@ -222,12 +336,12 @@ func newDemoState() *demoState {
 			CreatedBy:          human,
 			DirectPeer:         &design,
 			MemberPreview:      []api.ActorRef{design},
-			LatestMessage:      &api.LatestMessageSummary{ID: "msg_des_1", RoomSeq: 1, RawMessage: "Town Paper flush hairlines look clean at 390dp.", Author: design, CreatedAt: now.Add(-1 * time.Hour)},
-			LatestRoomSeq:      1,
-			ReadThroughRoomSeq: 1,
+			LatestMessage:      &api.LatestMessageSummary{ID: mDes3.ID, RoomSeq: 3, RawMessage: mDes3.RawMessage, MessageKind: "conversation", Author: design, CreatedAt: mDes3.CreatedAt},
+			LatestRoomSeq:      3,
+			ReadThroughRoomSeq: 3,
 			UnreadMessageCount: 0,
 			CreatedAt:          now.Add(-48 * time.Hour),
-			UpdatedAt:          now.Add(-1 * time.Hour),
+			UpdatedAt:          mDes3.CreatedAt,
 		},
 		{
 			ID:                 "room_notes",
@@ -237,12 +351,12 @@ func newDemoState() *demoState {
 			CreatedBy:          human,
 			DirectPeer:         &notes,
 			MemberPreview:      []api.ActorRef{notes},
-			LatestMessage:      &api.LatestMessageSummary{ID: "msg_not_1", RoomSeq: 1, RawMessage: "Archived SQLite FTS5 hybrid RRF benchmark notes.", Author: notes, CreatedAt: now.Add(-5 * time.Hour)},
-			LatestRoomSeq:      1,
-			ReadThroughRoomSeq: 1,
+			LatestMessage:      &api.LatestMessageSummary{ID: mNot3.ID, RoomSeq: 3, RawMessage: mNot3.RawMessage, MessageKind: "conversation", Author: notes, CreatedAt: mNot3.CreatedAt},
+			LatestRoomSeq:      3,
+			ReadThroughRoomSeq: 3,
 			UnreadMessageCount: 0,
 			CreatedAt:          now.Add(-72 * time.Hour),
-			UpdatedAt:          now.Add(-5 * time.Hour),
+			UpdatedAt:          mNot3.CreatedAt,
 		},
 	}
 
@@ -275,6 +389,10 @@ func newDemoState() *demoState {
 		Title:          strPtr("Confirm APK signing keystore path? [y/N]"),
 		RoomID:         strPtr("room_acme"),
 		RoomName:       strPtr("Acme Launch"),
+		BlockKind:      strPtr("input_required"),
+		BlockReason:    strPtr("Waiting for keystore confirmation"),
+		Tail:           strPtr("$ ./scripts/build-android-core.sh arm64-v8a\n  -> liblingercore.so (8.3 MB)\nConfirm APK signing keystore path? [y/N]"),
+		UpdatedAt:      now.Add(-3 * time.Minute),
 	}
 
 	return &demoState{
@@ -297,8 +415,11 @@ func newDemoState() *demoState {
 		actorList: actors,
 		rooms:     rooms,
 		messages: map[string][]api.Message{
-			"room_acme":  {m1, m2, m3, m4},
-			"room_scout": {mScout},
+			"room_acme":    {m1, m2, m3, m4},
+			"room_scout":   {mScout1, mScout2, mScout3},
+			"room_release": {mRel1, mRel2, mRel3},
+			"room_design":  {mDes1, mDes2, mDes3},
+			"room_notes":   {mNot1, mNot2, mNot3},
 		},
 		drafts:         map[string]string{},
 		workingRoomIDs: map[string]bool{"room_scout": true},

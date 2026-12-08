@@ -1,5 +1,7 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import androidx.annotation.DrawableRes
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -8,6 +10,9 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -16,7 +21,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -46,6 +50,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
@@ -58,15 +63,17 @@ import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import java.util.Locale
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.sin
 
 /**
  * Locked Hybrid v2 Live Voice screen (Arm A + Arm B):
  * Scout portrait over canonical terracotta ground, 3 whisper-thin warm concentric Canvas
  * rings, fine botanical lake-green hairline waveform, 21sp editorial live captions with
- * dimmed previous user utterance, and an Android 15 floating call dock with shape-morphing
- * active controls and a wide #D42734 horizontal-handset End pill.
+ * localized demo copy and smooth AnimatedContent transitions, minimize-without-hangup chrome,
+ * and a balanced Android 15 floating call dock with symmetric 4-column micro-labels and haptics.
  */
 @Composable
 fun VoiceScreen(
@@ -75,13 +82,14 @@ fun VoiceScreen(
     agentName: String,
     agentAvatar: ResolvedAvatarDto?,
     preparedSession: VoicePreparedSessionDto?,
-    mediaController: VoiceMediaController = remember { PreviewVoiceMediaController() },
+    mediaController: VoiceMediaController,
     onMinimize: () -> Unit,
     onSwitchToKeyboard: () -> Unit,
     onEndCall: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
     val liveState by mediaController.state.collectAsState()
 
     LaunchedEffect(preparedSession) {
@@ -90,14 +98,25 @@ fun VoiceScreen(
         }
     }
 
-    val mins = liveState.elapsedSeconds / 60
-    val secs = liveState.elapsedSeconds % 60
-    val timerText = "%02d:%02d".format(mins, secs)
+    val safeSeconds = liveState.elapsedSeconds.coerceAtLeast(0)
+    val timerText = String.format(Locale.US, "%02d:%02d", safeSeconds / 60, safeSeconds % 60)
 
     val statusText = when {
         liveState.muted -> stringResource(R.string.voice_status_muted)
         liveState.agentSpeaking -> stringResource(R.string.voice_status_speaking)
         else -> stringResource(R.string.voice_status_listening)
+    }
+
+    val useLocalizedDemoCaptions = liveState.isDemo || preparedSession?.demo == true || !liveState.connected
+    val userCaption = if (useLocalizedDemoCaptions) {
+        stringResource(R.string.voice_demo_user_caption)
+    } else {
+        liveState.previousUserUtterance
+    }
+    val agentCaption = if (useLocalizedDemoCaptions) {
+        stringResource(R.string.voice_demo_agent_caption)
+    } else {
+        liveState.activeAgentCaption
     }
 
     val ringPulse = rememberInfiniteTransition(label = "voice_pulse")
@@ -118,7 +137,7 @@ fun VoiceScreen(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        // Minimal top chrome
+        // Minimal top chrome: minimize chevron, room + tabular timer pill, switch-to-chat button
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -128,13 +147,18 @@ fun VoiceScreen(
         ) {
             TownCompactIconButton(
                 iconRes = R.drawable.ic_town_chevron_down,
-                contentDescription = stringResource(R.string.chat_back_a11y),
-                onClick = onMinimize,
+                contentDescription = stringResource(R.string.voice_minimize_a11y),
+                onClick = {
+                    haptics?.tick()
+                    onMinimize()
+                },
                 containerColor = colors.muted,
             )
 
             Row(
                 modifier = Modifier
+                    .weight(1f, fill = false)
+                    .padding(horizontal = 8.dp)
                     .clip(CircleShape)
                     .background(colors.muted)
                     .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -151,18 +175,25 @@ fun VoiceScreen(
                     text = roomName,
                     style = TownTheme.typography.badge,
                     color = colors.inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 Text(
                     text = timerText,
                     style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
                     color = colors.inkMuted,
+                    maxLines = 1,
                 )
             }
 
             TownCompactIconButton(
                 iconRes = R.drawable.ic_town_keyboard,
-                contentDescription = stringResource(R.string.voice_captions),
-                onClick = onSwitchToKeyboard,
+                contentDescription = stringResource(R.string.voice_keyboard_a11y),
+                onClick = {
+                    haptics?.tick()
+                    onSwitchToKeyboard()
+                },
                 containerColor = colors.muted,
             )
         }
@@ -246,7 +277,7 @@ fun VoiceScreen(
             }
         }
 
-        // Large editorial live captions (Arm B graft — zero card box)
+        // Large editorial live captions (Arm B graft — zero card box, smooth AnimatedContent)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -255,20 +286,30 @@ fun VoiceScreen(
             contentAlignment = Alignment.BottomStart,
         ) {
             androidx.compose.animation.AnimatedVisibility(visible = liveState.captionsVisible) {
-                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    if (liveState.previousUserUtterance.isNotBlank()) {
-                        Text(
-                            text = liveState.previousUserUtterance,
-                            style = TownTheme.typography.voiceCaptionPrev,
-                            color = colors.ink,
-                            modifier = Modifier.alpha(0.50f),
-                        )
+                AnimatedContent(
+                    targetState = userCaption to agentCaption,
+                    transitionSpec = {
+                        fadeIn(tween(220)) togetherWith fadeOut(tween(160))
+                    },
+                    label = "voice_live_captions",
+                ) { (prevUser, activeAgent) ->
+                    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        if (prevUser.isNotBlank()) {
+                            Text(
+                                text = prevUser,
+                                style = TownTheme.typography.voiceCaptionPrev,
+                                color = colors.ink,
+                                modifier = Modifier.alpha(0.50f),
+                            )
+                        }
+                        if (activeAgent.isNotBlank()) {
+                            Text(
+                                text = activeAgent,
+                                style = TownTheme.typography.voiceCaptionLive,
+                                color = colors.ink,
+                            )
+                        }
                     }
-                    Text(
-                        text = liveState.activeAgentCaption,
-                        style = TownTheme.typography.voiceCaptionLive,
-                        color = colors.ink,
-                    )
                 }
             }
         }
@@ -278,10 +319,20 @@ fun VoiceScreen(
             muted = liveState.muted,
             speakerOn = liveState.speakerOn,
             captionsVisible = liveState.captionsVisible,
-            onToggleMute = { mediaController.setMuted(!liveState.muted) },
-            onToggleSpeaker = { mediaController.setSpeakerOn(!liveState.speakerOn) },
-            onToggleCaptions = { mediaController.setCaptionsVisible(!liveState.captionsVisible) },
+            onToggleMute = {
+                haptics?.tick()
+                mediaController.setMuted(!liveState.muted)
+            },
+            onToggleSpeaker = {
+                haptics?.tick()
+                mediaController.setSpeakerOn(!liveState.speakerOn)
+            },
+            onToggleCaptions = {
+                haptics?.tick()
+                mediaController.setCaptionsVisible(!liveState.captionsVisible)
+            },
             onEndCall = {
+                haptics?.confirm()
                 mediaController.disconnect()
                 onEndCall()
             },
@@ -310,7 +361,7 @@ private fun AcousticWaveformStrip(
             val norm = (i - (barCount - 1) / 2f) / ((barCount - 1) / 2f)
             val envelope = (1f - norm * norm).coerceIn(0.15f, 1f)
             val wave = if (active) {
-                0.45f + 0.55f * kotlin.math.abs(sin((phase * 2f * PI + i * 0.55).toFloat()))
+                0.45f + 0.55f * abs(sin((phase * 2f * PI + i * 0.55).toFloat()))
             } else {
                 0.18f
             }
@@ -343,7 +394,7 @@ private fun VoiceCallDock(
 
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         Row(
             modifier = Modifier
@@ -360,7 +411,7 @@ private fun VoiceCallDock(
                 .border(0.5.dp, colors.borderHairline, dockShape)
                 .padding(horizontal = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             MorphingCallCircle(
                 iconRes = if (muted) R.drawable.ic_town_mic_off else R.drawable.ic_town_mic,
@@ -387,43 +438,41 @@ private fun VoiceCallDock(
                 onClick = onToggleCaptions,
             )
 
-            // Wide Android 15 Expressive crimson hang-up pill
-            Row(
+            // Wide Android 15 Expressive crimson hang-up pill aligned symmetrically with circle controls
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .height(50.dp)
                     .clip(CircleShape)
                     .background(colors.voiceEnd)
                     .clickable(role = Role.Button, onClick = onEndCall),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
+                contentAlignment = Alignment.Center,
             ) {
                 TownIcon(
                     resId = R.drawable.ic_town_phone_off,
                     contentDescription = stringResource(R.string.voice_end),
-                    size = 19.dp,
+                    size = 21.dp,
                     tint = Color.White,
-                )
-                Spacer(Modifier.width(7.dp))
-                Text(
-                    text = stringResource(R.string.voice_end),
-                    style = TownTheme.typography.button.copy(fontWeight = FontWeight.Medium),
-                    color = Color.White,
                 )
             }
         }
 
+        // Balanced 4-column micro-label row mirroring the exact dock button geometry
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 9.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = stringResource(R.string.voice_mute),
                 style = TownTheme.typography.navLabel,
-                color = colors.inkMuted,
+                color = if (muted) colors.danger else colors.inkMuted,
                 textAlign = TextAlign.Center,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Visible,
                 modifier = Modifier.width(50.dp),
             )
             Text(
@@ -431,6 +480,9 @@ private fun VoiceCallDock(
                 style = TownTheme.typography.navLabel,
                 color = colors.inkMuted,
                 textAlign = TextAlign.Center,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Visible,
                 modifier = Modifier.width(50.dp),
             )
             Text(
@@ -438,16 +490,26 @@ private fun VoiceCallDock(
                 style = TownTheme.typography.navLabel,
                 color = colors.inkMuted,
                 textAlign = TextAlign.Center,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Visible,
                 modifier = Modifier.width(50.dp),
             )
-            Spacer(Modifier.weight(1f))
+            Text(
+                text = stringResource(R.string.voice_end),
+                style = TownTheme.typography.navLabel,
+                color = colors.inkMuted,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
+            )
         }
     }
 }
 
 @Composable
 private fun MorphingCallCircle(
-    iconRes: Int,
+    @DrawableRes iconRes: Int,
     contentDescription: String,
     active: Boolean,
     activeContainer: Color,
@@ -477,6 +539,7 @@ private fun MorphingCallCircle(
 @Preview(showBackground = true, widthDp = 390, heightDp = 844)
 @Composable
 private fun VoiceScreenDarkPreview() {
+    val controller = remember { PreviewVoiceMediaController() }
     TownTheme(darkTheme = true) {
         VoiceScreen(
             roomName = "Acme Launch",
@@ -484,6 +547,7 @@ private fun VoiceScreenDarkPreview() {
             agentName = "Scout",
             agentAvatar = ResolvedAvatarDto("figure:polar_bear:BA4734", "figure", "polar_bear", "avatar_polar_bear", "#BA4734"),
             preparedSession = null,
+            mediaController = controller,
             onMinimize = {},
             onSwitchToKeyboard = {},
             onEndCall = {},

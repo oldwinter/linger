@@ -1,9 +1,20 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import androidx.annotation.DrawableRes
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -23,9 +35,12 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -40,11 +55,15 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.tooling.preview.Preview
@@ -56,22 +75,34 @@ import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.MessageDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
+import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
+import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import java.time.Duration
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import kotlin.math.abs
+
+private val DefaultMentionNames = listOf("Scout", "Deal Modeler", "Research Analyst")
+private val QuickSlashSkills = listOf("/summarize", "/review", "/test")
 
 /**
  * Locked Hybrid v2 Room Chat screen (Arm A — pure Desktop Town faithful):
  * Flush chat canvas (#FFFFFF / #161614), grouped consecutive same-author messages with
  * 32dp .webp avatars, borderless uniform 12dp peer bubbles, warm ink own bubbles with
- * @mention tint, collapsible inline approval row (zero double-nested dark boxes),
- * and Desktop minimal icon-only floating composer (zero 4-bordered text chips).
+ * @mention tint and long-press copy, collapsible inline approval row with localized outcome
+ * badges and 44dp action targets, Room Options and Attach/Reference bottom sheets, and
+ * Desktop minimal floating composer with AnimatedContent voice/send transition.
  */
 @Composable
 fun RoomChatScreen(
@@ -81,12 +112,33 @@ fun RoomChatScreen(
     onDraftChange: (String) -> Unit,
     onSendMessage: (String) -> Unit,
     onDecideCard: (decisionId: String, decision: String, expectedVersion: Long) -> Unit,
+    onTogglePin: (pinned: Boolean) -> Unit,
+    onMarkRead: () -> Unit,
+    onShowToast: (message: String, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+
     var draft by remember(detail.roomId) { mutableStateOf(detail.draft) }
     var webEnabled by remember { mutableStateOf(false) }
+    var showOptionsSheet by remember { mutableStateOf(false) }
+    var showAttachSheet by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+
+    val justNowLabel = stringResource(R.string.common_just_now)
+    val copiedToast = stringResource(R.string.common_copied)
+    val copyHint = stringResource(R.string.chat_copy_hint)
+    val webOnToast = stringResource(R.string.chat_web_on_toast)
+    val webOffToast = stringResource(R.string.chat_web_off_toast)
+    val approvedToast = stringResource(R.string.chat_approval_approved_toast)
+    val skippedToast = stringResource(R.string.chat_approval_skipped_toast)
+    val pinnedToast = stringResource(R.string.rooms_pinned_toast)
+    val unpinnedToast = stringResource(R.string.rooms_unpinned_toast)
+    val markedReadToast = stringResource(R.string.rooms_marked_read_toast)
+    val comingSoonToast = stringResource(R.string.chat_attach_coming_soon)
 
     LaunchedEffect(detail.messages.size) {
         if (detail.messages.isNotEmpty()) {
@@ -95,7 +147,41 @@ fun RoomChatScreen(
     }
 
     val room = detail.room
-    val memberCount = room?.memberPreview?.size?.coerceAtLeast(1) ?: 1
+    val memberCount = remember(room) {
+        when {
+            room == null -> 1
+            room.memberPreview.isNotEmpty() -> room.memberPreview.size
+            room.directPeer != null -> 2
+            else -> 1
+        }
+    }
+
+    fun copyMessageText(text: String) {
+        if (text.isBlank()) return
+        clipboard.setText(AnnotatedString(text))
+        haptics?.confirm()
+        onShowToast(copiedToast, null, null)
+    }
+
+    fun sendCurrentDraft() {
+        val toSend = draft.trim()
+        if (toSend.isNotEmpty()) {
+            draft = ""
+            onSendMessage(toSend)
+        }
+    }
+
+    fun insertDraftToken(token: String) {
+        val prefix = if (draft.isNotEmpty() && !draft.endsWith(" ") && !draft.endsWith("\n")) {
+            "$draft "
+        } else {
+            draft
+        }
+        val updated = "$prefix$token "
+        draft = updated
+        onDraftChange(updated)
+        showAttachSheet = false
+    }
 
     Column(
         modifier = modifier
@@ -114,7 +200,10 @@ fun RoomChatScreen(
             TownCompactIconButton(
                 iconRes = R.drawable.ic_town_back,
                 contentDescription = stringResource(R.string.chat_back_a11y),
-                onClick = onBack,
+                onClick = {
+                    haptics?.tick()
+                    onBack()
+                },
             )
             if (room != null) {
                 TownRoomAvatar(
@@ -143,79 +232,132 @@ fun RoomChatScreen(
             TownCompactIconButton(
                 iconRes = R.drawable.ic_town_waveform,
                 contentDescription = stringResource(R.string.chat_voice_a11y),
-                onClick = onStartVoice,
+                onClick = {
+                    haptics?.tick()
+                    onStartVoice()
+                },
             )
             TownCompactIconButton(
                 iconRes = R.drawable.ic_town_more_horiz,
                 contentDescription = stringResource(R.string.chat_more_a11y),
-                onClick = {},
+                onClick = {
+                    haptics?.tick()
+                    showOptionsSheet = true
+                },
             )
         }
         TownHairline(color = colors.borderHairline)
 
-        // Message stream
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            itemsIndexed(
-                items = detail.messages,
-                key = { _, msg -> msg.id },
-            ) { index, msg ->
-                val prev = detail.messages.getOrNull(index - 1)
-                val sameAuthor = prev != null &&
-                    prev.author.id == msg.author.id &&
-                    prev.card == null &&
-                    msg.card == null
-                val showTimeDivider = index == 0
+        // Message stream or quiet empty-room state
+        if (detail.messages.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(horizontal = 32.dp, vertical = 24.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = stringResource(R.string.chat_empty_room),
+                    style = TownTheme.typography.meta,
+                    color = colors.inkMuted,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                itemsIndexed(
+                    items = detail.messages,
+                    key = { _, msg -> msg.id },
+                ) { index, msg ->
+                    val prev = detail.messages.getOrNull(index - 1)
+                    val next = detail.messages.getOrNull(index + 1)
+                    val showTimeDivider = shouldShowTimeDivider(
+                        index = index,
+                        prev = prev,
+                        current = msg,
+                        justNowLabel = justNowLabel,
+                    )
+                    val sameAuthor = !showTimeDivider &&
+                        prev != null &&
+                        prev.author.id == msg.author.id &&
+                        prev.card == null &&
+                        msg.card == null
 
-                if (showTimeDivider && msg.createdAt.isNotBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = formatCompactTimestamp(msg.createdAt),
-                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                            color = colors.inkSubtle,
-                        )
+                    if (showTimeDivider && msg.createdAt.isNotBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = if (index == 0) 0.dp else 6.dp, bottom = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = formatCompactTimestamp(msg.createdAt, justNowLabel = justNowLabel),
+                                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                                color = colors.inkSubtle,
+                            )
+                        }
                     }
-                }
 
-                val isOwn = msg.author.kind.equals("human", ignoreCase = true)
-                when {
-                    msg.card != null -> {
-                        InlineApprovalMessageRow(
-                            message = msg,
-                            card = msg.card,
-                            actorAvatars = detail.actorAvatars,
-                            onSkip = { onDecideCard(msg.card.decisionId, "denied", msg.card.version) },
-                            onAllow = { onDecideCard(msg.card.decisionId, "approved", msg.card.version) },
-                        )
-                    }
+                    val isOwn = msg.author.kind.equals("human", ignoreCase = true)
+                    when {
+                        msg.card != null -> {
+                            InlineApprovalMessageRow(
+                                message = msg,
+                                card = msg.card,
+                                actorAvatars = detail.actorAvatars,
+                                justNowLabel = justNowLabel,
+                                onSkip = { onDecideCard(msg.card.decisionId, "denied", msg.card.version) },
+                                onAllow = { onDecideCard(msg.card.decisionId, "approved", msg.card.version) },
+                                onFeedback = { approved ->
+                                    onShowToast(if (approved) approvedToast else skippedToast, null, null)
+                                },
+                            )
+                        }
 
-                    isOwn -> {
-                        OwnMessageBubble(message = msg)
-                    }
+                        isOwn -> {
+                            val nextStartsNewDivider = next != null && shouldShowTimeDivider(
+                                index = index + 1,
+                                prev = msg,
+                                current = next,
+                                justNowLabel = justNowLabel,
+                            )
+                            val showOwnTimestamp = next == null ||
+                                nextStartsNewDivider ||
+                                next.author.id != msg.author.id ||
+                                next.card != null
+                            OwnMessageBubble(
+                                message = msg,
+                                showTimestamp = showOwnTimestamp,
+                                justNowLabel = justNowLabel,
+                                copyHint = copyHint,
+                                onCopy = { copyMessageText(msg.rawMessage) },
+                            )
+                        }
 
-                    else -> {
-                        PeerMessageRow(
-                            message = msg,
-                            actorAvatars = detail.actorAvatars,
-                            groupedWithPrevious = sameAuthor,
-                        )
+                        else -> {
+                            PeerMessageRow(
+                                message = msg,
+                                actorAvatars = detail.actorAvatars,
+                                groupedWithPrevious = sameAuthor,
+                                justNowLabel = justNowLabel,
+                                copyHint = copyHint,
+                                onCopy = { copyMessageText(msg.rawMessage) },
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Desktop-minimal floating composer (16dp radius, zero 4-bordered text chips)
+        // Desktop-minimal floating composer (16dp radius, single animated voice/send circle)
         DesktopMinimalComposer(
             draft = draft,
             webEnabled = webEnabled,
@@ -223,25 +365,329 @@ fun RoomChatScreen(
                 draft = it
                 onDraftChange(it)
             },
-            onToggleWeb = { webEnabled = !webEnabled },
-            onStartVoice = onStartVoice,
-            onSend = {
-                val toSend = draft.trim()
-                if (toSend.isNotEmpty()) {
-                    draft = ""
-                    onSendMessage(toSend)
-                }
+            onOpenAttach = { showAttachSheet = true },
+            onToggleWeb = {
+                val next = !webEnabled
+                webEnabled = next
+                onShowToast(if (next) webOnToast else webOffToast, null, null)
             },
+            onStartVoice = onStartVoice,
+            onSend = { sendCurrentDraft() },
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
         )
     }
+
+    if (showOptionsSheet) {
+        RoomOptionsSheet(
+            room = room,
+            actorAvatars = detail.actorAvatars,
+            onDismiss = { showOptionsSheet = false },
+            onStartVoice = {
+                showOptionsSheet = false
+                onStartVoice()
+            },
+            onTogglePin = {
+                val nextPinned = !(room?.isPinned == true)
+                showOptionsSheet = false
+                onTogglePin(nextPinned)
+                onShowToast(if (nextPinned) pinnedToast else unpinnedToast, null, null)
+            },
+            onMarkRead = {
+                showOptionsSheet = false
+                onMarkRead()
+                onShowToast(markedReadToast, null, null)
+            },
+        )
+    }
+
+    if (showAttachSheet) {
+        ComposerAttachSheet(
+            room = room,
+            actorAvatars = detail.actorAvatars,
+            onDismiss = { showAttachSheet = false },
+            onInsertMention = { name -> insertDraftToken("@$name") },
+            onInsertSkill = { skill -> insertDraftToken(skill) },
+            onComingSoon = {
+                showAttachSheet = false
+                onShowToast(comingSoonToast, null, null)
+            },
+        )
+    }
 }
 
 @Composable
-private fun OwnMessageBubble(message: MessageDto) {
+private fun RoomOptionsSheet(
+    room: RoomListItemDto?,
+    actorAvatars: Map<String, ResolvedAvatarDto>,
+    onDismiss: () -> Unit,
+    onStartVoice: () -> Unit,
+    onTogglePin: () -> Unit,
+    onMarkRead: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    val members = remember(room) {
+        buildList {
+            room?.memberPreview?.let { addAll(it) }
+            if (isEmpty()) {
+                room?.directPeer?.let { add(it) }
+            }
+        }.distinctBy { it.id.ifBlank { it.displayName } }
+    }
+    val isPinned = room?.isPinned == true
+
+    TownModalSheet(
+        onDismissRequest = onDismiss,
+        title = stringResource(R.string.chat_options_title),
+        subtitle = room?.name?.takeIf { it.isNotBlank() },
+        contentPadding = PaddingValues(top = 8.dp, bottom = 12.dp),
+    ) {
+        if (members.isNotEmpty()) {
+            Text(
+                text = stringResource(R.string.chat_options_members),
+                style = TownTheme.typography.eyebrow,
+                color = colors.inkMuted,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                members.forEach { member ->
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.widthIn(min = 48.dp, max = 72.dp),
+                    ) {
+                        TownActorAvatar(
+                            actor = member,
+                            actorAvatars = actorAvatars,
+                            size = 36.dp,
+                            cutoutColor = colors.surface,
+                        )
+                        Text(
+                            text = member.displayName,
+                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                            color = colors.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            }
+            TownHairline(
+                color = colors.dividerInset,
+                modifier = Modifier.padding(top = 10.dp, bottom = 4.dp),
+            )
+        }
+
+        TownSheetActionRow(
+            iconRes = R.drawable.ic_town_waveform,
+            label = stringResource(R.string.chat_options_voice),
+            onClick = onStartVoice,
+        )
+        TownSheetActionRow(
+            iconRes = R.drawable.ic_town_pin,
+            label = stringResource(if (isPinned) R.string.chat_options_unpin else R.string.chat_options_pin),
+            showChevron = false,
+            onClick = onTogglePin,
+        )
+        TownSheetActionRow(
+            iconRes = R.drawable.ic_town_check,
+            label = stringResource(R.string.chat_options_mark_read),
+            showChevron = false,
+            onClick = onMarkRead,
+        )
+    }
+}
+
+@Composable
+private fun ComposerAttachSheet(
+    room: RoomListItemDto?,
+    actorAvatars: Map<String, ResolvedAvatarDto>,
+    onDismiss: () -> Unit,
+    onInsertMention: (String) -> Unit,
+    onInsertSkill: (String) -> Unit,
+    onComingSoon: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+
+    val agentMembers = remember(room) {
+        buildList {
+            room?.memberPreview
+                ?.filter { !it.kind.equals("human", ignoreCase = true) && it.displayName.isNotBlank() }
+                ?.let { addAll(it) }
+            room?.directPeer
+                ?.takeIf { !it.kind.equals("human", ignoreCase = true) && it.displayName.isNotBlank() }
+                ?.let { add(it) }
+        }.distinctBy { it.id.ifBlank { it.displayName } }
+    }
+
+    TownModalSheet(
+        onDismissRequest = onDismiss,
+        title = stringResource(R.string.chat_attach_title),
+        contentPadding = PaddingValues(top = 8.dp, bottom = 12.dp),
+    ) {
+        // Quick @Mention row
+        Text(
+            text = stringResource(R.string.chat_attach_mention),
+            style = TownTheme.typography.eyebrow,
+            color = colors.inkMuted,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (agentMembers.isNotEmpty()) {
+                agentMembers.forEach { agent ->
+                    QuickInsertChip(
+                        label = "@${agent.displayName}",
+                        isCode = false,
+                        leading = {
+                            TownActorAvatar(
+                                actor = agent,
+                                actorAvatars = actorAvatars,
+                                size = 20.dp,
+                                cornerRadius = 5.dp,
+                                cutoutColor = colors.muted,
+                            )
+                        },
+                        onClick = {
+                            haptics?.tick()
+                            onInsertMention(agent.displayName)
+                        },
+                    )
+                }
+            } else {
+                DefaultMentionNames.forEach { name ->
+                    QuickInsertChip(
+                        label = "@$name",
+                        isCode = false,
+                        onClick = {
+                            haptics?.tick()
+                            onInsertMention(name)
+                        },
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Quick /Skill row
+        Text(
+            text = stringResource(R.string.chat_attach_skill),
+            style = TownTheme.typography.eyebrow,
+            color = colors.inkMuted,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            QuickSlashSkills.forEach { skill ->
+                QuickInsertChip(
+                    label = skill,
+                    isCode = true,
+                    onClick = {
+                        haptics?.tick()
+                        onInsertSkill(skill)
+                    },
+                )
+            }
+        }
+
+        TownHairline(
+            color = colors.dividerInset,
+            modifier = Modifier.padding(top = 14.dp, bottom = 4.dp),
+        )
+
+        TownSheetActionRow(
+            iconRes = R.drawable.ic_town_image,
+            label = stringResource(R.string.chat_attach_photo),
+            trailingText = stringResource(R.string.chat_attach_coming_soon),
+            showChevron = false,
+            onClick = onComingSoon,
+        )
+        TownSheetActionRow(
+            iconRes = R.drawable.ic_town_folder,
+            label = stringResource(R.string.chat_attach_file),
+            trailingText = stringResource(R.string.chat_attach_coming_soon),
+            showChevron = false,
+            onClick = onComingSoon,
+        )
+    }
+}
+
+@Composable
+private fun QuickInsertChip(
+    label: String,
+    isCode: Boolean,
+    onClick: () -> Unit,
+    leading: (@Composable () -> Unit)? = null,
+) {
+    val colors = TownTheme.colors
+    val shape = RoundedCornerShape(10.dp)
+    Box(
+        modifier = Modifier
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .clip(shape)
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 34.dp)
+                .clip(shape)
+                .background(colors.muted)
+                .border(0.75.dp, colors.borderHairline, shape)
+                .padding(horizontal = 11.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (leading != null) {
+                leading()
+            }
+            Text(
+                text = label,
+                style = if (isCode) {
+                    TownTheme.typography.code.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                } else {
+                    TownTheme.typography.badge.copy(fontSize = 12.5.sp)
+                },
+                color = colors.ink,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun OwnMessageBubble(
+    message: MessageDto,
+    showTimestamp: Boolean,
+    justNowLabel: String,
+    copyHint: String,
+    onCopy: () -> Unit,
+) {
     val colors = TownTheme.colors
     val styled = remember(message.rawMessage, message.segments, colors) {
         buildAnnotatedString {
@@ -272,27 +718,53 @@ private fun OwnMessageBubble(message: MessageDto) {
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.End,
     ) {
-        Box(
-            modifier = Modifier
-                .widthIn(max = 286.dp)
-                .clip(TownTheme.shapes.bubble) // Uniform 12dp radius per DESIGN.md 8.1
-                .background(colors.bubbleOwn)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Text(
-                text = styled,
-                style = TownTheme.typography.body,
-                color = colors.bubbleOwnInk,
-            )
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 286.dp)
+                    .clip(TownTheme.shapes.bubble) // Uniform 12dp radius per DESIGN.md 8.1
+                    .background(colors.bubbleOwn)
+                    .combinedClickable(
+                        onClick = {},
+                        onLongClickLabel = copyHint,
+                        onLongClick = onCopy,
+                    )
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = styled,
+                    style = TownTheme.typography.body,
+                    color = colors.bubbleOwnInk,
+                )
+            }
+
+            if (showTimestamp && message.createdAt.isNotBlank()) {
+                Text(
+                    text = formatCompactTimestamp(message.createdAt, justNowLabel = justNowLabel),
+                    style = TownTheme.typography.badge.tabular().copy(
+                        fontWeight = FontWeight.Normal,
+                        fontSize = 10.5.sp,
+                    ),
+                    color = colors.inkSubtle,
+                    modifier = Modifier.padding(end = 2.dp),
+                )
+            }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PeerMessageRow(
     message: MessageDto,
     actorAvatars: Map<String, ResolvedAvatarDto>,
     groupedWithPrevious: Boolean,
+    justNowLabel: String,
+    copyHint: String,
+    onCopy: () -> Unit,
 ) {
     val colors = TownTheme.colors
     Row(
@@ -327,7 +799,7 @@ private fun PeerMessageRow(
                     )
                     if (message.createdAt.isNotBlank()) {
                         Text(
-                            text = formatCompactTimestamp(message.createdAt),
+                            text = formatCompactTimestamp(message.createdAt, justNowLabel = justNowLabel),
                             style = TownTheme.typography.badge.tabular().copy(
                                 fontWeight = FontWeight.Normal,
                                 fontSize = 11.sp,
@@ -338,12 +810,17 @@ private fun PeerMessageRow(
                 }
             }
 
-            // Borderless warm stone peer bubble (uniform 12dp radius)
+            // Borderless warm stone peer bubble (uniform 12dp radius) with long-press copy
             Box(
                 modifier = Modifier
                     .widthIn(max = 290.dp)
                     .clip(TownTheme.shapes.bubble)
                     .background(colors.bubblePeer)
+                    .combinedClickable(
+                        onClick = {},
+                        onLongClickLabel = copyHint,
+                        onLongClick = onCopy,
+                    )
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
                 Text(
@@ -367,6 +844,8 @@ fun InlineApprovalMessageRow(
     actorAvatars: Map<String, ResolvedAvatarDto>,
     onSkip: () -> Unit,
     onAllow: () -> Unit,
+    justNowLabel: String = "",
+    onFeedback: ((Boolean) -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     Row(
@@ -394,7 +873,7 @@ fun InlineApprovalMessageRow(
                     color = colors.inkSecondary,
                 )
                 Text(
-                    text = formatCompactTimestamp(message.createdAt),
+                    text = formatCompactTimestamp(message.createdAt, justNowLabel = justNowLabel),
                     style = TownTheme.typography.badge.tabular().copy(
                         fontWeight = FontWeight.Normal,
                         fontSize = 11.sp,
@@ -407,6 +886,7 @@ fun InlineApprovalMessageRow(
                 card = card,
                 onSkip = onSkip,
                 onAllow = onAllow,
+                onFeedback = onFeedback,
             )
         }
     }
@@ -418,9 +898,11 @@ fun ApprovalCardBox(
     onSkip: () -> Unit,
     onAllow: () -> Unit,
     defaultExpanded: Boolean = false,
+    onFeedback: ((Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
     var expanded by remember(card.decisionId) { mutableStateOf(defaultExpanded) }
     val command = remember(card) { card.extractedCommand() }
     val cwd = remember(card) { card.extractedCwd() }
@@ -456,9 +938,12 @@ fun ApprovalCardBox(
                     dotColor = colors.warn,
                 )
             } else {
-                val approved = card.outcome == "approved"
+                val approved = card.outcome.equals("approved", ignoreCase = true) ||
+                    card.status.equals("approved", ignoreCase = true)
                 TownBadge(
-                    label = (card.outcome ?: card.status).replaceFirstChar { it.uppercase() },
+                    label = stringResource(
+                        if (approved) R.string.chat_approval_approved else R.string.chat_approval_skipped,
+                    ),
                     dotColor = if (approved) colors.successDot else colors.inkSubtle,
                 )
             }
@@ -505,9 +990,13 @@ fun ApprovalCardBox(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 34.dp)
                     .clip(RoundedCornerShape(6.dp))
-                    .clickable(role = Role.Button) { expanded = !expanded }
-                    .padding(vertical = 2.dp),
+                    .clickable(role = Role.Button) {
+                        haptics?.tick()
+                        expanded = !expanded
+                    }
+                    .padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -538,34 +1027,56 @@ fun ApprovalCardBox(
             ) {
                 Box(
                     modifier = Modifier
-                        .height(34.dp)
+                        .height(TownTheme.spacing.touchTarget)
                         .clip(TownTheme.shapes.control)
-                        .background(colors.muted)
-                        .clickable(role = Role.Button, onClick = onSkip)
-                        .padding(horizontal = 14.dp),
+                        .clickable(role = Role.Button) {
+                            haptics?.confirm()
+                            onSkip()
+                            onFeedback?.invoke(false)
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = stringResource(R.string.chat_approval_skip),
-                        style = TownTheme.typography.button,
-                        color = colors.inkSecondary,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .height(34.dp)
+                            .clip(TownTheme.shapes.control)
+                            .background(colors.muted)
+                            .padding(horizontal = 14.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.chat_approval_skip),
+                            style = TownTheme.typography.button,
+                            color = colors.inkSecondary,
+                        )
+                    }
                 }
                 Spacer(Modifier.width(8.dp))
                 Box(
                     modifier = Modifier
-                        .height(34.dp)
+                        .height(TownTheme.spacing.touchTarget)
                         .clip(TownTheme.shapes.control)
-                        .background(colors.ink)
-                        .clickable(role = Role.Button, onClick = onAllow)
-                        .padding(horizontal = 16.dp),
+                        .clickable(role = Role.Button) {
+                            haptics?.confirm()
+                            onAllow()
+                            onFeedback?.invoke(true)
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = stringResource(R.string.chat_approval_allow),
-                        style = TownTheme.typography.button,
-                        color = colors.onPrimary,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .height(34.dp)
+                            .clip(TownTheme.shapes.control)
+                            .background(colors.ink)
+                            .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.chat_approval_allow),
+                            style = TownTheme.typography.button,
+                            color = colors.onPrimary,
+                        )
+                    }
                 }
             }
         }
@@ -611,12 +1122,14 @@ private fun DesktopMinimalComposer(
     draft: String,
     webEnabled: Boolean,
     onDraftChange: (String) -> Unit,
+    onOpenAttach: () -> Unit,
     onToggleWeb: () -> Unit,
     onStartVoice: () -> Unit,
     onSend: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
     val hasText = draft.isNotBlank()
     val shape = TownTheme.shapes.composer
 
@@ -631,13 +1144,13 @@ private fun DesktopMinimalComposer(
             .clip(shape)
             .background(colors.surface)
             .border(1.dp, colors.borderHairline, shape)
-            .padding(start = 14.dp, end = 10.dp, top = 11.dp, bottom = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(end = 4.dp),
+                .padding(end = 8.dp),
         ) {
             if (draft.isEmpty()) {
                 Text(
@@ -652,6 +1165,15 @@ private fun DesktopMinimalComposer(
                 textStyle = TownTheme.typography.body.copy(color = colors.ink),
                 cursorBrush = SolidColor(colors.ink),
                 maxLines = 5,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(
+                    onSend = {
+                        if (draft.isNotBlank()) {
+                            haptics?.tick()
+                            onSend()
+                        }
+                    },
+                ),
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -662,14 +1184,13 @@ private fun DesktopMinimalComposer(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 ComposerCircleButton(
                     iconRes = R.drawable.ic_town_plus,
                     contentDescription = stringResource(R.string.chat_attach_a11y),
                     containerColor = colors.muted,
                     tint = colors.ink,
-                    onClick = {},
+                    onClick = onOpenAttach,
                 )
                 ComposerCircleButton(
                     iconRes = R.drawable.ic_town_globe,
@@ -682,27 +1203,42 @@ private fun DesktopMinimalComposer(
 
             Spacer(Modifier.weight(1f))
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            // Single dark circular waveform smoothly morphing into solid-ink send arrow when drafting.
+            Box(
+                modifier = Modifier
+                    .size(TownTheme.spacing.touchTarget)
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button) {
+                        haptics?.tick()
+                        if (hasText) onSend() else onStartVoice()
+                    },
+                contentAlignment = Alignment.Center,
             ) {
-                ComposerCircleButton(
-                    iconRes = R.drawable.ic_town_mic,
-                    contentDescription = stringResource(R.string.chat_mic_a11y),
-                    containerColor = Color.Transparent,
-                    tint = colors.inkMuted,
-                    onClick = onStartVoice,
-                )
-                // Dark circular waveform swaps cleanly to solid-ink ArrowUp send when drafting.
-                ComposerCircleButton(
-                    iconRes = if (hasText) R.drawable.ic_town_send_up else R.drawable.ic_town_waveform,
-                    contentDescription = stringResource(
-                        if (hasText) R.string.chat_send_a11y else R.string.chat_voice_a11y,
-                    ),
-                    containerColor = colors.ink,
-                    tint = colors.onPrimary,
-                    onClick = if (hasText) onSend else onStartVoice,
-                )
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(colors.ink),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AnimatedContent(
+                        targetState = hasText,
+                        transitionSpec = {
+                            (fadeIn(tween(130)) + scaleIn(initialScale = 0.82f, animationSpec = tween(130)))
+                                .togetherWith(fadeOut(tween(100)) + scaleOut(targetScale = 0.82f, animationSpec = tween(100)))
+                        },
+                        label = "composer_primary_action",
+                    ) { sending ->
+                        TownIcon(
+                            resId = if (sending) R.drawable.ic_town_send_up else R.drawable.ic_town_waveform,
+                            contentDescription = stringResource(
+                                if (sending) R.string.chat_send_a11y else R.string.chat_voice_a11y,
+                            ),
+                            size = 17.dp,
+                            tint = colors.onPrimary,
+                        )
+                    }
+                }
             }
         }
     }
@@ -710,27 +1246,85 @@ private fun DesktopMinimalComposer(
 
 @Composable
 private fun ComposerCircleButton(
-    iconRes: Int,
+    @DrawableRes iconRes: Int,
     contentDescription: String,
     containerColor: Color,
     tint: Color,
     onClick: () -> Unit,
 ) {
+    val haptics = TownTheme.haptics
     Box(
         modifier = Modifier
-            .size(32.dp)
+            .size(TownTheme.spacing.touchTarget)
             .clip(CircleShape)
-            .background(containerColor)
-            .clickable(role = Role.Button, onClick = onClick),
+            .clickable(role = Role.Button) {
+                haptics?.tick()
+                onClick()
+            },
         contentAlignment = Alignment.Center,
     ) {
-        TownIcon(
-            resId = iconRes,
-            contentDescription = contentDescription,
-            size = 17.dp,
-            tint = tint,
-        )
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(containerColor),
+            contentAlignment = Alignment.Center,
+        ) {
+            TownIcon(
+                resId = iconRes,
+                contentDescription = contentDescription,
+                size = 17.dp,
+                tint = tint,
+            )
+        }
     }
+}
+
+private fun shouldShowTimeDivider(
+    index: Int,
+    prev: MessageDto?,
+    current: MessageDto,
+    justNowLabel: String,
+): Boolean {
+    if (current.createdAt.isBlank()) return false
+    if (index == 0 || prev == null) return true
+    val prevStamp = formatCompactTimestamp(prev.createdAt, justNowLabel = justNowLabel)
+    val currStamp = formatCompactTimestamp(current.createdAt, justNowLabel = justNowLabel)
+    if (currStamp.isBlank() || currStamp == prevStamp) return false
+
+    val prevInstant = parseIsoInstantOrNull(prev.createdAt)
+    val currInstant = parseIsoInstantOrNull(current.createdAt)
+    if (prevInstant != null && currInstant != null) {
+        val zone = ZoneId.systemDefault()
+        if (prevInstant.atZone(zone).toLocalDate() != currInstant.atZone(zone).toLocalDate()) {
+            return true
+        }
+        return abs(Duration.between(prevInstant, currInstant).toMinutes()) >= 10L
+    }
+
+    val prevMins = parseClockMinutesOrNull(prevStamp)
+    val currMins = parseClockMinutesOrNull(currStamp)
+    if (prevMins != null && currMins != null) {
+        return abs(currMins - prevMins) >= 10
+    }
+
+    return true
+}
+
+private fun parseIsoInstantOrNull(raw: String): Instant? {
+    val trimmed = raw.trim()
+    if (!trimmed.contains('T')) return null
+    return runCatching { OffsetDateTime.parse(trimmed).toInstant() }
+        .getOrElse { runCatching { Instant.parse(trimmed) }.getOrNull() }
+}
+
+private fun parseClockMinutesOrNull(stamp: String): Int? {
+    val parts = stamp.split(':')
+    if (parts.size != 2) return null
+    val hour = parts[0].toIntOrNull() ?: return null
+    val minute = parts[1].toIntOrNull() ?: return null
+    if (hour !in 0..23 || minute !in 0..59) return null
+    return hour * 60 + minute
 }
 
 @Preview(showBackground = true, widthDp = 390, heightDp = 844)
@@ -751,6 +1345,9 @@ private fun RoomChatScreenPreview() {
             onDraftChange = {},
             onSendMessage = {},
             onDecideCard = { _, _, _ -> },
+            onTogglePin = {},
+            onMarkRead = {},
+            onShowToast = { _, _, _ -> },
         )
     }
 }

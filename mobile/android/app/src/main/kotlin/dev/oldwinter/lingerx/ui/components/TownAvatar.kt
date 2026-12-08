@@ -39,7 +39,7 @@ import dev.oldwinter.lingerx.ui.theme.TownTheme
  */
 data class CanonicalAvatarEntry(
     val figure: String,
-    @DrawableRes val drawableRes: Int,
+    @param:DrawableRes val drawableRes: Int,
     val defaultBg: Color,
 )
 
