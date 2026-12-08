@@ -683,7 +683,11 @@ export class MeetingCoachEngine {
       this.#claims.splice(0, this.#claims.length - MAX_TRACKED_CLAIMS);
     }
 
-    const llmDrafts = await this.#enrichWithLocalLlm(chunk, signal);
+    // Skip local LLM inference while muted so quiet mode keeps 90s rolling
+    // context and deterministic claim tracking at zero GPU cost.
+    const llmDrafts = this.#quietMode
+      ? []
+      : await this.#enrichWithLocalLlm(chunk, signal);
 
     // Prioritize commitments/risks first, then key figures, then jargon glosses.
     const candidates: CoachCardDraft[] = [
