@@ -46,6 +46,8 @@ const (
 var claudeAuthCheckMu sync.Mutex
 
 var (
+	// ErrRuntimeHomeInUse reports that another active Operation or eviction
+	// currently owns the requested Runtime home directory.
 	ErrRuntimeHomeInUse     = errors.New("Runtime home is already in use")
 	errStaleRuntimeHomeLock = errors.New("Runtime home lock was replaced during acquisition")
 )
