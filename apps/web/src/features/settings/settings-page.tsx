@@ -34,7 +34,6 @@ import {
   setLocalAiLabEnabled,
   useLocalAiLabEnabled,
 } from "./local-ai-lab-toggle";
-import { SaveDiagnosticsButton } from "./save-diagnostics-button";
 import { settingsMessages } from "./settings.messages";
 
 type NavScrollFade = "none" | "left" | "right" | "both";
@@ -217,7 +216,6 @@ export function SettingsLayout() {
             </div>
           ) : null}
         </nav>
-        <SaveDiagnosticsButton className="shrink-0 md:mt-3" />
       </aside>
       <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">
         <Suspense
