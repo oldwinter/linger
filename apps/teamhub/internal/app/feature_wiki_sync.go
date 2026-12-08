@@ -887,11 +887,15 @@ func runWikiGardenExport(
 			continue
 		}
 		if len(allFindings) == 0 {
+			safeTitle := res.Title
+			if safeTitle == "" {
+				safeTitle = res.Slug
+			}
 			pages = append(pages, gardenExportPageData{
 				DocumentID:        page.DocumentID,
 				PageKey:           page.PageKey,
 				Slug:              res.Slug,
-				Title:             title,
+				Title:             safeTitle,
 				Collection:        collection,
 				UpdatedAt:         updatedAt,
 				OriginalMarkdown:  rawMarkdown,
@@ -1000,7 +1004,8 @@ func deriveWikiPageTitle(pageKey, markdown string) string {
 	if base == "" {
 		return "Untitled"
 	}
-	return truncateRunes(strings.ToUpper(base[:1])+base[1:], 255)
+	first, size := utf8.DecodeRuneInString(base)
+	return truncateRunes(strings.ToUpper(string(first))+base[size:], 255)
 }
 
 func truncateRunes(value string, limit int) string {

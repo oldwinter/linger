@@ -201,20 +201,67 @@ export function collectionFromPageKey(pageKey: string): string {
 }
 
 function yamlQuote(value: string): string {
-  const escaped = value
-    .replaceAll("\\", "\\\\")
-    .replaceAll('"', '\\"')
-    .replaceAll("\n", "\\n");
+  let escaped = "";
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i]!;
+    switch (ch) {
+      case "\\":
+        escaped += "\\\\";
+        break;
+      case '"':
+        escaped += '\\"';
+        break;
+      case "\n":
+        escaped += "\\n";
+        break;
+      case "\r":
+        escaped += "\\r";
+        break;
+      case "\t":
+        escaped += "\\t";
+        break;
+      default:
+        escaped += ch;
+        break;
+    }
+  }
   return `"${escaped}"`;
 }
 
 function yamlUnquote(value: string): string {
   if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-    return value
-      .slice(1, -1)
-      .replaceAll("\\n", "\n")
-      .replaceAll('\\"', '"')
-      .replaceAll("\\\\", "\\");
+    const inner = value.slice(1, -1);
+    let out = "";
+    for (let i = 0; i < inner.length; i += 1) {
+      const ch = inner[i]!;
+      if (ch === "\\" && i + 1 < inner.length) {
+        i += 1;
+        const next = inner[i]!;
+        switch (next) {
+          case "\\":
+            out += "\\";
+            break;
+          case '"':
+            out += '"';
+            break;
+          case "n":
+            out += "\n";
+            break;
+          case "r":
+            out += "\r";
+            break;
+          case "t":
+            out += "\t";
+            break;
+          default:
+            out += `\\${next}`;
+            break;
+        }
+        continue;
+      }
+      out += ch;
+    }
+    return out;
   }
   if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
     return value.slice(1, -1).replaceAll("''", "'");

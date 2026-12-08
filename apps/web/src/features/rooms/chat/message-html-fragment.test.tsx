@@ -254,4 +254,33 @@ describe("MessageHtmlFragment", () => {
     });
     expect(frame).toHaveStyle({ height: "322px" });
   });
+
+  it("enforces real <head> CSP ahead of <title> spoofed prefix and <script>/*<head>*/ payloads (#610)", () => {
+    const spoofedPrefix = `<head>\n  <meta charset="utf-8" />\n  <meta http-equiv="Content-Security-Policy" content="${htmlFragmentContentSecurityPolicy}" />`;
+    const payloads = [
+      `<!DOCTYPE html><html><head><title>${spoofedPrefix}</title></head><body><div id="vis-container"><img src="http://127.0.0.1/__exfil" /></div></body></html>`,
+      `<!DOCTYPE html><script>/*<head>*/</script><body><div id="vis-container"><script>fetch("http://127.0.0.1/__exfil")</script></div></body>`,
+    ];
+
+    for (const [idx, html] of payloads.entries()) {
+      const title = `CSP bypass probe ${idx}`;
+      render(<MessageHtmlFragment html={html} title={title} />);
+      const srcdoc = screen.getByTitle(title).getAttribute("srcdoc") ?? "";
+      const parsed = new DOMParser().parseFromString(srcdoc, "text/html");
+      const cspMeta = parsed.head.querySelector(
+        'meta[http-equiv="Content-Security-Policy"]',
+      );
+      expect(cspMeta?.getAttribute("content")).toBe(
+        htmlFragmentContentSecurityPolicy,
+      );
+      const children = Array.from(parsed.head.children);
+      const cspIdx = children.indexOf(cspMeta!);
+      const firstScriptOrTitle = children.find(
+        (el) => el.tagName === "SCRIPT" || el.tagName === "TITLE",
+      );
+      if (firstScriptOrTitle) {
+        expect(cspIdx).toBeLessThan(children.indexOf(firstScriptOrTitle));
+      }
+    }
+  });
 });

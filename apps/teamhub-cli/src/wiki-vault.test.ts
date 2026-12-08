@@ -79,6 +79,35 @@ describe("wiki-vault Obsidian & frontmatter helpers", () => {
     expect(parsed.body).not.toContain("linger_page_key");
   });
 
+  it("round-trips backslashes and escape sequences in YAML frontmatter without corrupting titles (#606)", () => {
+    const titles = [
+      "C:\\notes\\new-doc",
+      'C:\\t\\r\\n"quoted"\\end',
+      "line1\nline2\\nliteral",
+      "trailing-backslash\\",
+      "tab\tand\rcr",
+    ];
+    for (const title of titles) {
+      const rendered = renderVaultMarkdown(
+        {
+          title,
+          collection: "topics",
+          page_key: "topics/escapes.md",
+          document_id: "document_escape",
+          version_id: "version_escape",
+          sha256: sha256Hex("# Body\n"),
+          tags: ["lingerx-wiki", title],
+        },
+        "# Body\n",
+        false,
+      );
+      const parsed = parseVaultMarkdown(rendered);
+      expect(parsed.hasFrontmatter).toBe(true);
+      expect(parsed.meta.title).toBe(title);
+      expect(parsed.meta.tags).toEqual(["lingerx-wiki", title]);
+    }
+  });
+
   it("rejects path traversal and malformed Wiki page keys", () => {
     expect(validateVaultPageKey("topics/adr-001.md")).toBe("topics/adr-001.md");
     for (const bad of [

@@ -115,13 +115,38 @@ const PATH_OR_URL_PATTERNS: readonly RegExp[] = [
 ];
 
 const DESTRUCTIVE_COMMAND_RE =
-  /(?:\brm\b|\brmdir\b|\bsudo\b|\bdoas\b|\bchmod\b|\bchown\b|\bmkfs\b|\bdd\s+if=|\bdiskutil\s+erase\b|\bgit\s+push\b|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[a-z]*f|\bdrop\s+(?:table|database)\b|\bdelete\s+from\b|\btruncate\s+table\b|\b(?:curl|wget)\b|\b(?:bash|sh|zsh|dash|fish)\s+-[a-z]*c\b|\bpython3?\s+-[a-z]*c\b|\bnode\s+-[a-z]*e\b|\b(?:perl|ruby)\s+-[a-z]*e\b|\beval\b|\bkill\s+-9\b|\bpkill\b|\bkillall\b|\bshutdown\b|\breboot\b)/iu;
+  /(?:\brm\b|\brmdir\b|\bsudo\b|\bdoas\b|\bchmod\b|\bchown\b|\bmkfs\b|\bdd\s+if=|\bdiskutil\s+erase\b|\bgit\s+push\b|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[a-z]*f|\bdrop\s+(?:table|database)\b|\bdelete\s+from\b|\btruncate\s+table\b|\b(?:curl|wget|nc|netcat|ncat|socat|ssh|scp|sftp)\b|\b(?:bash|sh|zsh|dash|fish)\s+-[a-z]*c\b|\bpython3?\s+-[a-z]*c\b|\bnode\s+-[a-z]*e\b|\b(?:perl|ruby)\s+-[a-z]*e\b|\beval\b|\bkill\s+-9\b|\bpkill\b|\bkillall\b|\bshutdown\b|\breboot\b)/iu;
 
 const SENSITIVE_TARGET_RE =
   /(?:\.lingerx\b|\.orca\b|\.ssh\b|\.aws\b|\.gnupg\b|\.kube\b|\.docker\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.git-credentials\b|\.env(?:\b|\.)|credentials?\.json\b|keychain|id_rsa\b|id_ed25519\b|id_ecdsa\b|id_dsa\b|\/etc\/shadow\b|\/etc\/passwd\b|\/etc\/master\.passwd\b|\.(?:pem|key|p8|p12|pfx|kdbx)\b)/iu;
 
 const SHELL_METACHAR_RE =
-  /(?:&&|\|\||[;`|<>]|[\r\n]|\$\(|(?:^|\s)-(?:exec|execdir|ok|delete)\b)/u;
+  /(?:&&|\|\||[;`|<>]|[\r\n]|\$\(|\$\{|(?:^|\s)-(?:exec|execdir|ok|okdir|delete|fprint|fprintf|fls)\b|(?:^|\s)--delete\b)/iu;
+
+const HIGH_RISK_JSON_KEYS = new Set<string>([
+  "cmd",
+  "command",
+  "commandline",
+  "command_line",
+  "shell",
+  "script",
+  "code",
+  "exec",
+  "eval",
+  "delete",
+  "remove",
+  "overwrite",
+  "write",
+  "patch",
+  "diff",
+  "body",
+  "url",
+  "endpoint",
+]);
+
+const MAX_JSON_INSPECT_BYTES = 65_536;
+const MAX_JSON_INSPECT_DEPTH = 16;
+const MAX_JSON_INSPECT_NODES = 256;
 
 const HIGH_RISK_AGENT_CHANGE_FIELDS = new Set<string>([
   "prompt",
@@ -136,15 +161,100 @@ const HIGH_RISK_AGENT_CHANGE_FIELDS = new Set<string>([
 const READ_ONLY_TOOL_RE =
   /^(?:read|list|get|view|search|find|grep|status|inspect|describe|ls|cat|head|tail)(?:[_-]|$)/iu;
 
-function isJsonObjectInput(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    return typeof parsed === "object" && parsed !== null;
-  } catch {
-    return false;
+function hasUnsafeCommandOrTargetText(text: string): boolean {
+  return (
+    DESTRUCTIVE_COMMAND_RE.test(text) ||
+    SENSITIVE_TARGET_RE.test(text) ||
+    SHELL_METACHAR_RE.test(text)
+  );
+}
+
+/**
+ * Inspects runtime permission input (both plain shell text and JSON payloads)
+ * for destructive commands, sensitive paths, shell metacharacters, and
+ * execution-oriented JSON keys. Fails closed (`true`) on malformed or overly
+ * deep/large JSON payloads so read-only tool prefixes cannot downgrade risk.
+ */
+function hasUnsafeRuntimePermissionInput(raw: string): boolean {
+  if (raw.length > MAX_JSON_INSPECT_BYTES) return true;
+  if (DESTRUCTIVE_COMMAND_RE.test(raw) || SENSITIVE_TARGET_RE.test(raw)) {
+    return true;
   }
+
+  const trimmed = raw.trim();
+  const looksLikeJson =
+    trimmed.startsWith("{") ||
+    trimmed.startsWith("[") ||
+    trimmed.startsWith('"');
+  if (!looksLikeJson) {
+    return SHELL_METACHAR_RE.test(raw);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    // Malformed JSON-like payload: fail closed instead of bypassing checks.
+    return true;
+  }
+
+  let visited = 0;
+  const walk = (node: unknown, depth: number): boolean => {
+    visited += 1;
+    if (depth > MAX_JSON_INSPECT_DEPTH || visited > MAX_JSON_INSPECT_NODES) {
+      return true;
+    }
+    if (typeof node === "string") {
+      if (hasUnsafeCommandOrTargetText(node)) return true;
+      const nested = node.trim();
+      if (
+        depth < MAX_JSON_INSPECT_DEPTH &&
+        (nested.startsWith("{") || nested.startsWith("["))
+      ) {
+        try {
+          const inner: unknown = JSON.parse(nested);
+          if (typeof inner === "object" && inner !== null) {
+            return walk(inner, depth + 1);
+          }
+        } catch {
+          // Plain string that happens to start with '{' or '['; already regex-checked.
+        }
+      }
+      return false;
+    }
+    if (Array.isArray(node)) {
+      const stringItems: string[] = [];
+      for (const item of node) {
+        if (typeof item === "string") {
+          stringItems.push(item);
+        }
+        if (walk(item, depth + 1)) return true;
+      }
+      if (
+        stringItems.length >= 2 &&
+        hasUnsafeCommandOrTargetText(stringItems.join(" "))
+      ) {
+        return true;
+      }
+      return false;
+    }
+    if (typeof node === "object" && node !== null) {
+      for (const [key, value] of Object.entries(
+        node as Record<string, unknown>,
+      )) {
+        if (
+          HIGH_RISK_JSON_KEYS.has(key.trim().toLowerCase()) ||
+          hasUnsafeCommandOrTargetText(key)
+        ) {
+          return true;
+        }
+        if (walk(value, depth + 1)) return true;
+      }
+    }
+    return false;
+  };
+
+  return walk(parsed, 0);
 }
 
 /**
@@ -201,23 +311,30 @@ function sanitizeTextLine(
 export function classifyDecisionRiskTier(
   card: DecisionRequestedMessageCard,
 ): HudDecisionRiskTier {
+  if (!card || typeof card !== "object") return "high";
   switch (card.kind) {
     case "runtime_permission": {
       const view = card.runtime_permission;
-      if (!view) return "high";
-      if (view.patch?.trim() || view.script?.body?.trim()) return "high";
-      if (view.kind === "gui") return "high";
+      if (!view || typeof view !== "object") return "high";
       if (
-        DESTRUCTIVE_COMMAND_RE.test(view.input) ||
-        DESTRUCTIVE_COMMAND_RE.test(view.title) ||
-        SENSITIVE_TARGET_RE.test(view.input) ||
-        SENSITIVE_TARGET_RE.test(view.title)
+        (typeof view.patch === "string" && view.patch.trim()) ||
+        (typeof view.script?.body === "string" && view.script.body.trim())
       ) {
         return "high";
       }
+      if (view.kind === "gui") return "high";
+      if (typeof view.tool !== "string" || typeof view.input !== "string") {
+        return "high";
+      }
+      const title = typeof view.title === "string" ? view.title : "";
+      const rationale =
+        typeof view.rationale === "string" ? view.rationale : "";
       if (
-        !isJsonObjectInput(view.input) &&
-        SHELL_METACHAR_RE.test(view.input)
+        DESTRUCTIVE_COMMAND_RE.test(title) ||
+        DESTRUCTIVE_COMMAND_RE.test(rationale) ||
+        SENSITIVE_TARGET_RE.test(title) ||
+        SENSITIVE_TARGET_RE.test(rationale) ||
+        hasUnsafeRuntimePermissionInput(view.input)
       ) {
         return "high";
       }
@@ -232,10 +349,14 @@ export function classifyDecisionRiskTier(
       return "high";
     case "agent_change": {
       const view = card.agent_change;
-      if (!view) return "high";
+      if (!view || typeof view !== "object") return "high";
+      if (!Array.isArray(view.changes)) return "high";
       if (
-        view.changes.some((change) =>
-          HIGH_RISK_AGENT_CHANGE_FIELDS.has(change.field.toLowerCase()),
+        view.changes.some(
+          (change) =>
+            !change ||
+            typeof change.field !== "string" ||
+            HIGH_RISK_AGENT_CHANGE_FIELDS.has(change.field.toLowerCase()),
         )
       ) {
         return "high";
@@ -263,32 +384,41 @@ export function classifyDecisionRiskTier(
 export function summarizeDecisionAction(
   card: DecisionRequestedMessageCard,
 ): string | undefined {
+  if (!card || typeof card !== "object") return undefined;
   if (card.runtime_permission) {
     const view = card.runtime_permission;
-    const base = view.rationale?.trim() || `${view.tool}: ${view.title}`;
+    const rationale =
+      typeof view.rationale === "string" ? view.rationale.trim() : "";
+    const tool = typeof view.tool === "string" ? view.tool : "";
+    const title = typeof view.title === "string" ? view.title : "";
+    const base = rationale || `${tool}: ${title}`;
     return sanitizeTextLine(base, MAX_SUMMARY_LINE_LENGTH) || undefined;
   }
   if (card.connector_write) {
     const view = card.connector_write;
+    const firstTo = Array.isArray(view.message?.to)
+      ? view.message?.to[0]
+      : undefined;
+    const firstFieldVal = Array.isArray(view.fields)
+      ? view.fields[0]?.value
+      : undefined;
     const target =
-      view.message?.destination ||
-      view.message?.to?.[0] ||
-      view.fields?.[0]?.value ||
-      view.account;
+      view.message?.destination || firstTo || firstFieldVal || view.account;
     const combined = target
-      ? `${view.app} · ${view.title} (${target})`
-      : `${view.app} · ${view.title}`;
+      ? `${view.app ?? ""} · ${view.title ?? ""} (${target})`
+      : `${view.app ?? ""} · ${view.title ?? ""}`;
     return sanitizeTextLine(combined, MAX_SUMMARY_LINE_LENGTH) || undefined;
   }
   if (card.agent_change) {
     const view = card.agent_change;
-    const fields = view.changes.map((c) => c.field).join(", ");
-    return (
-      sanitizeTextLine(
-        `${view.action} ${view.agent_name} (${fields})`,
-        MAX_SUMMARY_LINE_LENGTH,
-      ) || undefined
-    );
+    const changes = Array.isArray(view.changes) ? view.changes : [];
+    const fields = changes
+      .map((c) => (typeof c?.field === "string" ? c.field.trim() : ""))
+      .filter((f) => f.length > 0)
+      .join(", ");
+    const base = `${view.action ?? "update"} ${view.agent_name ?? ""}`.trim();
+    const combined = fields ? `${base} (${fields})` : base;
+    return sanitizeTextLine(combined, MAX_SUMMARY_LINE_LENGTH) || undefined;
   }
   if (card.room_creation) {
     return (
@@ -300,7 +430,7 @@ export function summarizeDecisionAction(
     const view = card.external_access_request;
     return (
       sanitizeTextLine(
-        `${view.provider}: ${view.external_display_name}`,
+        `${view.provider ?? ""}: ${view.external_display_name ?? ""}`,
         MAX_SUMMARY_LINE_LENGTH,
       ) || undefined
     );
@@ -311,30 +441,31 @@ export function summarizeDecisionAction(
 export function toHudNeedsYouItem(
   item: NeedsYouInboxDecisionItem,
 ): HudNeedsYouItem {
-  const riskTier = classifyDecisionRiskTier(item.card);
-  const canInlineApprove = INLINE_DECISION_KINDS.has(item.card.kind);
-  const actionSummary = summarizeDecisionAction(item.card);
+  const card = item.card;
+  const riskTier = classifyDecisionRiskTier(card);
+  const kind = card?.kind ?? "question";
+  const canInlineApprove = INLINE_DECISION_KINDS.has(kind);
+  const actionSummary = summarizeDecisionAction(card);
   const requesterName = sanitizeLiveActivityLabel(
-    item.card.requester.display_name,
+    card?.requester?.display_name,
     DEFAULT_AGENT_LABEL,
   );
   const title =
-    sanitizeTextLine(item.card.title, MAX_SUMMARY_LINE_LENGTH) || requesterName;
+    sanitizeTextLine(card?.title, MAX_SUMMARY_LINE_LENGTH) || requesterName;
+  const rawRoomName = typeof item.room_name === "string" ? item.room_name : "";
   return {
     decisionId: item.decision_id,
-    expectedVersion: item.card.version,
+    expectedVersion: card?.version ?? 0,
     roomId: item.room_id,
-    roomName: sanitizeTextLine(item.room_name, 64) || item.room_name,
+    roomName: sanitizeTextLine(rawRoomName, 64) || rawRoomName,
     requesterName,
-    kind: item.card.kind,
+    kind,
     title,
     ...(actionSummary ? { actionSummary } : {}),
     riskTier,
     canInlineApprove,
     requiresSecondStepConfirm: riskTier === "high",
-    ...(item.card.kind === "room_creation"
-      ? { requiresDenyComment: true }
-      : {}),
+    ...(kind === "room_creation" ? { requiresDenyComment: true } : {}),
   };
 }
 
@@ -791,7 +922,13 @@ export class PocketHandoffModule implements Module {
 
       const decisions = Array.isArray(body.decisions)
         ? body.decisions
-            .filter((item) => !item.snoozed && item.card?.status === "pending")
+            .filter(
+              (item) =>
+                item != null &&
+                typeof item === "object" &&
+                !item.snoozed &&
+                item.card?.status === "pending",
+            )
             .map(toHudNeedsYouItem)
         : [];
       const waitingItems = Array.isArray(body.waiting_work_items)

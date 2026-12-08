@@ -4,29 +4,87 @@ export const htmlFragmentContentSecurityPolicy =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: 'self'; connect-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
 const htmlFragmentCspMetaTag = `<meta http-equiv="Content-Security-Policy" content="${htmlFragmentContentSecurityPolicy}" />`;
-const wrappedFragmentCspPrefix = `<head>\n  <meta charset="utf-8" />\n  ${htmlFragmentCspMetaTag}`;
+const trustedHostedDocumentPrefix = `<!DOCTYPE html>\n<html lang="en">\n<head>\n  <meta charset="utf-8" />\n  ${htmlFragmentCspMetaTag}\n`;
 
-function ensureFragmentContentSecurityPolicy(html: string): string {
-  const headPrefixIdx = html.indexOf(wrappedFragmentCspPrefix);
-  if (headPrefixIdx >= 0 && !html.slice(0, headPrefixIdx).includes("<!--")) {
+const safeHtmlRootAttrNameRe = /^(?:lang|dir|class|data-[a-z0-9-]+)$/i;
+const safeBodyAttrNameRe = /^[a-zA-Z_:][a-zA-Z0-9_.:-]*$/;
+
+function escapeHtmlAttrValue(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function serializeElementAttributes(
+  element: Element | null,
+  namePattern: RegExp,
+): string {
+  if (!element) return "";
+  let attrs = "";
+  for (const attr of Array.from(element.attributes)) {
+    if (!namePattern.test(attr.name)) continue;
+    attrs += ` ${attr.name}="${escapeHtmlAttrValue(attr.value)}"`;
+  }
+  return attrs;
+}
+
+function stripMetaRefreshElements(doc: Document): void {
+  for (const meta of Array.from(doc.querySelectorAll("meta[http-equiv]"))) {
+    const equiv = meta.getAttribute("http-equiv")?.trim().toLowerCase();
+    if (equiv === "refresh") {
+      meta.remove();
+    }
+  }
+}
+
+function isTrustedWrappedFragmentDocument(html: string): boolean {
+  return (
+    html.startsWith(trustedHostedDocumentPrefix) &&
+    html.endsWith(`\n  ${fragmentSizeReporterScript()}\n</body>\n</html>\n`)
+  );
+}
+
+/**
+ * Rebuilds an arbitrary HTML document with a fresh, unforgeable <head> whose
+ * very first directive is the strict fragment CSP <meta>. Never relies on
+ * substring/regex matching of <head> or a forged CSP prefix, so payloads inside
+ * <title>, <script>, <style>, <textarea>, comments, or attributes cannot bypass
+ * the sandbox Content-Security-Policy.
+ */
+function hostCompleteHtmlDocument(html: string): string {
+  if (isTrustedWrappedFragmentDocument(html)) {
     return html;
   }
-  if (/<head\b[^>]*>/i.test(html)) {
-    return html.replace(/<head\b[^>]*>/i, `$&\n  ${htmlFragmentCspMetaTag}`);
-  }
-  if (/<html\b[^>]*>/i.test(html)) {
-    return html.replace(
-      /<html\b[^>]*>/i,
-      `$&\n<head>\n  ${htmlFragmentCspMetaTag}\n</head>`,
+
+  if (typeof DOMParser === "function") {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    stripMetaRefreshElements(doc);
+    const htmlAttrs = serializeElementAttributes(
+      doc.documentElement,
+      safeHtmlRootAttrNameRe,
     );
-  }
-  if (/^<!DOCTYPE\s+html[^>]*>/i.test(html)) {
-    return html.replace(
-      /^<!DOCTYPE\s+html[^>]*>/i,
-      `$&\n<head>\n  ${htmlFragmentCspMetaTag}\n</head>`,
+    const bodyAttrs = serializeElementAttributes(doc.body, safeBodyAttrNameRe);
+    const headHtml = doc.head ? doc.head.innerHTML : "";
+    const bodyHtml = doc.body ? doc.body.innerHTML : "";
+    const hasSizeReporter = Array.from(doc.querySelectorAll("script")).some(
+      (script) =>
+        script.textContent?.includes(htmlFragmentSizeMessageType) ?? false,
     );
+    const reporter = hasSizeReporter ? "" : fragmentSizeReporterScript();
+    return `<!DOCTYPE html>\n<html${htmlAttrs}>\n<head>\n  <meta charset="utf-8" />\n  ${htmlFragmentCspMetaTag}\n${headHtml}\n</head>\n<body${bodyAttrs}>${bodyHtml}${reporter}</body>\n</html>`;
   }
-  return `${htmlFragmentCspMetaTag}\n${html}`;
+
+  // Non-DOM fallback: unconditionally prepend a real <head> containing our CSP
+  // at byte 0 after stripping only a clean leading doctype.
+  const withoutDoctype = html.replace(
+    /^[\uFEFF\s]*(?:<!DOCTYPE\s+html\s*>[\s]*)?/i,
+    "",
+  );
+  const cspShell = `<!DOCTYPE html>\n<html>\n<head>\n  <meta charset="utf-8" />\n  ${htmlFragmentCspMetaTag}\n</head>\n${withoutDoctype}`;
+  return ensureFragmentSizeReporter(cspShell);
 }
 
 function fragmentSizeReporterScript() {
@@ -107,7 +165,9 @@ function ensureFragmentSizeReporter(html: string) {
 }
 
 function isHostedVisDocument(html: string) {
-  return /^<!DOCTYPE html/i.test(html) && /id=["']vis-container["']/.test(html);
+  return (
+    /^<!DOCTYPE html/i.test(html) && /id=["']vis-container["']/i.test(html)
+  );
 }
 
 interface HtmlFragmentDocumentParts {
@@ -125,6 +185,7 @@ function extractHtmlFragmentDocumentParts(
   if (typeof DOMParser !== "function") return null;
 
   const document = new DOMParser().parseFromString(trimmed, "text/html");
+  stripMetaRefreshElements(document);
   const presentationHead = Array.from(
     document.head.querySelectorAll('style, link[rel~="stylesheet"]'),
   )
@@ -336,11 +397,9 @@ export function hostedHtmlDocument(body: string): string {
   const trimmed = body.trim();
   if (
     /^<!DOCTYPE html/i.test(trimmed) ||
-    /id=["']vis-container["']/.test(trimmed)
+    /id=["']vis-container["']/i.test(trimmed)
   ) {
-    return ensureFragmentSizeReporter(
-      ensureFragmentContentSecurityPolicy(body),
-    );
+    return hostCompleteHtmlDocument(body);
   }
   return wrapHtmlFragment(body);
 }
@@ -353,11 +412,9 @@ export function hostedFragmentDocument(
   const trimmed = body.trim();
   if (
     isHostedVisDocument(trimmed) ||
-    /id=["']vis-container["']/.test(trimmed)
+    /id=["']vis-container["']/i.test(trimmed)
   ) {
-    return ensureFragmentSizeReporter(
-      ensureFragmentContentSecurityPolicy(body),
-    );
+    return hostCompleteHtmlDocument(body);
   }
   const documentParts = extractHtmlFragmentDocumentParts(trimmed);
   if (documentParts) {

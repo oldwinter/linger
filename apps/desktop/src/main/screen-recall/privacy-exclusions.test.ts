@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { evaluatePrivacyGuard } from "./privacy-exclusions.js";
+import { evaluatePrivacyGuard, isSafeUserRegex } from "./privacy-exclusions.js";
 import type { ActiveWindowInfo } from "./types.js";
 
 function win(overrides: Partial<ActiveWindowInfo> = {}): ActiveWindowInfo {
@@ -212,8 +212,32 @@ describe("privacy-exclusions", () => {
       "/.*a.*a.*a.*a.*b/",
       "/a{0,32}a{0,32}a{0,32}a{0,32}a{0,32}b/",
       "/a{0,100}b/",
+      `/${"a?".repeat(32)}${"a".repeat(32)}b/`,
+      `/${"a{0,32}".repeat(4)}${"a?".repeat(6)}b/`,
+      `/((a)?){32}b/`,
+      `/((a{0,1})){32}b/`,
+      `/${"(a|a)".repeat(20)}b/`,
+      "/a.*a.*b/",
+      "/a.*a{0,15}b/",
+      "/(((a{32}){32}){32})/",
       "/foo/g",
     ];
+    for (const raw of evilPatterns) {
+      const m = /^\/(.+)\/[gimsuy]*$/.exec(raw)!;
+      if (raw !== "/foo/g") {
+        expect(isSafeUserRegex(m[1]!), raw).toBe(false);
+      }
+    }
+    // Common legitimate regexes remain accepted.
+    for (const safe of [
+      "HR-[0-9]{4}",
+      "(ERR|FATAL)_[0-9]{3}",
+      "v?\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}",
+      "(?:err|fatal).*timeout",
+      "(?<kind>WARN|ERR)_\\d{2}",
+    ]) {
+      expect(isSafeUserRegex(safe), safe).toBe(true);
+    }
     const startMs = Date.now();
     const verdict = evaluatePrivacyGuard(
       win({
