@@ -687,6 +687,9 @@ func (r *Runner) callChatCompletion(
 		return completionMetrics{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// Prevent synthetic speed, endurance, and long-context benchmark prompts from
+	// evicting or polluting the user's hot oMLX prefix KV cache on unified memory hosts.
+	req.Header.Set("X-oMLX-Cache-Store", "off")
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}

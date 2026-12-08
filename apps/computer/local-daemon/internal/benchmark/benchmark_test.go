@@ -48,6 +48,9 @@ func newFakeLLMServer(t *testing.T, opts fakeLLMOptions) *httptest.Server {
 			http.NotFound(w, r)
 			return
 		}
+		if got := r.Header.Get("X-oMLX-Cache-Store"); got != "off" {
+			t.Errorf("benchmark probe missing X-oMLX-Cache-Store: off header (got %q)", got)
+		}
 		var req chatCompletionRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "bad json", http.StatusBadRequest)

@@ -7,6 +7,7 @@ import {
   Menu,
   Notification,
   app,
+  clipboard,
   desktopCapturer,
   dialog,
   net,
@@ -63,7 +64,10 @@ import {
   createElectronScreenCapturer,
   ScreenRecallModule,
 } from "./screen-recall/index.js";
-import { AmbientSentinelModule } from "./sentinel/module.js";
+import {
+  AmbientSentinelModule,
+  createDefaultDesktopSentinelCollectors,
+} from "./sentinel/index.js";
 import { LanguageModule } from "./language.js";
 import { offlineMessages } from "../shell/offline.messages.js";
 import {
@@ -570,6 +574,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   });
   const ambientSentinel = new AmbientSentinelModule({
     storeFilePath: path.join(userData, "sentinel", "ledger.json"),
+    collectors: createDefaultDesktopSentinelCollectors({
+      clipboard,
+      resolveDownloadsDir: () => app.getPath("downloads"),
+    }),
   });
   const screenRecall = new ScreenRecallModule({
     dataDir: path.join(userData, "screen-recall"),

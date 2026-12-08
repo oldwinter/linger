@@ -14,6 +14,16 @@ export {
   type TerminalErrorCollectorOptions,
 } from "./collectors.js";
 export {
+  CONCEALED_CLIPBOARD_FORMATS,
+  createDefaultDesktopSentinelCollectors,
+  ElectronClipboardCollector,
+  hasConcealedClipboardFormat,
+  toElectronOsClipboardFormat,
+  type DefaultDesktopSentinelCollectorsOptions,
+  type ElectronClipboardCollectorOptions,
+  type ElectronClipboardLike,
+} from "./desktop-collectors.js";
+export {
   AmbientClassifier,
   createLoopbackModelClassifier,
   isWithinQuietHours,
