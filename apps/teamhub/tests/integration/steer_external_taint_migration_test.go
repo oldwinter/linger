@@ -11,20 +11,20 @@ import (
 	"github.com/pressly/goose/v3"
 )
 
-// TestHardenSteerExternalTaintAndInboxMigration verifies migration 00952 adds
+// TestHardenSteerExternalTaintAndInboxMigration verifies migration 00953 adds
 // external_trigger and external_non_owner columns and CHECK constraints on
 // public.messages, installs the steer safety helper functions, and cleanly
-// rolls back to 00951 and reapplies via goose Down/Up.
+// rolls back to 00952 and reapplies via goose Down/Up.
 func TestHardenSteerExternalTaintAndInboxMigration(t *testing.T) {
 	ctx := context.Background()
-	databaseURL := newEmptyDatabase(t, "steer_taint_00952")
+	databaseURL := newEmptyDatabase(t, "steer_taint_00953")
 	db := openMigrationTestDatabase(t, databaseURL)
 	provider, err := goose.NewProvider(goose.DialectPostgres, db, os.DirFS(teamHubMigrationDirectory(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := provider.UpTo(ctx, 951); err != nil {
-		t.Fatalf("goose UpTo 951: %v", err)
+	if _, err := provider.UpTo(ctx, 952); err != nil {
+		t.Fatalf("goose UpTo 952: %v", err)
 	}
 
 	pool, err := pgxpool.New(ctx, databaseURL)
@@ -33,11 +33,11 @@ func TestHardenSteerExternalTaintAndInboxMigration(t *testing.T) {
 	}
 	t.Cleanup(pool.Close)
 
-	if _, err := provider.UpTo(ctx, 952); err != nil {
-		t.Fatalf("goose UpTo 952: %v", err)
+	if _, err := provider.UpTo(ctx, 953); err != nil {
+		t.Fatalf("goose UpTo 953: %v", err)
 	}
 
-	assertMigration00952State := func(want bool, phase string) {
+	assertMigration00953State := func(want bool, phase string) {
 		t.Helper()
 		for _, col := range []string{"external_trigger", "external_non_owner"} {
 			var exists bool
@@ -72,28 +72,28 @@ func TestHardenSteerExternalTaintAndInboxMigration(t *testing.T) {
 		}
 	}
 
-	assertMigration00952State(true, "after UpTo 952")
+	assertMigration00953State(true, "after UpTo 953")
 
 	// Verify DB CHECK constraint rejects external_non_owner=true with delivery_mode='steer'.
-	if _, err := pool.Exec(ctx, `INSERT INTO public.actors (id, tenant_id, kind, display_name) VALUES ('act_mig_952', 'ten_mig_952', 'human', 'Alice')`); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO public.actors (id, tenant_id, kind, display_name) VALUES ('act_mig_953', 'ten_mig_953', 'human', 'Alice')`); err != nil {
 		t.Fatalf("seed actor: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO public.rooms (id, tenant_id, name, created_by_actor_id) VALUES ('room_mig_952', 'ten_mig_952', 'Mig Room', 'act_mig_952')`); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO public.rooms (id, tenant_id, name, created_by_actor_id) VALUES ('room_mig_953', 'ten_mig_953', 'Mig Room', 'act_mig_953')`); err != nil {
 		t.Fatalf("seed room: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO public.messages (id, tenant_id, room_id, author_actor_id, kind, delivery_mode, external_trigger, external_non_owner, body)
-		VALUES ('msg_bad_952', 'ten_mig_952', 'room_mig_952', 'act_mig_952', 'agent_runtime', 'steer', true, true, 'bad')`); err == nil {
+		VALUES ('msg_bad_953', 'ten_mig_953', 'room_mig_953', 'act_mig_953', 'agent_runtime', 'steer', true, true, 'bad')`); err == nil {
 		t.Fatalf("expected CHECK constraint to reject external_non_owner=true with delivery_mode='steer'")
 	}
 
-	if _, err := provider.DownTo(ctx, 951); err != nil {
-		t.Fatalf("goose DownTo 951: %v", err)
+	if _, err := provider.DownTo(ctx, 952); err != nil {
+		t.Fatalf("goose DownTo 952: %v", err)
 	}
-	assertMigration00952State(false, "after DownTo 951")
+	assertMigration00953State(false, "after DownTo 952")
 
-	if _, err := provider.UpTo(ctx, 952); err != nil {
-		t.Fatalf("goose reapply UpTo 952: %v", err)
+	if _, err := provider.UpTo(ctx, 953); err != nil {
+		t.Fatalf("goose reapply UpTo 953: %v", err)
 	}
-	assertMigration00952State(true, "after reapply UpTo 952")
+	assertMigration00953State(true, "after reapply UpTo 953")
 }
