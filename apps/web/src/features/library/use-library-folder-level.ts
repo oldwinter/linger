@@ -63,7 +63,9 @@ export function useLibraryFolderLevel({
   // My pages and Shared with me list exactly what their sidebar trees show:
   // one folder level at a time, never Documents that sit inside a folder.
   const browsedTree = tab === "shared" ? sharedTree : tree;
-  const browsedItems = browsedTree.data?.items ?? [];
+  const browsedItems = Array.isArray(browsedTree.data?.items)
+    ? browsedTree.data.items
+    : [];
   const requestedFolderId =
     tab === "meetings" ? undefined : (requestedFolder ?? undefined);
   const trail = folderTrail(browsedItems, requestedFolderId);
@@ -90,18 +92,20 @@ export function useLibraryFolderLevel({
   }, [fetchNextPage, hasNextPage, isFetchingNextPage]);
   const sourcesById = new Map(
     (library.data?.pages ?? []).flatMap((page) =>
-      page.items.map(
-        (document) =>
-          [
-            document.id,
-            Array.isArray(document.from) ? document.from : [],
-          ] as const,
-      ),
+      (Array.isArray(page?.items) ? page.items : [])
+        .filter((document) => Boolean(document?.id))
+        .map(
+          (document) =>
+            [
+              document.id,
+              Array.isArray(document.from) ? document.from : [],
+            ] as const,
+        ),
     ),
   );
-  const levelDocuments: LibraryRowDocument[] = openedFolder.documents.map(
-    (document) => ({ ...document, from: sourcesById.get(document.id) }),
-  );
+  const levelDocuments: LibraryRowDocument[] = openedFolder.documents
+    .filter((document) => Boolean(document?.id))
+    .map((document) => ({ ...document, from: sourcesById.get(document.id) }));
   return { browsedTree, folderId, levelDocuments, openedFolder, trail };
 }
 
@@ -120,7 +124,7 @@ export function useLibraryDocuments(
   >({
     enabled,
     getNextPageParam: (lastPage) =>
-      lastPage.page.has_more ? lastPage.page.next_cursor : undefined,
+      lastPage?.page?.has_more ? lastPage.page.next_cursor : undefined,
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam }) =>
       teamHubData(

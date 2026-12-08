@@ -217,10 +217,17 @@ export async function requestWikiGardenExport(
   }
 }
 
-function triggerMarkdownDownload(slug: string, markdown: string): void {
+function triggerMarkdownDownload(
+  slug: string | null | undefined,
+  markdown: string | null | undefined,
+): void {
   const safeSlug =
-    slug.replace(/[^a-z0-9-]/giu, "-").replace(/^-+|-+$/gu, "") || "wiki-page";
-  const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+    (typeof slug === "string" ? slug : "")
+      .replace(/[^a-z0-9-]/giu, "-")
+      .replace(/^-+|-+$/gu, "") || "wiki-page";
+  const blob = new Blob([typeof markdown === "string" ? markdown : ""], {
+    type: "text/markdown;charset=utf-8",
+  });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -295,13 +302,25 @@ export function WikiGardenExportDialog({
   const findings = Array.isArray(blockedResponse?.findings)
     ? blockedResponse.findings
     : [];
-  const totalRedactions = redactions.reduce((sum, item) => sum + item.count, 0);
+  const totalRedactions = redactions.reduce(
+    (sum, item) => sum + (Number.isFinite(item?.count) ? item.count : 0),
+    0,
+  );
+
+  const sanitizedMarkdown =
+    typeof safePage?.sanitized_markdown === "string"
+      ? safePage.sanitized_markdown
+      : "";
+  const originalMarkdown =
+    typeof safePage?.original_markdown === "string"
+      ? safePage.original_markdown
+      : "";
 
   const handleCopy = async () => {
     if (!safePage) return;
     window.clearTimeout(copyTimerRef.current);
     try {
-      await navigator.clipboard.writeText(safePage.sanitized_markdown);
+      await navigator.clipboard.writeText(sanitizedMarkdown);
       setCopyState("copied");
     } catch {
       setCopyState("failed");
@@ -314,7 +333,7 @@ export function WikiGardenExportDialog({
 
   const handleDownload = () => {
     if (!safePage) return;
-    triggerMarkdownDownload(safePage.slug, safePage.sanitized_markdown);
+    triggerMarkdownDownload(safePage.slug, sanitizedMarkdown);
   };
 
   return (
@@ -574,16 +593,16 @@ export function WikiGardenExportDialog({
             <div className="min-h-[16rem] flex-1 overflow-y-auto sm:min-h-0">
               {previewTab === "diff" ? (
                 <WikiMarkdownDiffView
-                  after={safePage.sanitized_markdown}
+                  after={sanitizedMarkdown}
                   baseLabel={t(m.gardenBeforeLabel)}
-                  before={safePage.original_markdown}
+                  before={originalMarkdown}
                   mode={diffMode}
                   onModeChange={setDiffMode}
                   targetLabel={t(m.gardenAfterLabel)}
                 />
               ) : (
                 <pre className="max-h-[45vh] overflow-auto rounded-lg border border-app-border bg-app-surface-soft p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-app-ink">
-                  {safePage.sanitized_markdown}
+                  {sanitizedMarkdown}
                 </pre>
               )}
             </div>

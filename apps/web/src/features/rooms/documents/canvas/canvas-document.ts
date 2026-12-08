@@ -56,7 +56,9 @@ export function readCanvas(blocks: CanvasBlock[]): CanvasDocument | undefined {
   const status = fields.status;
   return {
     blockId: first.id,
-    target: canvasTargets[id] ?? { id, label: id, fields: [] },
+    target: Object.hasOwn(canvasTargets, id)
+      ? canvasTargets[id]!
+      : { id, label: id, fields: [] },
     fields,
     status: status === "draft" || status === "sent" ? status : "editing",
     link: /^https:\/\//u.test(fields.link ?? "") ? fields.link : undefined,

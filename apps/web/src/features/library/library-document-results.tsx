@@ -95,7 +95,7 @@ export function RecentDocumentCards({
                   </span>
                   <span className="workspace-recent-name">{fileName}</span>
                   <span className="workspace-recent-meta">
-                    <span>{document.owner.display_name}</span>
+                    <span>{document.owner?.display_name ?? ""}</span>
                     {context ? (
                       <>
                         {" · "}
@@ -391,19 +391,21 @@ function WorkspaceFileMetadata({
   const owner = document.owner;
   return (
     <div className="workspace-file-metadata">
-      <span
-        className="workspace-file-owner"
-        data-kind={owner.kind}
-        title={owner.display_name}
-      >
-        <ActorAvatar
-          actorId={owner.id}
-          kind={owner.kind}
-          name={owner.display_name}
-          size="micro"
-        />
-        <span>{owner.display_name}</span>
-      </span>
+      {owner ? (
+        <span
+          className="workspace-file-owner"
+          data-kind={owner.kind}
+          title={owner.display_name}
+        >
+          <ActorAvatar
+            actorId={owner.id}
+            kind={owner.kind}
+            name={owner.display_name}
+            size="micro"
+          />
+          <span>{owner.display_name}</span>
+        </span>
+      ) : null}
       <time
         className="tabular-nums"
         dateTime={document.updated_at}

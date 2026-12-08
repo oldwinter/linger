@@ -971,6 +971,27 @@ a[href][aria-disabled="true"],
   padding: 14px 22px 18px;
 }
 
+:root[data-theme="dark"] .app-dialog.porcelain-confirm-dialog {
+  background: linear-gradient(
+    180deg,
+    rgb(36 36 32 / 97%) 0%,
+    rgb(28 28 25 / 96%) 100%
+  );
+  color: hsl(var(--town-foreground));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 10%),
+    inset 0 0 0 0.5px rgb(255 255 255 / 10%),
+    0 0 0 0.5px rgb(0 0 0 / 50%),
+    0 24px 52px -12px rgb(0 0 0 / 68%),
+    0 8px 20px -6px rgb(0 0 0 / 45%);
+}
+
+:root[data-theme="dark"] .app-dialog.porcelain-confirm-dialog::backdrop {
+  background: rgb(10 10 9 / 72%);
+  -webkit-backdrop-filter: blur(16px) saturate(1.15);
+  backdrop-filter: blur(16px) saturate(1.15);
+}
+
 /* The chat image viewer fills the screen and shows only the image over a
    dark scrim, so the image keeps its own colours and edges. */
 .app-dialog.chat-image-viewer {
@@ -1433,7 +1454,9 @@ a[href][aria-disabled="true"],
 
 /* Unified frosted porcelain context / more menu for sidebar Room & Agent rows. */
 .room-nav-action-menu {
-  width: 172px;
+  min-width: 224px;
+  width: max-content;
+  max-width: min(304px, calc(100vw - 16px));
   padding: 5px;
   border-radius: 11px;
   background: rgb(255 255 255 / 94%);
@@ -1447,6 +1470,16 @@ a[href][aria-disabled="true"],
     0 3px 8px -2px rgb(26 25 23 / 6%);
   animation-duration: 150ms;
   animation-timing-function: cubic-bezier(0, 0, 0.2, 1);
+}
+
+:root[data-theme="dark"] .room-nav-action-menu {
+  background: rgb(30 30 27 / 95%);
+  color: hsl(var(--town-foreground));
+  box-shadow:
+    inset 0 0.5px 0 rgb(255 255 255 / 11%),
+    0 0 0 0.5px rgb(255 255 255 / 10%),
+    0 14px 34px -8px rgb(0 0 0 / 56%),
+    0 4px 10px -2px rgb(0 0 0 / 32%);
 }
 
 .room-nav-action-item {
@@ -1469,9 +1502,19 @@ a[href][aria-disabled="true"],
   background: rgb(26 25 23 / 5.5%);
 }
 
+:root[data-theme="dark"] .room-nav-action-item:hover,
+:root[data-theme="dark"] .room-nav-action-item:focus-visible {
+  background: rgb(255 255 255 / 8%);
+}
+
 .room-nav-action-item.text-destructive:hover,
 .room-nav-action-item.text-destructive:focus-visible {
   background: rgb(198 56 18 / 6.5%);
+}
+
+:root[data-theme="dark"] .room-nav-action-item.text-destructive:hover,
+:root[data-theme="dark"] .room-nav-action-item.text-destructive:focus-visible {
+  background: rgb(239 102 68 / 14%);
 }
 
 .room-nav-action-item:disabled {
@@ -1485,6 +1528,10 @@ a[href][aria-disabled="true"],
   background: rgb(26 25 23 / 7%);
 }
 
+:root[data-theme="dark"] .room-nav-action-sep {
+  background: rgb(255 255 255 / 9%);
+}
+
 /* macOS Finder-style inline rename row in sidebar and right detail panel. */
 .room-nav-row-renaming {
   background: #ffffff;
@@ -1492,6 +1539,14 @@ a[href][aria-disabled="true"],
     inset 0 0.5px 0 #ffffff,
     0 0 0 0.5px rgb(26 25 23 / 14%),
     0 3px 10px -2px rgb(26 25 23 / 7%);
+}
+
+:root[data-theme="dark"] .room-nav-row-renaming {
+  background: #232320;
+  box-shadow:
+    inset 0 0.5px 0 rgb(255 255 255 / 8%),
+    0 0 0 0.5px rgb(255 255 255 / 16%),
+    0 4px 12px -2px rgb(0 0 0 / 45%);
 }
 
 .room-nav-rename-input {
@@ -1513,9 +1568,10 @@ a[href][aria-disabled="true"],
 }
 
 .room-nav-rename-btn {
+  position: relative;
   display: flex;
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   align-items: center;
   justify-content: center;
   border-radius: 6px;
@@ -1525,8 +1581,21 @@ a[href][aria-disabled="true"],
     color 120ms ease;
 }
 
+@media (max-width: 767px), (pointer: coarse) {
+  .room-nav-rename-btn::before {
+    content: "";
+    position: absolute;
+    inset: -9px;
+  }
+}
+
 .room-nav-rename-btn:hover {
   background: rgb(26 25 23 / 7%);
+  color: hsl(var(--town-foreground));
+}
+
+:root[data-theme="dark"] .room-nav-rename-btn:hover {
+  background: rgb(255 255 255 / 10%);
   color: hsl(var(--town-foreground));
 }
 
@@ -1535,9 +1604,14 @@ a[href][aria-disabled="true"],
   color: hsl(var(--town-foreground));
 }
 
+:root[data-theme="dark"] .room-nav-rename-btn-confirm {
+  background: rgb(255 255 255 / 12%);
+  color: hsl(var(--town-foreground));
+}
+
 .room-nav-rename-btn-confirm:hover {
   background: hsl(var(--town-foreground));
-  color: #ffffff;
+  color: hsl(var(--town-primary-foreground));
 }
 
 .room-nav-rename-btn:disabled {
@@ -1561,10 +1635,22 @@ a[href][aria-disabled="true"],
 
 .inline-name-input {
   background: #ffffff;
+  color: hsl(var(--town-foreground));
+  caret-color: hsl(var(--town-foreground));
   box-shadow:
     inset 0 0.5px 0 #ffffff,
     0 0 0 0.5px rgb(26 25 23 / 14%),
     0 3px 10px -2px rgb(26 25 23 / 7%);
+}
+
+:root[data-theme="dark"] .inline-name-input {
+  background: #232320;
+  color: hsl(var(--town-foreground));
+  caret-color: hsl(var(--town-foreground));
+  box-shadow:
+    inset 0 0.5px 0 rgb(255 255 255 / 8%),
+    0 0 0 0.5px rgb(255 255 255 / 16%),
+    0 4px 12px -2px rgb(0 0 0 / 45%);
 }
 
 @media (prefers-reduced-motion: reduce) {

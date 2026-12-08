@@ -6,8 +6,14 @@ import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
 import type { ModelPricingRate, SavingsCockpitSnapshot } from "./api";
-import { workloadLabelMessage } from "./hybrid-routing-matrix";
+import { formatWorkloadLabel } from "./hybrid-routing-matrix";
 import { privacyRouterStrings as m } from "./privacy-router.messages";
+
+function safeNonNegativeCount(value: number | null | undefined): number {
+  return Number.isFinite(value) && (value as number) >= 0
+    ? Math.round(value as number)
+    : 0;
+}
 
 export interface SavingsCockpitCardProps {
   readonly snapshot: SavingsCockpitSnapshot;
@@ -51,17 +57,19 @@ export function SavingsCockpitCard({
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
   const tokenUnit = t(m.tokenUnit);
+  const totalLocalCalls = safeNonNegativeCount(snapshot?.total_local_calls);
+  const totalCloudCalls = safeNonNegativeCount(snapshot?.total_cloud_calls);
+  const totalEscalatedCalls = safeNonNegativeCount(
+    snapshot?.total_escalated_calls,
+  );
   const hasTrackedCalls =
-    snapshot.total_local_calls +
-      snapshot.total_cloud_calls +
-      snapshot.total_escalated_calls >
-    0;
+    totalLocalCalls + totalCloudCalls + totalEscalatedCalls > 0;
   const localPct = hasTrackedCalls
     ? Math.min(
         100,
         Math.max(
           0,
-          Number.isFinite(snapshot.local_offload_ratio_pct)
+          Number.isFinite(snapshot?.local_offload_ratio_pct)
             ? snapshot.local_offload_ratio_pct
             : 0,
         ),
@@ -69,11 +77,19 @@ export function SavingsCockpitCard({
     : 0;
   const cloudPct = hasTrackedCalls ? Math.round((100 - localPct) * 10) / 10 : 0;
 
-  const activeRows = [...snapshot.per_task]
-    .filter((row) => row.localCalls > 0 || row.cloudCalls > 0)
+  const perTask = Array.isArray(snapshot?.per_task) ? snapshot.per_task : [];
+  const activeRows = [...perTask]
+    .filter(
+      (row) =>
+        safeNonNegativeCount(row?.localCalls) > 0 ||
+        safeNonNegativeCount(row?.cloudCalls) > 0,
+    )
     .sort(
       (a, b) =>
-        b.savedUsd - a.savedUsd || b.localInputTokens - a.localInputTokens,
+        (Number.isFinite(b.savedUsd) ? b.savedUsd : 0) -
+          (Number.isFinite(a.savedUsd) ? a.savedUsd : 0) ||
+        safeNonNegativeCount(b.localInputTokens) -
+          safeNonNegativeCount(a.localInputTokens),
     );
 
   return (
@@ -174,7 +190,7 @@ export function SavingsCockpitCard({
             {t(m.savingsLocalCallsLabel)}
           </p>
           <p className="mt-0.5 text-base font-semibold tabular-nums text-app-ink">
-            {snapshot.total_local_calls.toLocaleString(locale)}
+            {totalLocalCalls.toLocaleString(locale)}
           </p>
         </div>
         <div className="rounded-xl bg-muted/50 px-3 py-2.5">
@@ -182,7 +198,7 @@ export function SavingsCockpitCard({
             {t(m.savingsCloudCallsLabel)}
           </p>
           <p className="mt-0.5 text-base font-semibold tabular-nums text-app-ink">
-            {snapshot.total_cloud_calls.toLocaleString(locale)}
+            {totalCloudCalls.toLocaleString(locale)}
           </p>
         </div>
         <div className="rounded-xl bg-muted/50 px-3 py-2.5">
@@ -190,7 +206,7 @@ export function SavingsCockpitCard({
             {t(m.savingsEscalatedCallsLabel)}
           </p>
           <p className="mt-0.5 text-base font-semibold tabular-nums text-app-ink">
-            {snapshot.total_escalated_calls.toLocaleString(locale)}
+            {totalEscalatedCalls.toLocaleString(locale)}
           </p>
         </div>
         <div className="rounded-xl bg-muted/50 px-3 py-2.5">
@@ -198,7 +214,7 @@ export function SavingsCockpitCard({
             {t(m.savingsCloudSpendLabel)}
           </p>
           <p className="mt-0.5 text-base font-semibold tabular-nums text-app-ink">
-            {formatUsdAmount(snapshot.month_cloud_spent_usd)}
+            {formatUsdAmount(snapshot?.month_cloud_spent_usd ?? 0)}
           </p>
         </div>
       </div>
@@ -236,15 +252,18 @@ export function SavingsCockpitCard({
               <tbody className="divide-y divide-border">
                 {activeRows.map((row) => {
                   const localTokens =
-                    row.localInputTokens + row.localOutputTokens;
+                    safeNonNegativeCount(row.localInputTokens) +
+                    safeNonNegativeCount(row.localOutputTokens);
+                  const rowLocalCalls = safeNonNegativeCount(row.localCalls);
+                  const rowCloudCalls = safeNonNegativeCount(row.cloudCalls);
                   return (
                     <tr key={row.taskKind}>
                       <td className="whitespace-nowrap px-2 py-2 font-medium text-app-ink sm:px-3">
-                        {t(workloadLabelMessage(row.taskKind))}
+                        {formatWorkloadLabel(row.taskKind, t)}
                       </td>
                       <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums text-app-muted sm:px-3">
-                        {row.localCalls.toLocaleString(locale)} /{" "}
-                        {row.cloudCalls.toLocaleString(locale)}
+                        {rowLocalCalls.toLocaleString(locale)} /{" "}
+                        {rowCloudCalls.toLocaleString(locale)}
                       </td>
                       <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums text-app-muted sm:px-3">
                         {formatTokenVolume(localTokens, tokenUnit)}
