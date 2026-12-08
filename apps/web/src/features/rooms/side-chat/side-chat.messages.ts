@@ -2,10 +2,12 @@ import { defineMessages } from "@/i18n/messages";
 
 export const sideChatMessages = defineMessages("sideChat", {
   newSideChat: "Side Chat",
+  newSideChatAction: "New Side Chat",
   newSideChatAria: "Open a new Side Chat",
   newSideChatTooltip: "Open a parallel Side Chat ({shortcut})",
   sideChatsRegion: "Parallel Side Chats",
   mainChatTab: "Main chat",
+  pinnedMainChatTitle: "{name} (pinned)",
   runningStatus: "Running",
   idleStatus: "Idle",
   unreadCount: "{count} unread",
@@ -30,8 +32,13 @@ export const sideChatMessages = defineMessages("sideChat", {
   recapEmptyError:
     "Send a message in this Side Chat or enter a takeaway first.",
   archiveAction: "Archive",
+  closeAction: "Close (Archive)",
+  closeTabAria: "Close {title}",
+  closeOtherSideChats: "Close other Side Chats",
+  closeAllSideChats: "Close all Side Chats",
   archivedBadge: "Archived",
   archivedNotice: "Side Chat archived",
+  archivedMultipleNotice: "{count} Side Chats archived",
   restoredNotice: "Side Chat restored",
   forkToSideChat: "Continue in Side Chat",
   createFailed: "Could not open Side Chat.",
@@ -39,4 +46,6 @@ export const sideChatMessages = defineMessages("sideChat", {
   recapFailed: "Could not post Side Chat recap.",
   forkedHint: "Forked from main chat",
   backToMainChat: "Back to main chat",
+  mainContextMenuAria: "Main chat actions",
+  tabContextMenuAria: "Side Chat actions",
 });

@@ -123,6 +123,7 @@ import { sideChatMessages } from "./side-chat/side-chat.messages";
 import {
   createRoomSideChat,
   invalidateRoomSideChats,
+  roomSideChatsQueryOptions,
 } from "./side-chat/side-chat-queries";
 import { useSideChatShortcut } from "./side-chat/side-chat-shortcut";
 import { steerRunPath } from "./steer-run";
@@ -1048,6 +1049,16 @@ function RoomHeader({
   const archiveRoom = useRoomArchive(tenantId, { showErrorToast: true });
   const t = useT();
   const isDirectRoom = room.kind === "direct";
+  const isSideChat = Boolean(room.side_chat_of_room_id);
+  const sideChatsQuery = useQuery({
+    ...roomSideChatsQueryOptions(client, tenantId, room.id, true),
+    enabled: canCreateSideChat && !isSideChat,
+  });
+  const showHeaderSideChatButton =
+    canCreateSideChat &&
+    !isSideChat &&
+    !sideChatsQuery.isPending &&
+    (sideChatsQuery.data?.items.length ?? 0) === 0;
   const isArchived = Boolean(room.archived_at);
   const canManageArchive = currentActorIsOwner && isArchivableRoom(room);
   const headerPeer =
@@ -1231,7 +1242,7 @@ function RoomHeader({
           compact ? "gap-1" : "gap-3",
         )}
       >
-        {canCreateSideChat ? (
+        {showHeaderSideChatButton ? (
           <SideChatHeaderButton
             compact={compact}
             creating={creatingSideChat}

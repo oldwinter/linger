@@ -8,8 +8,17 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router";
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  Outlet,
+  Route,
+  Routes,
+  useLocation,
+} from "react-router";
+import { RouterProvider } from "react-router/dom";
 
+import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoom,
@@ -19,8 +28,19 @@ import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import {
+  roomMembersQueryOptions,
+  roomMessagesInfiniteQueryOptions,
+  roomQueryOptions,
+  teamHubIdentityQueryOptions,
+} from "../room-queries";
+import { RoomSurface } from "../room-surface";
 import { SideChatHeaderButton } from "./side-chat-header-button";
 import { SideChatStrip } from "./side-chat-strip";
+import {
+  computeSideChatMenuPosition,
+  resolveNextRoomIdAfterClose,
+} from "./side-chat-strip-helpers";
 import { sideChatMessages } from "./side-chat.messages";
 import { isSideChatShortcut } from "./side-chat-shortcut";
 
@@ -461,11 +481,700 @@ describe("Side Chat UI", () => {
     expect(screen.getByTestId("side-chat-rename-input")).toBeVisible();
   });
 
-  it("has complete zh-CN translations for every sideChat message key", () => {
-    for (const key of Object.keys(sideChatMessages)) {
-      expect(
-        (zhCN.sideChat as Record<string, string>)[key]?.trim().length ?? 0,
-      ).toBeGreaterThan(0);
+  it("has complete zh-CN translations and obeys glossary and punctuation rules", () => {
+    const disallowedAgentZh = /\u667a\u80fd\u4f53/u;
+    const exclamationPattern = /[!\uff01]/u;
+    for (const [key, message] of Object.entries(sideChatMessages)) {
+      const zhValue = (zhCN.sideChat as Record<string, string>)[key] ?? "";
+      expect(zhValue.trim().length).toBeGreaterThan(0);
+      expect(zhValue).not.toMatch(disallowedAgentZh);
+      expect(zhValue).not.toMatch(exclamationPattern);
+      expect(message.source).not.toMatch(exclamationPattern);
     }
+  });
+
+  it("pins Main chat permanently at the left, ignores middle-click, and limits its context menu to safe actions", async () => {
+    const sc1 = makeSideChat({ id: "room_sc_1", title: "Alpha" });
+    const sc2 = makeSideChat({ id: "room_sc_2", title: "Beta" });
+    const onCreateSideChat = vi.fn();
+    const archivedIds: string[] = [];
+
+    renderStrip({
+      currentRoom: makeRoom({
+        id: "room_sc_1",
+        name: "Alpha",
+        side_chat_of_room_id: directRoomId,
+      }),
+      sideChats: [sc1, sc2],
+      onCreateSideChat,
+      onPatch: ({ sideChatId, body }) => {
+        const payload = body as { archived?: boolean };
+        if (payload.archived) archivedIds.push(sideChatId);
+        return makeSideChat({
+          id: sideChatId,
+          archived_at: payload.archived ? "2026-12-06T03:00:00Z" : undefined,
+        });
+      },
+    });
+
+    await screen.findByTestId("side-chat-tab-room_sc_1");
+    const pinnedWrapper = screen.getByTestId("side-chat-main-pinned");
+    expect(pinnedWrapper).toHaveClass("sticky", "left-0", "bg-app-surface");
+    expect(screen.getByTestId("side-chat-main-pin-icon")).toBeInTheDocument();
+    expect(screen.getByTestId("side-chat-main-divider")).toBeInTheDocument();
+
+    const mainTab = screen.getByTestId("side-chat-tab-main");
+    expect(mainTab.getAttribute("data-pinned")).toBe("true");
+    expect(
+      screen.queryByTestId(`side-chat-tab-close-${directRoomId}`),
+    ).not.toBeInTheDocument();
+
+    // Middle-click on Main chat is ignored and never closes or archives it.
+    fireEvent(
+      mainTab,
+      new MouseEvent("auxclick", {
+        bubbles: true,
+        cancelable: true,
+        button: 1,
+      }),
+    );
+    expect(archivedIds).toEqual([]);
+
+    // Right-click on Main chat offers only safe actions: New Side Chat + Close all Side Chats.
+    fireEvent.contextMenu(mainTab, { clientX: 40, clientY: 50 });
+    const menu = await screen.findByTestId("side-chat-context-menu");
+    expect(menu.closest(".overflow-x-auto")).toBeNull();
+    expect(screen.getByTestId("side-chat-context-new")).toBeVisible();
+    const closeAllItem = screen.getByTestId("side-chat-context-close-all");
+    expect(closeAllItem).toBeVisible();
+    expect(closeAllItem.getAttribute("data-voice-risk")).toBe("never");
+    expect(
+      screen.queryByTestId("side-chat-context-close"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("side-chat-context-rename"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("side-chat-context-close-others"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("side-chat-context-new"));
+    expect(onCreateSideChat).toHaveBeenCalledTimes(1);
+    expect(
+      screen.queryByTestId("side-chat-context-menu"),
+    ).not.toBeInTheDocument();
+
+    // Close all Side Chats archives every active Side Chat and returns to Main chat.
+    fireEvent.contextMenu(mainTab, { clientX: 40, clientY: 50 });
+    fireEvent.click(await screen.findByTestId("side-chat-context-close-all"));
+
+    await waitFor(() => {
+      expect(archivedIds.sort()).toEqual(["room_sc_1", "room_sc_2"]);
+      expect(screen.getByTestId("current-path").textContent).toBe(
+        `/t/${tenantId}/rooms/${directRoomId}/chat`,
+      );
+    });
+  });
+
+  it("omits Close all Side Chats from Main chat context menu when only archived Side Chats exist", async () => {
+    const archived = makeSideChat({
+      id: "room_sc_arch",
+      title: "Archived note",
+      archived_at: "2026-12-06T02:00:00Z",
+    });
+
+    renderStrip({
+      currentRoom: makeRoom(),
+      sideChats: [archived],
+    });
+
+    const mainTab = await screen.findByTestId("side-chat-tab-main");
+    fireEvent.contextMenu(mainTab, { clientX: 40, clientY: 50 });
+    expect(await screen.findByTestId("side-chat-context-new")).toBeVisible();
+    expect(
+      screen.queryByTestId("side-chat-context-close-all"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("closes an inactive tab via its direct close button without switching into it", async () => {
+    const sc1 = makeSideChat({ id: "room_sc_1", title: "Active tab" });
+    const sc2 = makeSideChat({ id: "room_sc_2", title: "Background tab" });
+    const patches: Array<{ sideChatId: string; body: unknown }> = [];
+
+    renderStrip({
+      currentRoom: makeRoom({
+        id: "room_sc_1",
+        name: "Active tab",
+        side_chat_of_room_id: directRoomId,
+      }),
+      sideChats: [sc1, sc2],
+      onPatch: (args) => {
+        patches.push(args);
+        return makeSideChat({
+          id: args.sideChatId,
+          archived_at: "2026-12-06T03:00:00Z",
+        });
+      },
+    });
+
+    const closeBtn = await screen.findByTestId("side-chat-tab-close-room_sc_2");
+    expect(closeBtn.getAttribute("data-voice-risk")).toBe("never");
+    fireEvent.click(closeBtn);
+
+    await waitFor(() => {
+      expect(patches).toEqual([
+        { sideChatId: "room_sc_2", body: { archived: true } },
+      ]);
+    });
+    // Still on room_sc_1; clicking x stopped propagation and did not navigate to room_sc_2.
+    expect(screen.getByTestId("current-path").textContent).toBe(
+      `/t/${tenantId}/rooms/room_sc_1/chat`,
+    );
+  });
+
+  it("navigates to an adjacent active Side Chat when closing the currently active tab", async () => {
+    const sc1 = makeSideChat({ id: "room_sc_1", title: "First" });
+    const sc2 = makeSideChat({ id: "room_sc_2", title: "Second" });
+    const sc3 = makeSideChat({ id: "room_sc_3", title: "Third" });
+
+    renderStrip({
+      currentRoom: makeRoom({
+        id: "room_sc_2",
+        name: "Second",
+        side_chat_of_room_id: directRoomId,
+      }),
+      sideChats: [sc1, sc2, sc3],
+      onPatch: ({ sideChatId }) =>
+        makeSideChat({
+          id: sideChatId,
+          archived_at: "2026-12-06T03:00:00Z",
+        }),
+    });
+
+    const closeMiddle = await screen.findByTestId(
+      "side-chat-tab-close-room_sc_2",
+    );
+    fireEvent.click(closeMiddle);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("current-path").textContent).toBe(
+        `/t/${tenantId}/rooms/room_sc_3/chat`,
+      );
+    });
+  });
+
+  it("resolves adjacent tab or Main chat fallback deterministically across close scenarios", () => {
+    const tabs = [
+      makeSideChat({ id: "sc_1", title: "One" }),
+      makeSideChat({ id: "sc_2", title: "Two" }),
+      makeSideChat({ id: "sc_3", title: "Three" }),
+    ];
+    // Closing inactive tab keeps current route.
+    expect(
+      resolveNextRoomIdAfterClose(
+        tabs,
+        new Set(["sc_2"]),
+        "sc_1",
+        directRoomId,
+      ),
+    ).toBeNull();
+    // Closing first active tab advances to right neighbor.
+    expect(
+      resolveNextRoomIdAfterClose(
+        tabs,
+        new Set(["sc_1"]),
+        "sc_1",
+        directRoomId,
+      ),
+    ).toBe("sc_2");
+    // Closing middle active tab advances to right neighbor.
+    expect(
+      resolveNextRoomIdAfterClose(
+        tabs,
+        new Set(["sc_2"]),
+        "sc_2",
+        directRoomId,
+      ),
+    ).toBe("sc_3");
+    // Closing last active tab moves to left neighbor.
+    expect(
+      resolveNextRoomIdAfterClose(
+        tabs,
+        new Set(["sc_3"]),
+        "sc_3",
+        directRoomId,
+      ),
+    ).toBe("sc_2");
+    // Closing only active tab falls back to Main chat.
+    expect(
+      resolveNextRoomIdAfterClose(
+        [tabs[0]!],
+        new Set(["sc_1"]),
+        "sc_1",
+        directRoomId,
+      ),
+    ).toBe(directRoomId);
+    // Closing others while viewing one of the closed tabs navigates to the surviving tab.
+    expect(
+      resolveNextRoomIdAfterClose(
+        tabs,
+        new Set(["sc_1", "sc_3"]),
+        "sc_1",
+        directRoomId,
+      ),
+    ).toBe("sc_2");
+  });
+
+  it("closes an active Side Chat tab on middle-click and ignores non-middle auxClick or archived tabs", async () => {
+    const active = makeSideChat({ id: "room_sc_1", title: "Middle close" });
+    const archived = makeSideChat({
+      id: "room_sc_arch",
+      title: "Archived tab",
+      archived_at: "2026-12-06T02:00:00Z",
+    });
+    const patches: Array<{ sideChatId: string; body: unknown }> = [];
+
+    renderStrip({
+      currentRoom: makeRoom({
+        id: "room_sc_arch",
+        name: "Archived tab",
+        archived_at: "2026-12-06T02:00:00Z",
+        side_chat_of_room_id: directRoomId,
+      }),
+      sideChats: [active, archived],
+      onPatch: (args) => {
+        patches.push(args);
+        return makeSideChat({
+          id: args.sideChatId,
+          archived_at: "2026-12-06T03:00:00Z",
+        });
+      },
+    });
+
+    const activeTab = await screen.findByTestId("side-chat-tab-room_sc_1");
+    const archivedTab = await screen.findByTestId("side-chat-tab-room_sc_arch");
+
+    // Non-middle button (2) and middle-click on archived tab do nothing.
+    fireEvent(
+      activeTab,
+      new MouseEvent("auxclick", {
+        bubbles: true,
+        cancelable: true,
+        button: 2,
+      }),
+    );
+    fireEvent(
+      archivedTab,
+      new MouseEvent("auxclick", {
+        bubbles: true,
+        cancelable: true,
+        button: 1,
+      }),
+    );
+    expect(patches).toEqual([]);
+
+    // Middle-click (button 1) on active Side Chat archives it directly.
+    fireEvent(
+      activeTab,
+      new MouseEvent("auxclick", {
+        bubbles: true,
+        cancelable: true,
+        button: 1,
+      }),
+    );
+    await waitFor(() => {
+      expect(patches).toEqual([
+        { sideChatId: "room_sc_1", body: { archived: true } },
+      ]);
+    });
+  });
+
+  it("supports Rename, Recap to main, Close, and Close other Side Chats from tab context menu on any tab", async () => {
+    const sc1 = makeSideChat({ id: "room_sc_1", title: "Pricing audit" });
+    const sc2 = makeSideChat({ id: "room_sc_2", title: "Migration plan" });
+    const sc3 = makeSideChat({ id: "room_sc_3", title: "Launch notes" });
+    const patches: Array<{ sideChatId: string; body: unknown }> = [];
+    const recaps: Array<{ sideChatId: string; body: unknown }> = [];
+
+    renderStrip({
+      currentRoom: makeRoom(), // Currently viewing Main chat!
+      sideChats: [sc1, sc2, sc3],
+      onPatch: (args) => {
+        patches.push(args);
+        const payload = args.body as { title?: string; archived?: boolean };
+        return makeSideChat({
+          id: args.sideChatId,
+          title: payload.title ?? "Updated",
+          archived_at: payload.archived ? "2026-12-06T03:00:00Z" : undefined,
+        });
+      },
+      onRecap: (args) => {
+        recaps.push(args);
+        return {
+          side_chat: { ...sc2, archived_at: "2026-12-06T04:00:00Z" },
+          message: {
+            id: "msg_recap_ctx",
+            tenant_id: tenantId,
+            room_id: directRoomId,
+            author: {
+              id: "actor_agent_1",
+              tenant_id: tenantId,
+              kind: "agent",
+              display_name: "Linger",
+            },
+            message_kind: "conversation",
+            raw_message: "Ship step 1 first.",
+            segments: [{ type: "text", content: "Ship step 1 first." }],
+            attachments: [],
+            created_at: "2026-12-06T04:00:00Z",
+          },
+        };
+      },
+    });
+
+    const tab2 = await screen.findByTestId("side-chat-tab-room_sc_2");
+
+    // 1. Right-click inactive tab -> Rename works directly even while on Main chat.
+    fireEvent.contextMenu(tab2, { clientX: 120, clientY: 60 });
+    const closeItem = await screen.findByTestId("side-chat-context-close");
+    const closeOthersItem = screen.getByTestId(
+      "side-chat-context-close-others",
+    );
+    expect(closeItem.getAttribute("data-voice-risk")).toBe("never");
+    expect(closeOthersItem.getAttribute("data-voice-risk")).toBe("never");
+
+    fireEvent.click(screen.getByTestId("side-chat-context-rename"));
+    const renameInput = await screen.findByTestId("side-chat-rename-input");
+    expect((renameInput as HTMLInputElement).value).toBe("Migration plan");
+    fireEvent.change(renameInput, { target: { value: "Migration v2" } });
+    fireEvent.click(screen.getByTestId("side-chat-rename-save"));
+
+    await waitFor(() => {
+      expect(patches).toContainEqual({
+        sideChatId: "room_sc_2",
+        body: { title: "Migration v2" },
+      });
+    });
+    expect(screen.getByTestId("current-path").textContent).toBe(
+      `/t/${tenantId}/rooms/${directRoomId}/chat`,
+    );
+
+    // 2. Right-click inactive tab -> Recap to main targets THAT tab.
+    fireEvent.contextMenu(tab2, { clientX: 120, clientY: 60 });
+    fireEvent.click(await screen.findByTestId("side-chat-context-recap"));
+    expect(screen.getByTestId("side-chat-recap-target").textContent).toBe(
+      "Migration plan",
+    );
+    fireEvent.change(screen.getByTestId("side-chat-recap-textarea"), {
+      target: { value: "Ship step 1 first." },
+    });
+    fireEvent.click(screen.getByTestId("side-chat-recap-submit"));
+
+    await waitFor(() => {
+      expect(recaps).toEqual([
+        {
+          sideChatId: "room_sc_2",
+          body: { summary: "Ship step 1 first.", archive: true },
+        },
+      ]);
+    });
+
+    // 3. Right-click tab 2 -> Close other Side Chats archives sc1 and sc3, never sc2 or Main chat.
+    patches.length = 0;
+    fireEvent.contextMenu(tab2, { clientX: 120, clientY: 60 });
+    fireEvent.click(
+      await screen.findByTestId("side-chat-context-close-others"),
+    );
+
+    await waitFor(() => {
+      const archivedTargets = patches
+        .filter((entry) => (entry.body as { archived?: boolean }).archived)
+        .map((entry) => entry.sideChatId)
+        .sort();
+      expect(archivedTargets).toEqual(["room_sc_1", "room_sc_3"]);
+    });
+  });
+
+  it("hides Close other Side Chats when only one active Side Chat exists and dismisses menu on Escape and outside click", async () => {
+    const onlyActive = makeSideChat({ id: "room_sc_only", title: "Solo tab" });
+
+    renderStrip({
+      currentRoom: makeRoom(),
+      sideChats: [onlyActive],
+    });
+
+    const tab = await screen.findByTestId("side-chat-tab-room_sc_only");
+    fireEvent.contextMenu(tab, { clientX: 100, clientY: 60 });
+
+    const menu = await screen.findByTestId("side-chat-context-menu");
+    expect(menu).toBeVisible();
+    expect(
+      screen.queryByTestId("side-chat-context-close-others"),
+    ).not.toBeInTheDocument();
+
+    // Arrow navigation moves across menuitems.
+    const renameItem = screen.getByTestId("side-chat-context-rename");
+    const recapItem = screen.getByTestId("side-chat-context-recap");
+    expect(document.activeElement).toBe(renameItem);
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(recapItem);
+
+    // Escape closes the menu and restores focus to the tab trigger.
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(
+      screen.queryByTestId("side-chat-context-menu"),
+    ).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(tab);
+
+    // Reopen and dismiss via outside pointerdown.
+    fireEvent.contextMenu(tab, { clientX: 100, clientY: 60 });
+    expect(await screen.findByTestId("side-chat-context-menu")).toBeVisible();
+    fireEvent.pointerDown(document.body);
+    expect(
+      screen.queryByTestId("side-chat-context-menu"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("clamps context menu coordinates inside the viewport on right and bottom edges", () => {
+    const normal = computeSideChatMenuPosition(
+      { x: 100, y: 120 },
+      { width: 220, height: 160 },
+      { width: 1280, height: 800 },
+    );
+    expect(normal).toEqual({ left: 100, side: "bottom", top: 120 });
+
+    const nearBottomRight = computeSideChatMenuPosition(
+      { x: 1270, y: 790 },
+      { width: 220, height: 160 },
+      { width: 1280, height: 800 },
+    );
+    expect(nearBottomRight.left + 220).toBeLessThanOrEqual(1280 - 8);
+    expect(nearBottomRight.top + 160).toBeLessThanOrEqual(800 - 8);
+    expect(nearBottomRight.side).toBe("top");
+
+    const tinyViewport = computeSideChatMenuPosition(
+      { x: 10, y: 10 },
+      { width: 240, height: 180 },
+      { width: 200, height: 150 },
+    );
+    expect(tinyViewport.left).toBe(8);
+    expect(tinyViewport.top).toBe(8);
+  });
+
+  it("uses container-aware strip layout so right-side actions stay compact without clipping", async () => {
+    const active = makeSideChat({ id: "room_sc_1", title: "Compact check" });
+    const archived = makeSideChat({
+      id: "room_sc_arch",
+      title: "Archived check",
+      archived_at: "2026-12-06T02:00:00Z",
+    });
+
+    renderStrip({
+      currentRoom: makeRoom({
+        id: "room_sc_1",
+        name: "Compact check",
+        side_chat_of_room_id: directRoomId,
+      }),
+      sideChats: [active, archived],
+    });
+
+    const strip = await screen.findByTestId("side-chat-strip");
+    expect(strip).toHaveClass("@container", "min-w-0", "w-full");
+    expect(
+      await screen.findByTestId("side-chat-archived-toggle"),
+    ).toBeVisible();
+    expect(screen.getByTestId("side-chat-rename-button")).toHaveAttribute(
+      "aria-label",
+      "Rename",
+    );
+    expect(screen.getByTestId("side-chat-recap-button")).toHaveAttribute(
+      "aria-label",
+      "Recap to main",
+    );
+    const archiveBtn = screen.getByTestId("side-chat-archive-button");
+    expect(archiveBtn).toHaveAttribute("aria-label", "Archive");
+    expect(archiveBtn.getAttribute("data-voice-risk")).toBe("never");
+  });
+
+  describe("RoomHeader + SideChatStrip deduplication", () => {
+    async function renderDirectRoomSurface({
+      roomOverrides,
+      sideChats,
+    }: {
+      roomOverrides?: Partial<TeamHubRoom>;
+      sideChats: TeamHubSideChatSummary[];
+    }) {
+      const runtime = createTestTeamHubRuntime();
+      const baseRoom = await teamHubData(
+        runtime.client.api.GET("/v0/rooms/{roomId}", {
+          params: { path: { roomId: "room-dm-codex" } },
+        }),
+      );
+      const baseMembers = await teamHubData(
+        runtime.client.api.GET("/v0/rooms/{roomId}/members", {
+          params: { path: { roomId: "room-dm-codex" } },
+        }),
+      );
+      const targetRoom: TeamHubRoom = {
+        ...baseRoom,
+        ...roomOverrides,
+      };
+      const targetTenantId = targetRoom.tenant_id;
+      runtime.server.on("GET", "/v0/rooms/{roomId}", () => targetRoom);
+      runtime.server.on("GET", "/v0/rooms/{roomId}/members", () => ({
+        ...baseMembers,
+        items: baseMembers.items.map((member) => ({
+          ...member,
+          room_id: targetRoom.id,
+        })),
+      }));
+      runtime.server.on("GET", "/v0/rooms/{roomId}/messages", () => ({
+        items: [],
+        page: { has_more: false },
+        snapshot_room_seq: 0,
+      }));
+      runtime.server.on("GET", "/v0/rooms/{roomId}/side-chats", () => ({
+        items: sideChats,
+      }));
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      await Promise.all([
+        queryClient.ensureQueryData(
+          roomQueryOptions(runtime.client, targetTenantId, targetRoom.id),
+        ),
+        queryClient.ensureQueryData(
+          roomMembersQueryOptions(
+            runtime.client,
+            targetTenantId,
+            targetRoom.id,
+          ),
+        ),
+        queryClient.ensureInfiniteQueryData(
+          roomMessagesInfiniteQueryOptions(
+            runtime.client,
+            targetTenantId,
+            targetRoom.id,
+          ),
+        ),
+        queryClient.ensureQueryData(
+          teamHubIdentityQueryOptions(runtime.client),
+        ),
+      ]);
+
+      const router = createMemoryRouter(
+        [
+          {
+            element: <Outlet context={{}} />,
+            path: "/t/:tenantId",
+            children: [
+              {
+                element: <RoomSurface />,
+                path: "rooms/:roomId",
+                children: [{ element: <div />, path: "chat" }],
+              },
+            ],
+          },
+        ],
+        {
+          initialEntries: [`/t/${targetTenantId}/rooms/${targetRoom.id}/chat`],
+        },
+      );
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      return router;
+    }
+
+    it("keeps the top-right + Side Chat button when a direct chat has no Side Chats", async () => {
+      const router = await renderDirectRoomSurface({ sideChats: [] });
+      try {
+        expect(
+          await screen.findByTestId("side-chat-create-button"),
+        ).toBeVisible();
+        expect(screen.queryByTestId("side-chat-strip")).not.toBeInTheDocument();
+      } finally {
+        router.dispose();
+      }
+    });
+
+    it("hides the top-right + Side Chat button when an active Side Chat exists", async () => {
+      const router = await renderDirectRoomSurface({
+        sideChats: [
+          makeSideChat({
+            id: "room_sc_active",
+            side_chat_of_room_id: "room-dm-codex",
+            tenant_id: "tenant-northstar",
+            title: "Active branch",
+          }),
+        ],
+      });
+      try {
+        expect(await screen.findByTestId("side-chat-strip")).toBeVisible();
+        expect(screen.getByTestId("side-chat-strip-add")).toBeVisible();
+        expect(
+          screen.queryByTestId("side-chat-create-button"),
+        ).not.toBeInTheDocument();
+      } finally {
+        router.dispose();
+      }
+    });
+
+    it("hides the top-right + Side Chat button when only archived Side Chats exist", async () => {
+      const router = await renderDirectRoomSurface({
+        sideChats: [
+          makeSideChat({
+            id: "room_sc_arch",
+            side_chat_of_room_id: "room-dm-codex",
+            tenant_id: "tenant-northstar",
+            title: "Archived branch",
+            archived_at: "2026-12-06T02:00:00Z",
+          }),
+        ],
+      });
+      try {
+        expect(await screen.findByTestId("side-chat-strip")).toBeVisible();
+        expect(screen.getByTestId("side-chat-archived-toggle")).toBeVisible();
+        expect(screen.getByTestId("side-chat-strip-add")).toBeVisible();
+        expect(
+          screen.queryByTestId("side-chat-create-button"),
+        ).not.toBeInTheDocument();
+      } finally {
+        router.dispose();
+      }
+    });
+
+    it("hides the top-right + Side Chat button when currently viewing a Side Chat", async () => {
+      const router = await renderDirectRoomSurface({
+        roomOverrides: {
+          id: "room_sc_viewing",
+          name: "Viewing branch",
+          side_chat_of_room_id: "room-dm-codex",
+        },
+        sideChats: [
+          makeSideChat({
+            id: "room_sc_viewing",
+            side_chat_of_room_id: "room-dm-codex",
+            tenant_id: "tenant-northstar",
+            title: "Viewing branch",
+          }),
+        ],
+      });
+      try {
+        expect(await screen.findByTestId("side-chat-strip")).toBeVisible();
+        expect(
+          screen.queryByTestId("side-chat-create-button"),
+        ).not.toBeInTheDocument();
+      } finally {
+        router.dispose();
+      }
+    });
   });
 });
