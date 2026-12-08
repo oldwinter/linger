@@ -739,6 +739,7 @@ describe("Updater tar listing validation and macOS codesign parsing/verification
           };
           const host = testHost([stubModule("Config"), runtime, updater], {
             updateFeedUrl: feed,
+            autoInstallUpdatesWhenIdle: false,
           });
           await host.start();
           try {
@@ -1219,12 +1220,10 @@ describe("BundleStore, BundleUpdater, DriverUpdater, and ReleaseOrchestrator inv
               healthGateIntervalMs: 5,
               observationWindowMs: 0,
             });
-            const host = testHost([
-              stubModule("Config"),
-              store,
-              watchdog,
-              orchestrator,
-            ]);
+            const host = testHost(
+              [stubModule("Config"), store, watchdog, orchestrator],
+              { autoInstallUpdatesWhenIdle: false },
+            );
             await host.start();
             try {
               for (const v of new Set(versions)) {

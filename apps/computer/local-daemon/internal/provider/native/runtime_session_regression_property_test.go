@@ -1172,8 +1172,11 @@ func TestPropertyCodexReadOnlySweepBindingFingerprint_f2202d0d6(t *testing.T) {
 			ReadOnlySweep:     true,
 		}
 
-		fpWritable := codexBindingFingerprint(home, configDigest, specWritable)
-		fpSweep := codexBindingFingerprint(home, configDigest, specSweep)
+		modelProvider := rapid.SampledFrom([]string{"", "openai", "openrouter", "custom"}).Draw(rt, "model_provider")
+		launchArgs := rapid.SliceOfN(rapid.StringMatching(`[a-zA-Z0-9=_"-]{1,12}`), 0, 4).Draw(rt, "launch_args")
+
+		fpWritable := codexBindingFingerprint(home, configDigest, modelProvider, launchArgs, specWritable)
+		fpSweep := codexBindingFingerprint(home, configDigest, modelProvider, launchArgs, specSweep)
 
 		if fpWritable == "" || fpSweep == "" {
 			rt.Fatalf("non-empty home %q returned empty fingerprint: writable=%q sweep=%q", home, fpWritable, fpSweep)
@@ -1181,10 +1184,10 @@ func TestPropertyCodexReadOnlySweepBindingFingerprint_f2202d0d6(t *testing.T) {
 		if fpWritable == fpSweep {
 			rt.Fatalf("codexBindingFingerprint collided when ReadOnlySweep toggled: %q", fpWritable)
 		}
-		if codexBindingFingerprint(home, configDigest, specSweep) != fpSweep {
+		if codexBindingFingerprint(home, configDigest, modelProvider, launchArgs, specSweep) != fpSweep {
 			rt.Fatalf("codexBindingFingerprint is non-deterministic")
 		}
-		if blank := codexBindingFingerprint("   ", configDigest, specSweep); blank != "" {
+		if blank := codexBindingFingerprint("   ", configDigest, modelProvider, launchArgs, specSweep); blank != "" {
 			rt.Fatalf("blank home returned non-empty fingerprint %q", blank)
 		}
 	})
@@ -1224,6 +1227,7 @@ func TestPropertyCodexResidentReadOnlySweepMismatch_f2202d0d6(t *testing.T) {
 			effort:          spec.Effort,
 			executable:      executable,
 			pathEnv:         profile.Env["PATH"],
+			envDigest:       codexEnvDigest(profile.Env),
 			authPrint:       codexAuthFingerprint(""),
 			skillPrint:      profile.ResidentSkillDigest,
 			withoutWebTools: spec.WithoutNativeWebTools,

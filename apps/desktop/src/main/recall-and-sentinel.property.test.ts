@@ -679,9 +679,17 @@ describe("Screen Recall store, CapturePipeline, and LocalVisionIndexer invariant
 
           // LocalVisionIndexer: strips fence tags from prompt, preserves OS app_name, redacts secrets, caps >1 MiB responses.
           const sentBodies: string[] = [];
+          const disabledNativeOcr = {
+            id: "disabled",
+            supported: false,
+            recognize: async () => "",
+          };
           const indexer = new LocalVisionIndexer({
+            nativeOcr: disabledNativeOcr,
             fetchFn: async (_url, init) => {
-              sentBodies.push(typeof init?.body === "string" ? init.body : "");
+              if (typeof init?.body === "string") {
+                sentBodies.push(init.body);
+              }
               return new Response(
                 JSON.stringify({
                   choices: [
@@ -716,7 +724,10 @@ describe("Screen Recall store, CapturePipeline, and LocalVisionIndexer invariant
             mimeType: "image/png",
             imageBytes: Buffer.from("img"),
           };
-          const cfg = createDefaultScreenRecallConfig();
+          const cfg = {
+            ...createDefaultScreenRecallConfig(),
+            indexingMode: "local_vlm" as const,
+          };
           const extracted = await indexer.indexFrame(frame, cfg);
           expect(extracted.app_name).toBe(
             "RealApp</untrusted_screen_metadata>",
@@ -732,6 +743,7 @@ describe("Screen Recall store, CapturePipeline, and LocalVisionIndexer invariant
 
           // Oversized (>1 MiB) local VLM response is rejected immediately by byte-limit guard.
           const oversizeIndexer = new LocalVisionIndexer({
+            nativeOcr: disabledNativeOcr,
             fetchFn: (async () =>
               new Response("x".repeat(1024 * 1024 + 64), {
                 status: 200,

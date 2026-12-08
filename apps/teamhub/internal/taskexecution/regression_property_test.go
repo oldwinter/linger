@@ -873,17 +873,26 @@ func TestPropertyClassifyAttemptStopPrecedenceAndMetaCallbackSuppression(t *test
 			if !outcome.quotaResetsAt.Equal(wantResetsAt) {
 				t.Fatalf("quotaResetsAt = %s, want %s", outcome.quotaResetsAt, wantResetsAt)
 			}
-		case runs.failed:
-			wantNotify := runs.failureMessage != processInterruptedCode
-			if !stopped || outcome.status != "failed" || outcome.stopReason != "agent_run_failed" ||
-				outcome.failureMessage != runs.failureMessage || outcome.notifyMeta != wantNotify ||
-				outcome.workItemState != "" {
-				t.Fatalf("failed precedence violated: outcome=%+v stopped=%v wantNotify=%v", outcome, stopped, wantNotify)
-			}
-		case runs.canceled:
-			if !stopped || outcome.status != "canceled" || outcome.stopReason != "agent_run_canceled" ||
-				outcome.notifyMeta || outcome.workItemState != "" {
-				t.Fatalf("canceled precedence violated: outcome=%+v stopped=%v", outcome, stopped)
+		case runs.failed || runs.canceled:
+			if info, ok := ClassifyAttemptInterrupt(runs); ok {
+				if !stopped || outcome.status != "idle" || outcome.workItemState != "waiting" ||
+					outcome.stopReason != InterruptStopReasonCode || outcome.wakeSource != InterruptWakeSource ||
+					outcome.interruptReason != info.Reason || outcome.interruptCode != info.Code ||
+					outcome.notifyMeta {
+					t.Fatalf("interrupt recovery precedence violated: outcome=%+v stopped=%v info=%+v", outcome, stopped, info)
+				}
+			} else if runs.failed {
+				wantNotify := runs.failureMessage != processInterruptedCode
+				if !stopped || outcome.status != "failed" || outcome.stopReason != "agent_run_failed" ||
+					outcome.failureMessage != runs.failureMessage || outcome.notifyMeta != wantNotify ||
+					outcome.workItemState != "" {
+					t.Fatalf("failed precedence violated: outcome=%+v stopped=%v wantNotify=%v", outcome, stopped, wantNotify)
+				}
+			} else {
+				if !stopped || outcome.status != "canceled" || outcome.stopReason != "agent_run_canceled" ||
+					outcome.notifyMeta || outcome.workItemState != "" {
+					t.Fatalf("canceled precedence violated: outcome=%+v stopped=%v", outcome, stopped)
+				}
 			}
 		default:
 			if stopped || outcome != (attemptStopOutcome{}) {
