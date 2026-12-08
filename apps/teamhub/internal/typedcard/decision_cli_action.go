@@ -22,6 +22,13 @@ import (
 )
 
 const (
+	// CliActionRiskFlagSecurityDowngrade marks Tier C confirmations that weaken
+	// privacy, security, or memory-safety protections.
+	CliActionRiskFlagSecurityDowngrade = "security_downgrade"
+	// CliActionRiskFlagIrreversible marks Tier C confirmations with irreversible
+	// deletion or destructive state effects.
+	CliActionRiskFlagIrreversible = "irreversible"
+
 	cliActionConfirmationTTL       = 10 * time.Minute
 	maxCliActionCodeLen            = 96
 	maxCliActionDomainLen          = 48
@@ -92,6 +99,8 @@ type CliActionConfirmationView struct {
 	TargetSummary  string              `json:"target_summary,omitempty"`
 	ActionDigest   string              `json:"action_digest"`
 	CanRemember    bool                `json:"can_remember"`
+	CommandPreview string              `json:"command_preview,omitempty"`
+	RiskFlags      []string            `json:"risk_flags,omitempty"`
 }
 
 type cliActionDigestPayload struct {
@@ -393,6 +402,25 @@ func (c CliActionConfirmationDecision) draft() (decisionDraft, error) {
 	view.ActionDigest = digest
 	view.AgentRationale = SanitizeCliActionRationale(view.AgentRationale)
 	view.TargetSummary = sanitizeCliActionRedactedText(view.TargetSummary, maxCliActionTargetSummaryRunes)
+	view.CommandPreview = sanitizeCliActionRedactedText(view.CommandPreview, maxCliActionTargetSummaryRunes)
+	if len(view.RiskFlags) > 0 {
+		normalizedFlags := make([]string, 0, len(view.RiskFlags))
+		seenFlags := make(map[string]struct{}, len(view.RiskFlags))
+		for _, rawFlag := range view.RiskFlags {
+			flag := strings.TrimSpace(rawFlag)
+			if flag != CliActionRiskFlagSecurityDowngrade && flag != CliActionRiskFlagIrreversible {
+				return decisionDraft{}, ErrInvalid
+			}
+			if _, dup := seenFlags[flag]; dup {
+				continue
+			}
+			seenFlags[flag] = struct{}{}
+			normalizedFlags = append(normalizedFlags, flag)
+		}
+		view.RiskFlags = normalizedFlags
+	} else {
+		view.RiskFlags = nil
+	}
 	if len(view.FrozenDiff) > maxCliActionDiffItems {
 		return decisionDraft{}, ErrInvalid
 	}

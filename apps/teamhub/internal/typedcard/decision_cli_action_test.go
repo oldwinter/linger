@@ -472,3 +472,48 @@ func TestCliActionCodeSegmentsRationaleAndNoticeSanitization(t *testing.T) {
 		t.Fatalf("failed notice leaked path or errored: text=%q err=%v", failedNotice, err)
 	}
 }
+
+func TestCliActionConfirmationViewCommandPreviewAndRiskFlags(t *testing.T) {
+	t.Parallel()
+
+	baseReq := CliActionConfirmationRequest{
+		ActionCode:     "models.load.force_memory",
+		Domain:         "models",
+		ComputerID:     "computer_1",
+		SponsorActorID: "actor_sponsor",
+		Params:         json.RawMessage(`{"model_id":"qwen3-4b"}`),
+	}
+	draft, err := CliActionConfirmationDecision{
+		Request: baseReq,
+		View: CliActionConfirmationView{
+			ActionCode:     "models.load.force_memory",
+			Domain:         "models",
+			RiskLevel:      "high",
+			CommandPreview: "teamhub models load qwen3-4b --force \u202e /Users/alice/secret.gguf",
+			RiskFlags:      []string{CliActionRiskFlagSecurityDowngrade, CliActionRiskFlagSecurityDowngrade, CliActionRiskFlagIrreversible},
+			CanRemember:    false,
+		},
+	}.draft()
+	if err != nil {
+		t.Fatalf("expected valid draft with command_preview and risk_flags: %v", err)
+	}
+	view := draft.view.(CliActionConfirmationView)
+	if strings.Contains(view.CommandPreview, "/Users/alice") || strings.ContainsRune(view.CommandPreview, '\u202e') {
+		t.Fatalf("command_preview not sanitized: %q", view.CommandPreview)
+	}
+	if len(view.RiskFlags) != 2 || view.RiskFlags[0] != CliActionRiskFlagSecurityDowngrade || view.RiskFlags[1] != CliActionRiskFlagIrreversible {
+		t.Fatalf("expected deduplicated risk_flags, got %+v", view.RiskFlags)
+	}
+
+	if _, err := (CliActionConfirmationDecision{
+		Request: baseReq,
+		View: CliActionConfirmationView{
+			ActionCode: "models.load.force_memory",
+			Domain:     "models",
+			RiskLevel:  "high",
+			RiskFlags:  []string{"arbitrary_flag"},
+		},
+	}).draft(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unknown risk_flag must fail closed with ErrInvalid, got %v", err)
+	}
+}

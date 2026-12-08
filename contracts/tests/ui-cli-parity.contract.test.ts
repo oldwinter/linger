@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -25,7 +25,8 @@ const goActionPolicyPath = path.join(
 );
 
 // Ratchet ceiling: Wave 1-3 PRs may only reduce planned_max_count, never raise it.
-const BASELINE_PLANNED_MAX_COUNT = 63;
+// Wave 0 baseline: 63; Wave 1A shipped privacy + models/magpie + system (-20 => 43).
+const BASELINE_PLANNED_MAX_COUNT = 43;
 
 const CLOSED_EXEMPTION_REASONS = new Set([
   "human_decider_only",
@@ -168,7 +169,20 @@ const FORBIDDEN_HARD_DENY_SERVER_ACTIONS = [
   "submit_privacy_router_decision",
   "send_mail_canvas",
   "decline_mail_canvas",
+  "change_password",
+  "list_external_connection_agent_access",
+  "set_external_connection_agent_access",
+  "update_proactive_rule_mandate",
+  "approve_paired_phone",
 ];
+
+// Frozen pre-Wave-0 direct-bearer Tier B upload commands that authenticate via
+// dedicated Agent bearer routes rather than actionPolicyTable. No new Tier B/C
+// or confirm-gated command may be added here.
+const LEGACY_DIRECT_BEARER_TIER_B_COMMANDS = new Set([
+  "docs file put",
+  "profile skill publish",
+]);
 
 function auditActionPolicyParity(input: {
   readonly registry: ParityRegistry;
@@ -195,6 +209,23 @@ function auditActionPolicyParity(input: {
     const manifestEntry = input.manifestByCommand.get(commandKey);
     if (!manifestEntry) continue;
 
+    const isLegacyDirectBearer =
+      LEGACY_DIRECT_BEARER_TIER_B_COMMANDS.has(commandKey);
+    const isLegacyConfirm = input.legacyConfirmCommands.has(commandKey);
+    const requiresServerAction =
+      (op.tier === "B" ||
+        op.tier === "C" ||
+        manifestEntry.approval === "confirm") &&
+      !isLegacyDirectBearer &&
+      !isLegacyConfirm;
+
+    if (requiresServerAction && !op.server_action) {
+      violations.push(
+        `${op.method} ${op.path} (${commandKey}): non-legacy tier ${String(op.tier)} / approval "${manifestEntry.approval}" mapped route must declare server_action`,
+      );
+      continue;
+    }
+
     if (op.server_action && !input.goPolicyTable.has(op.server_action)) {
       violations.push(
         `${op.method} ${op.path} (${commandKey}): server_action "${op.server_action}" missing from Go actionPolicyTable`,
@@ -202,15 +233,14 @@ function auditActionPolicyParity(input: {
       continue;
     }
 
-    if (
-      op.server_action &&
-      manifestEntry.approval === "confirm" &&
-      !input.legacyConfirmCommands.has(commandKey)
-    ) {
-      const policy = input.goPolicyTable.get(op.server_action);
-      if (!policy?.requiresConfirmationCard) {
+    if (op.server_action) {
+      const policy = input.goPolicyTable.get(op.server_action)!;
+      const mustConfirmCard =
+        (manifestEntry.approval === "confirm" && !isLegacyConfirm) ||
+        (op.tier === "C" && policy.tier !== "ActionTierLegacy");
+      if (mustConfirmCard && !policy.requiresConfirmationCard) {
         violations.push(
-          `${op.method} ${op.path} (${commandKey}): command-manifest approval is "confirm" but Go actionPolicyTable["${op.server_action}"] lacks RequiresConfirmationCard: true`,
+          `${op.method} ${op.path} (${commandKey}): tier ${String(op.tier)} / manifest approval "${manifestEntry.approval}" requires Go actionPolicyTable["${op.server_action}"] to set RequiresConfirmationCard: true`,
         );
       }
     }
@@ -335,24 +365,50 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       expect(entry?.mapped_cli, key).toBeUndefined();
     }
 
+    const hardDenyAuthAndPairingEndpoints: ReadonlyArray<{
+      readonly key: string;
+      readonly reason: string;
+    }> = [
+      {
+        key: "POST /v0/account/password",
+        reason: "human_auth_or_credentials",
+      },
+      {
+        key: "GET /v0/external-connections/{externalConnectionId}/agent-grants",
+        reason: "human_auth_or_credentials",
+      },
+      {
+        key: "PUT /v0/external-connections/{externalConnectionId}/agent-grants/{agentActorId}",
+        reason: "human_auth_or_credentials",
+      },
+      {
+        key: "PUT /v0/tenants/{tenantId}/me/proactive-rules/{ruleId}/mandate",
+        reason: "human_auth_or_credentials",
+      },
+      {
+        key: "POST /v0/me/phones/{phoneId}/approve",
+        reason: "human_device_pairing",
+      },
+    ];
+    for (const item of hardDenyAuthAndPairingEndpoints) {
+      const entry = byKey.get(item.key);
+      expect(entry, `Missing Hard DENY endpoint ${item.key}`).toBeDefined();
+      expect(entry?.status, item.key).toBe("exempt");
+      expect(entry?.exemption_reason, item.key).toBe(item.reason);
+      expect(entry?.hard_deny, item.key).toBe(true);
+      expect(entry?.mapped_cli, item.key).toBeUndefined();
+    }
+
     const retiredOrUnfinishedEndpoints = [
       // 1. Retired Compute Mesh (LF-04 PR #553)
       "GET /v0/local-computers/{computerId}/compute-mesh",
       "PUT /v0/local-computers/{computerId}/compute-mesh/game-mode",
-      // 2. Retired duplicate Local Arena battles & self-refine (LF-04 PR #553)
-      "POST /v0/local-arena/battles",
-      "POST /v0/local-arena/battles/{battleId}/vote",
-      "GET /v0/local-arena/scoreboard",
-      "GET /v0/local-arena/self-refine/proposals",
-      "POST /v0/local-arena/self-refine/run",
-      "POST /v0/local-arena/self-refine/proposals/{proposalId}/accept",
-      "POST /v0/local-arena/self-refine/proposals/{proposalId}/dismiss",
-      // 3. Retired fake voice cloning /voices CRUD (LF-01 PR #559)
+      // 2. Retired fake voice cloning /voices CRUD (LF-01 PR #559)
       "GET /v1/voice-companion/voices",
       "POST /v1/voice-companion/voices",
       "DELETE /v1/voice-companion/voices/{profileId}",
       "PUT /v1/voice-companion/voices/assignments/{role}",
-      // 4. Retired empty meeting-coach (LF-01 PR #559)
+      // 3. Retired empty meeting-coach (LF-01 PR #559)
       "GET /v1/voice-companion/meeting-coach/state",
       "POST /v1/voice-companion/meeting-coach/mode",
       "POST /v1/voice-companion/meeting-coach/cards/{cardId}/pin",
@@ -364,6 +420,23 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       expect(entry?.exemption_reason, key).toBe(
         "unfinished_or_retired_surface",
       );
+    }
+
+    // 4. Interactive Local Arena battles & self-refine workflows stay UI-only.
+    const localArenaUiOnlyEndpoints = [
+      "POST /v0/local-arena/battles",
+      "POST /v0/local-arena/battles/{battleId}/vote",
+      "GET /v0/local-arena/scoreboard",
+      "GET /v0/local-arena/self-refine/proposals",
+      "POST /v0/local-arena/self-refine/run",
+      "POST /v0/local-arena/self-refine/proposals/{proposalId}/accept",
+      "POST /v0/local-arena/self-refine/proposals/{proposalId}/dismiss",
+    ];
+    for (const key of localArenaUiOnlyEndpoints) {
+      const entry = byKey.get(key);
+      expect(entry, `Missing Local Arena UI endpoint ${key}`).toBeDefined();
+      expect(entry?.status, key).toBe("exempt");
+      expect(entry?.exemption_reason, key).toBe("ui_workflow_only");
     }
 
     // 5. LoRA Forge (PR #580 wired real host idle telemetry & 24GB MLX guardrails;
@@ -421,7 +494,17 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       exemption_reason: "desktop_ipc_only",
     });
 
-    // SSE telemetry stream must remain exempt while snapshot is planned.
+    // SSE telemetry stream must remain exempt while single-shot snapshot is mapped.
+    expect(
+      byKey.get(
+        "GET /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["system", "status"],
+      server_action: "system_status",
+    });
     expect(
       byKey.get(
         "GET /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry/stream",
@@ -463,20 +546,18 @@ describe("UI-CLI Sidecar Parity Gate", () => {
     }
   });
 
-  it("enforces 3rd-edge Go ActionPolicyTable parity when W0-1 action_policy.go is present and validates synthetic drift detection", () => {
-    if (existsSync(goActionPolicyPath)) {
-      const goSource = readFileSync(goActionPolicyPath, "utf8");
-      const goPolicyTable = parseGoActionPolicyTable(goSource);
-      expect(goPolicyTable.size).toBeGreaterThan(50);
-      expect(
-        auditActionPolicyParity({
-          registry,
-          manifestByCommand,
-          legacyConfirmCommands: legacyConfirmExitZeroCommands,
-          goPolicyTable,
-        }),
-      ).toEqual([]);
-    }
+  it("unconditionally enforces 3rd-edge Go ActionPolicyTable parity and validates synthetic drift detection", () => {
+    const goSource = readFileSync(goActionPolicyPath, "utf8");
+    const goPolicyTable = parseGoActionPolicyTable(goSource);
+    expect(goPolicyTable.size).toBeGreaterThan(100);
+    expect(
+      auditActionPolicyParity({
+        registry,
+        manifestByCommand,
+        legacyConfirmCommands: legacyConfirmExitZeroCommands,
+        goPolicyTable,
+      }),
+    ).toEqual([]);
 
     // Synthetic unit verification of the 3rd-edge cross-check hook so it is
     // proven even before W0-1 PR #588 merges into main.
@@ -546,9 +627,31 @@ var actionPolicyTable = map[string]ActionPolicy{
         legacyConfirmCommands: new Set(),
         goPolicyTable: syntheticMissingConfirm,
       }),
-    ).toEqual([
-      expect.stringContaining("lacks RequiresConfirmationCard: true"),
-    ]);
+    ).toEqual([expect.stringContaining("RequiresConfirmationCard: true")]);
+
+    // Drift #3: non-legacy Tier B/C mapped route missing server_action!
+    const syntheticMissingServerAction: ParityRegistry = {
+      ...syntheticRegistry,
+      operations: [
+        {
+          method: "PATCH",
+          path: "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/policy",
+          operation_id: "updatePrivacyRouterPolicy",
+          domain: "privacy",
+          status: "mapped",
+          tier: "C",
+          mapped_cli: ["privacy", "policy", "set"],
+        },
+      ],
+    };
+    expect(
+      auditActionPolicyParity({
+        registry: syntheticMissingServerAction,
+        manifestByCommand: syntheticManifest,
+        legacyConfirmCommands: new Set(),
+        goPolicyTable: parsedValid,
+      }),
+    ).toEqual([expect.stringContaining("must declare server_action")]);
 
     // Drift #2: Hard DENY action accidentally added to Go actionPolicyTable!
     const syntheticHardDenyLeak = parseGoActionPolicyTable(`

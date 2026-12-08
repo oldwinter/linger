@@ -1070,6 +1070,42 @@ func (e CaptureSessionChangedPayloadStatus) Valid() bool {
 	}
 }
 
+// Defines values for CliActionConfirmationDecisionViewRiskLevel.
+const (
+	CliActionConfirmationRiskLevelCritical CliActionConfirmationDecisionViewRiskLevel = "critical"
+	CliActionConfirmationRiskLevelHigh     CliActionConfirmationDecisionViewRiskLevel = "high"
+)
+
+// Valid indicates whether the value is a known member of the CliActionConfirmationDecisionViewRiskLevel enum.
+func (e CliActionConfirmationDecisionViewRiskLevel) Valid() bool {
+	switch e {
+	case CliActionConfirmationRiskLevelCritical:
+		return true
+	case CliActionConfirmationRiskLevelHigh:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliActionRiskFlag.
+const (
+	CliActionRiskFlagIrreversible      CliActionRiskFlag = "irreversible"
+	CliActionRiskFlagSecurityDowngrade CliActionRiskFlag = "security_downgrade"
+)
+
+// Valid indicates whether the value is a known member of the CliActionRiskFlag enum.
+func (e CliActionRiskFlag) Valid() bool {
+	switch e {
+	case CliActionRiskFlagIrreversible:
+		return true
+	case CliActionRiskFlagSecurityDowngrade:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ComputerPermissionActionAction.
 const (
 	ComputerPermissionActionOpenSettings ComputerPermissionActionAction = "open_settings"
@@ -1341,6 +1377,7 @@ func (e DecisionApprovalScope) Valid() bool {
 const (
 	DecisionKindAgentChange           DecisionKind = "agent_change"
 	DecisionKindBrowserConnection     DecisionKind = "browser_connection"
+	DecisionKindCliActionConfirmation DecisionKind = "cli_action_confirmation"
 	DecisionKindComputerPermission    DecisionKind = "computer_permission"
 	DecisionKindConnectionAuth        DecisionKind = "connection_auth"
 	DecisionKindConnectorWrite        DecisionKind = "connector_write"
@@ -1360,6 +1397,8 @@ func (e DecisionKind) Valid() bool {
 	case DecisionKindAgentChange:
 		return true
 	case DecisionKindBrowserConnection:
+		return true
+	case DecisionKindCliActionConfirmation:
 		return true
 	case DecisionKindComputerPermission:
 		return true
@@ -10435,6 +10474,35 @@ type CardChangedPayload struct {
 	Version   int64 `json:"version"`
 }
 
+// CliActionConfirmationDecisionView Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text.
+type CliActionConfirmationDecisionView struct {
+	ActionCode     string  `json:"action_code"`
+	ActionDigest   string  `json:"action_digest"`
+	AgentRationale *string `json:"agent_rationale,omitempty"`
+	CanRemember    bool    `json:"can_remember"`
+
+	// CommandPreview Sanitized command preview with host paths stripped.
+	CommandPreview *string                                    `json:"command_preview,omitempty"`
+	Domain         string                                     `json:"domain"`
+	FrozenDiff     *[]CliActionDiffItem                       `json:"frozen_diff,omitempty"`
+	RiskFlags      *[]CliActionRiskFlag                       `json:"risk_flags,omitempty"`
+	RiskLevel      CliActionConfirmationDecisionViewRiskLevel `json:"risk_level"`
+	TargetSummary  *string                                    `json:"target_summary,omitempty"`
+}
+
+// CliActionConfirmationDecisionViewRiskLevel defines model for CliActionConfirmationDecisionView.RiskLevel.
+type CliActionConfirmationDecisionViewRiskLevel string
+
+// CliActionDiffItem One server-computed before/after field transition frozen on a cli_action_confirmation card. field uses a stable English key for client localization.
+type CliActionDiffItem struct {
+	After  *string `json:"after,omitempty"`
+	Before *string `json:"before,omitempty"`
+	Field  string  `json:"field"`
+}
+
+// CliActionRiskFlag Server-assigned risk qualifiers driving danger styling and two-step confirmation arming across Web, Desktop, and Mobile clients.
+type CliActionRiskFlag string
+
 // CompleteExternalConnectionAuthorizationRequest defines model for CompleteExternalConnectionAuthorizationRequest.
 type CompleteExternalConnectionAuthorizationRequest struct {
 	// ConnectedAccountId The connected account the Composio callback named, when it named one.
@@ -10813,6 +10881,9 @@ type DecisionRequestedMessageCard struct {
 	// BrowserConnection The view of a browser_connection decision: the Local Computer whose everyday Chrome its owner is asked to connect, taken from the waiting Agent's placement. The owner's own connection answers it connected.
 	BrowserConnection *BrowserConnectionDecisionView `json:"browser_connection,omitempty"`
 	CardType          string                         `json:"card_type"`
+
+	// CliActionConfirmation Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text.
+	CliActionConfirmation *CliActionConfirmationDecisionView `json:"cli_action_confirmation,omitempty"`
 
 	// ComputerPermission The view of a computer_permission decision: the macOS permissions one app on the owner's Local Computer needs. The card reads their live state from the Computer; once all are granted TeamHub answers it granted.
 	ComputerPermission *ComputerPermissionDecisionView `json:"computer_permission,omitempty"`

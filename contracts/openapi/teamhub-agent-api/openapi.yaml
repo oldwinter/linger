@@ -1581,6 +1581,66 @@ paths:
     $ref: "../paths/agent-wiki-sync.yaml#/pullCorrections"
   /api/agent/v1/wiki/garden/export:
     $ref: "../paths/agent-wiki-sync.yaml#/exportGarden"
+  /api/agent/v1/privacy/status:
+    $ref: "../paths/agent-privacy.yaml#/status"
+  /api/agent/v1/privacy/savings:
+    $ref: "../paths/agent-privacy.yaml#/savings"
+  /api/agent/v1/privacy/savings/reference-model:
+    $ref: "../paths/agent-privacy.yaml#/savingsReference"
+  /api/agent/v1/privacy/policy:
+    $ref: "../paths/agent-privacy.yaml#/policy"
+  /api/agent/v1/privacy/routing:
+    $ref: "../paths/agent-privacy.yaml#/routingList"
+  /api/agent/v1/privacy/routing/set:
+    $ref: "../paths/agent-privacy.yaml#/routingSet"
+  /api/agent/v1/privacy/glossary/add:
+    $ref: "../paths/agent-privacy.yaml#/glossaryAdd"
+  /api/agent/v1/privacy/glossary/remove:
+    $ref: "../paths/agent-privacy.yaml#/glossaryRemove"
+  /api/agent/v1/privacy/glossary/clear:
+    $ref: "../paths/agent-privacy.yaml#/glossaryClear"
+  /api/agent/v1/privacy/vault/clear:
+    $ref: "../paths/agent-privacy.yaml#/vaultClear"
+  /api/agent/v1/models/status:
+    $ref: "../paths/agent-models.yaml#/status"
+  /api/agent/v1/models/list:
+    $ref: "../paths/agent-models.yaml#/list"
+  /api/agent/v1/models/refresh:
+    $ref: "../paths/agent-models.yaml#/refresh"
+  /api/agent/v1/models/load:
+    $ref: "../paths/agent-models.yaml#/load"
+  /api/agent/v1/models/unload:
+    $ref: "../paths/agent-models.yaml#/unload"
+  /api/agent/v1/models/cancel:
+    $ref: "../paths/agent-models.yaml#/cancel"
+  /api/agent/v1/models/download:
+    $ref: "../paths/agent-models.yaml#/download"
+  /api/agent/v1/models/remove:
+    $ref: "../paths/agent-models.yaml#/remove"
+  /api/agent/v1/models/mirror:
+    $ref: "../paths/agent-models.yaml#/mirror"
+  /api/agent/v1/models/mirror/redetect:
+    $ref: "../paths/agent-models.yaml#/mirrorRedetect"
+  /api/agent/v1/models/kit/status:
+    $ref: "../paths/agent-models.yaml#/kitStatus"
+  /api/agent/v1/models/kit/apply:
+    $ref: "../paths/agent-models.yaml#/kitApply"
+  /api/agent/v1/models/switch:
+    $ref: "../paths/agent-models.yaml#/switch"
+  /api/agent/v1/models/byok/list:
+    $ref: "../paths/agent-models.yaml#/byokList"
+  /api/agent/v1/models/byok/test:
+    $ref: "../paths/agent-models.yaml#/byokTest"
+  /api/agent/v1/models/magpie/status:
+    $ref: "../paths/agent-models.yaml#/magpieStatus"
+  /api/agent/v1/models/magpie/models:
+    $ref: "../paths/agent-models.yaml#/magpieModels"
+  /api/agent/v1/models/magpie/takeover:
+    $ref: "../paths/agent-models.yaml#/magpieTakeover"
+  /api/agent/v1/models/magpie/restore:
+    $ref: "../paths/agent-models.yaml#/magpieRestore"
+  /api/agent/v1/system/status:
+    $ref: "../paths/agent-system.yaml#/status"
 components:
   schemas:
     AgentMessageCommitMetadata:

@@ -2041,6 +2041,517 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/privacy/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read compact Privacy Airlock status without exposing protected glossary plaintext. */
+    get: operations["getAgentPrivacyStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/privacy/savings": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read Privacy Router local offload savings and reference model pricing. */
+    get: operations["getAgentPrivacySavings"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/privacy/savings/reference-model": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    /** Update the savings comparison reference cloud model. */
+    put: operations["setAgentPrivacySavingsReferenceModel"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/privacy/policy": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Update Privacy Airlock policy; posture downgrades require Sponsor confirmation. */
+    post: operations["setAgentPrivacyPolicy"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/privacy/routing": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List per-task hybrid local/cloud routing policies. */
+    get: operations["listAgentPrivacyRouting"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/privacy/routing/set": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Update one task kind's hybrid routing tier; downgrades or disabling airlock require Sponsor confirmation. */
+    post: operations["setAgentPrivacyRouting"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/privacy/glossary/add": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Append or update one protected term in the Privacy Airlock glossary. */
+    post: operations["addAgentPrivacyGlossaryTerm"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/privacy/glossary/remove": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Sponsor confirmation to remove one protected glossary term. */
+    post: operations["removeAgentPrivacyGlossaryTerm"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/privacy/glossary/clear": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Sponsor confirmation to clear all protected glossary terms. */
+    post: operations["clearAgentPrivacyGlossary"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/privacy/vault/clear": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Sponsor confirmation to purge one session's pseudonym vault. */
+    post: operations["clearAgentPrivacyVault"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read compact (<250 token) model source, local LLM, multimodal, and kit overview. */
+    get: operations["getAgentModelsStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/list": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List local models with default --state active 9-field compact projection (<400 tokens). */
+    get: operations["listAgentModels"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/refresh": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Ask the bound Local Computer to refresh its local model library snapshot. */
+    post: operations["refreshAgentModels"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/load": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Load a downloaded local model; --force memory override requires Sponsor confirmation. */
+    post: operations["loadAgentModel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/unload": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Unload a loaded local model to reclaim memory. */
+    post: operations["unloadAgentModel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Cancel an in-progress local model download or load job. */
+    post: operations["cancelAgentModelJob"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/download": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Sponsor confirmation to download local model weights. */
+    post: operations["downloadAgentModel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/remove": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Sponsor confirmation to permanently remove local model weights. */
+    post: operations["removeAgentModel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/mirror": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the Local Computer's model download mirror preference and detected region. */
+    get: operations["getAgentModelsMirror"];
+    /** Set the Local Computer's model download mirror preference (auto, cn, or global). */
+    put: operations["setAgentModelsMirror"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/mirror/redetect": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Clear the automatic download mirror cache and redetect the best region. */
+    post: operations["redetectAgentModelsMirror"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/kit/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the decoupled localmodels runtime kit update status. */
+    get: operations["getAgentModelsKitStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/kit/apply": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Sponsor confirmation to apply a localmodels runtime kit update. */
+    post: operations["applyAgentModelsKitUpdate"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/switch": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Sponsor confirmation to switch the Local Computer's model inference source. */
+    post: operations["switchAgentModelSource"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/byok/list": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** List models served by the Computer's saved BYOK endpoint after SSRF validation. */
+    post: operations["listAgentByokModels"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/byok/test": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Probe the Computer's saved BYOK endpoint after SSRF validation without passing plaintext keys. */
+    post: operations["testAgentByokModelSource"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/magpie/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read compact sanitized Magpie local gateway status. */
+    get: operations["getAgentMagpieStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/magpie/models": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List models exposed by the Magpie local gateway. */
+    get: operations["listAgentMagpieModels"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/magpie/takeover": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Sponsor confirmation for Magpie local gateway runtime takeover. */
+    post: operations["takeoverAgentMagpieGateway"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/magpie/restore": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Sponsor confirmation to restore runtime configs after Magpie takeover. */
+    post: operations["restoreAgentMagpieGateway"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/system/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read a single-shot 10-field hardware and local inference telemetry snapshot. */
+    get: operations["getAgentSystemStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -4934,6 +5445,399 @@ export interface components {
       code: string;
       message: string;
       findings: components["schemas"]["AgentPackageSecretFinding"][];
+    };
+    /** @enum {string} */
+    AgentPrivacyPolicyMode: "strict" | "standard" | "permissive" | "off";
+    AgentPrivacyPolicyState: {
+      mode: components["schemas"]["AgentPrivacyPolicyMode"];
+      block_categories: string[];
+      max_high_risk_before_block: number;
+      local_classifier_enabled: boolean;
+    };
+    AgentPrivacySessionAuditSummary: {
+      total_requests: number;
+      pseudonymized_count: number;
+      blocked_count: number;
+      allowed_count: number;
+      total_masked: number;
+      total_rehydrated: number;
+    };
+    /** @description Compact privacy status snapshot (<250 tokens). Never exposes raw protected glossary plaintext; only returns glossary_count. */
+    AgentPrivacyStatusResponse: {
+      computer_id: string;
+      online: boolean;
+      policy: components["schemas"]["AgentPrivacyPolicyState"];
+      glossary_count: number;
+      pending_decision_count: number;
+      session_audit: components["schemas"]["AgentPrivacySessionAuditSummary"];
+    };
+    AgentPrivacyPricingModel: {
+      model_id: string;
+      display_name: string;
+      input_usd_per_million: number;
+      output_usd_per_million: number;
+    };
+    AgentPrivacySavingsResponse: {
+      computer_id: string;
+      month_key: string;
+      reference_model_id: string;
+      month_saved_usd: number;
+      /** Format: int64 */
+      total_saved_tokens: number;
+      local_offload_ratio_pct: number;
+      month_cloud_spent_usd: number;
+      /** Format: int64 */
+      total_local_calls: number;
+      /** Format: int64 */
+      total_cloud_calls: number;
+      /** Format: int64 */
+      total_escalated_calls: number;
+      pricing_models: components["schemas"]["AgentPrivacyPricingModel"][];
+    };
+    AgentPrivacySavingsReferenceRequest: {
+      model_id: string;
+      operation_id?: string;
+    };
+    AgentPrivacyPolicySetRequest: {
+      mode?: components["schemas"]["AgentPrivacyPolicyMode"];
+      block_categories?: string[];
+      max_high_risk_before_block?: number;
+      local_classifier_enabled?: boolean;
+      reason?: string;
+      operation_id?: string;
+    };
+    AgentPrivacyPolicyAppliedResponse: {
+      applied: boolean;
+      computer_id: string;
+      policy: components["schemas"]["AgentPrivacyPolicyState"];
+    };
+    /** @description Unified 7-field receipt returned when a Tier C Agent CLI action posts or reuses a Sponsor-locked cli_action_confirmation card. */
+    AgentCliPendingConfirmationResponse: {
+      /** @enum {string} */
+      status: "pending_confirmation";
+      approval_request_id: string;
+      room_id: string;
+      message_id: string;
+      /** Format: date-time */
+      expires_at: string;
+      action_code: string;
+      action_summary: string;
+    };
+    AgentPrivacyPolicySetResponse:
+      | components["schemas"]["AgentPrivacyPolicyAppliedResponse"]
+      | components["schemas"]["AgentCliPendingConfirmationResponse"];
+    /** @enum {string} */
+    AgentPrivacyTaskKind:
+      | "background_memory"
+      | "wiki_refresh"
+      | "proactive_shadow"
+      | "meeting_notes"
+      | "title_generation"
+      | "tool_review"
+      | "interactive_chat"
+      | "deep_coding"
+      | "task_delegation";
+    /** @enum {string} */
+    AgentPrivacyRoutingTier:
+      | "local_only"
+      | "local_first_escalate"
+      | "cloud_with_airlock"
+      | "cloud_direct";
+    AgentPrivacyRoutingEntry: {
+      task_kind: components["schemas"]["AgentPrivacyTaskKind"];
+      tier: components["schemas"]["AgentPrivacyRoutingTier"];
+      latency_budget_ms: number;
+      min_confidence: number;
+      max_consecutive_tool_errors: number;
+      max_schema_retries: number;
+      require_privacy_airlock_on_cloud: boolean;
+    };
+    AgentPrivacyRoutingListResponse: {
+      computer_id: string;
+      routes: components["schemas"]["AgentPrivacyRoutingEntry"][];
+    };
+    AgentPrivacyRoutingSetRequest: {
+      task_kind: components["schemas"]["AgentPrivacyTaskKind"];
+      tier?: components["schemas"]["AgentPrivacyRoutingTier"];
+      latency_budget_ms?: number;
+      min_confidence?: number;
+      max_consecutive_tool_errors?: number;
+      max_schema_retries?: number;
+      require_privacy_airlock_on_cloud?: boolean;
+      reason?: string;
+      operation_id?: string;
+    };
+    AgentPrivacyRoutingAppliedResponse: {
+      applied: boolean;
+      computer_id: string;
+      route: components["schemas"]["AgentPrivacyRoutingEntry"];
+    };
+    AgentPrivacyRoutingSetResponse:
+      | components["schemas"]["AgentPrivacyRoutingAppliedResponse"]
+      | components["schemas"]["AgentCliPendingConfirmationResponse"];
+    AgentPrivacyGlossaryAddRequest: {
+      term: string;
+      category: string;
+      case_sensitive?: boolean;
+      whole_word?: boolean;
+      operation_id?: string;
+    };
+    AgentPrivacyGlossaryAddResponse: {
+      added: boolean;
+      computer_id: string;
+      glossary_count: number;
+    };
+    AgentPrivacyGlossaryRemoveRequest: {
+      term: string;
+      reason?: string;
+      operation_id?: string;
+    };
+    AgentPrivacyGlossaryClearRequest: {
+      reason?: string;
+      operation_id?: string;
+    };
+    AgentPrivacyVaultClearRequest: {
+      session_id: string;
+      reason?: string;
+      operation_id?: string;
+    };
+    AgentModelsMultimodalSummary: {
+      image_ready: boolean;
+      video_ready: boolean;
+      exclusive_active: boolean;
+    };
+    /** @description Compact golden overview (<250 tokens) folding active model source, loaded local LLMs, host memory headroom, multimodal readiness, and kit update state without leaking host filesystem paths. */
+    AgentModelsStatusResponse: {
+      computer_id: string;
+      online: boolean;
+      available: boolean;
+      /** @enum {string} */
+      mode: "local" | "subscription" | "byok" | "unknown";
+      runtime: string;
+      runtime_model: string;
+      direct_pi?: boolean;
+      byok_configured: boolean;
+      byok_key_saved: boolean;
+      loaded_models: string[];
+      downloaded_count: number;
+      free_memory_gb: number;
+      total_memory_gb: number;
+      disk_free_gb: number;
+      multimodal: components["schemas"]["AgentModelsMultimodalSummary"];
+      kit_state?: string;
+    };
+    /** @enum {string} */
+    AgentModelsListStateFilter:
+      | "active"
+      | "loaded"
+      | "downloaded"
+      | "available"
+      | "all";
+    /** @description Strict 9-field compact local model projection (<400 tokens for active set) with host filesystem paths omitted. */
+    AgentModelsListItem: {
+      id: string;
+      display_name: string;
+      state: string;
+      quantization: string;
+      size_gb: number;
+      context_length: number;
+      fit_status: string;
+      engine: string;
+      active_agents_count: number;
+    };
+    AgentModelsListResponse: {
+      computer_id: string;
+      online: boolean;
+      state_filter: components["schemas"]["AgentModelsListStateFilter"];
+      total_count: number;
+      returned_count: number;
+      models: components["schemas"]["AgentModelsListItem"][];
+    };
+    AgentModelsRefreshRequest: {
+      operation_id?: string;
+    };
+    AgentModelsRefreshResponse: {
+      computer_id: string;
+      accepted: boolean;
+      /** @enum {string} */
+      action: "refresh";
+    };
+    AgentModelsLoadRequest: {
+      model_id: string;
+      unload_first?: string[];
+      force?: boolean;
+      reason?: string;
+      operation_id?: string;
+    };
+    AgentModelsActionAppliedResponse: {
+      applied: boolean;
+      computer_id: string;
+      model_id: string;
+      action: string;
+    };
+    AgentModelsLoadResponse:
+      | components["schemas"]["AgentModelsActionAppliedResponse"]
+      | components["schemas"]["AgentCliPendingConfirmationResponse"];
+    AgentModelsSimpleActionRequest: {
+      model_id: string;
+      operation_id?: string;
+    };
+    AgentModelsConfirmActionRequest: {
+      model_id: string;
+      reason?: string;
+      operation_id?: string;
+    };
+    /** @enum {string} */
+    AgentModelsMirrorPreference: "auto" | "cn" | "global";
+    AgentModelsMirrorResponse: {
+      computer_id: string;
+      online: boolean;
+      preference: components["schemas"]["AgentModelsMirrorPreference"];
+      env_forced: boolean;
+      effective_region?: string;
+      method?: string;
+    };
+    AgentModelsMirrorSetRequest: {
+      preference: components["schemas"]["AgentModelsMirrorPreference"];
+      operation_id?: string;
+    };
+    AgentModelsMirrorRedetectRequest: {
+      operation_id?: string;
+    };
+    AgentModelsKitStatusResponse: {
+      computer_id: string;
+      online: boolean;
+      supported: boolean;
+      state?: string;
+      current_version?: string;
+      available_version?: string;
+      channel?: string;
+    };
+    /** @enum {string} */
+    AgentModelsKitChannel: "stable" | "beta";
+    AgentModelsKitApplyRequest: {
+      channel?: components["schemas"]["AgentModelsKitChannel"];
+      force_retry?: boolean;
+      reason?: string;
+      operation_id?: string;
+    };
+    /** @enum {string} */
+    AgentModelsSourceMode: "local" | "subscription" | "byok";
+    /** @enum {string} */
+    AgentModelsRuntime:
+      | "claude"
+      | "codex"
+      | "pi"
+      | "antigravity"
+      | "gemini"
+      | "cursor"
+      | "opencode"
+      | "hermes";
+    /** @description Switch model inference source via Sponsor confirmation. Never accepts plaintext api_key or arbitrary base_url; BYOK mode reuses the saved Computer BYOK endpoint and key. */
+    AgentModelsSwitchRequest: {
+      mode: components["schemas"]["AgentModelsSourceMode"];
+      runtime?: components["schemas"]["AgentModelsRuntime"];
+      local_model_id?: string;
+      model_id?: string;
+      force_terminate?: boolean;
+      reason?: string;
+      operation_id?: string;
+    };
+    /** @description Request probing only the Computer's already-saved BYOK source with reuse_saved_key=true after SSRF validation. */
+    AgentModelsByokListRequest: {
+      /** @default 20 */
+      limit: number;
+    };
+    AgentModelsByokModelItem: {
+      id: string;
+      name?: string;
+      context_window?: number;
+    };
+    AgentModelsByokListResponse: {
+      computer_id: string;
+      url: string;
+      total: number;
+      truncated: boolean;
+      models: components["schemas"]["AgentModelsByokModelItem"][];
+    };
+    /** @description Probe only the Computer's already-saved BYOK source with reuse_saved_key=true after SSRF validation. Plaintext api_key and arbitrary base_url are strictly disallowed. */
+    AgentModelsByokTestRequest: {
+      model_id?: string;
+    };
+    AgentModelsByokTestResponse: {
+      computer_id: string;
+      ok: boolean;
+      protocol: string;
+      url: string;
+      model_id: string;
+      context_window: number;
+    };
+    AgentModelsMagpieStatusResponse: {
+      computer_id: string;
+      online: boolean;
+      supported: boolean;
+      running: boolean;
+      active_takeover: boolean;
+      port?: number;
+      fallback_policy?: string;
+      airlock_active?: boolean;
+      model_count?: number;
+      probe_code?: string;
+      default_model_id?: string;
+      runtimes: string[];
+    };
+    AgentModelsMagpieModelItem: {
+      id: string;
+      display_name?: string;
+      owned_by?: string;
+      reasoning: boolean;
+      context_window?: number;
+      is_local_hint?: boolean;
+      local_backend?: string;
+    };
+    AgentModelsMagpieModelsResponse: {
+      computer_id: string;
+      total: number;
+      truncated: boolean;
+      models: components["schemas"]["AgentModelsMagpieModelItem"][];
+    };
+    AgentModelsMagpieTakeoverRequest: {
+      runtimes?: components["schemas"]["AgentModelsRuntime"][];
+      port?: number;
+      /** @enum {string} */
+      fallback_policy?: "fail_fast" | "local_omlx" | "direct";
+      default_model_id?: string;
+      set_pi_default?: boolean;
+      reason?: string;
+      operation_id?: string;
+    };
+    AgentModelsMagpieRestoreRequest: {
+      reason?: string;
+      operation_id?: string;
+    };
+    /** @description Single-shot 10-field hardware and inference snapshot (<250 tokens). */
+    AgentSystemStatusResponse: {
+      computer_id: string;
+      online: boolean;
+      supported: boolean;
+      /** @enum {string} */
+      memory_pressure: "normal" | "warning" | "critical" | "unknown";
+      memory_used_gb: number;
+      memory_total_gb: number;
+      disk_free_gb: number;
+      /** @enum {string} */
+      thermal_state: "nominal" | "fair" | "serious" | "critical" | "unknown";
+      /** @enum {string} */
+      bottleneck:
+        | "idle"
+        | "healthy"
+        | "memory_bw_bound"
+        | "kv_cache_bound"
+        | "vram_pressure"
+        | "thermal_throttled"
+        | "prefill_compute_bound"
+        | "unknown";
+      active_models_count: number;
     };
   };
   responses: {
@@ -8902,6 +9806,906 @@ export interface operations {
           "application/json": components["schemas"]["WikiGardenBlockedResponse"];
         };
       };
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentPrivacyStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Compact privacy airlock status snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPrivacyStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentPrivacySavings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Privacy router savings snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPrivacySavingsResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  setAgentPrivacySavingsReferenceModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentPrivacySavingsReferenceRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated savings snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPrivacySavingsResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  setAgentPrivacyPolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentPrivacyPolicySetRequest"];
+      };
+    };
+    responses: {
+      /** @description Applied policy update or pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPrivacyPolicySetResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentPrivacyRouting: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Per-task hybrid routing policy list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPrivacyRoutingListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  setAgentPrivacyRouting: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentPrivacyRoutingSetRequest"];
+      };
+    };
+    responses: {
+      /** @description Applied routing update or pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPrivacyRoutingSetResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  addAgentPrivacyGlossaryTerm: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentPrivacyGlossaryAddRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated glossary count without echoing plaintext entries. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPrivacyGlossaryAddResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  removeAgentPrivacyGlossaryTerm: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentPrivacyGlossaryRemoveRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  clearAgentPrivacyGlossary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentPrivacyGlossaryClearRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  clearAgentPrivacyVault: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentPrivacyVaultClearRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentModelsStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Golden model status overview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentModels: {
+    parameters: {
+      query?: {
+        state?: components["schemas"]["AgentModelsListStateFilter"];
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Compact local models list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  refreshAgentModels: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsRefreshRequest"];
+      };
+    };
+    responses: {
+      /** @description Refresh accepted by Local Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsRefreshResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  loadAgentModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsLoadRequest"];
+      };
+    };
+    responses: {
+      /** @description Load accepted or pending Sponsor confirmation receipt when force=true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsLoadResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  unloadAgentModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsSimpleActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Unload accepted. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsActionAppliedResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  cancelAgentModelJob: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsSimpleActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Cancel accepted. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsActionAppliedResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  downloadAgentModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsConfirmActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  removeAgentModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsConfirmActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentModelsMirror: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Model download mirror state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsMirrorResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  setAgentModelsMirror: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsMirrorSetRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated model download mirror state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsMirrorResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  redetectAgentModelsMirror: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsMirrorRedetectRequest"];
+      };
+    };
+    responses: {
+      /** @description Redetected model download mirror state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsMirrorResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentModelsKitStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Compact kit update status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsKitStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  applyAgentModelsKitUpdate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsKitApplyRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  switchAgentModelSource: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsSwitchRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentByokModels: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsByokListRequest"];
+      };
+    };
+    responses: {
+      /** @description Models reported by the saved BYOK endpoint. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsByokListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  testAgentByokModelSource: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsByokTestRequest"];
+      };
+    };
+    responses: {
+      /** @description Probe outcome for the saved BYOK endpoint. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsByokTestResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentMagpieStatus: {
+    parameters: {
+      query?: {
+        force?: boolean;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized Magpie local gateway status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsMagpieStatusResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentMagpieModels: {
+    parameters: {
+      query?: {
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Compact Magpie gateway model list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsMagpieModelsResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  takeoverAgentMagpieGateway: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsMagpieTakeoverRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  restoreAgentMagpieGateway: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsMagpieRestoreRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentSystemStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Compact 10-field system telemetry snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSystemStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

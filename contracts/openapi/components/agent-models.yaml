@@ -1,0 +1,635 @@
+components:
+  schemas:
+    AgentModelsListStateFilter:
+      type: string
+      enum: [active, loaded, downloaded, available, all]
+      x-enum-varnames:
+        - AgentModelsListStateFilterActive
+        - AgentModelsListStateFilterLoaded
+        - AgentModelsListStateFilterDownloaded
+        - AgentModelsListStateFilterAvailable
+        - AgentModelsListStateFilterAll
+    AgentModelsMirrorPreference:
+      type: string
+      enum: [auto, cn, global]
+      x-enum-varnames:
+        - AgentModelsMirrorPreferenceAuto
+        - AgentModelsMirrorPreferenceCn
+        - AgentModelsMirrorPreferenceGlobal
+    AgentModelsKitChannel:
+      type: string
+      enum: [stable, beta]
+      x-enum-varnames:
+        - AgentModelsKitChannelStable
+        - AgentModelsKitChannelBeta
+    AgentModelsSourceMode:
+      type: string
+      enum: [local, subscription, byok]
+      x-enum-varnames:
+        - AgentModelsSourceModeLocal
+        - AgentModelsSourceModeSubscription
+        - AgentModelsSourceModeByok
+    AgentModelsRuntime:
+      type: string
+      enum: [claude, codex, pi, antigravity, gemini, cursor, opencode, hermes]
+      x-enum-varnames:
+        - AgentModelsRuntimeClaude
+        - AgentModelsRuntimeCodex
+        - AgentModelsRuntimePi
+        - AgentModelsRuntimeAntigravity
+        - AgentModelsRuntimeGemini
+        - AgentModelsRuntimeCursor
+        - AgentModelsRuntimeOpencode
+        - AgentModelsRuntimeHermes
+    AgentModelsMultimodalSummary:
+      type: object
+      additionalProperties: false
+      required: [image_ready, video_ready, exclusive_active]
+      properties:
+        image_ready:
+          type: boolean
+        video_ready:
+          type: boolean
+        exclusive_active:
+          type: boolean
+    AgentModelsStatusResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        Compact golden overview (<250 tokens) folding active model source,
+        loaded local LLMs, host memory headroom, multimodal readiness, and kit
+        update state without leaking host filesystem paths.
+      required:
+        - computer_id
+        - online
+        - available
+        - mode
+        - runtime
+        - runtime_model
+        - byok_configured
+        - byok_key_saved
+        - loaded_models
+        - downloaded_count
+        - free_memory_gb
+        - total_memory_gb
+        - disk_free_gb
+        - multimodal
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        online:
+          type: boolean
+        available:
+          type: boolean
+        mode:
+          type: string
+          enum: [local, subscription, byok, unknown]
+          x-enum-varnames:
+            - AgentModelsStatusModeLocal
+            - AgentModelsStatusModeSubscription
+            - AgentModelsStatusModeByok
+            - AgentModelsStatusModeUnknown
+        runtime:
+          type: string
+          maxLength: 64
+        runtime_model:
+          type: string
+          maxLength: 256
+        direct_pi:
+          type: boolean
+        byok_configured:
+          type: boolean
+        byok_key_saved:
+          type: boolean
+        loaded_models:
+          type: array
+          maxItems: 32
+          items:
+            type: string
+            minLength: 1
+            maxLength: 160
+        downloaded_count:
+          type: integer
+          minimum: 0
+        free_memory_gb:
+          type: number
+          minimum: 0
+        total_memory_gb:
+          type: number
+          minimum: 0
+        disk_free_gb:
+          type: number
+          minimum: 0
+        multimodal:
+          $ref: "#/components/schemas/AgentModelsMultimodalSummary"
+        kit_state:
+          type: string
+          maxLength: 64
+    AgentModelsListItem:
+      type: object
+      additionalProperties: false
+      description: >-
+        Strict 9-field compact local model projection (<400 tokens for active
+        set) with host filesystem paths omitted.
+      required:
+        - id
+        - display_name
+        - state
+        - quantization
+        - size_gb
+        - context_length
+        - fit_status
+        - engine
+        - active_agents_count
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        state:
+          type: string
+          minLength: 1
+          maxLength: 64
+        quantization:
+          type: string
+          maxLength: 64
+        size_gb:
+          type: number
+          minimum: 0
+        context_length:
+          type: integer
+          minimum: 0
+        fit_status:
+          type: string
+          maxLength: 64
+        engine:
+          type: string
+          maxLength: 64
+        active_agents_count:
+          type: integer
+          minimum: 0
+    AgentModelsListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - online
+        - state_filter
+        - total_count
+        - returned_count
+        - models
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        online:
+          type: boolean
+        state_filter:
+          $ref: "#/components/schemas/AgentModelsListStateFilter"
+        total_count:
+          type: integer
+          minimum: 0
+        returned_count:
+          type: integer
+          minimum: 0
+        models:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentModelsListItem"
+    AgentModelsRefreshRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentModelsRefreshResponse:
+      type: object
+      additionalProperties: false
+      required: [computer_id, accepted, action]
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        accepted:
+          type: boolean
+        action:
+          type: string
+          enum: [refresh]
+          x-enum-varnames: [AgentModelsRefreshActionRefresh]
+    AgentModelsLoadRequest:
+      type: object
+      additionalProperties: false
+      required: [model_id]
+      properties:
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        unload_first:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            minLength: 1
+            maxLength: 160
+        force:
+          type: boolean
+        reason:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentModelsActionAppliedResponse:
+      type: object
+      additionalProperties: false
+      required: [applied, computer_id, model_id, action]
+      properties:
+        applied:
+          type: boolean
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        action:
+          type: string
+          minLength: 1
+          maxLength: 64
+    AgentModelsLoadResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentModelsActionAppliedResponse"
+        - $ref: "./agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+    AgentModelsSimpleActionRequest:
+      type: object
+      additionalProperties: false
+      required: [model_id]
+      properties:
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentModelsConfirmActionRequest:
+      type: object
+      additionalProperties: false
+      required: [model_id]
+      properties:
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        reason:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentModelsMirrorResponse:
+      type: object
+      additionalProperties: false
+      required: [computer_id, online, preference, env_forced]
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        online:
+          type: boolean
+        preference:
+          $ref: "#/components/schemas/AgentModelsMirrorPreference"
+        env_forced:
+          type: boolean
+        effective_region:
+          type: string
+          maxLength: 32
+        method:
+          type: string
+          maxLength: 64
+    AgentModelsMirrorSetRequest:
+      type: object
+      additionalProperties: false
+      required: [preference]
+      properties:
+        preference:
+          $ref: "#/components/schemas/AgentModelsMirrorPreference"
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentModelsMirrorRedetectRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentModelsKitStatusResponse:
+      type: object
+      additionalProperties: false
+      required: [computer_id, online, supported]
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        online:
+          type: boolean
+        supported:
+          type: boolean
+        state:
+          type: string
+          maxLength: 64
+        current_version:
+          type: string
+          maxLength: 64
+        available_version:
+          type: string
+          maxLength: 64
+        channel:
+          type: string
+          maxLength: 32
+    AgentModelsKitApplyRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        channel:
+          $ref: "#/components/schemas/AgentModelsKitChannel"
+        force_retry:
+          type: boolean
+        reason:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentModelsSwitchRequest:
+      type: object
+      additionalProperties: false
+      description: >-
+        Switch model inference source via Sponsor confirmation. Never accepts
+        plaintext api_key or arbitrary base_url; BYOK mode reuses the saved
+        Computer BYOK endpoint and key.
+      required: [mode]
+      properties:
+        mode:
+          $ref: "#/components/schemas/AgentModelsSourceMode"
+        runtime:
+          $ref: "#/components/schemas/AgentModelsRuntime"
+        local_model_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        force_terminate:
+          type: boolean
+        reason:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentModelsByokListRequest:
+      type: object
+      additionalProperties: false
+      description: >-
+        Request probing only the Computer's already-saved BYOK source
+        with reuse_saved_key=true after SSRF validation.
+      properties:
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+    AgentModelsByokModelItem:
+      type: object
+      additionalProperties: false
+      required: [id]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        name:
+          type: string
+          maxLength: 256
+        context_window:
+          type: integer
+          minimum: 1
+    AgentModelsByokListResponse:
+      type: object
+      additionalProperties: false
+      required: [computer_id, url, total, truncated, models]
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        url:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        total:
+          type: integer
+          minimum: 0
+        truncated:
+          type: boolean
+        models:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentModelsByokModelItem"
+    AgentModelsByokTestRequest:
+      type: object
+      additionalProperties: false
+      description: >-
+        Probe only the Computer's already-saved BYOK source with
+        reuse_saved_key=true after SSRF validation. Plaintext api_key and
+        arbitrary base_url are strictly disallowed.
+      properties:
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+    AgentModelsByokTestResponse:
+      type: object
+      additionalProperties: false
+      required: [computer_id, ok, protocol, url, model_id, context_window]
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        ok:
+          type: boolean
+        protocol:
+          type: string
+          minLength: 1
+          maxLength: 64
+        url:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        context_window:
+          type: integer
+          minimum: 0
+    AgentModelsMagpieStatusResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [computer_id, online, supported, running, active_takeover, runtimes]
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        online:
+          type: boolean
+        supported:
+          type: boolean
+        running:
+          type: boolean
+        active_takeover:
+          type: boolean
+        port:
+          type: integer
+          minimum: 0
+          maximum: 65535
+        fallback_policy:
+          type: string
+          maxLength: 64
+        airlock_active:
+          type: boolean
+        model_count:
+          type: integer
+          minimum: 0
+        probe_code:
+          type: string
+          maxLength: 64
+        default_model_id:
+          type: string
+          maxLength: 256
+        runtimes:
+          type: array
+          maxItems: 32
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+    AgentModelsMagpieModelItem:
+      type: object
+      additionalProperties: false
+      required: [id, reasoning]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        display_name:
+          type: string
+          maxLength: 120
+        owned_by:
+          type: string
+          maxLength: 120
+        reasoning:
+          type: boolean
+        context_window:
+          type: integer
+          minimum: 0
+        is_local_hint:
+          type: boolean
+        local_backend:
+          type: string
+          maxLength: 32
+    AgentModelsMagpieModelsResponse:
+      type: object
+      additionalProperties: false
+      required: [computer_id, total, truncated, models]
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        total:
+          type: integer
+          minimum: 0
+        truncated:
+          type: boolean
+        models:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentModelsMagpieModelItem"
+    AgentModelsMagpieTakeoverRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        runtimes:
+          type: array
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/AgentModelsRuntime"
+        port:
+          type: integer
+          minimum: 1024
+          maximum: 65535
+        fallback_policy:
+          type: string
+          enum: [fail_fast, local_omlx, direct]
+          x-enum-varnames:
+            - AgentModelsMagpieFallbackFailFast
+            - AgentModelsMagpieFallbackLocalOmlx
+            - AgentModelsMagpieFallbackDirect
+        default_model_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        set_pi_default:
+          type: boolean
+        reason:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentModelsMagpieRestoreRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128

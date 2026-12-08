@@ -14,7 +14,10 @@ export interface CommandError {
   target?: CommandTarget;
   details?: Record<string, unknown>;
 }
-const singleLine = (value: string) => value.replace(/\p{Cc}/gu, " ");
+const singleLine = (value: string) =>
+  value
+    .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, "")
+    .replace(/[\p{Cc}\u2028\u2029]/gu, " ");
 /** Codes TeamHub sends; conflict is a 409 without TeamHub's envelope. */
 type RemoteCode =
   | TeamHubErrorCode
@@ -297,7 +300,9 @@ export function formatCommandError(
     const rawNext = details.next_command;
     if (
       typeof rawNext === "string" &&
-      /^teamhub [A-Za-z0-9][^\p{Cc}`$;|&<>]{0,500}$/u.test(rawNext.trim())
+      /^teamhub [A-Za-z0-9][^\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069`$;|&<>()\\]{0,500}$/u.test(
+        rawNext.trim(),
+      )
     ) {
       details.next_command = rawNext.trim();
     } else {

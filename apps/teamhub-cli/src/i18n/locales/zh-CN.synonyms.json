@@ -141,6 +141,37 @@
       "免费生视频",
       "本地模型生视频",
       "动画生成"
+    ],
+    "privacy": [
+      "隐私",
+      "隐私气闸",
+      "隐私路由",
+      "隐私脱敏",
+      "混合路由",
+      "敏感词库",
+      "隐私词库",
+      "隐私节省",
+      "保险库"
+    ],
+    "models": [
+      "本地模型",
+      "模型管理",
+      "模型列表",
+      "模型状态",
+      "推理源",
+      "模型切换",
+      "下载源",
+      "镜像源",
+      "喜鹊网关",
+      "自带密钥"
+    ],
+    "system": [
+      "系统状态",
+      "硬件状态",
+      "显存内存",
+      "温度瓶颈",
+      "系统遥测",
+      "本机性能"
     ]
   },
   "commands": {
@@ -256,15 +287,54 @@
     "webhook create": ["建入站钩子"],
     "mcp list": ["查工具服务列表"],
     "wiki sync": ["同步知识库", "双向同步维基", "同步黑曜石笔记"],
-    "wiki export-garden": ["导出知识花园", "脱敏导出维基", "公开知识花园"]
+    "wiki export-garden": ["导出知识花园", "脱敏导出维基", "公开知识花园"],
+    "privacy status": ["隐私状态", "看隐私气闸", "查隐私策略", "脱敏统计"],
+    "privacy savings get": ["隐私节省", "本地省钱统计", "本地分流比例"],
+    "privacy savings set-reference": ["设置基准模型", "改省钱对比模型"],
+    "privacy policy set": ["改隐私策略", "设置隐私模式", "开关本地分类器"],
+    "privacy routing list": ["查隐私路由", "查看混合路由", "任务路由策略"],
+    "privacy routing set": ["改隐私路由", "设任务路由档位", "开关云端气闸"],
+    "privacy glossary add": ["加隐私词条", "添加受保护词", "新增脱敏词"],
+    "privacy glossary remove": ["删隐私词条", "移除受保护词"],
+    "privacy glossary clear": ["清空隐私词库", "清除所有受保护词"],
+    "privacy vault clear": ["清隐私保险库", "清空会话脱敏映射"],
+    "models status": [
+      "本地模型",
+      "本地模型状态",
+      "模型总览",
+      "推理源状态",
+      "当前模型"
+    ],
+    "models list": [
+      "本地模型",
+      "本地模型列表",
+      "查已加载模型",
+      "有哪些本地模型"
+    ],
+    "models refresh": ["刷新本地模型", "重扫本地模型"],
+    "models load": ["加载模型", "启动本地模型", "载入模型"],
+    "models unload": ["卸载模型", "释放显存", "停用本地模型"],
+    "models cancel": ["取消下载模型", "中止模型任务"],
+    "models download": ["下载本地模型", "拉取模型权重"],
+    "models remove": ["删除本地模型", "清理模型权重"],
+    "models mirror get": ["查下载镜像", "看模型下载源"],
+    "models mirror set": ["切下载镜像", "设国内下载源"],
+    "models mirror redetect": ["重测下载镜像", "重新检测镜像源"],
+    "models kit status": ["查推理套件更新", "看套件版本"],
+    "models kit apply": ["更新推理套件", "应用模型套件更新"],
+    "models switch": ["切换推理源", "切本地或云端模型", "切换模型来源"],
+    "models byok list": ["查自定义接口模型", "列出自带密钥模型"],
+    "models byok test": ["测试自定义接口", "检测自带密钥连通性"],
+    "models magpie status": ["查喜鹊网关状态", "本地网关状态"],
+    "models magpie models": ["查喜鹊网关模型", "本地网关模型列表"],
+    "models magpie takeover": ["喜鹊网关接管", "接管本地运行时"],
+    "models magpie restore": ["恢复喜鹊接管", "还原运行时配置"],
+    "system status": ["系统状态", "查硬件显存", "看本机内存温度", "系统遥测"]
   },
   "bridges": [
     {
       "command": "image-gen",
       "intent_terms": [
-        "local",
-        "offline",
-        "free",
         "mflux",
         "flux",
         "flux2",
@@ -286,9 +356,6 @@
     {
       "command": "video-gen",
       "intent_terms": [
-        "local",
-        "offline",
-        "free",
         "wan",
         "wan2.1",
         "wan2.1-t2v-1.3b",

@@ -28,7 +28,7 @@ const capabilitiesSearchInputSchema = {
       type: "integer",
       minimum: 1,
       maximum: 30,
-      description: "Maximum number of matching commands to return (default 8).",
+      description: "Maximum number of matching commands to return (default 5).",
     },
   },
 } as const;
@@ -117,7 +117,7 @@ export const capabilitiesCommandDefinitions: readonly CommandDefinition[] = [
         description: "Limit matches to security tier A, B, or C.",
       },
       "--limit": {
-        description: "Maximum matches to return, 1-30 (default 8).",
+        description: "Maximum matches to return, 1-30 (default 5).",
       },
     },
     examples: [
@@ -234,7 +234,7 @@ export const capabilitiesCommandDefinitions: readonly CommandDefinition[] = [
           `  ${displayText(match.command)}  [Tier ${displayText(match.tier)} | ${displayText(match.approval)}] — ${displayText(match.description)}`,
         );
         if (typeof match.recommended_invocation === "string") {
-          lines.push(`    Try: ${match.recommended_invocation}`);
+          lines.push(`    Try: ${displayText(match.recommended_invocation)}`);
         }
         lines.push(`    Schema: ${displayText(match.schema_command)}`);
       }

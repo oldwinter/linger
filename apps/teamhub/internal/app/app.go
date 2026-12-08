@@ -207,6 +207,7 @@ type App struct {
 	agentPlacementResolver         func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerActorID string, err error)
 	cliCreateDecision              func(ctx context.Context, roomID, agentID, key string, digest []byte, command typedcard.DecisionCommand) (typedcard.CreateResult, error)
 	cliConfirmationRoom            func(ctx context.Context, auth agentauth.Authorization) (string, error)
+	cliComputerRuntimeSwitcher     func(ctx context.Context, input agentregistry.ComputerRuntimeSwitch) (agentregistry.ComputerRuntimeSwitchResult, error)
 	memory                         *memoryclient.Client
 	documents                      *document.Service
 	collaboration                  *collaboration.Service
@@ -589,6 +590,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 		localAiLab:             localailab.NewService(queries),
 		cliActions:             NewCliActionRegistry(),
 	}
+	application.registerW1ACliActionHandlers()
 	broker.SetRoomTenantLookup(application.roomTenants.Lookup)
 	return application
 }

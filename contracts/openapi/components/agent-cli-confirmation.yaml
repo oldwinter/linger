@@ -1,0 +1,46 @@
+components:
+  schemas:
+    AgentCliPendingConfirmationResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        Unified 7-field receipt returned when a Tier C Agent CLI action posts or
+        reuses a Sponsor-locked cli_action_confirmation card.
+      required:
+        - status
+        - approval_request_id
+        - room_id
+        - message_id
+        - expires_at
+        - action_code
+        - action_summary
+      properties:
+        status:
+          type: string
+          enum: [pending_confirmation]
+          x-enum-varnames:
+            [AgentCliPendingConfirmationStatusPendingConfirmation]
+        approval_request_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        expires_at:
+          type: string
+          format: date-time
+        action_code:
+          type: string
+          minLength: 1
+          maxLength: 96
+          pattern: "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*){1,2}$"
+        action_summary:
+          type: string
+          minLength: 1
+          maxLength: 512

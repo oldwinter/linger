@@ -1180,6 +1180,350 @@ async function respond(request: Request): Promise<Response> {
       ],
     });
   }
+  if (endpoint === "/api/agent/v1/privacy/status") {
+    return Response.json({
+      computer_id: "lc_one",
+      online: true,
+      policy: {
+        mode: "standard",
+        block_categories: ["credential"],
+        max_high_risk_before_block: 3,
+        local_classifier_enabled: true,
+      },
+      glossary_count: 2,
+      pending_decision_count: 0,
+      session_audit: {
+        total_requests: 12,
+        pseudonymized_count: 4,
+        blocked_count: 0,
+        allowed_count: 8,
+        total_masked: 5,
+        total_rehydrated: 5,
+      },
+    });
+  }
+  if (
+    endpoint === "/api/agent/v1/privacy/savings" ||
+    endpoint === "/api/agent/v1/privacy/savings/reference-model"
+  ) {
+    return Response.json({
+      computer_id: "lc_one",
+      month_key: "2026-12",
+      reference_model_id: "claude-sonnet-4-5",
+      month_saved_usd: 14.5,
+      total_saved_tokens: 420000,
+      local_offload_ratio_pct: 62.5,
+      month_cloud_spent_usd: 8.2,
+      total_local_calls: 50,
+      total_cloud_calls: 30,
+      total_escalated_calls: 5,
+      pricing_models: [
+        {
+          model_id: "claude-sonnet-4-5",
+          display_name: "Claude Sonnet 4.5",
+          input_usd_per_million: 3,
+          output_usd_per_million: 15,
+        },
+      ],
+    });
+  }
+  if (endpoint === "/api/agent/v1/privacy/policy") {
+    return Response.json({
+      applied: true,
+      computer_id: "lc_one",
+      policy: {
+        mode: "strict",
+        block_categories: ["credential"],
+        max_high_risk_before_block: 3,
+        local_classifier_enabled: true,
+      },
+    });
+  }
+  if (endpoint === "/api/agent/v1/privacy/routing") {
+    return Response.json({
+      computer_id: "lc_one",
+      routes: [
+        {
+          task_kind: "background_memory",
+          tier: "local_only",
+          latency_budget_ms: 8000,
+          min_confidence: 0.7,
+          max_consecutive_tool_errors: 2,
+          max_schema_retries: 2,
+          require_privacy_airlock_on_cloud: true,
+        },
+      ],
+    });
+  }
+  if (endpoint === "/api/agent/v1/privacy/routing/set") {
+    return Response.json({
+      applied: true,
+      computer_id: "lc_one",
+      route: {
+        task_kind: "background_memory",
+        tier: "local_only",
+        latency_budget_ms: 8000,
+        min_confidence: 0.7,
+        max_consecutive_tool_errors: 2,
+        max_schema_retries: 2,
+        require_privacy_airlock_on_cloud: true,
+      },
+    });
+  }
+  if (endpoint === "/api/agent/v1/privacy/glossary/add") {
+    return Response.json({
+      added: true,
+      computer_id: "lc_one",
+      glossary_count: 3,
+    });
+  }
+  if (
+    endpoint === "/api/agent/v1/privacy/glossary/remove" ||
+    endpoint === "/api/agent/v1/privacy/glossary/clear"
+  ) {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_priv_1",
+      room_id: "room_one",
+      message_id: "msg_priv_1",
+      expires_at: "2026-12-08T15:00:00Z",
+      action_code: "privacy.glossary.remove_or_clear",
+      action_summary: "Update protected glossary",
+    });
+  }
+  if (endpoint === "/api/agent/v1/privacy/vault/clear") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_vault_1",
+      room_id: "room_one",
+      message_id: "msg_vault_1",
+      expires_at: "2026-12-08T15:00:00Z",
+      action_code: "privacy.vault.clear",
+      action_summary: "Purge session vault",
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/status") {
+    return Response.json({
+      computer_id: "lc_one",
+      online: true,
+      available: true,
+      mode: "local",
+      runtime: "pi",
+      runtime_model: "localmodels/qwen3-4b:Q4_K_M",
+      direct_pi: true,
+      byok_configured: false,
+      byok_key_saved: false,
+      loaded_models: ["qwen3-4b:Q4_K_M"],
+      downloaded_count: 2,
+      free_memory_gb: 11.5,
+      total_memory_gb: 24,
+      disk_free_gb: 140.2,
+      multimodal: {
+        image_ready: true,
+        video_ready: false,
+        exclusive_active: false,
+      },
+      kit_state: "up_to_date",
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/list") {
+    return Response.json({
+      computer_id: "lc_one",
+      online: true,
+      state_filter: "active",
+      total_count: 1,
+      returned_count: 1,
+      models: [
+        {
+          id: "qwen3-4b:Q4_K_M",
+          display_name: "Qwen3 4B",
+          state: "loaded",
+          quantization: "Q4_K_M",
+          size_gb: 2.6,
+          context_length: 32768,
+          fit_status: "fits",
+          engine: "llama.cpp",
+          active_agents_count: 1,
+        },
+      ],
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/refresh") {
+    return Response.json({
+      computer_id: "lc_one",
+      accepted: true,
+      action: "refresh",
+    });
+  }
+  if (
+    endpoint === "/api/agent/v1/models/load" ||
+    endpoint === "/api/agent/v1/models/unload" ||
+    endpoint === "/api/agent/v1/models/cancel"
+  ) {
+    const action = endpoint.split("/").pop()!;
+    return Response.json({
+      applied: true,
+      computer_id: "lc_one",
+      model_id: "qwen3-4b:Q4_K_M",
+      action,
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/download") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_dl_1",
+      room_id: "room_one",
+      message_id: "msg_dl_1",
+      expires_at: "2026-12-08T15:00:00Z",
+      action_code: "models.download",
+      action_summary: "Download qwen3-4b:Q4_K_M",
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/remove") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_rm_1",
+      room_id: "room_one",
+      message_id: "msg_rm_1",
+      expires_at: "2026-12-08T15:00:00Z",
+      action_code: "models.remove",
+      action_summary: "Remove qwen3-4b:Q4_K_M",
+    });
+  }
+  if (
+    endpoint === "/api/agent/v1/models/mirror" ||
+    endpoint === "/api/agent/v1/models/mirror/redetect"
+  ) {
+    return Response.json({
+      computer_id: "lc_one",
+      online: true,
+      preference: request.method === "PUT" ? "cn" : "auto",
+      env_forced: false,
+      effective_region: "cn",
+      method: "probe",
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/kit/status") {
+    return Response.json({
+      computer_id: "lc_one",
+      online: true,
+      supported: true,
+      state: "up_to_date",
+      current_version: "1.2.0",
+      channel: "stable",
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/kit/apply") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_kit_1",
+      room_id: "room_one",
+      message_id: "msg_kit_1",
+      expires_at: "2026-12-08T15:00:00Z",
+      action_code: "models.kit.apply",
+      action_summary: "Apply local models kit update",
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/switch") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_sw_1",
+      room_id: "room_one",
+      message_id: "msg_sw_1",
+      expires_at: "2026-12-08T15:00:00Z",
+      action_code: "models.source.switch",
+      action_summary: "Switch model source",
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/byok/list") {
+    return Response.json({
+      computer_id: "lc_one",
+      url: "https://api.openai.com/v1/models",
+      total: 1,
+      truncated: false,
+      models: [{ id: "gpt-4.1-mini", context_window: 128000 }],
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/byok/test") {
+    return Response.json({
+      computer_id: "lc_one",
+      ok: true,
+      protocol: "openai-chat",
+      url: "https://api.openai.com/v1/chat/completions",
+      model_id: "gpt-4.1-mini",
+      context_window: 128000,
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/magpie/status") {
+    return Response.json({
+      computer_id: "lc_one",
+      online: true,
+      supported: true,
+      running: true,
+      active_takeover: false,
+      port: 11435,
+      fallback_policy: "local_omlx",
+      airlock_active: true,
+      model_count: 1,
+      probe_code: "ready",
+      default_model_id: "qwen3-4b:Q4_K_M",
+      runtimes: ["claude", "codex"],
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/magpie/models") {
+    return Response.json({
+      computer_id: "lc_one",
+      total: 1,
+      truncated: false,
+      models: [
+        {
+          id: "qwen3-4b:Q4_K_M",
+          display_name: "Qwen3 4B",
+          owned_by: "localmodels",
+          reasoning: true,
+          context_window: 32768,
+          is_local_hint: true,
+          local_backend: "omlx",
+        },
+      ],
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/magpie/takeover") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_mp_1",
+      room_id: "room_one",
+      message_id: "msg_mp_1",
+      expires_at: "2026-12-08T15:00:00Z",
+      action_code: "models.magpie.takeover",
+      action_summary: "Enable Magpie gateway takeover",
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/magpie/restore") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_mp_2",
+      room_id: "room_one",
+      message_id: "msg_mp_2",
+      expires_at: "2026-12-08T15:00:00Z",
+      action_code: "models.magpie.restore",
+      action_summary: "Restore runtime configs after Magpie takeover",
+    });
+  }
+  if (endpoint === "/api/agent/v1/system/status") {
+    return Response.json({
+      computer_id: "lc_one",
+      online: true,
+      supported: true,
+      memory_pressure: "normal",
+      memory_used_gb: 11.4,
+      memory_total_gb: 24,
+      disk_free_gb: 142.5,
+      thermal_state: "nominal",
+      bottleneck: "healthy",
+      active_models_count: 1,
+    });
+  }
   if (endpoint.endsWith("/web/connect"))
     return Response.json({
       status: "connection_requested",
@@ -1272,11 +1616,18 @@ async function fixture(
       stderr.length = 0;
       const exit = await runCli([...args, "--json"], dependencies);
       expect(errors, errors.join("\n")).toEqual([]);
-      expect(exit, stderr.join("\n")).toBe(0);
       expect(stderr.join(""), `${args.join(" ")} stderr`).toBe("");
       const rawStdout = stdout.join("");
       expect(rawStdout.trim(), `${args.join(" ")} stdout`).not.toBe("");
       const parsedStdout: unknown = JSON.parse(rawStdout);
+      const expectedExit =
+        parsedStdout &&
+        typeof parsedStdout === "object" &&
+        (parsedStdout as Record<string, unknown>).status ===
+          "pending_confirmation"
+          ? 6
+          : 0;
+      expect(exit, stderr.join("\n")).toBe(expectedExit);
       const descriptor = findCommand(args);
       expect(descriptor, args.join(" ")).toBeDefined();
       const schemaDoc = await commandSchema(descriptor!);

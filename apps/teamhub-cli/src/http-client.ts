@@ -394,7 +394,11 @@ function normalizeArrayDetailIssues(
           : undefined;
     const codeValue = typeof item.code === "string" ? item.code : undefined;
     const messageValue =
-      typeof item.message === "string" ? item.message : undefined;
+      typeof item.message === "string"
+        ? item.message
+        : typeof item.reason === "string"
+          ? item.reason
+          : undefined;
     if (!pathValue && !codeValue && !messageValue) continue;
     issues.push({
       ...(pathValue ? { path: pathValue } : {}),

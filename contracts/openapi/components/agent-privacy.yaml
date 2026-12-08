@@ -1,0 +1,442 @@
+components:
+  schemas:
+    AgentPrivacyPolicyMode:
+      type: string
+      enum: [strict, standard, permissive, off]
+      x-enum-varnames:
+        - AgentPrivacyPolicyModeStrict
+        - AgentPrivacyPolicyModeStandard
+        - AgentPrivacyPolicyModePermissive
+        - AgentPrivacyPolicyModeOff
+    AgentPrivacyRoutingTier:
+      type: string
+      enum:
+        - local_only
+        - local_first_escalate
+        - cloud_with_airlock
+        - cloud_direct
+      x-enum-varnames:
+        - AgentPrivacyRoutingTierLocalOnly
+        - AgentPrivacyRoutingTierLocalFirstEscalate
+        - AgentPrivacyRoutingTierCloudWithAirlock
+        - AgentPrivacyRoutingTierCloudDirect
+    AgentPrivacyTaskKind:
+      type: string
+      enum:
+        - background_memory
+        - wiki_refresh
+        - proactive_shadow
+        - meeting_notes
+        - title_generation
+        - tool_review
+        - interactive_chat
+        - deep_coding
+        - task_delegation
+      x-enum-varnames:
+        - AgentPrivacyTaskKindBackgroundMemory
+        - AgentPrivacyTaskKindWikiRefresh
+        - AgentPrivacyTaskKindProactiveShadow
+        - AgentPrivacyTaskKindMeetingNotes
+        - AgentPrivacyTaskKindTitleGeneration
+        - AgentPrivacyTaskKindToolReview
+        - AgentPrivacyTaskKindInteractiveChat
+        - AgentPrivacyTaskKindDeepCoding
+        - AgentPrivacyTaskKindTaskDelegation
+    AgentPrivacyPolicyState:
+      type: object
+      additionalProperties: false
+      required:
+        - mode
+        - block_categories
+        - max_high_risk_before_block
+        - local_classifier_enabled
+      properties:
+        mode:
+          $ref: "#/components/schemas/AgentPrivacyPolicyMode"
+        block_categories:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+        max_high_risk_before_block:
+          type: integer
+          minimum: 0
+          maximum: 1000
+        local_classifier_enabled:
+          type: boolean
+    AgentPrivacySessionAuditSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - total_requests
+        - pseudonymized_count
+        - blocked_count
+        - allowed_count
+        - total_masked
+        - total_rehydrated
+      properties:
+        total_requests:
+          type: integer
+          minimum: 0
+        pseudonymized_count:
+          type: integer
+          minimum: 0
+        blocked_count:
+          type: integer
+          minimum: 0
+        allowed_count:
+          type: integer
+          minimum: 0
+        total_masked:
+          type: integer
+          minimum: 0
+        total_rehydrated:
+          type: integer
+          minimum: 0
+    AgentPrivacyStatusResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        Compact privacy status snapshot (<250 tokens). Never exposes raw
+        protected glossary plaintext; only returns glossary_count.
+      required:
+        - computer_id
+        - online
+        - policy
+        - glossary_count
+        - pending_decision_count
+        - session_audit
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        online:
+          type: boolean
+        policy:
+          $ref: "#/components/schemas/AgentPrivacyPolicyState"
+        glossary_count:
+          type: integer
+          minimum: 0
+        pending_decision_count:
+          type: integer
+          minimum: 0
+        session_audit:
+          $ref: "#/components/schemas/AgentPrivacySessionAuditSummary"
+    AgentPrivacyPricingModel:
+      type: object
+      additionalProperties: false
+      required:
+        - model_id
+        - display_name
+        - input_usd_per_million
+        - output_usd_per_million
+      properties:
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        input_usd_per_million:
+          type: number
+          minimum: 0
+        output_usd_per_million:
+          type: number
+          minimum: 0
+    AgentPrivacySavingsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - month_key
+        - reference_model_id
+        - month_saved_usd
+        - total_saved_tokens
+        - local_offload_ratio_pct
+        - month_cloud_spent_usd
+        - total_local_calls
+        - total_cloud_calls
+        - total_escalated_calls
+        - pricing_models
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        month_key:
+          type: string
+          minLength: 1
+          maxLength: 32
+        reference_model_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        month_saved_usd:
+          type: number
+          minimum: 0
+        total_saved_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        local_offload_ratio_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        month_cloud_spent_usd:
+          type: number
+          minimum: 0
+        total_local_calls:
+          type: integer
+          format: int64
+          minimum: 0
+        total_cloud_calls:
+          type: integer
+          format: int64
+          minimum: 0
+        total_escalated_calls:
+          type: integer
+          format: int64
+          minimum: 0
+        pricing_models:
+          type: array
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/AgentPrivacyPricingModel"
+    AgentPrivacySavingsReferenceRequest:
+      type: object
+      additionalProperties: false
+      required: [model_id]
+      properties:
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentPrivacyPolicySetRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        mode:
+          $ref: "#/components/schemas/AgentPrivacyPolicyMode"
+        block_categories:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+        max_high_risk_before_block:
+          type: integer
+          minimum: 0
+          maximum: 1000
+        local_classifier_enabled:
+          type: boolean
+        reason:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentPrivacyPolicyAppliedResponse:
+      type: object
+      additionalProperties: false
+      required: [applied, computer_id, policy]
+      properties:
+        applied:
+          type: boolean
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        policy:
+          $ref: "#/components/schemas/AgentPrivacyPolicyState"
+    AgentPrivacyPolicySetResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentPrivacyPolicyAppliedResponse"
+        - $ref: "./agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+    AgentPrivacyRoutingEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - task_kind
+        - tier
+        - latency_budget_ms
+        - min_confidence
+        - max_consecutive_tool_errors
+        - max_schema_retries
+        - require_privacy_airlock_on_cloud
+      properties:
+        task_kind:
+          $ref: "#/components/schemas/AgentPrivacyTaskKind"
+        tier:
+          $ref: "#/components/schemas/AgentPrivacyRoutingTier"
+        latency_budget_ms:
+          type: integer
+          minimum: 0
+          maximum: 3600000
+        min_confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        max_consecutive_tool_errors:
+          type: integer
+          minimum: 0
+          maximum: 100
+        max_schema_retries:
+          type: integer
+          minimum: 0
+          maximum: 100
+        require_privacy_airlock_on_cloud:
+          type: boolean
+    AgentPrivacyRoutingListResponse:
+      type: object
+      additionalProperties: false
+      required: [computer_id, routes]
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        routes:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/AgentPrivacyRoutingEntry"
+    AgentPrivacyRoutingSetRequest:
+      type: object
+      additionalProperties: false
+      required: [task_kind]
+      properties:
+        task_kind:
+          $ref: "#/components/schemas/AgentPrivacyTaskKind"
+        tier:
+          $ref: "#/components/schemas/AgentPrivacyRoutingTier"
+        latency_budget_ms:
+          type: integer
+          minimum: 1
+          maximum: 3600000
+        min_confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        max_consecutive_tool_errors:
+          type: integer
+          minimum: 0
+          maximum: 100
+        max_schema_retries:
+          type: integer
+          minimum: 0
+          maximum: 100
+        require_privacy_airlock_on_cloud:
+          type: boolean
+        reason:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentPrivacyRoutingAppliedResponse:
+      type: object
+      additionalProperties: false
+      required: [applied, computer_id, route]
+      properties:
+        applied:
+          type: boolean
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        route:
+          $ref: "#/components/schemas/AgentPrivacyRoutingEntry"
+    AgentPrivacyRoutingSetResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentPrivacyRoutingAppliedResponse"
+        - $ref: "./agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+    AgentPrivacyGlossaryAddRequest:
+      type: object
+      additionalProperties: false
+      required: [term, category]
+      properties:
+        term:
+          type: string
+          minLength: 1
+          maxLength: 256
+        category:
+          type: string
+          minLength: 1
+          maxLength: 64
+        case_sensitive:
+          type: boolean
+        whole_word:
+          type: boolean
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentPrivacyGlossaryAddResponse:
+      type: object
+      additionalProperties: false
+      required: [added, computer_id, glossary_count]
+      properties:
+        added:
+          type: boolean
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        glossary_count:
+          type: integer
+          minimum: 0
+    AgentPrivacyGlossaryRemoveRequest:
+      type: object
+      additionalProperties: false
+      required: [term]
+      properties:
+        term:
+          type: string
+          minLength: 1
+          maxLength: 256
+        reason:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentPrivacyGlossaryClearRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentPrivacyVaultClearRequest:
+      type: object
+      additionalProperties: false
+      required: [session_id]
+      properties:
+        session_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        reason:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128

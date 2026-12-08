@@ -33,6 +33,9 @@ import { agentPackageCommandDefinitions } from "./agent-package-commands.js";
 import { computerAccountsCommandDefinitions } from "./computer-accounts-commands.js";
 import { wikiSyncCommandDefinitions } from "./wiki-sync-commands.js";
 import { capabilitiesCommandDefinitions } from "./capabilities-commands.js";
+import { privacyCommandDefinitions } from "./privacy-commands.js";
+import { modelsCommandDefinitions } from "./models-commands.js";
+import { systemCommandDefinitions } from "./system-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 
@@ -60,6 +63,9 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...agentPackageCommandDefinitions,
   ...computerAccountsCommandDefinitions,
   ...wikiSyncCommandDefinitions,
+  ...privacyCommandDefinitions,
+  ...modelsCommandDefinitions,
+  ...systemCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";

@@ -569,6 +569,7 @@ components:
           computer_permission,
           search_key,
           external_access_request,
+          cli_action_confirmation,
         ]
       x-enum-varnames:
         [
@@ -585,6 +586,7 @@ components:
           DecisionKindComputerPermission,
           DecisionKindSearchKey,
           DecisionKindExternalAccessRequest,
+          DecisionKindCliActionConfirmation,
         ]
       description: >-
         profile_setup_apps and profile_setup_sources are the AnotherMe setup
@@ -818,6 +820,88 @@ components:
           $ref: "#/components/schemas/SearchKeyDecisionView"
         external_access_request:
           $ref: "#/components/schemas/ExternalAccessRequestDecisionView"
+        cli_action_confirmation:
+          $ref: "#/components/schemas/CliActionConfirmationDecisionView"
+    CliActionDiffItem:
+      type: object
+      additionalProperties: false
+      required: [field]
+      description: >-
+        One server-computed before/after field transition frozen on a
+        cli_action_confirmation card. field uses a stable English key for
+        client localization.
+      properties:
+        field:
+          type: string
+          minLength: 1
+          maxLength: 120
+        before:
+          type: string
+          maxLength: 500
+        after:
+          type: string
+          maxLength: 500
+    CliActionRiskFlag:
+      type: string
+      enum: [security_downgrade, irreversible]
+      x-enum-varnames:
+        [CliActionRiskFlagSecurityDowngrade, CliActionRiskFlagIrreversible]
+      description: >-
+        Server-assigned risk qualifiers driving danger styling and two-step
+        confirmation arming across Web, Desktop, and Mobile clients.
+    CliActionConfirmationDecisionView:
+      type: object
+      additionalProperties: false
+      required: [action_code, domain, risk_level, action_digest, can_remember]
+      description: >-
+        Sponsor-facing view of a cli_action_confirmation Typed Card. Only the
+        Agent's Sponsor may decide it, can_remember is always false, and
+        agent_rationale is untrusted plain text.
+      properties:
+        action_code:
+          type: string
+          minLength: 1
+          maxLength: 96
+          pattern: "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*){1,2}$"
+        domain:
+          type: string
+          minLength: 1
+          maxLength: 48
+          pattern: "^[a-z][a-z0-9_-]*$"
+        risk_level:
+          type: string
+          enum: [high, critical]
+          x-enum-varnames:
+            [
+              CliActionConfirmationRiskLevelHigh,
+              CliActionConfirmationRiskLevelCritical,
+            ]
+        frozen_diff:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/CliActionDiffItem"
+        agent_rationale:
+          type: string
+          maxLength: 240
+        target_summary:
+          type: string
+          maxLength: 240
+        action_digest:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        can_remember:
+          type: boolean
+        command_preview:
+          type: string
+          maxLength: 240
+          description: Sanitized command preview with host paths stripped.
+        risk_flags:
+          type: array
+          maxItems: 4
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CliActionRiskFlag"
     ExternalAccessRequestDecisionView:
       type: object
       additionalProperties: false

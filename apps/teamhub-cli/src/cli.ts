@@ -346,7 +346,8 @@ export async function runCli(
         const projected = selected!.project
           ? selected!.project(result)
           : result;
-        const pendingConfirmation = isPendingConfirmationResult(projected);
+        const pendingConfirmation =
+          !selected!.readOnly && isPendingConfirmationResult(projected);
         const output = json
           ? JSON.stringify(projected)
           : pendingConfirmation
