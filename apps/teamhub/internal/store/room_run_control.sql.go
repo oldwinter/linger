@@ -832,8 +832,8 @@ WITH updated_payload AS (
         true
     ) AS payload
     FROM agent_runtime_inputs
-    WHERE context_key = $2::text
-      AND input_id = $3::text
+    WHERE context_key = $4::text
+      AND input_id = $5::text
       AND status = 'handled'
       AND jsonb_typeof(payload->'acceptedNotification'->'messages') = 'array'
       AND jsonb_array_length(payload->'acceptedNotification'->'messages') = 1
@@ -845,24 +845,36 @@ UPDATE agent_runtime_inputs input
 SET status = 'steering',
     local_run_id = NULL,
     steer_group_id = $1::text,
-    selection_result = '{"selected":"trusted_inbox_notification"}'::jsonb,
+    selection_result = jsonb_strip_nulls(jsonb_build_object(
+        'selected', 'trusted_inbox_notification',
+        'target_run_id', $2::text,
+        'steer_actor_id', $3::text
+    )),
     payload = updated_payload.payload,
     payload_hash = sha256(convert_to(updated_payload.payload::text, 'UTF8')),
     updated_at = clock_timestamp()
 FROM updated_payload
-WHERE input.context_key = $2::text
-  AND input.input_id = $3::text
+WHERE input.context_key = $4::text
+  AND input.input_id = $5::text
   AND input.status = 'handled'
 `
 
 type PromoteQueuedInboxInputToSteerParams struct {
 	SteerGroupID string `json:"steer_group_id"`
+	TargetRunID  string `json:"target_run_id"`
+	SteerActorID string `json:"steer_actor_id"`
 	ContextKey   string `json:"context_key"`
 	InputID      string `json:"input_id"`
 }
 
 func (q *Queries) PromoteQueuedInboxInputToSteer(ctx context.Context, arg PromoteQueuedInboxInputToSteerParams) (int64, error) {
-	result, err := q.db.Exec(ctx, promoteQueuedInboxInputToSteer, arg.SteerGroupID, arg.ContextKey, arg.InputID)
+	result, err := q.db.Exec(ctx, promoteQueuedInboxInputToSteer,
+		arg.SteerGroupID,
+		arg.TargetRunID,
+		arg.SteerActorID,
+		arg.ContextKey,
+		arg.InputID,
+	)
 	if err != nil {
 		return 0, err
 	}
