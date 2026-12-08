@@ -497,12 +497,9 @@ func TestCrossStackGoMobileVNextWorkspacesTelemetrySpeechAndSecurityTLS13(t *tes
 	}
 
 	// 5f. Oversized POST body (>1 MiB) on Companion endpoint rejected with 413.
-	bigBody := bytes.Repeat([]byte("a"), 1024*1024+1024)
-	reqBig, err := http.NewRequestWithContext(ctx, http.MethodPost, gwURL+"/companion/v1/pair", bytes.NewReader(bigBody))
-	if err != nil {
-		t.Fatalf("new oversized request: %v", err)
-	}
-	reqBig.Header.Set("Content-Type", "application/json")
+	// Send Expect: 100-continue for the >1 MiB upload so Go's net/http writeLoop
+	// does not race streaming a full MiB into a socket the gateway closes
+	// immediately with 413 + Connection: close (RFC 9112 §9.6 TCP RST race).
 	rawTLS := &http.Client{
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{
@@ -512,6 +509,13 @@ func TestCrossStackGoMobileVNextWorkspacesTelemetrySpeechAndSecurityTLS13(t *tes
 		},
 		Timeout: 5 * time.Second,
 	}
+	bigBody := bytes.Repeat([]byte("a"), 1024*1024+1024)
+	reqBig, err := http.NewRequestWithContext(ctx, http.MethodPost, gwURL+"/companion/v1/pair", bytes.NewReader(bigBody))
+	if err != nil {
+		t.Fatalf("new oversized request: %v", err)
+	}
+	reqBig.Header.Set("Content-Type", "application/json")
+	reqBig.Header.Set("Expect", "100-continue")
 	respBig, err := rawTLS.Do(reqBig)
 	if err != nil {
 		t.Fatalf("oversized request failed: %v", err)
@@ -519,6 +523,22 @@ func TestCrossStackGoMobileVNextWorkspacesTelemetrySpeechAndSecurityTLS13(t *tes
 	_ = respBig.Body.Close()
 	if respBig.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for >1MiB companion payload, got %d", respBig.StatusCode)
+	}
+
+	// Also verify a non-100-continue oversized body (>16 KiB limit) receives 413 cleanly over TLS 1.3.
+	mediumOversized := bytes.Repeat([]byte("b"), 24*1024)
+	reqMed, err := http.NewRequestWithContext(ctx, http.MethodPost, gwURL+"/companion/v1/pair", bytes.NewReader(mediumOversized))
+	if err != nil {
+		t.Fatalf("new non-100-continue oversized request: %v", err)
+	}
+	reqMed.Header.Set("Content-Type", "application/json")
+	respMed, err := rawTLS.Do(reqMed)
+	if err != nil {
+		t.Fatalf("non-100-continue oversized request failed: %v", err)
+	}
+	_ = respMed.Body.Close()
+	if respMed.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for >16KiB companion payload without Expect header, got %d", respMed.StatusCode)
 	}
 }
 

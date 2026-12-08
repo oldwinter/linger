@@ -690,7 +690,7 @@ func TestControllerPermissionFlowsAndRevocation(t *testing.T) {
 	// Simulate mid-call OS permission revocation / audio session interruption.
 	audio.lastCapture.FailWith(voice.ErrPermissionRevoked)
 	waitUntil(t, 3*time.Second, "permission revoked teardown", func() bool {
-		return ctl.Snapshot().Phase == voice.PhasePermissionDenied
+		return ctl.Snapshot().Phase == voice.PhasePermissionDenied && len(srv.ClosedVoiceSessionIDs()) == 1
 	})
 	if !audio.lastCapture.IsClosed() {
 		t.Fatal("expected audio capture closed after revocation")
@@ -819,7 +819,10 @@ func TestControllerLiveBidirectionalAudioMuteDataChannelAndTeardown(t *testing.T
 	sendRuntimeEvent(api.VoiceLiveRuntimeEvent{Type: "tool_request", CallID: "call_end_1", Tool: "end_voice_mode"})
 
 	waitUntil(t, 3*time.Second, "end_voice_mode clean disconnect", func() bool {
-		return ctl.Snapshot().Phase == voice.PhaseIdle
+		room.mu.Lock()
+		disc := room.disconnected
+		room.mu.Unlock()
+		return ctl.Snapshot().Phase == voice.PhaseIdle && disc && len(srv.ClosedVoiceSessionIDs()) == 1
 	})
 	room.mu.Lock()
 	sentCount := len(room.sentData)

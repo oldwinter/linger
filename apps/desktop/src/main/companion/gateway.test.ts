@@ -2341,6 +2341,75 @@ describe("CompanionGateway end-to-end", () => {
     expect(oversized.status).toBe(413);
     expect(oversized.headers.connection).toBe("close");
 
+    // Oversized POST with Expect: 100-continue is rejected immediately with 413
+    // and never receives 100 Continue.
+    const expectSock = net.connect(h.port, "127.0.0.1");
+    await new Promise<void>((resolve, reject) => {
+      expectSock.once("connect", resolve);
+      expectSock.once("error", reject);
+    });
+    const expectChunks: Buffer[] = [];
+    const expectClosed = new Promise<string>((resolve) => {
+      expectSock.on("data", (chunk) =>
+        expectChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)),
+      );
+      expectSock.once("close", () =>
+        resolve(Buffer.concat(expectChunks).toString("utf8")),
+      );
+    });
+    expectSock.write(
+      [
+        "POST /companion/v1/pair HTTP/1.1",
+        `Host: 127.0.0.1:${h.port}`,
+        "Content-Type: application/json",
+        "Expect: 100-continue",
+        `Content-Length: ${1024 * 1024 + 1024}`,
+        "",
+        "",
+      ].join("\r\n"),
+    );
+    const expectResponse = await expectClosed;
+    expect(expectResponse).not.toContain("100 Continue");
+    expect(expectResponse).toContain("413");
+    expect(expectResponse.toLowerCase()).toContain("connection: close");
+
+    // Normal-sized POST with Expect: 100-continue still receives 100 Continue and reaches pairing.
+    const validExpectSock = net.connect(h.port, "127.0.0.1");
+    await new Promise<void>((resolve, reject) => {
+      validExpectSock.once("connect", resolve);
+      validExpectSock.once("error", reject);
+    });
+    const validExpectBody = JSON.stringify({ code: "invalid-pair-code" });
+    const validExpectResponse = await new Promise<string>((resolve) => {
+      let buf = "";
+      let bodySent = false;
+      validExpectSock.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        if (!bodySent && buf.includes("100 Continue")) {
+          bodySent = true;
+          validExpectSock.write(validExpectBody);
+        }
+        if (buf.includes("PAIRING_CLOSED") || buf.includes("INVALID_CODE")) {
+          validExpectSock.end();
+        }
+      });
+      validExpectSock.once("close", () => resolve(buf));
+      validExpectSock.write(
+        [
+          "POST /companion/v1/pair HTTP/1.1",
+          `Host: 127.0.0.1:${h.port}`,
+          "Content-Type: application/json",
+          "Expect: 100-continue",
+          "Connection: close",
+          `Content-Length: ${Buffer.byteLength(validExpectBody)}`,
+          "",
+          "",
+        ].join("\r\n"),
+      );
+    });
+    expect(validExpectResponse).toContain("100 Continue");
+    expect(validExpectResponse).toMatch(/403|401|400/);
+
     // Stalled POST body exceeding bodyReadTimeoutMs returns 408 REQUEST_TIMEOUT and closes socket.
     const stalledSock = net.connect(h.port, "127.0.0.1");
     await new Promise<void>((resolve, reject) => {
