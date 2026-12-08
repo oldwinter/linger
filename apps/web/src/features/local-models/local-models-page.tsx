@@ -573,7 +573,27 @@ function ComputerModels({
     sourceOffline,
     tenantId,
   ]);
-  const rawStatus = source.data?.status;
+  const targetKey = `${tenantId}:${computerId}`;
+  const [lastKnownStatusState, setLastKnownStatusState] = useState<{
+    key: string;
+    status: ModelSourceStatus;
+  } | null>(null);
+  if (
+    source.data?.status &&
+    (lastKnownStatusState?.key !== targetKey ||
+      lastKnownStatusState.status !== source.data.status)
+  ) {
+    setLastKnownStatusState({ key: targetKey, status: source.data.status });
+  }
+  const lastKnownStatus =
+    lastKnownStatusState?.key === targetKey
+      ? lastKnownStatusState.status
+      : undefined;
+  // Keep the last confirmed model source visible while a Computer drops
+  // offline mid-session so Subscription/BYOK views disable in place instead of
+  // bouncing back to Local models.
+  const rawStatus =
+    source.data?.status ?? (offline ? lastKnownStatus : undefined);
   const resolvedSubscription = rawStatus
     ? resolveSubscriptionStatus(rawStatus, computer)
     : undefined;
@@ -642,6 +662,7 @@ function ComputerModels({
     computerId,
     computerName,
     currentStatus: status,
+    offline,
     tenantId,
   });
   const switching = switcher.pending !== undefined;

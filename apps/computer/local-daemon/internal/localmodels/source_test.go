@@ -1935,3 +1935,234 @@ func TestReadOverlayAndReconcileMigrateLegacySubscriptionPi(t *testing.T) {
 		t.Fatalf("after ReconcileOnStartup = %+v, want clean subscription/claude", after)
 	}
 }
+
+func TestModelSourceStatusUsesDefaultSubscriptionRuntimeFallback(t *testing.T) {
+	stateDir := t.TempDir()
+	ms := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		DefaultSubscriptionRuntime: func() string {
+			return "codex"
+		},
+	})
+	defer ms.Close()
+
+	got, err := ms.Status(t.Context())
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if got.Mode != "subscription" || got.Runtime != "codex" {
+		t.Fatalf("Status without model-source.json = %+v, want mode=subscription runtime=codex", got)
+	}
+
+	msBYOR := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		DefaultSubscriptionRuntime: func() string {
+			return "antigravity"
+		},
+	})
+	defer msBYOR.Close()
+
+	gotBYOR, err := msBYOR.Status(t.Context())
+	if err != nil {
+		t.Fatalf("Status(BYOR): %v", err)
+	}
+	if gotBYOR.Mode != "subscription" || gotBYOR.Runtime != "antigravity" {
+		t.Fatalf("Status without model-source.json = %+v, want mode=subscription runtime=antigravity", gotBYOR)
+	}
+}
+
+func TestModelSourceSubscriptionVerificationPreventsDestructiveSwitch(t *testing.T) {
+	fake := newFakeTool(t)
+	loaded := model(testModel, "loaded")
+	loaded["pi_model"] = "localmodels-lib-qwen3-4b-q4-k-m/Qwen3-4B"
+	loaded["endpoint"] = map[string]any{"base_url": "http://127.0.0.1:18555/v1"}
+	fake.write("status.json", status(loaded))
+
+	lib := New(Options{
+		Tool:         &fake.tool,
+		Environment:  map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		JobDirectory: filepath.Join(t.TempDir(), "jobs"),
+	})
+	defer lib.Close()
+	lib.Refresh(t.Context())
+
+	if err := WriteModelSourceState(fake.state, storedModelSourceFile{
+		Schema:       modelSourceSchema,
+		Mode:         "local",
+		Runtime:      "pi",
+		RuntimeModel: "localmodels-lib-qwen3-4b-q4-k-m/Qwen3-4B",
+		Environment:  map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(fake.state)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveByokCredentials(fake.state, ByokCredentials{
+		BaseURL:  "https://api.example.com",
+		Path:     "/v1",
+		Endpoint: "/chat/completions",
+		Protocol: "openai-chat",
+		APIKey:   "sk-keep-me",
+		ModelID:  "vendor/model",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var verifiedRuntime string
+	ms := NewModelSource(ModelSourceOptions{
+		Tool:           &fake.tool,
+		Library:        lib,
+		StateDirectory: fake.state,
+		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		JobDirectory:   filepath.Join(t.TempDir(), "jobs"),
+		VerifySubscriptionRuntime: func(_ context.Context, runtimeName string) error {
+			verifiedRuntime = runtimeName
+			return &ModelSourceError{
+				Code:    "RUNTIME_NOT_ENABLED",
+				Message: "The selected AI runtime requires sign-in on this Computer.",
+			}
+		},
+	})
+	defer ms.Close()
+
+	_, err := ms.Apply(t.Context(), ModelSourceApply{Mode: "subscription", Runtime: "codex"})
+	var msErr *ModelSourceError
+	if !errors.As(err, &msErr) || msErr.Code != "RUNTIME_NOT_ENABLED" {
+		t.Fatalf("Apply error = %v, want RUNTIME_NOT_ENABLED", err)
+	}
+	if verifiedRuntime != "codex" {
+		t.Fatalf("verified runtime = %q, want codex", verifiedRuntime)
+	}
+
+	// Verification failure must leave model-source.json, loaded local models,
+	// and saved BYOK credentials untouched.
+	overlay := ReadOverlay(fake.state)
+	if overlay == nil || overlay.Mode != "local" || overlay.Runtime != "pi" {
+		t.Fatalf("overlay mutated after refused switch: %+v", overlay)
+	}
+	snapshot := lib.Snapshot()
+	if snapshot == nil || len(snapshot.Models) != 1 || snapshot.Models[0].State != "loaded" {
+		t.Fatalf("local model unloaded after refused switch: %+v", snapshot)
+	}
+	creds, err := LoadByokCredentials(fake.state)
+	if err != nil || creds == nil || creds.APIKey != "sk-keep-me" {
+		t.Fatalf("BYOK credentials lost after refused switch: %+v, err=%v", creds, err)
+	}
+}
+
+func TestModelSourceSubscriptionSwitchPreservesByokAndIsolatesProfiles(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := SaveByokCredentials(stateDir, ByokCredentials{
+		BaseURL:  "https://api.example.com",
+		Path:     "/v1",
+		Endpoint: "/chat/completions",
+		Protocol: "openai-chat",
+		APIKey:   "sk-preserve",
+		ModelID:  "vendor/model",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteModelSourceState(stateDir, storedModelSourceFile{
+		Schema:       modelSourceSchema,
+		Mode:         "byok",
+		Runtime:      "pi",
+		RuntimeModel: "localmodels-byok/vendor/model",
+		Environment:  map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var verified []string
+	ms := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		DefaultSubscriptionRuntime: func() string {
+			return "codex"
+		},
+		VerifySubscriptionRuntime: func(_ context.Context, runtimeName string) error {
+			verified = append(verified, runtimeName)
+			return nil
+		},
+	})
+	defer ms.Close()
+
+	// Empty runtime must NOT inherit "pi" from the previous BYOK overlay; it
+	// resolves via DefaultSubscriptionRuntime ("codex").
+	got, err := ms.Apply(t.Context(), ModelSourceApply{Mode: "subscription"})
+	if err != nil {
+		t.Fatalf("Apply(subscription default): %v", err)
+	}
+	if got.Mode != "subscription" || got.Runtime != "codex" || !got.Byok.Configured || !got.Byok.KeySaved {
+		t.Fatalf("unexpected subscription status: %+v", got)
+	}
+	// Switching between subscription runtimes (including BYOR runtimes) keeps
+	// BYOK saved and never writes managed CODEX_HOME or CLAUDE_CONFIG_DIR.
+	got2, err := ms.Apply(t.Context(), ModelSourceApply{Mode: "subscription", Runtime: "antigravity"})
+	if err != nil {
+		t.Fatalf("Apply(subscription antigravity): %v", err)
+	}
+	if got2.Mode != "subscription" || got2.Runtime != "antigravity" || !got2.Byok.Configured {
+		t.Fatalf("unexpected second subscription status: %+v", got2)
+	}
+	if !slices.Equal(verified, []string{"codex", "antigravity"}) {
+		t.Fatalf("verified runtimes = %v, want [codex antigravity]", verified)
+	}
+	overlay := ReadOverlay(stateDir)
+	if overlay == nil || overlay.Mode != "subscription" || overlay.Runtime != "antigravity" || len(overlay.Environment) != 0 {
+		t.Fatalf("unexpected subscription overlay: %+v", overlay)
+	}
+	creds, err := LoadByokCredentials(stateDir)
+	if err != nil || creds == nil || creds.APIKey != "sk-preserve" {
+		t.Fatalf("BYOK credentials altered after subscription switches: %+v, err=%v", creds, err)
+	}
+}
+
+func TestModelSourceApplyValidatesCrossModeParametersAndCancellation(t *testing.T) {
+	stateDir := t.TempDir()
+	ms := NewModelSource(ModelSourceOptions{StateDirectory: stateDir})
+	defer ms.Close()
+
+	invalidCases := []struct {
+		name  string
+		apply ModelSourceApply
+	}{
+		{
+			name:  "subscription with local_model_id",
+			apply: ModelSourceApply{Mode: "subscription", Runtime: "claude", LocalModelID: testModel},
+		},
+		{
+			name: "subscription with byok",
+			apply: ModelSourceApply{
+				Mode:    "subscription",
+				Runtime: "claude",
+				Byok:    &wire.ByokConfigInput{BaseURL: "https://api.example.com", Protocol: "openai-chat", ModelID: "m"},
+			},
+		},
+		{
+			name:  "local with non-pi runtime",
+			apply: ModelSourceApply{Mode: "local", Runtime: "claude", LocalModelID: testModel},
+		},
+		{
+			name:  "byok with local_model_id",
+			apply: ModelSourceApply{Mode: "byok", LocalModelID: testModel},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ms.Apply(t.Context(), tc.apply)
+			var msErr *ModelSourceError
+			if !errors.As(err, &msErr) || msErr.Code != "MODEL_SOURCE_INVALID" {
+				t.Fatalf("Apply(%s) error = %v, want MODEL_SOURCE_INVALID", tc.name, err)
+			}
+		})
+	}
+
+	// Pre-canceled context returns MODEL_SOURCE_TIMEOUT without writing state.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := ms.Apply(canceledCtx, ModelSourceApply{Mode: "subscription", Runtime: "claude"})
+	var msErr *ModelSourceError
+	if !errors.As(err, &msErr) || msErr.Code != "MODEL_SOURCE_TIMEOUT" || !msErr.Retryable {
+		t.Fatalf("Apply(canceled) error = %v, want retryable MODEL_SOURCE_TIMEOUT", err)
+	}
+	if overlay := ReadOverlay(stateDir); overlay != nil {
+		t.Fatalf("canceled Apply wrote overlay: %+v", overlay)
+	}
+}

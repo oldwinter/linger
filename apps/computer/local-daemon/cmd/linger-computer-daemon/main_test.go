@@ -2449,3 +2449,67 @@ func TestLogChangedRuntimeDiagnosticsDeduplicatesUnchangedRuntimes(t *testing.T)
 		t.Fatalf("unchanged codex runtime missing from DEBUG logs:\n%s", debugOut)
 	}
 }
+
+func TestDefaultSubscriptionRuntimeFromAndDiagnosticChecks(t *testing.T) {
+	diagnostics := []provider.RuntimeDiagnostic{
+		{Type: "claude", Status: "authentication_required"},
+		{Type: "codex", Status: "ready"},
+		{Type: "pi", Status: "ready"},
+	}
+	if got := defaultSubscriptionRuntimeFrom("claude", diagnostics); got != "codex" {
+		t.Fatalf("preferred not ready should pick ready codex, got %q", got)
+	}
+	if got := defaultSubscriptionRuntimeFrom("codex", []provider.RuntimeDiagnostic{
+		{Type: "claude", Status: "ready"},
+		{Type: "codex", Status: "ready"},
+	}); got != "codex" {
+		t.Fatalf("ready preferred runtime should win, got %q", got)
+	}
+	if got := defaultSubscriptionRuntimeFrom("gemini", []provider.RuntimeDiagnostic{
+		{Type: "claude", Status: "not_installed"},
+		{Type: "gemini", Status: "ready"},
+	}); got != "gemini" {
+		t.Fatalf("ready preferred BYOR runtime should win, got %q", got)
+	}
+	if got := defaultSubscriptionRuntimeFrom("claude", []provider.RuntimeDiagnostic{
+		{Type: "claude", Status: "not_installed"},
+		{Type: "antigravity", Status: "ready"},
+	}); got != "antigravity" {
+		t.Fatalf("ready BYOR fallback should win when native runtimes unavailable, got %q", got)
+	}
+	if got := defaultSubscriptionRuntimeFrom("codex", nil); got != "codex" {
+		t.Fatalf("without diagnostics should keep preferred codex, got %q", got)
+	}
+	if got := defaultSubscriptionRuntimeFrom("pi", nil); got != "claude" {
+		t.Fatalf("non-subscription preferred runtime should fall back to claude, got %q", got)
+	}
+
+	if err := checkSubscriptionRuntimeDiagnostic("codex", diagnostics); err != nil {
+		t.Fatalf("ready codex returned error: %v", err)
+	}
+	for _, tc := range []struct {
+		name       string
+		runtime    string
+		status     string
+		wantSubstr string
+	}{
+		{name: "auth required", runtime: "claude", status: "authentication_required", wantSubstr: "sign-in"},
+		{name: "not installed", runtime: "claude", status: "not_installed", wantSubstr: "not installed"},
+		{name: "incompatible", runtime: "codex", status: "incompatible", wantSubstr: "update"},
+		{name: "error", runtime: "antigravity", status: "error", wantSubstr: "not ready"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkSubscriptionRuntimeDiagnostic(tc.runtime, []provider.RuntimeDiagnostic{{Type: tc.runtime, Status: tc.status}})
+			var msErr *localmodels.ModelSourceError
+			if !errors.As(err, &msErr) || msErr.Code != "RUNTIME_NOT_ENABLED" || msErr.Retryable {
+				t.Fatalf("error = %v, want non-retryable RUNTIME_NOT_ENABLED", err)
+			}
+			if !strings.Contains(msErr.Message, tc.wantSubstr) {
+				t.Fatalf("message = %q, want substring %q", msErr.Message, tc.wantSubstr)
+			}
+		})
+	}
+	if err := checkSubscriptionRuntimeDiagnostic("claude", nil); err == nil {
+		t.Fatal("missing diagnostic should return RUNTIME_NOT_ENABLED error")
+	}
+}

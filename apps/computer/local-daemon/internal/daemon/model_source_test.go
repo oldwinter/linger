@@ -411,3 +411,115 @@ func TestHandleModelSourceCommandLogsApplySuccessAndForwardsTargetMismatch(t *te
 		t.Fatalf("unexpected mismatch failed payload: %+v", failed.Error)
 	}
 }
+
+func TestHandleModelSourceCommandValidatesSubscriptionRequests(t *testing.T) {
+	manager := &fakeModelSourceManager{
+		applyStatus: &wire.ModelSourceStatus{
+			Mode:    "subscription",
+			Runtime: "codex",
+		},
+	}
+	d := &Daemon{
+		computerID:      "comp-1",
+		protocolVersion: protocol.Version,
+		modelSource:     manager,
+		owners:          []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},
+	}
+	expires := time.Now().Add(time.Minute).UTC().Truncate(time.Millisecond)
+
+	invalidCases := []struct {
+		name string
+		cmd  wire.CapabilityModelSource
+	}{
+		{
+			name: "missing runtime",
+			cmd:  wire.CapabilityModelSource{Action: "apply", Mode: "subscription"},
+		},
+		{
+			name: "pi runtime rejected for subscription",
+			cmd:  wire.CapabilityModelSource{Action: "apply", Mode: "subscription", Runtime: "pi"},
+		},
+		{
+			name: "unknown runtime rejected for subscription",
+			cmd:  wire.CapabilityModelSource{Action: "apply", Mode: "subscription", Runtime: "unknown"},
+		},
+		{
+			name: "local model id rejected for subscription",
+			cmd:  wire.CapabilityModelSource{Action: "apply", Mode: "subscription", Runtime: "claude", LocalModelID: "qwen3:Q4_K_M"},
+		},
+		{
+			name: "byok payload rejected for subscription",
+			cmd: wire.CapabilityModelSource{
+				Action: "apply", Mode: "subscription", Runtime: "claude",
+				Byok: &wire.ByokConfigInput{BaseURL: "https://api.example.com", Protocol: "openai-chat", ModelID: "m"},
+			},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := &browserEventStream{}
+			req := tc.cmd
+			req.ProtocolVersion = protocol.Version
+			req.CommandID = "cmd-invalid"
+			req.RunnerID = "comp-1"
+			req.TenantID = "tenant-1"
+			req.OwnerActorID = "owner-1"
+			req.ConnectionEpoch = 1
+			req.ExpiresAt = expires.Format(time.RFC3339Nano)
+			req.Type = wire.TypeExecute
+			req.Kind = wire.KindModelSource
+			payload, _ := json.Marshal(req)
+			if err := d.handleModelSourceCommand(t.Context(), stream, protocol.Command{
+				Type: protocol.CommandCapabilityModelSource, CommandID: req.CommandID, RunnerID: "comp-1", ConnectionEpoch: 1, Payload: payload,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(stream.events) != 1 || stream.events[0].Type != protocol.EventCapabilityModelSourceFailed {
+				t.Fatalf("expected failed event, got %+v", stream.events)
+			}
+			var failed wire.CapabilityModelSourceFailed
+			if err := json.Unmarshal(stream.events[0].Payload, &failed); err != nil {
+				t.Fatal(err)
+			}
+			if failed.Error.Code != "MODEL_SOURCE_INVALID" || failed.Error.Retryable {
+				t.Fatalf("error = %+v, want non-retryable MODEL_SOURCE_INVALID", failed.Error)
+			}
+		})
+	}
+	if manager.calls != 0 {
+		t.Fatalf("invalid subscription commands reached ModelSourceManager %d times", manager.calls)
+	}
+
+	// Valid native and BYOR subscription runtimes succeed and reach ModelSourceManager.
+	for _, runtimeName := range []string{"codex", "antigravity"} {
+		t.Run("valid_"+runtimeName, func(t *testing.T) {
+			manager.applyStatus = &wire.ModelSourceStatus{Mode: "subscription", Runtime: runtimeName}
+			stream := &browserEventStream{}
+			payload, _ := json.Marshal(wire.CapabilityModelSource{
+				ProtocolVersion: protocol.Version,
+				CommandID:       "cmd-valid-" + runtimeName,
+				RunnerID:        "comp-1",
+				TenantID:        "tenant-1",
+				OwnerActorID:    "owner-1",
+				ConnectionEpoch: 1,
+				ExpiresAt:       expires.Format(time.RFC3339Nano),
+				Type:            wire.TypeExecute,
+				Kind:            wire.KindModelSource,
+				Action:          "apply",
+				Mode:            "subscription",
+				Runtime:         runtimeName,
+			})
+			if err := d.handleModelSourceCommand(t.Context(), stream, protocol.Command{
+				Type: protocol.CommandCapabilityModelSource, CommandID: "cmd-valid-" + runtimeName, RunnerID: "comp-1", ConnectionEpoch: 1, Payload: payload,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(stream.events) != 1 || stream.events[0].Type != protocol.EventCapabilityModelSourceSucceeded {
+				t.Fatalf("expected succeeded event, got %+v", stream.events)
+			}
+			if manager.lastApply.Runtime != runtimeName {
+				t.Fatalf("lastApply.Runtime = %q, want %q", manager.lastApply.Runtime, runtimeName)
+			}
+		})
+	}
+}

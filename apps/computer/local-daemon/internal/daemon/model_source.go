@@ -123,6 +123,9 @@ func (d *Daemon) handleModelSourceCommand(ctx context.Context, stream transport.
 		return sendFailed("MODEL_SOURCE_FORBIDDEN", "This Computer does not belong to the owner.", false)
 	case !expiresAt.After(time.Now()):
 		return sendFailed("MODEL_SOURCE_EXPIRED", "The model source request expired; try again.", true)
+	case request.Action == "apply" && request.Mode == "subscription" &&
+		(!localmodels.IsSupportedSubscriptionRuntime(request.Runtime) || request.LocalModelID != "" || request.Byok != nil):
+		return sendFailed("MODEL_SOURCE_INVALID", "Subscription mode requires a supported subscription runtime without local model or BYOK settings.", false)
 	case effectiveRuntime != "" && !d.runtimeEnabled(effectiveRuntime):
 		return sendFailed("RUNTIME_NOT_ENABLED", "The selected AI runtime is not enabled on this Computer.", false)
 	case d.modelSource == nil:

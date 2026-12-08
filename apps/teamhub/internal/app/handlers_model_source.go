@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -135,6 +136,60 @@ func (a *App) getLocalComputerModelSource(c *gin.Context) {
 	c.JSON(http.StatusOK, view)
 }
 
+type modelSourceSwitchLock struct {
+	ch   chan struct{}
+	refs int
+}
+
+// acquireModelSourceSwitchLock serializes model-source switches for the same
+// Computer across the busy-agent check, the Computer apply call, and Postgres
+// Agent runtime reconciliation so concurrent requests cannot interleave and
+// leave the Computer and TeamHub out of sync.
+func (a *App) acquireModelSourceSwitchLock(ctx context.Context, computerID string) (func(), error) {
+	a.modelSourceSwitchMu.Lock()
+	if a.modelSourceSwitchLocks == nil {
+		a.modelSourceSwitchLocks = make(map[string]*modelSourceSwitchLock)
+	}
+	entry := a.modelSourceSwitchLocks[computerID]
+	if entry == nil {
+		entry = &modelSourceSwitchLock{ch: make(chan struct{}, 1)}
+		entry.ch <- struct{}{}
+		a.modelSourceSwitchLocks[computerID] = entry
+	}
+	entry.refs++
+	a.modelSourceSwitchMu.Unlock()
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			a.modelSourceSwitchMu.Lock()
+			entry.refs--
+			if entry.refs == 0 && a.modelSourceSwitchLocks[computerID] == entry {
+				delete(a.modelSourceSwitchLocks, computerID)
+			}
+			entry.ch <- struct{}{}
+			a.modelSourceSwitchMu.Unlock()
+		})
+	}
+
+	select {
+	case <-entry.ch:
+		if err := ctx.Err(); err != nil {
+			release()
+			return nil, err
+		}
+		return release, nil
+	case <-ctx.Done():
+		a.modelSourceSwitchMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && a.modelSourceSwitchLocks[computerID] == entry {
+			delete(a.modelSourceSwitchLocks, computerID)
+		}
+		a.modelSourceSwitchMu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
 // switchLocalComputerModelSource switches the owner's Computer to another
 // model source, then updates the affected Agents on it to the model it now
 // serves. BYOK and local model switches apply only to Pi Agents so external
@@ -156,6 +211,12 @@ func (a *App) switchLocalComputerModelSource(c *gin.Context) {
 	if !ok {
 		return
 	}
+	releaseSwitch, err := a.acquireModelSourceSwitchLock(c.Request.Context(), computer.ComputerID)
+	if err != nil {
+		a.writeModelSourceFailure(c, computer.ComputerID, "apply", err)
+		return
+	}
+	defer releaseSwitch()
 	directPi := false
 	if request.Mode == httpapi.ModelSourceModeByok || request.Mode == httpapi.ModelSourceModeLocal {
 		currentStatus, err := management.LocalComputerModelSource(c.Request.Context(), modelSourceTarget(computer))
@@ -195,7 +256,7 @@ func (a *App) switchLocalComputerModelSource(c *gin.Context) {
 		return
 	}
 	public, err := publicModelSourceStatus(status)
-	if err != nil || status.RuntimeModel == "" || public.Mode != request.Mode {
+	if err != nil || status.RuntimeModel == "" || !modelSourceAppliedMatchesRequest(request, public) {
 		a.logger.Warn("model_source.status_invalid", "computer_id", computer.ComputerID, "requested_mode", request.Mode, "returned_mode", public.Mode, "runtime", status.Runtime)
 		a.writeModelSourceError(c, httpapi.ModelSourceErrorCodeModelSourceFailed)
 		return
@@ -547,6 +608,16 @@ func validByokInput(input httpapi.ByokInput) bool {
 		strings.TrimSpace(input.ModelId) != "" && len(input.ModelId) <= 256 &&
 		(input.ApiKey == nil || len(*input.ApiKey) <= 4096) &&
 		(input.ContextWindow == nil || *input.ContextWindow >= 1)
+}
+
+func modelSourceAppliedMatchesRequest(request httpapi.ModelSourceSwitchRequest, status httpapi.ModelSourceStatus) bool {
+	if status.Mode != request.Mode {
+		return false
+	}
+	if request.Mode == httpapi.ModelSourceModeSubscription && request.Runtime != nil && status.Runtime != *request.Runtime {
+		return false
+	}
+	return true
 }
 
 func publicModelSourceStatus(status nodeservicesinternal.ModelSourceStatus) (httpapi.ModelSourceStatus, error) {

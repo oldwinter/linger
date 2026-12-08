@@ -102,8 +102,18 @@ var managedProfileHomes = []string{"pi-home", "byok-home", "gateway-home"}
 
 var supportedModelSourceRuntimes = []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}
 
+// SupportedSubscriptionRuntimes lists subscription-capable Runtimes in default
+// selection priority order.
+var SupportedSubscriptionRuntimes = []string{"claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes"}
+
 func isSupportedModelSourceRuntime(runtimeName string) bool {
 	return slices.Contains(supportedModelSourceRuntimes, runtimeName)
+}
+
+// IsSupportedSubscriptionRuntime reports whether runtimeName is a supported
+// non-Pi subscription Runtime.
+func IsSupportedSubscriptionRuntime(runtimeName string) bool {
+	return slices.Contains(SupportedSubscriptionRuntimes, runtimeName)
 }
 
 // ReadOverlay reads the persisted model-source.json from stateDir, returning
@@ -770,6 +780,13 @@ type ModelSourceOptions struct {
 	// can verify that an explicit local-model switch resolves to the requested
 	// model's pi_model instead of silently keeping another loaded model.
 	LibrarySnapshot func() *wire.LocalModelsSnapshot
+	// DefaultSubscriptionRuntime returns the Computer's preferred ready
+	// subscription runtime when model-source.json has not been written yet.
+	DefaultSubscriptionRuntime func() string
+	// VerifySubscriptionRuntime verifies that the requested subscription runtime
+	// is installed and authenticated before switching mode, stopping the BYOK
+	// proxy, or unloading local models.
+	VerifySubscriptionRuntime func(ctx context.Context, runtimeName string) error
 	// Airlock optionally provides live Privacy Airlock wiring for outbound BYOK
 	// cloud traffic.
 	Airlock AirlockProvider
@@ -788,25 +805,27 @@ type RuntimeModelOption struct {
 // (subscription runtimes, direct-Pi BYOK, or direct-Pi local models) without
 // Bifrost or Python for subscription and BYOK flows.
 type ModelSource struct {
-	stateDir           string
-	toolHandle         *ToolHandle
-	library            *Library
-	librarySnapshot    func() *wire.LocalModelsSnapshot
-	environment        map[string]string
-	jobDirectory       string
-	httpClient         *http.Client
-	oneShot            bool
-	statusTimeout      time.Duration
-	testTimeout        time.Duration
-	applyTimeout       time.Duration
-	onApplied          func(context.Context) map[string][]RuntimeModelOption
-	mu                 sync.Mutex
-	settingsSyncMu     sync.RWMutex
-	settingsSyncMissed atomic.Bool
-	airlockMu          sync.RWMutex
-	airlock            AirlockProvider
-	byokProxy          *byokPathProxy
-	hasByokProxy       atomic.Bool
+	stateDir                   string
+	toolHandle                 *ToolHandle
+	library                    *Library
+	librarySnapshot            func() *wire.LocalModelsSnapshot
+	environment                map[string]string
+	jobDirectory               string
+	httpClient                 *http.Client
+	oneShot                    bool
+	statusTimeout              time.Duration
+	testTimeout                time.Duration
+	applyTimeout               time.Duration
+	onApplied                  func(context.Context) map[string][]RuntimeModelOption
+	defaultSubscriptionRuntime func() string
+	verifySubscriptionRuntime  func(context.Context, string) error
+	mu                         sync.Mutex
+	settingsSyncMu             sync.RWMutex
+	settingsSyncMissed         atomic.Bool
+	airlockMu                  sync.RWMutex
+	airlock                    AirlockProvider
+	byokProxy                  *byokPathProxy
+	hasByokProxy               atomic.Bool
 	// waiting, when set, runs once a Run has noted when it started waiting
 	// for mu, so a test can release the lock after every Run waits on it.
 	waiting func()
@@ -847,20 +866,31 @@ func NewModelSource(options ModelSourceOptions) *ModelSource {
 		librarySnapshot = options.Library.Snapshot
 	}
 	return &ModelSource{
-		stateDir:        stateDir,
-		toolHandle:      handle,
-		library:         options.Library,
-		librarySnapshot: librarySnapshot,
-		environment:     maps.Clone(options.Environment),
-		jobDirectory:    options.JobDirectory,
-		httpClient:      options.HTTPClient,
-		oneShot:         options.OneShot,
-		statusTimeout:   statusTimeout,
-		testTimeout:     testTimeout,
-		applyTimeout:    applyTimeout,
-		onApplied:       options.OnApplied,
-		airlock:         options.Airlock,
+		stateDir:                   stateDir,
+		toolHandle:                 handle,
+		library:                    options.Library,
+		librarySnapshot:            librarySnapshot,
+		environment:                maps.Clone(options.Environment),
+		jobDirectory:               options.JobDirectory,
+		httpClient:                 options.HTTPClient,
+		oneShot:                    options.OneShot,
+		statusTimeout:              statusTimeout,
+		testTimeout:                testTimeout,
+		applyTimeout:               applyTimeout,
+		onApplied:                  options.OnApplied,
+		defaultSubscriptionRuntime: options.DefaultSubscriptionRuntime,
+		verifySubscriptionRuntime:  options.VerifySubscriptionRuntime,
+		airlock:                    options.Airlock,
 	}
+}
+
+func (m *ModelSource) fallbackSubscriptionRuntime() string {
+	if m.defaultSubscriptionRuntime != nil {
+		if rt := strings.TrimSpace(m.defaultSubscriptionRuntime()); IsSupportedSubscriptionRuntime(rt) {
+			return rt
+		}
+	}
+	return "claude"
 }
 
 // SetAirlockProvider attaches or replaces the live Privacy Airlock provider.
@@ -953,7 +983,7 @@ func (m *ModelSource) Status(_ context.Context) (wire.ModelSourceStatus, error) 
 	}
 	return wire.ModelSourceStatus{
 		Mode:    "subscription",
-		Runtime: "claude",
+		Runtime: m.fallbackSubscriptionRuntime(),
 		Byok:    summary,
 	}, nil
 }
@@ -1068,6 +1098,29 @@ func (m *ModelSource) Apply(ctx context.Context, apply ModelSourceApply) (wire.M
 			Message: "Invalid local model identifier.",
 		}
 	}
+	switch apply.Mode {
+	case "subscription":
+		if apply.LocalModelID != "" || apply.Byok != nil {
+			return wire.ModelSourceStatus{}, &ModelSourceError{
+				Code:    "MODEL_SOURCE_INVALID",
+				Message: "Subscription mode does not accept local model or BYOK settings.",
+			}
+		}
+	case "local":
+		if apply.Byok != nil || (apply.Runtime != "" && apply.Runtime != "pi") {
+			return wire.ModelSourceStatus{}, &ModelSourceError{
+				Code:    "MODEL_SOURCE_INVALID",
+				Message: "Local model mode requires the Pi runtime and does not accept BYOK settings.",
+			}
+		}
+	case "byok":
+		if apply.LocalModelID != "" {
+			return wire.ModelSourceStatus{}, &ModelSourceError{
+				Code:    "MODEL_SOURCE_INVALID",
+				Message: "BYOK mode does not accept a local model identifier.",
+			}
+		}
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1087,9 +1140,7 @@ func (m *ModelSource) Apply(ctx context.Context, apply ModelSourceApply) (wire.M
 	status, err := func() (wire.ModelSourceStatus, error) {
 		switch apply.Mode {
 		case "subscription":
-			return m.withSettingsSyncWriteLocked(func() (wire.ModelSourceStatus, error) {
-				return m.applySubscriptionLocked(runCtx, apply.Runtime, persistedPaths)
-			})
+			return m.applySubscriptionLocked(runCtx, apply.Runtime, persistedPaths)
 		case "byok":
 			return m.applyByokLocked(runCtx, apply.Byok, persistedPaths)
 		case "local":
@@ -1214,44 +1265,79 @@ func (m *ModelSource) unloadLocalModelsLocked(ctx context.Context) {
 }
 
 func (m *ModelSource) applySubscriptionLocked(ctx context.Context, runtimeName string, previousPaths map[string]string) (wire.ModelSourceStatus, error) {
-	m.stopByokProxyLocked()
-	_ = RemoveProxyByokPiProvider(m.stateDir)
 	targetRuntime := runtimeName
 	if targetRuntime == "" {
-		if overlay := ReadOverlay(m.stateDir); overlay != nil && overlay.Runtime != "" && overlay.Runtime != "pi" {
+		if overlay := ReadOverlay(m.stateDir); overlay != nil && overlay.Mode == "subscription" && IsSupportedSubscriptionRuntime(overlay.Runtime) {
 			targetRuntime = overlay.Runtime
 		} else {
-			targetRuntime = "claude"
+			targetRuntime = m.fallbackSubscriptionRuntime()
 		}
 	}
-	m.unloadLocalModelsLocked(ctx)
-	// Apply holds settingsSyncMu.Lock(), so Library.Refresh inside
-	// unloadLocalModelsLocked skips its TryRLock sync and marks
-	// settingsSyncMissed; clear the flag before reading Specs() so we avoid a
-	// redundant write on unlock while still draining any subsequent refresh.
-	m.settingsSyncMissed.Store(false)
-	var remainingSpecs []DirectPiModelSpec
-	if m.library != nil {
-		remainingSpecs = m.library.Specs()
+	// Verify runtime readiness before taking settingsSyncMu or mutating local
+	// state so an uninstalled or signed-out runtime leaves active BYOK proxies,
+	// loaded local models, and model-source.json untouched.
+	if m.verifySubscriptionRuntime != nil {
+		if err := m.verifySubscriptionRuntime(ctx, targetRuntime); err != nil {
+			var msErr *ModelSourceError
+			if errors.As(err, &msErr) {
+				return wire.ModelSourceStatus{}, msErr
+			}
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				return wire.ModelSourceStatus{}, &ModelSourceError{
+					Code:      "MODEL_SOURCE_TIMEOUT",
+					Message:   "Timed out checking the selected AI runtime on this Computer.",
+					Retryable: true,
+				}
+			}
+			return wire.ModelSourceStatus{}, &ModelSourceError{
+				Code:      "RUNTIME_NOT_ENABLED",
+				Message:   "The selected AI runtime is not ready on this Computer.",
+				Retryable: false,
+			}
+		}
 	}
-	_, _, _ = syncLocalPiProfileWithOptions(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), remainingSpecs, "", false)
-	if err := WriteModelSourceState(m.stateDir, storedModelSourceFile{
-		Schema:       modelSourceSchema,
-		Mode:         "subscription",
-		Runtime:      targetRuntime,
-		RuntimeModel: "",
-		GatewayURL:   nil,
-		Environment:  map[string]string{},
-		RuntimePaths: previousPaths,
-	}); err != nil {
-		return wire.ModelSourceStatus{}, err
+	if ctx.Err() != nil {
+		return wire.ModelSourceStatus{}, &ModelSourceError{
+			Code:      "MODEL_SOURCE_TIMEOUT",
+			Message:   "The model source request timed out before switching.",
+			Retryable: true,
+		}
 	}
-	creds, _ := LoadByokCredentials(m.stateDir)
-	return wire.ModelSourceStatus{
-		Mode:    "subscription",
-		Runtime: targetRuntime,
-		Byok:    ByokSummaryFrom(creds),
-	}, nil
+	return m.withSettingsSyncWriteLocked(func() (wire.ModelSourceStatus, error) {
+		// Persist model-source.json atomically before tearing down the BYOK
+		// proxy or unloading local models so a persistence failure leaves the
+		// previous runtime state intact.
+		if err := WriteModelSourceState(m.stateDir, storedModelSourceFile{
+			Schema:       modelSourceSchema,
+			Mode:         "subscription",
+			Runtime:      targetRuntime,
+			RuntimeModel: "",
+			GatewayURL:   nil,
+			Environment:  map[string]string{},
+			RuntimePaths: previousPaths,
+		}); err != nil {
+			return wire.ModelSourceStatus{}, err
+		}
+		m.stopByokProxyLocked()
+		_ = RemoveProxyByokPiProvider(m.stateDir)
+		m.unloadLocalModelsLocked(ctx)
+		// Apply holds settingsSyncMu.Lock(), so Library.Refresh inside
+		// unloadLocalModelsLocked skips its TryRLock sync and marks
+		// settingsSyncMissed; clear the flag before reading Specs() so we avoid a
+		// redundant write on unlock while still draining any subsequent refresh.
+		m.settingsSyncMissed.Store(false)
+		var remainingSpecs []DirectPiModelSpec
+		if m.library != nil {
+			remainingSpecs = m.library.Specs()
+		}
+		_, _, _ = syncLocalPiProfileWithOptions(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), remainingSpecs, "", false)
+		creds, _ := LoadByokCredentials(m.stateDir)
+		return wire.ModelSourceStatus{
+			Mode:    "subscription",
+			Runtime: targetRuntime,
+			Byok:    ByokSummaryFrom(creds),
+		}, nil
+	})
 }
 
 func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfigInput, previousPaths map[string]string) (wire.ModelSourceStatus, error) {
@@ -1264,6 +1350,13 @@ func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfi
 	creds, err := ProbeByokUpstream(ctx, m.httpClient, endpoint)
 	if err != nil {
 		return wire.ModelSourceStatus{}, err
+	}
+	if ctx.Err() != nil {
+		return wire.ModelSourceStatus{}, &ModelSourceError{
+			Code:      "MODEL_SOURCE_TIMEOUT",
+			Message:   "The model source request timed out before saving BYOK.",
+			Retryable: true,
+		}
 	}
 	return m.withSettingsSyncWriteLocked(func() (wire.ModelSourceStatus, error) {
 		if err := SaveByokCredentials(m.stateDir, creds); err != nil {
@@ -1413,6 +1506,13 @@ func (m *ModelSource) applyLocalLocked(ctx context.Context, localModelID string,
 	}
 	if activePiModel == "" && preferredPiModel != "" {
 		activePiModel = preferredPiModel
+	}
+	if ctx.Err() != nil {
+		return wire.ModelSourceStatus{}, &ModelSourceError{
+			Code:      "MODEL_SOURCE_TIMEOUT",
+			Message:   "The model source request timed out before switching to the local model.",
+			Retryable: true,
+		}
 	}
 	if err := WriteModelSourceState(m.stateDir, storedModelSourceFile{
 		Schema:       modelSourceSchema,

@@ -364,6 +364,8 @@ func run(args []string) (resultErr error) {
 	defer localModels.Close()
 	localModels.StartSettling()
 	var onModelSourceApplied func(context.Context) map[string][]localmodels.RuntimeModelOption
+	var defaultSubscriptionRuntime func() string
+	var verifySubscriptionRuntime func(context.Context, string) error
 	modelSource := localmodels.NewModelSource(localmodels.ModelSourceOptions{
 		StateDirectory: localModelsStateDir,
 		ToolHandle:     localModelsToolHandle,
@@ -373,6 +375,18 @@ func run(args []string) (resultErr error) {
 		OnApplied: func(applyCtx context.Context) map[string][]localmodels.RuntimeModelOption {
 			if onModelSourceApplied != nil {
 				return onModelSourceApplied(applyCtx)
+			}
+			return nil
+		},
+		DefaultSubscriptionRuntime: func() string {
+			if defaultSubscriptionRuntime != nil {
+				return defaultSubscriptionRuntime()
+			}
+			return defaultSubscriptionRuntimeFrom(computer.PreferredRuntime, nil)
+		},
+		VerifySubscriptionRuntime: func(verifyCtx context.Context, runtimeName string) error {
+			if verifySubscriptionRuntime != nil {
+				return verifySubscriptionRuntime(verifyCtx, runtimeName)
 			}
 			return nil
 		},
@@ -699,6 +713,52 @@ func run(args []string) (resultErr error) {
 		default:
 		}
 		return catalogs
+	}
+	defaultSubscriptionRuntime = func() string {
+		var current []provider.RuntimeDiagnostic
+		if controller != nil {
+			current = controller.diagnosticsSnapshot()
+		} else {
+			current = discovered.Diagnostics
+		}
+		return defaultSubscriptionRuntimeFrom(computer.PreferredRuntime, current)
+	}
+	verifySubscriptionRuntime = func(verifyCtx context.Context, runtimeName string) error {
+		if len(computer.EnabledRuntimes) > 0 && !slices.Contains(computer.EnabledRuntimes, runtimeName) {
+			return &localmodels.ModelSourceError{
+				Code:      "RUNTIME_NOT_ENABLED",
+				Message:   "The selected AI runtime is not enabled on this Computer.",
+				Retryable: false,
+			}
+		}
+		probeCtx, cancelProbe := context.WithTimeout(verifyCtx, subscriptionVerifyTimeout)
+		defer cancelProbe()
+		options := currentDiscoveryOptions()
+		options.Runtimes = []string{runtimeName}
+		options.SkipModelCatalog = true
+		probed, probeErr := terminalCache.Discover(probeCtx, options)
+		if probeErr != nil || probeCtx.Err() != nil {
+			if errors.Is(probeErr, context.DeadlineExceeded) || errors.Is(probeErr, context.Canceled) || probeCtx.Err() != nil {
+				return &localmodels.ModelSourceError{
+					Code:      "MODEL_SOURCE_TIMEOUT",
+					Message:   "Timed out checking the selected AI runtime on this Computer.",
+					Retryable: true,
+				}
+			}
+			return &localmodels.ModelSourceError{
+				Code:      "MODEL_SOURCE_FAILED",
+				Message:   "Could not verify the selected AI runtime on this Computer.",
+				Retryable: true,
+			}
+		}
+		if checkErr := checkSubscriptionRuntimeDiagnostic(runtimeName, probed.Diagnostics); checkErr != nil {
+			select {
+			case runtimeRefresh <- struct{}{}:
+			default:
+			}
+			return checkErr
+		}
+		return nil
 	}
 	codexModelSessions := &provider.CodexSessions{Root: filepath.Join(computer.StateDirectory, "model-invoke", "codex-sessions")}
 	// herdr and herdr-core are optional and coexist independently: without each
@@ -1029,10 +1089,14 @@ func (c *controlController) Status(ctx context.Context) (map[string]any, error) 
 	return result, nil
 }
 
-func (c *controlController) Runtimes(context.Context) (any, error) {
+func (c *controlController) diagnosticsSnapshot() []provider.RuntimeDiagnostic {
 	c.diagnosticsMu.RLock()
 	defer c.diagnosticsMu.RUnlock()
-	return append([]provider.RuntimeDiagnostic(nil), c.diagnostics...), nil
+	return append([]provider.RuntimeDiagnostic(nil), c.diagnostics...)
+}
+
+func (c *controlController) Runtimes(context.Context) (any, error) {
+	return c.diagnosticsSnapshot(), nil
 }
 
 func (c *controlController) UpdateDiagnostics(diagnostics []provider.RuntimeDiagnostic) {
@@ -1844,6 +1908,61 @@ func logChangedRuntimeDiagnostics(previous, current []provider.RuntimeDiagnostic
 			continue
 		}
 		slog.Info("runtime.diagnostic", attrs...)
+	}
+}
+
+const subscriptionVerifyTimeout = 20 * time.Second
+
+func defaultSubscriptionRuntimeFrom(preferred string, diagnostics []provider.RuntimeDiagnostic) string {
+	if localmodels.IsSupportedSubscriptionRuntime(preferred) {
+		for _, diagnostic := range diagnostics {
+			if diagnostic.Type == preferred && diagnostic.Status == "ready" {
+				return preferred
+			}
+		}
+	}
+	for _, candidate := range localmodels.SupportedSubscriptionRuntimes {
+		for _, diagnostic := range diagnostics {
+			if diagnostic.Type == candidate && diagnostic.Status == "ready" {
+				return candidate
+			}
+		}
+	}
+	if localmodels.IsSupportedSubscriptionRuntime(preferred) {
+		return preferred
+	}
+	return "claude"
+}
+
+func checkSubscriptionRuntimeDiagnostic(runtimeName string, diagnostics []provider.RuntimeDiagnostic) error {
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Type != runtimeName {
+			continue
+		}
+		if diagnostic.Status == "ready" {
+			return nil
+		}
+		var message string
+		switch diagnostic.Status {
+		case "authentication_required":
+			message = "The selected AI runtime requires sign-in on this Computer."
+		case "not_installed":
+			message = "The selected AI runtime is not installed on this Computer."
+		case "incompatible":
+			message = "The selected AI runtime needs an update on this Computer."
+		default:
+			message = "The selected AI runtime is not ready on this Computer."
+		}
+		return &localmodels.ModelSourceError{
+			Code:      "RUNTIME_NOT_ENABLED",
+			Message:   message,
+			Retryable: false,
+		}
+	}
+	return &localmodels.ModelSourceError{
+		Code:      "RUNTIME_NOT_ENABLED",
+		Message:   "The selected AI runtime is not enabled on this Computer.",
+		Retryable: false,
 	}
 }
 

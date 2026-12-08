@@ -141,6 +141,8 @@ type App struct {
 	browserPairingWatchMu           sync.Mutex
 	browserPairingWatchSeq          uint64
 	browserPairingWatchCancel       map[string]browserPairingWatchEntry
+	modelSourceSwitchMu             sync.Mutex
+	modelSourceSwitchLocks          map[string]*modelSourceSwitchLock
 	voiceMedia                      voicemedia.Plane
 	// voiceKeys resolves the Soniox and xAI keys at each use.
 	voiceKeys        *voicekey.Service
