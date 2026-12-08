@@ -682,6 +682,22 @@ func (q *Queries) DeletePendingAgentRuntimeLocalComputerEnrollments(ctx context.
 	return err
 }
 
+const doesAgentLocalRunMatchInbox = `-- name: DoesAgentLocalRunMatchInbox :one
+SELECT agent_local_run_matches_inbox($1::text, $2::text)::boolean
+`
+
+type DoesAgentLocalRunMatchInboxParams struct {
+	RunID   string `json:"run_id"`
+	InboxID string `json:"inbox_id"`
+}
+
+func (q *Queries) DoesAgentLocalRunMatchInbox(ctx context.Context, arg DoesAgentLocalRunMatchInboxParams) (bool, error) {
+	row := q.db.QueryRow(ctx, doesAgentLocalRunMatchInbox, arg.RunID, arg.InboxID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const expireRunNativeQuestions = `-- name: ExpireRunNativeQuestions :many
 UPDATE decisions SET status='expired',finished_at=clock_timestamp()
 WHERE request->'runtime'->>'execution_run_ref'=$1::text
@@ -708,6 +724,17 @@ func (q *Queries) ExpireRunNativeQuestions(ctx context.Context, runID string) ([
 		return nil, err
 	}
 	return items, nil
+}
+
+const getAgentContextActiveExternalTaint = `-- name: GetAgentContextActiveExternalTaint :one
+SELECT agent_context_active_external_taint($1::text)::jsonb AS external_taint
+`
+
+func (q *Queries) GetAgentContextActiveExternalTaint(ctx context.Context, contextKey string) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getAgentContextActiveExternalTaint, contextKey)
+	var external_taint []byte
+	err := row.Scan(&external_taint)
+	return external_taint, err
 }
 
 const getAgentExecutionContext = `-- name: GetAgentExecutionContext :one
@@ -1592,6 +1619,37 @@ func (q *Queries) GetMaterializableAgentRuntimeRegistrationByManagementID(ctx co
 		&i.AgentType,
 		&i.CreatedByActorID,
 		&i.DisplayName,
+	)
+	return i, err
+}
+
+const getMessageSteerSafety = `-- name: GetMessageSteerSafety :one
+SELECT message_kind, delivery_mode, external_trigger, external_non_owner
+FROM messages
+WHERE id = $1::text
+  AND tenant_id = $2::text
+`
+
+type GetMessageSteerSafetyParams struct {
+	MessageID string `json:"message_id"`
+	TenantID  string `json:"tenant_id"`
+}
+
+type GetMessageSteerSafetyRow struct {
+	MessageKind      string `json:"message_kind"`
+	DeliveryMode     string `json:"delivery_mode"`
+	ExternalTrigger  bool   `json:"external_trigger"`
+	ExternalNonOwner bool   `json:"external_non_owner"`
+}
+
+func (q *Queries) GetMessageSteerSafety(ctx context.Context, arg GetMessageSteerSafetyParams) (GetMessageSteerSafetyRow, error) {
+	row := q.db.QueryRow(ctx, getMessageSteerSafety, arg.MessageID, arg.TenantID)
+	var i GetMessageSteerSafetyRow
+	err := row.Scan(
+		&i.MessageKind,
+		&i.DeliveryMode,
+		&i.ExternalTrigger,
+		&i.ExternalNonOwner,
 	)
 	return i, err
 }
