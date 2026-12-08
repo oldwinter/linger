@@ -408,6 +408,59 @@ describe("Side Chat UI", () => {
     });
   });
 
+  it("renders archived side-chat menu outside overflow-x-auto and guards IME composition on rename", async () => {
+    const patchSpy = vi.fn(({ body }: { sideChatId: string; body: unknown }) =>
+      makeSideChat({
+        id: "room_sc_active",
+        title: (body as { title?: string }).title ?? "Active",
+      }),
+    );
+    const activeSc = makeRoom({
+      id: "room_sc_active",
+      name: "Active side chat",
+      side_chat_of_room_id: directRoomId,
+    });
+    renderStrip({
+      currentRoom: activeSc,
+      onPatch: patchSpy,
+      sideChats: [
+        makeSideChat({ id: "room_sc_active", title: "Active side chat" }),
+        makeSideChat({
+          id: "room_sc_archived",
+          title: "Old thread",
+          archived_at: "2026-12-06T02:00:00Z",
+        }),
+      ],
+    });
+
+    const toggle = await screen.findByTestId("side-chat-archived-toggle");
+    fireEvent.click(toggle);
+    const menu = await screen.findByTestId("side-chat-archived-menu");
+    expect(menu.closest(".overflow-x-auto")).toBeNull();
+
+    // Open inline rename and verify IME composition Enter does not submit.
+    fireEvent.click(screen.getByTestId("side-chat-rename-button"));
+    const input = screen.getByTestId("side-chat-rename-input");
+    fireEvent.change(input, { target: { value: "zhongwen" } });
+
+    const composingEnter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+      isComposing: true,
+    });
+    input.dispatchEvent(composingEnter);
+    expect(composingEnter.defaultPrevented).toBe(true);
+
+    const key229 = fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    expect(key229).toBe(false);
+    expect(patchSpy).not.toHaveBeenCalled();
+
+    // Escape during IME composition keeps the input open.
+    fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    expect(screen.getByTestId("side-chat-rename-input")).toBeVisible();
+  });
+
   it("has complete zh-CN translations for every sideChat message key", () => {
     for (const key of Object.keys(sideChatMessages)) {
       expect(

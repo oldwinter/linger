@@ -552,12 +552,23 @@ export function ComposerPrivacyShield({
     return null;
   }
 
-  const pendingCount = overview.pending_decisions.length;
-  const isOff = overview.policy.mode === "off";
+  const pendingDecisions = Array.isArray(overview.pending_decisions)
+    ? overview.pending_decisions
+    : [];
+  const glossary = Array.isArray(overview.glossary) ? overview.glossary : [];
+  const policy = overview.policy ?? { mode: "standard" };
+  const sessionAudit = overview.session_audit ?? {
+    entity_counts: {},
+    session_id: "",
+    total_masked: 0,
+    total_rehydrated: 0,
+  };
+  const pendingCount = pendingDecisions.length;
+  const isOff = policy.mode === "off";
   const maskedCount =
     draftPreview.totalMasked > 0
       ? draftPreview.totalMasked
-      : overview.session_audit.total_masked;
+      : (sessionAudit.total_masked ?? 0);
   const hasDanger = pendingCount > 0 || draftPreview.blockedCount > 0;
   const effectiveDraftOriginal = draftShowOriginal || draftHovered;
 
@@ -567,25 +578,33 @@ export function ComposerPrivacyShield({
     { id: "jury", label: t(m.shieldTabJury) },
   ];
 
-  const savings = overview.savings;
+  const rawSavings = overview.savings;
+  const savingsLocalCalls = rawSavings?.total_local_calls ?? 0;
+  const savingsCloudCalls = rawSavings?.total_cloud_calls ?? 0;
+  const savingsEscalatedCalls = rawSavings?.total_escalated_calls ?? 0;
+  const savingsMonthSavedUsd = rawSavings?.month_saved_usd ?? 0;
+  const savingsMonthCloudSpentUsd = rawSavings?.month_cloud_spent_usd ?? 0;
+  const savingsTotalSavedTokens = rawSavings?.total_saved_tokens ?? 0;
+  const savingsMonthKey = rawSavings?.monthKey ?? "";
+  const savingsPerTask = Array.isArray(rawSavings?.per_task)
+    ? rawSavings.per_task
+    : [];
   const hasTrackedUsage =
-    savings.total_local_calls +
-      savings.total_cloud_calls +
-      savings.total_escalated_calls >
-      0 ||
-    savings.month_saved_usd > 0 ||
-    savings.month_cloud_spent_usd > 0;
+    savingsLocalCalls + savingsCloudCalls + savingsEscalatedCalls > 0 ||
+    savingsMonthSavedUsd > 0 ||
+    savingsMonthCloudSpentUsd > 0;
+  const rawOffloadRatio = rawSavings?.local_offload_ratio_pct;
   const localPct = Math.min(
     100,
     Math.max(
       0,
-      Number.isFinite(savings.local_offload_ratio_pct)
-        ? Math.round(savings.local_offload_ratio_pct * 10) / 10
+      typeof rawOffloadRatio === "number" && Number.isFinite(rawOffloadRatio)
+        ? Math.round(rawOffloadRatio * 10) / 10
         : 0,
     ),
   );
-  const topWorkloads = [...savings.per_task]
-    .filter((row) => row.localCalls > 0 || row.cloudCalls > 0)
+  const topWorkloads = [...savingsPerTask]
+    .filter((row) => row && (row.localCalls > 0 || row.cloudCalls > 0))
     .sort((a, b) => b.savedUsd - a.savedUsd)
     .slice(0, 4);
   const runtimeAvail = overview.runtime_availability;
@@ -738,7 +757,7 @@ export function ComposerPrivacyShield({
 
               <PrivacyAirlockControls
                 compact
-                glossary={overview.glossary}
+                glossary={glossary}
                 isPurging={purgeSession.isPending}
                 isSubmittingDecision={submitDecision.isPending}
                 isUpdatingGlossary={updateGlossary.isPending}
@@ -757,9 +776,9 @@ export function ComposerPrivacyShield({
                 onUpdateGlossary={(entries: readonly GlossaryEntry[]) =>
                   updateGlossary.mutate(entries)
                 }
-                pendingDecisions={overview.pending_decisions}
-                policy={overview.policy}
-                sessionAudit={overview.session_audit}
+                pendingDecisions={pendingDecisions}
+                policy={policy}
+                sessionAudit={sessionAudit}
               />
             </div>
           ) : null}
@@ -780,20 +799,17 @@ export function ComposerPrivacyShield({
                     {t(m.savingsCompactSaved)}
                   </span>
                   <span className="font-mono text-[11px] tabular-nums">
-                    {savings.monthKey}
+                    {savingsMonthKey}
                   </span>
                 </div>
                 {hasTrackedUsage ? (
                   <>
                     <div className="flex flex-wrap items-baseline gap-2">
                       <span className="text-2xl font-bold tracking-tight text-app-ink tabular-nums">
-                        {formatUsdAmount(savings.month_saved_usd)}
+                        {formatUsdAmount(savingsMonthSavedUsd)}
                       </span>
                       <span className="rounded-full bg-(--app-status-success-surface) px-2 py-0.5 text-[11px] font-medium text-(--app-status-success-text) tabular-nums">
-                        {formatTokenVolume(
-                          savings.total_saved_tokens,
-                          tokenUnit,
-                        )}
+                        {formatTokenVolume(savingsTotalSavedTokens, tokenUnit)}
                       </span>
                     </div>
                     <div className="mt-1 flex items-center justify-between text-[11px] text-app-muted tabular-nums">
@@ -802,9 +818,7 @@ export function ComposerPrivacyShield({
                       </span>
                       <span>
                         {t(m.savingsCompactSpent, {
-                          amount: formatUsdAmount(
-                            savings.month_cloud_spent_usd,
-                          ),
+                          amount: formatUsdAmount(savingsMonthCloudSpentUsd),
                         })}
                       </span>
                     </div>
@@ -823,9 +837,9 @@ export function ComposerPrivacyShield({
                     </div>
                     <p className="mt-1.5 text-[11px] text-app-muted tabular-nums">
                       {t(m.savingsCompactCalls, {
-                        local: savings.total_local_calls,
-                        cloud: savings.total_cloud_calls,
-                        escalated: savings.total_escalated_calls,
+                        local: savingsLocalCalls,
+                        cloud: savingsCloudCalls,
+                        escalated: savingsEscalatedCalls,
                       })}
                     </p>
                   </>

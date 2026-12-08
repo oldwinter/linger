@@ -48,15 +48,19 @@ export function useProfileSources(client: TeamHubClient) {
   const connections = useQuery(externalConnectionsQueryOptions(client));
   const [view, setView] = useState<SourcesView | null>(null);
   const t = useT();
-  const catalog = apps.data?.apps ?? [];
+  const catalog = Array.isArray(apps.data?.apps) ? apps.data.apps : [];
+  const allConnections = Array.isArray(connections.data?.connections)
+    ? connections.data.connections
+    : [];
   const sources: ProfileSource[] = catalog
     .filter(
       (app) =>
+        Array.isArray(app?.capabilities) &&
         app.capabilities.includes("personal_wiki_import") &&
         profileSourcePolicy(app.key).selection !== "unsupported",
     )
     .flatMap((app): ProfileSource[] => {
-      const own = (connections.data?.connections ?? []).filter(
+      const own = allConnections.filter(
         (connection) => connection.provider === app.key,
       );
       const active = activeExternalConnections(own);

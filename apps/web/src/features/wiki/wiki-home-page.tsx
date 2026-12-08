@@ -147,9 +147,12 @@ export function useWikiCollectionPages(tenantId: string) {
   const documents = useWikiDocuments(tenantId);
   const display = useWikiDisplayState(tenantId);
   const allWikiPages = (
-    documents.data?.pages.flatMap((page) => page.items) ?? []
+    documents.data?.pages.flatMap((page) =>
+      Array.isArray(page?.items) ? page.items : [],
+    ) ?? []
   ).filter(
     (page) =>
+      Array.isArray(page?.from) &&
       page.from.some((source) => source.binding_kind === "wiki_page") &&
       !/\/index\.md$/i.test(wikiPagePath(page)),
   );

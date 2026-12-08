@@ -569,4 +569,60 @@ describe("LifeAlchemyPage (#05 light)", () => {
       expect(zh).not.toContain("$0.00");
     }
   });
+
+  it("renders without crashing when overview omits tickets, stats_json, highlights, or uses unknown enums", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/life-alchemy/overview",
+      () => ({
+        redacted: true,
+        sample_preview: false,
+        tickets: [
+          {
+            id: "t_malformed",
+            tenant_id: TENANT_ID,
+            month_key: "2026-12",
+            serial_no: "LX-01",
+            title: "Malformed stub",
+            subtitle: null,
+            stamp_kind: "future_stamp",
+            stats_json: null,
+            highlights: [
+              {
+                id: "h1",
+                source_date: "2026-12-01",
+                source_kind: "future_source",
+                text: "Survived null stats",
+              },
+            ],
+            flipped_note: null,
+            redacted: true,
+            redaction_count: 0,
+            is_sample: false,
+            generated_at: "2026-12-07T00:00:00Z",
+          },
+        ],
+        undercurrent: {
+          status: "surfaced",
+          evidence_days: 14,
+          required_days: 14,
+          experiment: {
+            id: "exp_1",
+            pattern_key: "weekly_rhythm_peak",
+            status: "suggested",
+            title: "Peak check",
+            hypothesis: "Test hypothesis",
+            evidence_summary: "Summary",
+            evidence_days: 14,
+            signal: null,
+          },
+        },
+      }),
+    );
+
+    renderLifeAlchemy(runtime);
+    expect(await screen.findByText("Malformed stub")).toBeVisible();
+    expect(screen.getByText("Survived null stats")).toBeVisible();
+  });
 });

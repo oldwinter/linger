@@ -328,8 +328,14 @@ export async function renderTicketStubPngBlob(
   const marginY = 48;
   const width = cardW + marginX * 2;
 
-  const shownHighlights = ticket.highlights.slice(0, 6);
-  const reflectionExtra = ticket.flipped_note.trim() ? 92 : 0;
+  const safeHighlights = Array.isArray(ticket.highlights)
+    ? ticket.highlights
+    : [];
+  const safeFlippedNote =
+    typeof ticket.flipped_note === "string" ? ticket.flipped_note : "";
+  const safeStats = ticket.stats_json;
+  const shownHighlights = safeHighlights.slice(0, 6);
+  const reflectionExtra = safeFlippedNote.trim() ? 92 : 0;
   const highlightH = Math.max(96, shownHighlights.length * 64);
   const cardH = 336 + highlightH + reflectionExtra + 66;
   const height = cardH + marginY * 2;
@@ -431,16 +437,19 @@ export async function renderTicketStubPngBlob(
 
   // 4-column monospace receipt counters.
   const stats = [
-    { label: labels.activeDays, value: String(ticket.stats_json.active_days) },
+    {
+      label: labels.activeDays,
+      value: String(safeStats?.active_days ?? 0),
+    },
     {
       label: labels.pocketNotes,
-      value: String(ticket.stats_json.pocket_notes),
+      value: String(safeStats?.pocket_notes ?? 0),
     },
-    { label: labels.meetings, value: String(ticket.stats_json.meetings) },
+    { label: labels.meetings, value: String(safeStats?.meetings ?? 0) },
     {
       label: labels.finished,
       value: String(
-        ticket.stats_json.tasks_resolved + ticket.stats_json.tracking_done,
+        (safeStats?.tasks_resolved ?? 0) + (safeStats?.tracking_done ?? 0),
       ),
     },
   ];
@@ -492,7 +501,7 @@ export async function renderTicketStubPngBlob(
   }
 
   // Optional back-of-stub reflection quote.
-  if (ticket.flipped_note.trim()) {
+  if (safeFlippedNote.trim()) {
     const noteY = marginY + cardH - 66 - 78;
     ctx.fillStyle = palette.pillBg;
     ctx.beginPath();

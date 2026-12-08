@@ -63,6 +63,7 @@ export const libraryMessages = defineMessages("library", {
   thisDay: "This day",
   whatChangedThisWeek: "What changed this week",
   pinnedLiveCards: "Pinned live cards",
+  monthlyReceipts: "Monthly receipts",
   recentlyOpened: "Recently opened",
   clearRecent: "Clear",
   noRecentlyOpenedDocuments: "No recently opened documents",

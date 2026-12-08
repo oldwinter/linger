@@ -101,11 +101,17 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
   const { client } = useTeamHubRuntime();
   const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
   const agentsQuery = useQuery(tenantAgentsQueryOptions(client, tenantId));
-  const currentActorId = identityQuery.data?.actors.find(
+  const actors = Array.isArray(identityQuery.data?.actors)
+    ? identityQuery.data.actors
+    : [];
+  const currentActorId = actors.find(
     (actor) => actor.tenant_id === tenantId,
   )?.id;
-  const exportableAgents = (agentsQuery.data?.items ?? []).filter(
-    (agent) => !currentActorId || agent.created_by.id === currentActorId,
+  const agentItems = Array.isArray(agentsQuery.data?.items)
+    ? agentsQuery.data.items
+    : [];
+  const exportableAgents = agentItems.filter(
+    (agent) => !currentActorId || agent.created_by?.id === currentActorId,
   );
 
   const [selectedAgentId, setSelectedAgentId] = useState("");

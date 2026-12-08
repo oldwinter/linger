@@ -536,13 +536,13 @@ function renderDocumentActions(
           onSelect: () => input.onRenameDocument(document),
         },
         {
-          disabled: !document.capabilities.export,
+          disabled: !document.capabilities?.export,
           icon: <Icon icon={Download01Icon} size={14} />,
           label: input.t(m.download),
           onSelect: () => input.onExportDocument(document),
         },
         {
-          disabled: !document.capabilities.duplicate,
+          disabled: !document.capabilities?.duplicate,
           icon: <Icon icon={Copy01Icon} size={14} />,
           label: input.t(m.duplicate),
           onSelect: () => input.onDuplicateDocument(document, item.parent_id),
@@ -554,7 +554,7 @@ function renderDocumentActions(
         },
         {
           danger: true,
-          disabled: !document.capabilities.delete,
+          disabled: !document.capabilities?.delete,
           icon: <Icon icon={Delete02Icon} size={14} />,
           voiceRisk: "never",
           label: input.t(commonMessages.delete),

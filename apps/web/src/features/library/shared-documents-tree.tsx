@@ -929,7 +929,7 @@ function renderSharedTreeLevel(input: {
                 onSelect: () => input.onCopyLink(document),
               },
               {
-                disabled: !document.capabilities.export,
+                disabled: !document.capabilities?.export,
                 icon: <Icon icon={Download01Icon} size={14} />,
                 label: input.t(m.download),
                 onSelect: () => input.onExport(document),
@@ -939,7 +939,7 @@ function renderSharedTreeLevel(input: {
                 label: input.t(m.move),
                 onSelect: () => input.onMoveBegin(item),
               },
-              ...(document.capabilities.delete
+              ...(document.capabilities?.delete
                 ? [
                     {
                       icon: <Icon icon={Delete02Icon} size={14} />,

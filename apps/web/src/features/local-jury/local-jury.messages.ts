@@ -89,6 +89,7 @@ export const localJuryMessages = defineMessages("localJury", {
   juryContextPlaceholder: "Constraints, deadline, trade-offs, or metrics…",
   juryModeLabel: "Jury mode",
   juryModeSingleLocal: "Single local · multi-persona",
+  juryModeMultiLocal: "Multi-local",
   juryModeHybrid: "Hybrid · 1 local + Airlock cloud",
   juryModeHybridAirlockOffWarn:
     "Privacy Airlock is currently off. Switch Airlock to Standard or Strict before sending sensitive context to a cloud juror.",

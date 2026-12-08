@@ -43,6 +43,8 @@ function guaranteeMessage(key: AgentPackageSandboxGuarantee) {
       return m.guaranteeZeroTools;
     case "zero_personal_data":
       return m.guaranteeZeroPersonalData;
+    default:
+      return null;
   }
 }
 
@@ -226,7 +228,10 @@ export function AgentPackageTrialModal({
       setManifest(response.manifest_summary);
       setMaxTurns(response.max_turns || MAX_AGENT_PACKAGE_PREVIEW_TURNS);
       setTurnsUsed(response.turn_index);
-      if (response.sandbox_guarantees.length > 0) {
+      if (
+        Array.isArray(response.sandbox_guarantees) &&
+        response.sandbox_guarantees.length > 0
+      ) {
         setGuarantees(response.sandbox_guarantees);
       }
       setMessages([
@@ -380,7 +385,10 @@ export function AgentPackageTrialModal({
                 key={guarantee}
               >
                 <Icon icon={Shield01Icon} size={11} />
-                {t(guaranteeMessage(guarantee))}
+                {(() => {
+                  const msg = guaranteeMessage(guarantee);
+                  return msg ? t(msg) : String(guarantee);
+                })()}
               </span>
             ))}
           </div>
