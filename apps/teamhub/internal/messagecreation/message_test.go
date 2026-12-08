@@ -235,11 +235,13 @@ func TestPersistRejectsMisplacedOrigins(t *testing.T) {
 	author := store.Actor{ID: "actor-1", TenantID: "tenant-1", Kind: "human"}
 	routine := &FiredRoutine{ID: "reminder-1", Instruction: "Send the brief."}
 	for name, draft := range map[string]Draft{
-		"routine on conversation":     {Kind: "conversation", FiredRoutine: routine},
-		"routine without instruction": {Kind: "agent_runtime", FiredRoutine: &FiredRoutine{ID: "reminder-1"}},
-		"routine without id":          {Kind: "agent_runtime", FiredRoutine: &FiredRoutine{Instruction: "Send the brief."}},
-		"card kind without title":     {CardKind: "profile"},
-		"unknown card kind":           {CardKind: "report", CardTitle: "Report"},
+		"routine on conversation":         {Kind: "conversation", FiredRoutine: routine},
+		"routine without instruction":     {Kind: "agent_runtime", FiredRoutine: &FiredRoutine{ID: "reminder-1"}},
+		"routine without id":              {Kind: "agent_runtime", FiredRoutine: &FiredRoutine{Instruction: "Send the brief."}},
+		"card kind without title":         {CardKind: "profile"},
+		"unknown card kind":               {CardKind: "report", CardTitle: "Report"},
+		"external non-owner without flag": {Kind: "agent_runtime", ExternalNonOwner: true},
+		"external non-owner with steer":   {Kind: "agent_runtime", ExternalTrigger: true, ExternalNonOwner: true, DeliveryMode: "steer"},
 	} {
 		draft.TenantID, draft.RoomID, draft.Author = "tenant-1", "room-1", author
 		// Validation runs before any query, so no database is needed.
