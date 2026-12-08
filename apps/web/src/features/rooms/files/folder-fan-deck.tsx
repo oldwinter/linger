@@ -491,7 +491,7 @@ export function FolderFanDeck({
                       (_, idx) => (
                         <div
                           aria-label={idx === 0 ? t(m.loadingFiles) : undefined}
-                          className="folder-deck-card folder-deck-card-skeleton animate-pulse"
+                          className="folder-deck-card folder-deck-card-skeleton animate-pulse motion-reduce:animate-none"
                           key={`skeleton-${idx}`}
                           role={idx === 0 ? "status" : undefined}
                         >
