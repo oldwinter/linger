@@ -4,11 +4,55 @@ import { useEffect, useState } from "react";
 // its tray shows.
 export type DesktopUpdateScope = "web" | "backend" | "shell";
 
+export type DesktopUpdateActionKind =
+  | "reload-page"
+  | "restart-services"
+  | "restart-app"
+  | "download-shell";
+
 export interface DesktopUpdateProgress {
   readonly bytesDownloaded: number;
   readonly bytesTotal: number;
   readonly bytesPerSecond?: number;
   readonly changedModules?: readonly string[];
+}
+
+export interface DesktopChangelogHighlight {
+  readonly icon?: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly image?: string;
+}
+
+export interface DesktopChangelogLocaleBlock {
+  readonly headline: string;
+  readonly highlights: readonly DesktopChangelogHighlight[];
+  readonly fixes: readonly string[];
+}
+
+export interface DesktopChangelogEntry {
+  readonly version: string;
+  readonly publishedAt: string;
+  readonly zh: DesktopChangelogLocaleBlock;
+  readonly en: DesktopChangelogLocaleBlock;
+}
+
+export interface DesktopChangelogFeed {
+  readonly schema: 1;
+  readonly generatedAt: string;
+  readonly releases: readonly DesktopChangelogEntry[];
+}
+
+export interface DesktopVersionInfo {
+  readonly shellVersion?: string;
+  readonly appVersion?: string;
+  readonly channel?: "stable" | "beta" | "canary";
+  readonly lastSeenChangelogVersion?: string;
+  readonly rollbackNotice?: {
+    readonly fromVersion: string;
+    readonly toVersion: string;
+    readonly reason: string;
+  };
 }
 
 export type DesktopUpdateState =
@@ -23,13 +67,14 @@ export type DesktopUpdateState =
         | "available";
       readonly version: string;
       readonly scope?: DesktopUpdateScope;
+      readonly action?: DesktopUpdateActionKind;
       readonly progress?: DesktopUpdateProgress;
     }
   | { readonly kind: "failed"; readonly error: string };
 
-interface DesktopUpdateApi {
+export interface DesktopUpdateApi {
   getState(): Promise<DesktopUpdateState>;
-  getInfo?(): Promise<{ readonly appVersion?: string }>;
+  getInfo?(): Promise<DesktopVersionInfo>;
   onState(callback: (state: DesktopUpdateState) => void): () => void;
   install(): Promise<void>;
   installNow?(): Promise<void>;
@@ -37,12 +82,18 @@ interface DesktopUpdateApi {
   cancelDownload?(): Promise<void>;
   openDownloadPage?(): Promise<void>;
   check(): Promise<void>;
+  reloadPage?(): Promise<void>;
+  dismissRollbackNotice?(): Promise<void>;
+  getChangelog?(): Promise<DesktopChangelogFeed | null>;
+  markChangelogSeen?(version: string): Promise<DesktopVersionInfo>;
 }
 
-interface DesktopShellApi {
+export interface DesktopShellUpdateHost {
   readonly version?: string;
   readonly update?: DesktopUpdateApi;
 }
+
+type DesktopShellApi = DesktopShellUpdateHost;
 
 export interface DesktopUpdate {
   // The running desktop app's version.

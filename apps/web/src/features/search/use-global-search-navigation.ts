@@ -15,6 +15,7 @@ import {
   type GlobalSearchTab,
   type SearchResult,
 } from "./global-search-model";
+import { isImeComposition } from "@/lib/ime";
 
 /**
  * The active row, the Enter target, and the field's keys that move it. One
@@ -78,7 +79,7 @@ export function useActiveRow({
   }
 
   function onInputKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (isImeComposition(event)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       onClose();

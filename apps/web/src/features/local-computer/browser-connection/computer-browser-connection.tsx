@@ -47,23 +47,7 @@ export function ComputerBrowserConnection({
     status.error instanceof TeamHubError &&
     (status.error.code === "BROWSER_CONNECTION_UNSUPPORTED" ||
       status.error.code === "BROWSER_PAIRING_UNSUPPORTED");
-  // A Personal Cloud Computer or outdated daemon has no supported Chrome bridge,
-  // so the hero chip waits for a confirmed supported response instead of flashing
-  // and vanishing when clicked.
-  if (state === "unsupported") return null;
-  if (variant === "chip" && online && !status.isSuccess) return null;
-  const canConnectFromRow = online && !status.isPending && !unsupportedError;
   const connected = state === "connected";
-  const copy = status.data
-    ? browserConnectionStateCopy(status.data.state, t)
-    : null;
-  const explanation = !online
-    ? t(computersMessages.browserUnavailableOffline)
-    : status.data
-      ? browserExplanation(status.data.state, t)
-      : status.isError
-        ? browserConnectionErrorMessage(status.error, t)
-        : t(computersMessages.checkingBrowserStatus);
   const dialog = open ? (
     <Suspense fallback={null}>
       <BrowserConnectionDialog
@@ -74,66 +58,95 @@ export function ComputerBrowserConnection({
     </Suspense>
   ) : null;
 
-  if (variant === "chip")
+  if (variant === "chip") {
+    // A Personal Cloud Computer or outdated daemon has no supported Chrome
+    // bridge, so the hero chip stays hidden for unsupported states and waits
+    // for the first status response rather than appearing and then vanishing.
+    // After other errors or while the dialog is open, keep rendering so a
+    // refetch cannot unmount the dialog and trigger a mount/refetch loop.
+    const hideChip =
+      state === "unsupported" ||
+      unsupportedError ||
+      (online && status.isPending && !open && status.errorUpdateCount === 0);
+    if (hideChip && !dialog) return null;
     return (
       <>
-        <ProgressChip
-          hint={
-            connected
-              ? t(computersMessages.agentsCanUseChrome)
-              : t(computersMessages.chromeOptional)
-          }
-          label={connected ? "Chrome" : t(computersMessages.connectChrome)}
-          leading={<ChromeBrandIcon active={online} size={14} />}
-          onClick={!online ? undefined : () => setOpen(true)}
-          state={connected ? "done" : "optional"}
-        />
+        {hideChip ? null : (
+          <ProgressChip
+            hint={
+              connected
+                ? t(computersMessages.agentsCanUseChrome)
+                : t(computersMessages.chromeOptional)
+            }
+            label={connected ? "Chrome" : t(computersMessages.connectChrome)}
+            leading={<ChromeBrandIcon active={online} size={14} />}
+            onClick={!online ? undefined : () => setOpen(true)}
+            state={connected ? "done" : "optional"}
+          />
+        )}
         {dialog}
       </>
     );
+  }
+
+  const hideRow = state === "unsupported";
+  if (hideRow && !dialog) return null;
+  const canConnectFromRow = online && !status.isPending && !unsupportedError;
+  const copy = status.data
+    ? browserConnectionStateCopy(status.data.state, t)
+    : null;
+  const explanation = !online
+    ? t(computersMessages.browserUnavailableOffline)
+    : status.data
+      ? browserExplanation(status.data.state, t)
+      : status.isError
+        ? browserConnectionErrorMessage(status.error, t)
+        : t(computersMessages.checkingBrowserStatus);
 
   return (
     <>
-      <ComputerRow
-        action={
-          canConnectFromRow ? (
-            <Button
-              onClick={() => setOpen(true)}
-              size="compact"
-              tone={connected ? "ghost" : "secondary"}
-            >
-              {connected
-                ? t(computersMessages.manage)
-                : t(computersMessages.connect)}
-            </Button>
-          ) : null
-        }
-        dimmed={!online}
-        mark={
-          <RowMark tone="card">
-            <ChromeBrandIcon active={online} size={16} />
-          </RowMark>
-        }
-        subtitle={explanation}
-        title={
-          <span className="flex items-center gap-2">
-            Chrome
-            {online && copy ? (
-              <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                {/* Not connecting is a valid choice, so it never reads as a problem. */}
-                <StatusDot
-                  tone={
-                    status.data?.state === "not_connected"
-                      ? "neutral"
-                      : copy.tone
-                  }
-                />
-                {copy.short}
-              </span>
-            ) : null}
-          </span>
-        }
-      />
+      {hideRow ? null : (
+        <ComputerRow
+          action={
+            canConnectFromRow ? (
+              <Button
+                onClick={() => setOpen(true)}
+                size="compact"
+                tone={connected ? "ghost" : "secondary"}
+              >
+                {connected
+                  ? t(computersMessages.manage)
+                  : t(computersMessages.connect)}
+              </Button>
+            ) : null
+          }
+          dimmed={!online}
+          mark={
+            <RowMark tone="card">
+              <ChromeBrandIcon active={online} size={16} />
+            </RowMark>
+          }
+          subtitle={explanation}
+          title={
+            <span className="flex items-center gap-2">
+              Chrome
+              {online && copy ? (
+                <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  {/* Not connecting is a valid choice, so it never reads as a problem. */}
+                  <StatusDot
+                    tone={
+                      status.data?.state === "not_connected"
+                        ? "neutral"
+                        : copy.tone
+                    }
+                  />
+                  {copy.short}
+                </span>
+              ) : null}
+            </span>
+          }
+        />
+      )}
       {dialog}
     </>
   );

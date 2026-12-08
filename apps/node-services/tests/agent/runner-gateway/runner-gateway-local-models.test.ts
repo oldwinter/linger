@@ -245,6 +245,7 @@ describe("Runner Gateway local models", () => {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     ],
     [
@@ -287,6 +288,7 @@ describe("Runner Gateway local models", () => {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     ],
     [
@@ -328,6 +330,7 @@ describe("Runner Gateway local models", () => {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     ],
     [
@@ -369,6 +372,7 @@ describe("Runner Gateway local models", () => {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     ],
     [
@@ -409,6 +413,7 @@ describe("Runner Gateway local models", () => {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     ],
     [
@@ -449,6 +454,7 @@ describe("Runner Gateway local models", () => {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     ],
     [
@@ -489,6 +495,7 @@ describe("Runner Gateway local models", () => {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     ],
     [
@@ -528,6 +535,7 @@ describe("Runner Gateway local models", () => {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     ],
     [
@@ -566,6 +574,7 @@ describe("Runner Gateway local models", () => {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     ],
     [
@@ -604,6 +613,7 @@ describe("Runner Gateway local models", () => {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     ],
     [
@@ -641,6 +651,7 @@ describe("Runner Gateway local models", () => {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     ],
     [
@@ -678,6 +689,7 @@ describe("Runner Gateway local models", () => {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     ],
     [
@@ -714,6 +726,7 @@ describe("Runner Gateway local models", () => {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     ],
     [
@@ -750,6 +763,7 @@ describe("Runner Gateway local models", () => {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     ],
     ["0.51.0", undefined],

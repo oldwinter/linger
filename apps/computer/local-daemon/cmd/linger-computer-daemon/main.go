@@ -1863,14 +1863,15 @@ func shapeDiscoveredResultWithEnv(
 	snapshot *wire.LocalModelsSnapshot,
 ) provider.DiscoveryResult {
 	source := localmodels.ReadOverlay(localModelsStateDir)
+	byokCreds, _ := localmodels.LoadByokCredentials(localModelsStateDir)
 	managedProbe := localmodels.GatewayRuntime(effectiveEnvironment, localModelsStateDir, "pi")
 	var diagnostics []provider.RuntimeDiagnostic
 	if source != nil && source.Mode == "byok" {
-		diagnostics = byokRuntimeCatalogs(result.Diagnostics, source)
+		diagnostics = byokRuntimeCatalogs(result.Diagnostics, source, byokCreds)
 		diagnostics = piCatalog.MergeWithContext(diagnostics, source, snapshot, localModelsStateDir, baseEnvironment, managedProbe)
 	} else {
 		diagnostics = piCatalog.MergeWithContext(result.Diagnostics, source, snapshot, localModelsStateDir, baseEnvironment, managedProbe)
-		diagnostics = byokRuntimeCatalogs(diagnostics, source)
+		diagnostics = byokRuntimeCatalogs(diagnostics, source, byokCreds)
 	}
 	return provider.DiscoveryResult{
 		Diagnostics:   diagnostics,
@@ -1932,12 +1933,15 @@ func reconcilePiProviderAfterUnload(providerCatalog *lingercontext.ProviderCatal
 }
 
 // byokRuntimeCatalogs shapes Pi's BYOK catalog entries across every source mode
-// (display label and default reasoning effort disabled until explicitly chosen)
-// so coexisting BYOK entries in local or subscription modes never inherit an
-// unsupported reasoning level. In BYOK mode it also marks the active BYOK model
-// default and preserves loaded local models alongside it. External subscription
-// Runtimes (Codex, Claude, Antigravity) are never modified.
-func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *localmodels.OverlayState) []provider.RuntimeDiagnostic {
+// (display label, default reasoning effort disabled until explicitly chosen,
+// and effective manual or probed concurrency) so coexisting BYOK entries in
+// local or subscription modes never inherit an unsupported reasoning level and
+// carry their configured or probed concurrency. In BYOK mode it also marks the
+// active BYOK model default and preserves loaded local models alongside it.
+// External subscription Runtimes (Codex, Claude, Antigravity) are never
+// modified.
+func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *localmodels.OverlayState, byokCreds *localmodels.ByokCredentials) []provider.RuntimeDiagnostic {
+	byokConcurrency := min(int(byokCreds.EffectiveConcurrency()), provider.MaxRuntimeModelConcurrency)
 	shaped := append([]provider.RuntimeDiagnostic(nil), diagnostics...)
 	changed := false
 	for index, diagnostic := range shaped {
@@ -1949,6 +1953,7 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 				byokModel := diagnostic.Models[i]
 				byokModel.Label, byokModel.IsDefault = source.ModelLabel, true
 				byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort = byokReasoningEfforts(byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort)
+				byokModel.Concurrency = byokConcurrency
 				models := make([]provider.RuntimeModel, 0, len(diagnostic.Models))
 				models = append(models, byokModel)
 				for idx, model := range diagnostic.Models {
@@ -1972,12 +1977,16 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 				models = append([]provider.RuntimeModel(nil), diagnostic.Models...)
 			}
 			updated := model
+			if source != nil && source.Mode != "byok" {
+				updated.IsDefault = false
+			}
 			if source != nil && source.RuntimeModel == model.ID && source.ModelLabel != "" {
 				updated.Label = source.ModelLabel
 			} else if suffix, ok := strings.CutPrefix(model.ID, "localmodels-byok/"); ok && suffix != "" {
 				updated.Label = suffix
 			}
 			updated.AllowedReasoningEffort, updated.DefaultReasoningEffort = byokReasoningEfforts(updated.AllowedReasoningEffort, updated.DefaultReasoningEffort)
+			updated.Concurrency = byokConcurrency
 			models[idx] = updated
 		}
 		if models != nil {
