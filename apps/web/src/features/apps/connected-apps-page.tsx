@@ -31,6 +31,7 @@ import {
   shownWebSearchBackends,
   webSearchBackendsQueryOptions,
 } from "@/features/web-search/web-search-backends";
+import { webSearchBackendDescription } from "@/features/web-search/web-search-backend-text";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -38,6 +39,7 @@ import { useT } from "@/i18n/use-translation";
 import { AppLogo } from "./app-logo";
 import {
   ANOTHER_ME_ONLY_APPS,
+  appDescription,
   appSummary,
   groupCatalogApps,
   WEB_SEARCH_FILTER,
@@ -77,12 +79,18 @@ const LazyWebhooksManagementSection = lazy(() =>
   })),
 );
 
-function matchesWebhooksShortcutQuery(normalizedQuery: string): boolean {
+function matchesWebhooksShortcutQuery(
+  normalizedQuery: string,
+  t: Translate,
+): boolean {
   if (!normalizedQuery) return false;
   return (
     "webhooks".includes(normalizedQuery) ||
     "inbound webhook".includes(normalizedQuery) ||
-    normalizedQuery.includes("webhook")
+    normalizedQuery.includes("webhook") ||
+    t(m.webhooksShortcutTitle).toLowerCase().includes(normalizedQuery) ||
+    t(m.webhooksShortcutSummary).toLowerCase().includes(normalizedQuery) ||
+    t(m.filterWebhooks).toLowerCase().includes(normalizedQuery)
   );
 }
 
@@ -99,6 +107,7 @@ function matchesConnectorQuery(
   return (
     app.display_name.toLowerCase().includes(normalizedQuery) ||
     appSummary(app, t).toLowerCase().includes(normalizedQuery) ||
+    appDescription(app, t).toLowerCase().includes(normalizedQuery) ||
     app.description.toLowerCase().includes(normalizedQuery)
   );
 }
@@ -200,6 +209,9 @@ export function ConnectedAppsPage() {
     ? baseSearchBackends.filter(
         (backend) =>
           backend.name.toLowerCase().includes(normalizedQuery) ||
+          webSearchBackendDescription(backend, t)
+            .toLowerCase()
+            .includes(normalizedQuery) ||
           backend.description.toLowerCase().includes(normalizedQuery),
       )
     : baseSearchBackends;
@@ -226,7 +238,7 @@ export function ConnectedAppsPage() {
     !webhooksFilter &&
     effectiveFilter === "all" &&
     hasSearch &&
-    matchesWebhooksShortcutQuery(normalizedQuery);
+    matchesWebhooksShortcutQuery(normalizedQuery, t);
   const emptySearchTab =
     searchFilter &&
     hasSearch &&
@@ -368,6 +380,12 @@ export function ConnectedAppsPage() {
                   className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-app-placeholder"
                   onChange={(event) => setSearchQuery(event.target.value)}
                   onKeyDown={(event) => {
+                    if (
+                      event.nativeEvent.isComposing ||
+                      event.keyCode === 229
+                    ) {
+                      return;
+                    }
                     if (event.key === "Escape" && searchQuery) {
                       event.preventDefault();
                       setSearchQuery("");
@@ -390,7 +408,7 @@ export function ConnectedAppsPage() {
                 ) : null}
               </label>
             </div>
-            <div className="mb-5 flex items-start gap-3">
+            <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
               <div
                 aria-label={t(m.connectorCategories)}
                 className="flex min-w-0 flex-1 flex-wrap items-center gap-2"
@@ -522,7 +540,7 @@ export function ConnectedAppsPage() {
                     <h2 className="text-sm font-medium text-foreground">
                       {t(m.webhooksShortcutTitle)}
                     </h2>
-                    <p className="truncate text-xs text-muted-foreground">
+                    <p className="line-clamp-2 text-xs text-muted-foreground">
                       {t(m.webhooksShortcutSummary)}
                     </p>
                   </div>

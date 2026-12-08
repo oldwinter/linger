@@ -5,7 +5,7 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
   pageSubtitle:
     "Listen to offline commute briefings and Bot FM tracks powered by your computer's local speech engine.",
   localPrivacyBadge: "100% Local Audio — Zero Cloud Upload",
-  localPrivacyDetail: "Loopback only ({host})",
+  localPrivacyDetail: "Processed on this device",
   tabBriefing: "Commute Briefing",
   tabBotFm: "Bot FM",
   tabMeetingCoach: "Meeting Coach",
@@ -37,6 +37,11 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
   scheduleMorningRoutine: "Schedule daily 07:30 morning briefing",
   morningRoutineScheduled: "Daily 07:30 briefing scheduled",
   schedulingMorningRoutine: "Scheduling…",
+  morningRoutineName: "Morning Commute Briefing",
+  morningRoutineInstruction:
+    "Pre-generate today's morning commute briefing from unread Room activity, calendar events, meeting follow-ups, Pocket Notes, and Look Around highlights so it is ready before commute.",
+  anotherMeUnavailableError:
+    "Another Me Room is unavailable in this workspace.",
   playButton: "Play",
   pauseButton: "Pause",
   previousChapterButton: "Previous chapter",
@@ -70,8 +75,6 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
   coachHeading: "Live Meeting Coach",
   coachSubtitle:
     "Private earbud hints extracted on this device from local speech recognition.",
-  coachPrivacyDescription:
-    "Confidential meeting audio and transcripts stay strictly on loopback ({host}).",
   coachModeActive: "Active",
   coachModeQuiet: "Quiet",
   coachToggleToQuiet: "Switch to Quiet mode",

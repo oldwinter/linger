@@ -110,6 +110,15 @@ describe("zh-CN i18n polish regressions", () => {
       expect(
         screen.getByText(zhCN.connectors.returnToCheckConnection),
       ).toBeVisible();
+      expect(closeSpy).not.toHaveBeenCalled();
+      expect(
+        screen.getByRole("button", { name: zhCN.common.retry }),
+      ).toBeVisible();
+      const closeButton = screen.getByRole("button", {
+        name: zhCN.connectors.closeWindow,
+      });
+      expect(closeButton).toBeVisible();
+      closeButton.click();
       expect(closeSpy).toHaveBeenCalledTimes(1);
     } finally {
       unmount();

@@ -66,6 +66,13 @@ interface SectionNotice {
   readonly text: string;
 }
 
+interface PendingRuleRemoval {
+  readonly endpoint: WebhookEndpoint;
+  readonly isLastRule: boolean;
+  readonly ruleIndex: number;
+  readonly ruleSummary: string;
+}
+
 const EMPTY_WEBHOOK_ENDPOINTS: readonly WebhookEndpoint[] = [];
 
 export function WebhooksManagementSection({
@@ -159,6 +166,10 @@ export function WebhooksManagementSection({
   const [deletingEndpoint, setDeletingEndpoint] =
     useState<WebhookEndpoint | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [removingRule, setRemovingRule] = useState<PendingRuleRemoval | null>(
+    null,
+  );
+  const [removeRuleError, setRemoveRuleError] = useState<string | null>(null);
   const [expandedDeliveriesId, setExpandedDeliveriesId] = useState<
     string | null
   >(null);
@@ -260,6 +271,8 @@ export function WebhooksManagementSection({
         error instanceof Error ? error.message : t(m.actionFailed);
       if (editingEndpoint) {
         setFormError(message);
+      } else if (removingRule) {
+        setRemoveRuleError(message);
       } else {
         setNotice({ text: message, tone: "danger" });
       }
@@ -268,6 +281,8 @@ export function WebhooksManagementSection({
       replaceCachedEndpoint(endpoint);
       setEditingEndpoint(null);
       setFormError(null);
+      setRemovingRule(null);
+      setRemoveRuleError(null);
       setNotice({ text: noticeText, tone: "success" });
     },
   });
@@ -793,36 +808,21 @@ export function WebhooksManagementSection({
                         <span>{formatWhereRuleSummary(rule)}</span>
                         <button
                           aria-label={t(m.removeRule, { path: rule.path })}
-                          className="inline-flex size-9 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-7"
+                          className="inline-flex size-9 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-7"
                           data-voice-risk="never"
                           disabled={togglingThis}
                           onClick={() => {
-                            const nextRules = whereRules.filter(
-                              (_, idx) => idx !== ruleIdx,
-                            );
-                            updateMutation.mutate({
-                              body: {
-                                filters: {
-                                  ...(nextRules.length > 0
-                                    ? { where: nextRules }
-                                    : {}),
-                                  ...(pickFields.length > 0
-                                    ? { pick: pickFields }
-                                    : {}),
-                                  ...(subjectFrom
-                                    ? {
-                                        subject_from: subjectFrom,
-                                      }
-                                    : {}),
-                                },
-                              },
-                              hookId: endpoint.id,
-                              noticeText: t(m.ruleRemovedNotice),
+                            setRemoveRuleError(null);
+                            setRemovingRule({
+                              endpoint,
+                              isLastRule: whereRules.length === 1,
+                              ruleIndex: ruleIdx,
+                              ruleSummary: formatWhereRuleSummary(rule),
                             });
                           }}
                           type="button"
                         >
-                          <Icon icon={Cancel01Icon} size={10} />
+                          <Icon icon={Cancel01Icon} size={12} />
                         </button>
                       </span>
                     ))}
@@ -982,6 +982,55 @@ export function WebhooksManagementSection({
           onConfirm={() => deleteMutation.mutate(deletingEndpoint.id)}
           pending={deleteMutation.isPending}
           title={t(m.deleteConfirmTitle)}
+        />
+      ) : null}
+
+      {removingRule ? (
+        <ConfirmDialog
+          confirmLabel={t(m.removeRuleConfirmAction)}
+          confirmTone="danger"
+          description={
+            removingRule.isLastRule
+              ? t(m.removeLastRuleConfirmDescription, {
+                  name: removingRule.endpoint.name,
+                  rule: removingRule.ruleSummary,
+                })
+              : t(m.removeRuleConfirmDescription, {
+                  name: removingRule.endpoint.name,
+                  rule: removingRule.ruleSummary,
+                })
+          }
+          error={removeRuleError}
+          onCancel={() => {
+            if (updateMutation.isPending) return;
+            setRemovingRule(null);
+            setRemoveRuleError(null);
+          }}
+          onConfirm={() => {
+            const currentRules = removingRule.endpoint.filters.where ?? [];
+            const currentPick = removingRule.endpoint.filters.pick ?? [];
+            const nextRules = currentRules.filter(
+              (_, idx) => idx !== removingRule.ruleIndex,
+            );
+            updateMutation.mutate({
+              body: {
+                filters: {
+                  ...(nextRules.length > 0 ? { where: nextRules } : {}),
+                  ...(currentPick.length > 0 ? { pick: currentPick } : {}),
+                  ...(removingRule.endpoint.filters.subject_from
+                    ? {
+                        subject_from:
+                          removingRule.endpoint.filters.subject_from,
+                      }
+                    : {}),
+                },
+              },
+              hookId: removingRule.endpoint.id,
+              noticeText: t(m.ruleRemovedNotice),
+            });
+          }}
+          pending={updateMutation.isPending}
+          title={t(m.removeRuleConfirmTitle)}
         />
       ) : null}
     </section>

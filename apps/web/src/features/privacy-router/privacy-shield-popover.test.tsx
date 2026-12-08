@@ -345,4 +345,121 @@ describe("PrivacyShieldPopover", () => {
       { term: "tianshuxiangmu", category: "COMPANY", whole_word: true },
     ]);
   });
+
+  it("requires confirmation before downgrading policy mode and tags unsafe modes with voice-risk", async () => {
+    const onPolicyModeChange = vi.fn();
+
+    render(
+      <PrivacyShieldPopover
+        glossary={sampleGlossary()}
+        onPolicyModeChange={onPolicyModeChange}
+        onPurgeSession={vi.fn()}
+        onUpdateGlossary={vi.fn()}
+        pendingDecisions={[]}
+        policy={samplePolicy()}
+        sessionAudit={sampleAudit()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Privacy Shield/i }));
+
+    const policySelect = screen.getByRole("combobox", {
+      name: "Select privacy airlock policy mode",
+    });
+    fireEvent.click(policySelect);
+
+    const standardOption = await waitFor(() =>
+      screen.getByRole("option", { name: /Standard/i }),
+    );
+    const strictOption = screen.getByRole("option", { name: /Strict/i });
+    const permissiveOption = screen.getByRole("option", {
+      name: /Permissive/i,
+    });
+    const offOption = screen.getByRole("option", { name: /Off/i });
+
+    expect(standardOption).not.toHaveAttribute("data-voice-risk");
+    expect(strictOption).not.toHaveAttribute("data-voice-risk");
+    expect(permissiveOption).toHaveAttribute("data-voice-risk", "confirm");
+    expect(offOption).toHaveAttribute("data-voice-risk", "never");
+
+    // Selecting Off opens a confirmation dialog before calling onPolicyModeChange.
+    fireEvent.click(offOption);
+    expect(onPolicyModeChange).not.toHaveBeenCalled();
+
+    const offDialog = screen.getByRole("dialog", {
+      name: "Turn off Privacy Airlock?",
+    });
+    expect(offDialog).toHaveTextContent(/no longer be redacted or blocked/i);
+    expect(
+      within(offDialog).getByRole("button", { name: "Turn off airlock" }),
+    ).toHaveAttribute("data-voice-risk", "never");
+
+    // Canceling preserves the existing policy mode.
+    fireEvent.click(within(offDialog).getByRole("button", { name: "Cancel" }));
+    expect(onPolicyModeChange).not.toHaveBeenCalled();
+
+    // Selecting Permissive requires confirmation too, and confirming commits.
+    fireEvent.click(policySelect);
+    fireEvent.click(
+      await waitFor(() => screen.getByRole("option", { name: /Permissive/i })),
+    );
+    expect(onPolicyModeChange).not.toHaveBeenCalled();
+    const permissiveDialog = screen.getByRole("dialog", {
+      name: "Switch to Permissive mode?",
+    });
+    expect(permissiveDialog).toHaveTextContent(/no longer be blocked/i);
+    const confirmPermissive = within(permissiveDialog).getByRole("button", {
+      name: "Switch to permissive",
+    });
+    expect(confirmPermissive).toHaveAttribute("data-voice-risk", "confirm");
+    fireEvent.click(confirmPermissive);
+    expect(onPolicyModeChange).toHaveBeenCalledWith("permissive");
+  });
+
+  it("provides a 24px glossary remove target and inline undo feedback to restore a removed term", () => {
+    const onUpdateGlossary = vi.fn();
+
+    const { rerender } = render(
+      <PrivacyShieldPopover
+        glossary={sampleGlossary()}
+        onPolicyModeChange={vi.fn()}
+        onPurgeSession={vi.fn()}
+        onUpdateGlossary={onUpdateGlossary}
+        pendingDecisions={[]}
+        policy={samplePolicy()}
+        sessionAudit={sampleAudit()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Privacy Shield/i }));
+
+    const removeButton = screen.getByRole("button", {
+      name: "Remove glossary term Project Nightingale",
+    });
+    expect(removeButton).toHaveClass("size-6");
+
+    fireEvent.click(removeButton);
+    expect(onUpdateGlossary).toHaveBeenLastCalledWith([]);
+
+    rerender(
+      <PrivacyShieldPopover
+        glossary={[]}
+        onPolicyModeChange={vi.fn()}
+        onPurgeSession={vi.fn()}
+        onUpdateGlossary={onUpdateGlossary}
+        pendingDecisions={[]}
+        policy={samplePolicy()}
+        sessionAudit={sampleAudit()}
+      />,
+    );
+
+    const undoNotice = screen.getByRole("status");
+    expect(undoNotice).toHaveTextContent(
+      'Removed "Project Nightingale" from protected glossary.',
+    );
+    fireEvent.click(within(undoNotice).getByRole("button", { name: "Undo" }));
+    expect(onUpdateGlossary).toHaveBeenLastCalledWith([
+      { term: "Project Nightingale", category: "COMPANY", whole_word: true },
+    ]);
+  });
 });

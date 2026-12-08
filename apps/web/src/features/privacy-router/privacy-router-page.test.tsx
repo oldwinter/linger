@@ -314,4 +314,69 @@ describe("PrivacyRouterPage and client", () => {
       await screen.findByText("Vault purge rejected by daemon"),
     ).toBeVisible();
   });
+
+  it("replaces the duplicate header popover with a clickable status badge that switches to the Airlock tab", async () => {
+    const overview = makeOverview();
+    const client: PrivacyRouterClient = {
+      getOverview: vi.fn().mockResolvedValue(overview),
+      updatePrivacyPolicy: vi.fn(),
+      updateGlossary: vi.fn(),
+      purgeSessionVault: vi.fn(),
+      submitDecision: vi.fn(),
+      updateRoutingPolicy: vi.fn(),
+      setReferenceModel: vi.fn(),
+    };
+
+    renderPage(client);
+
+    await waitFor(() => {
+      expect(screen.getByText("$19.50")).toBeInTheDocument();
+    });
+
+    // No duplicate PrivacyShieldPopover trigger in the page header.
+    expect(document.querySelector("[data-privacy-shield-trigger]")).toBeNull();
+
+    const shortcut = screen.getByRole("button", {
+      name: "Open Privacy Airlock settings",
+    });
+    expect(shortcut).toHaveTextContent("4 masked");
+    fireEvent.click(shortcut);
+
+    expect(
+      screen.getByRole("tab", { name: "Privacy airlock" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("Acme Secret")).toBeVisible();
+  });
+
+  it("shows a persistent danger banner with one-click restore when Privacy Airlock is off", async () => {
+    const baseOverview = makeOverview();
+    const offOverview = {
+      ...baseOverview,
+      policy: { ...baseOverview.policy, mode: "off" as const },
+    };
+    const updatePrivacyPolicy = vi
+      .fn()
+      .mockResolvedValue({ ...offOverview.policy, mode: "standard" });
+    const client: PrivacyRouterClient = {
+      getOverview: vi.fn().mockResolvedValue(offOverview),
+      updatePrivacyPolicy,
+      updateGlossary: vi.fn(),
+      purgeSessionVault: vi.fn(),
+      submitDecision: vi.fn(),
+      updateRoutingPolicy: vi.fn(),
+      setReferenceModel: vi.fn(),
+    };
+
+    renderPage(client);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/Privacy Airlock is turned off/i);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Restore Standard Protection" }),
+    );
+    await waitFor(() => {
+      expect(updatePrivacyPolicy).toHaveBeenCalledWith({ mode: "standard" });
+    });
+  });
 });

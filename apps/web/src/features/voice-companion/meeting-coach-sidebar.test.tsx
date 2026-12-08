@@ -65,7 +65,7 @@ afterEach(() => {
 });
 
 describe("MeetingCoachSidebar", () => {
-  it("displays the local-only shield, filters hint cards, pins to notes, and toggles quiet mode", () => {
+  it("omits a duplicate local-only badge, filters hint cards, pins to notes, and toggles quiet mode", () => {
     const onTogglePinCard = vi.fn();
     const onToggleQuietMode = vi.fn();
 
@@ -77,9 +77,9 @@ describe("MeetingCoachSidebar", () => {
       />,
     );
 
-    const badge = screen.getByTestId("local-only-privacy-badge");
-    expect(badge.textContent).toContain("100% Local Audio — Zero Cloud Upload");
-    expect(badge.textContent).toContain("127.0.0.1:8765");
+    // Local-audio badge lives once in the page header, never duplicated in the sidebar.
+    expect(screen.queryByTestId("local-only-privacy-badge")).toBeNull();
+    expect(screen.queryByText(/127\.0\.0\.1/)).toBeNull();
 
     // All three cards visible initially.
     expect(screen.getByText("NRR")).toBeInTheDocument();

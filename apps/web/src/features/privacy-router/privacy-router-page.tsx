@@ -1,6 +1,10 @@
-import { RefreshIcon } from "@hugeicons/core-free-icons";
+import {
+  RefreshIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+} from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -11,6 +15,7 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { Skeleton } from "@/components/ui/skeleton";
+import { StatusPill } from "@/components/ui/status-pill";
 import { ComputerPicker } from "@/features/local-models/computer-picker";
 import { useActiveComputer } from "@/features/settings/use-active-computer";
 import { useT } from "@/i18n/use-translation";
@@ -26,10 +31,7 @@ import {
 } from "./api";
 import { HybridRoutingMatrix } from "./hybrid-routing-matrix";
 import { privacyRouterStrings as m } from "./privacy-router.messages";
-import {
-  PrivacyAirlockSettingsPanel,
-  PrivacyShieldPopover,
-} from "./privacy-shield-popover";
+import { PrivacyAirlockSettingsPanel } from "./privacy-shield-popover";
 import {
   usePrivacyRouterOverview,
   usePurgePrivacySessionMutation,
@@ -65,10 +67,22 @@ export function PrivacyRouterPage({
   const t = useT();
   const [searchParams, setSearchParams] = useSearchParams();
   const [activeTab, setActiveTab] = useState<PrivacyRouterTab>("routing");
+  const [focusAirlockTick, setFocusAirlockTick] = useState(0);
+  const airlockPanelRef = useRef<HTMLDivElement>(null);
   const [pendingTaskKind, setPendingTaskKind] = useState<HybridTaskKind | null>(
     null,
   );
   const [mutationError, setMutationError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (focusAirlockTick === 0 || activeTab !== "privacy") return;
+    airlockPanelRef.current?.focus();
+  }, [activeTab, focusAirlockTick]);
+
+  function handleOpenAirlockTab() {
+    setActiveTab("privacy");
+    setFocusAirlockTick((tick) => tick + 1);
+  }
 
   const queryComputerId = searchParams.get("computer")?.trim() || undefined;
   const activeComputer = useActiveComputer({
@@ -226,20 +240,42 @@ export function PrivacyRouterPage({
           ) : null}
 
           {overview ? (
-            <PrivacyShieldPopover
-              glossary={overview.glossary}
-              isPurging={purgeSession.isPending}
-              isSubmittingDecision={submitDecision.isPending}
-              isUpdatingGlossary={updateGlossary.isPending}
-              isUpdatingPolicy={updatePolicy.isPending}
-              onPolicyModeChange={handlePolicyModeChange}
-              onPurgeSession={handlePurgeSession}
-              onSubmitDecision={handleSubmitDecision}
-              onUpdateGlossary={handleUpdateGlossary}
-              pendingDecisions={overview.pending_decisions}
-              policy={overview.policy}
-              sessionAudit={overview.session_audit}
-            />
+            <button
+              aria-label={t(m.openAirlockTabAria)}
+              className="inline-flex cursor-pointer rounded-full transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-privacy-status-shortcut="true"
+              onClick={handleOpenAirlockTab}
+              type="button"
+            >
+              <StatusPill
+                tone={
+                  overview.pending_decisions.length > 0 ||
+                  overview.policy.mode === "off"
+                    ? "danger"
+                    : overview.policy.mode === "permissive"
+                      ? "warning"
+                      : "success"
+                }
+              >
+                <Icon
+                  icon={
+                    overview.pending_decisions.length > 0 ||
+                    overview.policy.mode === "off"
+                      ? ShieldAlertIcon
+                      : ShieldCheckIcon
+                  }
+                  size={13}
+                />
+                <span>{t(m.shieldBadgeLabel)}</span>
+                <span className="font-mono tabular-nums">
+                  {overview.session_audit.total_masked > 0
+                    ? t(m.shieldActiveCount, {
+                        count: overview.session_audit.total_masked,
+                      })
+                    : t(m.shieldClean)}
+                </span>
+              </StatusPill>
+            </button>
           ) : null}
 
           <Button
@@ -259,6 +295,25 @@ export function PrivacyRouterPage({
           </Button>
         </div>
       </header>
+
+      {overview?.policy.mode === "off" ? (
+        <FormFeedback tone="danger">
+          <span
+            className="flex flex-wrap items-center gap-x-3 gap-y-2"
+            data-privacy-off-banner="true"
+          >
+            <span>{t(m.policyOffBanner)}</span>
+            <Button
+              loading={updatePolicy.isPending}
+              onClick={() => handlePolicyModeChange("standard")}
+              size="compact"
+              tone="secondary"
+            >
+              {t(m.restoreStandardProtection)}
+            </Button>
+          </span>
+        </FormFeedback>
+      ) : null}
 
       {mutationError ? (
         <FormFeedback tone="danger">{mutationError}</FormFeedback>
@@ -357,20 +412,26 @@ export function PrivacyRouterPage({
                   policies={overview.routing_policies}
                 />
               ) : (
-                <PrivacyAirlockSettingsPanel
-                  glossary={overview.glossary}
-                  isPurging={purgeSession.isPending}
-                  isSubmittingDecision={submitDecision.isPending}
-                  isUpdatingGlossary={updateGlossary.isPending}
-                  isUpdatingPolicy={updatePolicy.isPending}
-                  onPolicyModeChange={handlePolicyModeChange}
-                  onPurgeSession={handlePurgeSession}
-                  onSubmitDecision={handleSubmitDecision}
-                  onUpdateGlossary={handleUpdateGlossary}
-                  pendingDecisions={overview.pending_decisions}
-                  policy={overview.policy}
-                  sessionAudit={overview.session_audit}
-                />
+                <div
+                  className="rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  ref={airlockPanelRef}
+                  tabIndex={-1}
+                >
+                  <PrivacyAirlockSettingsPanel
+                    glossary={overview.glossary}
+                    isPurging={purgeSession.isPending}
+                    isSubmittingDecision={submitDecision.isPending}
+                    isUpdatingGlossary={updateGlossary.isPending}
+                    isUpdatingPolicy={updatePolicy.isPending}
+                    onPolicyModeChange={handlePolicyModeChange}
+                    onPurgeSession={handlePurgeSession}
+                    onSubmitDecision={handleSubmitDecision}
+                    onUpdateGlossary={handleUpdateGlossary}
+                    pendingDecisions={overview.pending_decisions}
+                    policy={overview.policy}
+                    sessionAudit={overview.session_audit}
+                  />
+                </div>
               )}
             </div>
           </div>

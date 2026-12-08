@@ -152,6 +152,7 @@ export const connectorMessages = defineMessages("connectors", {
   confirmingConnection: "Confirming your connection with LingerX.",
   authorizationComplete: "Authorization complete",
   canCloseWindow: "You can close this window.",
+  closeWindow: "Close window",
   stillVerifyingAuthorization: "Still verifying authorization",
   returnToCheckConnection:
     "Return to LingerX to check your connection. You can close this window.",
