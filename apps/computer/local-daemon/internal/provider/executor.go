@@ -173,6 +173,12 @@ type Executor struct {
 	// SandboxHelper is the Daemon's own executable invoked as `sandbox-exec`
 	// on Linux to apply Landlock LSM confinement before execing a Runtime.
 	SandboxHelper string
+	// StateDirectory is the Daemon's private state directory so sandbox
+	// policies deny access to Desktop bridge control files inside it.
+	StateDirectory string
+	// DesktopBridgeSocket is the active Desktop <-> Daemon Unix control socket
+	// path, blocked from sandboxed Runtime subprocesses.
+	DesktopBridgeSocket string
 	// SubscriptionPool manages multi-subscription account failover and usage
 	// telemetry when configured; nil keeps single-account behavior.
 	SubscriptionPool *SubscriptionPool
@@ -1016,7 +1022,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			cleanups[i]()
 		}
 	}
-	sandboxPolicy, sandboxOpts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHomePathForProfile, operationTempPath, e.SandboxHelper, logger)
+	sandboxPolicy, sandboxOpts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHomePathForProfile, operationTempPath, e.SandboxHelper, e.StateDirectory, e.DesktopBridgeSocket, logger)
 	if piExtGwOverlayDir != "" && sandboxPolicy != nil {
 		sandboxPolicy.ReadOnlyPaths = append(sandboxPolicy.ReadOnlyPaths, piExtGwOverlayDir)
 	}
@@ -1621,7 +1627,7 @@ func scrubBYORUnrelatedSecrets(providerType string, vars map[string]string) map[
 func buildOperationSandboxPolicy(
 	spec OperationSpec,
 	readOnlySweep bool,
-	hostHome, runtimeHomePath, operationTempPath, sandboxHelper string,
+	hostHome, runtimeHomePath, operationTempPath, sandboxHelper, stateDir, desktopBridgeSocket string,
 	logger *slog.Logger,
 ) (*sandbox.Policy, sandbox.ApplyOptions) {
 	if spec.OperationKind != "run.start" {
@@ -1676,12 +1682,13 @@ func buildOperationSandboxPolicy(
 	if sandboxHelper != "" {
 		helperArgs = []string{"sandbox-exec"}
 	}
-	policy := &sandbox.Policy{
+	basePolicy := sandbox.Policy{
 		ReadOnlySweep: readOnlySweep,
 		ReadOnlyPaths: readOnlyPaths,
 		WritablePaths: writablePaths,
 		DeniedPaths:   sandbox.DefaultSensitivePathsWithEnv(hostHome, spec.Environment),
-	}
+	}.WithDesktopBridgeIsolation(stateDir, desktopBridgeSocket)
+	policy := &basePolicy
 	opts := sandbox.ApplyOptions{
 		HelperExecutable:  sandboxHelper,
 		HelperLeadingArgs: helperArgs,
