@@ -1079,9 +1079,11 @@ func TestPropertyOMLX3f68fbe16TelemetryLoopbackHTTPHardening(t *testing.T) {
 			wrapped := wrapDirectLoopbackHTTPClient(base, timeout)
 			if wrapped == nil {
 				t.Fatalf("wrapDirectLoopbackHTTPClient returned nil")
+				return
 			}
 			if wrapped.CheckRedirect == nil {
 				t.Fatalf("CheckRedirect is nil")
+				return
 			}
 			if err := wrapped.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
 				t.Fatalf("CheckRedirect returned %v, want http.ErrUseLastResponse", err)
@@ -1089,6 +1091,7 @@ func TestPropertyOMLX3f68fbe16TelemetryLoopbackHTTPHardening(t *testing.T) {
 			tr, ok := wrapped.Transport.(*http.Transport)
 			if !ok || tr == nil {
 				t.Fatalf("expected *http.Transport, got %T", wrapped.Transport)
+				return
 			}
 			if tr.Proxy != nil {
 				t.Fatalf("wrapped transport kept non-nil Proxy")

@@ -153,6 +153,7 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 
 		if policy == nil {
 			rt.Fatalf("run.start returned nil policy")
+			return
 		}
 		if err := policy.Validate(); err != nil {
 			rt.Fatalf("returned Policy failed Validate(): %v (policy=%+v)", err, policy)

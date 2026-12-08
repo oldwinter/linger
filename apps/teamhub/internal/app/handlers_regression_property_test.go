@@ -735,6 +735,7 @@ func TestPropertyWebSearchResponseNonceFencing(t *testing.T) {
 			got := fenceWebPage(&input)
 			if got == nil {
 				t.Fatal("fenceWebPage returned nil for non-nil input")
+				return
 			}
 			if input != orig {
 				t.Fatalf("caller Page struct was mutated: before=%+v after=%+v", orig, input)

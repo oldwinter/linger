@@ -579,6 +579,7 @@ func TestPropertySource1b268196aOverlayBYORRuntimeSupport(t *testing.T) {
 			}
 			if overlay == nil {
 				t.Fatalf("expected non-nil overlay for schema=%q mode=%q runtime=%q", schema, mode, rt)
+				return
 			}
 			if overlay.Runtime != rt || overlay.Mode != mode {
 				t.Fatalf("overlay mismatch: got (%q, %q) want (%q, %q)", overlay.Mode, overlay.Runtime, mode, rt)
@@ -762,7 +763,7 @@ func TestPropertyInstallerLock6ea5049d3PathHardening(t *testing.T) {
 			t.Fatalf("installerLockFileBusy(%q) returned true for unsafe path", path)
 		}
 		if checkNotCreated != "" {
-			if _, err := os.Lstat(checkNotCreated); !errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Lstat(checkNotCreated); err == nil {
 				t.Fatalf("installerLockFileBusy created file at %q", checkNotCreated)
 			}
 		}

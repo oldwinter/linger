@@ -174,7 +174,7 @@ describe("visibleLibraryDocuments non-array from boundary [a592335e3]", () => {
     fc.assert(
       fc.property(
         fc.uniqueArray(docSpecArb, { maxLength: 10, selector: (d) => d.id }),
-        fc.constantFrom("all", "doc", "pdf", "image"),
+        fc.constantFrom("", "md", "pdf", "image"),
         fc.oneof(
           fc.constant(undefined),
           fc.constant(""),
@@ -197,9 +197,9 @@ describe("visibleLibraryDocuments non-array from boundary [a592335e3]", () => {
             expect(inputIds.has(item.id)).toBe(true);
           }
 
-          // When query targets a known source label in a valid array and fileType is "all",
+          // When query targets a known source label in a valid array and fileType is "" (all),
           // every doc having that label in an array `from` must appear in result.
-          if (fileType === "all" && query === "general") {
+          if (fileType === "" && query === "general") {
             const resultIds = new Set(result.map((d) => d.id));
             for (const doc of docs) {
               if (
