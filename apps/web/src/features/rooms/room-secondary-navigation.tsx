@@ -751,6 +751,7 @@ export function RoomSecondaryNavigation({
             aria-hidden="true"
             className="hidden size-8 shrink-0 md:inline-block"
             data-chat-list-toggle-slot=""
+            data-desktop-no-drag=""
           />
           <div className="ml-auto flex shrink-0 items-center gap-0">
             {accountId ? (

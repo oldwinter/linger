@@ -41,4 +41,13 @@ describe("Desktop inset drag regions and left sidebar animation CSS invariants",
       /\.app-shell:has\(\.panel-sidebar\[data-maximized="true"\]\)\s*\.chat-list-persistent-toggle\s*\{\s*display:\s*none;/s,
     );
   });
+
+  it("keeps the portaled chat-list toggle clickable and aligned when the primary rail expands", () => {
+    expect(globalsCss).toMatch(
+      /\.chat-list-persistent-toggle\s*\{[^}]*pointer-events:\s*auto;[^}]*-webkit-app-region:\s*no-drag;[^}]*app-region:\s*no-drag;/s,
+    );
+    expect(globalsCss).toMatch(
+      /\.app-shell:has\(\.app-navigation\[data-expanded="true"\]\)\s*\.chat-list-persistent-toggle\s*,\s*\.app-navigation\[data-expanded="true"\]\s*\.chat-list-persistent-toggle\s*\{\s*--effective-rail-width:\s*220px;/s,
+    );
+  });
 });

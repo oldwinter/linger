@@ -478,6 +478,8 @@ function RoomShellContent({
   const [frameTitleSlot, setFrameTitleSlot] = useState<HTMLElement | null>(
     null,
   );
+  const [chatListToggleHost, setChatListToggleHost] =
+    useState<HTMLElement | null>(null);
   const [createRoomOpen, setCreateRoomOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchMode, setSearchMode] = useState<"search" | "jump">("search");
@@ -686,7 +688,7 @@ function RoomShellContent({
           }
         />
         <div
-          className="app-shell flex h-dvh min-h-0 overflow-hidden bg-app-canvas text-app-ink"
+          className="app-shell relative flex h-dvh min-h-0 overflow-hidden bg-app-canvas text-app-ink"
           inert={inert}
         >
           <RoomNavigation
@@ -694,6 +696,7 @@ function RoomShellContent({
             actionCenterOpen={actionCenterOpen}
             actionCenterTabRequest={actionCenterTabRequest}
             autoListCollapsed={autoListCollapsed}
+            chatListToggleHost={chatListToggleHost}
             username={spaceOwnerNameFor(identity, tenantId)}
             accountMenu={
               <AccountMenu
@@ -809,6 +812,15 @@ function RoomShellContent({
               tenantId={tenantId}
             />
           </div>
+          {/* Mount persistent inset top-bar controls after the work surface so
+              Electron/Chromium draggable regions (evaluated strictly in DOM
+              order, ignoring z-index) never cover them with a later drag bar,
+              while staying inside .app-shell to inherit inert and maximized
+              panel visibility rules. */}
+          <div
+            className="app-shell-top-controls pointer-events-none absolute inset-0 z-40"
+            ref={setChatListToggleHost}
+          />
           {newRoomId ? (
             <Suspense fallback={null}>
               <RoomAddMembersDialog
