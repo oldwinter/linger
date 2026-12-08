@@ -118,7 +118,7 @@ func TestRunnerWireContractFixtures(t *testing.T) {
 		for _, kind := range []string{protocol.CommandRunnerWelcome, protocol.CommandRunnerReconciled, protocol.CommandRegistrationSnapshot,
 			protocol.CommandAgentRunnerEnsure, protocol.CommandAgentRunnerRemove, protocol.CommandAgentCLICredentialPut,
 			protocol.CommandDebugInspect, protocol.CommandCapabilitySkillsScan, protocol.CommandCapabilityBrowserConnect,
-			protocol.CommandCapabilityComputerPermission, protocol.CommandCapabilityLocalModels, protocol.CommandCapabilityLocalModelsKit, protocol.CommandCapabilityLocalSpeechAction, protocol.CommandCapabilityLocalAsrTranscribe, protocol.CommandCapabilityLocalTtsAction, protocol.CommandCapabilityLocalTtsSynthesize, protocol.CommandCapabilityLocalTtsStream, protocol.CommandLocalTtsStreamCancel, protocol.CommandCapabilityModelSource, protocol.CommandCapabilitySystemTelemetry, protocol.CommandCapabilityLocalAiControl, protocol.CommandCapabilitySubscriptionPoolSync, protocol.CommandCapabilityGoogleDirect, protocol.CommandOperationPrepare, protocol.CommandOperationStart, protocol.CommandOperationInput,
+			protocol.CommandCapabilityComputerPermission, protocol.CommandCapabilityLocalModels, protocol.CommandCapabilityLocalModelsKit, protocol.CommandCapabilityLocalSpeechAction, protocol.CommandCapabilityLocalAsrTranscribe, protocol.CommandCapabilityLocalTtsAction, protocol.CommandCapabilityLocalTtsSynthesize, protocol.CommandCapabilityLocalTtsStream, protocol.CommandLocalTtsStreamCancel, protocol.CommandCapabilityModelSource, protocol.CommandCapabilitySystemTelemetry, protocol.CommandCapabilityLocalAiControl, protocol.CommandCapabilitySubscriptionPoolSync, protocol.CommandCapabilityAntigravityVault, protocol.CommandCapabilityGoogleDirect, protocol.CommandOperationPrepare, protocol.CommandOperationStart, protocol.CommandOperationInput,
 			protocol.CommandOperationCancel, protocol.CommandOperationAck, protocol.CommandProviderPrepare,
 			protocol.CommandSessionCompact, protocol.CommandModelInvoke, protocol.CommandModelInvokeCancel,
 			protocol.CommandComputerToolCall} {
@@ -306,6 +306,47 @@ func runnerWireDaemonEvents(t *testing.T) []protocol.Event {
 	}
 	capability(protocol.EventCapabilitySubscriptionPoolSyncSucceeded, "subscription_pool_sync", "succeeded", map[string]any{"profiles": []any{subscriptionProfileRuntime}})
 	capability(protocol.EventCapabilitySubscriptionPoolSyncFailed, "subscription_pool_sync", "failed", map[string]any{"error": failure})
+	antigravityVaultSnapshot := map[string]any{
+		"storage_mode": "keychain",
+		"revision":     "rev-fixture-1",
+		"current_account": map[string]any{
+			"present":          true,
+			"saved":            true,
+			"account_id":       "agvacct_0123456789abcdef01234567",
+			"email":            "owner@example.test",
+			"display_name":     "Owner Primary",
+			"subject":          "sub-1",
+			"auth_method":      "oauth",
+			"account_key_hash": "hash-1",
+			"storage_mode":     "keychain",
+			"revision":         "rev-fixture-1",
+		},
+		"accounts": []any{
+			map[string]any{
+				"id":               "agvacct_0123456789abcdef01234567",
+				"email":            "owner@example.test",
+				"display_name":     "Owner Primary",
+				"subject":          "sub-1",
+				"auth_method":      "oauth",
+				"account_key_hash": "hash-1",
+				"is_active":        true,
+				"storage_mode":     "keychain",
+				"priority":         1,
+				"enabled":          true,
+				"status":           "ready",
+				"bucket_cooldowns": map[string]any{"gemini": "2026-11-01T01:00:00Z"},
+				"usage": map[string]any{
+					"input_tokens":  100,
+					"output_tokens": 25,
+					"requests":      1,
+				},
+				"created_at": "2026-11-01T00:00:00Z",
+				"updated_at": "2026-11-01T00:00:00Z",
+			},
+		},
+	}
+	capability(protocol.EventCapabilityAntigravityVaultSucceeded, "antigravity_vault", "succeeded", map[string]any{"action": "list", "snapshot": antigravityVaultSnapshot})
+	capability(protocol.EventCapabilityAntigravityVaultFailed, "antigravity_vault", "failed", map[string]any{"action": "list", "error": failure})
 	googleDirectHealth := map[string]any{
 		"configured":        true,
 		"connected":         true,

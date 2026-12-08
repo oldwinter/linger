@@ -2644,6 +2644,62 @@ operations:
       - reset-cooldown
     server_action: reset_subscription_account_cooldown
   - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts
+    operation_id: listLocalComputerAntigravityAccounts
+    domain: computer
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    hard_deny: true
+    notes: "Owner-only native Antigravity Account Vault inspection; raw credentials stay on the host Computer."
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/save-current
+    operation_id: saveCurrentLocalComputerAntigravityAccount
+    domain: computer
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    hard_deny: true
+    notes: "Owner-only native Antigravity Keychain/Vault credential snapshot save; never exposed to Agents."
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/select
+    operation_id: selectLocalComputerAntigravityAccount
+    domain: computer
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    hard_deny: true
+    notes: "Owner-only native Antigravity Keychain/Vault account switch; never exposed to Agents."
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/reorder
+    operation_id: reorderLocalComputerAntigravityAccounts
+    domain: computer
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    hard_deny: true
+    notes: "Owner-only native Antigravity Account Vault priority reorder; never exposed to Agents."
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/reset-cooldown
+    operation_id: resetLocalComputerAntigravityAccountCooldown
+    domain: computer
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    hard_deny: true
+    notes: "Owner-only native Antigravity Account Vault cooldown reset; never exposed to Agents."
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/{accountId}
+    operation_id: updateLocalComputerAntigravityAccount
+    domain: computer
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    hard_deny: true
+    notes: "Owner-only native Antigravity Account Vault metadata update; never exposed to Agents."
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/{accountId}
+    operation_id: deleteLocalComputerAntigravityAccount
+    domain: computer
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    hard_deny: true
+    notes: "Owner-only native Antigravity Account Vault removal; never exposed to Agents."
+  - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry
     operation_id: getLocalComputerSystemTelemetry
     domain: system

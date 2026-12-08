@@ -4673,6 +4673,15 @@ export interface components {
       | "rate_limited"
       | "auth_expired"
       | "disabled";
+    /**
+     * @description Credential storage backend used by a subscription account or native Antigravity credential store.
+     * @enum {string}
+     */
+    SubscriptionAccountStorageMode:
+      | "keychain"
+      | "secret_service"
+      | "file_store"
+      | "isolated_home";
     /** @description Cumulative token and request usage telemetry for a subscription account profile. */
     SubscriptionAccountUsage: {
       /** Format: int64 */
@@ -4701,6 +4710,17 @@ export interface components {
       status: components["schemas"]["SubscriptionAccountStatus"];
       /** Format: date-time */
       cooldown_until?: string;
+      /** @description Active per-bucket quota cooldown reset timestamps (for example gemini, 3p, or all). */
+      readonly bucket_cooldowns?: {
+        [key: string]: string;
+      };
+      /** @description Redacted account email metadata when known for a native account. */
+      readonly account_email?: string;
+      /** @description Redacted OIDC subject identifier when known for a native account. */
+      readonly account_subject?: string;
+      /** @description Whether this account currently matches the host Computer's active native credential store. */
+      readonly is_native_active?: boolean;
+      storage_mode?: components["schemas"]["SubscriptionAccountStorageMode"];
       last_error?: string;
       usage: components["schemas"]["SubscriptionAccountUsage"];
       /** Format: date-time */

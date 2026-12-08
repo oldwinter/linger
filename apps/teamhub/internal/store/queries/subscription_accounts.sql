@@ -76,6 +76,7 @@ WHERE id=sqlc.arg(id)::text
 UPDATE local_computer_subscription_accounts
 SET status=CASE WHEN enabled THEN 'ready' ELSE 'disabled' END,
     cooldown_until=NULL,
+    bucket_cooldowns='{}'::jsonb,
     last_error='',
     updated_at=clock_timestamp()
 WHERE id=sqlc.arg(id)::text

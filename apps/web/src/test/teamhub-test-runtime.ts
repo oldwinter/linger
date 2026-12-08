@@ -1524,6 +1524,27 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
         };
       },
     )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        return {
+          accounts: [],
+          computer_id: computer.computer_id,
+          current_account: {
+            present: false,
+            saved: false,
+            storage_mode: "file_store" as const,
+          },
+          storage_mode: "file_store" as const,
+          viewer_is_owner: true,
+        };
+      },
+    )
     .on("GET", "/v0/tenants/{tenantId}/another-me", () => {
       const agent = seed.tenantAgents.find(
         (candidate) => candidate.agent_type === "anotherme",

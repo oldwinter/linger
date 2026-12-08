@@ -2117,6 +2117,30 @@ func (e SubscriptionAccountStatus) Valid() bool {
 	}
 }
 
+// Defines values for SubscriptionAccountStorageMode.
+const (
+	SubscriptionAccountStorageModeFileStore     SubscriptionAccountStorageMode = "file_store"
+	SubscriptionAccountStorageModeIsolatedHome  SubscriptionAccountStorageMode = "isolated_home"
+	SubscriptionAccountStorageModeKeychain      SubscriptionAccountStorageMode = "keychain"
+	SubscriptionAccountStorageModeSecretService SubscriptionAccountStorageMode = "secret_service"
+)
+
+// Valid indicates whether the value is a known member of the SubscriptionAccountStorageMode enum.
+func (e SubscriptionAccountStorageMode) Valid() bool {
+	switch e {
+	case SubscriptionAccountStorageModeFileStore:
+		return true
+	case SubscriptionAccountStorageModeIsolatedHome:
+		return true
+	case SubscriptionAccountStorageModeKeychain:
+		return true
+	case SubscriptionAccountStorageModeSecretService:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for TaskSubscriptionDroppedByKind.
 const (
 	TaskSubscriptionDroppedByAnotherMe TaskSubscriptionDroppedByKind = "another_me"
@@ -6186,23 +6210,37 @@ type SkillSegment struct {
 
 // SubscriptionAccount One named subscription account profile managed for a Local Computer runtime.
 type SubscriptionAccount struct {
-	ComputerId    string     `json:"computer_id"`
-	ConfigRef     *string    `json:"config_ref,omitempty"`
-	CooldownUntil *time.Time `json:"cooldown_until,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	Enabled       bool       `json:"enabled"`
-	HomeDir       *string    `json:"home_dir,omitempty"`
-	Id            string     `json:"id"`
-	Label         string     `json:"label"`
-	LastError     *string    `json:"last_error,omitempty"`
-	Priority      int        `json:"priority"`
+	// AccountEmail Redacted account email metadata when known for a native account.
+	AccountEmail *string `json:"account_email,omitempty"`
+
+	// AccountSubject Redacted OIDC subject identifier when known for a native account.
+	AccountSubject *string `json:"account_subject,omitempty"`
+
+	// BucketCooldowns Active per-bucket quota cooldown reset timestamps (for example gemini, 3p, or all).
+	BucketCooldowns *map[string]time.Time `json:"bucket_cooldowns,omitempty"`
+	ComputerId      string                `json:"computer_id"`
+	ConfigRef       *string               `json:"config_ref,omitempty"`
+	CooldownUntil   *time.Time            `json:"cooldown_until,omitempty"`
+	CreatedAt       time.Time             `json:"created_at"`
+	Enabled         bool                  `json:"enabled"`
+	HomeDir         *string               `json:"home_dir,omitempty"`
+	Id              string                `json:"id"`
+
+	// IsNativeActive Whether this account currently matches the host Computer's active native credential store.
+	IsNativeActive *bool   `json:"is_native_active,omitempty"`
+	Label          string  `json:"label"`
+	LastError      *string `json:"last_error,omitempty"`
+	Priority       int     `json:"priority"`
 
 	// Runtime Subscription-capable Agent runtime supported by the multi-subscription account pool.
 	Runtime SubscriptionAccountRuntime `json:"runtime"`
 
 	// Status Operational health state of a subscription account profile.
-	Status    SubscriptionAccountStatus `json:"status"`
-	UpdatedAt time.Time                 `json:"updated_at"`
+	Status SubscriptionAccountStatus `json:"status"`
+
+	// StorageMode Credential storage backend used by a subscription account or native Antigravity credential store.
+	StorageMode *SubscriptionAccountStorageMode `json:"storage_mode,omitempty"`
+	UpdatedAt   time.Time                       `json:"updated_at"`
 
 	// Usage Cumulative token and request usage telemetry for a subscription account profile.
 	Usage SubscriptionAccountUsage `json:"usage"`
@@ -6249,6 +6287,9 @@ type SubscriptionAccountRuntime string
 
 // SubscriptionAccountStatus Operational health state of a subscription account profile.
 type SubscriptionAccountStatus string
+
+// SubscriptionAccountStorageMode Credential storage backend used by a subscription account or native Antigravity credential store.
+type SubscriptionAccountStorageMode string
 
 // SubscriptionAccountUsage Cumulative token and request usage telemetry for a subscription account profile.
 type SubscriptionAccountUsage struct {

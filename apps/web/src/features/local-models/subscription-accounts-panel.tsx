@@ -13,6 +13,12 @@ import { type Translate, translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import {
+  AntigravityNativeVaultCard,
+  BucketCooldownBadges,
+  minBucketCooldownRemainingMs,
+  storageModeLabel,
+} from "./antigravity-vault-section";
 import { localModelsMessages as m } from "./local-models.messages";
 import {
   createSubscriptionAccount,
@@ -87,14 +93,18 @@ function errorMessage(error: unknown, fallback: string): string {
 }
 
 export function SubscriptionAccountsPanel({
+  antigravityAvailable = false,
   computerId,
   defaultRuntime = "claude",
   disabled,
+  offline = false,
   tenantId,
 }: {
+  antigravityAvailable?: boolean;
   computerId?: string;
   defaultRuntime?: SubscriptionAccountRuntime;
   disabled: boolean;
+  offline?: boolean;
   tenantId: string;
 }) {
   const t = useT();
@@ -129,16 +139,24 @@ export function SubscriptionAccountsPanel({
 
   const activeCooldownRemainingMs = accounts.reduce<number | null>(
     (minRemaining, acct) => {
-      if (acct.status !== "rate_limited" || !acct.cooldown_until) {
-        return minRemaining;
+      let next = minRemaining;
+      const bucketMin = minBucketCooldownRemainingMs(
+        acct.bucket_cooldowns,
+        nowMs,
+      );
+      if (bucketMin !== null) {
+        next = next === null ? bucketMin : Math.min(next, bucketMin);
       }
-      const targetMs = Date.parse(acct.cooldown_until);
-      if (!Number.isFinite(targetMs)) return minRemaining;
-      const remaining = targetMs - nowMs;
-      if (remaining <= 0) return minRemaining;
-      return minRemaining === null
-        ? remaining
-        : Math.min(minRemaining, remaining);
+      if (acct.status === "rate_limited" && acct.cooldown_until) {
+        const targetMs = Date.parse(acct.cooldown_until);
+        if (Number.isFinite(targetMs)) {
+          const remaining = targetMs - nowMs;
+          if (remaining > 0) {
+            next = next === null ? remaining : Math.min(next, remaining);
+          }
+        }
+      }
+      return next;
     },
     null,
   );
@@ -289,393 +307,442 @@ export function SubscriptionAccountsPanel({
     });
   };
 
+  const showAntigravityVault = Boolean(
+    computerId &&
+    viewerIsOwner &&
+    (antigravityAvailable ||
+      defaultRuntime === "antigravity" ||
+      accounts.some((item) => item.runtime === "antigravity")),
+  );
+
   return (
-    <div
-      className="rounded-2xl bg-card p-4 shadow-outline sm:p-5"
-      ref={panelRef}
-    >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0 flex-1">
-          <h3 className="text-base font-medium text-foreground">
-            {t(m.subscriptionPoolHeading)}
-          </h3>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {t(m.subscriptionPoolDescription)}
-          </p>
-        </div>
-        {canMutate ? (
-          <Button
-            aria-expanded={adding}
-            disabled={isMutating}
-            onClick={() => {
-              setFeedbackError(null);
-              if (!adding) {
-                setRuntime(defaultRuntime);
-              }
-              setAdding((open) => !open);
-            }}
-            size="compact"
-            tone={adding ? "secondary" : "primary"}
-            type="button"
-          >
-            {adding
-              ? t(m.subscriptionPoolCancelAdd)
-              : t(m.subscriptionPoolAddButton)}
-          </Button>
-        ) : null}
-      </div>
-
-      {summary && summary.total_profiles > 0 ? (
-        <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-          <div className="rounded-xl bg-muted/45 px-3 py-2">
-            <div className="text-[11px] text-muted-foreground">
-              {t(m.subscriptionPoolStatReady)}
-            </div>
-            <div className="mt-0.5 text-sm font-medium text-foreground">
-              {summary.ready_profiles} / {summary.total_profiles}
-            </div>
-          </div>
-          <div className="rounded-xl bg-muted/45 px-3 py-2">
-            <div className="text-[11px] text-muted-foreground">
-              {t(m.subscriptionPoolStatCooling)}
-            </div>
-            <div className="mt-0.5 text-sm font-medium text-foreground">
-              {summary.rate_limited_profiles}
-            </div>
-          </div>
-          <div className="rounded-xl bg-muted/45 px-3 py-2">
-            <div className="text-[11px] text-muted-foreground">
-              {t(m.subscriptionPoolStatRequests)}
-            </div>
-            <div className="mt-0.5 text-sm font-medium text-foreground">
-              {summary.total_requests}
-            </div>
-          </div>
-          <div className="rounded-xl bg-muted/45 px-3 py-2">
-            <div className="text-[11px] text-muted-foreground">
-              {t(m.subscriptionPoolStatTokens)}
-            </div>
-            <div className="mt-0.5 font-mono text-xs font-medium text-foreground">
-              {formatCompactTokens(summary.total_input_tokens)} /{" "}
-              {formatCompactTokens(summary.total_output_tokens)}
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {adding && canMutate ? (
-        <form
-          className="mt-4 rounded-xl border border-border/60 bg-muted/25 p-4"
-          onSubmit={handleSubmitAdd}
-        >
-          <div className="grid gap-3 sm:grid-cols-3">
-            <div>
-              <label
-                className="mb-1 block text-xs font-medium text-foreground"
-                htmlFor={runtimeFieldId}
-              >
-                {t(m.subscriptionPoolFieldRuntime)}
-              </label>
-              <select
-                className={inputClassName}
-                id={runtimeFieldId}
-                onChange={(event) =>
-                  setRuntime(event.target.value as SubscriptionAccountRuntime)
-                }
-                value={runtime}
-              >
-                {POOL_RUNTIMES.map((item) => (
-                  <option key={item} value={item}>
-                    {appNames[item]}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label
-                className="mb-1 block text-xs font-medium text-foreground"
-                htmlFor={labelFieldId}
-              >
-                {t(m.subscriptionPoolFieldLabel)}
-              </label>
-              <input
-                className={inputClassName}
-                id={labelFieldId}
-                maxLength={120}
-                onChange={(event) => setLabel(event.target.value)}
-                placeholder={t(m.subscriptionPoolFieldLabelPlaceholder)}
-                required
-                type="text"
-                value={label}
-              />
-            </div>
-            <div>
-              <label
-                className="mb-1 block text-xs font-medium text-foreground"
-                htmlFor={homeDirFieldId}
-              >
-                {t(m.subscriptionPoolFieldHomeDir)}
-              </label>
-              <input
-                className={inputClassName}
-                id={homeDirFieldId}
-                maxLength={1024}
-                onChange={(event) => setHomeDir(event.target.value)}
-                placeholder={t(m.subscriptionPoolFieldHomeDirPlaceholder)}
-                type="text"
-                value={homeDir}
-              />
-            </div>
-          </div>
-          <div className="mt-3 flex items-center justify-end gap-2">
-            <Button
-              disabled={!label.trim() || createMutation.isPending}
-              loading={createMutation.isPending}
-              size="compact"
-              tone="primary"
-              type="submit"
-            >
-              {t(m.subscriptionPoolSaveButton)}
-            </Button>
-          </div>
-        </form>
-      ) : null}
-
-      {feedbackError ? (
-        <div className="mt-3">
-          <FormFeedback tone="danger">{feedbackError}</FormFeedback>
-        </div>
-      ) : null}
-
-      {statusNotice ? (
-        <p
-          aria-live="polite"
-          className="mt-3 text-xs text-(--app-status-success-text)"
-          role="status"
-        >
-          {statusNotice}
-        </p>
-      ) : null}
-
-      {query.isLoading ? (
-        <p className="mt-4 text-sm text-muted-foreground" role="status">
-          {t(m.subscriptionPoolLoading)}
-        </p>
-      ) : query.isError ? (
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
-          <FormFeedback tone="danger">
-            {t(m.subscriptionPoolLoadFailed)}
-          </FormFeedback>
-          <Button
-            onClick={() => void query.refetch()}
-            size="compact"
-            tone="secondary"
-            type="button"
-          >
-            {t(commonMessages.retry)}
-          </Button>
-        </div>
-      ) : accounts.length === 0 ? (
-        <p className="mt-4 rounded-xl border border-dashed border-border/70 px-4 py-4 text-sm text-muted-foreground">
-          {t(m.subscriptionPoolEmpty)}
-        </p>
-      ) : (
-        <div className="mt-4 divide-y divide-border/55 overflow-hidden rounded-xl border border-border/60">
-          {accounts.map((account) => {
-            const siblings = accounts.filter(
-              (item) => item.runtime === account.runtime,
-            );
-            const siblingIndex = siblings.findIndex(
-              (item) => item.id === account.id,
-            );
-            const countdown =
-              account.status === "rate_limited" && account.cooldown_until
-                ? formatCountdown(account.cooldown_until, nowMs, t)
-                : null;
-
-            return (
-              <div
-                key={account.id}
-                className="flex flex-col gap-2.5 px-4 py-3.5"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex min-w-0 items-center gap-3">
-                    <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted/65">
-                      <RuntimeLogo size={18} type={account.runtime} />
-                    </span>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-medium text-foreground">
-                          {account.label}
-                        </span>
-                        <span className="font-mono text-[11px] text-muted-foreground">
-                          {appNames[account.runtime]} · #{account.priority}
-                        </span>
-                        <span
-                          className={cn(
-                            "rounded-full px-2 py-0.5 text-[11px] font-medium",
-                            accountStatusTone(account.status),
-                          )}
-                        >
-                          {statusLabel(account.status)}
-                        </span>
-                        {countdown ? (
-                          <span className="font-mono text-[11px] text-[var(--app-status-warning-text)]">
-                            {t(m.subscriptionPoolResetsIn, {
-                              countdown,
-                            })}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-                        {account.home_dir ? (
-                          <span className="break-all font-mono">
-                            {account.home_dir}
-                          </span>
-                        ) : null}
-                        <span>
-                          {t(m.subscriptionPoolUsageLine, {
-                            input: formatCompactTokens(
-                              account.usage.input_tokens,
-                            ),
-                            output: formatCompactTokens(
-                              account.usage.output_tokens,
-                            ),
-                            requests: String(account.usage.requests),
-                          })}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {canMutate ? (
-                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                      {siblings.length > 1 ? (
-                        <>
-                          <Button
-                            aria-label={t(m.subscriptionPoolMoveUp, {
-                              label: account.label,
-                            })}
-                            disabled={isMutating || siblingIndex <= 0}
-                            onClick={() => reorderAccount(account, -1)}
-                            size="compact"
-                            tone="ghost"
-                            type="button"
-                          >
-                            {t(m.subscriptionPoolPriorityUp)}
-                          </Button>
-                          <Button
-                            aria-label={t(m.subscriptionPoolMoveDown, {
-                              label: account.label,
-                            })}
-                            disabled={
-                              isMutating || siblingIndex >= siblings.length - 1
-                            }
-                            onClick={() => reorderAccount(account, 1)}
-                            size="compact"
-                            tone="ghost"
-                            type="button"
-                          >
-                            {t(m.subscriptionPoolPriorityDown)}
-                          </Button>
-                        </>
-                      ) : null}
-                      {account.status === "rate_limited" ||
-                      account.status === "auth_expired" ? (
-                        <Button
-                          aria-label={t(m.subscriptionPoolResetCooldownAria, {
-                            label: account.label,
-                          })}
-                          data-voice-risk="confirm"
-                          disabled={isMutating}
-                          onClick={() => resetMutation.mutate(account.id)}
-                          size="compact"
-                          tone="secondary"
-                          type="button"
-                        >
-                          {t(m.subscriptionPoolResetCooldown)}
-                        </Button>
-                      ) : null}
-                      <Button
-                        aria-label={t(
-                          account.enabled
-                            ? m.subscriptionPoolDisableAria
-                            : m.subscriptionPoolEnableAria,
-                          { label: account.label },
-                        )}
-                        disabled={isMutating}
-                        onClick={() =>
-                          updateMutation.mutate({
-                            accountId: account.id,
-                            body: { enabled: !account.enabled },
-                          })
-                        }
-                        size="compact"
-                        tone="ghost"
-                        type="button"
-                      >
-                        {account.enabled
-                          ? t(m.subscriptionPoolDisable)
-                          : t(m.subscriptionPoolEnable)}
-                      </Button>
-                      <Button
-                        aria-label={t(m.subscriptionPoolRemoveAria, {
-                          label: account.label,
-                        })}
-                        data-voice-risk="never"
-                        disabled={isMutating}
-                        onClick={() => {
-                          setRemoveError(null);
-                          setStatusNotice(null);
-                          setPendingRemoveAccount(account);
-                        }}
-                        size="compact"
-                        tone="ghost"
-                        type="button"
-                      >
-                        {t(m.subscriptionPoolRemove)}
-                      </Button>
-                    </div>
-                  ) : null}
-                </div>
-                {account.last_error ? (
-                  <p className="rounded-lg bg-muted/45 px-3 py-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                    {account.last_error}
-                  </p>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {pendingRemoveAccount ? (
-        <ConfirmDialog
-          confirmLabel={t(m.subscriptionPoolRemoveConfirmAction)}
-          description={t(m.subscriptionPoolRemoveConfirmDescription, {
-            label: pendingRemoveAccount.label,
-            runtime: appNames[pendingRemoveAccount.runtime],
-          })}
-          error={removeError}
-          onCancel={() => {
-            setRemoveError(null);
-            setPendingRemoveAccount(null);
-          }}
-          onConfirm={() => {
-            setRemoveError(null);
-            deleteMutation.mutate(pendingRemoveAccount);
-          }}
-          pending={deleteMutation.isPending}
-          returnFocusTo={() =>
-            panelRef.current?.querySelector<HTMLElement>(
-              "button:not([disabled])",
-            ) ?? null
-          }
-          title={t(m.subscriptionPoolRemoveConfirmTitle, {
-            label: pendingRemoveAccount.label,
-          })}
+    <div className="flex flex-col gap-4">
+      {showAntigravityVault ? (
+        <AntigravityNativeVaultCard
+          computerId={computerId}
+          disabled={disabled}
+          formatRemaining={formatCountdown}
+          offline={offline}
+          tenantId={tenantId}
         />
       ) : null}
+
+      <div
+        className="rounded-2xl bg-card p-4 shadow-outline sm:p-5"
+        ref={panelRef}
+      >
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <h3 className="text-base font-medium text-foreground">
+              {t(m.subscriptionPoolHeading)}
+            </h3>
+            <p className="mt-1 text-sm text-muted-foreground">
+              {t(m.subscriptionPoolDescription)}
+            </p>
+          </div>
+          {canMutate ? (
+            <Button
+              aria-expanded={adding}
+              disabled={isMutating}
+              onClick={() => {
+                setFeedbackError(null);
+                if (!adding) {
+                  setRuntime(defaultRuntime);
+                }
+                setAdding((open) => !open);
+              }}
+              size="compact"
+              tone={adding ? "secondary" : "primary"}
+              type="button"
+            >
+              {adding
+                ? t(m.subscriptionPoolCancelAdd)
+                : t(m.subscriptionPoolAddButton)}
+            </Button>
+          ) : null}
+        </div>
+
+        {summary && summary.total_profiles > 0 ? (
+          <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            <div className="rounded-xl bg-muted/45 px-3 py-2">
+              <div className="text-[11px] text-muted-foreground">
+                {t(m.subscriptionPoolStatReady)}
+              </div>
+              <div className="mt-0.5 text-sm font-medium text-foreground">
+                {summary.ready_profiles} / {summary.total_profiles}
+              </div>
+            </div>
+            <div className="rounded-xl bg-muted/45 px-3 py-2">
+              <div className="text-[11px] text-muted-foreground">
+                {t(m.subscriptionPoolStatCooling)}
+              </div>
+              <div className="mt-0.5 text-sm font-medium text-foreground">
+                {summary.rate_limited_profiles}
+              </div>
+            </div>
+            <div className="rounded-xl bg-muted/45 px-3 py-2">
+              <div className="text-[11px] text-muted-foreground">
+                {t(m.subscriptionPoolStatRequests)}
+              </div>
+              <div className="mt-0.5 text-sm font-medium text-foreground">
+                {summary.total_requests}
+              </div>
+            </div>
+            <div className="rounded-xl bg-muted/45 px-3 py-2">
+              <div className="text-[11px] text-muted-foreground">
+                {t(m.subscriptionPoolStatTokens)}
+              </div>
+              <div className="mt-0.5 font-mono text-xs font-medium text-foreground">
+                {formatCompactTokens(summary.total_input_tokens)} /{" "}
+                {formatCompactTokens(summary.total_output_tokens)}
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {adding && canMutate ? (
+          <form
+            className="mt-4 rounded-xl border border-border/60 bg-muted/25 p-4"
+            onSubmit={handleSubmitAdd}
+          >
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div>
+                <label
+                  className="mb-1 block text-xs font-medium text-foreground"
+                  htmlFor={runtimeFieldId}
+                >
+                  {t(m.subscriptionPoolFieldRuntime)}
+                </label>
+                <select
+                  className={inputClassName}
+                  id={runtimeFieldId}
+                  onChange={(event) =>
+                    setRuntime(event.target.value as SubscriptionAccountRuntime)
+                  }
+                  value={runtime}
+                >
+                  {POOL_RUNTIMES.map((item) => (
+                    <option key={item} value={item}>
+                      {appNames[item]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label
+                  className="mb-1 block text-xs font-medium text-foreground"
+                  htmlFor={labelFieldId}
+                >
+                  {t(m.subscriptionPoolFieldLabel)}
+                </label>
+                <input
+                  className={inputClassName}
+                  id={labelFieldId}
+                  maxLength={120}
+                  onChange={(event) => setLabel(event.target.value)}
+                  placeholder={t(m.subscriptionPoolFieldLabelPlaceholder)}
+                  required
+                  type="text"
+                  value={label}
+                />
+              </div>
+              <div>
+                <label
+                  className="mb-1 block text-xs font-medium text-foreground"
+                  htmlFor={homeDirFieldId}
+                >
+                  {t(m.subscriptionPoolFieldHomeDir)}
+                </label>
+                <input
+                  className={inputClassName}
+                  id={homeDirFieldId}
+                  maxLength={1024}
+                  onChange={(event) => setHomeDir(event.target.value)}
+                  placeholder={t(m.subscriptionPoolFieldHomeDirPlaceholder)}
+                  type="text"
+                  value={homeDir}
+                />
+              </div>
+            </div>
+            <div className="mt-3 flex items-center justify-end gap-2">
+              <Button
+                disabled={!label.trim() || createMutation.isPending}
+                loading={createMutation.isPending}
+                size="compact"
+                tone="primary"
+                type="submit"
+              >
+                {t(m.subscriptionPoolSaveButton)}
+              </Button>
+            </div>
+          </form>
+        ) : null}
+
+        {feedbackError ? (
+          <div className="mt-3">
+            <FormFeedback tone="danger">{feedbackError}</FormFeedback>
+          </div>
+        ) : null}
+
+        {statusNotice ? (
+          <p
+            aria-live="polite"
+            className="mt-3 text-xs text-(--app-status-success-text)"
+            role="status"
+          >
+            {statusNotice}
+          </p>
+        ) : null}
+
+        {query.isLoading ? (
+          <p className="mt-4 text-sm text-muted-foreground" role="status">
+            {t(m.subscriptionPoolLoading)}
+          </p>
+        ) : query.isError ? (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+            <FormFeedback tone="danger">
+              {t(m.subscriptionPoolLoadFailed)}
+            </FormFeedback>
+            <Button
+              onClick={() => void query.refetch()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(commonMessages.retry)}
+            </Button>
+          </div>
+        ) : accounts.length === 0 ? (
+          <p className="mt-4 rounded-xl border border-dashed border-border/70 px-4 py-4 text-sm text-muted-foreground">
+            {t(m.subscriptionPoolEmpty)}
+          </p>
+        ) : (
+          <div className="mt-4 divide-y divide-border/55 overflow-hidden rounded-xl border border-border/60">
+            {accounts.map((account) => {
+              const siblings = accounts.filter(
+                (item) => item.runtime === account.runtime,
+              );
+              const siblingIndex = siblings.findIndex(
+                (item) => item.id === account.id,
+              );
+              const countdown =
+                account.status === "rate_limited" && account.cooldown_until
+                  ? formatCountdown(account.cooldown_until, nowMs, t)
+                  : null;
+
+              return (
+                <div
+                  key={account.id}
+                  className="flex flex-col gap-2.5 px-4 py-3.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted/65">
+                        <RuntimeLogo size={18} type={account.runtime} />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-medium text-foreground">
+                            {account.label}
+                          </span>
+                          <span className="font-mono text-[11px] text-muted-foreground">
+                            {appNames[account.runtime]} · #{account.priority}
+                          </span>
+                          {account.is_native_active ? (
+                            <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--app-status-success-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--app-status-success-text)]">
+                              <span
+                                aria-hidden="true"
+                                className="size-1.5 rounded-full bg-app-success"
+                              />
+                              {t(m.antigravityVaultActiveBadge)}
+                            </span>
+                          ) : null}
+                          {account.storage_mode ? (
+                            <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                              {storageModeLabel(account.storage_mode, t)}
+                            </span>
+                          ) : null}
+                          <span
+                            className={cn(
+                              "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                              accountStatusTone(account.status),
+                            )}
+                          >
+                            {statusLabel(account.status)}
+                          </span>
+                          {countdown ? (
+                            <span className="font-mono text-[11px] text-[var(--app-status-warning-text)]">
+                              {t(m.subscriptionPoolResetsIn, {
+                                countdown,
+                              })}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+                          {account.account_email ? (
+                            <span className="break-all">
+                              {account.account_email}
+                            </span>
+                          ) : null}
+                          {account.home_dir ? (
+                            <span className="break-all font-mono">
+                              {account.home_dir}
+                            </span>
+                          ) : null}
+                          <span>
+                            {t(m.subscriptionPoolUsageLine, {
+                              input: formatCompactTokens(
+                                account.usage.input_tokens,
+                              ),
+                              output: formatCompactTokens(
+                                account.usage.output_tokens,
+                              ),
+                              requests: String(account.usage.requests),
+                            })}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {canMutate ? (
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        {siblings.length > 1 ? (
+                          <>
+                            <Button
+                              aria-label={t(m.subscriptionPoolMoveUp, {
+                                label: account.label,
+                              })}
+                              disabled={isMutating || siblingIndex <= 0}
+                              onClick={() => reorderAccount(account, -1)}
+                              size="compact"
+                              tone="ghost"
+                              type="button"
+                            >
+                              {t(m.subscriptionPoolPriorityUp)}
+                            </Button>
+                            <Button
+                              aria-label={t(m.subscriptionPoolMoveDown, {
+                                label: account.label,
+                              })}
+                              disabled={
+                                isMutating ||
+                                siblingIndex >= siblings.length - 1
+                              }
+                              onClick={() => reorderAccount(account, 1)}
+                              size="compact"
+                              tone="ghost"
+                              type="button"
+                            >
+                              {t(m.subscriptionPoolPriorityDown)}
+                            </Button>
+                          </>
+                        ) : null}
+                        {account.status === "rate_limited" ||
+                        account.status === "auth_expired" ? (
+                          <Button
+                            aria-label={t(m.subscriptionPoolResetCooldownAria, {
+                              label: account.label,
+                            })}
+                            data-voice-risk="confirm"
+                            disabled={isMutating}
+                            onClick={() => resetMutation.mutate(account.id)}
+                            size="compact"
+                            tone="secondary"
+                            type="button"
+                          >
+                            {t(m.subscriptionPoolResetCooldown)}
+                          </Button>
+                        ) : null}
+                        <Button
+                          aria-label={t(
+                            account.enabled
+                              ? m.subscriptionPoolDisableAria
+                              : m.subscriptionPoolEnableAria,
+                            { label: account.label },
+                          )}
+                          disabled={isMutating}
+                          onClick={() =>
+                            updateMutation.mutate({
+                              accountId: account.id,
+                              body: { enabled: !account.enabled },
+                            })
+                          }
+                          size="compact"
+                          tone="ghost"
+                          type="button"
+                        >
+                          {account.enabled
+                            ? t(m.subscriptionPoolDisable)
+                            : t(m.subscriptionPoolEnable)}
+                        </Button>
+                        <Button
+                          aria-label={t(m.subscriptionPoolRemoveAria, {
+                            label: account.label,
+                          })}
+                          data-voice-risk="never"
+                          disabled={isMutating}
+                          onClick={() => {
+                            setRemoveError(null);
+                            setStatusNotice(null);
+                            setPendingRemoveAccount(account);
+                          }}
+                          size="compact"
+                          tone="ghost"
+                          type="button"
+                        >
+                          {t(m.subscriptionPoolRemove)}
+                        </Button>
+                      </div>
+                    ) : null}
+                  </div>
+                  {account.bucket_cooldowns &&
+                  Object.keys(account.bucket_cooldowns).length > 0 ? (
+                    <BucketCooldownBadges
+                      bucketCooldowns={account.bucket_cooldowns}
+                      formatRemaining={formatCountdown}
+                      nowMs={nowMs}
+                      t={t}
+                    />
+                  ) : null}
+                  {account.last_error ? (
+                    <p className="rounded-lg bg-muted/45 px-3 py-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                      {account.last_error}
+                    </p>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {pendingRemoveAccount ? (
+          <ConfirmDialog
+            confirmLabel={t(m.subscriptionPoolRemoveConfirmAction)}
+            description={t(m.subscriptionPoolRemoveConfirmDescription, {
+              label: pendingRemoveAccount.label,
+              runtime: appNames[pendingRemoveAccount.runtime],
+            })}
+            error={removeError}
+            onCancel={() => {
+              setRemoveError(null);
+              setPendingRemoveAccount(null);
+            }}
+            onConfirm={() => {
+              setRemoveError(null);
+              deleteMutation.mutate(pendingRemoveAccount);
+            }}
+            pending={deleteMutation.isPending}
+            returnFocusTo={() =>
+              panelRef.current?.querySelector<HTMLElement>(
+                "button:not([disabled])",
+              ) ?? null
+            }
+            title={t(m.subscriptionPoolRemoveConfirmTitle, {
+              label: pendingRemoveAccount.label,
+            })}
+          />
+        ) : null}
+      </div>
     </div>
   );
 }

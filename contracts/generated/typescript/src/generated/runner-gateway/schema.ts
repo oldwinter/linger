@@ -82,6 +82,9 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/CapabilitySubscriptionPoolSync",
         },
         {
+          $ref: "#/$defs/CapabilityAntigravityVault",
+        },
+        {
           $ref: "#/$defs/CapabilityGoogleDirect",
         },
         {
@@ -266,6 +269,12 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/CapabilitySubscriptionPoolSyncFailed",
         },
         {
+          $ref: "#/$defs/CapabilityAntigravityVaultSucceeded",
+        },
+        {
+          $ref: "#/$defs/CapabilityAntigravityVaultFailed",
+        },
+        {
           $ref: "#/$defs/CapabilityGoogleDirectSucceeded",
         },
         {
@@ -362,6 +371,7 @@ export const runnerGatewayEnvelopeSchema = {
         "local_models_download_source",
         "quota_limit_metadata",
         "subscription_pool_sync",
+        "antigravity_vault",
         "google_direct",
         "local_models_forward_compat",
         "local_speech_forward_compat",
@@ -3339,6 +3349,13 @@ export const runnerGatewayEnvelopeSchema = {
         cooldown_until: {
           $ref: "#/$defs/Timestamp",
         },
+        bucket_cooldowns: {
+          type: "object",
+          maxProperties: 8,
+          additionalProperties: {
+            $ref: "#/$defs/Timestamp",
+          },
+        },
         last_error: {
           type: "string",
           maxLength: 1000,
@@ -3488,6 +3505,314 @@ export const runnerGatewayEnvelopeSchema = {
           },
         },
       },
+    },
+    AntigravityStorageMode: {
+      description:
+        "Native Antigravity credential backing store detected or used on the host Computer.",
+      type: "string",
+      enum: ["keychain", "secret_service", "file_store", "isolated_home"],
+    },
+    AntigravityVaultAction: {
+      description:
+        "Owner-authorized native Antigravity Account Vault command executed locally on the Computer.",
+      type: "string",
+      enum: [
+        "list",
+        "save_current",
+        "select",
+        "update",
+        "reorder",
+        "remove",
+        "reset_cooldown",
+      ],
+    },
+    AntigravityVaultCurrentAccount: {
+      description:
+        "Strictly secret-free metadata describing the currently active native Antigravity login on the host Computer.",
+      type: "object",
+      additionalProperties: false,
+      required: ["present", "saved", "storage_mode"],
+      properties: {
+        present: {
+          type: "boolean",
+        },
+        saved: {
+          type: "boolean",
+        },
+        account_id: {
+          $ref: "#/$defs/Id",
+        },
+        email: {
+          type: "string",
+          maxLength: 320,
+        },
+        display_name: {
+          type: "string",
+          maxLength: 120,
+        },
+        subject: {
+          type: "string",
+          maxLength: 256,
+        },
+        auth_method: {
+          type: "string",
+          maxLength: 64,
+        },
+        account_key_hash: {
+          type: "string",
+          maxLength: 128,
+        },
+        storage_mode: {
+          $ref: "#/$defs/AntigravityStorageMode",
+        },
+        revision: {
+          type: "string",
+          maxLength: 128,
+        },
+      },
+    },
+    AntigravityVaultAccount: {
+      description:
+        "Strictly secret-free metadata for one saved account inside the Computer's host-local Antigravity Account Vault. Raw OAuth tokens never leave the host.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "id",
+        "display_name",
+        "account_key_hash",
+        "is_active",
+        "storage_mode",
+        "priority",
+        "enabled",
+        "status",
+        "usage",
+        "created_at",
+        "updated_at",
+      ],
+      properties: {
+        id: {
+          $ref: "#/$defs/Id",
+        },
+        email: {
+          type: "string",
+          maxLength: 320,
+        },
+        display_name: {
+          type: "string",
+          minLength: 1,
+          maxLength: 120,
+        },
+        subject: {
+          type: "string",
+          maxLength: 256,
+        },
+        auth_method: {
+          type: "string",
+          maxLength: 64,
+        },
+        account_key_hash: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+        },
+        is_active: {
+          type: "boolean",
+        },
+        storage_mode: {
+          $ref: "#/$defs/AntigravityStorageMode",
+        },
+        priority: {
+          type: "integer",
+          minimum: 1,
+          maximum: 1000,
+        },
+        enabled: {
+          type: "boolean",
+        },
+        status: {
+          $ref: "#/$defs/SubscriptionProfileStatus",
+        },
+        cooldown_until: {
+          $ref: "#/$defs/Timestamp",
+        },
+        bucket_cooldowns: {
+          type: "object",
+          maxProperties: 8,
+          additionalProperties: {
+            $ref: "#/$defs/Timestamp",
+          },
+        },
+        last_error: {
+          type: "string",
+          maxLength: 1000,
+        },
+        usage: {
+          $ref: "#/$defs/SubscriptionProfileUsage",
+        },
+        created_at: {
+          $ref: "#/$defs/Timestamp",
+        },
+        updated_at: {
+          $ref: "#/$defs/Timestamp",
+        },
+      },
+    },
+    AntigravityVaultSnapshot: {
+      description:
+        "Secret-free snapshot of the Computer's native Antigravity Account Vault and current active login detection.",
+      type: "object",
+      additionalProperties: false,
+      required: ["storage_mode", "current_account", "accounts"],
+      properties: {
+        storage_mode: {
+          $ref: "#/$defs/AntigravityStorageMode",
+        },
+        revision: {
+          type: "string",
+          maxLength: 128,
+        },
+        current_account: {
+          $ref: "#/$defs/AntigravityVaultCurrentAccount",
+        },
+        accounts: {
+          type: "array",
+          maxItems: 64,
+          items: {
+            $ref: "#/$defs/AntigravityVaultAccount",
+          },
+        },
+        changed: {
+          type: "boolean",
+        },
+        deduplicated: {
+          type: "boolean",
+        },
+        target_account_id: {
+          $ref: "#/$defs/Id",
+        },
+        invalidated_ok: {
+          type: "boolean",
+        },
+      },
+    },
+    CapabilityAntigravityVault: {
+      description:
+        "Runs one Computer-Owner-authorized native Antigravity Account Vault command on the host Computer without transmitting raw OAuth credentials.",
+      type: "object",
+      unevaluatedProperties: false,
+      allOf: [
+        {
+          $ref: "#/$defs/LocalSkillCommandIdentity",
+        },
+        {
+          type: "object",
+          required: ["type", "kind", "action"],
+          properties: {
+            type: {
+              const: "execute",
+            },
+            kind: {
+              const: "antigravity_vault",
+            },
+            action: {
+              $ref: "#/$defs/AntigravityVaultAction",
+            },
+            account_id: {
+              $ref: "#/$defs/Id",
+            },
+            display_name: {
+              type: "string",
+              minLength: 1,
+              maxLength: 120,
+            },
+            priority: {
+              type: "integer",
+              minimum: 1,
+              maximum: 1000,
+            },
+            enabled: {
+              type: "boolean",
+            },
+            account_ids: {
+              type: "array",
+              minItems: 1,
+              maxItems: 64,
+              uniqueItems: true,
+              items: {
+                $ref: "#/$defs/Id",
+              },
+            },
+            expected_revision: {
+              type: "string",
+              maxLength: 128,
+            },
+          },
+        },
+      ],
+    },
+    CapabilityAntigravityVaultSucceeded: {
+      description:
+        "Returns the strictly secret-free Antigravity Account Vault snapshot after an owner-authorized Vault command.",
+      type: "object",
+      unevaluatedProperties: false,
+      allOf: [
+        {
+          $ref: "#/$defs/LocalSkillCommandIdentity",
+        },
+        {
+          type: "object",
+          required: ["type", "kind", "action", "outcome", "snapshot"],
+          properties: {
+            type: {
+              const: "executed",
+            },
+            kind: {
+              const: "antigravity_vault",
+            },
+            action: {
+              $ref: "#/$defs/AntigravityVaultAction",
+            },
+            outcome: {
+              const: "succeeded",
+            },
+            snapshot: {
+              $ref: "#/$defs/AntigravityVaultSnapshot",
+            },
+          },
+        },
+      ],
+    },
+    CapabilityAntigravityVaultFailed: {
+      description:
+        "Reports why the Daemon could not execute an Antigravity Account Vault command.",
+      type: "object",
+      unevaluatedProperties: false,
+      allOf: [
+        {
+          $ref: "#/$defs/LocalSkillCommandIdentity",
+        },
+        {
+          type: "object",
+          required: ["type", "kind", "action", "outcome", "error"],
+          properties: {
+            type: {
+              const: "executed",
+            },
+            kind: {
+              const: "antigravity_vault",
+            },
+            action: {
+              $ref: "#/$defs/AntigravityVaultAction",
+            },
+            outcome: {
+              const: "failed",
+            },
+            error: {
+              $ref: "#/$defs/AgentRunnerError",
+            },
+          },
+        },
+      ],
     },
     GoogleDirectAction: {
       description:

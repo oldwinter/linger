@@ -1270,6 +1270,11 @@ type LocalComputerSubscriptionAccount struct {
 	UsageUpdatedAt  pgtype.Timestamptz `json:"usage_updated_at"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	BucketCooldowns []byte             `json:"bucket_cooldowns"`
+	AccountEmail    string             `json:"account_email"`
+	AccountSubject  string             `json:"account_subject"`
+	IsNativeActive  bool               `json:"is_native_active"`
+	StorageMode     string             `json:"storage_mode"`
 }
 
 type LocalComputerTtsSnapshot struct {

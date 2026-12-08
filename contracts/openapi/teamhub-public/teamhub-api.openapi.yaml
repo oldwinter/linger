@@ -1558,6 +1558,18 @@ paths:
     $ref: '../paths/teamhub-public-subscription-accounts.yaml#/item'
   /v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts/{accountId}/reset-cooldown:
     $ref: '../paths/teamhub-public-subscription-accounts.yaml#/resetCooldown'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts:
+    $ref: '../paths/teamhub-public-subscription-accounts.yaml#/antigravityCollection'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/save-current:
+    $ref: '../paths/teamhub-public-subscription-accounts.yaml#/antigravitySaveCurrent'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/select:
+    $ref: '../paths/teamhub-public-subscription-accounts.yaml#/antigravitySelect'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/reorder:
+    $ref: '../paths/teamhub-public-subscription-accounts.yaml#/antigravityReorder'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/reset-cooldown:
+    $ref: '../paths/teamhub-public-subscription-accounts.yaml#/antigravityResetCooldown'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/{accountId}:
+    $ref: '../paths/teamhub-public-subscription-accounts.yaml#/antigravityItem'
   /v0/tenants/{tenantId}/local-computers/{computerId}/model-source:
     parameters:
       - $ref: '#/components/parameters/TenantId'

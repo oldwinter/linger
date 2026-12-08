@@ -18,6 +18,10 @@ import {
 } from "@/features/local-models/local-models-queries";
 import { tenantModelSourceQueryKey } from "@/features/local-models/model-source-queries";
 import {
+  antigravityAccountsQueryKey,
+  subscriptionAccountsQueryKey,
+} from "@/features/local-models/subscription-accounts-queries";
+import {
   localSpeechQueryKey,
   localTtsQueryKey,
   tenantLocalSpeechQueryKey,
@@ -209,6 +213,8 @@ async function applyInvalidation(
     case "local-models":
       await refreshActiveQueries(queryClient, [
         localModelsQueryKey(tenantId, hint.id),
+        subscriptionAccountsQueryKey(tenantId, hint.id),
+        antigravityAccountsQueryKey(tenantId, hint.id),
       ]);
       return;
     case "local-speech":

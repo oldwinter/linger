@@ -1175,6 +1175,128 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List saved native Antigravity Vault accounts and zero-prompt active login status for a Local Computer (owner only). */
+    get: operations["listLocalComputerAntigravityAccounts"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/save-current": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Save the currently signed-in native Antigravity login into the Computer's private host-local Account Vault (owner only). */
+    post: operations["saveCurrentLocalComputerAntigravityAccount"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/select": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Switch the Computer's active native Antigravity account via serialized CAS write and evict parked agy residents (owner only). */
+    post: operations["selectLocalComputerAntigravityAccount"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/reorder": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Atomically reorder failover priorities across saved native Antigravity Vault accounts (owner only). */
+    post: operations["reorderLocalComputerAntigravityAccounts"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/reset-cooldown": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Clear bucketed quota cooldowns or auth-expired state on a saved native Antigravity Vault account (owner only). */
+    post: operations["resetLocalComputerAntigravityAccountCooldown"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts/{accountId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        accountId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Remove a non-active saved native Antigravity account from the Computer's private Account Vault (owner only). */
+    delete: operations["deleteLocalComputerAntigravityAccount"];
+    options?: never;
+    head?: never;
+    /** Rename, re-prioritize, or enable/disable a saved native Antigravity Vault account (owner only). */
+    patch: operations["updateLocalComputerAntigravityAccount"];
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/model-source": {
     parameters: {
       query?: never;
@@ -9542,6 +9664,15 @@ export interface components {
       | "rate_limited"
       | "auth_expired"
       | "disabled";
+    /**
+     * @description Credential storage backend used by a subscription account or native Antigravity credential store.
+     * @enum {string}
+     */
+    SubscriptionAccountStorageMode:
+      | "keychain"
+      | "secret_service"
+      | "file_store"
+      | "isolated_home";
     /** @description Cumulative token and request usage telemetry for a subscription account profile. */
     SubscriptionAccountUsage: {
       /** Format: int64 */
@@ -9570,6 +9701,17 @@ export interface components {
       status: components["schemas"]["SubscriptionAccountStatus"];
       /** Format: date-time */
       cooldown_until?: string;
+      /** @description Active per-bucket quota cooldown reset timestamps (for example gemini, 3p, or all). */
+      readonly bucket_cooldowns?: {
+        [key: string]: string;
+      };
+      /** @description Redacted account email metadata when known for a native account. */
+      readonly account_email?: string;
+      /** @description Redacted OIDC subject identifier when known for a native account. */
+      readonly account_subject?: string;
+      /** @description Whether this account currently matches the host Computer's active native credential store. */
+      readonly is_native_active?: boolean;
+      storage_mode?: components["schemas"]["SubscriptionAccountStorageMode"];
       last_error?: string;
       usage: components["schemas"]["SubscriptionAccountUsage"];
       /** Format: date-time */
@@ -9622,6 +9764,81 @@ export interface components {
       label?: string;
       home_dir?: string;
       config_ref?: string;
+      priority?: number;
+      enabled?: boolean;
+    };
+    /** @description Strictly secret-free metadata describing the currently active native Antigravity login on a Local Computer. */
+    AntigravityNativeCurrentAccount: {
+      present: boolean;
+      saved: boolean;
+      account_id?: string;
+      email?: string;
+      display_name?: string;
+      subject?: string;
+      auth_method?: string;
+      account_key_hash?: string;
+      storage_mode: components["schemas"]["SubscriptionAccountStorageMode"];
+      revision?: string;
+    };
+    /** @description Strictly secret-free metadata for one saved account in the Local Computer's private native Antigravity Account Vault. */
+    AntigravityNativeAccount: {
+      id: string;
+      email?: string;
+      display_name: string;
+      subject?: string;
+      auth_method?: string;
+      account_key_hash: string;
+      is_active: boolean;
+      storage_mode: components["schemas"]["SubscriptionAccountStorageMode"];
+      priority: number;
+      enabled: boolean;
+      status: components["schemas"]["SubscriptionAccountStatus"];
+      /** Format: date-time */
+      cooldown_until?: string;
+      /** @description Active per-bucket quota cooldown reset timestamps (gemini, 3p, or all). */
+      bucket_cooldowns?: {
+        [key: string]: string;
+      };
+      last_error?: string;
+      usage: components["schemas"]["SubscriptionAccountUsage"];
+      /** Format: date-time */
+      created_at: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @description Computer-Owner view of the host-local native Antigravity Account Vault and current active native account. */
+    AntigravityNativeVaultView: {
+      computer_id: string;
+      viewer_is_owner: boolean;
+      storage_mode: components["schemas"]["SubscriptionAccountStorageMode"];
+      revision?: string;
+      current_account: components["schemas"]["AntigravityNativeCurrentAccount"];
+      accounts: components["schemas"]["AntigravityNativeAccount"][];
+      changed?: boolean;
+      deduplicated?: boolean;
+      target_account_id?: string;
+      invalidated_ok?: boolean;
+    };
+    /** @description Optional payload when saving the currently signed-in native Antigravity account into the host-local Vault. */
+    AntigravityNativeSaveCurrentRequest: {
+      display_name?: string;
+    };
+    /** @description Request payload to switch the host Computer's native Antigravity credential store to a saved Vault account. */
+    AntigravityNativeSelectRequest: {
+      account_id: string;
+      expected_revision?: string;
+    };
+    /** @description Request payload to atomically reorder failover priorities across saved native Antigravity Vault accounts. */
+    AntigravityNativeReorderRequest: {
+      account_ids: string[];
+    };
+    /** @description Request payload to clear bucketed cooldown or auth-expired state on a saved native Antigravity Vault account. */
+    AntigravityNativeResetCooldownRequest: {
+      account_id: string;
+    };
+    /** @description Patch payload to rename, re-prioritize, or enable/disable a saved native Antigravity Vault account. */
+    AntigravityNativeUpdateRequest: {
+      display_name?: string;
       priority?: number;
       enabled?: boolean;
     };
@@ -18786,6 +19003,236 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  listLocalComputerAntigravityAccounts: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Native Antigravity Account Vault view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AntigravityNativeVaultView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  saveCurrentLocalComputerAntigravityAccount: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AntigravityNativeSaveCurrentRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated native Antigravity Account Vault view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AntigravityNativeVaultView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  selectLocalComputerAntigravityAccount: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AntigravityNativeSelectRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated native Antigravity Account Vault view after account switch. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AntigravityNativeVaultView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  reorderLocalComputerAntigravityAccounts: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AntigravityNativeReorderRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated native Antigravity Account Vault view with new priority ordering. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AntigravityNativeVaultView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  resetLocalComputerAntigravityAccountCooldown: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AntigravityNativeResetCooldownRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated native Antigravity Account Vault view after cooldown reset. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AntigravityNativeVaultView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteLocalComputerAntigravityAccount: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        accountId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Updated native Antigravity Account Vault view after account removal. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AntigravityNativeVaultView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateLocalComputerAntigravityAccount: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        accountId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AntigravityNativeUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated native Antigravity Account Vault view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AntigravityNativeVaultView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getLocalComputerModelSource: {

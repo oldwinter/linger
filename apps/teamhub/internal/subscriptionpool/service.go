@@ -4,6 +4,7 @@ package subscriptionpool
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -97,22 +98,27 @@ type Usage struct {
 
 // Account is one named subscription account profile bound to a Local Computer.
 type Account struct {
-	ID            string
-	ComputerID    string
-	TenantID      string
-	OwnerActorID  string
-	Runtime       string
-	Label         string
-	HomeDir       string
-	ConfigRef     string
-	Priority      int
-	Enabled       bool
-	Status        string
-	CooldownUntil *time.Time
-	LastError     string
-	Usage         Usage
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	ID              string
+	ComputerID      string
+	TenantID        string
+	OwnerActorID    string
+	Runtime         string
+	Label           string
+	HomeDir         string
+	ConfigRef       string
+	Priority        int
+	Enabled         bool
+	Status          string
+	CooldownUntil   *time.Time
+	BucketCooldowns map[string]time.Time
+	AccountEmail    string
+	AccountSubject  string
+	IsNativeActive  bool
+	StorageMode     string
+	LastError       string
+	Usage           Usage
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }
 
 // Summary aggregates health counts and token telemetry across a pool view.
@@ -165,12 +171,13 @@ type UpdateInput struct {
 
 // Service manages subscription account profiles in PostgreSQL.
 type Service struct {
-	pool           *pgxpool.Pool
-	mu             sync.RWMutex
-	now            func() time.Time
-	onAccountReady func(ctx context.Context, tenantID, runtime string)
-	syncPusher     SyncPusher
-	logger         *slog.Logger
+	pool                   *pgxpool.Pool
+	mu                     sync.RWMutex
+	now                    func() time.Time
+	onAccountReady         func(ctx context.Context, tenantID, runtime string)
+	syncPusher             SyncPusher
+	antigravityVaultCaller AntigravityVaultCaller
+	logger                 *slog.Logger
 }
 
 // New constructs a subscription account pool service backed by pool.
@@ -367,7 +374,7 @@ func (s *Service) Create(ctx context.Context, tenantID, ownerActorID, computerID
 	if err := tx.Commit(ctx); err != nil {
 		return Account{}, err
 	}
-	created := accountFromRow(row, true)
+	created := accountFromRow(row, true, s.currentTime())
 	s.pushConfigToDaemon(ctx, tenantID, ownerActorID, computerID, nil)
 	if created.Enabled && created.Status == StatusReady {
 		s.notifyAccountReady(ctx, tenantID, created.Runtime)
@@ -481,7 +488,7 @@ func (s *Service) Update(ctx context.Context, tenantID, computerID, accountID st
 		return Account{}, err
 	}
 
-	updated := accountFromRow(updatedRow, true)
+	updated := accountFromRow(updatedRow, true, now)
 	s.pushConfigToDaemon(ctx, updated.TenantID, updated.OwnerActorID, computerID, nil)
 	if !wasReady && updated.Enabled && updated.Status == StatusReady {
 		s.notifyAccountReady(ctx, tenantID, updated.Runtime)
@@ -560,7 +567,7 @@ func (s *Service) ResetCooldown(ctx context.Context, tenantID, computerID, accou
 	if err := tx.Commit(ctx); err != nil {
 		return Account{}, err
 	}
-	updated := accountFromRow(row, true)
+	updated := accountFromRow(row, true, s.currentTime())
 	s.pushConfigToDaemon(ctx, updated.TenantID, updated.OwnerActorID, computerID, []string{updated.ID})
 	if updated.Enabled && updated.Status == StatusReady {
 		s.notifyAccountReady(ctx, tenantID, updated.Runtime)
@@ -586,7 +593,7 @@ func (s *Service) listAccounts(ctx context.Context, computerID string, viewerIsO
 	}
 	accounts := make([]Account, 0, len(rows))
 	for _, row := range rows {
-		accounts = append(accounts, accountFromRow(row, viewerIsOwner))
+		accounts = append(accounts, accountFromRow(row, viewerIsOwner, now))
 	}
 	return accounts, nil
 }
@@ -716,18 +723,20 @@ func isSafeAbsoluteOrHomePath(raw string) bool {
 	return false
 }
 
-func accountFromRow(row store.LocalComputerSubscriptionAccount, includePaths bool) Account {
+func accountFromRow(row store.LocalComputerSubscriptionAccount, includePrivate bool, now time.Time) Account {
 	acct := Account{
-		ID:           row.ID,
-		ComputerID:   row.ComputerID,
-		TenantID:     row.TenantID,
-		OwnerActorID: row.OwnerActorID,
-		Runtime:      row.Runtime,
-		Label:        row.Label,
-		Priority:     int(row.Priority),
-		Enabled:      row.Enabled,
-		Status:       row.Status,
-		LastError:    row.LastError,
+		ID:             row.ID,
+		ComputerID:     row.ComputerID,
+		TenantID:       row.TenantID,
+		OwnerActorID:   row.OwnerActorID,
+		Runtime:        row.Runtime,
+		Label:          row.Label,
+		Priority:       int(row.Priority),
+		Enabled:        row.Enabled,
+		Status:         row.Status,
+		IsNativeActive: row.IsNativeActive,
+		StorageMode:    strings.TrimSpace(row.StorageMode),
+		LastError:      row.LastError,
 		Usage: Usage{
 			InputTokens:     row.InputTokens,
 			OutputTokens:    row.OutputTokens,
@@ -737,13 +746,18 @@ func accountFromRow(row store.LocalComputerSubscriptionAccount, includePaths boo
 		CreatedAt: row.CreatedAt.Time.UTC(),
 		UpdatedAt: row.UpdatedAt.Time.UTC(),
 	}
-	if includePaths {
+	if includePrivate {
 		acct.HomeDir = row.HomeDir
 		acct.ConfigRef = row.ConfigRef
+		acct.AccountEmail = strings.TrimSpace(row.AccountEmail)
+		acct.AccountSubject = strings.TrimSpace(row.AccountSubject)
 	}
 	if row.CooldownUntil.Valid {
 		ts := row.CooldownUntil.Time.UTC()
 		acct.CooldownUntil = &ts
+	}
+	if activeBuckets := parseActiveBucketCooldownsJSON(row.BucketCooldowns, now); len(activeBuckets) > 0 {
+		acct.BucketCooldowns = activeBuckets
 	}
 	if row.WindowResetAt.Valid {
 		ts := row.WindowResetAt.Time.UTC()
@@ -754,6 +768,32 @@ func accountFromRow(row store.LocalComputerSubscriptionAccount, includePaths boo
 		acct.Usage.UpdatedAt = &ts
 	}
 	return acct
+}
+
+func parseActiveBucketCooldownsJSON(raw []byte, now time.Time) map[string]time.Time {
+	if len(raw) == 0 {
+		return nil
+	}
+	var parsed map[string]string
+	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Time, len(parsed))
+	for bucket, tsRaw := range parsed {
+		key := strings.ToLower(strings.TrimSpace(bucket))
+		if key == "" {
+			continue
+		}
+		ts := parseOptionalRFC3339(tsRaw)
+		if ts == nil || !ts.After(now) {
+			continue
+		}
+		out[key] = ts.UTC()
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func isUniqueViolation(err error) bool {

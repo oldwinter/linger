@@ -64,7 +64,7 @@ INSERT INTO local_computer_subscription_accounts (
     $10::boolean,
     $11::text
 )
-RETURNING id, computer_id, tenant_id, owner_actor_id, runtime, label, home_dir, config_ref, priority, enabled, status, cooldown_until, last_error, input_tokens, output_tokens, cache_read_tokens, requests_count, window_reset_at, usage_updated_at, created_at, updated_at
+RETURNING id, computer_id, tenant_id, owner_actor_id, runtime, label, home_dir, config_ref, priority, enabled, status, cooldown_until, last_error, input_tokens, output_tokens, cache_read_tokens, requests_count, window_reset_at, usage_updated_at, created_at, updated_at, bucket_cooldowns, account_email, account_subject, is_native_active, storage_mode
 `
 
 type CreateLocalComputerSubscriptionAccountParams struct {
@@ -118,6 +118,11 @@ func (q *Queries) CreateLocalComputerSubscriptionAccount(ctx context.Context, ar
 		&i.UsageUpdatedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.BucketCooldowns,
+		&i.AccountEmail,
+		&i.AccountSubject,
+		&i.IsNativeActive,
+		&i.StorageMode,
 	)
 	return i, err
 }
@@ -142,7 +147,7 @@ func (q *Queries) DeleteLocalComputerSubscriptionAccount(ctx context.Context, ar
 }
 
 const getLocalComputerSubscriptionAccount = `-- name: GetLocalComputerSubscriptionAccount :one
-SELECT id, computer_id, tenant_id, owner_actor_id, runtime, label, home_dir, config_ref, priority, enabled, status, cooldown_until, last_error, input_tokens, output_tokens, cache_read_tokens, requests_count, window_reset_at, usage_updated_at, created_at, updated_at
+SELECT id, computer_id, tenant_id, owner_actor_id, runtime, label, home_dir, config_ref, priority, enabled, status, cooldown_until, last_error, input_tokens, output_tokens, cache_read_tokens, requests_count, window_reset_at, usage_updated_at, created_at, updated_at, bucket_cooldowns, account_email, account_subject, is_native_active, storage_mode
 FROM local_computer_subscription_accounts
 WHERE id=$1::text
   AND computer_id=$2::text
@@ -178,12 +183,17 @@ func (q *Queries) GetLocalComputerSubscriptionAccount(ctx context.Context, arg G
 		&i.UsageUpdatedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.BucketCooldowns,
+		&i.AccountEmail,
+		&i.AccountSubject,
+		&i.IsNativeActive,
+		&i.StorageMode,
 	)
 	return i, err
 }
 
 const listLocalComputerSubscriptionAccounts = `-- name: ListLocalComputerSubscriptionAccounts :many
-SELECT id, computer_id, tenant_id, owner_actor_id, runtime, label, home_dir, config_ref, priority, enabled, status, cooldown_until, last_error, input_tokens, output_tokens, cache_read_tokens, requests_count, window_reset_at, usage_updated_at, created_at, updated_at
+SELECT id, computer_id, tenant_id, owner_actor_id, runtime, label, home_dir, config_ref, priority, enabled, status, cooldown_until, last_error, input_tokens, output_tokens, cache_read_tokens, requests_count, window_reset_at, usage_updated_at, created_at, updated_at, bucket_cooldowns, account_email, account_subject, is_native_active, storage_mode
 FROM local_computer_subscription_accounts
 WHERE computer_id=$1::text
   AND ($2::text='' OR runtime=$2::text)
@@ -226,6 +236,11 @@ func (q *Queries) ListLocalComputerSubscriptionAccounts(ctx context.Context, arg
 			&i.UsageUpdatedAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.BucketCooldowns,
+			&i.AccountEmail,
+			&i.AccountSubject,
+			&i.IsNativeActive,
+			&i.StorageMode,
 		); err != nil {
 			return nil, err
 		}
@@ -278,7 +293,7 @@ SET status='rate_limited',
     updated_at=clock_timestamp()
 WHERE id=$3::text
   AND computer_id=$4::text
-RETURNING id, computer_id, tenant_id, owner_actor_id, runtime, label, home_dir, config_ref, priority, enabled, status, cooldown_until, last_error, input_tokens, output_tokens, cache_read_tokens, requests_count, window_reset_at, usage_updated_at, created_at, updated_at
+RETURNING id, computer_id, tenant_id, owner_actor_id, runtime, label, home_dir, config_ref, priority, enabled, status, cooldown_until, last_error, input_tokens, output_tokens, cache_read_tokens, requests_count, window_reset_at, usage_updated_at, created_at, updated_at, bucket_cooldowns, account_email, account_subject, is_native_active, storage_mode
 `
 
 type MarkLocalComputerSubscriptionAccountRateLimitedParams struct {
@@ -318,6 +333,11 @@ func (q *Queries) MarkLocalComputerSubscriptionAccountRateLimited(ctx context.Co
 		&i.UsageUpdatedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.BucketCooldowns,
+		&i.AccountEmail,
+		&i.AccountSubject,
+		&i.IsNativeActive,
+		&i.StorageMode,
 	)
 	return i, err
 }
@@ -351,7 +371,7 @@ SET input_tokens=input_tokens+$1::bigint,
     updated_at=clock_timestamp()
 WHERE id=$5::text
   AND computer_id=$6::text
-RETURNING id, computer_id, tenant_id, owner_actor_id, runtime, label, home_dir, config_ref, priority, enabled, status, cooldown_until, last_error, input_tokens, output_tokens, cache_read_tokens, requests_count, window_reset_at, usage_updated_at, created_at, updated_at
+RETURNING id, computer_id, tenant_id, owner_actor_id, runtime, label, home_dir, config_ref, priority, enabled, status, cooldown_until, last_error, input_tokens, output_tokens, cache_read_tokens, requests_count, window_reset_at, usage_updated_at, created_at, updated_at, bucket_cooldowns, account_email, account_subject, is_native_active, storage_mode
 `
 
 type RecordLocalComputerSubscriptionAccountUsageParams struct {
@@ -395,6 +415,11 @@ func (q *Queries) RecordLocalComputerSubscriptionAccountUsage(ctx context.Contex
 		&i.UsageUpdatedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.BucketCooldowns,
+		&i.AccountEmail,
+		&i.AccountSubject,
+		&i.IsNativeActive,
+		&i.StorageMode,
 	)
 	return i, err
 }
@@ -403,11 +428,12 @@ const resetLocalComputerSubscriptionAccountCooldown = `-- name: ResetLocalComput
 UPDATE local_computer_subscription_accounts
 SET status=CASE WHEN enabled THEN 'ready' ELSE 'disabled' END,
     cooldown_until=NULL,
+    bucket_cooldowns='{}'::jsonb,
     last_error='',
     updated_at=clock_timestamp()
 WHERE id=$1::text
   AND computer_id=$2::text
-RETURNING id, computer_id, tenant_id, owner_actor_id, runtime, label, home_dir, config_ref, priority, enabled, status, cooldown_until, last_error, input_tokens, output_tokens, cache_read_tokens, requests_count, window_reset_at, usage_updated_at, created_at, updated_at
+RETURNING id, computer_id, tenant_id, owner_actor_id, runtime, label, home_dir, config_ref, priority, enabled, status, cooldown_until, last_error, input_tokens, output_tokens, cache_read_tokens, requests_count, window_reset_at, usage_updated_at, created_at, updated_at, bucket_cooldowns, account_email, account_subject, is_native_active, storage_mode
 `
 
 type ResetLocalComputerSubscriptionAccountCooldownParams struct {
@@ -440,6 +466,11 @@ func (q *Queries) ResetLocalComputerSubscriptionAccountCooldown(ctx context.Cont
 		&i.UsageUpdatedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.BucketCooldowns,
+		&i.AccountEmail,
+		&i.AccountSubject,
+		&i.IsNativeActive,
+		&i.StorageMode,
 	)
 	return i, err
 }
@@ -456,7 +487,7 @@ SET label=$1::text,
     updated_at=clock_timestamp()
 WHERE id=$8::text
   AND computer_id=$9::text
-RETURNING id, computer_id, tenant_id, owner_actor_id, runtime, label, home_dir, config_ref, priority, enabled, status, cooldown_until, last_error, input_tokens, output_tokens, cache_read_tokens, requests_count, window_reset_at, usage_updated_at, created_at, updated_at
+RETURNING id, computer_id, tenant_id, owner_actor_id, runtime, label, home_dir, config_ref, priority, enabled, status, cooldown_until, last_error, input_tokens, output_tokens, cache_read_tokens, requests_count, window_reset_at, usage_updated_at, created_at, updated_at, bucket_cooldowns, account_email, account_subject, is_native_active, storage_mode
 `
 
 type UpdateLocalComputerSubscriptionAccountParams struct {
@@ -506,6 +537,11 @@ func (q *Queries) UpdateLocalComputerSubscriptionAccount(ctx context.Context, ar
 		&i.UsageUpdatedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.BucketCooldowns,
+		&i.AccountEmail,
+		&i.AccountSubject,
+		&i.IsNativeActive,
+		&i.StorageMode,
 	)
 	return i, err
 }

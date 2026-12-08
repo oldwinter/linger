@@ -276,6 +276,12 @@ const agentFrames = [
   },
   {
     type: "execute",
+    kind: "antigravity_vault",
+    ...localCapability,
+    action: "list",
+  },
+  {
+    type: "execute",
     kind: "google_direct",
     ...localCapability,
     action: "status",

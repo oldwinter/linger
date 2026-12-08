@@ -29,6 +29,16 @@ func (a *App) registerSubscriptionAccounts(cfg config.Config, deps Deps) {
 			a.logger,
 		))
 	}
+	if deps.AntigravityVaultCaller != nil {
+		svc.SetAntigravityVaultCaller(deps.AntigravityVaultCaller)
+	} else if cfg.NodeServicesURL != "" && cfg.NodeServicesInternalToken != "" {
+		svc.SetAntigravityVaultCaller(subscriptionpool.NewHTTPAntigravityVaultCaller(
+			cfg.NodeServicesURL,
+			cfg.NodeServicesInternalToken,
+			nil,
+			a.logger,
+		))
+	}
 	svc.SetOnAccountReady(func(ctx context.Context, tenantID, runtime string) {
 		reason := fmt.Sprintf("Subscription account for %s became ready; resuming waiting task.", runtime)
 		if a.reminders != nil {
@@ -85,13 +95,14 @@ type internalSubscriptionTelemetryRequest struct {
 }
 
 type internalSubscriptionProfileTelemetry struct {
-	ID            string                             `json:"id"`
-	Runtime       string                             `json:"runtime"`
-	Status        string                             `json:"status"`
-	CooldownUntil string                             `json:"cooldown_until,omitempty"`
-	LastError     string                             `json:"last_error,omitempty"`
-	Usage         internalSubscriptionTelemetryUsage `json:"usage"`
-	UpdatedAt     string                             `json:"updated_at,omitempty"`
+	ID              string                             `json:"id"`
+	Runtime         string                             `json:"runtime"`
+	Status          string                             `json:"status"`
+	CooldownUntil   string                             `json:"cooldown_until,omitempty"`
+	BucketCooldowns map[string]string                  `json:"bucket_cooldowns,omitempty"`
+	LastError       string                             `json:"last_error,omitempty"`
+	Usage           internalSubscriptionTelemetryUsage `json:"usage"`
+	UpdatedAt       string                             `json:"updated_at,omitempty"`
 }
 
 type internalSubscriptionTelemetryUsage struct {
@@ -129,6 +140,7 @@ func (a *App) reportInternalLocalComputerSubscriptionTelemetry(c *gin.Context) {
 			Runtime:         item.Runtime,
 			Status:          item.Status,
 			CooldownUntil:   parseInternalTimestamp(item.CooldownUntil),
+			BucketCooldowns: subscriptionpool.ParseBucketCooldownsStringMap(item.BucketCooldowns),
 			LastError:       item.LastError,
 			InputTokens:     item.Usage.InputTokens,
 			OutputTokens:    item.Usage.OutputTokens,
