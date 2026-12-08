@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -39,12 +40,15 @@ const (
 	maxCliActionDiffFieldRunes     = 120
 	maxCliActionDiffValueRunes     = 500
 	maxCliActionOutcomeRunes       = 400
+	maxCliActionNumberExponent     = 1000
+	maxCliActionNumberDigits       = 1024
 )
 
 var (
 	cliActionCodePattern   = regexp.MustCompile(`^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,2}$`)
 	cliActionDomainPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 	cliActionDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	jsonNumberPattern      = regexp.MustCompile(`^(-)?(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$`)
 
 	hostPathPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bfile://[^\s"'` + "`" + `<>|;,)\]}]+`),
@@ -315,11 +319,103 @@ func canonicalizeCliActionParams(raw json.RawMessage) (json.RawMessage, error) {
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return nil, ErrInvalid
 	}
-	canonical, err := json.Marshal(obj)
+	normalizedObj, err := canonicalizeCliActionJSONValue(obj)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	canonical, err := json.Marshal(normalizedObj)
 	if err != nil || len(canonical) > maxCliActionParamsBytes {
 		return nil, ErrInvalid
 	}
 	return json.RawMessage(canonical), nil
+}
+
+func canonicalizeCliActionJSONValue(v any) (any, error) {
+	switch typed := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, val := range typed {
+			normalized, err := canonicalizeCliActionJSONValue(val)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = normalized
+		}
+		return out, nil
+	case []any:
+		out := make([]any, len(typed))
+		for i, val := range typed {
+			normalized, err := canonicalizeCliActionJSONValue(val)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = normalized
+		}
+		return out, nil
+	case json.Number:
+		return canonicalizeJSONNumber(typed)
+	default:
+		return v, nil
+	}
+}
+
+// canonicalizeJSONNumber rewrites any RFC 8259 JSON number into an exact,
+// exponent-free decimal representation with redundant leading/trailing zeros
+// stripped and -0 normalized to 0 so PostgreSQL jsonb round-trips always
+// hash to the identical SHA-256 action digest.
+func canonicalizeJSONNumber(raw json.Number) (json.Number, error) {
+	s := strings.TrimSpace(string(raw))
+	matches := jsonNumberPattern.FindStringSubmatch(s)
+	if matches == nil {
+		return "", ErrInvalid
+	}
+	neg := matches[1] == "-"
+	intPart := matches[2]
+	fracPart := matches[3]
+	expPart := matches[4]
+
+	var exp int64
+	if expPart != "" {
+		parsed, err := strconv.ParseInt(expPart, 10, 64)
+		if err != nil || parsed < -maxCliActionNumberExponent || parsed > maxCliActionNumberExponent {
+			return "", ErrInvalid
+		}
+		exp = parsed
+	}
+
+	digits := strings.TrimLeft(intPart+fracPart, "0")
+	if digits == "" {
+		return json.Number("0"), nil
+	}
+	scale := int64(len(fracPart)) - exp
+	for len(digits) > 0 && digits[len(digits)-1] == '0' {
+		digits = digits[:len(digits)-1]
+		scale--
+	}
+
+	sign := ""
+	if neg {
+		sign = "-"
+	}
+	if scale <= 0 {
+		trailingZeros := int(-scale)
+		if len(digits)+trailingZeros > maxCliActionNumberDigits {
+			return "", ErrInvalid
+		}
+		return json.Number(sign + digits + strings.Repeat("0", trailingZeros)), nil
+	}
+	if int64(len(digits)) > scale {
+		if len(digits) > maxCliActionNumberDigits {
+			return "", ErrInvalid
+		}
+		split := len(digits) - int(scale)
+		return json.Number(sign + digits[:split] + "." + digits[split:]), nil
+	}
+	leadingZeros := int(scale) - len(digits)
+	if leadingZeros+len(digits) > maxCliActionNumberDigits {
+		return "", ErrInvalid
+	}
+	return json.Number(sign + "0." + strings.Repeat("0", leadingZeros) + digits), nil
 }
 
 func normalizeCliActionRequest(req CliActionConfirmationRequest) (CliActionConfirmationRequest, error) {
@@ -518,24 +614,43 @@ func reusePendingCliActionConfirmation(
 	return pending, true, nil
 }
 
+type cliActionOwnershipQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 // VerifyCliActionExecutionOwnership re-verifies in PostgreSQL that
 // sponsorActorID is still the active Sponsor of agentActorID in tenantID, and
-// when computerID is set, that the local_computers row still belongs to
-// tenantID and sponsorActorID and is not removed.
+// when computerID is set, that the Agent registration is still bound to
+// computerID and the local_computers row still belongs to tenantID and
+// sponsorActorID and is not removed.
 func (s *Service) VerifyCliActionExecutionOwnership(
 	ctx context.Context,
 	tenantID, agentActorID, sponsorActorID, computerID string,
 ) error {
-	if s == nil || s.pool == nil ||
+	if s == nil || s.pool == nil {
+		return ErrForbidden
+	}
+	return verifyCliActionExecutionOwnership(ctx, s.pool, tenantID, agentActorID, sponsorActorID, computerID)
+}
+
+func verifyCliActionExecutionOwnership(
+	ctx context.Context,
+	q cliActionOwnershipQuerier,
+	tenantID, agentActorID, sponsorActorID, computerID string,
+) error {
+	if q == nil ||
 		strings.TrimSpace(tenantID) == "" ||
 		strings.TrimSpace(agentActorID) == "" ||
 		strings.TrimSpace(sponsorActorID) == "" {
 		return ErrForbidden
 	}
-	var actualSponsor string
-	err := s.pool.QueryRow(ctx, `SELECT created_by_actor_id FROM agent_registrations
+	var (
+		actualSponsor    string
+		actualComputerID string
+	)
+	err := q.QueryRow(ctx, `SELECT created_by_actor_id, COALESCE(computer_id, '') FROM agent_registrations
  WHERE actor_id=$1 AND tenant_id=$2 AND status='active'`,
-		agentActorID, tenantID).Scan(&actualSponsor)
+		agentActorID, tenantID).Scan(&actualSponsor, &actualComputerID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrForbidden
 	}
@@ -548,11 +663,14 @@ func (s *Service) VerifyCliActionExecutionOwnership(
 	if strings.TrimSpace(computerID) == "" {
 		return nil
 	}
+	if subtle.ConstantTimeCompare([]byte(actualComputerID), []byte(computerID)) != 1 {
+		return ErrForbidden
+	}
 	var (
 		ownerActorID string
 		status       string
 	)
-	err = s.pool.QueryRow(ctx, `SELECT owner_actor_id, status FROM local_computers
+	err = q.QueryRow(ctx, `SELECT owner_actor_id, status FROM local_computers
  WHERE computer_id=$1 AND owner_tenant_id=$2 AND removed_at IS NULL`,
 		computerID, tenantID).Scan(&ownerActorID, &status)
 	if errors.Is(err, pgx.ErrNoRows) {

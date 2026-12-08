@@ -71,6 +71,41 @@ func TestSteerPayloadAllowed(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "non-humanWaiting agent_runtime routine wake blocked",
+			payload: `{"acceptedNotification":{"inboxId":"room:r1","messages":[{"messageKind":"agent_runtime","firedRoutine":true}]}}`,
+			want:    false,
+		},
+		{
+			name:    "non-humanWaiting agent_runtime proactive wake blocked",
+			payload: `{"acceptedNotification":{"inboxId":"room:r1","messages":[{"messageKind":"agent_runtime"}]}}`,
+			want:    false,
+		},
+		{
+			name:    "agent_runtime with explicit steer allowed when not external",
+			payload: `{"acceptedNotification":{"inboxId":"room:r1","messages":[{"messageKind":"agent_runtime","deliveryMode":"steer"}]}}`,
+			want:    true,
+		},
+		{
+			name:    "task_terminal_notice allowed when not external",
+			payload: `{"acceptedNotification":{"inboxId":"room:r1","messages":[{"messageKind":"task_terminal_notice"}]}}`,
+			want:    true,
+		},
+		{
+			name:    "unknown messageKind without explicit steer blocked",
+			payload: `{"acceptedNotification":{"inboxId":"room:r1","messages":[{"messageKind":"custom_wake"}]}}`,
+			want:    false,
+		},
+		{
+			name:    "top-level non-humanWaiting agent_runtime blocked",
+			payload: `{"messageId":"internal-1","messageKind":"agent_runtime"}`,
+			want:    false,
+		},
+		{
+			name:    "top-level humanWaiting agent_runtime allowed",
+			payload: `{"messageId":"internal-1","messageKind":"agent_runtime","humanWaiting":true}`,
+			want:    true,
+		},
+		{
 			name:    "taskmeta callback allowed",
 			payload: `{"acceptedNotification":{"inboxId":"taskmeta:task-1","messages":[{"authorType":"agent"}]}}`,
 			want:    true,

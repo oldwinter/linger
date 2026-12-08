@@ -19,12 +19,13 @@ const DefaultOnceWaitTTL = 30 * 24 * time.Hour
 // OnceWaitEvent describes an incoming external event that may satisfy one or
 // more active once_wait Routines before their deadlines arrive.
 type OnceWaitEvent struct {
-	TenantID     string
-	OwnerActorID string
-	Source       string
-	Key          string
-	EventKind    string
-	Summary      string
+	TenantID          string
+	OwnerActorID      string
+	Source            string
+	Key               string
+	EventKind         string
+	Summary           string
+	WebhookEndpointID string
 }
 
 // OnceWaitTriggerResult records one once_wait Routine fired and archived by an
@@ -158,7 +159,7 @@ func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, eve
 		return OnceWaitTriggerResult{}, false, nil
 	}
 	extra := formatOnceWaitEventContext(event, now)
-	seq, messageID, _, err := deliverReminderWithExtra(ctx, tx, queries, finished, true, extra)
+	seq, messageID, _, err := deliverReminderWithExtra(ctx, tx, queries, finished, true, extra, true, event.WebhookEndpointID)
 	if err != nil {
 		return OnceWaitTriggerResult{}, false, err
 	}

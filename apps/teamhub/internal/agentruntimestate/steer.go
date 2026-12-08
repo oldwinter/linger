@@ -381,7 +381,7 @@ func verifySteerAssignmentBoundary(
 		if !runTaint.Tainted {
 			return ErrConflict
 		}
-		if contextTaint.LinkID != "" && runTaint.LinkID != "" && runTaint.LinkID != contextTaint.LinkID {
+		if contextTaint.LinkID != "" && runTaint.LinkID != contextTaint.LinkID {
 			return ErrConflict
 		}
 	}
@@ -390,15 +390,33 @@ func verifySteerAssignmentBoundary(
 		if !steerPayloadAllowed(row.Payload) {
 			return ErrConflict
 		}
+		var selection struct {
+			TargetRunID  string `json:"target_run_id"`
+			SteerActorID string `json:"steer_actor_id"`
+		}
+		if len(row.SelectionResult) > 0 && json.Unmarshal(row.SelectionResult, &selection) == nil {
+			if targetRunID := strings.TrimSpace(selection.TargetRunID); targetRunID != "" && targetRunID != run.RunID {
+				return ErrConflict
+			}
+		}
 		if row.SourceKind == "inbox" {
+			var payload struct {
+				SourceInboxIDs       []string `json:"sourceInboxIds"`
+				AcceptedNotification *struct {
+					InboxID  string `json:"inboxId"`
+					Messages []struct {
+						MessageKind   string `json:"messageKind"`
+						AuthorActorID string `json:"authorActorId"`
+					} `json:"messages"`
+				} `json:"acceptedNotification"`
+			}
+			_ = json.Unmarshal(row.Payload, &payload)
 			inboxID := strings.TrimSpace(row.SourceInboxID.String)
-			if inboxID == "" {
-				var payload struct {
-					SourceInboxIDs []string `json:"sourceInboxIds"`
-				}
-				if json.Unmarshal(row.Payload, &payload) == nil && len(payload.SourceInboxIDs) > 0 {
-					inboxID = strings.TrimSpace(payload.SourceInboxIDs[0])
-				}
+			if inboxID == "" && len(payload.SourceInboxIDs) > 0 {
+				inboxID = strings.TrimSpace(payload.SourceInboxIDs[0])
+			}
+			if inboxID == "" && payload.AcceptedNotification != nil {
+				inboxID = strings.TrimSpace(payload.AcceptedNotification.InboxID)
 			}
 			if inboxID != "" {
 				matches, err := queries.DoesAgentLocalRunMatchInbox(ctx, store.DoesAgentLocalRunMatchInboxParams{
@@ -412,19 +430,69 @@ func verifySteerAssignmentBoundary(
 					return ErrConflict
 				}
 			}
-			if row.SourceMessageID.Valid && row.SourceMessageID.String != "" && !strings.HasPrefix(inboxID, "taskmeta:") {
-				safety, err := queries.GetMessageSteerSafety(ctx, store.GetMessageSteerSafetyParams{
-					MessageID: row.SourceMessageID.String,
-					TenantID:  contextRow.TenantID,
-				})
-				if err != nil && !isNoRows(err) {
-					return err
+			if !strings.HasPrefix(inboxID, "taskmeta:") {
+				var (
+					isConversation bool
+					steerActorID   = strings.TrimSpace(selection.SteerActorID)
+				)
+				if payload.AcceptedNotification != nil {
+					for _, msg := range payload.AcceptedNotification.Messages {
+						if msg.MessageKind == "conversation" {
+							isConversation = true
+							if steerActorID == "" {
+								steerActorID = strings.TrimSpace(msg.AuthorActorID)
+							}
+						}
+					}
 				}
-				if err == nil {
-					if safety.ExternalNonOwner || safety.ExternalTrigger {
+				if row.SourceMessageID.Valid && row.SourceMessageID.String != "" {
+					safety, err := queries.GetMessageSteerSafety(ctx, store.GetMessageSteerSafetyParams{
+						MessageID: row.SourceMessageID.String,
+						TenantID:  contextRow.TenantID,
+					})
+					if err != nil && !isNoRows(err) {
+						return err
+					}
+					if err == nil {
+						if safety.ExternalNonOwner || safety.ExternalTrigger {
+							return ErrConflict
+						}
+						switch safety.MessageKind {
+						case "conversation":
+							if safety.DeliveryMode != "steer" {
+								return ErrConflict
+							}
+							isConversation = true
+							if steerActorID == "" {
+								steerActorID = strings.TrimSpace(safety.AuthorActorID)
+							}
+						case "agent_runtime":
+							if !safety.HumanWaiting && safety.DeliveryMode != "steer" {
+								return ErrConflict
+							}
+						case "task_terminal_notice":
+							// Task terminal notices retain immediate steering semantics.
+						default:
+							if safety.DeliveryMode != "steer" {
+								return ErrConflict
+							}
+						}
+					}
+				}
+				if isConversation {
+					if steerActorID == "" {
 						return ErrConflict
 					}
-					if safety.MessageKind == "conversation" && safety.DeliveryMode != "steer" {
+					allowed, err := queries.CanAgentActorSteerRun(ctx, store.CanAgentActorSteerRunParams{
+						TenantID:   contextRow.TenantID,
+						ContextKey: contextRow.ContextKey,
+						RunID:      run.RunID,
+						ActorID:    steerActorID,
+					})
+					if err != nil {
+						return err
+					}
+					if !allowed {
 						return ErrConflict
 					}
 				}
@@ -434,8 +502,26 @@ func verifySteerAssignmentBoundary(
 	return nil
 }
 
+func messageOriginAllowsSteer(messageKind, deliveryMode string, humanWaiting, externalTrigger, externalNonOwner bool) bool {
+	if externalNonOwner || externalTrigger || deliveryMode == "queue" {
+		return false
+	}
+	switch messageKind {
+	case "conversation":
+		return deliveryMode == "steer"
+	case "agent_runtime":
+		return humanWaiting || deliveryMode == "steer"
+	case "task_terminal_notice":
+		return true
+	default:
+		return deliveryMode == "steer"
+	}
+}
+
 func steerPayloadAllowed(raw []byte) bool {
 	var payload struct {
+		MessageKind          string `json:"messageKind"`
+		HumanWaiting         bool   `json:"humanWaiting"`
 		ExternalTrigger      bool   `json:"externalTrigger"`
 		ExternalNonOwner     bool   `json:"externalNonOwner"`
 		DeliveryMode         string `json:"deliveryMode"`
@@ -457,6 +543,15 @@ func steerPayloadAllowed(raw []byte) bool {
 		return false
 	}
 	if payload.AcceptedNotification == nil {
+		if payload.MessageKind != "" {
+			return messageOriginAllowsSteer(
+				payload.MessageKind,
+				payload.DeliveryMode,
+				payload.HumanWaiting,
+				payload.ExternalTrigger,
+				payload.ExternalNonOwner,
+			)
+		}
 		return true
 	}
 	isTaskCallback := strings.HasPrefix(payload.AcceptedNotification.InboxID, "taskmeta:")
@@ -467,7 +562,13 @@ func steerPayloadAllowed(raw []byte) bool {
 		if isTaskCallback {
 			continue
 		}
-		if msg.MessageKind == "conversation" && msg.DeliveryMode != "steer" {
+		if !messageOriginAllowsSteer(
+			msg.MessageKind,
+			msg.DeliveryMode,
+			msg.HumanWaiting,
+			msg.ExternalTrigger,
+			msg.ExternalNonOwner,
+		) {
 			return false
 		}
 	}

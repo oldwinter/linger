@@ -188,7 +188,7 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	}); err != nil {
 		return ScheduleResult{}, false, err
 	}
-	seq, messageID, dropped, err := deliverReminderWithExtra(ctx, tx, queries, record, true, extraContext)
+	seq, messageID, dropped, err := deliverReminderWithExtra(ctx, tx, queries, record, true, extraContext, false, "")
 	if err != nil {
 		return ScheduleResult{}, false, err
 	}
@@ -301,10 +301,10 @@ func requireTemplateAgentActive(ctx context.Context, queries *store.Queries, rec
 // queue instead (queue), so it never interrupts a conversation; a manual run
 // goes out at once.
 func deliverReminder(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, queue bool) (int64, string, bool, error) {
-	return deliverReminderWithExtra(ctx, tx, queries, record, queue, "")
+	return deliverReminderWithExtra(ctx, tx, queries, record, queue, "", false, "")
 }
 
-func deliverReminderWithExtra(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, queue bool, extraContext string) (int64, string, bool, error) {
+func deliverReminderWithExtra(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, queue bool, extraContext string, externalTrigger bool, webhookEndpointID string) (int64, string, bool, error) {
 	creator, err := queries.GetActor(ctx, store.GetActorParams{ID: record.CreatedByActorID, TenantID: record.TenantID})
 	if err != nil {
 		return 0, "", false, err
@@ -334,6 +334,7 @@ func deliverReminderWithExtra(ctx context.Context, tx pgx.Tx, queries *store.Que
 			if err := EnqueueTx(ctx, tx, Wake{
 				Source: source, TenantID: record.TenantID, RoomID: record.RoomID, Author: author, Agent: *mention,
 				Body: scheduleLabel(record.Name) + bodyInstruction, TrackingItemID: record.TrackingItemID.String,
+				WebhookEndpointID: webhookEndpointID, ExternalTrigger: externalTrigger,
 				FiredRoutine: origin,
 			}); err != nil {
 				return 0, "", dropped, err
@@ -348,6 +349,7 @@ func deliverReminderWithExtra(ctx context.Context, tx pgx.Tx, queries *store.Que
 	}
 	draft := messagecreation.Draft{
 		TenantID: record.TenantID, RoomID: record.RoomID, Author: author, Content: content, Kind: "conversation",
+		ExternalTrigger: externalTrigger,
 	}
 	if mention != nil {
 		draft.Kind, draft.FiredRoutine = "agent_runtime", origin

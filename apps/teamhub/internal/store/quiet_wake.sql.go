@@ -210,10 +210,10 @@ func (q *Queries) GetRoomLastConversationAt(ctx context.Context, roomID string) 
 
 const insertPendingWake = `-- name: InsertPendingWake :exec
 INSERT INTO proactive_pending_wakes (id, tenant_id, room_id, author_actor_id, agent_actor_id, body, tracking_item_id, source, connection_grant,
-                                     local_computer_id, webhook_endpoint_id, fired_routine_id, fired_routine_instruction, deliver_at, urgent)
+                                     local_computer_id, webhook_endpoint_id, fired_routine_id, fired_routine_instruction, deliver_at, urgent, external_trigger)
 VALUES ($1, $2, $3, $4,
         $5, $6, $7, $8, $9,
-        $10, $11, $12, $13, $14, $15)
+        $10, $11, $12, $13, $14, $15, $16)
 `
 
 type InsertPendingWakeParams struct {
@@ -232,6 +232,7 @@ type InsertPendingWakeParams struct {
 	FiredRoutineInstruction pgtype.Text        `json:"fired_routine_instruction"`
 	DeliverAt               pgtype.Timestamptz `json:"deliver_at"`
 	Urgent                  bool               `json:"urgent"`
+	ExternalTrigger         bool               `json:"external_trigger"`
 }
 
 func (q *Queries) InsertPendingWake(ctx context.Context, arg InsertPendingWakeParams) error {
@@ -251,6 +252,7 @@ func (q *Queries) InsertPendingWake(ctx context.Context, arg InsertPendingWakePa
 		arg.FiredRoutineInstruction,
 		arg.DeliverAt,
 		arg.Urgent,
+		arg.ExternalTrigger,
 	)
 	return err
 }
@@ -352,7 +354,7 @@ func (q *Queries) ListRoomConversationWindow(ctx context.Context, arg ListRoomCo
 }
 
 const listUndeliveredWakes = `-- name: ListUndeliveredWakes :many
-SELECT wake.id, wake.tenant_id, wake.room_id, wake.author_actor_id, wake.agent_actor_id, wake.body, wake.tracking_item_id, wake.created_at, wake.delivered_at, wake.source, wake.message_id, wake.connection_grant, wake.fired_routine_id, wake.fired_routine_instruction, wake.local_computer_id, wake.deliver_at, wake.urgent, wake.webhook_endpoint_id
+SELECT wake.id, wake.tenant_id, wake.room_id, wake.author_actor_id, wake.agent_actor_id, wake.body, wake.tracking_item_id, wake.created_at, wake.delivered_at, wake.source, wake.message_id, wake.connection_grant, wake.fired_routine_id, wake.fired_routine_instruction, wake.local_computer_id, wake.deliver_at, wake.urgent, wake.webhook_endpoint_id, wake.external_trigger
 FROM proactive_pending_wakes wake
 JOIN rooms room
   ON room.id=wake.room_id
@@ -390,6 +392,7 @@ func (q *Queries) ListUndeliveredWakes(ctx context.Context, roomID string) ([]Pr
 			&i.DeliverAt,
 			&i.Urgent,
 			&i.WebhookEndpointID,
+			&i.ExternalTrigger,
 		); err != nil {
 			return nil, err
 		}

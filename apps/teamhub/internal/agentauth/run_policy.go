@@ -107,11 +107,14 @@ func enforceStage1LegacyRunBinding(ctx context.Context, tx pgx.Tx, auth *Authori
 		return nil
 	}
 	runClaim := messagecreation.RunClaim(ctx)
+	matchedActiveTarget := false
 	if runClaim != "" {
 		if !validAuthTokenField(runClaim, 256) {
 			return ErrInvalid
 		}
-		if err := applyActiveLocalRunConstraints(ctx, tx, auth, runClaim); err != nil {
+		var err error
+		matchedActiveTarget, err = applyActiveLocalRunConstraints(ctx, tx, auth, runClaim)
+		if err != nil {
 			return err
 		}
 	}
@@ -174,10 +177,11 @@ func enforceStage1LegacyRunBinding(ctx context.Context, tx pgx.Tx, auth *Authori
 		return nil
 	}
 	// When a non-placement-bound legacy credential supplies an explicit target
-	// context but omits X-TeamHub-Run-Id on a non-Legacy action that disallows
-	// external non-Owner calls, still load any active restricted/tainted Run on
-	// that context so header omission cannot bypass taint or policy checks.
-	if runClaim == "" && policy.Tier != ActionTierLegacy && !policy.ExternalNonOwnerAllowed {
+	// context, still load any active restricted/tainted Run on that context
+	// whenever X-TeamHub-Run-Id was omitted or did not match an active running
+	// Run bound to that same target context (preventing forged, historical, or
+	// cross-context X-TeamHub-Run-Id bypasses).
+	if !matchedActiveTarget && ((policy.Tier != ActionTierLegacy && !policy.ExternalNonOwnerAllowed) || !policy.ReadOnlySweepAllowed) {
 		return applyActiveRestrictedRunForTarget(ctx, tx, auth)
 	}
 	return nil
@@ -242,7 +246,7 @@ func applyActiveRestrictedRunForTarget(ctx context.Context, tx pgx.Tx, auth *Aut
 	return nil
 }
 
-func applyActiveLocalRunConstraints(ctx context.Context, tx pgx.Tx, auth *Authorization, runID string) error {
+func applyActiveLocalRunConstraints(ctx context.Context, tx pgx.Tx, auth *Authorization, runID string) (bool, error) {
 	var (
 		status     string
 		policyMode string
@@ -262,21 +266,21 @@ func applyActiveLocalRunConstraints(ctx context.Context, tx pgx.Tx, auth *Author
 		&status, &policyMode, &execKind, &roomID, &taskID, &documentID, &taintRaw,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	auth.RunID = runID
 	if policyMode != "" && !validPolicyMode(policyMode) {
-		return ErrForbidden
+		return false, ErrForbidden
 	}
 	if policyMode == agentcredential.PolicyModeReadOnlySweep {
 		auth.PolicyMode = agentcredential.PolicyModeReadOnlySweep
 	}
 	if execKind == "alter_ego" {
 		if !taskID.Valid || strings.TrimSpace(taskID.String) == "" {
-			return ErrForbidden
+			return false, ErrForbidden
 		}
 		auth.ParticipantTaskID = taskID.String
 	}
@@ -284,9 +288,18 @@ func applyActiveLocalRunConstraints(ctx context.Context, tx pgx.Tx, auth *Author
 		auth.ExternalAttribution = externalAttributionFromTaint(taint)
 	}
 	if auth.Principal.PlacementBound && status != "queued" && status != "running" {
-		return ErrForbidden
+		return false, ErrForbidden
 	}
-	return nil
+	targetKind := auth.Target.Kind
+	targetID := auth.Target.ID
+	if targetKind == "room" && auth.RoomID != "" {
+		targetID = auth.RoomID
+	}
+	matchedActiveTarget := status == "running" &&
+		((targetKind == "room" && execKind == "meta" && roomID.Valid && roomID.String == targetID) ||
+			(targetKind == "task" && execKind == "alter_ego" && taskID.Valid && taskID.String == targetID) ||
+			(targetKind == "document" && execKind == "document" && documentID.Valid && documentID.String == targetID))
+	return matchedActiveTarget, nil
 }
 
 func requireMatchingActiveLocalRun(ctx context.Context, tx pgx.Tx, auth *Authorization, runClaim string) error {
