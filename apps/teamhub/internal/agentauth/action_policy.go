@@ -822,6 +822,9 @@ func policyStage1SensitiveWrite(ctx context.Context, action string, policy Actio
 	if policy.Tier == ActionTierB || policy.Tier == ActionTierC {
 		return true
 	}
+	if policy.Tier != ActionTierLegacy && !policy.ExternalNonOwnerAllowed {
+		return true
+	}
 	if action == "call_herdr_core" {
 		return !IsReadOnlyHerdrCoreTool(HerdrCoreToolFromContext(ctx))
 	}

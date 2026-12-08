@@ -171,6 +171,73 @@ func enforceStage1LegacyRunBinding(ctx context.Context, tx pgx.Tx, auth *Authori
 				return err
 			}
 		}
+		return nil
+	}
+	// When a non-placement-bound legacy credential supplies an explicit target
+	// context but omits X-TeamHub-Run-Id on a non-Legacy action that disallows
+	// external non-Owner calls, still load any active restricted/tainted Run on
+	// that context so header omission cannot bypass taint or policy checks.
+	if runClaim == "" && policy.Tier != ActionTierLegacy && !policy.ExternalNonOwnerAllowed {
+		return applyActiveRestrictedRunForTarget(ctx, tx, auth)
+	}
+	return nil
+}
+
+func applyActiveRestrictedRunForTarget(ctx context.Context, tx pgx.Tx, auth *Authorization) error {
+	var (
+		runID      string
+		policyMode string
+		execKind   string
+		taskID     pgtype.Text
+		taintRaw   []byte
+	)
+	targetKind := auth.Target.Kind
+	targetID := auth.Target.ID
+	if targetKind == "room" && auth.RoomID != "" {
+		targetID = auth.RoomID
+	}
+	err := tx.QueryRow(ctx, `SELECT run.run_id, run.policy_mode, exec.context_kind, exec.task_id, run.external_taint
+ FROM agent_local_runs run
+ JOIN agent_execution_contexts exec ON exec.context_key = run.context_key
+ WHERE exec.tenant_id = $1
+   AND exec.agent_actor_id = $2
+   AND run.status = 'running'
+   AND (
+       ($3 = 'room' AND exec.context_kind = 'meta' AND exec.room_id = $4)
+       OR ($3 = 'task' AND exec.context_kind = 'alter_ego' AND exec.task_id = $4)
+       OR ($3 = 'document' AND exec.context_kind = 'document' AND exec.document_id = $4)
+   )
+   AND (
+       exec.context_kind = 'alter_ego'
+       OR run.policy_mode = 'read_only_sweep'
+       OR (run.external_taint IS NOT NULL AND (run.external_taint->>'tainted')::boolean IS TRUE)
+   )
+ ORDER BY (run.external_taint IS NOT NULL AND (run.external_taint->>'tainted')::boolean IS TRUE) DESC,
+          run.started_at DESC NULLS LAST, run.run_id DESC
+ LIMIT 1`, auth.TenantID, auth.AgentActorID, targetKind, targetID).Scan(
+		&runID, &policyMode, &execKind, &taskID, &taintRaw,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	auth.RunID = runID
+	if policyMode != "" && !validPolicyMode(policyMode) {
+		return ErrForbidden
+	}
+	if policyMode == agentcredential.PolicyModeReadOnlySweep {
+		auth.PolicyMode = agentcredential.PolicyModeReadOnlySweep
+	}
+	if execKind == "alter_ego" {
+		if !taskID.Valid || strings.TrimSpace(taskID.String) == "" {
+			return ErrForbidden
+		}
+		auth.ParticipantTaskID = taskID.String
+	}
+	if taint := agentcredential.ParseExternalTaintJSON(taintRaw); taint.Tainted {
+		auth.ExternalAttribution = externalAttributionFromTaint(taint)
 	}
 	return nil
 }

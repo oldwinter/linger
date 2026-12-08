@@ -117,6 +117,9 @@ func TestCliActionConfirmationDraftValidationAndSanitization(t *testing.T) {
 	if draft.kind != DecisionKindCliActionConfirmation {
 		t.Fatalf("draft.kind=%q want %q", draft.kind, DecisionKindCliActionConfirmation)
 	}
+	if draft.lifetime != 10*time.Minute {
+		t.Fatalf("draft.lifetime=%v want %v", draft.lifetime, 10*time.Minute)
+	}
 	if !decisionRuns(draft.kind) {
 		t.Fatal("decisionRuns(DecisionKindCliActionConfirmation) must be true")
 	}
@@ -399,5 +402,73 @@ func TestReusePendingCliActionConfirmationReturnsExpiresAt(t *testing.T) {
 	}
 	if res.ExpiresAt == nil || !res.ExpiresAt.Equal(wantExp) {
 		t.Fatalf("ExpiresAt=%v want %v", res.ExpiresAt, wantExp)
+	}
+}
+
+func TestCliActionCodeSegmentsRationaleAndNoticeSanitization(t *testing.T) {
+	t.Parallel()
+
+	for _, valid := range []string{
+		"privacy.policy_downgrade",
+		"models.magpie_takeover",
+		"privacy.policy.downgrade",
+		"privacy.routing.downgrade",
+		"models.magpie.takeover",
+	} {
+		if !ValidCliActionCode(valid) {
+			t.Fatalf("expected ValidCliActionCode(%q) = true", valid)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		"privacy",
+		"a.b.c.d",
+		"Privacy.Policy",
+		"privacy.policy.",
+		"privacy..downgrade",
+		"privacy.policy downgrade",
+	} {
+		if ValidCliActionCode(invalid) {
+			t.Fatalf("expected ValidCliActionCode(%q) = false", invalid)
+		}
+	}
+
+	rawRationale := "Check /Users/alice/secret ~/.config/magpie/cfg.toml ~/.config/lingerx/auth.json ~/.ssh/id_rsa ~/.aws/credentials ~/.orca/db fi\u202ele:///Users/alice/key.pem"
+	sanitized := SanitizeCliActionRationale(rawRationale)
+	for _, leaked := range []string{"/Users/alice", "magpie/cfg.toml", "lingerx/auth.json", ".ssh", ".aws", ".orca", "file://", "key.pem"} {
+		if strings.Contains(sanitized, leaked) {
+			t.Fatalf("SanitizeCliActionRationale leaked %q in %q", leaked, sanitized)
+		}
+	}
+
+	viewJSON, _ := json.Marshal(CliActionConfirmationView{
+		ActionCode:   "privacy.policy.downgrade",
+		Domain:       "privacy",
+		RiskLevel:    "critical",
+		ActionDigest: strings.Repeat("d", 64),
+		CanRemember:  false,
+	})
+	notice, err := decisionNoticeText("decision_cli_2", decisionRecord{
+		Kind:   DecisionKindCliActionConfirmation,
+		Status: "succeeded",
+		View:   viewJSON,
+		Result: []byte(`{"outcome":"ok","data":{"path":"/Users/alice/vault.db","cfg":"~/.config/magpie/local.yaml","url":"file:///private/tmp/x"}}`),
+	})
+	if err != nil {
+		t.Fatalf("decisionNoticeText succeeded: %v", err)
+	}
+	for _, leaked := range []string{"/Users/alice", "magpie/local.yaml", "file://", "/private/tmp"} {
+		if strings.Contains(notice, leaked) {
+			t.Fatalf("succeeded notice leaked %q: %q", leaked, notice)
+		}
+	}
+	failedNotice, err := decisionNoticeText("decision_cli_3", decisionRecord{
+		Kind:   DecisionKindCliActionConfirmation,
+		Status: "failed",
+		View:   viewJSON,
+		Result: []byte(`{"outcome":"cannot read ~/.ssh/id_ed25519"}`),
+	})
+	if err != nil || strings.Contains(failedNotice, ".ssh") {
+		t.Fatalf("failed notice leaked path or errored: text=%q err=%v", failedNotice, err)
 	}
 }

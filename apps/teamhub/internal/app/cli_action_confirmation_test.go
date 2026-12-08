@@ -312,4 +312,36 @@ func TestCliActionConfirmationExecutorFiveStepSecurityGate(t *testing.T) {
 			t.Fatalf("toctou=%d exec=%d, want 1/0", handler.toctouN.Load(), handler.execN.Load())
 		}
 	})
+
+	t.Run("sanitizes host paths in handler outcome and result data", func(t *testing.T) {
+		handler := &stubCliActionHandler{
+			execFn: func(context.Context, typedcard.ClaimedDecision, typedcard.CliActionConfirmationRequest) (typedcard.DecisionResult, error) {
+				return typedcard.DecisionResult{
+					Status:  "succeeded",
+					Outcome: "updated ~/.config/magpie/config.toml and file:///Users/alice/secret.key",
+					Data: map[string]any{
+						"path":   "/Users/alice/Library/Application Support/LingerX/state.db",
+						"ssh":    "~/.ssh/id_ed25519",
+						"nested": []any{"~/.config/lingerx/token", "~/.aws/credentials", "~/.orca/state"},
+						"safe":   "ok",
+					},
+				}, nil
+			},
+		}
+		application := newAppWithHandler(handler, nil)
+
+		res, err := application.runCliActionConfirmationDecision(context.Background(), baseDecision)
+		if err != nil || res.Status != "succeeded" {
+			t.Fatalf("res=%+v err=%v", res, err)
+		}
+		encoded, _ := json.Marshal(res.Data)
+		for _, leaked := range []string{"/Users/alice", "magpie/config.toml", "file://", ".ssh", ".aws", ".orca", ".config/lingerx"} {
+			if strings.Contains(res.Outcome, leaked) || strings.Contains(string(encoded), leaked) {
+				t.Fatalf("executor leaked %q: outcome=%q data=%s", leaked, res.Outcome, encoded)
+			}
+		}
+		if !strings.Contains(string(encoded), `"safe":"ok"`) {
+			t.Fatalf("safe field altered: %s", encoded)
+		}
+	})
 }

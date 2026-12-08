@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -215,71 +214,36 @@ func (a *App) lookupLocalComputer(ctx context.Context, computerID string) (agent
 }
 
 // SanitizeAgentRationale strips ASCII/C1 control characters and Unicode bidi
-// override/isolate characters, collapses whitespace to single spaces, trims,
-// and truncates to at most 240 runes.
+// override/isolate characters, redacts host paths and file:// URLs, collapses
+// whitespace to single spaces, trims, and truncates to at most 240 runes.
 func SanitizeAgentRationale(raw string) string {
 	return typedcard.SanitizeCliActionRationale(raw)
 }
 
 // StripHostPaths redacts local host filesystem paths (/Users/..., /home/...,
-// /private/..., C:\Users\...) before returning data to Agents or confirmation
-// card views.
+// /private/..., home dotdirs/Library, file:// URLs, C:\Users\...) before
+// returning data to Agents or confirmation card views.
 func StripHostPaths(value string) string {
 	return typedcard.StripHostPaths(value)
 }
 
-// SanitizeJSONHostPaths recursively redacts host filesystem paths from any
-// JSON-compatible Go value (strings, slices, maps, and json.RawMessage).
+// SanitizeJSONHostPaths recursively redacts host filesystem paths and file://
+// URLs from any JSON-compatible Go value (strings, slices, maps,
+// json.RawMessage, and JSON-serializable structs).
 func SanitizeJSONHostPaths(v any) any {
-	switch typed := v.(type) {
-	case string:
-		return StripHostPaths(typed)
-	case []string:
-		out := make([]string, len(typed))
-		for i, item := range typed {
-			out[i] = StripHostPaths(item)
-		}
-		return out
-	case []any:
-		out := make([]any, len(typed))
-		for i, item := range typed {
-			out[i] = SanitizeJSONHostPaths(item)
-		}
-		return out
-	case map[string]any:
-		out := make(map[string]any, len(typed))
-		for key, val := range typed {
-			out[StripHostPaths(key)] = SanitizeJSONHostPaths(val)
-		}
-		return out
-	case json.RawMessage:
-		if len(bytes.TrimSpace(typed)) == 0 {
-			return typed
-		}
-		dec := json.NewDecoder(bytes.NewReader(typed))
-		dec.UseNumber()
-		var decoded any
-		if err := dec.Decode(&decoded); err != nil {
-			return json.RawMessage(StripHostPaths(string(typed)))
-		}
-		sanitized := SanitizeJSONHostPaths(decoded)
-		encoded, err := json.Marshal(sanitized)
-		if err != nil {
-			return typed
-		}
-		return json.RawMessage(encoded)
-	default:
-		return v
-	}
+	return typedcard.SanitizeJSONHostPaths(v)
 }
 
 // ResolveEffectiveRedact resolves whether sensitive fields must be redacted
 // in a CLI facade response. Redaction defaults to true, and requesting
-// redact=false is rejected under read_only_sweep, external non-Owner taint, or
-// Task alter_ego contexts.
+// redact=false is permitted only for anotherme Agents outside read_only_sweep,
+// external non-Owner taint, and Task alter_ego contexts.
 func ResolveEffectiveRedact(auth agentauth.Authorization, requested *bool) (bool, error) {
 	if requested == nil || *requested {
 		return true, nil
+	}
+	if auth.Principal == nil || auth.AgentType != "anotherme" {
+		return true, agentauth.ErrForbidden
 	}
 	if auth.IsReadOnlySweep() {
 		return true, agentauth.ErrReadOnlySweepForbidden
@@ -415,6 +379,10 @@ func (a *App) createAndWriteCliConfirmation(
 			View:    view,
 		},
 	})
+	if errors.Is(err, typedcard.ErrInvalid) && !errors.Is(err, typedcard.ErrAssigneeNotMember) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Confirmation request is invalid")
+		return false
+	}
 	if a.writeDecisionRequestError(c, err) {
 		return false
 	}

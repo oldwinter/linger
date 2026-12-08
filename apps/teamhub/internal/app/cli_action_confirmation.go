@@ -175,6 +175,12 @@ func (a *App) runCliActionConfirmationDecision(
 		a.auditCliActionDecision(ctx, decision, req, "error", "execution_error")
 		return typedcard.DecisionResult{}, err
 	}
+	if result.Outcome != "" {
+		result.Outcome = typedcard.SanitizeCliActionOutcome(result.Outcome)
+	}
+	if result.Data != nil {
+		result.Data = SanitizeJSONHostPaths(result.Data)
+	}
 	a.auditCliActionDecision(ctx, decision, req, result.Status, "executed")
 	return result, nil
 }

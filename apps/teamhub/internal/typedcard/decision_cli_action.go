@@ -22,6 +22,7 @@ import (
 )
 
 const (
+	cliActionConfirmationTTL       = 10 * time.Minute
 	maxCliActionCodeLen            = 96
 	maxCliActionDomainLen          = 48
 	maxCliActionParamsBytes        = 32 * 1024
@@ -34,15 +35,17 @@ const (
 )
 
 var (
-	cliActionCodePattern   = regexp.MustCompile(`^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$`)
+	cliActionCodePattern   = regexp.MustCompile(`^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,2}$`)
 	cliActionDomainPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 	cliActionDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 	hostPathPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\bfile://[^\s"'` + "`" + `<>|;,)\]}]+`),
 		regexp.MustCompile(`/Users/[^/\s"'` + "`" + `<>|;,)\]}]+/Library/Application Support(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
 		regexp.MustCompile(`/Library/Application Support/LingerX(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
+		regexp.MustCompile(`~/Library/Application Support(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
 		regexp.MustCompile(`(?:/Users|/home|/private|/var/folders)/[^\s"'` + "`" + `<>|;,)\]}]+`),
-		regexp.MustCompile(`~/(?:\.lingerx|Library)(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
+		regexp.MustCompile(`~/(?:\.[A-Za-z0-9_.-]+|Library)(?:/[^\s"'` + "`" + `<>|;,)\]}]*)?`),
 		regexp.MustCompile(`[A-Za-z]:\\Users\\[^\s"'` + "`" + `<>|;,)\]}]+`),
 		regexp.MustCompile(`[A-Za-z]:/Users/[^\s"'` + "`" + `<>|;,)\]}]+`),
 	}
@@ -103,8 +106,8 @@ type cliActionDigestPayload struct {
 	Params               json.RawMessage `json:"params"`
 }
 
-// ValidCliActionCode reports whether code conforms to the canonical
-// domain.action identifier format.
+// ValidCliActionCode reports whether code conforms to the canonical 2- or
+// 3-segment domain.action / domain.scope.action identifier format.
 func ValidCliActionCode(code string) bool {
 	return len(code) > 0 && len(code) <= maxCliActionCodeLen && cliActionCodePattern.MatchString(code)
 }
@@ -151,21 +154,22 @@ func VerifyCliActionDigest(req CliActionConfirmationRequest) bool {
 }
 
 // SanitizeCliActionRationale removes ASCII/C1 control characters and Unicode
-// bidirectional override/isolate controls, collapses whitespace to single
-// spaces, and truncates to at most 240 runes.
+// bidirectional override/isolate controls, redacts local host filesystem paths
+// and file:// URLs, collapses whitespace to single spaces, and truncates to at
+// most 240 runes.
 func SanitizeCliActionRationale(raw string) string {
-	return sanitizeCliActionPlainText(raw, maxCliActionRationaleRunes)
+	return sanitizeCliActionRedactedText(raw, maxCliActionRationaleRunes)
 }
 
 // SanitizeCliActionOutcome sanitizes an executor outcome fragment for safe
 // storage and display on decision cards and handoff notices.
 func SanitizeCliActionOutcome(raw string) string {
-	return sanitizeCliActionPlainText(StripHostPaths(raw), maxCliActionOutcomeRunes)
+	return sanitizeCliActionRedactedText(raw, maxCliActionOutcomeRunes)
 }
 
-// StripHostPaths redacts local host filesystem paths (macOS, Linux, and
-// Windows user/private paths) before returning text to Agents or confirmation
-// card views.
+// StripHostPaths redacts local host filesystem paths (macOS, Linux, Windows
+// user/private paths, home dotdirs/Library paths, and file:// URLs) before
+// returning text to Agents or confirmation card views.
 func StripHostPaths(value string) string {
 	out := value
 	for _, pattern := range hostPathPatterns {
@@ -174,8 +178,78 @@ func StripHostPaths(value string) string {
 	return out
 }
 
-func sanitizeCliActionPlainText(raw string, maxRunes int) string {
-	cleaned := strings.Map(func(r rune) rune {
+// SanitizeJSONHostPaths recursively redacts host filesystem paths and file://
+// URLs from any JSON-compatible value (strings, slices, maps, json.RawMessage,
+// and JSON-serializable Go structs).
+func SanitizeJSONHostPaths(v any) any {
+	switch typed := v.(type) {
+	case nil, bool, string, json.Number,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64:
+		if s, ok := typed.(string); ok {
+			return StripHostPaths(s)
+		}
+		return v
+	case []string:
+		out := make([]string, len(typed))
+		for i, item := range typed {
+			out[i] = StripHostPaths(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = SanitizeJSONHostPaths(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, val := range typed {
+			out[StripHostPaths(key)] = SanitizeJSONHostPaths(val)
+		}
+		return out
+	case json.RawMessage:
+		if len(bytes.TrimSpace(typed)) == 0 {
+			return typed
+		}
+		dec := json.NewDecoder(bytes.NewReader(typed))
+		dec.UseNumber()
+		var decoded any
+		if err := dec.Decode(&decoded); err != nil {
+			return json.RawMessage(StripHostPaths(string(typed)))
+		}
+		sanitized := SanitizeJSONHostPaths(decoded)
+		encoded, err := json.Marshal(sanitized)
+		if err != nil {
+			return typed
+		}
+		return json.RawMessage(encoded)
+	default:
+		encoded, err := json.Marshal(v)
+		if err != nil {
+			return v
+		}
+		dec := json.NewDecoder(bytes.NewReader(encoded))
+		dec.UseNumber()
+		var decoded any
+		if err := dec.Decode(&decoded); err != nil {
+			return v
+		}
+		return SanitizeJSONHostPaths(decoded)
+	}
+}
+
+func sanitizeCliActionRedactedText(raw string, maxRunes int) string {
+	// Strip control and bidi override runes before matching host path patterns
+	// so directional controls cannot split prefixes such as file:// or /Users/.
+	cleaned := StripHostPaths(stripControlAndBidi(raw))
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	return truncateRunes(cleaned, maxRunes)
+}
+
+func stripControlAndBidi(raw string) string {
+	return strings.Map(func(r rune) rune {
 		if isBidiControlRune(r) {
 			return -1
 		}
@@ -188,7 +262,10 @@ func sanitizeCliActionPlainText(raw string, maxRunes int) string {
 		}
 		return r
 	}, raw)
-	cleaned = strings.Join(strings.Fields(cleaned), " ")
+}
+
+func sanitizeCliActionPlainText(raw string, maxRunes int) string {
+	cleaned := strings.Join(strings.Fields(stripControlAndBidi(raw)), " ")
 	return truncateRunes(cleaned, maxRunes)
 }
 
@@ -315,7 +392,7 @@ func (c CliActionConfirmationDecision) draft() (decisionDraft, error) {
 	}
 	view.ActionDigest = digest
 	view.AgentRationale = SanitizeCliActionRationale(view.AgentRationale)
-	view.TargetSummary = sanitizeCliActionPlainText(StripHostPaths(view.TargetSummary), maxCliActionTargetSummaryRunes)
+	view.TargetSummary = sanitizeCliActionRedactedText(view.TargetSummary, maxCliActionTargetSummaryRunes)
 	if len(view.FrozenDiff) > maxCliActionDiffItems {
 		return decisionDraft{}, ErrInvalid
 	}
@@ -328,8 +405,8 @@ func (c CliActionConfirmationDecision) draft() (decisionDraft, error) {
 			}
 			diff = append(diff, CliActionDiffItem{
 				Field:  field,
-				Before: sanitizeCliActionPlainText(StripHostPaths(item.Before), maxCliActionDiffValueRunes),
-				After:  sanitizeCliActionPlainText(StripHostPaths(item.After), maxCliActionDiffValueRunes),
+				Before: sanitizeCliActionRedactedText(item.Before, maxCliActionDiffValueRunes),
+				After:  sanitizeCliActionRedactedText(item.After, maxCliActionDiffValueRunes),
 			})
 		}
 		view.FrozenDiff = diff
@@ -341,7 +418,7 @@ func (c CliActionConfirmationDecision) draft() (decisionDraft, error) {
 		text:     "Approval needed: " + cliActionConfirmationTitle(view),
 		request:  req,
 		view:     view,
-		lifetime: decisionTTL,
+		lifetime: cliActionConfirmationTTL,
 	}, nil
 }
 
@@ -358,13 +435,18 @@ func cliActionConfirmationNoticeText(decisionID string, view CliActionConfirmati
 	case "succeeded":
 		text := prefix + "the sponsor approved it and TeamHub ran it."
 		if len(result.Data) > 0 && string(result.Data) != "null" {
-			text += "\nResult: " + truncateText(string(result.Data), 3000)
+			sanitized := SanitizeJSONHostPaths(result.Data)
+			encoded, ok := sanitized.(json.RawMessage)
+			if !ok {
+				encoded = json.RawMessage(StripHostPaths(string(result.Data)))
+			}
+			text += "\nResult: " + truncateText(StripHostPaths(string(encoded)), 3000)
 		}
 		return text
 	case "failed":
-		return prefix + "the sponsor approved it, but it did not run: " + result.Outcome + "\nNothing was changed by this call."
+		return prefix + "the sponsor approved it, but it did not run: " + StripHostPaths(result.Outcome) + "\nNothing was changed by this call."
 	case "unknown":
-		return prefix + "the sponsor approved it, but its result is unknown: " + result.Outcome + "\nCheck the target before submitting it again."
+		return prefix + "the sponsor approved it, but its result is unknown: " + StripHostPaths(result.Outcome) + "\nCheck the target before submitting it again."
 	case "denied":
 		return deniedNotice(prefix+"the sponsor denied it, so it did not run.", comment)
 	default:

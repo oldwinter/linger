@@ -3,10 +3,12 @@ package agentauth
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 )
 
@@ -309,12 +311,31 @@ func TestTierBAndTierCEnforcementRules(t *testing.T) {
 		t.Fatalf("tier_c tainted legacy err=%v, want ErrExternalNonOwnerForbidden", err)
 	}
 
-	// Stage 1 sensitivity is automatically enforced for all Tier B and Tier C actions.
+	// Stage 1 sensitivity is automatically enforced for all Tier B and Tier C actions,
+	// as well as any non-Legacy Tier A read-only action that forbids external non-Owner calls.
 	if !policyStage1SensitiveWrite(ctx, "privacy.update_mode", ActionPolicy{Tier: ActionTierB}) {
 		t.Fatal("Tier B must automatically enforce Stage1SensitiveWrite")
 	}
 	if !policyStage1SensitiveWrite(ctx, "host.danger", ActionPolicy{Tier: ActionTierC}) {
 		t.Fatal("Tier C must automatically enforce Stage1SensitiveWrite")
+	}
+	if !policyStage1SensitiveWrite(ctx, "privacy.status", ActionPolicy{
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		Stage1SensitiveWrite:    false,
+	}) {
+		t.Fatal("non-Legacy Tier A with ExternalNonOwnerAllowed=false must enforce Stage1SensitiveWrite")
+	}
+	if policyStage1SensitiveWrite(ctx, "studio.snapshot", ActionPolicy{
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: true,
+		Stage1SensitiveWrite:    false,
+	}) {
+		t.Fatal("non-Legacy Tier A with ExternalNonOwnerAllowed=true should not force Stage1SensitiveWrite")
 	}
 }
 
@@ -409,5 +430,75 @@ func TestStage1LegacyRunBindingProtectsTierBAndTierC(t *testing.T) {
 		if err := enforceStage1LegacyRunBinding(ctx, restrictedTx, &auth, "cli.action", policy); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("%s non-placement legacy token with active restricted run: err=%v, want ErrForbidden", name, err)
 		}
+	}
+
+	// Non-Legacy sensitive Tier A action (ExternalNonOwnerAllowed=false, Stage1SensitiveWrite=false)
+	// must also enforce Stage 1 legacy run binding, including explicit target without X-TeamHub-Run-Id.
+	sensitiveTierA := ActionPolicy{
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    false,
+	}
+	placementTierA := Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_1",
+			AgentActorID:   "actor_agent_1",
+			AgentType:      "anotherme",
+			PlacementBound: true,
+		},
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	if err := enforceStage1LegacyRunBinding(ctx, noLookAroundTx, &placementTierA, "privacy.status", sensitiveTierA); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("sensitive tier_a placement-bound legacy token without target: err=%v, want ErrForbidden", err)
+	}
+	omittedTargetTierA := Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_1",
+			AgentActorID:   "actor_agent_1",
+			AgentType:      "anotherme",
+			PlacementBound: false,
+		},
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	if err := enforceStage1LegacyRunBinding(ctx, restrictedTx, &omittedTargetTierA, "privacy.status", sensitiveTierA); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("sensitive tier_a non-placement legacy token without target on active restricted run: err=%v, want ErrForbidden", err)
+	}
+	taintedTargetTx := stubPolicyTx{
+		queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
+			return stubPolicyRow{scanFn: func(dest ...any) error {
+				if strings.Contains(sql, "SELECT run.run_id, run.policy_mode") && len(dest) == 5 {
+					*(dest[0].(*string)) = "run_tainted_1"
+					*(dest[1].(*string)) = agentcredential.PolicyModeDefault
+					*(dest[2].(*string)) = "meta"
+					*(dest[3].(*pgtype.Text)) = pgtype.Text{}
+					*(dest[4].(*[]byte)) = []byte(`{"tainted":true,"provider":"slack","asker_display_name":"Guest"}`)
+					return nil
+				}
+				return pgx.ErrNoRows
+			}}
+		},
+	}
+	explicitTargetTierA := Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_1",
+			AgentActorID:   "actor_agent_1",
+			AgentType:      "anotherme",
+			PlacementBound: false,
+		},
+		Target:     Target{Kind: "room", ID: "room_1"},
+		RoomID:     "room_1",
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	if err := enforceStage1LegacyRunBinding(ctx, taintedTargetTx, &explicitTargetTierA, "privacy.status", sensitiveTierA); err != nil {
+		t.Fatalf("sensitive tier_a explicit target taint load err=%v", err)
+	}
+	if !explicitTargetTierA.ExternalAttribution.ExternalNonOwner || explicitTargetTierA.RunID != "run_tainted_1" {
+		t.Fatalf("expected active tainted run loaded on sensitive tier_a, got run=%q external=%+v", explicitTargetTierA.RunID, explicitTargetTierA.ExternalAttribution)
+	}
+	if err := enforceActionPolicy(ctx, explicitTargetTierA, "privacy.status", sensitiveTierA); !errors.Is(err, ErrExternalNonOwnerForbidden) {
+		t.Fatalf("expected ErrExternalNonOwnerForbidden after taint load, got %v", err)
 	}
 }

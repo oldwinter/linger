@@ -234,15 +234,26 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 		"db at /Users/alice/Library/Application Support/LingerX/state.db locked",
 		"config /home/bob/.config/app.yaml",
 		"socket /private/var/folders/ab/cd/T/sock",
+		"dotdir ~/.config/magpie/cfg.toml and ~/.config/lingerx/token",
+		"creds ~/.ssh/id_ed25519 ~/.aws/credentials ~/.orca/state",
+		"uri file:///Users/alice/secret.key",
 		`windows C:\Users\charlie\AppData\Local\keys.json`,
 	} {
 		stripped := StripHostPaths(sample)
 		if !strings.Contains(stripped, "[redacted-path]") ||
 			strings.Contains(stripped, "alice") ||
 			strings.Contains(stripped, "bob") ||
-			strings.Contains(stripped, "charlie") {
+			strings.Contains(stripped, "charlie") ||
+			strings.Contains(stripped, "magpie") ||
+			strings.Contains(stripped, ".ssh") ||
+			strings.Contains(stripped, ".aws") ||
+			strings.Contains(stripped, ".orca") ||
+			strings.Contains(stripped, "file://") {
 			t.Fatalf("StripHostPaths(%q) = %q", sample, stripped)
 		}
+	}
+	if got := SanitizeAgentRationale("Inspect /Users/alice/secret and ~/.config/lingerx/auth.json"); strings.Contains(got, "alice") || strings.Contains(got, "lingerx") {
+		t.Fatalf("SanitizeAgentRationale leaked host path: %q", got)
 	}
 
 	nested := map[string]any{
@@ -294,6 +305,20 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 	taskAuth.ParticipantTaskID = "task_1"
 	if redact, err := ResolveEffectiveRedact(taskAuth, &f); !errors.Is(err, agentauth.ErrTaskContextForbidden) || !redact {
 		t.Fatalf("false in alter_ego task: redact=%v err=%v", redact, err)
+	}
+
+	generalAuth := agentauth.Authorization{
+		Principal:  &agentcredential.Principal{AgentType: "general"},
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	if redact, err := ResolveEffectiveRedact(generalAuth, &f); !errors.Is(err, agentauth.ErrForbidden) || !redact {
+		t.Fatalf("false for general agent: redact=%v err=%v", redact, err)
+	}
+	if redact, err := ResolveEffectiveRedact(agentauth.Authorization{}, &f); !errors.Is(err, agentauth.ErrForbidden) || !redact {
+		t.Fatalf("false for nil principal: redact=%v err=%v", redact, err)
+	}
+	if redact, err := ResolveEffectiveRedact(generalAuth, nil); err != nil || !redact {
+		t.Fatalf("default redact for general agent: redact=%v err=%v", redact, err)
 	}
 }
 
@@ -440,6 +465,42 @@ func TestCreateAndWriteCliConfirmationGatesAndEnvelope(t *testing.T) {
 		}
 		if !strings.Contains(logs.String(), "cli_action_confirmation.issued") {
 			t.Fatalf("expected cli_action_confirmation.issued audit log, got: %s", logs.String())
+		}
+	})
+
+	t.Run("maps typedcard.ErrInvalid to HTTP 400 invalid_request while keeping ErrAssigneeNotMember 403", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			err      error
+			wantCode int
+			wantErr  string
+		}{
+			{name: "invalid_draft", err: typedcard.ErrInvalid, wantCode: http.StatusBadRequest, wantErr: "invalid_request"},
+			{name: "assignee_not_member", err: typedcard.ErrAssigneeNotMember, wantCode: http.StatusForbidden, wantErr: "forbidden"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				application := &App{
+					hostOwnerAccountResolver: func(context.Context) (string, error) {
+						return "acct_host_owner", nil
+					},
+					cliConfirmationRoom: func(context.Context, agentauth.Authorization) (string, error) {
+						return "room_sponsor_direct", nil
+					},
+					cliCreateDecision: func(context.Context, string, string, string, []byte, typedcard.DecisionCommand) (typedcard.CreateResult, error) {
+						return typedcard.CreateResult{}, tc.err
+					},
+				}
+				c, rec := newCliFacadeTestGinContext(http.MethodPost, "/api/agent/v1/cli-test", "Bearer th_run_ok")
+				if application.createAndWriteCliConfirmation(c, baseAuth, baseSpec) {
+					t.Fatalf("%s unexpectedly succeeded", tc.name)
+				}
+				if rec.Code != tc.wantCode {
+					t.Fatalf("%s: status=%d want %d body=%s", tc.name, rec.Code, tc.wantCode, rec.Body.String())
+				}
+				if !strings.Contains(rec.Body.String(), `"`+tc.wantErr+`"`) {
+					t.Fatalf("%s: expected error code %q in body=%s", tc.name, tc.wantErr, rec.Body.String())
+				}
+			})
 		}
 	})
 }
