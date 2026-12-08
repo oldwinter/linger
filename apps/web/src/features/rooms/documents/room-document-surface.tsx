@@ -339,7 +339,7 @@ function UnifiedDocumentPageDialogs({
         >
           <UnifiedDocumentTimelineDialog
             canWrite={Boolean(
-              document?.capabilities.write &&
+              document?.capabilities?.write &&
               document.status === "active" &&
               !isWikiPage,
             )}
@@ -410,7 +410,7 @@ function UnifiedDocumentCommentsSurface({
   return (
     <>
       <DocumentVersionSelectionCommentControl
-        enabled={Boolean(versionDocument?.capabilities.comment)}
+        enabled={Boolean(versionDocument?.capabilities?.comment)}
         onComment={(quotedText) => {
           setVersionSelection(quotedText);
           onCommentsOpenChange(true);

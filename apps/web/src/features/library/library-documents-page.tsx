@@ -2,6 +2,7 @@ import {
   Calendar03Icon,
   Clock01Icon,
   PinIcon,
+  Ticket02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useState } from "react";
@@ -167,9 +168,9 @@ export function LibraryDocumentsPage() {
   ): RoomDocumentMenuActions => ({
     canUseVersion: true,
     canRename: canRenameDocument(document),
-    canDelete: document.capabilities.delete,
-    canDuplicate: document.capabilities.duplicate,
-    canExport: document.capabilities.export,
+    canDelete: Boolean(document.capabilities?.delete),
+    canDuplicate: Boolean(document.capabilities?.duplicate),
+    canExport: Boolean(document.capabilities?.export),
     busy: treeModel.trashPending,
     onCopyLink: () => void copyDocumentLink(document, tenantId),
     onRename: () => rename.beginRename(document),
@@ -356,6 +357,13 @@ export function LibraryDocumentsPage() {
               >
                 <Icon icon={PinIcon} size={14} />
                 {t(m.pinnedLiveCards)}
+              </Link>
+              <Link
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                to={`/t/${encodeURIComponent(tenantId)}/library/life-alchemy`}
+              >
+                <Icon icon={Ticket02Icon} size={14} />
+                {t(m.monthlyReceipts)}
               </Link>
             </nav>
             <RecentDocumentCards

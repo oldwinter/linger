@@ -24,8 +24,8 @@ export interface JuryVerdictCardViewProps {
 }
 
 function verdictTone(
-  label: JuryVerdictLabel,
-): "success" | "warning" | "danger" {
+  label: JuryVerdictLabel | undefined,
+): "success" | "warning" | "danger" | "neutral" {
   switch (label) {
     case "consensus":
       return "success";
@@ -33,10 +33,12 @@ function verdictTone(
       return "warning";
     case "split":
       return "danger";
+    default:
+      return "neutral";
   }
 }
 
-function verdictMessage(label: JuryVerdictLabel) {
+function verdictMessage(label: JuryVerdictLabel | undefined) {
   switch (label) {
     case "consensus":
       return m.verdictConsensus;
@@ -44,10 +46,12 @@ function verdictMessage(label: JuryVerdictLabel) {
       return m.verdictCaution;
     case "split":
       return m.verdictSplit;
+    default:
+      return null;
   }
 }
 
-function stanceMessage(stance: JuryVoteStance) {
+function stanceMessage(stance: JuryVoteStance | undefined) {
   switch (stance) {
     case "support":
       return m.verdictSupportLabel;
@@ -57,10 +61,12 @@ function stanceMessage(stance: JuryVoteStance) {
       return m.verdictOpposeLabel;
     case "abstain":
       return m.verdictAbstainLabel;
+    default:
+      return null;
   }
 }
 
-function lampDotClass(light: JuryVoteLight): string {
+function lampDotClass(light: JuryVoteLight | undefined): string {
   switch (light) {
     case "green":
       return "bg-telemetry-ok";
@@ -69,18 +75,21 @@ function lampDotClass(light: JuryVoteLight): string {
     case "red":
       return "bg-telemetry-bad";
     case "neutral":
+    default:
       return "bg-muted-foreground/60";
   }
 }
 
-function modeLabelMessage(mode: JuryVerdictCard["jury_mode"]) {
+function modeLabelMessage(mode: JuryVerdictCard["jury_mode"] | undefined) {
   switch (mode) {
     case "single_local_multi_persona":
       return m.juryModeSingleLocal;
     case "hybrid_local_plus_cloud":
       return m.juryModeHybrid;
     case "multi_local":
-      return m.juryModeSingleLocal;
+      return m.juryModeMultiLocal;
+    default:
+      return null;
   }
 }
 
@@ -94,15 +103,26 @@ export function JuryVerdictCardView({
   className,
 }: JuryVerdictCardViewProps) {
   const t = useT();
+  const jurors = Array.isArray(card.jurors) ? card.jurors : [];
+  const consensus = Array.isArray(card.consensus) ? card.consensus : [];
+  const divergences = Array.isArray(card.divergences) ? card.divergences : [];
+  const nextSteps = Array.isArray(card.recommended_next_steps)
+    ? card.recommended_next_steps
+    : [];
+  const tallies = card.tallies;
   const jurorNameById = new Map(
-    card.jurors.map((juror) => [juror.persona_id, juror.name] as const),
+    jurors.map((juror) => [juror.persona_id, juror.name] as const),
   );
   const hasDetails =
-    card.consensus.length > 0 ||
-    card.divergences.length > 0 ||
-    card.recommended_next_steps.length > 0;
-  const kvDelta = Math.round(card.memory_guard.estimated_kv_delta_mib);
+    consensus.length > 0 || divergences.length > 0 || nextSteps.length > 0;
+  const rawKvDelta = card.memory_guard?.estimated_kv_delta_mib;
+  const kvDelta =
+    typeof rawKvDelta === "number" && Number.isFinite(rawKvDelta)
+      ? Math.round(rawKvDelta)
+      : 0;
   const redactedCount = card.airlock_redacted_count ?? 0;
+  const resolvedVerdictMsg = verdictMessage(card.verdict_label);
+  const resolvedModeMsg = modeLabelMessage(card.jury_mode);
 
   return (
     <article
@@ -115,11 +135,13 @@ export function JuryVerdictCardView({
       <header className="flex flex-wrap items-center gap-2">
         <StatusPill tone={verdictTone(card.verdict_label)}>
           <Icon className="mr-1 inline-block" icon={JudgeIcon} size={12} />
-          {t(verdictMessage(card.verdict_label))}
+          {resolvedVerdictMsg
+            ? t(resolvedVerdictMsg)
+            : String(card.verdict_label ?? "")}
         </StatusPill>
         <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px] font-medium text-app-muted">
           <Icon icon={CpuIcon} size={11} />
-          {t(modeLabelMessage(card.jury_mode))}
+          {resolvedModeMsg ? t(resolvedModeMsg) : String(card.jury_mode ?? "")}
         </span>
         {redactedCount > 0 ? (
           <span className="inline-flex items-center gap-1 rounded-full bg-(--app-status-success-surface) px-2 py-0.5 text-[11px] font-medium text-(--app-status-success-text)">
@@ -146,7 +168,7 @@ export function JuryVerdictCardView({
           [
             {
               key: "support",
-              count: card.tallies.support,
+              count: tallies?.support ?? 0,
               label: t(m.verdictSupportLabel),
               dot: "bg-telemetry-ok",
               surface:
@@ -154,7 +176,7 @@ export function JuryVerdictCardView({
             },
             {
               key: "caution",
-              count: card.tallies.caution,
+              count: tallies?.caution ?? 0,
               label: t(m.verdictCautionLabel),
               dot: "bg-telemetry-warn",
               surface:
@@ -162,7 +184,7 @@ export function JuryVerdictCardView({
             },
             {
               key: "oppose",
-              count: card.tallies.oppose,
+              count: tallies?.oppose ?? 0,
               label: t(m.verdictOpposeLabel),
               dot: "bg-telemetry-bad",
               surface:
@@ -170,7 +192,7 @@ export function JuryVerdictCardView({
             },
             {
               key: "abstain",
-              count: card.tallies.abstain,
+              count: tallies?.abstain ?? 0,
               label: t(m.verdictAbstainLabel),
               dot: "bg-muted-foreground/60",
               surface:
@@ -200,42 +222,52 @@ export function JuryVerdictCardView({
       </div>
 
       <ul className="flex flex-col gap-1.5" data-jury-juror-list="true">
-        {card.jurors.map((juror) => (
-          <li
-            className="flex items-start gap-2.5 rounded-xl border border-border/80 bg-muted/25 px-3 py-2 text-xs"
-            key={`${juror.persona_id}-${juror.model_id}`}
-          >
-            <span
-              aria-hidden="true"
-              className={cn(
-                "mt-1 size-2.5 shrink-0 rounded-full ring-2 ring-background",
-                lampDotClass(juror.light),
-              )}
-            />
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                <span className="font-medium text-app-ink">{juror.name}</span>
-                <span className="text-[11px] text-app-muted">
-                  {juror.role_label}
-                </span>
-                <span className="rounded border border-border px-1.5 py-px text-[10px] font-medium text-app-muted">
-                  {juror.provider === "cloud"
-                    ? t(m.verdictProviderCloud)
-                    : t(m.verdictProviderLocal)}
-                </span>
-                <span className="ml-auto flex items-center gap-1.5 text-[11px] text-app-muted tabular-nums">
-                  <span className="font-medium text-app-ink">
-                    {t(stanceMessage(juror.stance))}
+        {jurors.map((juror) => {
+          const resolvedStanceMsg = stanceMessage(juror.stance);
+          const latencyMs =
+            typeof juror.latency_ms === "number" &&
+            Number.isFinite(juror.latency_ms)
+              ? Math.round(juror.latency_ms)
+              : 0;
+          return (
+            <li
+              className="flex items-start gap-2.5 rounded-xl border border-border/80 bg-muted/25 px-3 py-2 text-xs"
+              key={`${juror.persona_id}-${juror.model_id}`}
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "mt-1 size-2.5 shrink-0 rounded-full ring-2 ring-background",
+                  lampDotClass(juror.light),
+                )}
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <span className="font-medium text-app-ink">{juror.name}</span>
+                  <span className="text-[11px] text-app-muted">
+                    {juror.role_label}
                   </span>
-                  <span>{Math.round(juror.latency_ms)}ms</span>
-                </span>
+                  <span className="rounded border border-border px-1.5 py-px text-[10px] font-medium text-app-muted">
+                    {juror.provider === "cloud"
+                      ? t(m.verdictProviderCloud)
+                      : t(m.verdictProviderLocal)}
+                  </span>
+                  <span className="ml-auto flex items-center gap-1.5 text-[11px] text-app-muted tabular-nums">
+                    <span className="font-medium text-app-ink">
+                      {resolvedStanceMsg
+                        ? t(resolvedStanceMsg)
+                        : String(juror.stance ?? "")}
+                    </span>
+                    <span>{latencyMs}ms</span>
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-app-muted [overflow-wrap:anywhere]">
+                  {juror.headline}
+                </p>
               </div>
-              <p className="mt-0.5 text-xs text-app-muted [overflow-wrap:anywhere]">
-                {juror.headline}
-              </p>
-            </div>
-          </li>
-        ))}
+            </li>
+          );
+        })}
       </ul>
 
       {hasDetails ? (
@@ -248,13 +280,13 @@ export function JuryVerdictCardView({
             {t(m.verdictDetailsToggle)}
           </summary>
           <div className="mt-2.5 flex flex-col gap-3 border-t border-border/60 pt-2.5">
-            {card.consensus.length > 0 ? (
+            {consensus.length > 0 ? (
               <div>
                 <h4 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-(--app-status-success-text)">
                   {t(m.verdictConsensusHeading)}
                 </h4>
                 <ul className="list-disc space-y-1 pl-4 text-app-ink">
-                  {card.consensus.map((item, idx) => (
+                  {consensus.map((item, idx) => (
                     <li className="[overflow-wrap:anywhere]" key={idx}>
                       {item}
                     </li>
@@ -263,50 +295,54 @@ export function JuryVerdictCardView({
               </div>
             ) : null}
 
-            {card.divergences.length > 0 ? (
+            {divergences.length > 0 ? (
               <div>
                 <h4 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-(--app-status-warning-text)">
                   {t(m.verdictDivergencesHeading)}
                 </h4>
                 <ul className="space-y-2">
-                  {card.divergences.map((div, idx) => (
-                    <li
-                      className="rounded-lg bg-background/70 px-2.5 py-1.5"
-                      key={idx}
-                    >
-                      <p className="font-medium text-app-ink [overflow-wrap:anywhere]">
-                        {div.topic}
-                      </p>
-                      {div.positions.length > 0 ? (
-                        <ul className="mt-1 space-y-0.5 text-[11px] text-app-muted">
-                          {div.positions.map((pos, posIdx) => (
-                            <li
-                              className="[overflow-wrap:anywhere]"
-                              key={posIdx}
-                            >
-                              <span className="font-medium text-app-ink">
-                                {jurorNameById.get(pos.personaId) ??
-                                  pos.personaId}
-                                :
-                              </span>{" "}
-                              {pos.stance}
-                            </li>
-                          ))}
-                        </ul>
-                      ) : null}
-                    </li>
-                  ))}
+                  {divergences.map((div, idx) => {
+                    const positions: JuryVerdictCard["divergences"][number]["positions"] =
+                      Array.isArray(div.positions) ? div.positions : [];
+                    return (
+                      <li
+                        className="rounded-lg bg-background/70 px-2.5 py-1.5"
+                        key={idx}
+                      >
+                        <p className="font-medium text-app-ink [overflow-wrap:anywhere]">
+                          {div.topic}
+                        </p>
+                        {positions.length > 0 ? (
+                          <ul className="mt-1 space-y-0.5 text-[11px] text-app-muted">
+                            {positions.map((pos, posIdx) => (
+                              <li
+                                className="[overflow-wrap:anywhere]"
+                                key={posIdx}
+                              >
+                                <span className="font-medium text-app-ink">
+                                  {jurorNameById.get(pos.personaId) ??
+                                    pos.personaId}
+                                  :
+                                </span>{" "}
+                                {pos.stance}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
+                      </li>
+                    );
+                  })}
                 </ul>
               </div>
             ) : null}
 
-            {card.recommended_next_steps.length > 0 ? (
+            {nextSteps.length > 0 ? (
               <div>
                 <h4 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-app-muted">
                   {t(m.verdictNextStepsHeading)}
                 </h4>
                 <ol className="list-decimal space-y-1 pl-4 text-app-ink">
-                  {card.recommended_next_steps.map((step, idx) => (
+                  {nextSteps.map((step, idx) => (
                     <li className="[overflow-wrap:anywhere]" key={idx}>
                       {step}
                     </li>
@@ -324,14 +360,14 @@ export function JuryVerdictCardView({
       >
         <span>
           {t(m.verdictMetaSummary, {
-            rounds: card.rounds_completed,
-            tokens: card.total_tokens,
+            rounds: card.rounds_completed ?? 0,
+            tokens: card.total_tokens ?? 0,
           })}
         </span>
         {kvDelta > 0 ? (
           <span>{t(m.verdictKvDelta, { mib: kvDelta })}</span>
         ) : null}
-        {card.memory_guard.shared_prefix_cache_enabled ? (
+        {card.memory_guard?.shared_prefix_cache_enabled ? (
           <span className="inline-flex items-center gap-1 rounded-full bg-(--app-status-success-surface) px-2 py-0.5 font-medium text-(--app-status-success-text)">
             <Icon icon={CheckmarkCircle02Icon} size={11} />
             {t(m.juryGuardPrefixCacheOn)}

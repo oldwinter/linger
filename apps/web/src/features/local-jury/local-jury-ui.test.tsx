@@ -738,4 +738,39 @@ describe("MessageComposer layered slash menu", () => {
       resetLanguageForTest();
     }
   });
+
+  it("labels multi_local jury mode distinctly and survives unknown enums or missing arrays", () => {
+    const multiLocalCard = {
+      topic: "Ship single-card verdicts",
+      summary: "Consensus reached across local models.",
+      verdict_label: "deadlock",
+      jury_mode: "multi_local",
+      jurors: [
+        {
+          persona_id: "p1",
+          model_id: "m1",
+          name: "Analyst",
+          role_label: "Systems",
+          provider: "local",
+          stance: "undecided",
+          light: "purple",
+          latency_ms: 120,
+          headline: "Needs one more check",
+        },
+      ],
+      tallies: undefined,
+      consensus: undefined,
+      divergences: undefined,
+      recommended_next_steps: null,
+      memory_guard: undefined,
+      rounds_completed: 1,
+      total_tokens: 240,
+      details_collapsed_by_default: true,
+    } as unknown as Parameters<typeof JuryVerdictCardView>[0]["card"];
+
+    render(<JuryVerdictCardView card={multiLocalCard} />);
+    expect(screen.getByText("Multi-local")).toBeInTheDocument();
+    expect(screen.getByText("deadlock")).toBeInTheDocument();
+    expect(screen.getByText("undecided")).toBeInTheDocument();
+  });
 });

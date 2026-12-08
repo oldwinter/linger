@@ -32,6 +32,8 @@ export function sourceKindMessage(kind: LifeTicketSourceKind) {
       return m.sourceWorkItem;
     case "tracking_item":
       return m.sourceTrackingItem;
+    default:
+      return m.sourcePocketNote;
   }
 }
 
@@ -49,6 +51,8 @@ function stampKindMessage(kind: LifeTicketStampKind) {
       return m.stampArchive;
     case "spark":
       return m.stampSpark;
+    default:
+      return m.stampPaper;
   }
 }
 
@@ -85,28 +89,39 @@ function localizeTicketSubtitle(
   if (ticket.is_sample) {
     return t(m.subtitleSample);
   }
-  const s = ticket.stats_json;
-  const finished = s.tasks_resolved + s.tracking_done;
+  const s = ticket.stats_json ?? {
+    active_days: 0,
+    daily_reports: 0,
+    meetings: 0,
+    pocket_notes: 0,
+    tasks_resolved: 0,
+    tracking_done: 0,
+    weekly_reports: 0,
+  };
+  const subtitle = typeof ticket.subtitle === "string" ? ticket.subtitle : "";
+  const finished = (s.tasks_resolved ?? 0) + (s.tracking_done ?? 0);
   const total =
-    s.pocket_notes + s.meetings + finished + s.daily_reports + s.weekly_reports;
-  if (ticket.subtitle.startsWith("Quiet month on record.")) {
+    (s.pocket_notes ?? 0) +
+    (s.meetings ?? 0) +
+    finished +
+    (s.daily_reports ?? 0) +
+    (s.weekly_reports ?? 0);
+  if (subtitle.startsWith("Quiet month on record.")) {
     return t(m.subtitleBlank);
   }
-  if (
-    /^\d+ finished items across \d+ recorded days\.$/u.test(ticket.subtitle)
-  ) {
-    return t(m.subtitleSteadyClosure, { days: s.active_days, finished });
+  if (/^\d+ finished items across \d+ recorded days\.$/u.test(subtitle)) {
+    return t(m.subtitleSteadyClosure, { days: s.active_days ?? 0, finished });
   }
-  if (/^\d+ meetings paired with \d+ Pocket Notes\.$/u.test(ticket.subtitle)) {
+  if (/^\d+ meetings paired with \d+ Pocket Notes\.$/u.test(subtitle)) {
     return t(m.subtitleSharedRooms, {
-      meetings: s.meetings,
-      notes: s.pocket_notes,
+      meetings: s.meetings ?? 0,
+      notes: s.pocket_notes ?? 0,
     });
   }
-  if (/^\d+ Pocket Notes gathered over \d+ days\.$/u.test(ticket.subtitle)) {
+  if (/^\d+ Pocket Notes gathered over \d+ days\.$/u.test(subtitle)) {
     return t(m.subtitleMarginNotes, {
-      days: s.active_days,
-      notes: s.pocket_notes,
+      days: s.active_days ?? 0,
+      notes: s.pocket_notes ?? 0,
     });
   }
   if (
@@ -170,22 +185,33 @@ export function TicketStubCard({
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [exporting, setExporting] = useState(false);
 
-  const draftNote = draftNoteOverride ?? ticket.flipped_note;
+  const stats = ticket.stats_json ?? {
+    active_days: 0,
+    daily_reports: 0,
+    meetings: 0,
+    pocket_notes: 0,
+    tasks_resolved: 0,
+    tracking_done: 0,
+    weekly_reports: 0,
+  };
+  const highlights = Array.isArray(ticket.highlights) ? ticket.highlights : [];
+  const baseFlippedNote =
+    typeof ticket.flipped_note === "string" ? ticket.flipped_note : "";
+  const draftNote = draftNoteOverride ?? baseFlippedNote;
   const draftStamp = draftStampOverride ?? ticket.stamp_kind;
   const isDirty =
     !ticket.is_sample &&
-    (draftNote !== ticket.flipped_note || draftStamp !== ticket.stamp_kind);
+    (draftNote !== baseFlippedNote || draftStamp !== ticket.stamp_kind);
 
-  const monthCode = ticket.month_key.replace("-", ".");
+  const monthCode = (ticket.month_key ?? "").replace("-", ".");
   const finishedTotal =
-    ticket.stats_json.tasks_resolved + ticket.stats_json.tracking_done;
-  const recapsTotal =
-    ticket.stats_json.daily_reports + ticket.stats_json.weekly_reports;
-  const generatedDay = ticket.generated_at.slice(0, 10);
+    (stats.tasks_resolved ?? 0) + (stats.tracking_done ?? 0);
+  const recapsTotal = (stats.daily_reports ?? 0) + (stats.weekly_reports ?? 0);
+  const generatedDay = (ticket.generated_at ?? "").slice(0, 10);
   const displayTitle = localizeTicketTitle(ticket, t);
   const displaySubtitle = localizeTicketSubtitle(ticket, t);
   const displayFlippedNote = localizeSampleFlippedNote(ticket, t);
-  const displayHighlights = ticket.highlights.map((item) => ({
+  const displayHighlights = highlights.map((item) => ({
     ...item,
     text: localizeSampleHighlightText(ticket.is_sample, item.id, item.text, t),
   }));
@@ -325,15 +351,15 @@ export function TicketStubCard({
           <dl className="life-alchemy-stats-grid tabular-nums">
             <div>
               <dt>{t(m.statActiveDays)}</dt>
-              <dd>{ticket.stats_json.active_days}</dd>
+              <dd>{stats.active_days ?? 0}</dd>
             </div>
             <div>
               <dt>{t(m.statPocketNotes)}</dt>
-              <dd>{ticket.stats_json.pocket_notes}</dd>
+              <dd>{stats.pocket_notes ?? 0}</dd>
             </div>
             <div>
               <dt>{t(m.statMeetings)}</dt>
-              <dd>{ticket.stats_json.meetings}</dd>
+              <dd>{stats.meetings ?? 0}</dd>
             </div>
             <div>
               <dt>{t(m.statFinished)}</dt>
@@ -352,7 +378,7 @@ export function TicketStubCard({
                 </span>
               ) : null}
             </div>
-            {ticket.highlights.length === 0 ? (
+            {highlights.length === 0 ? (
               <p className="life-alchemy-empty-lines mt-2">
                 {t(m.emptyHighlights)}
               </p>

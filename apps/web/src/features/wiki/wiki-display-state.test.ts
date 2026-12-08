@@ -77,4 +77,31 @@ describe("Wiki display decisions", () => {
     expect(shown.nodes.map((n) => n.id)).toEqual(["projects/a"]);
     expect(shown.edges).toEqual([]);
   });
+
+  it("handles malformed graph payloads with null/missing arrays without throwing", () => {
+    const malformed = {
+      types: [],
+      nodes: [
+        {
+          id: "projects/ok",
+          type: "Project",
+          links: null,
+          backlinks: undefined,
+        },
+      ],
+      edges: null,
+    } as unknown as WikiGraphData;
+    const filtered = filterWikiGraph(malformed, {});
+    expect(filtered.nodes).toHaveLength(1);
+    expect(filtered.nodes[0]?.links).toEqual([]);
+    expect(filtered.nodes[0]?.backlinks).toEqual([]);
+    expect(filtered.edges).toEqual([]);
+
+    const empty = filterWikiGraph(
+      { types: [], nodes: null, edges: undefined } as unknown as WikiGraphData,
+      {},
+    );
+    expect(empty.nodes).toEqual([]);
+    expect(empty.edges).toEqual([]);
+  });
 });

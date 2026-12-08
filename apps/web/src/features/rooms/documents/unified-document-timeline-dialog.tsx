@@ -66,17 +66,18 @@ export function UnifiedDocumentTimelineDialog({
       ),
     queryKey: historyQueryKey,
   });
+  const historyItems = Array.isArray(history.data?.items)
+    ? history.data.items
+    : [];
   const selectedHistory =
-    history.data?.items.find((entry) => entry.id === selectedHistoryId) ??
-    history.data?.items[0];
+    historyItems.find((entry) => entry.id === selectedHistoryId) ??
+    historyItems[0];
   const selectedHistoryIndex = selectedHistory
-    ? (history.data?.items.findIndex(
-        (entry) => entry.id === selectedHistory.id,
-      ) ?? -1)
+    ? historyItems.findIndex((entry) => entry.id === selectedHistory.id)
     : -1;
   const previousHistory =
     selectedHistoryIndex >= 0
-      ? history.data?.items[selectedHistoryIndex + 1]
+      ? historyItems[selectedHistoryIndex + 1]
       : undefined;
   const selectedHistoryContent = useHistoryMarkdown(client, selectedHistory);
   const previousHistoryContent = useHistoryMarkdown(client, previousHistory);

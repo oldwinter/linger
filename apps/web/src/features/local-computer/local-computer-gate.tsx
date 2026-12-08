@@ -440,7 +440,13 @@ function gateComputer(computers: readonly LocalComputer[]) {
 }
 
 function hasReadyRuntime(computer: LocalComputer) {
-  return computer.runtimes.some(
-    (runtime) => runtime.status === "ready" && runtime.models.length > 0,
+  return (
+    Array.isArray(computer?.runtimes) &&
+    computer.runtimes.some(
+      (runtime) =>
+        runtime?.status === "ready" &&
+        Array.isArray(runtime?.models) &&
+        runtime.models.length > 0,
+    )
   );
 }

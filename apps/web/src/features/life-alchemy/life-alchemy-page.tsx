@@ -399,37 +399,45 @@ export function LifeAlchemyPage() {
                 <span className="life-alchemy-meta-note tabular-nums">
                   {data.sample_preview
                     ? t(m.wallSummarySample)
-                    : t(m.wallSummary, { count: data.tickets.length })}
+                    : t(m.wallSummary, {
+                        count: Array.isArray(data.tickets)
+                          ? data.tickets.length
+                          : 0,
+                      })}
                 </span>
               </div>
 
               <div
-                className={`life-alchemy-wall-grid ${data.tickets.length === 1 ? "is-single" : ""}`}
+                className={`life-alchemy-wall-grid ${(Array.isArray(data.tickets) ? data.tickets.length : 0) === 1 ? "is-single" : ""}`}
               >
-                {data.tickets.map((ticket) => (
-                  <TicketStubCard
-                    isSaving={savingTicketId === ticket.id}
-                    key={ticket.id}
-                    onSaveAnnotation={handleSaveTicketAnnotation}
-                    onStatusNotice={showNotice}
-                    ticket={ticket}
-                  />
-                ))}
+                {(Array.isArray(data.tickets) ? data.tickets : []).map(
+                  (ticket) => (
+                    <TicketStubCard
+                      isSaving={savingTicketId === ticket.id}
+                      key={ticket.id}
+                      onSaveAnnotation={handleSaveTicketAnnotation}
+                      onStatusNotice={showNotice}
+                      ticket={ticket}
+                    />
+                  ),
+                )}
               </div>
             </section>
 
-            <UndercurrentCard
-              isPending={undercurrentAction.isPending}
-              onAction={(experimentId, action) =>
-                void handleUndercurrentAction(experimentId, action)
-              }
-              restoreExperimentId={
-                data.undercurrent.experiment?.id ??
-                mutedExperimentId ??
-                undefined
-              }
-              summary={data.undercurrent}
-            />
+            {data.undercurrent ? (
+              <UndercurrentCard
+                isPending={undercurrentAction.isPending}
+                onAction={(experimentId, action) =>
+                  void handleUndercurrentAction(experimentId, action)
+                }
+                restoreExperimentId={
+                  data.undercurrent.experiment?.id ??
+                  mutedExperimentId ??
+                  undefined
+                }
+                summary={data.undercurrent}
+              />
+            ) : null}
           </>
         ) : null}
       </div>

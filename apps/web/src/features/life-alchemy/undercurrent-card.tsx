@@ -104,7 +104,8 @@ export function UndercurrentCard({
   const exp = summary.experiment;
   const isTrying = exp.status === "trying";
   const endsDate = exp.ends_at ? exp.ends_at.slice(0, 10) : "";
-  const weekdayMsg = weekdayMessage(exp.signal.peak_label);
+  const signal = exp.signal;
+  const weekdayMsg = weekdayMessage(signal?.peak_label);
   const localizedWeekday = weekdayMsg ? t(weekdayMsg) : "";
   const isWeeklyPeak =
     exp.pattern_key === "weekly_rhythm_peak" && Boolean(localizedWeekday);
@@ -128,10 +129,10 @@ export function UndercurrentCard({
       )
     : null;
   const expEvidence =
-    isWeeklyPeak && typeof exp.signal.ratio === "number"
+    isWeeklyPeak && typeof signal?.ratio === "number"
       ? t(m.undercurrentWeeklyEvidence, {
           days: exp.evidence_days,
-          percent: Math.round(exp.signal.ratio * 100),
+          percent: Math.round(signal.ratio * 100),
           weekday: localizedWeekday,
         })
       : notesMatch

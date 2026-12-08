@@ -306,7 +306,8 @@ export function LibraryDocumentResults({
           key={document.id}
           actions={documentActions(document)}
           onCopyToMyDocuments={
-            section === "shared-with-me" && document.capabilities.duplicate
+            section === "shared-with-me" &&
+            Boolean(document.capabilities?.duplicate)
               ? () => onCopy(document)
               : undefined
           }

@@ -275,9 +275,11 @@ function UnifiedDocumentHeader({
   const t = useT();
   const rename = useDocumentRename(tenantId);
   const [wikiTimelineOpen, setWikiTimelineOpen] = useState(false);
-  const wikiPageKey = document?.from.find(
-    (source) => source.binding_kind === "wiki_page" && source.page_key,
-  )?.page_key;
+  const wikiPageKey = Array.isArray(document?.from)
+    ? document.from.find(
+        (source) => source.binding_kind === "wiki_page" && source.page_key,
+      )?.page_key
+    : undefined;
   const actionsMenu =
     document && !isWikiPage ? (
       <DocumentActionsMenu
@@ -290,9 +292,9 @@ function UnifiedDocumentHeader({
             }
             rename.beginRename(document);
           },
-          canDelete: document.capabilities.delete,
-          canDuplicate: document.capabilities.duplicate,
-          canExport: document.capabilities.export,
+          canDelete: Boolean(document.capabilities?.delete),
+          canDuplicate: Boolean(document.capabilities?.duplicate),
+          canExport: Boolean(document.capabilities?.export),
           canUseVersion: true,
           onCopyLink,
           onDelete,
@@ -303,7 +305,7 @@ function UnifiedDocumentHeader({
       />
     ) : null;
   const shareAction =
-    document && !isWikiPage && document.capabilities.read ? (
+    document && !isWikiPage && Boolean(document.capabilities?.read) ? (
       <RoomDocumentShareAction document={document} tenantId={tenantId} />
     ) : null;
   const markMomentLink =
