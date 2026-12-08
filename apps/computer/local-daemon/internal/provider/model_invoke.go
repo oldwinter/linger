@@ -293,6 +293,14 @@ func (m ModelInvoker) Close() {
 	}
 }
 
+// CloseAntigravitySessions stops resident Antigravity background model session
+// processes without disturbing Codex sessions.
+func (m ModelInvoker) CloseAntigravitySessions() {
+	if m.AntigravitySessions != nil {
+		m.AntigravitySessions.Close()
+	}
+}
+
 // modelInvocation is one prepared CLI command.
 type modelInvocation struct {
 	args        []string

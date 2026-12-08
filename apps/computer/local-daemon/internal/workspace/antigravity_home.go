@@ -25,6 +25,7 @@ const (
 	antigravityOAuthTokenFile     = "antigravity-oauth-token" //nolint:gosec // filename constant, not a credential
 	antigravitySettingsFile       = "settings.json"
 	antigravityInstallationIDFile = "installation_id"
+	antigravityKeyringMarkerRel   = "cache/" + AntigravityKeyringUnavailableFile
 
 	// FailureCodeRuntimeHomeUnwritable classifies failures where an isolated
 	// Runtime home directory or required startup file (such as installation_id)
@@ -196,6 +197,11 @@ func PrepareAntigravityRuntimeHome(
 	if err != nil {
 		return nil, err
 	}
+	keyringMarkerSource, err := readAntigravitySeedFile(sourceDir, filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile))
+	if err != nil {
+		return nil, err
+	}
+	isolatedHome := AntigravityIsIsolatedHome(environment)
 
 	retired := false
 	retireOnce := func() error {
@@ -215,6 +221,9 @@ func PrepareAntigravityRuntimeHome(
 	if err := reconcileAntigravitySettings(homeRoot, appDataRel, settingsSource, retireOnce); err != nil {
 		return nil, err
 	}
+	if err := reconcileAntigravityKeyringUnavailable(homeRoot, appDataDir, appDataRel, keyringMarkerSource, isolatedHome, retireOnce); err != nil {
+		return nil, err
+	}
 	if err := ensureAntigravityInstallationID(homeRoot, appDataRel); err != nil {
 		return nil, err
 	}
@@ -226,10 +235,7 @@ func PrepareAntigravityRuntimeHome(
 	return home, nil
 }
 
-// AntigravityUserAppDataDir returns the user's Antigravity application data
-// directory derived from HOME or USERPROFILE in environment, or empty when
-// neither variable is set.
-func AntigravityUserAppDataDir(environment map[string]string) string {
+func defaultAntigravityHostAppDataDir(environment map[string]string) string {
 	userHome := EnvLookup(environment, "HOME")
 	if userHome == "" {
 		userHome = EnvLookup(environment, "USERPROFILE")
@@ -240,9 +246,53 @@ func AntigravityUserAppDataDir(environment map[string]string) string {
 	return filepath.Join(userHome, ".gemini", "antigravity-cli")
 }
 
+// AntigravityUserAppDataDir returns the user's Antigravity application data
+// directory, honoring ANTIGRAVITY_APP_DATA_DIR and ANTIGRAVITY_HOME before
+// falling back to HOME or USERPROFILE, or empty when none are set.
+func AntigravityUserAppDataDir(environment map[string]string) string {
+	if explicitAppData := EnvLookup(environment, "ANTIGRAVITY_APP_DATA_DIR"); explicitAppData != "" {
+		return filepath.Clean(explicitAppData)
+	}
+	if explicitHome := EnvLookup(environment, "ANTIGRAVITY_HOME"); explicitHome != "" {
+		clean := filepath.Clean(explicitHome)
+		nested := filepath.Join(clean, ".gemini", "antigravity-cli")
+		if info, err := os.Stat(nested); err == nil && info.IsDir() {
+			return nested
+		}
+		return clean
+	}
+	return defaultAntigravityHostAppDataDir(environment)
+}
+
+// AntigravityIsIsolatedHome reports whether environment directs Antigravity to
+// an isolated profile directory (via ANTIGRAVITY_APP_DATA_DIR or
+// ANTIGRAVITY_HOME) distinct from the user's default host store.
+func AntigravityIsIsolatedHome(environment map[string]string) bool {
+	if EnvLookup(environment, "ANTIGRAVITY_APP_DATA_DIR") == "" &&
+		EnvLookup(environment, "ANTIGRAVITY_HOME") == "" {
+		return false
+	}
+	resolved := AntigravityUserAppDataDir(environment)
+	if resolved == "" {
+		return false
+	}
+	defaultHost := defaultAntigravityHostAppDataDir(environment)
+	if defaultHost == "" {
+		return true
+	}
+	cleanResolved, errA := filepath.Abs(resolved)
+	cleanDefault, errB := filepath.Abs(defaultHost)
+	if errA == nil && errB == nil {
+		return filepath.Clean(cleanResolved) != filepath.Clean(cleanDefault)
+	}
+	return filepath.Clean(resolved) != filepath.Clean(defaultHost)
+}
+
 // SeedAntigravityAppDataDir ensures appDataDir exists privately and copies any
 // present Antigravity seed files from the user's application data directory
-// without modifying the user's directory.
+// without modifying the user's directory. Isolated profile homes also receive
+// cache/antigravity-keyring-unavailable so macOS does not read the shared host
+// Keychain.
 func SeedAntigravityAppDataDir(appDataDir string, environment map[string]string) error {
 	if err := privatefs.EnsureDir(appDataDir); err != nil {
 		return err
@@ -271,32 +321,91 @@ func SeedAntigravityAppDataDir(appDataDir string, environment map[string]string)
 			return wrapRuntimeHomeUnwritable("write Antigravity seed file "+name, err)
 		}
 	}
+	keyringMarker, err := readAntigravitySeedFile(sourceDir, filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile))
+	if err != nil {
+		return err
+	}
+	if keyringMarker != nil || AntigravityIsIsolatedHome(environment) {
+		cacheDir := filepath.Join(appDataDir, antigravityCacheDirName)
+		if err := privatefs.EnsureDir(cacheDir); err != nil {
+			return wrapRuntimeHomeUnwritable("prepare Antigravity cache directory", err)
+		}
+		markerData := keyringMarker
+		if markerData == nil {
+			markerData = []byte{}
+		}
+		if err := privatefs.WriteFile(filepath.Join(cacheDir, AntigravityKeyringUnavailableFile), markerData, false); err != nil {
+			return wrapRuntimeHomeUnwritable("write Antigravity keyring unavailable marker", err)
+		}
+	}
 	return ensureAntigravityInstallationIDAtDir(appDataDir)
 }
 
-// AntigravityAuthFingerprint hashes the presence and content of the user's
-// Antigravity credential and settings seed files without exposing file
-// contents.
-func AntigravityAuthFingerprint(environment map[string]string) string {
+// AntigravityCredentialRevision returns a zero-prompt SHA-256 revision
+// fingerprint of the active Antigravity credential store for environment. On
+// macOS desktop hosts without keyring-unavailable or isolated overrides it
+// includes non-secret Keychain metadata (`cdat`, `mdat`, keychain path) via
+// `security find-generic-password` without `-w`, falling back to the file store
+// (`antigravity-oauth-token`) when Keychain is unavailable or absent (exit 44).
+func AntigravityCredentialRevision(environment map[string]string) string {
 	sourceDir := AntigravityUserAppDataDir(environment)
 	if sourceDir == "" {
 		return ""
 	}
 	sum := sha256.New()
-	for _, name := range antigravitySeedFiles {
-		data, err := readAntigravitySeedFile(sourceDir, name)
-		switch {
-		case err != nil:
-			_, _ = fmt.Fprintf(sum, "%s\x00error\n", name)
-		case data == nil:
-			_, _ = fmt.Fprintf(sum, "%s\x00absent\n", name)
+	eligible, baseline := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, sourceDir)
+	if eligible {
+		ctx, cancel := context.WithTimeout(context.Background(), antigravityKeychainTimeout)
+		meta, status, _ := probeAntigravityKeychainMetadata(ctx)
+		cancel()
+		switch status {
+		case AntigravityKeychainFound:
+			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\x00gen\x00%d\n",
+				AntigravityStorageKeychain, meta.Fingerprint(), currentAntigravitySwitchGeneration())
+		case AntigravityKeychainNotFound:
+			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00not_found\x00gen\x00%d\n",
+				AntigravityStorageFileStore, currentAntigravitySwitchGeneration())
 		default:
-			_, _ = fmt.Fprintf(sum, "%s\x00present\x00%d:", name, len(data))
-			_, _ = sum.Write(data)
-			_, _ = sum.Write([]byte{'\n'})
+			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00unavailable\x00gen\x00%d\n",
+				AntigravityStorageFileStore, currentAntigravitySwitchGeneration())
 		}
+	} else {
+		_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00skipped\x00gen\x00%d\n",
+			baseline, currentAntigravitySwitchGeneration())
 	}
+
+	writeAntigravitySeedFileHash(sum, sourceDir, filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile), antigravityKeyringMarkerRel)
+	writeAntigravitySeedFileHash(sum, sourceDir, antigravityOAuthTokenFile, antigravityOAuthTokenFile)
 	return hex.EncodeToString(sum.Sum(nil))
+}
+
+// AntigravityAuthFingerprint hashes the active Antigravity credential revision
+// (macOS Keychain zero-prompt metadata plus file-store fallback) and settings
+// seed file without exposing credential contents.
+func AntigravityAuthFingerprint(environment map[string]string) string {
+	sourceDir := AntigravityUserAppDataDir(environment)
+	if sourceDir == "" {
+		return ""
+	}
+	credRev := AntigravityCredentialRevision(environment)
+	sum := sha256.New()
+	_, _ = fmt.Fprintf(sum, "cred\x00%s\n", credRev)
+	writeAntigravitySeedFileHash(sum, sourceDir, antigravitySettingsFile, antigravitySettingsFile)
+	return hex.EncodeToString(sum.Sum(nil))
+}
+
+func writeAntigravitySeedFileHash(sum io.Writer, sourceDir, relPath, label string) {
+	data, err := readAntigravitySeedFile(sourceDir, relPath)
+	switch {
+	case err != nil:
+		_, _ = fmt.Fprintf(sum, "%s\x00error\n", label)
+	case data == nil:
+		_, _ = fmt.Fprintf(sum, "%s\x00absent\n", label)
+	default:
+		_, _ = fmt.Fprintf(sum, "%s\x00present\x00%d:", label, len(data))
+		_, _ = sum.Write(data)
+		_, _ = sum.Write([]byte{'\n'})
+	}
 }
 
 func readAntigravitySeedFile(sourceDir, name string) ([]byte, error) {
@@ -444,6 +553,74 @@ func reconcileAntigravitySettings(homeRoot *os.Root, appDataRel string, source [
 		return err
 	}
 	return replaceProjectionFile(homeRoot, settingsRel, sanitized)
+}
+
+func reconcileAntigravityKeyringUnavailable(
+	homeRoot *os.Root,
+	appDataDir, appDataRel string,
+	source []byte,
+	forceUnavailable bool,
+	retireOnce func() error,
+) error {
+	cacheRel := filepath.Join(appDataRel, antigravityCacheDirName)
+	markerRel := filepath.Join(cacheRel, AntigravityKeyringUnavailableFile)
+	wantPresent := source != nil || forceUnavailable
+
+	if !wantPresent {
+		cacheInfo, cacheErr := homeRoot.Lstat(cacheRel)
+		if errors.Is(cacheErr, os.ErrNotExist) {
+			return nil
+		}
+		if cacheErr != nil {
+			return cacheErr
+		}
+		if cacheInfo.Mode()&os.ModeSymlink != 0 || !cacheInfo.IsDir() {
+			return errors.New("Antigravity cache path must be a real directory")
+		}
+		_, markerErr := homeRoot.Lstat(markerRel)
+		if errors.Is(markerErr, os.ErrNotExist) {
+			return nil
+		}
+		if markerErr != nil {
+			return markerErr
+		}
+		if err := retireOnce(); err != nil {
+			return err
+		}
+		return removeProjectionFile(homeRoot, markerRel)
+	}
+
+	wantData := source
+	if wantData == nil {
+		wantData = []byte{}
+	}
+	cacheInfo, cacheErr := homeRoot.Lstat(cacheRel)
+	switch {
+	case cacheErr == nil:
+		if cacheInfo.Mode()&os.ModeSymlink != 0 || !cacheInfo.IsDir() {
+			return errors.New("Antigravity cache path must be a real directory")
+		}
+		destInfo, destErr := homeRoot.Lstat(markerRel)
+		if destErr == nil && destInfo.Mode().IsRegular() && destInfo.Size() == int64(len(wantData)) {
+			if existing, err := homeRoot.ReadFile(markerRel); err == nil && bytes.Equal(existing, wantData) {
+				return nil
+			}
+		} else if destErr != nil && !errors.Is(destErr, os.ErrNotExist) {
+			return destErr
+		}
+	case !errors.Is(cacheErr, os.ErrNotExist):
+		return cacheErr
+	}
+	if err := retireOnce(); err != nil {
+		return err
+	}
+	if err := privatefs.EnsureDir(filepath.Join(appDataDir, antigravityCacheDirName)); err != nil {
+		return wrapRuntimeHomeUnwritable("prepare Antigravity cache directory", err)
+	}
+	if err := localProjectionDirectory(homeRoot, cacheRel); err != nil {
+		return err
+	}
+	return replaceProjectionFile(homeRoot, markerRel, wantData)
 }
 
 func wrapRuntimeHomeUnwritable(action string, err error) error {

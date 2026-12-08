@@ -51,6 +51,15 @@ type RuntimeMonitorOptions struct {
 	// monitor probes and merges them immediately after startup without waiting
 	// for the first periodic refresh tick.
 	BackfillRuntimes []string
+	// AntigravityCredentialFingerprint overrides the zero-prompt Antigravity
+	// credential revision probe used to detect external account switches (for
+	// example via agy or Orca writing to macOS Keychain). Defaults to
+	// localworkspace.AntigravityCredentialRevision.
+	AntigravityCredentialFingerprint func(map[string]string) string
+	// OnCredentialsChanged is called when a Runtime's external credential
+	// revision changes between monitor ticks so the Daemon can immediately
+	// invalidate parked residents, quota cooldowns, and rejected models.
+	OnCredentialsChanged func(runtimeType string)
 }
 
 const transientRuntimeFailureThreshold = 3
@@ -91,6 +100,18 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 	prevPaths := maps.Clone(activeDiscovery.ConfiguredPaths)
 	prevManaged := maps.Clone(activeDiscovery.ManagedPaths)
 	prevBundled := maps.Clone(activeDiscovery.BundledPaths)
+	antigravityCredFn := options.AntigravityCredentialFingerprint
+	if antigravityCredFn == nil {
+		antigravityCredFn = localworkspace.AntigravityCredentialRevision
+	}
+	observeAntigravityCred := func(diagnostics []RuntimeDiagnostic, discovery DiscoveryOptions) (string, bool) {
+		diag := findRuntimeDiagnostic(diagnostics, "antigravity")
+		if diag == nil || diag.Status == "not_installed" {
+			return "", false
+		}
+		return antigravityCredFn(discovery.Environment), true
+	}
+	prevAntigravityCred, hasPrevAntigravityCred := observeAntigravityCred(current.Diagnostics, activeDiscovery)
 	transientFailures := make(map[string]int)
 	backoff := newRuntimeProbeBackoff()
 	seedBackoffNow := time.Now()
@@ -143,6 +164,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					}
 				} else {
 					current, published = merged, shaped
+					prevAntigravityCred, hasPrevAntigravityCred = observeAntigravityCred(current.Diagnostics, activeDiscovery)
 				}
 			}
 		} else {
@@ -168,10 +190,22 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			!maps.Equal(prevPaths, activeDiscovery.ConfiguredPaths) ||
 			!maps.Equal(prevManaged, activeDiscovery.ManagedPaths) ||
 			!maps.Equal(prevBundled, activeDiscovery.BundledPaths)
+		nextAntigravityCred, hasNextAntigravityCred := observeAntigravityCred(current.Diagnostics, activeDiscovery)
+		antigravityCredChanged := hasPrevAntigravityCred && hasNextAntigravityCred && nextAntigravityCred != prevAntigravityCred
+		if antigravityCredChanged {
+			prevAntigravityCred = nextAntigravityCred
+			backoff.reset("antigravity")
+			requested = true
+			if options.OnCredentialsChanged != nil {
+				options.OnCredentialsChanged("antigravity")
+			}
+		} else if !hasPrevAntigravityCred && hasNextAntigravityCred {
+			prevAntigravityCred, hasPrevAntigravityCred = nextAntigravityCred, true
+		}
 		executablesChanged := runtimeExecutablesChanged(current.Diagnostics)
 		var next DiscoveryResult
 		var err error
-		forceFull := requested || envChanged || executablesChanged
+		forceFull := requested || envChanged || executablesChanged || antigravityCredChanged
 		if (forceFull || tick%options.FullRefreshEveryTicks == 0) &&
 			(options.FullRefreshAllowed == nil || options.FullRefreshAllowed()) {
 			if forceFull {
@@ -252,6 +286,9 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			// Retain internal probe provenance even when the public status did not
 			// change; only this provenance permits a safe auth-only recovery.
 			current = next
+			if cred, ok := observeAntigravityCred(current.Diagnostics, activeDiscovery); ok {
+				prevAntigravityCred, hasPrevAntigravityCred = cred, true
+			}
 			continue
 		}
 		if err := options.OnChanged(shaped); err != nil {
@@ -262,6 +299,9 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			return err
 		}
 		current, published = next, shaped
+		if cred, ok := observeAntigravityCred(current.Diagnostics, activeDiscovery); ok {
+			prevAntigravityCred, hasPrevAntigravityCred = cred, true
+		}
 	}
 }
 

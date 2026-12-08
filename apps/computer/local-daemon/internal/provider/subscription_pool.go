@@ -67,19 +67,20 @@ type SubscriptionUsageSnapshot struct {
 // for a subscription-backed runtime (claude, codex, antigravity, gemini,
 // cursor, opencode, or hermes).
 type SubscriptionProfile struct {
-	ID            string                    `json:"id"`
-	Runtime       string                    `json:"runtime"`
-	Label         string                    `json:"label"`
-	HomeDir       string                    `json:"home_dir,omitempty"`
-	ConfigRef     string                    `json:"config_ref,omitempty"`
-	Priority      int                       `json:"priority"`
-	Enabled       bool                      `json:"enabled"`
-	Status        SubscriptionProfileStatus `json:"status"`
-	CooldownUntil *time.Time                `json:"cooldown_until,omitempty"`
-	LastError     string                    `json:"last_error,omitempty"`
-	Usage         SubscriptionUsageSnapshot `json:"usage"`
-	CreatedAt     time.Time                 `json:"created_at"`
-	UpdatedAt     time.Time                 `json:"updated_at"`
+	ID              string                    `json:"id"`
+	Runtime         string                    `json:"runtime"`
+	Label           string                    `json:"label"`
+	HomeDir         string                    `json:"home_dir,omitempty"`
+	ConfigRef       string                    `json:"config_ref,omitempty"`
+	Priority        int                       `json:"priority"`
+	Enabled         bool                      `json:"enabled"`
+	Status          SubscriptionProfileStatus `json:"status"`
+	CooldownUntil   *time.Time                `json:"cooldown_until,omitempty"`
+	BucketCooldowns map[string]time.Time      `json:"bucket_cooldowns,omitempty"`
+	LastError       string                    `json:"last_error,omitempty"`
+	Usage           SubscriptionUsageSnapshot `json:"usage"`
+	CreatedAt       time.Time                 `json:"created_at"`
+	UpdatedAt       time.Time                 `json:"updated_at"`
 }
 
 // AddSubscriptionProfileInput configures a new subscription profile in a pool.
@@ -234,6 +235,21 @@ func (p *SubscriptionPool) loadLocked() error {
 			continue
 		}
 		profile.Runtime = strings.ToLower(strings.TrimSpace(profile.Runtime))
+		if profile.Runtime == "antigravity" && len(profile.BucketCooldowns) > 0 {
+			normalized := make(map[string]time.Time, len(profile.BucketCooldowns))
+			for bucket, until := range profile.BucketCooldowns {
+				if !until.IsZero() {
+					normalized[normalizeQuotaBucket(profile.Runtime, bucket)] = until.UTC()
+				}
+			}
+			if len(normalized) == 0 {
+				profile.BucketCooldowns = nil
+			} else {
+				profile.BucketCooldowns = normalized
+			}
+		} else {
+			profile.BucketCooldowns = nil
+		}
 		p.profiles = append(p.profiles, cloneSubscriptionProfile(profile))
 	}
 	p.sortLocked()
@@ -274,6 +290,132 @@ func (p *SubscriptionPool) sortLocked() {
 	})
 }
 
+func reconcileAntigravityProfileStatusLocked(profile *SubscriptionProfile, now time.Time) bool {
+	changed := false
+	if len(profile.BucketCooldowns) > 0 {
+		for bucket, until := range profile.BucketCooldowns {
+			if !until.After(now) {
+				delete(profile.BucketCooldowns, bucket)
+				changed = true
+			}
+		}
+		if len(profile.BucketCooldowns) == 0 {
+			profile.BucketCooldowns = nil
+		}
+	}
+	if !profile.Enabled {
+		if profile.Status != SubscriptionProfileStatusDisabled {
+			profile.Status = SubscriptionProfileStatusDisabled
+			changed = true
+		}
+		if profile.CooldownUntil != nil {
+			profile.CooldownUntil = nil
+			changed = true
+		}
+		return changed
+	}
+	if profile.Status == SubscriptionProfileStatusAuthExpired {
+		return changed
+	}
+
+	var wantStatus SubscriptionProfileStatus
+	var wantCooldown *time.Time
+
+	allUntil, hasAll := profile.BucketCooldowns[AntigravityQuotaBucketAll]
+	geminiUntil, hasGemini := profile.BucketCooldowns[AntigravityQuotaBucketGemini]
+	threePUntil, has3P := profile.BucketCooldowns[AntigravityQuotaBucket3P]
+
+	switch {
+	case hasAll && allUntil.After(now):
+		t := allUntil.UTC()
+		wantStatus = SubscriptionProfileStatusRateLimited
+		wantCooldown = &t
+	case hasGemini && geminiUntil.After(now) && has3P && threePUntil.After(now):
+		earliest := geminiUntil.UTC()
+		if threePUntil.Before(earliest) {
+			earliest = threePUntil.UTC()
+		}
+		wantStatus = SubscriptionProfileStatusRateLimited
+		wantCooldown = &earliest
+	case len(profile.BucketCooldowns) > 0:
+		// Only one bucket is cooling down; the profile remains ready for other
+		// model buckets.
+		wantStatus = SubscriptionProfileStatusReady
+		wantCooldown = nil
+	case profile.Status == SubscriptionProfileStatusRateLimited && profile.CooldownUntil != nil && profile.CooldownUntil.After(now):
+		// Preserve legacy whole-profile cooldowns that have no BucketCooldowns.
+		t := profile.CooldownUntil.UTC()
+		wantStatus = SubscriptionProfileStatusRateLimited
+		wantCooldown = &t
+	default:
+		wantStatus = SubscriptionProfileStatusReady
+		wantCooldown = nil
+	}
+
+	if profile.Status != wantStatus {
+		profile.Status = wantStatus
+		changed = true
+	}
+	if !sameOptionalTime(profile.CooldownUntil, wantCooldown) {
+		profile.CooldownUntil = wantCooldown
+		changed = true
+	}
+	if changed && len(profile.BucketCooldowns) == 0 && profile.Status == SubscriptionProfileStatusReady {
+		profile.LastError = ""
+	}
+	return changed
+}
+
+func sameOptionalTime(left, right *time.Time) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return left.Equal(*right)
+}
+
+func profileBucketCooldown(profile SubscriptionProfile, bucket string, now time.Time) (*time.Time, bool) {
+	if !profile.Enabled || profile.Status == SubscriptionProfileStatusDisabled || profile.Status == SubscriptionProfileStatusAuthExpired {
+		return nil, false
+	}
+	if profile.Runtime != "antigravity" || strings.TrimSpace(bucket) == "" {
+		if profile.Status == SubscriptionProfileStatusRateLimited && profile.CooldownUntil != nil && profile.CooldownUntil.After(now) {
+			t := profile.CooldownUntil.UTC()
+			return &t, true
+		}
+		return nil, false
+	}
+	norm := normalizeQuotaBucket(profile.Runtime, bucket)
+	if allUntil, ok := profile.BucketCooldowns[AntigravityQuotaBucketAll]; ok && allUntil.After(now) {
+		t := allUntil.UTC()
+		return &t, true
+	}
+	if norm != AntigravityQuotaBucketAll {
+		if bUntil, ok := profile.BucketCooldowns[norm]; ok && bUntil.After(now) {
+			t := bUntil.UTC()
+			return &t, true
+		}
+		if len(profile.BucketCooldowns) == 0 && profile.Status == SubscriptionProfileStatusRateLimited && profile.CooldownUntil != nil && profile.CooldownUntil.After(now) {
+			t := profile.CooldownUntil.UTC()
+			return &t, true
+		}
+		return nil, false
+	}
+	if len(profile.BucketCooldowns) == 0 && profile.Status == SubscriptionProfileStatusRateLimited && profile.CooldownUntil != nil && profile.CooldownUntil.After(now) {
+		t := profile.CooldownUntil.UTC()
+		return &t, true
+	}
+	gUntil, hasG := profile.BucketCooldowns[AntigravityQuotaBucketGemini]
+	tpUntil, has3P := profile.BucketCooldowns[AntigravityQuotaBucket3P]
+	if hasG && gUntil.After(now) && has3P && tpUntil.After(now) {
+		earliest := gUntil.UTC()
+		if tpUntil.Before(earliest) {
+			earliest = tpUntil.UTC()
+		}
+		return &earliest, true
+	}
+	return nil, false
+}
+
 func (p *SubscriptionPool) clearExpiredCooldownsLocked(now time.Time) bool {
 	changed := false
 	for i := range p.profiles {
@@ -281,6 +423,13 @@ func (p *SubscriptionPool) clearExpiredCooldownsLocked(now time.Time) bool {
 		if !profile.Enabled {
 			if profile.Status != SubscriptionProfileStatusDisabled {
 				profile.Status = SubscriptionProfileStatusDisabled
+				changed = true
+			}
+			continue
+		}
+		if profile.Runtime == "antigravity" {
+			if reconcileAntigravityProfileStatusLocked(profile, now) {
+				profile.UpdatedAt = now
 				changed = true
 			}
 			continue
@@ -438,6 +587,7 @@ func (p *SubscriptionPool) ReconcileConfig(configs []SubscriptionProfileConfig, 
 			merged.Enabled = cfg.Enabled
 			if _, shouldReset := resetSet[cfg.ID]; shouldReset {
 				merged.CooldownUntil = nil
+				merged.BucketCooldowns = nil
 				merged.LastError = ""
 				if merged.Enabled {
 					merged.Status = SubscriptionProfileStatusReady
@@ -447,8 +597,12 @@ func (p *SubscriptionPool) ReconcileConfig(configs []SubscriptionProfileConfig, 
 			} else if !merged.Enabled {
 				merged.Status = SubscriptionProfileStatusDisabled
 				merged.CooldownUntil = nil
+				merged.BucketCooldowns = nil
 			} else if merged.Status == SubscriptionProfileStatusDisabled {
-				if merged.CooldownUntil != nil && merged.CooldownUntil.After(now) {
+				if merged.Runtime == "antigravity" {
+					merged.Status = SubscriptionProfileStatusReady
+					reconcileAntigravityProfileStatusLocked(&merged, now)
+				} else if merged.CooldownUntil != nil && merged.CooldownUntil.After(now) {
 					merged.Status = SubscriptionProfileStatusRateLimited
 				} else {
 					merged.Status = SubscriptionProfileStatusReady
@@ -646,7 +800,10 @@ func (p *SubscriptionPool) Update(id string, patch UpdateSubscriptionProfileInpu
 		if !updated.Enabled {
 			updated.Status = SubscriptionProfileStatusDisabled
 		} else if updated.Status == SubscriptionProfileStatusDisabled {
-			if updated.CooldownUntil != nil && updated.CooldownUntil.After(now) {
+			if updated.Runtime == "antigravity" {
+				updated.Status = SubscriptionProfileStatusReady
+				reconcileAntigravityProfileStatusLocked(&updated, now)
+			} else if updated.CooldownUntil != nil && updated.CooldownUntil.After(now) {
 				updated.Status = SubscriptionProfileStatusRateLimited
 			} else {
 				updated.Status = SubscriptionProfileStatusReady
@@ -687,6 +844,7 @@ func (p *SubscriptionPool) ResetCooldown(id string) (SubscriptionProfile, error)
 	now := p.currentTime()
 	profile := &p.profiles[index]
 	profile.CooldownUntil = nil
+	profile.BucketCooldowns = nil
 	profile.LastError = ""
 	if profile.Enabled {
 		profile.Status = SubscriptionProfileStatusReady
@@ -704,6 +862,20 @@ func (p *SubscriptionPool) ResetCooldown(id string) (SubscriptionProfile, error)
 // skipping any profile IDs listed in excludeIDs. Expired cooldowns are
 // automatically cleared before selection.
 func (p *SubscriptionPool) SelectHealthy(runtime string, excludeIDs ...string) (SubscriptionProfile, bool) {
+	return p.SelectHealthyForBucket(runtime, "", excludeIDs...)
+}
+
+// SelectHealthyForModel picks the highest-priority enabled profile for runtime
+// that is healthy for the quota bucket of model (for Antigravity: `gemini`,
+// `3p`, or `all`), skipping any profile IDs listed in excludeIDs.
+func (p *SubscriptionPool) SelectHealthyForModel(runtime, model string, excludeIDs ...string) (SubscriptionProfile, bool) {
+	return p.SelectHealthyForBucket(runtime, QuotaModelBucket(runtime, model), excludeIDs...)
+}
+
+// SelectHealthyForBucket picks the highest-priority enabled profile for runtime
+// that is not cooling down on bucket, skipping any profile IDs listed in
+// excludeIDs. Expired cooldowns are automatically cleared before selection.
+func (p *SubscriptionPool) SelectHealthyForBucket(runtime, bucket string, excludeIDs ...string) (SubscriptionProfile, bool) {
 	p.mu.Lock()
 	now := p.currentTime()
 	var cb func([]SubscriptionProfile)
@@ -715,23 +887,26 @@ func (p *SubscriptionPool) SelectHealthy(runtime string, excludeIDs ...string) (
 			changedSnap = p.snapshotLocked()
 		}
 	}
-	selected, ok := p.selectHealthyLocked(runtime, excludeIDs...)
+	selected, ok := p.selectHealthyForBucketLocked(runtime, bucket, now, excludeIDs...)
 	p.mu.Unlock()
 	p.notifyChange(cb, changedSnap)
 	return selected, ok
 }
 
-func (p *SubscriptionPool) selectHealthyLocked(runtime string, excludeIDs ...string) (SubscriptionProfile, bool) {
+func (p *SubscriptionPool) selectHealthyForBucketLocked(runtime, bucket string, now time.Time, excludeIDs ...string) (SubscriptionProfile, bool) {
 	target := strings.ToLower(strings.TrimSpace(runtime))
 	excluded := make(map[string]struct{}, len(excludeIDs))
 	for _, id := range excludeIDs {
 		excluded[strings.TrimSpace(id)] = struct{}{}
 	}
 	for _, profile := range p.profiles {
-		if profile.Runtime != target || !profile.Enabled || profile.Status != SubscriptionProfileStatusReady {
+		if profile.Runtime != target || !profile.Enabled || profile.Status == SubscriptionProfileStatusDisabled || profile.Status == SubscriptionProfileStatusAuthExpired {
 			continue
 		}
 		if _, skip := excluded[profile.ID]; skip {
+			continue
+		}
+		if _, cooling := profileBucketCooldown(profile, bucket, now); cooling {
 			continue
 		}
 		return cloneSubscriptionProfile(profile), true
@@ -739,10 +914,25 @@ func (p *SubscriptionPool) selectHealthyLocked(runtime string, excludeIDs ...str
 	return SubscriptionProfile{}, false
 }
 
-// MarkRateLimited transitions profile id to rate_limited until resetsAt and
-// returns whether another healthy failover profile remains available for the
-// same runtime.
+// MarkRateLimited transitions profile id to rate_limited until resetsAt (or the
+// `all` bucket for Antigravity) and returns whether another healthy failover
+// profile remains available for the same runtime.
 func (p *SubscriptionPool) MarkRateLimited(id string, resetsAt time.Time, rawError string) (SubscriptionProfile, bool, error) {
+	return p.MarkRateLimitedForBucket(id, AntigravityQuotaBucketAll, resetsAt, rawError)
+}
+
+// MarkRateLimitedForModel records a quota cooldown on profile id for the model
+// bucket corresponding to model and returns whether another healthy failover
+// profile remains available for that bucket.
+func (p *SubscriptionPool) MarkRateLimitedForModel(id, model string, resetsAt time.Time, rawError string) (SubscriptionProfile, bool, error) {
+	return p.MarkRateLimitedForBucket(id, AntigravityModelBucket(model), resetsAt, rawError)
+}
+
+// MarkRateLimitedForBucket records a quota cooldown on profile id for bucket
+// (`gemini`, `3p`, or `all` for Antigravity; whole-profile for other runtimes)
+// and returns whether another healthy failover profile remains available for
+// that same bucket.
+func (p *SubscriptionPool) MarkRateLimitedForBucket(id, bucket string, resetsAt time.Time, rawError string) (SubscriptionProfile, bool, error) {
 	p.mu.Lock()
 	now := p.currentTime()
 	p.clearExpiredCooldownsLocked(now)
@@ -753,12 +943,26 @@ func (p *SubscriptionPool) MarkRateLimited(id string, resetsAt time.Time, rawErr
 	}
 	resetsUTC := clampQuotaReset(resetsAt, now)
 	profile := &p.profiles[index]
-	profile.Status = SubscriptionProfileStatusRateLimited
-	profile.CooldownUntil = &resetsUTC
 	profile.Usage.WindowResetAt = &resetsUTC
 	profile.LastError = truncateFailureDetail(normalizeFailureDetailText(redactHomePaths(rawError)), maxFailureDetailRunes)
 	profile.UpdatedAt = now
-	_, fallback := p.selectHealthyLocked(profile.Runtime, profile.ID)
+
+	effectiveBucket := ""
+	if profile.Runtime == "antigravity" {
+		effectiveBucket = normalizeQuotaBucket(profile.Runtime, bucket)
+		if profile.BucketCooldowns == nil {
+			profile.BucketCooldowns = make(map[string]time.Time, 2)
+		}
+		if existing, ok := profile.BucketCooldowns[effectiveBucket]; !ok || resetsUTC.After(existing) {
+			profile.BucketCooldowns[effectiveBucket] = resetsUTC
+		}
+		reconcileAntigravityProfileStatusLocked(profile, now)
+	} else {
+		profile.Status = SubscriptionProfileStatusRateLimited
+		profile.CooldownUntil = &resetsUTC
+	}
+
+	_, fallback := p.selectHealthyForBucketLocked(profile.Runtime, effectiveBucket, now, profile.ID)
 	if err := p.saveLocked(); err != nil {
 		p.mu.Unlock()
 		return SubscriptionProfile{}, false, err
@@ -788,9 +992,10 @@ func (p *SubscriptionPool) MarkAuthExpired(id string, rawError string) (Subscrip
 	profile := &p.profiles[index]
 	profile.Status = SubscriptionProfileStatusAuthExpired
 	profile.CooldownUntil = nil
+	profile.BucketCooldowns = nil
 	profile.LastError = truncateFailureDetail(normalizeFailureDetailText(redactHomePaths(rawError)), maxFailureDetailRunes)
 	profile.UpdatedAt = now
-	_, fallback := p.selectHealthyLocked(profile.Runtime, profile.ID)
+	_, fallback := p.selectHealthyForBucketLocked(profile.Runtime, "", now, profile.ID)
 	if err := p.saveLocked(); err != nil {
 		p.mu.Unlock()
 		return SubscriptionProfile{}, false, err
@@ -867,6 +1072,18 @@ func (p *SubscriptionPool) RecordUsageDelta(id string, delta SubscriptionUsageDe
 // EarliestReset returns the soonest future cooldown reset time across all
 // enabled rate-limited profiles for runtime.
 func (p *SubscriptionPool) EarliestReset(runtime string) (*time.Time, bool) {
+	return p.EarliestResetForBucket(runtime, "")
+}
+
+// EarliestResetForModel returns the soonest future cooldown reset time across
+// all enabled profiles for runtime that are cooling down for model's bucket.
+func (p *SubscriptionPool) EarliestResetForModel(runtime, model string) (*time.Time, bool) {
+	return p.EarliestResetForBucket(runtime, QuotaModelBucket(runtime, model))
+}
+
+// EarliestResetForBucket returns the soonest future cooldown reset time across
+// all enabled profiles for runtime that are cooling down on bucket.
+func (p *SubscriptionPool) EarliestResetForBucket(runtime, bucket string) (*time.Time, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.currentTime()
@@ -876,11 +1093,15 @@ func (p *SubscriptionPool) EarliestReset(runtime string) (*time.Time, bool) {
 	target := strings.ToLower(strings.TrimSpace(runtime))
 	var earliest *time.Time
 	for _, profile := range p.profiles {
-		if profile.Runtime != target || !profile.Enabled || profile.Status != SubscriptionProfileStatusRateLimited || profile.CooldownUntil == nil {
+		if profile.Runtime != target || !profile.Enabled {
 			continue
 		}
-		if earliest == nil || profile.CooldownUntil.Before(*earliest) {
-			copied := profile.CooldownUntil.UTC()
+		resetAt, cooling := profileBucketCooldown(profile, bucket, now)
+		if !cooling || resetAt == nil {
+			continue
+		}
+		if earliest == nil || resetAt.Before(*earliest) {
+			copied := resetAt.UTC()
 			earliest = &copied
 		}
 	}
@@ -1033,6 +1254,12 @@ func cloneSubscriptionProfile(src SubscriptionProfile) SubscriptionProfile {
 	if src.CooldownUntil != nil {
 		t := src.CooldownUntil.UTC()
 		dst.CooldownUntil = &t
+	}
+	if len(src.BucketCooldowns) > 0 {
+		dst.BucketCooldowns = make(map[string]time.Time, len(src.BucketCooldowns))
+		for bucket, until := range src.BucketCooldowns {
+			dst.BucketCooldowns[bucket] = until.UTC()
+		}
 	}
 	if src.Usage.WindowResetAt != nil {
 		t := src.Usage.WindowResetAt.UTC()

@@ -30,6 +30,7 @@ const (
 type QuotaLimitEvent struct {
 	Runtime           string    `json:"runtime"`
 	ProfileID         string    `json:"profile_id,omitempty"`
+	ModelBucket       string    `json:"model_bucket,omitempty"`
 	ResetsAt          time.Time `json:"resets_at"`
 	ParsedResetTime   bool      `json:"parsed_reset_time"`
 	RawMessage        string    `json:"raw_message"`

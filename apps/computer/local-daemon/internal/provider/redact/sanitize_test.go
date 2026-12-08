@@ -151,3 +151,22 @@ func TestGatewayKeysAndCapabilityPrefixURLRedaction(t *testing.T) {
 		t.Fatalf("capability prefix token survived InputMap: %+v", mapped)
 	}
 }
+
+func TestOAuthTokenFieldRedactionIncludesIDToken(t *testing.T) {
+	input := `{"access_token":"tok-a","refresh_token":"tok-r","id_token":"tok-id"}`
+	got := Text(input)
+	want := `{"access_token":"[REDACTED]","refresh_token":"[REDACTED]","id_token":"[REDACTED]"}`
+	if got != want {
+		t.Fatalf("Text = %q, want %q", got, want)
+	}
+	mapped := InputMap(map[string]any{
+		"access_token":  "tok-a",
+		"refresh_token": "tok-r",
+		"id_token":      "tok-id",
+	})
+	for _, key := range []string{"access_token", "refresh_token", "id_token"} {
+		if mapped[key] != hidden {
+			t.Fatalf("InputMap[%q] = %q, want %q", key, mapped[key], hidden)
+		}
+	}
+}

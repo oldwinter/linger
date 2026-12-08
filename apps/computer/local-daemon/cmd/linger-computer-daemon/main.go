@@ -595,9 +595,13 @@ func run(args []string) (resultErr error) {
 	if toolManager != nil {
 		permissionOptions.Cua = toolManager
 	}
+	rejectedModels := provider.NewRejectedModels(runtimeCredentialFiles(providerEnvironment))
+	rejectedModels.SetFingerprint("antigravity", func() string {
+		return localworkspace.AntigravityCredentialRevision(currentProviderEnvironment())
+	})
 	inventory, err := newRuntimeInventory(
 		computer,
-		provider.NewRejectedModels(runtimeCredentialFiles(providerEnvironment)),
+		rejectedModels,
 		runtimes,
 		discovered.Diagnostics,
 		runtimeObservationRevision,
@@ -927,6 +931,17 @@ func run(args []string) (resultErr error) {
 				return localDaemon.ActiveOperationCount() > 0
 			},
 			Refresh: runtimeRefresh,
+			OnCredentialsChanged: func(runtimeType string) {
+				if runtimeType != "antigravity" {
+					return
+				}
+				if localDaemon != nil {
+					localDaemon.InvalidateAntigravityResidents("credentials_changed")
+				}
+				if inventory.rejected != nil && inventory.rejected.Expire() {
+					go inventory.republish()
+				}
+			},
 			OnChanged: func(next provider.DiscoveryResult) error {
 				return applyDiscovered(ctx, next)
 			},
@@ -1531,8 +1546,8 @@ func runtimeCredentialFiles(environment map[string]string) map[string]string {
 	if claudeHome != "" {
 		files["claude"] = filepath.Join(claudeHome, ".credentials.json")
 	}
-	if home != "" {
-		files["antigravity"] = filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	if antigravityAppData := localworkspace.AntigravityUserAppDataDir(environment); antigravityAppData != "" {
+		files["antigravity"] = filepath.Join(antigravityAppData, "antigravity-oauth-token")
 	}
 	return files
 }

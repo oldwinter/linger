@@ -231,24 +231,23 @@ func EnvLookup(environment map[string]string, key string) string {
 	return ""
 }
 
-// AntigravitySourceHome resolves the Computer user's native Antigravity store
-// (`<home>/.gemini/antigravity-cli`) from environment or the current OS user.
+// AntigravitySourceHome resolves the Computer user's native Antigravity store,
+// honoring ANTIGRAVITY_APP_DATA_DIR and ANTIGRAVITY_HOME before falling back
+// to `<home>/.gemini/antigravity-cli` from environment or the current OS user.
 func AntigravitySourceHome(environment map[string]string) (string, error) {
-	home := EnvLookup(environment, "HOME")
-	if home == "" {
-		home = EnvLookup(environment, "USERPROFILE")
-	}
-	if home == "" {
-		resolved, err := os.UserHomeDir()
+	resolved := AntigravityUserAppDataDir(environment)
+	if resolved == "" {
+		userHome, err := os.UserHomeDir()
 		if err != nil {
 			return "", fmt.Errorf("resolve local Antigravity source home: %w", err)
 		}
-		home = strings.TrimSpace(resolved)
+		userHome = strings.TrimSpace(userHome)
+		if userHome == "" {
+			return "", errors.New("local Antigravity source home requires HOME or USERPROFILE")
+		}
+		resolved = filepath.Join(userHome, ".gemini", "antigravity-cli")
 	}
-	if home == "" {
-		return "", errors.New("local Antigravity source home requires HOME or USERPROFILE")
-	}
-	absolute, err := filepath.Abs(filepath.Join(home, ".gemini", "antigravity-cli"))
+	absolute, err := filepath.Abs(resolved)
 	if err != nil {
 		return "", fmt.Errorf("resolve local Antigravity source home: %w", err)
 	}
