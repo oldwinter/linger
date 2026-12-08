@@ -239,6 +239,7 @@ export class ReleaseOrchestratorModule implements Module {
   #rollbackNotice: RollbackNotice | undefined;
   #idleDebounceTimer: NodeJS.Timeout | undefined;
   #waitingSource: "auto" | "manual" | undefined;
+  #waitingUserInitiated = false;
   readonly #autoApplyDismissedVersions = new Set<string>();
   #cooldownTimer: NodeJS.Timeout | undefined;
   readonly #unsubscribe: (() => void)[] = [];
@@ -279,6 +280,7 @@ export class ReleaseOrchestratorModule implements Module {
     this.#prepareShutdownPromise = undefined;
     this.#clearIdleDebounceTimer();
     this.#waitingSource = undefined;
+    this.#waitingUserInitiated = false;
     const onRuntimeActivity = (count: number): void => {
       if (this.#shuttingDown || this.#state.kind !== "waiting") return;
       if (count > 0 || this.#hooks.activeOperations() > 0) {
@@ -380,6 +382,7 @@ export class ReleaseOrchestratorModule implements Module {
     this.#shuttingDown = true;
     this.#clearIdleDebounceTimer();
     this.#waitingSource = undefined;
+    this.#waitingUserInitiated = false;
     clearTimeout(this.#cooldownTimer);
     this.#cooldownTimer = undefined;
     for (const off of this.#unsubscribe.splice(0)) off();
@@ -467,6 +470,7 @@ export class ReleaseOrchestratorModule implements Module {
         !this.#autoApplyDismissedVersions.has(appVersion)
       ) {
         this.#waitingSource = "auto";
+        this.#waitingUserInitiated = false;
         this.#setState({ kind: "waiting", version: appVersion, diff });
         this.#ctx!.log.info("release_orchestrator.auto_apply_waiting", {
           appVersion,
@@ -533,6 +537,7 @@ export class ReleaseOrchestratorModule implements Module {
       this.#clearCooldownTimer();
       this.#clearIdleDebounceTimer();
       this.#waitingSource = undefined;
+      this.#waitingUserInitiated = false;
       this.#setState({
         kind: "ready",
         version: waitingState.version,
@@ -558,6 +563,7 @@ export class ReleaseOrchestratorModule implements Module {
           this.#clearCooldownTimer();
           this.#clearIdleDebounceTimer();
           this.#waitingSource = undefined;
+          this.#waitingUserInitiated = false;
           this.#setState({
             kind: "ready",
             version: this.#state.version,
@@ -575,7 +581,10 @@ export class ReleaseOrchestratorModule implements Module {
         }
       }
     }
-    void this.applyStaged().catch((err) => {
+    const userInitiated = this.#waitingUserInitiated;
+    void this.applyStaged(
+      userInitiated ? { userInitiated: true } : undefined,
+    ).catch((err) => {
       this.#ctx?.log.warn("release_orchestrator.apply_failed", {
         error: err instanceof Error ? err.message : String(err),
       });
@@ -587,6 +596,7 @@ export class ReleaseOrchestratorModule implements Module {
     if (this.#shuttingDown || this.#state.kind !== "waiting") return;
     this.#clearIdleDebounceTimer();
     this.#waitingSource = undefined;
+    this.#waitingUserInitiated = false;
     this.#autoApplyDismissedVersions.add(this.#state.version);
     this.#setState({
       kind: "ready",
@@ -602,6 +612,7 @@ export class ReleaseOrchestratorModule implements Module {
       if (this.#state.kind === "ready") {
         const { version, diff } = this.#state;
         this.#waitingSource = "auto";
+        this.#waitingUserInitiated = false;
         this.#setState({ kind: "waiting", version, diff });
         if (!diff.requiresDrain || this.#hooks.activeOperations() === 0) {
           this.#scheduleIdleApply(version);
@@ -614,6 +625,7 @@ export class ReleaseOrchestratorModule implements Module {
       this.#clearCooldownTimer();
       this.#clearIdleDebounceTimer();
       this.#waitingSource = undefined;
+      this.#waitingUserInitiated = false;
       this.#setState({ kind: "ready", version, diff });
     }
   }
@@ -686,6 +698,7 @@ export class ReleaseOrchestratorModule implements Module {
       if (this.#waitingSource === "auto" && !this.#isAutoApplyEnabled()) {
         this.#clearIdleDebounceTimer();
         this.#waitingSource = undefined;
+        this.#waitingUserInitiated = false;
         this.#setState({
           kind: "ready",
           version: this.#state.version,
@@ -693,7 +706,10 @@ export class ReleaseOrchestratorModule implements Module {
         });
         return;
       }
-      void this.applyStaged().catch((err) => {
+      const userInitiated = this.#waitingUserInitiated;
+      void this.applyStaged(
+        userInitiated ? { userInitiated: true } : undefined,
+      ).catch((err) => {
         this.#ctx?.log.warn("release_orchestrator.apply_failed", {
           error: err instanceof Error ? err.message : String(err),
         });
@@ -748,7 +764,12 @@ export class ReleaseOrchestratorModule implements Module {
       if (this.#shuttingDown) return false;
       if (busy) {
         if (!force) {
-          this.#waitingSource ??= "manual";
+          if (userInitiated) {
+            this.#waitingSource = "manual";
+            this.#waitingUserInitiated = true;
+          } else {
+            this.#waitingSource ??= "manual";
+          }
           this.#setState({ kind: "waiting", version, diff });
           if (activeOps === 0 && !voiceIdle) {
             this.#scheduleIdleApply(
@@ -777,6 +798,7 @@ export class ReleaseOrchestratorModule implements Module {
     if (this.#shuttingDown) return false;
 
     this.#waitingSource = undefined;
+    this.#waitingUserInitiated = false;
     this.#autoApplyDismissedVersions.delete(version);
     this.#setState({ kind: "applying", version, diff });
     // Cancel any active post-commit observation window from the prior release

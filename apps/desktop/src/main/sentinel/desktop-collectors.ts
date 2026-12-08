@@ -8,9 +8,10 @@ import type {
 } from "./types.js";
 
 /**
- * Standard macOS NSPasteboard and cross-platform markers written by password
- * managers (1Password, Bitwarden, KeePass, Apple Passwords / Keychain) to flag
- * secrets or transient generated items that watchers must never inspect.
+ * Standard macOS NSPasteboard, Windows clipboard-monitor exclusion, and Linux
+ * KDE/FreeDesktop markers written by password managers (1Password, Bitwarden,
+ * KeePass, KeePassXC, Apple Passwords / Keychain) to flag secrets or transient
+ * generated items that watchers must never inspect.
  */
 export const CONCEALED_CLIPBOARD_FORMATS: readonly string[] = [
   "org.nspasteboard.ConcealedType",
@@ -20,7 +21,17 @@ export const CONCEALED_CLIPBOARD_FORMATS: readonly string[] = [
   "com.typeit4me.clipping",
   "com.agilebits.onepassword",
   "Pasteboard generator type",
+  "ExcludeClipboardContentFromMonitorProcessing",
+  "CanIncludeInClipboardHistory",
+  "Clipboard Viewer Ignore",
+  "x-kde-passwordManagerHint",
 ];
+
+/** Optional active/foreground application name reader for password-manager filtering. */
+export type ActiveAppReader = () =>
+  | Promise<string | undefined>
+  | string
+  | undefined;
 
 const DEFAULT_CLIPBOARD_POLL_INTERVAL_MS = 1_500;
 
@@ -37,6 +48,7 @@ export interface ElectronClipboardLike {
 
 export interface ElectronClipboardCollectorOptions {
   readonly clipboard: ElectronClipboardLike;
+  readonly readActiveApp?: ActiveAppReader;
   readonly pollIntervalMs?: number;
   readonly debounceMs?: number;
   readonly maxTextLength?: number;
@@ -45,6 +57,7 @@ export interface ElectronClipboardCollectorOptions {
 
 export interface DefaultDesktopSentinelCollectorsOptions {
   readonly clipboard?: ElectronClipboardLike;
+  readonly readActiveApp?: ActiveAppReader;
   /** Resolves the user's Downloads directory lazily; errors omit the watcher cleanly. */
   readonly resolveDownloadsDir?: () => string | undefined;
   readonly clipboardPollIntervalMs?: number;
@@ -84,18 +97,23 @@ export async function hasConcealedClipboardFormat(
 export class ElectronClipboardCollector implements SignalCollector {
   readonly source = "clipboard" as const;
   readonly #clipboard: ElectronClipboardLike;
+  readonly #readActiveApp: ActiveAppReader | undefined;
   readonly #pollIntervalMs: number;
   readonly #watcher: ClipboardWatcher;
   #snapshotConcealed = true;
   #snapshotText = "";
+  #snapshotActiveApp: string | undefined;
+  #lastSampledText: string | undefined;
   #emit: ((event: SentinelEvent) => void) | undefined;
   #timer: NodeJS.Timeout | undefined;
   #generation = 0;
   #seeded = false;
   #inFlight: Promise<void> | undefined;
+  #inFlightGen = 0;
 
   constructor(options: ElectronClipboardCollectorOptions) {
     this.#clipboard = options.clipboard;
+    this.#readActiveApp = options.readActiveApp;
     this.#pollIntervalMs = Math.max(
       100,
       Math.trunc(options.pollIntervalMs ?? DEFAULT_CLIPBOARD_POLL_INTERVAL_MS),
@@ -104,6 +122,7 @@ export class ElectronClipboardCollector implements SignalCollector {
       reader: {
         hasConcealedFormat: () => this.#snapshotConcealed,
         readText: () => this.#snapshotText,
+        readActiveApp: () => this.#snapshotActiveApp,
       },
       // Driven explicitly after each async snapshot resolves.
       pollIntervalMs: 0,
@@ -127,6 +146,8 @@ export class ElectronClipboardCollector implements SignalCollector {
 
   stop(): void {
     this.#generation += 1;
+    this.#inFlight = undefined;
+    this.#inFlightGen = 0;
     if (this.#timer) {
       clearTimeout(this.#timer);
       this.#timer = undefined;
@@ -135,27 +156,34 @@ export class ElectronClipboardCollector implements SignalCollector {
     this.#seeded = false;
     this.#snapshotConcealed = true;
     this.#snapshotText = "";
+    this.#snapshotActiveApp = undefined;
+    this.#lastSampledText = undefined;
     this.#watcher.stop();
   }
 
   /** Performs one bounded async clipboard sample (exposed for deterministic tests). */
   async pollOnce(): Promise<void> {
-    if (!this.#emit) return;
-    if (this.#inFlight) {
+    return this.#pollForGeneration(this.#generation);
+  }
+
+  async #pollForGeneration(gen: number): Promise<void> {
+    if (gen !== this.#generation || !this.#emit) return;
+    if (this.#inFlight && this.#inFlightGen === gen) {
       return this.#inFlight;
     }
-    const gen = this.#generation;
     const pending = this.#sampleOnce(gen).finally(() => {
       if (this.#inFlight === pending) {
         this.#inFlight = undefined;
+        this.#inFlightGen = 0;
       }
     });
     this.#inFlight = pending;
+    this.#inFlightGen = gen;
     return pending;
   }
 
   async #runCycle(gen: number): Promise<void> {
-    await this.pollOnce();
+    await this.#pollForGeneration(gen);
     if (gen !== this.#generation || !this.#emit) return;
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
@@ -170,6 +198,7 @@ export class ElectronClipboardCollector implements SignalCollector {
     if (concealed) {
       this.#snapshotConcealed = true;
       this.#snapshotText = "";
+      this.#snapshotActiveApp = undefined;
       if (!this.#seeded) {
         this.#seeded = true;
         this.#watcher.start(this.#emit);
@@ -185,14 +214,38 @@ export class ElectronClipboardCollector implements SignalCollector {
     }
     if (gen !== this.#generation || !this.#emit) return;
 
-    this.#snapshotConcealed = false;
-    this.#snapshotText = text;
+    const trimmed = text.trim();
     if (!this.#seeded) {
+      this.#snapshotConcealed = false;
+      this.#snapshotText = text;
+      this.#snapshotActiveApp = undefined;
+      this.#lastSampledText = trimmed;
       this.#seeded = true;
       // Seeds initial digest without emitting pre-existing clipboard contents.
       this.#watcher.start(this.#emit);
       return;
     }
+
+    let activeApp: string | undefined;
+    if (
+      trimmed.length > 0 &&
+      trimmed !== this.#lastSampledText &&
+      this.#readActiveApp
+    ) {
+      try {
+        const rawApp = await this.#readActiveApp();
+        const cleaned = rawApp?.trim();
+        activeApp = cleaned ? cleaned : undefined;
+      } catch {
+        activeApp = undefined;
+      }
+      if (gen !== this.#generation || !this.#emit) return;
+    }
+
+    this.#snapshotConcealed = false;
+    this.#snapshotText = text;
+    this.#snapshotActiveApp = activeApp;
+    this.#lastSampledText = trimmed;
     this.#watcher.pollOnce();
   }
 }
@@ -210,6 +263,9 @@ export function createDefaultDesktopSentinelCollectors(
   if (options.clipboard) {
     collectors.clipboard = new ElectronClipboardCollector({
       clipboard: options.clipboard,
+      ...(options.readActiveApp
+        ? { readActiveApp: options.readActiveApp }
+        : {}),
       ...(options.clipboardPollIntervalMs !== undefined
         ? { pollIntervalMs: options.clipboardPollIntervalMs }
         : {}),

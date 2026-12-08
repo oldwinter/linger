@@ -71,6 +71,7 @@ func (r *antigravityRuntime) prestart(ctx context.Context, spec RunSpec, program
 	proc.res.bind(key, r.profile)
 	proc.res.bindEpoch(epoch)
 	proc.runtimeHome = cleanAntigravityRuntimeHome(spec.RuntimeHome)
+	proc.res.bindRuntimeHome(proc.runtimeHome)
 	proc.hookEP = hookEP
 	proc.storeRoot = antigravityAppDataDir(spec.RuntimeHome, r.profile.Env)
 	proc.releaseTemp = releaseTemp

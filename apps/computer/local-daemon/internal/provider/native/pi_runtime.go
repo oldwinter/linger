@@ -375,6 +375,7 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 	proc.deferExternalMCP = usesMinimalSkillIndex(spec)
 	proc.setModel(plan.spec.Model)
 	proc.res.bind(plan.sessionDir, p.profile)
+	proc.res.bindRuntimeHome(piRuntimeHomePath(spec.RuntimeHome, plan.sessionDir))
 	return proc, nil
 }
 

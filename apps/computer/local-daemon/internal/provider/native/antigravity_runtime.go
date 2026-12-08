@@ -277,6 +277,7 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 	proc.res.bind(key, r.profile)
 	proc.res.bindEpoch(epoch)
 	proc.runtimeHome = cleanAntigravityRuntimeHome(spec.RuntimeHome)
+	proc.res.bindRuntimeHome(proc.runtimeHome)
 	proc.front = front
 	proc.hookEP = hookEP
 	proc.storeRoot = antigravityAppDataDir(spec.RuntimeHome, r.profile.Env)

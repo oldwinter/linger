@@ -1,15 +1,20 @@
 package workspace
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -427,5 +432,373 @@ func TestPruneRuntimeHomesValidatesRootAndProvider(t *testing.T) {
 	existing := t.TempDir()
 	if _, err := PruneRuntimeHomes(existing, RuntimeHomePruneOptions{Providers: []string{"unknown-provider"}}, nil); err == nil {
 		t.Fatal("expected error for unsupported provider")
+	}
+}
+
+func TestRetainRuntimeHomeResidentProtectsAllProvidersWithoutBlockingClaim(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-30 * 24 * time.Hour)
+
+	providers := []string{"codex", "claude", "pi", "antigravity"}
+	leases := make(map[string]func(), len(providers))
+	identities := make(map[string]RuntimeHomeIdentity, len(providers))
+	homes := make(map[string]string, len(providers))
+	for _, provider := range providers {
+		id := RuntimeHomeIdentity{
+			TenantID: "tenant-1", OwnerActorID: "owner-1", AgentID: "agent-1",
+			ScopeID: "parked-" + provider, ProviderType: provider,
+		}
+		identities[provider] = id
+		claimed, err := claimRuntimeHome(root, id)
+		if err != nil {
+			t.Fatalf("claim %s: %v", provider, err)
+		}
+		homePath := claimed.Path
+		homes[provider] = homePath
+		if err := os.WriteFile(filepath.Join(homePath, "state.bin"), bytes.Repeat([]byte("z"), 4096), 0o600); err != nil {
+			_ = claimed.Close()
+			t.Fatal(err)
+		}
+		release, err := RetainManagedRuntimeHomeResident(homePath)
+		if err != nil || release == nil {
+			_ = claimed.Close()
+			t.Fatalf("RetainManagedRuntimeHomeResident(%s): releaseNil=%v err=%v", provider, release == nil, err)
+		}
+		leases[provider] = release
+		if err := claimed.Close(); err != nil {
+			release()
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(homePath, oldTime, oldTime)
+		_ = os.Chtimes(filepath.Join(homePath, runtimeHomeLockFile), oldTime, oldTime)
+		_ = os.Chtimes(filepath.Join(homePath, runtimeHomeResidentLockFile), oldTime, oldTime)
+	}
+	t.Cleanup(func() {
+		for _, release := range leases {
+			release()
+		}
+	})
+
+	// Aggressive prune (MaxDirs=1, MaxBytes=1, MaxIdleAge=1h, BeforeRemove=nil)
+	// must protect every live parked resident home across all four providers.
+	report, err := PruneRuntimeHomes(root, RuntimeHomePruneOptions{
+		MaxDirsPerProvider:  1,
+		MaxBytesPerProvider: 1,
+		MaxIdleAge:          time.Hour,
+		MinKeepPerProvider:  0,
+		Now:                 func() time.Time { return now },
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.TotalActiveDirs != len(providers) || report.TotalRemovedDirs != 0 {
+		t.Fatalf("prune evicted retained resident homes: %+v", report)
+	}
+	for _, provider := range providers {
+		if _, err := os.Stat(filepath.Join(homes[provider], "state.bin")); err != nil {
+			t.Fatalf("%s resident home lost state.bin: %v", provider, err)
+		}
+		// Subsequent Operations must still be able to re-claim the same home
+		// while the resident remains parked.
+		reclaimed, err := claimRuntimeHome(root, identities[provider])
+		if err != nil {
+			t.Fatalf("re-claim %s while resident retained: %v", provider, err)
+		}
+		if err := reclaimed.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Once residents release their leases, idle homes become evictable.
+	for _, provider := range providers {
+		leases[provider]()
+		_ = os.Chtimes(homes[provider], oldTime, oldTime)
+		_ = os.Chtimes(filepath.Join(homes[provider], runtimeHomeLockFile), oldTime, oldTime)
+		_ = os.Chtimes(filepath.Join(homes[provider], runtimeHomeResidentLockFile), oldTime, oldTime)
+	}
+	afterRelease, err := PruneRuntimeHomes(root, RuntimeHomePruneOptions{
+		MaxIdleAge:         time.Hour,
+		MinKeepPerProvider: 0,
+		Now:                func() time.Time { return now },
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterRelease.TotalRemovedDirs != len(providers) || afterRelease.TotalAfterDirs != 0 {
+		t.Fatalf("expected all %d released homes to be pruned: %+v", len(providers), afterRelease)
+	}
+}
+
+func TestRuntimeHomeHelperProcess(t *testing.T) {
+	mode := os.Getenv("LINGER_RUNTIME_HOME_TEST_HELPER")
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "hold_resident":
+		homePath := os.Getenv("LINGER_RUNTIME_HOME_TEST_PATH")
+		release, err := RetainRuntimeHomeResident(homePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "retain failed: %v\n", err)
+			os.Exit(2)
+		}
+		defer release()
+		_, _ = fmt.Fprintln(os.Stdout, "READY")
+		_, _ = io.ReadAll(os.Stdin)
+	case "prune_loop":
+		root := os.Getenv("LINGER_RUNTIME_HOME_TEST_ROOT")
+		provider := os.Getenv("LINGER_RUNTIME_HOME_TEST_PROVIDER")
+		stopCh := make(chan struct{})
+		go func() {
+			_, _ = io.ReadAll(os.Stdin)
+			close(stopCh)
+		}()
+		_, _ = fmt.Fprintln(os.Stdout, "READY")
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+				_, _ = PruneRuntimeHomes(root, RuntimeHomePruneOptions{
+					Providers:          []string{provider},
+					MaxIdleAge:         time.Nanosecond,
+					MinKeepPerProvider: 0,
+					Now:                func() time.Time { return time.Now().Add(48 * time.Hour) },
+				}, nil)
+			}
+		}
+	}
+	os.Exit(0)
+}
+
+func TestPruneRuntimeHomesProtectsExternalProcessResidentLock(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-30 * 24 * time.Hour)
+
+	parkedDir := makeFakeRuntimeHomeDir(t, root, "codex", "c1", 2048, oldTime)
+	idleDir := makeFakeRuntimeHomeDir(t, root, "codex", "c2", 2048, oldTime)
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRuntimeHomeHelperProcess$")
+	cmd.Env = append(os.Environ(),
+		"LINGER_RUNTIME_HOME_TEST_HELPER=hold_resident",
+		"LINGER_RUNTIME_HOME_TEST_PATH="+parkedDir,
+	)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	}()
+
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "READY" {
+		t.Fatalf("helper readiness failed: line=%q err=%v stderr=%s", line, err, stderr.String())
+	}
+	_ = os.Chtimes(parkedDir, oldTime, oldTime)
+	_ = os.Chtimes(filepath.Join(parkedDir, runtimeHomeResidentLockFile), oldTime, oldTime)
+
+	// External stateless prune (BeforeRemove == nil) must skip parkedDir while
+	// evicting idleDir.
+	report, err := PruneRuntimeHomes(root, RuntimeHomePruneOptions{
+		Providers:          []string{"codex"},
+		MaxIdleAge:         time.Hour,
+		MinKeepPerProvider: 0,
+		Now:                func() time.Time { return now },
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.TotalActiveDirs != 1 || report.TotalRemovedDirs != 1 || report.TotalAfterDirs != 1 {
+		t.Fatalf("unexpected prune report while external resident active: %+v", report)
+	}
+	if _, err := os.Stat(parkedDir); err != nil {
+		t.Fatalf("external parked resident home was deleted: %v", err)
+	}
+	if _, err := os.Lstat(idleDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("idle home should have been evicted: err=%v", err)
+	}
+
+	// Once the external process exits, OS releases .resident_lock and prune evicts it.
+	_ = stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("helper wait: %v stderr=%s", err, stderr.String())
+	}
+	_ = os.Chtimes(parkedDir, oldTime, oldTime)
+	_ = os.Chtimes(filepath.Join(parkedDir, runtimeHomeResidentLockFile), oldTime, oldTime)
+	afterExit, err := PruneRuntimeHomes(root, RuntimeHomePruneOptions{
+		Providers:          []string{"codex"},
+		MaxIdleAge:         time.Hour,
+		MinKeepPerProvider: 0,
+		Now:                func() time.Time { return now },
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterExit.TotalRemovedDirs != 1 || afterExit.TotalAfterDirs != 0 {
+		t.Fatalf("expected exited resident home to be evicted: %+v", afterExit)
+	}
+}
+
+func TestConcurrentInProcessClaimAndPruneNoTOCTOUOrLockBreak(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	identity := RuntimeHomeIdentity{
+		TenantID: "tenant-race", OwnerActorID: "owner-race", AgentID: "agent-race",
+		ScopeID: "scope-race", ProviderType: "codex",
+	}
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				_, _ = PruneRuntimeHomes(root, RuntimeHomePruneOptions{
+					Providers:          []string{"codex"},
+					MaxIdleAge:         time.Nanosecond,
+					MinKeepPerProvider: 0,
+					Now:                func() time.Time { return time.Now().Add(48 * time.Hour) },
+				}, nil)
+			}
+		}()
+	}
+
+	for i := range 60 {
+		home, err := claimRuntimeHome(root, identity)
+		if err != nil {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("iteration %d: claimRuntimeHome failed during concurrent prune: %v", i, err)
+		}
+		marker := filepath.Join(home.Path, "active.txt")
+		if err := os.WriteFile(marker, []byte("alive"), 0o600); err != nil {
+			_ = home.Close()
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("iteration %d: write inside claimed home failed: %v", i, err)
+		}
+		fdInfo, fdErr := home.lock.Stat()
+		pathInfo, pathErr := os.Lstat(filepath.Join(home.Path, runtimeHomeLockFile))
+		if fdErr != nil || pathErr != nil || !os.SameFile(fdInfo, pathInfo) {
+			_ = home.Close()
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("iteration %d: lock file broken while claimed: fdErr=%v pathErr=%v", i, fdErr, pathErr)
+		}
+		if err := home.Close(); err != nil {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatal(err)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+}
+
+func TestCrossProcessClaimAndEvictPreservesLiveLockInode(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	identity := RuntimeHomeIdentity{
+		TenantID: "tenant-xproc", OwnerActorID: "owner-xproc", AgentID: "agent-xproc",
+		ScopeID: "scope-xproc", ProviderType: "claude",
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRuntimeHomeHelperProcess$")
+	cmd.Env = append(os.Environ(),
+		"LINGER_RUNTIME_HOME_TEST_HELPER=prune_loop",
+		"LINGER_RUNTIME_HOME_TEST_ROOT="+root,
+		"LINGER_RUNTIME_HOME_TEST_PROVIDER=claude",
+	)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	}()
+
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "READY" {
+		t.Fatalf("prune helper readiness failed: line=%q err=%v stderr=%s", line, err, stderr.String())
+	}
+
+	for i := range 50 {
+		home, err := claimRuntimeHome(root, identity)
+		if err != nil {
+			t.Fatalf("iteration %d: claimRuntimeHome failed during cross-process prune: %v", i, err)
+		}
+		marker := filepath.Join(home.Path, "marker.txt")
+		if err := os.WriteFile(marker, []byte("ok"), 0o600); err != nil {
+			_ = home.Close()
+			t.Fatalf("iteration %d: write marker failed: %v", i, err)
+		}
+		// Give the racing external pruner time to try evicting our claimed home.
+		time.Sleep(2 * time.Millisecond)
+		fdInfo, fdErr := home.lock.Stat()
+		pathInfo, pathErr := os.Lstat(filepath.Join(home.Path, runtimeHomeLockFile))
+		if fdErr != nil || pathErr != nil || !os.SameFile(fdInfo, pathInfo) {
+			_ = home.Close()
+			t.Fatalf("iteration %d: cross-process prune unlinked/replaced active .runtime_lock: fdErr=%v pathErr=%v", i, fdErr, pathErr)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			_ = home.Close()
+			t.Fatalf("iteration %d: cross-process prune deleted active home contents: %v", i, err)
+		}
+		if err := home.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPruneRuntimeHomesSweepsAbandonedEvictingStagingDir(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	liveDir := makeFakeRuntimeHomeDir(t, root, "antigravity", "aa", 512, now)
+	abandoned := filepath.Join(root, "antigravity", runtimeHomeEvictingPrefix+strings.Repeat("bb", 32)+"-deadbeef")
+	if err := os.MkdirAll(abandoned, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(abandoned, "stale.bin"), []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := PruneRuntimeHomes(root, RuntimeHomePruneOptions{
+		Providers:          []string{"antigravity"},
+		MaxDirsPerProvider: 4,
+		Now:                func() time.Time { return now },
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.TotalBeforeDirs != 1 || report.TotalAfterDirs != 1 || report.TotalRemovedDirs != 0 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if _, err := os.Stat(liveDir); err != nil {
+		t.Fatalf("live home removed: %v", err)
+	}
+	if _, err := os.Lstat(abandoned); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("abandoned staging dir was not swept: err=%v", err)
 	}
 }

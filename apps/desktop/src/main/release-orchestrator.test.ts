@@ -3073,4 +3073,103 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("preserves userInitiated when a manual non-forced apply waits for active work during cooldown", async () => {
+    const home = await makeTempDir("linger-orch-manual-idle-cooldown-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const currentTimeMs = Date.parse("2026-12-08T00:02:00.000Z");
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      autoInstallUpdatesWhenIdle: false,
+      lastUpdateInstall: {
+        version: "0.4.0",
+        // Installed 2 minutes ago -> well inside the 10-minute cooldown window.
+        installedAt: new Date(currentTimeMs - 2 * 60_000).toISOString(),
+        forced: false,
+      },
+    });
+    const bus = new EventBus();
+
+    let activeOps = 1;
+    const committed: string[] = [];
+    const logs: Array<{ event: string; fields: Record<string, unknown> }> = [];
+    const testLog = {
+      info: (event: string, fields: Record<string, unknown>) =>
+        logs.push({ event, fields }),
+      warn: (event: string, fields: Record<string, unknown>) =>
+        logs.push({ event, fields }),
+      error: (event: string, fields: Record<string, unknown>) =>
+        logs.push({ event, fields }),
+      debug: () => {},
+    };
+    bus.on("release.committed", (version) => committed.push(version));
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => activeOps,
+      idleDebounceMs: 25,
+      updateCooldownMs: 10 * 60_000,
+      now: () => currentTimeMs,
+      restartServices: async () => {},
+      buildHealthProbes: () => [{ name: "healthz", check: async () => true }],
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      healthGateTimeoutMs: 60,
+      healthGateIntervalMs: 15,
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      { config, log: testLog, bus },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(makeRelease("0.4.0"));
+      await store.beginPending({
+        appVersion: "0.4.0",
+        releaseFile: "releases/0.4.0/release.json",
+        updatedAt: new Date(currentTimeMs - 2 * 60_000).toISOString(),
+      });
+      await store.commitPending();
+
+      await store.writeReleaseDescriptor(
+        makeRelease("0.4.1", { backend: "2" }),
+      );
+      await orch.onBundleStaged("0.4.1");
+      expect(orch.state().kind).toBe("ready");
+
+      // User manually requests a non-forced apply while an operation is active
+      // inside the 10-minute cooldown window -> enters waiting (manual).
+      expect(
+        await orch.applyStaged({ force: false, userInitiated: true }),
+      ).toBe(false);
+      expect(orch.state().kind).toBe("waiting");
+
+      // Once the active operation finishes, idle finish must preserve
+      // userInitiated: true and install immediately instead of deferring 10m.
+      activeOps = 0;
+      bus.emit("runtime.activity", 0);
+      await vi.waitFor(() => {
+        expect(committed).toEqual(["0.4.1"]);
+      });
+      expect((await store.readCurrent())?.appVersion).toBe("0.4.1");
+      expect(
+        logs.some(
+          (entry) =>
+            entry.event === "release_orchestrator.apply_deferred_cooldown",
+        ),
+      ).toBe(false);
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

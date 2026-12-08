@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 // DefaultResidentCap is how many parked processes each provider keeps in
@@ -41,17 +43,21 @@ type residentProcess interface {
 // residency is the table-facing state every provider process carries.
 // key, contextKey and agentID are fixed at spawn.
 type residency struct {
-	key        string
-	contextKey string
-	agentID    string
-	hasEpoch   bool
-	epoch      uint64
+	key         string
+	contextKey  string
+	agentID     string
+	runtimeHome string
+	hasEpoch    bool
+	epoch       uint64
 
 	mu sync.Mutex
 	// prestart marks a process a provider prepare parked that no Run has
 	// taken yet. Only adoption and the idle reclaim treat it differently.
 	prestart bool
 	owner    *slog.Logger
+
+	homeLeaseMu sync.Mutex
+	releaseHome func()
 
 	stopping  atomic.Bool
 	stopMu    sync.Mutex
@@ -67,6 +73,69 @@ type residentStopCall struct {
 // bind fixes the process's key and its Context and Agent scope.
 func (r *residency) bind(key string, profile Profile) {
 	r.key, r.contextKey, r.agentID = key, profile.ContextKey, profile.AgentID
+}
+
+// bindRuntimeHome records the isolated Runtime home directory the process uses
+// so residency can hold `.resident_lock` while parked and match targeted prune
+// stops across every provider.
+func (r *residency) bindRuntimeHome(home string) {
+	r.runtimeHome = cleanRuntimeHome(home)
+}
+
+func (r *residency) matchesRuntimeHome(home string) bool {
+	if sameRuntimeHomePath(r.runtimeHome, home) {
+		return true
+	}
+	if r.runtimeHome != "" || r.key == "" {
+		return false
+	}
+	return sameRuntimeHomePath(r.key, home) ||
+		sameRuntimeHomePath(claudeRuntimeHomePath("", r.key), home) ||
+		sameRuntimeHomePath(piRuntimeHomePath("", r.key), home)
+}
+
+func (r *residency) isConfirmedStopped() bool {
+	r.stopMu.Lock()
+	confirmed := r.confirmed
+	r.stopMu.Unlock()
+	return confirmed
+}
+
+// retainRuntimeHome ensures this resident holds a reference-counted
+// `.resident_lock` on its managed Runtime home so periodic and external CLI
+// `runtime-homes prune` runs never delete the directory under a live process.
+// It reports true only when this call newly acquired the lease.
+func (r *residency) retainRuntimeHome() bool {
+	if r.runtimeHome == "" || r.isConfirmedStopped() {
+		return false
+	}
+	r.homeLeaseMu.Lock()
+	if r.releaseHome != nil {
+		r.homeLeaseMu.Unlock()
+		return false
+	}
+	release, err := localworkspace.RetainManagedRuntimeHomeResident(r.runtimeHome)
+	if err != nil || release == nil {
+		r.homeLeaseMu.Unlock()
+		return false
+	}
+	r.releaseHome = release
+	r.homeLeaseMu.Unlock()
+	if r.isConfirmedStopped() {
+		r.releaseRuntimeHomeLease()
+		return false
+	}
+	return true
+}
+
+func (r *residency) releaseRuntimeHomeLease() {
+	r.homeLeaseMu.Lock()
+	release := r.releaseHome
+	r.releaseHome = nil
+	r.homeLeaseMu.Unlock()
+	if release != nil {
+		release()
+	}
 }
 
 // bindEpoch fixes the table invalidation epoch observed before spawn.
@@ -100,6 +169,9 @@ func (r *residency) stop(tree func() bool) bool {
 	r.confirmed = r.confirmed || confirmed
 	r.inFlight = nil
 	r.stopMu.Unlock()
+	if confirmed {
+		r.releaseRuntimeHomeLease()
+	}
 	close(call.done)
 	return confirmed
 }
@@ -365,6 +437,13 @@ func (t *residentTable[P]) park(p P, fence releaseFence, prestart bool, logger *
 	if res.key == "" || !t.enabled() || !t.live(p) {
 		return false
 	}
+	retainedNow := res.retainRuntimeHome()
+	parked := false
+	defer func() {
+		if retainedNow && !parked {
+			res.releaseRuntimeHomeLease()
+		}
+	}()
 	t.mu.Lock()
 	if res.hasEpoch && res.epoch != t.epoch {
 		t.mu.Unlock()
@@ -420,6 +499,7 @@ func (t *residentTable[P]) park(p P, fence releaseFence, prestart bool, logger *
 	}
 	t.mu.Unlock()
 
+	parked = true
 	t.note(res.loggerOr(logger), p, "parked", "turn_completed", nil, false)
 	// Cap victims are other Contexts' processes; their recycle is not work
 	// this Operation did to get its own.
@@ -503,22 +583,26 @@ func (t *residentTable[P]) retire(p P) bool {
 
 // forget removes p's entry when the key still maps to p.
 func (t *residentTable[P]) forget(p P) {
-	key := p.residency().key
+	res := p.residency()
+	key := res.key
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if entry := t.entries[key]; entry != nil && entry.proc == p {
 		entry.stopIdleTimerLocked()
 		delete(t.entries, key)
 	}
+	t.mu.Unlock()
+	res.releaseRuntimeHomeLease()
 }
 
 // hold keeps p as retiring under its key, unless another process owns the
 // key, so that no spawn on the key starts before p's exit is confirmed.
 func (t *residentTable[P]) hold(p P) {
-	key := p.residency().key
+	res := p.residency()
+	key := res.key
 	if key == "" {
 		return
 	}
+	res.retainRuntimeHome()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	switch entry := t.entries[key]; {
@@ -611,6 +695,24 @@ func (t *residentTable[P]) stopKey(key string, logger *slog.Logger, counters *Re
 func (t *residentTable[P]) retireScope(match func(*residency) bool) (int, func() error) {
 	marked := t.markWhere("release", func(p P) bool { return match(p.residency()) }, slog.Default())
 	return len(marked), func() error { return t.retireAll(marked) }
+}
+
+// retireHome implements residentStore.
+func (t *residentTable[P]) retireHome(reason, homePath string) (int, func() error) {
+	marked := t.markWhere(reason, func(p P) bool { return p.residency().matchesRuntimeHome(homePath) }, slog.Default())
+	return len(marked), func() error { return t.retireAll(marked) }
+}
+
+// hasResidentForHome implements residentStore.
+func (t *residentTable[P]) hasResidentForHome(homePath string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, entry := range t.entries {
+		if entry.proc.residency().matchesRuntimeHome(homePath) && (entry.retiring || t.live(entry.proc)) {
+			return true
+		}
+	}
+	return false
 }
 
 // parkedFor implements residentStore.

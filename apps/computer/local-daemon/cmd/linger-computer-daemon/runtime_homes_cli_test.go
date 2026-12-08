@@ -117,3 +117,60 @@ func TestStartPeriodicRuntimeHomePruneSweepsAndStops(t *testing.T) {
 	report, _ := localworkspace.InspectRuntimeHomes(root, "antigravity")
 	t.Fatalf("periodic prune did not bound dirs to %d: got %+v", localworkspace.DefaultRuntimeHomeMaxDirsPerProvider, report)
 }
+
+func TestRuntimeHomesCLIAndPeriodicPruneProtectRetainedResidentsForAllProviders(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	providers := []string{"codex", "claude", "pi", "antigravity"}
+	oldTime := time.Now().Add(-30 * 24 * time.Hour)
+
+	retained := make(map[string]string, len(providers))
+	releases := make([]func(), 0, len(providers))
+	defer func() {
+		for _, release := range releases {
+			release()
+		}
+	}()
+
+	for _, provider := range providers {
+		seedTestRuntimeHomes(t, root, provider, localworkspace.DefaultRuntimeHomeMaxDirsPerProvider+2, 128)
+		// Retain the oldest directory (0101...) to simulate a long-lived parked resident.
+		oldest := filepath.Join(root, provider, strings.Repeat("01", 32))
+		release, err := localworkspace.RetainManagedRuntimeHomeResident(oldest)
+		if err != nil || release == nil {
+			t.Fatalf("retain %s oldest home: releaseNil=%v err=%v", provider, release == nil, err)
+		}
+		retained[provider] = oldest
+		releases = append(releases, release)
+		_ = os.Chtimes(oldest, oldTime, oldTime)
+		_ = os.Chtimes(filepath.Join(oldest, ".resident_lock"), oldTime, oldTime)
+	}
+
+	// Stateless CLI prune with aggressive --max-dirs 1 must never delete any retained resident home.
+	var out, errBuf bytes.Buffer
+	if code := runRuntimeHomesCLI([]string{"prune", "--root", root, "--max-dirs", "1", "--max-age", "1h", "--min-keep", "0", "--json"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("cli prune exit = %d stderr=%s", code, errBuf.String())
+	}
+	var cliReport localworkspace.RuntimeHomePruneReport
+	if err := json.Unmarshal(out.Bytes(), &cliReport); err != nil {
+		t.Fatalf("decode cli prune JSON: %v", err)
+	}
+	if cliReport.TotalActiveDirs != len(providers) || cliReport.TotalAfterDirs != len(providers) {
+		t.Fatalf("unexpected CLI prune report: %+v", cliReport)
+	}
+	for _, provider := range providers {
+		if _, err := os.Stat(filepath.Join(retained[provider], "blob.bin")); err != nil {
+			t.Fatalf("CLI prune removed retained %s resident home: %v", provider, err)
+		}
+	}
+
+	// Periodic prune must also preserve every retained resident home across all providers.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startPeriodicRuntimeHomePrune(ctx, root, 15*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	time.Sleep(60 * time.Millisecond)
+	for _, provider := range providers {
+		if _, err := os.Stat(filepath.Join(retained[provider], "blob.bin")); err != nil {
+			t.Fatalf("periodic prune removed retained %s resident home: %v", provider, err)
+		}
+	}
+}
