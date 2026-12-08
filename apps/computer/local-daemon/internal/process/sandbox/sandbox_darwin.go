@@ -83,10 +83,20 @@ func BuildSeatbeltProfile(policy Policy) (string, error) {
 		fmt.Fprintf(&b, "(deny file-write* (subpath %q) (literal %q))\n", sbplEscape(p), sbplEscape(p))
 	}
 
-	// Host sensitive credential paths: deny both read and write access.
+	// Host sensitive credential paths: deny read, write, and Unix socket access.
 	for _, p := range expandDarwinPaths(policy.DeniedPaths) {
 		fmt.Fprintf(&b, "(deny file-read* file-write* (subpath %q))\n", sbplEscape(p))
 		fmt.Fprintf(&b, "(deny file-read* file-write* (literal %q))\n", sbplEscape(p))
+		fmt.Fprintf(&b, "(deny network-outbound (remote unix-socket (subpath %q)))\n", sbplEscape(p))
+		fmt.Fprintf(&b, "(deny network-outbound (remote unix-socket (literal %q)))\n", sbplEscape(p))
+	}
+
+	// Denied control-plane Unix domain sockets: block outbound connect, bind,
+	// and filesystem access.
+	for _, p := range expandDarwinPaths(policy.DeniedUnixSockets) {
+		fmt.Fprintf(&b, "(deny file-read* file-write* (literal %q))\n", sbplEscape(p))
+		fmt.Fprintf(&b, "(deny network-outbound (remote unix-socket (literal %q)))\n", sbplEscape(p))
+		fmt.Fprintf(&b, "(deny network-bind (local unix-socket (literal %q)))\n", sbplEscape(p))
 	}
 
 	return b.String(), nil
