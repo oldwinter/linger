@@ -303,6 +303,56 @@ export const generationCommandDefinitions: CommandDefinition[] = [
   const basePrepare = definition.prepare!;
   return {
     ...definition,
+    discoveryTags:
+      type === "image"
+        ? [
+            "image",
+            "draw",
+            "render",
+            "picture",
+            "illustration",
+            "photo",
+            "mflux",
+            "flux",
+            "flux2-klein-4b",
+            "z-image-turbo",
+            "local",
+            "offline",
+            "models",
+            "fal",
+            "higgsfield",
+          ]
+        : [
+            "video",
+            "animate",
+            "clip",
+            "movie",
+            "wan",
+            "wan2.1",
+            "wan2.1-t2v-1.3b",
+            "local",
+            "offline",
+            "models",
+            "fal",
+            "higgsfield",
+          ],
+    discoveryAliases:
+      type === "image"
+        ? [
+            "local image generation",
+            "generate image locally",
+            "mflux image",
+            "free local image",
+            "text to image",
+            "image editing",
+          ]
+        : [
+            "local video generation",
+            "generate video locally",
+            "wan2.1 video",
+            "free local video",
+            "text to video",
+          ],
     prepare: async (input, context) => {
       if (input.provider === "local") {
         const sourceFiles = ((input.files ?? []) as Json[]).map(

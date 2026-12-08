@@ -35,6 +35,13 @@ export interface NormalizedCommandInput {
   readonly toolName?: string;
 }
 
+export interface OfflineCommandContext {
+  readonly cwd: string;
+  readonly localPath?: (source: string, relativeTo?: string) => string;
+  readonly timing?: CliTiming;
+  readonly target?: CommandTarget;
+}
+
 export interface CommandExecutionContext {
   readonly client: TeamHubHttpClient;
   readonly cwd: string;
@@ -55,6 +62,14 @@ export interface CommandExecutionContext {
  */
 export type CommandApproval = "allow" | "confirm" | "judge";
 
+/**
+ * Security tier for Agent-Native CLI parity:
+ * - "A": read-only or bounded self-contained inspection.
+ * - "B": reversible state mutation (Wave 0/1: AnotherMe + audit).
+ * - "C": high-risk or destructive mutation requiring Sponsor confirmation card.
+ */
+export type CommandTier = "A" | "B" | "C";
+
 /** CLI syntax and presentation; TeamHub remains the business authority. */
 export interface CommandDefinition {
   readonly command: readonly string[];
@@ -63,6 +78,14 @@ export interface CommandDefinition {
   readonly readOnly: boolean;
   /** Defaults to allow, except judge for the generic app tool call. */
   readonly approval?: CommandApproval;
+  /** Explicit parity security tier; defaults from readOnly/approval when omitted. */
+  readonly tier?: CommandTier;
+  /** True for commands that run locally before reading TeamHub config or credentials. */
+  readonly offline?: boolean;
+  /** English capability discovery keywords indexed by `capabilities search`. */
+  readonly discoveryTags?: readonly string[];
+  /** English intent phrases indexed by `capabilities search`. */
+  readonly discoveryAliases?: readonly string[];
   readonly usage: readonly string[];
   readonly options: Readonly<Record<string, CommandOption>>;
   readonly arguments?: readonly string[];
@@ -91,6 +114,11 @@ export interface CommandDefinition {
   execute?(
     input: Record<string, unknown>,
     context: CommandExecutionContext,
+  ): Promise<Record<string, unknown>>;
+  /** Runs locally before loadConfig() when `offline: true`. */
+  offlineExecute?(
+    input: Record<string, unknown>,
+    context: OfflineCommandContext,
   ): Promise<Record<string, unknown>>;
   project?(result: Record<string, unknown>): Record<string, unknown>;
   render?(

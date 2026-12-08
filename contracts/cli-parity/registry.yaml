@@ -1,0 +1,3514 @@
+# Sidecar UI-CLI Parity Registry (Wave 0 Gate)
+# Every public OpenAPI operation in contracts/openapi/teamhub-public/teamhub-api.openapi.yaml
+# must be classified here as mapped, planned (ratchet: only decreases), or exempt (closed enum).
+schema_version: 1
+planned_max_count: 63
+exemption_reasons:
+  - human_decider_only
+  - human_auth_or_credentials
+  - human_device_pairing
+  - inbound_webhook_or_callback
+  - sse_or_realtime_stream
+  - binary_or_media_transport
+  - browser_ephemeral
+  - desktop_ipc_only
+  - unfinished_or_retired_surface
+  - ui_workflow_only
+virtual_surfaces:
+  - id: ambient.screen_recall
+    domain: ambient
+    status: planned
+    wave: wave-2
+    tier: C
+    planned_cli: ambient recall
+    notes:
+      Desktop Electron IPC only in Wave 0; scheduled for controlled bridge in Wave 2 (search
+      --limit 5 <=240 chars, enable/delete-last-hour Tier C).
+  - id: ambient.sentinel
+    domain: ambient
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes:
+      AmbientSentinel currently registers 0 collectors in apps/desktop/src/main/index.ts; excluded
+      from CLI.
+  - id: bot_fm.browser_playback_store
+    domain: briefing
+    status: exempt
+    exemption_reason: browser_ephemeral
+    notes: Bot FM 3-track player state resides strictly in browser memory
+      (apps/web/src/features/bot-fm/store.ts).
+  - id: desktop.hud_window
+    domain: hud
+    status: exempt
+    exemption_reason: desktop_ipc_only
+    notes:
+      Desktop 5-state HUD island window geometry and behavior live strictly in Electron
+      main-process IPC.
+  - id: desktop.quick_note_and_prefs
+    domain: prefs
+    status: exempt
+    exemption_reason: desktop_ipc_only
+    notes:
+      Desktop quick-note shortcut window and shell preferences live strictly in Electron
+      main-process IPC.
+operations:
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/attach
+    operation_id: attachHerdrCoreTerminal
+    domain: computer
+    status: exempt
+    exemption_reason: sse_or_realtime_stream
+    notes: Interactive PTY WebSocket attach stream for human terminal UI.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/docs/{name}
+    operation_id: getHerdrCoreDoc
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop Herdr workspace/worktree explorer; Agents use computer hc file/exec commands.
+  - method: PUT
+    path: /api/v1/computers/{computerId}/herdr-core/docs/{name}
+    operation_id: putHerdrCoreDoc
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop Herdr workspace/worktree explorer; Agents use computer hc file/exec commands.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/machines
+    operation_id: listHerdrCoreMachines
+    domain: computer
+    status: mapped
+    tier: A
+    mapped_cli:
+      - computer
+      - hc
+      - machines
+    server_action: call_herdr_core
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/status
+    operation_id: getHerdrCoreStatus
+    domain: computer
+    status: mapped
+    tier: A
+    mapped_cli:
+      - computer
+      - hc
+      - status
+    server_action: call_herdr_core
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/templates
+    operation_id: listHerdrCoreTemplates
+    domain: computer
+    status: mapped
+    tier: A
+    mapped_cli:
+      - computer
+      - hc
+      - templates
+    server_action: call_herdr_core
+  - method: DELETE
+    path: /api/v1/computers/{computerId}/herdr-core/terminal
+    operation_id: deleteHerdrCoreTerminal
+    domain: computer
+    status: mapped
+    tier: B
+    mapped_cli:
+      - computer
+      - hc
+      - rm
+    server_action: call_herdr_core
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/terminal
+    operation_id: getHerdrCoreTerminal
+    domain: computer
+    status: mapped
+    tier: A
+    mapped_cli:
+      - computer
+      - hc
+      - get
+    server_action: call_herdr_core
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/terminal/interrupt
+    operation_id: interruptHerdrCoreTerminal
+    domain: computer
+    status: mapped
+    tier: B
+    mapped_cli:
+      - computer
+      - hc
+      - interrupt
+    server_action: call_herdr_core
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/terminal/keys
+    operation_id: sendHerdrCoreTerminalKeys
+    domain: computer
+    status: mapped
+    tier: B
+    mapped_cli:
+      - computer
+      - hc
+      - keys
+    server_action: call_herdr_core
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/terminal/kill
+    operation_id: killHerdrCoreTerminal
+    domain: computer
+    status: mapped
+    tier: B
+    mapped_cli:
+      - computer
+      - hc
+      - kill
+    server_action: call_herdr_core
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/terminal/put
+    operation_id: putHerdrCoreTerminalFile
+    domain: computer
+    status: mapped
+    tier: B
+    mapped_cli:
+      - computer
+      - hc
+      - file-write
+    server_action: call_herdr_core
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/terminal/read
+    operation_id: readHerdrCoreTerminal
+    domain: computer
+    status: mapped
+    tier: A
+    mapped_cli:
+      - computer
+      - hc
+      - read
+    server_action: call_herdr_core
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/terminal/send
+    operation_id: sendHerdrCoreTerminalText
+    domain: computer
+    status: mapped
+    tier: B
+    mapped_cli:
+      - computer
+      - hc
+      - send
+    server_action: call_herdr_core
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/terminals
+    operation_id: listHerdrCoreTerminals
+    domain: computer
+    status: mapped
+    tier: A
+    mapped_cli:
+      - computer
+      - hc
+      - ls
+    server_action: call_herdr_core
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/terminals
+    operation_id: createHerdrCoreTerminal
+    domain: computer
+    status: mapped
+    tier: B
+    mapped_cli:
+      - computer
+      - hc
+      - run
+    server_action: call_herdr_core
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/worktrees
+    operation_id: listHerdrCoreWorktrees
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop Herdr workspace/worktree explorer; Agents use computer hc file/exec commands.
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/worktrees
+    operation_id: createHerdrCoreWorktree
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop Herdr workspace/worktree explorer; Agents use computer hc file/exec commands.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/worktrees/file
+    operation_id: readHerdrCoreWorktreeFile
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop Herdr workspace/worktree explorer; Agents use computer hc file/exec commands.
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/worktrees/prune
+    operation_id: pruneHerdrCoreWorktrees
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop Herdr workspace/worktree explorer; Agents use computer hc file/exec commands.
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/worktrees/remove
+    operation_id: removeHerdrCoreWorktree
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop Herdr workspace/worktree explorer; Agents use computer hc file/exec commands.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/worktrees/status
+    operation_id: getHerdrCoreWorktreeStatus
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop Herdr workspace/worktree explorer; Agents use computer hc file/exec commands.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/worktrees/tree
+    operation_id: listHerdrCoreWorktreeTree
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop Herdr workspace/worktree explorer; Agents use computer hc file/exec commands.
+  - method: POST
+    path: /channels/v1/{provider}/{relayRouteId}
+    operation_id: receiveExternalChannelCallback
+    domain: channel
+    status: exempt
+    exemption_reason: inbound_webhook_or_callback
+    notes: External chat provider callback ingestion endpoint.
+  - method: POST
+    path: /hooks/v1/{hookId}
+    operation_id: receiveInboundWebhook
+    domain: webhook
+    status: exempt
+    exemption_reason: inbound_webhook_or_callback
+    notes: External third-party webhook ingestion endpoint.
+  - method: POST
+    path: /v0/account/email
+    operation_id: changeEmail
+    domain: auth
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human authentication, session, or account credential lifecycle.
+  - method: POST
+    path: /v0/account/password
+    operation_id: changePassword
+    domain: auth
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human authentication, session, or account credential lifecycle.
+  - method: POST
+    path: /v0/auth/login
+    operation_id: login
+    domain: auth
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human authentication, session, or account credential lifecycle.
+  - method: POST
+    path: /v0/auth/logout
+    operation_id: logout
+    domain: auth
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human authentication, session, or account credential lifecycle.
+  - method: POST
+    path: /v0/decisions/{decisionId}
+    operation_id: decideDecision
+    domain: message
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: "Hard DENY: Sponsor decision approval endpoint must never be exposed to Agent API or CLI."
+  - method: GET
+    path: /v0/decisions/{decisionId}/screenshot
+    operation_id: getDecisionScreenshot
+    domain: message
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary screenshot image bytes attached to a human decision card.
+  - method: GET
+    path: /v0/document-assets/{documentAssetId}
+    operation_id: getRoomDocumentAsset
+    domain: docs
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary document/asset transfer, preview session, or Yjs collaboration credential.
+  - method: GET
+    path: /v0/document-assets/{documentAssetId}/content
+    operation_id: downloadRoomDocumentAssetContent
+    domain: docs
+    status: mapped
+    tier: A
+    mapped_cli:
+      - docs
+      - file
+      - get
+  - method: PUT
+    path: /v0/document-assets/{documentAssetId}/content
+    operation_id: uploadRoomDocumentAssetContent
+    domain: docs
+    status: mapped
+    tier: B
+    mapped_cli:
+      - docs
+      - file
+      - put
+  - method: GET
+    path: /v0/document-comment-threads/{documentCommentThreadId}
+    operation_id: getRoomDocumentCommentThread
+    domain: docs
+    status: mapped
+    tier: A
+    mapped_cli:
+      - docs
+      - comment
+      - get
+    server_action: get_document_comment_thread
+  - method: PATCH
+    path: /v0/document-comment-threads/{documentCommentThreadId}
+    operation_id: updateRoomDocumentCommentThread
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/document-comment-threads/{documentCommentThreadId}/anchor-attachments
+    operation_id: attachDocumentCommentSelectionAnchor
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/document-comment-threads/{documentCommentThreadId}/anchors
+    operation_id: reanchorRoomDocumentCommentThread
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/document-comment-threads/{documentCommentThreadId}/comments
+    operation_id: createRoomDocumentCommentReply
+    domain: docs
+    status: mapped
+    tier: B
+    mapped_cli:
+      - docs
+      - comment
+      - reply
+    server_action: reply_document_comment
+  - method: DELETE
+    path: /v0/document-comments/{documentCommentId}
+    operation_id: deleteRoomDocumentComment
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: PATCH
+    path: /v0/document-comments/{documentCommentId}
+    operation_id: updateRoomDocumentComment
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: DELETE
+    path: /v0/document-comments/{documentCommentId}/reactions/{emoji}
+    operation_id: deleteRoomDocumentCommentReaction
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: PUT
+    path: /v0/document-comments/{documentCommentId}/reactions/{emoji}
+    operation_id: putRoomDocumentCommentReaction
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/document-history/{historyEntryId}/content
+    operation_id: getDocumentHistoryContent
+    domain: docs
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary document/asset transfer, preview session, or Yjs collaboration credential.
+  - method: GET
+    path: /v0/document-versions/{documentVersionId}
+    operation_id: getDocumentVersion
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/document-versions/{documentVersionId}/content
+    operation_id: downloadDocumentVersion
+    domain: docs
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary document/asset transfer, preview session, or Yjs collaboration credential.
+  - method: POST
+    path: /v0/document-versions/{documentVersionId}/preview-sessions
+    operation_id: createDocumentPreviewSession
+    domain: docs
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary document/asset transfer, preview session, or Yjs collaboration credential.
+  - method: DELETE
+    path: /v0/documents/{documentId}
+    operation_id: trashDocument
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/documents/{documentId}
+    operation_id: getDocument
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: PATCH
+    path: /v0/documents/{documentId}
+    operation_id: updateDocumentMetadata
+    domain: docs
+    status: mapped
+    tier: B
+    mapped_cli:
+      - docs
+      - update
+    server_action: apply_document_semantic_mutation
+  - method: GET
+    path: /v0/documents/{documentId}/agent-mention-candidates
+    operation_id: listDocumentAgentMentionCandidates
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/documents/{documentId}/assets
+    operation_id: planRoomDocumentAsset
+    domain: docs
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary document/asset transfer, preview session, or Yjs collaboration credential.
+  - method: POST
+    path: /v0/documents/{documentId}/collaboration-credentials
+    operation_id: createRoomDocumentCollaborationCredential
+    domain: docs
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary document/asset transfer, preview session, or Yjs collaboration credential.
+  - method: GET
+    path: /v0/documents/{documentId}/comment-threads
+    operation_id: listRoomDocumentCommentThreads
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/documents/{documentId}/comment-threads
+    operation_id: createRoomDocumentCommentThread
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/documents/{documentId}/downloads
+    operation_id: downloadLatestDocument
+    domain: docs
+    status: mapped
+    tier: A
+    mapped_cli:
+      - docs
+      - get
+  - method: PATCH
+    path: /v0/documents/{documentId}/draft-title
+    operation_id: updateDocumentDraftTitle
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/documents/{documentId}/duplicates
+    operation_id: duplicateDocument
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/documents/{documentId}/history
+    operation_id: listDocumentHistory
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/documents/{documentId}/history/checkpoints
+    operation_id: createDocumentHistoryCheckpoint
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/documents/{documentId}/history/{historyEntryId}/restore
+    operation_id: restoreDocumentHistoryEntry
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/documents/{documentId}/mail
+    operation_id: getMailCanvas
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/documents/{documentId}/mail
+    operation_id: sendMailCanvas
+    domain: docs
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes:
+      "Hard DENY: human approval send of an email canvas; Agents only draft via
+      gmail/outlook/feishu-mail canvas-draft."
+  - method: POST
+    path: /v0/documents/{documentId}/mail/decline
+    operation_id: declineMailCanvas
+    domain: docs
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: "Hard DENY: human decline action on an email canvas."
+  - method: POST
+    path: /v0/documents/{documentId}/open
+    operation_id: openDocument
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/documents/{documentId}/read-session-credentials
+    operation_id: createDocumentReadSessionCredential
+    domain: docs
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary document/asset transfer, preview session, or Yjs collaboration credential.
+  - method: POST
+    path: /v0/documents/{documentId}/restore
+    operation_id: restoreDocument
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/documents/{documentId}/room-bindings/{roomId}/remove
+    operation_id: removeDocumentFromRoom
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/documents/{documentId}/versions
+    operation_id: listDocumentVersions
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/documents/{documentId}/versions
+    operation_id: uploadDocumentVersion
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/events
+    operation_id: streamEvents
+    domain: events
+    status: exempt
+    exemption_reason: sse_or_realtime_stream
+    notes: Server-Sent Events live UI stream.
+  - method: GET
+    path: /v0/external-apps
+    operation_id: listExternalApps
+    domain: apps
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human connector setup status or UI picker resource listing.
+  - method: GET
+    path: /v0/external-apps/feishu-mail/setup
+    operation_id: checkFeishuMailSetup
+    domain: apps
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human connector setup status or UI picker resource listing.
+  - method: PUT
+    path: /v0/external-apps/provider-key
+    operation_id: saveExternalProviderKey
+    domain: apps
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human OAuth, API key entry, connection revocation, or Agent access grant administration.
+  - method: POST
+    path: /v0/external-connection-completions
+    operation_id: completeExternalConnectionAuthorization
+    domain: apps
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human OAuth, API key entry, connection revocation, or Agent access grant administration.
+  - method: GET
+    path: /v0/external-connections
+    operation_id: listExternalConnections
+    domain: apps
+    status: mapped
+    tier: A
+    mapped_cli:
+      - apps
+      - list
+    server_action: list_connected_apps
+  - method: POST
+    path: /v0/external-connections
+    operation_id: createExternalConnection
+    domain: apps
+    status: mapped
+    tier: B
+    mapped_cli:
+      - apps
+      - connect
+    server_action: list_connected_apps
+  - method: GET
+    path: /v0/external-connections/{externalConnectionId}
+    operation_id: getExternalConnection
+    domain: apps
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human connector setup status or UI picker resource listing.
+  - method: GET
+    path: /v0/external-connections/{externalConnectionId}/agent-grants
+    operation_id: listExternalConnectionAgentAccess
+    domain: apps
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human OAuth, API key entry, connection revocation, or Agent access grant administration.
+  - method: PUT
+    path: /v0/external-connections/{externalConnectionId}/agent-grants/{agentActorId}
+    operation_id: setExternalConnectionAgentAccess
+    domain: apps
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human OAuth, API key entry, connection revocation, or Agent access grant administration.
+  - method: PUT
+    path: /v0/external-connections/{externalConnectionId}/auto-reminders
+    operation_id: setExternalConnectionAutoReminders
+    domain: apps
+    status: mapped
+    tier: B
+    mapped_cli:
+      - apps
+      - auto-reminders
+      - set
+    server_action: manage_auto_reminders
+  - method: POST
+    path: /v0/external-connections/{externalConnectionId}/disconnects
+    operation_id: disconnectExternalConnection
+    domain: apps
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human OAuth, API key entry, connection revocation, or Agent access grant administration.
+  - method: GET
+    path: /v0/external-connections/{externalConnectionId}/discord/channels
+    operation_id: listDiscordChannels
+    domain: apps
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human connector setup status or UI picker resource listing.
+  - method: GET
+    path: /v0/external-connections/{externalConnectionId}/github/repositories
+    operation_id: listGitHubRepositories
+    domain: apps
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human connector setup status or UI picker resource listing.
+  - method: GET
+    path: /v0/external-connections/{externalConnectionId}/google-calendar/calendars
+    operation_id: listGoogleCalendars
+    domain: apps
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human connector setup status or UI picker resource listing.
+  - method: GET
+    path: /v0/external-connections/{externalConnectionId}/notion/resources
+    operation_id: listNotionResources
+    domain: apps
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human connector setup status or UI picker resource listing.
+  - method: POST
+    path: /v0/external-connections/{externalConnectionId}/reauthorizations
+    operation_id: createExternalConnectionReauthorization
+    domain: apps
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human OAuth, API key entry, connection revocation, or Agent access grant administration.
+  - method: GET
+    path: /v0/external-connections/{externalConnectionId}/slack/conversations
+    operation_id: listSlackConversations
+    domain: apps
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human connector setup status or UI picker resource listing.
+  - method: POST
+    path: /v0/external-connections/{externalConnectionId}/status-checks
+    operation_id: createExternalConnectionStatusCheck
+    domain: apps
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human connector setup status or UI picker resource listing.
+  - method: GET
+    path: /v0/library/documents
+    operation_id: listLibraryDocuments
+    domain: docs
+    status: mapped
+    tier: A
+    mapped_cli:
+      - docs
+      - list
+  - method: GET
+    path: /v0/library/documents/search
+    operation_id: searchLibraryDocuments
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/local-arena/battles
+    operation_id: startLocalArenaBattle
+    domain: jury
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Duplicate local-arena battles surface retired in LF-04 (PR #553)."
+  - method: POST
+    path: /v0/local-arena/battles/{battleId}/vote
+    operation_id: voteLocalArenaBattle
+    domain: jury
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Duplicate local-arena battle voting retired in LF-04 (PR #553)."
+  - method: POST
+    path: /v0/local-arena/debates
+    operation_id: runLocalArenaDebate
+    domain: jury
+    status: planned
+    wave: wave-1a
+    tier: B
+    planned_cli: jury run
+    notes: Defaults to <700-token verdict_card; full transcript requires --include-transcript.
+  - method: GET
+    path: /v0/local-arena/guard
+    operation_id: getLocalArenaGuard
+    domain: jury
+    status: planned
+    wave: wave-1a
+    tier: A
+    planned_cli: jury guard
+  - method: GET
+    path: /v0/local-arena/scoreboard
+    operation_id: getLocalArenaScoreboard
+    domain: jury
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Duplicate local-arena scoreboard retired in LF-04 (PR #553)."
+  - method: GET
+    path: /v0/local-arena/self-refine/proposals
+    operation_id: listLocalArenaSelfRefineProposals
+    domain: jury
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Duplicate local-arena self-refine surface retired in LF-04 (PR #553)."
+  - method: POST
+    path: /v0/local-arena/self-refine/proposals/{proposalId}/accept
+    operation_id: acceptLocalArenaSelfRefineProposal
+    domain: jury
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Duplicate local-arena self-refine accept retired in LF-04 (PR #553)."
+  - method: POST
+    path: /v0/local-arena/self-refine/proposals/{proposalId}/dismiss
+    operation_id: dismissLocalArenaSelfRefineProposal
+    domain: jury
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Duplicate local-arena self-refine dismiss retired in LF-04 (PR #553)."
+  - method: POST
+    path: /v0/local-arena/self-refine/run
+    operation_id: runLocalArenaSelfRefine
+    domain: jury
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Duplicate local-arena self-refine run retired in LF-04 (PR #553)."
+  - method: GET
+    path: /v0/local-benchmarks/leaderboard
+    operation_id: getLocalBenchmarkLeaderboard
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Community benchmark leaderboard display in UI.
+  - method: GET
+    path: /v0/local-benchmarks/recommendations
+    operation_id: getLocalBenchmarkRecommendations
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Hardware recommendation display in UI.
+  - method: POST
+    path: /v0/local-benchmarks/submissions
+    operation_id: submitLocalBenchmark
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Community benchmark submission telemetry from UI.
+  - method: POST
+    path: /v0/local-computer-enrollments/{enrollmentId}/exchange
+    operation_id: exchangeLocalComputerEnrollment
+    domain: computer
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human Local Computer enrollment, browser pairing, grant revocation, or removal.
+  - method: GET
+    path: /v0/local-computers/{computerId}/compute-mesh
+    operation_id: getLocalComputerComputeMesh
+    domain: models
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Fake Compute Mesh UI retired in LF-04 (PR #553); never expose via CLI."
+  - method: PUT
+    path: /v0/local-computers/{computerId}/compute-mesh/game-mode
+    operation_id: setLocalComputerComputeMeshGameMode
+    domain: models
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Fake Compute Mesh game-mode retired in LF-04 (PR #553); never expose via CLI."
+  - method: POST
+    path: /v0/local/identity
+    operation_id: proveLocalIdentity
+    domain: auth
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human authentication, session, or account credential lifecycle.
+  - method: POST
+    path: /v0/local/session
+    operation_id: createLocalSession
+    domain: auth
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human authentication, session, or account credential lifecycle.
+  - method: POST
+    path: /v0/lora-forge/adapters/rollback
+    operation_id: rollbackLoraForgeAdapter
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: PR #580 wired real host idle telemetry and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
+  - method: POST
+    path: /v0/lora-forge/adapters/{adapterId}/activate
+    operation_id: activateLoraForgeAdapter
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: PR #580 wired real host idle telemetry and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
+  - method: POST
+    path: /v0/lora-forge/datasets/build
+    operation_id: buildLoraForgeDataset
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: PR #580 wired real host idle telemetry and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
+  - method: POST
+    path: /v0/lora-forge/jobs
+    operation_id: startLoraForgeJob
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: PR #580 wired real host idle telemetry and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
+  - method: POST
+    path: /v0/lora-forge/jobs/{jobId}/cancel
+    operation_id: cancelLoraForgeJob
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: PR #580 wired real host idle telemetry and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
+  - method: GET
+    path: /v0/lora-forge/overview
+    operation_id: getLoraForgeOverview
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: PR #580 wired real host idle telemetry (createHostTelemetryProbe) and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
+  - method: POST
+    path: /v0/lora-forge/sandbox/run
+    operation_id: runLoraForgeSandbox
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: PR #580 wired real host idle telemetry and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
+  - method: POST
+    path: /v0/lora-forge/sandbox/{runId}/rate
+    operation_id: rateLoraForgeSandbox
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: PR #580 wired real host idle telemetry and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
+  - method: GET
+    path: /v0/me
+    operation_id: getCurrentIdentity
+    domain: auth
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human authentication, session, or account credential lifecycle.
+  - method: POST
+    path: /v0/me/desktop/handoff-state
+    operation_id: reportDesktopHandoffState
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: POST
+    path: /v0/me/phone-pairings
+    operation_id: createPhonePairingCode
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: DELETE
+    path: /v0/me/phone/live-activity-grant
+    operation_id: deletePhoneLiveActivityGrant
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: PUT
+    path: /v0/me/phone/live-activity-grant
+    operation_id: putPhoneLiveActivityGrant
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: DELETE
+    path: /v0/me/phone/push-grant
+    operation_id: deletePhonePushGrant
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: PUT
+    path: /v0/me/phone/push-grant
+    operation_id: putPhonePushGrant
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: PUT
+    path: /v0/me/phone/push-preferences
+    operation_id: putPhonePushPreferences
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: GET
+    path: /v0/me/phones
+    operation_id: listPairedPhones
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: DELETE
+    path: /v0/me/phones/{phoneId}
+    operation_id: removePairedPhone
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: POST
+    path: /v0/me/phones/{phoneId}/approve
+    operation_id: approvePairedPhone
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: GET
+    path: /v0/mobile/relays
+    operation_id: listMobileRelayNodes
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: POST
+    path: /v0/mobile/relays
+    operation_id: createMobileRelayNode
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: DELETE
+    path: /v0/mobile/relays/{relayId}
+    operation_id: removeMobileRelayNode
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: PATCH
+    path: /v0/mobile/relays/{relayId}
+    operation_id: updateMobileRelayNode
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: DELETE
+    path: /v0/rooms/{roomId}
+    operation_id: deleteRoom
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: GET
+    path: /v0/rooms/{roomId}
+    operation_id: getRoom
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: PATCH
+    path: /v0/rooms/{roomId}
+    operation_id: updateRoom
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: GET
+    path: /v0/rooms/{roomId}/active-voice-capture
+    operation_id: getActiveVoiceCapture
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: PUT
+    path: /v0/rooms/{roomId}/archive
+    operation_id: updateRoomArchive
+    domain: room
+    status: planned
+    wave: wave-2
+    tier: B
+    planned_cli: room archive
+  - method: GET
+    path: /v0/rooms/{roomId}/background-tasks
+    operation_id: listRoomBackgroundTasks
+    domain: untagged
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human untagged UI workflow endpoint.
+  - method: POST
+    path: /v0/rooms/{roomId}/background-tasks/{taskId}/cancel
+    operation_id: cancelRoomBackgroundTask
+    domain: task
+    status: mapped
+    tier: B
+    mapped_cli:
+      - task
+      - stop
+    server_action: stop_task
+  - method: GET
+    path: /v0/rooms/{roomId}/documents
+    operation_id: listRoomDocuments
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/rooms/{roomId}/documents
+    operation_id: createRoomDocument
+    domain: docs
+    status: mapped
+    tier: B
+    mapped_cli:
+      - docs
+      - create
+    server_action: create_document
+  - method: POST
+    path: /v0/rooms/{roomId}/documents/uploads
+    operation_id: uploadRoomDocument
+    domain: docs
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary document/asset transfer, preview session, or Yjs collaboration credential.
+  - method: PUT
+    path: /v0/rooms/{roomId}/documents/{documentId}
+    operation_id: bindDocumentToRoom
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/rooms/{roomId}/events
+    operation_id: listRoomEvents
+    domain: room-events
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room Events UI workflow endpoint.
+  - method: GET
+    path: /v0/rooms/{roomId}/history-shares
+    operation_id: listRoomHistoryShares
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: POST
+    path: /v0/rooms/{roomId}/history-shares/create
+    operation_id: createRoomHistoryShare
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: DELETE
+    path: /v0/rooms/{roomId}/history-shares/{shareId}
+    operation_id: revokeRoomHistoryShare
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: POST
+    path: /v0/rooms/{roomId}/history-shares/{shareId}/link
+    operation_id: issueRoomHistoryShareLink
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: POST
+    path: /v0/rooms/{roomId}/jury-verdicts
+    operation_id: postRoomJuryVerdict
+    domain: jury
+    status: planned
+    wave: wave-1a
+    tier: B
+    planned_cli: jury post
+  - method: GET
+    path: /v0/rooms/{roomId}/members
+    operation_id: listRoomMembers
+    domain: room
+    status: mapped
+    tier: A
+    mapped_cli:
+      - room
+      - members
+    notes: Authorized via strict Agent bearer room-context read rather than actionPolicyTable.
+  - method: DELETE
+    path: /v0/rooms/{roomId}/members/{actorId}
+    operation_id: deleteRoomMember
+    domain: room-members
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room Members UI workflow endpoint.
+  - method: PUT
+    path: /v0/rooms/{roomId}/members/{actorId}
+    operation_id: putRoomMember
+    domain: room
+    status: mapped
+    tier: B
+    mapped_cli:
+      - room
+      - invite
+    server_action: add_room_member
+  - method: POST
+    path: /v0/rooms/{roomId}/message-attachment-uploads
+    operation_id: uploadMessageAttachment
+    domain: message
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Human chat attachment upload staging.
+  - method: DELETE
+    path: /v0/rooms/{roomId}/message-attachment-uploads/{attachmentUploadId}
+    operation_id: cancelMessageAttachmentUpload
+    domain: message
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Human chat attachment upload staging.
+  - method: GET
+    path: /v0/rooms/{roomId}/messages
+    operation_id: listMessages
+    domain: message
+    status: mapped
+    tier: A
+    mapped_cli:
+      - message
+      - read
+    notes: Authorized via strict Agent bearer room-context read rather than actionPolicyTable.
+  - method: POST
+    path: /v0/rooms/{roomId}/messages
+    operation_id: createMessage
+    domain: message
+    status: mapped
+    tier: B
+    mapped_cli:
+      - message
+      - send
+    server_action: send_message
+  - method: GET
+    path: /v0/rooms/{roomId}/messages/{messageId}
+    operation_id: getMessage
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+  - method: GET
+    path: /v0/rooms/{roomId}/messages/{messageId}/activities
+    operation_id: getMessageActivities
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+  - method: POST
+    path: /v0/rooms/{roomId}/messages/{messageId}/forward
+    operation_id: forwardRoomMessage
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+  - method: DELETE
+    path: /v0/rooms/{roomId}/messages/{messageId}/pin
+    operation_id: deleteMessagePin
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+  - method: PUT
+    path: /v0/rooms/{roomId}/messages/{messageId}/pin
+    operation_id: putMessagePin
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+  - method: DELETE
+    path: /v0/rooms/{roomId}/messages/{messageId}/reactions/{reactionId}
+    operation_id: deleteMessageReaction
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+  - method: PUT
+    path: /v0/rooms/{roomId}/messages/{messageId}/reactions/{reactionId}
+    operation_id: putMessageReaction
+    domain: message
+    status: mapped
+    tier: B
+    mapped_cli:
+      - message
+      - emoji
+    server_action: send_emoji
+  - method: POST
+    path: /v0/rooms/{roomId}/messages/{messageId}/thread
+    operation_id: createOrGetMessageThread
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+  - method: PUT
+    path: /v0/rooms/{roomId}/participation
+    operation_id: setRoomParticipation
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: PUT
+    path: /v0/rooms/{roomId}/pin
+    operation_id: updateRoomPin
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: GET
+    path: /v0/rooms/{roomId}/pins
+    operation_id: listMessagePins
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+  - method: POST
+    path: /v0/rooms/{roomId}/presence
+    operation_id: notifyRoomPresence
+    domain: room
+    status: exempt
+    exemption_reason: browser_ephemeral
+    notes: Human live UI presence heartbeat.
+  - method: GET
+    path: /v0/rooms/{roomId}/queued-messages
+    operation_id: listRoomQueuedMessages
+    domain: untagged
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human untagged UI workflow endpoint.
+  - method: POST
+    path: /v0/rooms/{roomId}/queued-messages/{messageId}/cancel
+    operation_id: cancelRoomQueuedMessage
+    domain: untagged
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human untagged UI workflow endpoint.
+  - method: POST
+    path: /v0/rooms/{roomId}/queued-messages/{messageId}/steer
+    operation_id: steerRoomQueuedMessage
+    domain: untagged
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human untagged UI workflow endpoint.
+  - method: PUT
+    path: /v0/rooms/{roomId}/read-state
+    operation_id: updateRoomReadState
+    domain: room
+    status: exempt
+    exemption_reason: browser_ephemeral
+    notes: Human unread badge cursor in UI.
+  - method: GET
+    path: /v0/rooms/{roomId}/routines
+    operation_id: listRoomRoutines
+    domain: routine
+    status: mapped
+    tier: A
+    mapped_cli:
+      - routine
+      - list
+    server_action: list_routines
+  - method: POST
+    path: /v0/rooms/{roomId}/routines
+    operation_id: createRoomRoutine
+    domain: routine
+    status: mapped
+    tier: B
+    mapped_cli:
+      - routine
+      - create
+    server_action: create_routine
+  - method: GET
+    path: /v0/rooms/{roomId}/run-statuses
+    operation_id: listRoomRunStatuses
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+  - method: GET
+    path: /v0/rooms/{roomId}/runs/{runId}/activities
+    operation_id: getRunActivities
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+  - method: POST
+    path: /v0/rooms/{roomId}/runs/{runId}/cancel
+    operation_id: cancelRoomRun
+    domain: untagged
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human untagged UI workflow endpoint.
+  - method: POST
+    path: /v0/rooms/{roomId}/runs/{runId}/redeliver-unconfirmed-inputs
+    operation_id: redeliverRoomRunUnconfirmedInputs
+    domain: untagged
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human untagged UI workflow endpoint.
+  - method: GET
+    path: /v0/rooms/{roomId}/runs/{runId}/runtime-presentation-events
+    operation_id: listRoomRuntimePresentationEvents
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+  - method: GET
+    path: /v0/rooms/{roomId}/runtime-presentation-runs
+    operation_id: listRoomRuntimePresentationRuns
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+  - method: GET
+    path: /v0/rooms/{roomId}/side-chats
+    operation_id: listRoomSideChats
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: POST
+    path: /v0/rooms/{roomId}/side-chats
+    operation_id: createRoomSideChat
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: PATCH
+    path: /v0/rooms/{roomId}/side-chats/{sideChatId}
+    operation_id: updateRoomSideChat
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: POST
+    path: /v0/rooms/{roomId}/side-chats/{sideChatId}/recap
+    operation_id: recapRoomSideChat
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: GET
+    path: /v0/rooms/{roomId}/team-md
+    operation_id: getRoomTeamMd
+    domain: room
+    status: mapped
+    tier: A
+    mapped_cli:
+      - room
+      - protocol
+    notes: Authorized via strict Agent bearer room-context read rather than actionPolicyTable.
+  - method: GET
+    path: /v0/rooms/{roomId}/voice-sessions
+    operation_id: getActiveVoiceSession
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: POST
+    path: /v0/rooms/{roomId}/voice-sessions
+    operation_id: createVoiceSession
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: GET
+    path: /v0/rooms/{roomId}/work-items
+    operation_id: listRoomWorkItems
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: DELETE
+    path: /v0/routines/{routineId}
+    operation_id: deleteRoutine
+    domain: routine
+    status: mapped
+    tier: B
+    mapped_cli:
+      - routine
+      - delete
+    server_action: delete_routine
+  - method: PATCH
+    path: /v0/routines/{routineId}
+    operation_id: updateRoutine
+    domain: routine
+    status: mapped
+    tier: B
+    mapped_cli:
+      - routine
+      - update
+    server_action: update_routine
+  - method: POST
+    path: /v0/routines/{routineId}/run
+    operation_id: runRoutine
+    domain: routine
+    status: mapped
+    tier: B
+    mapped_cli:
+      - routine
+      - run
+    server_action: run_routine
+  - method: GET
+    path: /v0/session
+    operation_id: getSession
+    domain: auth
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human authentication, session, or account credential lifecycle.
+  - method: POST
+    path: /v0/session
+    operation_id: renewSession
+    domain: auth
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human authentication, session, or account credential lifecycle.
+  - method: POST
+    path: /v0/shared-room-history/asset
+    operation_id: readRoomHistoryShareAsset
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: POST
+    path: /v0/shared-room-history/read
+    operation_id: readRoomHistoryShare
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: GET
+    path: /v0/tasks/{taskId}/conversation
+    operation_id: getTaskConversation
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: GET
+    path: /v0/tasks/{taskId}/execution
+    operation_id: getTaskExecutionProjection
+    domain: task
+    status: mapped
+    tier: A
+    mapped_cli:
+      - task
+      - check
+    server_action: check_task
+  - method: GET
+    path: /v0/tasks/{taskId}/runtime-presentation-runs
+    operation_id: listTaskRuntimePresentationRuns
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: GET
+    path: /v0/tenants
+    operation_id: listTenants
+    domain: tenants
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human tenant/actor selector; Agent API resolves tenant and sponsor server-side.
+  - method: GET
+    path: /v0/tenants/{tenantId}
+    operation_id: getTenant
+    domain: tenants
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human tenant/actor selector; Agent API resolves tenant and sponsor server-side.
+  - method: GET
+    path: /v0/tenants/{tenantId}/account-profile
+    operation_id: getAccountProfile
+    domain: account-profile
+    status: mapped
+    tier: A
+    mapped_cli:
+      - account-profile
+      - show
+    server_action: get_account_profile
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/account-profile
+    operation_id: patchAccountProfile
+    domain: account-profile
+    status: mapped
+    tier: B
+    mapped_cli:
+      - account-profile
+      - update
+    server_action: update_account_profile
+  - method: GET
+    path: /v0/tenants/{tenantId}/actors
+    operation_id: listActors
+    domain: tenants
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human tenant/actor selector; Agent API resolves tenant and sponsor server-side.
+  - method: GET
+    path: /v0/tenants/{tenantId}/actors/{actorId}
+    operation_id: getActor
+    domain: tenants
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human tenant/actor selector; Agent API resolves tenant and sponsor server-side.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agent-availability
+    operation_id: listTenantAgentAvailability
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Agent management UI or interactive preview workflow.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agent-templates
+    operation_id: listTenantAgentTemplates
+    domain: agent
+    status: mapped
+    tier: A
+    mapped_cli:
+      - agent
+      - templates
+    server_action: list_agent_templates
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents
+    operation_id: listTenantAgents
+    domain: agent
+    status: mapped
+    tier: A
+    mapped_cli:
+      - agent
+      - list
+    server_action: list_available_agents
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents
+    operation_id: createTenantAgent
+    domain: agent
+    status: mapped
+    tier: C
+    mapped_cli:
+      - agent
+      - create
+    server_action: create_agent
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/import-package
+    operation_id: importTenantAgentPackage
+    domain: agent
+    status: mapped
+    tier: C
+    mapped_cli:
+      - agent
+      - package
+      - import
+    server_action: import_agent_package
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/package-preview-chat
+    operation_id: previewChatTenantAgentPackage
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Agent management UI or interactive preview workflow.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/agents/{agentId}
+    operation_id: deleteTenantAgent
+    domain: agent
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes:
+      Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
+      bindings.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/agents/{agentId}
+    operation_id: updateTenantAgent
+    domain: agent
+    status: mapped
+    tier: C
+    mapped_cli:
+      - agent
+      - update
+    server_action: update_agent
+  - method: PUT
+    path: /v0/tenants/{tenantId}/agents/{agentId}/avatar
+    operation_id: updateTenantAgentAvatar
+    domain: agent
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary avatar image upload from human settings UI.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/avatar-image
+    operation_id: getTenantAgentAvatarImage
+    domain: agent
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary avatar image stream for Web/Desktop/Mobile rendering.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/export-package
+    operation_id: exportTenantAgentPackage
+    domain: agent
+    status: mapped
+    tier: A
+    mapped_cli:
+      - agent
+      - package
+      - export
+    server_action: export_agent_package
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/external-askers
+    operation_id: listAgentExternalAskers
+    domain: channel
+    status: mapped
+    tier: A
+    mapped_cli:
+      - channel
+      - askers
+      - list
+    server_action: list_external_askers
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/external-askers
+    operation_id: allowAgentExternalAsker
+    domain: channel
+    status: mapped
+    tier: B
+    mapped_cli:
+      - channel
+      - askers
+      - allow
+    server_action: allow_external_asker
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/agents/{agentId}/external-askers/{askerId}
+    operation_id: revokeAgentExternalAsker
+    domain: channel
+    status: mapped
+    tier: B
+    mapped_cli:
+      - channel
+      - askers
+      - revoke
+    server_action: revoke_external_asker
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/external-channels
+    operation_id: listAgentExternalChannelBindings
+    domain: channel
+    status: mapped
+    tier: A
+    mapped_cli:
+      - channel
+      - bindings
+      - list
+    server_action: list_external_channel_bindings
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/external-channels
+    operation_id: createAgentExternalChannelBinding
+    domain: channel
+    status: mapped
+    tier: B
+    mapped_cli:
+      - channel
+      - bindings
+      - add
+    server_action: upsert_external_channel_binding
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}
+    operation_id: deleteAgentExternalChannelBinding
+    domain: channel
+    status: mapped
+    tier: B
+    mapped_cli:
+      - channel
+      - bindings
+      - remove
+    server_action: delete_external_channel_binding
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}
+    operation_id: updateAgentExternalChannelBinding
+    domain: channel
+    status: mapped
+    tier: B
+    mapped_cli:
+      - channel
+      - bindings
+      - add
+    server_action: upsert_external_channel_binding
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/external-threads
+    operation_id: listAgentExternalConversationLinks
+    domain: channel
+    status: mapped
+    tier: A
+    mapped_cli:
+      - channel
+      - threads
+      - list
+    server_action: list_external_conversation_links
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/context
+    operation_id: listAgentExternalThreadContext
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Agent management UI or interactive preview workflow.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/leave
+    operation_id: leaveAgentExternalThread
+    domain: channel
+    status: mapped
+    tier: B
+    mapped_cli:
+      - channel
+      - threads
+      - leave
+    server_action: leave_external_thread
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/look-around
+    operation_id: getAgentLookAroundConfig
+    domain: agent
+    status: mapped
+    tier: A
+    mapped_cli:
+      - agent
+      - look-around
+      - get
+    server_action: get_look_around_config
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/agents/{agentId}/look-around
+    operation_id: updateAgentLookAroundConfig
+    domain: agent
+    status: mapped
+    tier: B
+    mapped_cli:
+      - agent
+      - look-around
+      - set
+    server_action: update_look_around_config
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/look-around/run
+    operation_id: triggerAgentLookAroundRun
+    domain: agent
+    status: mapped
+    tier: B
+    mapped_cli:
+      - agent
+      - look-around
+      - run
+    server_action: trigger_look_around_run
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions
+    operation_id: listAgentLookAroundSuggestions
+    domain: agent
+    status: mapped
+    tier: A
+    mapped_cli:
+      - agent
+      - look-around
+      - list
+    server_action: list_look_around_suggestions
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/dismiss
+    operation_id: dismissAgentLookAroundSuggestion
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Agent management UI or interactive preview workflow.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/promote
+    operation_id: promoteAgentLookAroundSuggestion
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Agent management UI or interactive preview workflow.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/snooze
+    operation_id: snoozeAgentLookAroundSuggestion
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Agent management UI or interactive preview workflow.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/mcp-servers
+    operation_id: listAgentMcpServers
+    domain: mcp
+    status: mapped
+    tier: A
+    mapped_cli:
+      - mcp
+      - list
+    server_action: list_mcp_servers
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/mcp-servers
+    operation_id: createAgentMcpServer
+    domain: agent
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes:
+      Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
+      bindings.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/agents/{agentId}/mcp-servers/{mcpServerId}
+    operation_id: deleteAgentMcpServer
+    domain: agent
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes:
+      Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
+      bindings.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/agents/{agentId}/mcp-servers/{mcpServerId}
+    operation_id: updateAgentMcpServer
+    domain: agent
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes:
+      Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
+      bindings.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/agents/{agentId}/mcp-settings
+    operation_id: updateAgentMcpSettings
+    domain: agent
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes:
+      Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
+      bindings.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/memory
+    operation_id: getTenantAgentMemory
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Agent management UI or interactive preview workflow.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/agents/{agentId}/memory
+    operation_id: updateTenantAgentMemory
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Agent management UI or interactive preview workflow.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/memory/history
+    operation_id: listTenantAgentMemoryHistory
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Agent management UI or interactive preview workflow.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/memory/undo
+    operation_id: undoTenantAgentMemory
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Agent management UI or interactive preview workflow.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/skill-bindings
+    operation_id: listAgentSkillBindings
+    domain: agent
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes:
+      Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
+      bindings.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}
+    operation_id: deleteAgentSkillBinding
+    domain: agent
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes:
+      Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
+      bindings.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}
+    operation_id: getAgentSkillBinding
+    domain: agent
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes:
+      Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
+      bindings.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}
+    operation_id: putAgentSkillBinding
+    domain: agent
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes:
+      Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
+      bindings.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/skill-packages
+    operation_id: uploadAgentSkillPackage
+    domain: profile
+    status: mapped
+    tier: B
+    mapped_cli:
+      - profile
+      - skill
+      - publish
+  - method: GET
+    path: /v0/tenants/{tenantId}/another-me
+    operation_id: getAnotherMe
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Agent management UI or interactive preview workflow.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/connectors/google-direct
+    operation_id: deleteGoogleDirectOAuthConfig
+    domain: apps
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human OAuth, API key entry, connection revocation, or Agent access grant administration.
+  - method: GET
+    path: /v0/tenants/{tenantId}/connectors/google-direct
+    operation_id: getGoogleDirectOAuthConfig
+    domain: apps
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human OAuth, API key entry, connection revocation, or Agent access grant administration.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/connectors/google-direct
+    operation_id: saveGoogleDirectOAuthConfig
+    domain: apps
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human OAuth, API key entry, connection revocation, or Agent access grant administration.
+  - method: POST
+    path: /v0/tenants/{tenantId}/direct-rooms
+    operation_id: openDirectRoom
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: POST
+    path: /v0/tenants/{tenantId}/documents
+    operation_id: createTenantDocument
+    domain: docs
+    status: mapped
+    tier: B
+    mapped_cli:
+      - docs
+      - create
+    server_action: create_document
+  - method: POST
+    path: /v0/tenants/{tenantId}/documents/uploads
+    operation_id: uploadTenantDocument
+    domain: docs
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary document/asset transfer, preview session, or Yjs collaboration credential.
+  - method: GET
+    path: /v0/tenants/{tenantId}/inbox/needs-you
+    operation_id: getNeedsYouInbox
+    domain: inbox
+    status: planned
+    wave: wave-2
+    tier: A
+    planned_cli: inbox list
+  - method: POST
+    path: /v0/tenants/{tenantId}/inbox/needs-you/snooze
+    operation_id: snoozeNeedsYouInboxItem
+    domain: inbox
+    status: planned
+    wave: wave-2
+    tier: B
+    planned_cli: inbox snooze
+  - method: POST
+    path: /v0/tenants/{tenantId}/inbox/needs-you/unsnooze
+    operation_id: unsnoozeNeedsYouInboxItem
+    domain: inbox
+    status: planned
+    wave: wave-2
+    tier: B
+    planned_cli: inbox unsnooze
+  - method: POST
+    path: /v0/tenants/{tenantId}/life-alchemy/flashback/action
+    operation_id: recordLifeAlchemyFlashbackAction
+    domain: alchemy
+    status: planned
+    wave: wave-2
+    tier: B
+    planned_cli: alchemy flashback act
+  - method: GET
+    path: /v0/tenants/{tenantId}/life-alchemy/overview
+    operation_id: getLifeAlchemyOverview
+    domain: alchemy
+    status: planned
+    wave: wave-2
+    tier: A
+    planned_cli: alchemy status
+    notes: Default redact=true; restricted contexts reject redact=false.
+  - method: POST
+    path: /v0/tenants/{tenantId}/life-alchemy/tickets/generate
+    operation_id: generateLifeAlchemyTicket
+    domain: alchemy
+    status: planned
+    wave: wave-2
+    tier: B
+    planned_cli: alchemy tickets generate
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/life-alchemy/tickets/{ticketId}
+    operation_id: updateLifeAlchemyTicket
+    domain: alchemy
+    status: planned
+    wave: wave-2
+    tier: B
+    planned_cli: alchemy tickets update
+  - method: POST
+    path: /v0/tenants/{tenantId}/life-alchemy/undercurrents/{experimentId}/action
+    operation_id: applyLifeAlchemyUndercurrentAction
+    domain: alchemy
+    status: planned
+    wave: wave-2
+    tier: B
+    planned_cli: alchemy undercurrents act
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computer-enrollments
+    operation_id: createLocalComputerEnrollment
+    domain: computer
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human Local Computer enrollment, browser pairing, grant revocation, or removal.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers
+    operation_id: listLocalComputers
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Local Computer management UI endpoint.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}
+    operation_id: removeLocalComputer
+    domain: computer
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human Local Computer enrollment, browser pairing, grant revocation, or removal.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/app-grants
+    operation_id: listLocalComputerAppGrants
+    domain: computer
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human Local Computer enrollment, browser pairing, grant revocation, or removal.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/app-grants/{grantId}
+    operation_id: revokeLocalComputerAppGrant
+    domain: computer
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human Local Computer enrollment, browser pairing, grant revocation, or removal.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/browser-connection
+    operation_id: deleteLocalComputerBrowserConnection
+    domain: computer
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human Local Computer enrollment, browser pairing, grant revocation, or removal.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/browser-connection
+    operation_id: getLocalComputerBrowserConnection
+    domain: computer
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human Local Computer enrollment, browser pairing, grant revocation, or removal.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/browser-connection
+    operation_id: putLocalComputerBrowserConnection
+    domain: browser
+    status: mapped
+    tier: B
+    mapped_cli:
+      - browser
+      - connect
+    server_action: request_browser_connection
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/browser-connection/pairing
+    operation_id: deleteLocalComputerBrowserPairing
+    domain: computer
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human Local Computer enrollment, browser pairing, grant revocation, or removal.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/browser-connection/pairing
+    operation_id: postLocalComputerBrowserPairing
+    domain: computer
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human Local Computer enrollment, browser pairing, grant revocation, or removal.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models
+    operation_id: getLocalComputerModels
+    domain: models
+    status: planned
+    wave: wave-1a
+    tier: A
+    planned_cli: models list
+    notes: Defaults to --state active and 9-field projection (<400 tokens).
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models
+    operation_id: refreshLocalComputerModels
+    domain: models
+    status: planned
+    wave: wave-1a
+    tier: A
+    planned_cli: models status
+    notes: Merged <250-token golden overview for 24GB small models.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/download-source
+    operation_id: getLocalComputerDownloadSource
+    domain: models
+    status: planned
+    wave: wave-1a
+    tier: A
+    planned_cli: models source get
+  - method: PUT
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/download-source
+    operation_id: setLocalComputerDownloadSource
+    domain: models
+    status: planned
+    wave: wave-1a
+    tier: B
+    planned_cli: models source set
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/download-source/redetect
+    operation_id: redetectLocalComputerDownloadSource
+    domain: models
+    status: planned
+    wave: wave-1a
+    tier: B
+    planned_cli: models source redetect
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/kit-update
+    operation_id: getLocalComputerModelsKitUpdate
+    domain: models
+    status: planned
+    wave: wave-1a
+    tier: A
+    planned_cli: models kit status
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/kit-update/actions
+    operation_id: actOnLocalComputerModelsKitUpdate
+    domain: models
+    status: planned
+    wave: wave-1a
+    tier: C
+    planned_cli: models kit apply
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status
+    operation_id: getLocalComputerMultimodalStatus
+    domain: models
+    status: planned
+    wave: wave-1a
+    tier: A
+    planned_cli: models status
+    notes:
+      Folded into models status summary; local image/video generation reuses image-gen/video-gen
+      --provider local.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/{modelId}/actions
+    operation_id: actOnLocalComputerModel
+    domain: models
+    status: planned
+    wave: wave-1a
+    tier: C
+    planned_cli: models action
+    notes: Download/remove and --force memory-guard override require Tier C confirmation card.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-speech
+    operation_id: getLocalComputerSpeech
+    domain: briefing
+    status: planned
+    wave: wave-1b
+    tier: A
+    planned_cli: briefing asr status
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-speech
+    operation_id: refreshLocalComputerSpeech
+    domain: briefing
+    status: planned
+    wave: wave-1b
+    tier: A
+    planned_cli: briefing asr refresh
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-speech/actions
+    operation_id: actOnLocalComputerSpeech
+    domain: briefing
+    status: planned
+    wave: wave-1b
+    tier: C
+    planned_cli: briefing asr action
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-tts
+    operation_id: getLocalComputerTts
+    domain: briefing
+    status: planned
+    wave: wave-1b
+    tier: A
+    planned_cli: briefing tts status
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-tts
+    operation_id: refreshLocalComputerTts
+    domain: briefing
+    status: planned
+    wave: wave-1b
+    tier: A
+    planned_cli: briefing tts refresh
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-tts/actions
+    operation_id: actOnLocalComputerTts
+    domain: briefing
+    status: planned
+    wave: wave-1b
+    tier: C
+    planned_cli: briefing tts action
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-tts/synthesize
+    operation_id: synthesizeLocalComputerTts
+    domain: briefing
+    status: planned
+    wave: wave-1b
+    tier: B
+    planned_cli: briefing tts speak
+    notes: Must strip inline audioBase64 and write audio strictly via -o <path>.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/model-source
+    operation_id: getLocalComputerModelSource
+    domain: models
+    status: planned
+    wave: wave-1a
+    tier: A
+    planned_cli: models source status
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/model-source
+    operation_id: switchLocalComputerModelSource
+    domain: models
+    status: planned
+    wave: wave-1a
+    tier: C
+    planned_cli: models source switch
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/model-source/models
+    operation_id: listLocalComputerByokModels
+    domain: models
+    status: planned
+    wave: wave-1a
+    tier: A
+    planned_cli: models byok list
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/model-source/test
+    operation_id: testLocalComputerModelSource
+    domain: models
+    status: planned
+    wave: wave-1a
+    tier: A
+    planned_cli: models source test
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/permissions
+    operation_id: getLocalComputerPermissions
+    domain: computer
+    status: mapped
+    tier: A
+    mapped_cli:
+      - computer
+      - permissions
+      - status
+    server_action: read_computer_permissions
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/permissions
+    operation_id: actOnLocalComputerPermission
+    domain: computer
+    status: mapped
+    tier: B
+    mapped_cli:
+      - computer
+      - permissions
+      - request
+    server_action: request_computer_permission
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router
+    operation_id: getPrivacyRouterOverview
+    domain: privacy
+    status: planned
+    wave: wave-1a
+    tier: A
+    planned_cli: privacy status
+    notes: Default suppresses raw glossary plaintext and returns glossary_count only.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/decisions/{decisionId}
+    operation_id: submitPrivacyRouterDecision
+    domain: privacy
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes:
+      "Hard DENY: privacy intercept decisions are strictly human-UI-only; never exposed to Agent
+      API or CLI."
+  - method: PUT
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/glossary
+    operation_id: updatePrivacyRouterGlossary
+    domain: privacy
+    status: planned
+    wave: wave-1a
+    tier: C
+    planned_cli: privacy glossary add
+    notes:
+      Never expose full-array replace to CLI; split into privacy glossary add (Tier B) and
+      remove/clear (Tier C).
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/policy
+    operation_id: updatePrivacyRouterPolicy
+    domain: privacy
+    status: planned
+    wave: wave-1a
+    tier: C
+    planned_cli: privacy policy set
+    notes: Any posture downgrade requires server-side Tier C cli_action_confirmation card.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/routing/{taskKind}
+    operation_id: updateHybridRoutingPolicy
+    domain: privacy
+    status: planned
+    wave: wave-1a
+    tier: C
+    planned_cli: privacy routing set
+    notes:
+      Aligns to 4-tier enum; tightening toward local with airlock is Tier B, any downgrade or
+      airlock-off dynamically escalates to Tier C.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/savings/reference-model
+    operation_id: setSavingsReferenceModel
+    domain: privacy
+    status: planned
+    wave: wave-1a
+    tier: B
+    planned_cli: privacy savings set-reference
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/sessions/{sessionId}/vault
+    operation_id: purgePrivacyRouterSessionVault
+    domain: privacy
+    status: planned
+    wave: wave-1a
+    tier: C
+    planned_cli: privacy vault clear
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/skill-scans
+    operation_id: scanLocalSkills
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Local Computer management UI endpoint.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts
+    operation_id: listLocalComputerSubscriptionAccounts
+    domain: computer
+    status: mapped
+    tier: A
+    mapped_cli:
+      - computer
+      - accounts
+      - list
+    server_action: list_subscription_accounts
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts
+    operation_id: createLocalComputerSubscriptionAccount
+    domain: computer
+    status: mapped
+    tier: B
+    mapped_cli:
+      - computer
+      - accounts
+      - add
+    server_action: add_subscription_account
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts/usage
+    operation_id: getLocalComputerSubscriptionAccountsUsage
+    domain: computer
+    status: mapped
+    tier: A
+    mapped_cli:
+      - computer
+      - accounts
+      - usage
+    server_action: read_subscription_accounts_usage
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts/{accountId}
+    operation_id: deleteLocalComputerSubscriptionAccount
+    domain: computer
+    status: mapped
+    tier: B
+    mapped_cli:
+      - computer
+      - accounts
+      - remove
+    server_action: remove_subscription_account
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts/{accountId}
+    operation_id: updateLocalComputerSubscriptionAccount
+    domain: computer
+    status: mapped
+    tier: B
+    mapped_cli:
+      - computer
+      - accounts
+      - update
+    server_action: update_subscription_account
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts/{accountId}/reset-cooldown
+    operation_id: resetLocalComputerSubscriptionAccountCooldown
+    domain: computer
+    status: mapped
+    tier: B
+    mapped_cli:
+      - computer
+      - accounts
+      - reset-cooldown
+    server_action: reset_subscription_account_cooldown
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry
+    operation_id: getLocalComputerSystemTelemetry
+    domain: system
+    status: planned
+    wave: wave-1a
+    tier: A
+    planned_cli: system status
+    notes: Single snapshot 10-field projection (<250 tokens).
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry/stream
+    operation_id: streamLocalComputerSystemTelemetry
+    domain: system
+    status: exempt
+    exemption_reason: sse_or_realtime_stream
+    notes: SSE telemetry stream; CLI uses single-shot GET system status snapshot.
+  - method: GET
+    path: /v0/tenants/{tenantId}/mcp-servers
+    operation_id: listTenantSharedMcpServers
+    domain: agent
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes:
+      Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
+      bindings.
+  - method: POST
+    path: /v0/tenants/{tenantId}/mcp-servers
+    operation_id: createTenantSharedMcpServer
+    domain: agent
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes:
+      Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
+      bindings.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/mcp-servers/{mcpServerId}
+    operation_id: deleteTenantSharedMcpServer
+    domain: agent
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes:
+      Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
+      bindings.
+  - method: POST
+    path: /v0/tenants/{tenantId}/me/document-folders
+    operation_id: createTenantMyDocumentFolder
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/me/document-folders/{placementId}
+    operation_id: deleteTenantMyDocumentFolder
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/me/document-placements/{placementId}
+    operation_id: updateTenantMyDocumentPlacement
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/tenants/{tenantId}/me/document-tree
+    operation_id: getTenantMyDocumentTree
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}
+    operation_id: hideMeeting
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Personal Wiki UI workflow endpoint.
+  - method: GET
+    path: /v0/tenants/{tenantId}/me/pocket-notes
+    operation_id: listPocketNotes
+    domain: knowledge
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human quick-note scratchpad UI; indexed for Agent recall via knowledge search.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/me/pocket-notes/today
+    operation_id: putTodayPocketNote
+    domain: knowledge
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human quick-note scratchpad UI; indexed for Agent recall via knowledge search.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/me/pocket-notes/{noteDate}
+    operation_id: deletePocketNote
+    domain: knowledge
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human quick-note scratchpad UI; indexed for Agent recall via knowledge search.
+  - method: GET
+    path: /v0/tenants/{tenantId}/me/proactive-rules
+    operation_id: listProactiveRules
+    domain: proactive
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human-governed proactive mandate rules; Agents cannot self-authorize or modify mandates.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/me/proactive-rules/{ruleId}
+    operation_id: deleteProactiveRule
+    domain: proactive
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human-governed proactive mandate rules; Agents cannot self-authorize or modify mandates.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/me/proactive-rules/{ruleId}
+    operation_id: editProactiveRule
+    domain: proactive
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human-governed proactive mandate rules; Agents cannot self-authorize or modify mandates.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/me/proactive-rules/{ruleId}/mandate
+    operation_id: updateProactiveRuleMandate
+    domain: proactive
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human-governed proactive mandate rules; Agents cannot self-authorize or modify mandates.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/me/proactive-rules/{ruleId}/pin
+    operation_id: updateProactiveRulePin
+    domain: proactive
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human-governed proactive mandate rules; Agents cannot self-authorize or modify mandates.
+  - method: POST
+    path: /v0/tenants/{tenantId}/me/proactive-rules/{ruleId}/promotion
+    operation_id: promoteProactiveRule
+    domain: proactive
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human-governed proactive mandate rules; Agents cannot self-authorize or modify mandates.
+  - method: POST
+    path: /v0/tenants/{tenantId}/me/shared-document-folders
+    operation_id: createMySharedDocumentFolder
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/me/shared-document-folders/{folderId}
+    operation_id: deleteMySharedDocumentFolder
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/me/shared-document-folders/{folderId}
+    operation_id: updateMySharedDocumentFolder
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/tenants/{tenantId}/me/shared-document-tree
+    operation_id: getMySharedDocumentTree
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/me/shared-documents/{documentId}
+    operation_id: moveMySharedDocument
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/tenants/{tenantId}/memory
+    operation_id: listPersonalMemoryEntries
+    domain: wiki
+    status: planned
+    wave: wave-2
+    tier: A
+    planned_cli: wiki memory list
+  - method: GET
+    path: /v0/tenants/{tenantId}/memory/{entryId}
+    operation_id: getPersonalMemoryEntry
+    domain: wiki
+    status: planned
+    wave: wave-2
+    tier: A
+    planned_cli: wiki memory get
+  - method: GET
+    path: /v0/tenants/{tenantId}/messages/search
+    operation_id: searchTenantMessages
+    domain: message
+    status: mapped
+    tier: A
+    mapped_cli:
+      - message
+      - search
+    notes: Authorized via strict Agent bearer inbox search rather than actionPolicyTable.
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-insights
+    operation_id: listPersonalInsights
+    domain: personal-profile
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Personal Profile UI workflow endpoint.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/personal-insights/{personalInsightId}
+    operation_id: deletePersonalInsight
+    domain: personal-profile
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Personal Profile UI workflow endpoint.
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-profile
+    operation_id: getPersonalProfile
+    domain: personal-profile
+    status: mapped
+    tier: A
+    mapped_cli:
+      - personal-profile
+      - show
+    server_action: get_personal_profile
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-profile-generations
+    operation_id: listPersonalProfileGenerations
+    domain: personal-profile
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Personal Profile UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-profile-generations
+    operation_id: createPersonalProfileGeneration
+    domain: personal-profile
+    status: mapped
+    tier: B
+    mapped_cli:
+      - personal-profile
+      - start
+    server_action: start_personal_profile_build
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-profile/revisions
+    operation_id: replacePersonalProfile
+    domain: personal-profile
+    status: mapped
+    tier: B
+    mapped_cli:
+      - personal-profile
+      - write
+    server_action: write_personal_profile
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-wiki
+    operation_id: getPersonalWiki
+    domain: wiki
+    status: planned
+    wave: wave-2
+    tier: A
+    planned_cli: wiki status
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-wiki/annotations
+    operation_id: listPersonalWikiAnnotations
+    domain: wiki
+    status: planned
+    wave: wave-2
+    tier: A
+    planned_cli: wiki annotations list
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-wiki/annotations
+    operation_id: createPersonalWikiAnnotation
+    domain: wiki
+    status: planned
+    wave: wave-2
+    tier: B
+    planned_cli: wiki annotations add
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/personal-wiki/annotations/{annotationId}
+    operation_id: deletePersonalWikiAnnotation
+    domain: wiki
+    status: planned
+    wave: wave-2
+    tier: C
+    planned_cli: wiki annotations delete
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/personal-wiki/annotations/{annotationId}
+    operation_id: updatePersonalWikiAnnotation
+    domain: wiki
+    status: planned
+    wave: wave-2
+    tier: B
+    planned_cli: wiki annotations update
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-wiki/display-states
+    operation_id: listPersonalWikiDisplayStates
+    domain: wiki
+    status: exempt
+    exemption_reason: browser_ephemeral
+    notes: UI collapsed/expanded display state for Wiki viewer.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/personal-wiki/display-states
+    operation_id: putPersonalWikiDisplayStates
+    domain: wiki
+    status: exempt
+    exemption_reason: browser_ephemeral
+    notes: UI collapsed/expanded display state for Wiki viewer.
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-wiki/documents
+    operation_id: listPersonalWikiDocuments
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-wiki/documents/uploads
+    operation_id: uploadPersonalWikiDocument
+    domain: docs
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary document/asset transfer, preview session, or Yjs collaboration credential.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/personal-wiki/documents/{documentId}
+    operation_id: bindDocumentToPersonalWiki
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/related
+    operation_id: listRelatedPersonalWikiPages
+    domain: wiki
+    status: planned
+    wave: wave-2
+    tier: A
+    planned_cli: wiki related
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-wiki/garden-export
+    operation_id: exportPersonalWikiGarden
+    domain: wiki
+    status: mapped
+    tier: A
+    mapped_cli:
+      - wiki
+      - export-garden
+    server_action: wiki_garden_export
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-wiki/graph
+    operation_id: getPersonalKnowledgeGraphVisualization
+    domain: wiki
+    status: planned
+    wave: wave-2
+    tier: A
+    planned_cli: wiki graph
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-wiki/preview
+    operation_id: getPersonalWikiPreview
+    domain: wiki
+    status: planned
+    wave: wave-2
+    tier: A
+    planned_cli: wiki preview
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-wiki/refresh
+    operation_id: refreshPersonalWiki
+    domain: wiki
+    status: planned
+    wave: wave-2
+    tier: B
+    planned_cli: wiki refresh
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-wiki/search
+    operation_id: searchPersonalWiki
+    domain: knowledge
+    status: mapped
+    tier: A
+    mapped_cli:
+      - knowledge
+      - search
+    server_action: search_knowledge
+  - method: GET
+    path: /v0/tenants/{tenantId}/pinned-widgets
+    operation_id: listPinnedWidgets
+    domain: widgets
+    status: planned
+    wave: wave-2
+    tier: A
+    planned_cli: widgets list
+  - method: POST
+    path: /v0/tenants/{tenantId}/pinned-widgets
+    operation_id: createPinnedWidget
+    domain: widgets
+    status: planned
+    wave: wave-2
+    tier: C
+    planned_cli: widgets create
+    notes: Requires ScanContent on html_fragment; desktop_pinned=true requires Tier C confirmation.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/pinned-widgets/{widgetId}
+    operation_id: deletePinnedWidget
+    domain: widgets
+    status: planned
+    wave: wave-2
+    tier: C
+    planned_cli: widgets delete
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/pinned-widgets/{widgetId}
+    operation_id: updatePinnedWidget
+    domain: widgets
+    status: planned
+    wave: wave-2
+    tier: C
+    planned_cli: widgets update
+    notes: Requires ScanContent; setting desktop_pinned=true requires Tier C confirmation.
+  - method: POST
+    path: /v0/tenants/{tenantId}/quick-ask
+    operation_id: submitTenantQuickAsk
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Agent management UI or interactive preview workflow.
+  - method: GET
+    path: /v0/tenants/{tenantId}/room-activity
+    operation_id: getTenantRoomActivity
+    domain: untagged
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human untagged UI workflow endpoint.
+  - method: GET
+    path: /v0/tenants/{tenantId}/rooms
+    operation_id: listRooms
+    domain: room
+    status: mapped
+    tier: A
+    mapped_cli:
+      - message
+      - read
+    notes: Authorized via strict Agent bearer room-context read rather than actionPolicyTable.
+  - method: POST
+    path: /v0/tenants/{tenantId}/rooms
+    operation_id: createRoom
+    domain: room
+    status: mapped
+    tier: C
+    mapped_cli:
+      - room
+      - create
+    server_action: create_room
+  - method: GET
+    path: /v0/tenants/{tenantId}/sidebar-organization
+    operation_id: getRoomSidebarOrganization
+    domain: room
+    status: exempt
+    exemption_reason: browser_ephemeral
+    notes: Human sidebar visual layout preference.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/sidebar-organization
+    operation_id: putRoomSidebarOrganization
+    domain: room
+    status: exempt
+    exemption_reason: browser_ephemeral
+    notes: Human sidebar visual layout preference.
+  - method: GET
+    path: /v0/tenants/{tenantId}/skill-manifests
+    operation_id: listSkillManifests
+    domain: skills
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Skills UI workflow endpoint.
+  - method: GET
+    path: /v0/tenants/{tenantId}/studio/snapshot
+    operation_id: getLiveStudioSnapshot
+    domain: studio
+    status: planned
+    wave: wave-1b
+    tier: A
+    planned_cli: studio snapshot
+    notes: Default redact=true projection without raw sensitive labels.
+  - method: GET
+    path: /v0/tenants/{tenantId}/studio/timelapse
+    operation_id: getLiveStudioTimelapse
+    domain: studio
+    status: planned
+    wave: wave-1b
+    tier: A
+    planned_cli: studio timelapse
+    notes: Default redact=true timelapse summary projection.
+  - method: POST
+    path: /v0/tenants/{tenantId}/voice-companion/barge-in
+    operation_id: submitVoiceCompanionBargeIn
+    domain: briefing
+    status: planned
+    wave: wave-1b
+    tier: B
+    planned_cli: briefing barge-in
+  - method: GET
+    path: /v0/tenants/{tenantId}/voice-companion/briefing-context
+    operation_id: getVoiceCompanionBriefingContext
+    domain: briefing
+    status: planned
+    wave: wave-1b
+    tier: A
+    planned_cli: briefing context
+  - method: GET
+    path: /v0/tenants/{tenantId}/voice-media-policy
+    operation_id: getVoiceMediaPolicy
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: GET
+    path: /v0/tenants/{tenantId}/voice-settings
+    operation_id: getVoiceSettings
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/voice-settings
+    operation_id: updateVoiceSettings
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: GET
+    path: /v0/tenants/{tenantId}/webhooks
+    operation_id: listTenantWebhooks
+    domain: webhook
+    status: mapped
+    tier: A
+    mapped_cli:
+      - webhook
+      - list
+    server_action: list_webhooks
+  - method: POST
+    path: /v0/tenants/{tenantId}/webhooks
+    operation_id: createTenantWebhook
+    domain: webhook
+    status: mapped
+    tier: B
+    mapped_cli:
+      - webhook
+      - create
+    server_action: create_webhook
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/webhooks/{hookId}
+    operation_id: deleteTenantWebhook
+    domain: webhook
+    status: mapped
+    tier: B
+    mapped_cli:
+      - webhook
+      - delete
+    server_action: delete_webhook
+  - method: GET
+    path: /v0/tenants/{tenantId}/webhooks/{hookId}
+    operation_id: getTenantWebhook
+    domain: webhook
+    status: mapped
+    tier: A
+    mapped_cli:
+      - webhook
+      - get
+    server_action: get_webhook
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/webhooks/{hookId}
+    operation_id: updateTenantWebhook
+    domain: webhook
+    status: mapped
+    tier: B
+    mapped_cli:
+      - webhook
+      - update
+    server_action: update_webhook
+  - method: GET
+    path: /v0/tenants/{tenantId}/webhooks/{hookId}/deliveries
+    operation_id: listTenantWebhookDeliveries
+    domain: webhook
+    status: mapped
+    tier: A
+    mapped_cli:
+      - webhook
+      - deliveries
+    server_action: list_webhook_deliveries
+  - method: POST
+    path: /v0/tenants/{tenantId}/webhooks/{hookId}/rotate-secret
+    operation_id: rotateTenantWebhookSecret
+    domain: webhook
+    status: mapped
+    tier: B
+    mapped_cli:
+      - webhook
+      - rotate-secret
+    server_action: rotate_webhook_secret
+  - method: GET
+    path: /v0/tenants/{tenantId}/work-items
+    operation_id: listWorkItems
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/work-items
+    operation_id: createWorkItem
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: GET
+    path: /v0/url-preview/framing
+    operation_id: getUrlPreviewFraming
+    domain: room
+    status: exempt
+    exemption_reason: browser_ephemeral
+    notes: Browser iframe embeddability probe for URL preview panel.
+  - method: GET
+    path: /v0/voice-captures/{captureSessionId}
+    operation_id: getVoiceCapture
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: GET
+    path: /v0/voice-captures/{captureSessionId}/questions
+    operation_id: listVoiceCaptureQuestions
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: POST
+    path: /v0/voice-captures/{captureSessionId}/questions
+    operation_id: askVoiceCaptureQuestion
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: POST
+    path: /v0/voice-captures/{captureSessionId}/questions/{questionId}/task
+    operation_id: sendVoiceCaptureQuestionTask
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: POST
+    path: /v0/voice-captures/{captureSessionId}/stop
+    operation_id: stopVoiceCapture
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: POST
+    path: /v0/voice-captures/{captureSessionId}/transcript-recovery/retry
+    operation_id: retryVoiceCaptureTranscript
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: PUT
+    path: /v0/voice-provider-keys/{provider}
+    operation_id: saveVoiceProviderKey
+    domain: capture
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human secret entry for voice provider API keys.
+  - method: DELETE
+    path: /v0/voice-sessions/{voiceSessionId}
+    operation_id: closeVoiceSession
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: GET
+    path: /v0/voice-sessions/{voiceSessionId}
+    operation_id: getVoiceSession
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: POST
+    path: /v0/voice-sessions/{voiceSessionId}/captures
+    operation_id: startVoiceCapture
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: POST
+    path: /v0/voice-sessions/{voiceSessionId}/connection-credentials
+    operation_id: createVoiceSessionCredential
+    domain: capture
+    status: exempt
+    exemption_reason: sse_or_realtime_stream
+    notes: Live voice/WebRTC session stream or ephemeral media credentials.
+  - method: POST
+    path: /v0/voice-sessions/{voiceSessionId}/dictation-commit
+    operation_id: commitVoiceDictationTurn
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: GET
+    path: /v0/voice-sessions/{voiceSessionId}/events
+    operation_id: listVoiceEvents
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: GET
+    path: /v0/voice-sessions/{voiceSessionId}/events/stream
+    operation_id: streamVoiceEvents
+    domain: capture
+    status: exempt
+    exemption_reason: sse_or_realtime_stream
+    notes: Live voice/WebRTC session stream or ephemeral media credentials.
+  - method: GET
+    path: /v0/voice-sessions/{voiceSessionId}/transcript-events
+    operation_id: listVoiceTranscriptEvents
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: GET
+    path: /v0/web-search/backends
+    operation_id: listWebSearchBackends
+    domain: web
+    status: mapped
+    tier: A
+    mapped_cli:
+      - web
+      - list
+    server_action: web_search
+  - method: DELETE
+    path: /v0/web-search/backends/{backend}/key
+    operation_id: deleteWebSearchKey
+    domain: apps
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human OAuth, API key entry, connection revocation, or Agent access grant administration.
+  - method: PUT
+    path: /v0/web-search/backends/{backend}/key
+    operation_id: saveWebSearchKey
+    domain: apps
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human OAuth, API key entry, connection revocation, or Agent access grant administration.
+  - method: DELETE
+    path: /v0/web-search/default
+    operation_id: clearWebSearchDefault
+    domain: apps
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human connector setup status or UI picker resource listing.
+  - method: PUT
+    path: /v0/web-search/default
+    operation_id: setWebSearchDefault
+    domain: apps
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human connector setup status or UI picker resource listing.
+  - method: GET
+    path: /v0/work-items/{workItemId}
+    operation_id: getWorkItem
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: PATCH
+    path: /v0/work-items/{workItemId}
+    operation_id: updateWorkItem
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: DELETE
+    path: /v0/work-items/{workItemId}/access-grants/{actorId}
+    operation_id: deleteWorkItemAccessGrant
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: PUT
+    path: /v0/work-items/{workItemId}/access-grants/{actorId}
+    operation_id: putWorkItemAccessGrant
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: POST
+    path: /v0/work-items/{workItemId}/archive
+    operation_id: archiveWorkItem
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: DELETE
+    path: /v0/work-items/{workItemId}/assignments/{actorId}
+    operation_id: deleteWorkItemAssignment
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: PUT
+    path: /v0/work-items/{workItemId}/assignments/{actorId}
+    operation_id: putWorkItemAssignment
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: GET
+    path: /v0/work-items/{workItemId}/comments
+    operation_id: listWorkItemComments
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: POST
+    path: /v0/work-items/{workItemId}/comments
+    operation_id: createWorkItemComment
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: DELETE
+    path: /v0/work-items/{workItemId}/comments/{commentId}
+    operation_id: deleteWorkItemComment
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: PATCH
+    path: /v0/work-items/{workItemId}/comments/{commentId}
+    operation_id: updateWorkItemComment
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: POST
+    path: /v0/work-items/{workItemId}/documents/uploads
+    operation_id: uploadWorkItemDocument
+    domain: docs
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary document/asset transfer, preview session, or Yjs collaboration credential.
+  - method: PUT
+    path: /v0/work-items/{workItemId}/documents/{documentId}
+    operation_id: bindDocumentToWorkItem
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/work-items/{workItemId}/subscriptions
+    operation_id: listWorkItemSubscriptions
+    domain: proactive
+    status: mapped
+    tier: A
+    mapped_cli:
+      - proactive
+      - subscriptions
+    server_action: list_proactive_subscriptions
+  - method: POST
+    path: /v0/work-items/{workItemId}/subscriptions/{subscriptionId}/drop
+    operation_id: dropWorkItemSubscription
+    domain: proactive
+    status: mapped
+    tier: B
+    mapped_cli:
+      - proactive
+      - unsubscribe
+    server_action: drop_proactive_subscription
+  - method: GET
+    path: /v0/work-items/{workItemId}/timeline
+    operation_id: listWorkItemTimeline
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: POST
+    path: /v0/work-items/{workItemId}/transitions
+    operation_id: transitionWorkItem
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: POST
+    path: /v0/work-items/{workItemId}/unarchive
+    operation_id: unarchiveWorkItem
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Work Items UI workflow endpoint.
+  - method: POST
+    path: /v1/voice-companion/audio/transcribe
+    operation_id: transcribeVoiceCompanionAudio
+    domain: briefing
+    status: planned
+    wave: wave-1b
+    tier: B
+    planned_cli: briefing transcribe
+  - method: POST
+    path: /v1/voice-companion/briefings/generate
+    operation_id: generateVoiceCompanionBriefing
+    domain: briefing
+    status: planned
+    wave: wave-1b
+    tier: B
+    planned_cli: briefing generate
+    notes: Must strip inline audioBase64; export audio only via -o <path>.
+  - method: GET
+    path: /v1/voice-companion/briefings/latest
+    operation_id: getLatestVoiceCompanionBriefing
+    domain: briefing
+    status: planned
+    wave: wave-1b
+    tier: A
+    planned_cli: briefing latest
+    notes: Must default includeAudio=false and strip inline audioBase64.
+  - method: GET
+    path: /v1/voice-companion/briefings/{briefingId}/chapters/{chapterIndex}/audio
+    operation_id: getVoiceCompanionBriefingChapterAudio
+    domain: briefing
+    status: planned
+    wave: wave-1b
+    tier: A
+    planned_cli: briefing audio
+    notes: Binary audio download strictly requires -o <path>.
+  - method: POST
+    path: /v1/voice-companion/briefings/{briefingId}/playback
+    operation_id: controlVoiceCompanionBriefingPlayback
+    domain: briefing
+    status: exempt
+    exemption_reason: browser_ephemeral
+    notes: Interactive browser audio playback cursor control.
+  - method: POST
+    path: /v1/voice-companion/dj/speak
+    operation_id: speakVoiceCompanionDjDrop
+    domain: briefing
+    status: planned
+    wave: wave-1b
+    tier: B
+    planned_cli: briefing dj speak
+    notes: Must strip inline audioBase64; export audio only via -o <path>.
+  - method: POST
+    path: /v1/voice-companion/meeting-coach/cards/{cardId}/pin
+    operation_id: pinVoiceCompanionMeetingCoachCard
+    domain: briefing
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Empty meeting-coach surface retired in LF-01 (PR #559)."
+  - method: POST
+    path: /v1/voice-companion/meeting-coach/mode
+    operation_id: setVoiceCompanionMeetingCoachQuietMode
+    domain: briefing
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Empty meeting-coach surface retired in LF-01 (PR #559)."
+  - method: GET
+    path: /v1/voice-companion/meeting-coach/state
+    operation_id: getVoiceCompanionMeetingCoachState
+    domain: briefing
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Empty meeting-coach surface with 0 audio feed retired in LF-01 (PR #559)."
+  - method: GET
+    path: /v1/voice-companion/voices
+    operation_id: listVoiceCompanionVoices
+    domain: briefing
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Fake voice cloning /voices CRUD retired in LF-01 (PR #559)."
+  - method: POST
+    path: /v1/voice-companion/voices
+    operation_id: registerVoiceCompanionVoice
+    domain: briefing
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Fake voice cloning /voices CRUD retired in LF-01 (PR #559)."
+  - method: PUT
+    path: /v1/voice-companion/voices/assignments/{role}
+    operation_id: assignVoiceCompanionRole
+    domain: briefing
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Fake voice cloning /voices role assignment retired in LF-01 (PR #559)."
+  - method: DELETE
+    path: /v1/voice-companion/voices/{profileId}
+    operation_id: deleteVoiceCompanionVoice
+    domain: briefing
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: "Fake voice cloning /voices CRUD retired in LF-01 (PR #559)."

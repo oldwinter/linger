@@ -218,11 +218,6 @@ describe("redesigned CLI surface", () => {
       );
       expect(help.fetch).not.toHaveBeenCalled();
       expect(help.readInput).not.toHaveBeenCalled();
-      if (
-        definition.schema === false ||
-        (definition.fileRoute && definition.schema !== true)
-      )
-        continue;
       const schema = await invoke(
         [...definition.command, "--schema"],
         undefined,
@@ -240,11 +235,6 @@ describe("redesigned CLI surface", () => {
   it("never serves an empty input or output schema", async () => {
     const shell = JSON.stringify({ type: "object" });
     for (const definition of commandDefinitions) {
-      if (
-        definition.schema === false ||
-        (definition.fileRoute && definition.schema !== true)
-      )
-        continue;
       const schema = await invoke(
         [...definition.command, "--schema", "--json"],
         undefined,

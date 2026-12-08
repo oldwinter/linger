@@ -11,9 +11,16 @@ import {
   it,
   vi,
 } from "vitest";
+import { Ajv } from "ajv";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import addFormats from "ajv-formats";
 import { runCli } from "./cli.js";
 import type { CommandDefinition } from "./command-definition.js";
-import { commandDefinitions } from "./domain-commands.js";
+import {
+  commandDefinitions,
+  commandSchema,
+  findCommand,
+} from "./domain-commands.js";
 import { routesByToolName } from "./business-routes.js";
 import type { TeamHubConfig } from "./config.js";
 import { writeCliConfig } from "./test-support/cli-config.js";
@@ -52,16 +59,49 @@ afterAll(() => {
     `OpenAPI coverage: ${httpCommands.length} HTTP commands, ${fileExamples.length} file scenarios, ${verifiedOperations.size} unique HTTP operations`,
   );
 });
+const ajvDraft07 = new Ajv({
+  allErrors: true,
+  strict: false,
+  validateFormats: true,
+});
+(addFormats as unknown as (instance: Ajv) => void)(ajvDraft07);
+const ajvDraft2020 = new Ajv2020({
+  allErrors: true,
+  strict: false,
+  validateFormats: true,
+});
+(addFormats as unknown as (instance: Ajv2020) => void)(ajvDraft2020);
+
+function validateStdoutAgainstSchema(
+  outputSchema: object,
+  stdoutValue: unknown,
+  label: string,
+): void {
+  const schemaRecord = outputSchema as { $schema?: string };
+  const validator =
+    typeof schemaRecord.$schema === "string" &&
+    schemaRecord.$schema.includes("2020-12")
+      ? ajvDraft2020
+      : ajvDraft07;
+  const check = validator.compile(outputSchema);
+  if (!check(stdoutValue)) {
+    throw new Error(
+      `${label} stdout failed output_schema Ajv validation: ${validator.errorsText(check.errors)}\n${JSON.stringify(check.errors)}`,
+    );
+  }
+}
+
 /**
  * How each command's HTTP exchange is checked. Every command must have one, so
  * a new command fails here until its check is chosen.
  * route: the shared Agent route table; execute: its own requests;
  * multipart: metadata plus file parts; file: the file scenarios below;
- * connector: the connector-*.test.ts suites.
+ * connector: the connector-*.test.ts suites; offline: local zero-HTTP commands.
  */
 function checkCategory(
   definition: CommandDefinition,
-): "route" | "execute" | "multipart" | "file" | "connector" {
+): "route" | "execute" | "multipart" | "file" | "connector" | "offline" {
+  if (definition.offline) return "offline";
   if (definition.toolName.startsWith("connector_")) return "connector";
   if (definition.fileRoute) return "file";
   if (["send_message", "send_message_card"].includes(definition.toolName))
@@ -71,7 +111,8 @@ function checkCategory(
     : "route";
 }
 const httpCommands = commandDefinitions.filter(
-  (definition) => !["connector", "file"].includes(checkCategory(definition)),
+  (definition) =>
+    !["connector", "file", "offline"].includes(checkCategory(definition)),
 );
 const digest = (bytes: Uint8Array | string) =>
   createHash("sha256").update(bytes).digest("hex");
@@ -1186,6 +1227,7 @@ async function fixture(
   const operations: string[] = [];
   const requests: Request[] = [];
   const errors: string[] = [];
+  const stdout: string[] = [];
   const stderr: string[] = [];
   const env = writeCliConfig(configDirectory, {
     url: "https://teamhub.test",
@@ -1195,7 +1237,9 @@ async function fixture(
   const dependencies = {
     cwd,
     env,
-    stdout: () => {},
+    stdout: (value: string) => {
+      stdout.push(value);
+    },
     stderr: (value: string) => {
       stderr.push(value);
     },
@@ -1221,11 +1265,31 @@ async function fixture(
     operations,
     requests,
     errors,
+    stdout,
     stderr,
     async run(args: string[]) {
+      stdout.length = 0;
+      stderr.length = 0;
       const exit = await runCli([...args, "--json"], dependencies);
       expect(errors, errors.join("\n")).toEqual([]);
       expect(exit, stderr.join("\n")).toBe(0);
+      expect(stderr.join(""), `${args.join(" ")} stderr`).toBe("");
+      const rawStdout = stdout.join("");
+      expect(rawStdout.trim(), `${args.join(" ")} stdout`).not.toBe("");
+      const parsedStdout: unknown = JSON.parse(rawStdout);
+      const descriptor = findCommand(args);
+      expect(descriptor, args.join(" ")).toBeDefined();
+      const schemaDoc = await commandSchema(descriptor!);
+      expect(
+        schemaDoc.output_schema,
+        `${descriptor!.command.join(" ")} missing output_schema`,
+      ).toBeDefined();
+      validateStdoutAgainstSchema(
+        schemaDoc.output_schema as object,
+        parsedStdout,
+        descriptor!.command.join(" "),
+      );
+      return parsedStdout;
     },
   };
 }
@@ -1286,6 +1350,11 @@ describe("actual CLI HTTP exchanges against TeamHub OpenAPI", () => {
           f.requests.length = 0;
         }
         await f.run([...descriptor.command, ...example!]);
+        if (checkCategory(descriptor) === "offline") {
+          expect(f.operations).toEqual([]);
+          expect(f.requests).toEqual([]);
+          return;
+        }
         expect(f.operations.length).toBeGreaterThan(0);
         // Multi-request commands must reach their write stage, not just discovery.
         if (checkCategory(descriptor) === "multipart")
@@ -1651,5 +1720,16 @@ describe("actual CLI HTTP exchanges against TeamHub OpenAPI", () => {
         await validateRequest(req.clone());
       }
     }
+  });
+  it("catches real stdout schema violations with Ajv", async () => {
+    const descriptor = findCommand(["capabilities", "search"])!;
+    const schemaDoc = await commandSchema(descriptor);
+    expect(() =>
+      validateStdoutAgainstSchema(
+        schemaDoc.output_schema as object,
+        { query: "docs", total_matches: "not-an-integer", matches: [] },
+        "capabilities search",
+      ),
+    ).toThrow(/failed output_schema Ajv validation/u);
   });
 });
