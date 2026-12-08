@@ -10,6 +10,12 @@ import {
 } from "@/i18n/messages";
 
 import { cardsMessages } from "./cards.messages";
+import {
+  cliActionAuthoritativeHeading,
+  getCliActionConfirmationView,
+  isCliActionConfirmationCard,
+} from "./cli-action-confirmation";
+import { cliActionCardsMessages } from "./cli-action-confirmation.messages";
 import { connectedAppDisplayName } from "./connected-app-names";
 
 /**
@@ -82,7 +88,12 @@ export function cardNoticeLines(
     : card.decided_by.id === viewerId
       ? t(commonMessages.you)
       : t(cardsMessages.noticeActor, { name: card.decided_by.display_name });
-  const title = card.title;
+  const cliActionView = getCliActionConfirmationView(card);
+  const title = isCliActionConfirmationCard(card)
+    ? cliActionView
+      ? cliActionAuthoritativeHeading(cliActionView, t)
+      : t(cliActionCardsMessages.unknownActionTitle)
+    : card.title;
   const reason = card.answer?.comment?.trim();
   const outcome = card.outcome?.trim();
 

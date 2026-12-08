@@ -15,7 +15,10 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { LiveStudioPage } from "./live-studio-page";
-import { classifyDecisionRisk } from "./studio-approval-drawer";
+import {
+  classifyDecisionRisk,
+  summarizeDecisionCard,
+} from "./studio-decision-risk";
 import type {
   LiveStudioSnapshotResponse,
   LiveStudioTimelapseResponse,
@@ -797,6 +800,28 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
         kind: "connector_write",
       }),
     ).toBe("high");
+
+    // Tier C cli_action_confirmation must always be classified high risk in drawer
+    // and never leak untrusted agent_rationale into the drawer summary.
+    const cliConfirmCard = {
+      ...baseCard,
+      cli_action_confirmation: {
+        action_code: "privacy.mode.downgrade",
+        action_digest: "b".repeat(64),
+        agent_rationale: "Untrusted rationale should not override risk.",
+        can_remember: false,
+        domain: "privacy",
+        risk_level: "high",
+        target_summary: "Switch Privacy Airlock from strict to off",
+      },
+      kind: "cli_action_confirmation",
+    } as unknown as Parameters<typeof classifyDecisionRisk>[0];
+    expect(classifyDecisionRisk(cliConfirmCard)).toBe("high");
+    const cliSummary = summarizeDecisionCard(cliConfirmCard);
+    expect(cliSummary).toBe(
+      "privacy · privacy.mode.downgrade — Switch Privacy Airlock from strict to off",
+    );
+    expect(cliSummary).not.toContain("Untrusted rationale");
 
     // Render Live Studio drawer with external_access_request and verify Approve button is withheld.
     const runtime = createTestTeamHubRuntime();

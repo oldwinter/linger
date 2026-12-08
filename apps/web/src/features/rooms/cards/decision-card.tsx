@@ -11,7 +11,7 @@ import {
   UserEdit01Icon,
   UserGroupIcon,
 } from "@hugeicons/core-free-icons";
-import { lazy, type ReactNode, Suspense, useState } from "react";
+import { lazy, type ReactNode, Suspense, useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
@@ -37,9 +37,16 @@ import {
 import { decisionCardHeading } from "./card-prompts";
 import { CardBox, CardDone, type ReceiptTone } from "./card-shell";
 import { cardsMessages } from "./cards.messages";
+import {
+  getCliActionConfirmationView,
+  isCliActionConfirmationCard,
+  resolveCliActionPresentation,
+} from "./cli-action-confirmation";
+import { cliActionCardsMessages } from "./cli-action-confirmation.messages";
 import { ConnectedAppIcon } from "./connected-app-identity";
 import { connectedAppDisplayName } from "./connected-app-names";
 import { AgentChangeDecisionView } from "./decision-agent-change-view";
+import { CliActionDecisionView } from "./decision-cli-action-view";
 import {
   ConnectorWriteDecisionView,
   EmailDecisionView,
@@ -179,6 +186,69 @@ export function DecisionCard(props: DecisionCardProps) {
  * change itself, and creates an approved Room at once; an approved Runtime
  * permission lets the Agent retry its call once.
  */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const EXPIRING_SOON_WINDOW_MS = 2 * 60_000;
+
+/**
+ * Tracks live wall-clock transitions for cards with `expires_at` so pending
+ * cards flip cleanly to `expired` at their deadline (and surface the <2m hint
+ * for 10-minute Tier C cards) without polling on a 1s interval.
+ */
+function useDecisionClock(card: DecisionMessageCard): {
+  now: number;
+  refreshNow: () => void;
+} {
+  const [now, setNow] = useState(Date.now);
+  const watchesExpiry =
+    card.expires_at !== undefined &&
+    (card.status === "pending" ||
+      (card.kind === "runtime_permission" &&
+        card.status === "approved" &&
+        card.answer?.approval_scope !== "always"));
+
+  useEffect(() => {
+    if (!watchesExpiry || !card.expires_at) return;
+    const expiresAtMs = Date.parse(card.expires_at);
+    if (!Number.isFinite(expiresAtMs)) return;
+
+    const current = Date.now();
+    const remaining = expiresAtMs - current;
+    if (remaining <= 0) {
+      if (now < expiresAtMs) {
+        const timer = window.setTimeout(() => setNow(Date.now()), 0);
+        return () => window.clearTimeout(timer);
+      }
+      return;
+    }
+
+    let delayMs: number;
+    if (remaining > EXPIRING_SOON_WINDOW_MS) {
+      delayMs = remaining - EXPIRING_SOON_WINDOW_MS;
+    } else if (remaining > 60_000) {
+      delayMs = remaining - 60_000;
+    } else {
+      delayMs = remaining;
+    }
+
+    const timer = window.setTimeout(
+      () => setNow(Date.now()),
+      Math.min(Math.max(delayMs, 1), MAX_TIMEOUT_MS),
+    );
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        setNow(Date.now());
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [card.expires_at, now, watchesExpiry]);
+
+  return { now, refreshNow: () => setNow(Date.now()) };
+}
+
 function ApprovalDecision({
   actorDisplayNames,
   card,
@@ -190,11 +260,16 @@ function ApprovalDecision({
 }: DecisionCardProps) {
   const translation = useTranslation();
   const { t } = translation;
-  const [now] = useState(Date.now);
+  const { now, refreshNow } = useDecisionClock(card);
   const [open, setOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const state = decisionState(card, now);
+  const isCliAction = isCliActionConfirmationCard(card);
+  const cliActionView = getCliActionConfirmationView(card);
+  const cliActionPresentation = cliActionView
+    ? resolveCliActionPresentation(cliActionView)
+    : undefined;
   const roomCreation = card.kind === "room_creation";
   const write = card.connector_write;
   const computerApp = card.runtime_permission?.computer_app;
@@ -208,8 +283,19 @@ function ApprovalDecision({
   const canDecide =
     state === "pending" &&
     Boolean(currentActorId) &&
-    (currentActorId === card.decision_owner.id ||
-      (roomCreation && Boolean(roomMemberDecisionAllowed)));
+    (isCliAction
+      ? Boolean(cliActionView) && currentActorId === card.decision_owner.id
+      : currentActorId === card.decision_owner.id ||
+        (roomCreation && Boolean(roomMemberDecisionAllowed)));
+
+  const expiringMinutes = (() => {
+    if (state !== "pending" || !card.expires_at) return undefined;
+    const expiresAtMs = Date.parse(card.expires_at);
+    if (!Number.isFinite(expiresAtMs)) return undefined;
+    const remaining = expiresAtMs - now;
+    if (remaining <= 0 || remaining > EXPIRING_SOON_WINDOW_MS) return undefined;
+    return remaining <= 60_000 ? 0 : Math.ceil(remaining / 60_000);
+  })();
 
   async function decide(
     decision: "approve" | "deny",
@@ -219,16 +305,23 @@ function ApprovalDecision({
       remember?: boolean;
     },
   ) {
+    if (
+      card.expires_at !== undefined &&
+      Date.parse(card.expires_at) <= Date.now()
+    ) {
+      refreshNow();
+      return;
+    }
     setDecisionError(null);
     setSubmitting(true);
     try {
       await onDecision({
-        approvalScope: options?.approvalScope,
+        approvalScope: isCliAction ? undefined : options?.approvalScope,
         decision,
         expectedVersion: card.version,
         feedback: reason || undefined,
         messageId,
-        remember: options?.remember || undefined,
+        remember: isCliAction ? undefined : options?.remember || undefined,
         requestId: card.decision_id,
       });
     } catch (error) {
@@ -243,15 +336,17 @@ function ApprovalDecision({
   }
 
   const label = t(
-    card.kind === "runtime_permission"
-      ? cardsMessages.labelPermissionRequest
-      : roomCreation
-        ? cardsMessages.labelRoomCreation
-        : card.kind === "external_access_request"
-          ? cardsMessages.labelExternalAccessRequest
-          : cardsMessages.labelConfirmationRequest,
+    isCliAction
+      ? cliActionCardsMessages.labelHighRiskCliConfirmation
+      : card.kind === "runtime_permission"
+        ? cardsMessages.labelPermissionRequest
+        : roomCreation
+          ? cardsMessages.labelRoomCreation
+          : card.kind === "external_access_request"
+            ? cardsMessages.labelExternalAccessRequest
+            : cardsMessages.labelConfirmationRequest,
   );
-  const words = approvalWords(card);
+  const words = approvalWords(card, cliActionPresentation);
   // The title heads the box; the row then names what runs without repeating it.
   const summary = approvalSummary(card, actorDisplayNames, card.title, t);
   const done = doneLine(state, card, words, translation);
@@ -269,7 +364,22 @@ function ApprovalDecision({
         heading={email ? undefined : decisionCardHeading(card, t)}
         label={label}
       >
-        {email ? (
+        {isCliAction && cliActionView && cliActionPresentation ? (
+          <CliActionDecisionView
+            expiringMinutes={expiringMinutes}
+            presentation={cliActionPresentation}
+            requesterName={card.requester.display_name}
+            view={cliActionView}
+          />
+        ) : isCliAction ? (
+          <p
+            className="pb-1.5 text-xs text-app-danger"
+            data-testid="cli-action-unavailable"
+            role="alert"
+          >
+            {t(cliActionCardsMessages.frozenDetailsUnavailable)}
+          </p>
+        ) : email ? (
           <EmailDecisionView account={write?.account ?? ""} message={email} />
         ) : (
           <CardRow
@@ -294,7 +404,19 @@ function ApprovalDecision({
             {card.runtime_permission.rationale}
           </p>
         ) : null}
-        <CardRowDetails open={!email && open}>
+        {!isCliAction && expiringMinutes !== undefined ? (
+          <p
+            className="pb-1.5 text-xs text-app-warning"
+            data-testid="decision-expiry-hint"
+          >
+            {expiringMinutes <= 0
+              ? t(cliActionCardsMessages.expiresSoon)
+              : t(cliActionCardsMessages.expiresInMinutes, {
+                  minutes: expiringMinutes,
+                })}
+          </p>
+        ) : null}
+        <CardRowDetails open={!email && !isCliAction && open}>
           {state === "pending" ? null : screenshot}
           {card.connector_write ? (
             <ConnectorWriteDecisionView view={card.connector_write} />
@@ -321,74 +443,17 @@ function ApprovalDecision({
           <div className="pb-2">{screenshot}</div>
         ) : null}
         {canDecide ? (
-          <CardActions>
-            {email ? (
-              <div
-                aria-label={t(cardsMessages.approvalActions)}
-                className="flex gap-2"
-                role="group"
-              >
-                <Button
-                  data-voice-risk={words.approveRisk}
-                  disabled={submitting}
-                  onClick={() => void decide("approve")}
-                  size="large"
-                  tone="primary"
-                >
-                  {t(words.approve)}
-                </Button>
-                <Button
-                  data-voice-risk={words.denyRisk}
-                  disabled={submitting}
-                  onClick={() => void decide("deny")}
-                  size="large"
-                  tone="ghost"
-                >
-                  {t(words.deny)}
-                </Button>
-              </div>
-            ) : (
-              <DecisionActions
-                allowDenyReason={!computerApp}
-                approveLabel={t(words.approve)}
-                approveRisk={words.approveRisk}
-                denyLabel={t(words.deny)}
-                denyRisk={words.denyRisk}
-                disabled={submitting}
-                onApprove={() =>
-                  void decide(
-                    "approve",
-                    undefined,
-                    computerApp ? { approvalScope: "task" } : undefined,
-                  )
-                }
-                onApproveRemember={
-                  write?.can_remember
-                    ? () =>
-                        void decide("approve", undefined, { remember: true })
-                    : computerApp?.can_remember
-                      ? () =>
-                          void decide("approve", undefined, {
-                            approvalScope: "always",
-                          })
-                      : undefined
-                }
-                onDeny={(reason) => void decide("deny", reason)}
-                reasonRequired={roomCreation}
-                rememberLabel={
-                  write?.can_remember
-                    ? t(cardsMessages.alwaysAllowApp, {
-                        app: connectedAppDisplayName(write.app),
-                      })
-                    : computerApp?.can_remember
-                      ? t(cardsMessages.alwaysAllowApp, {
-                          app: computerApp.app_name || computerApp.bundle_id,
-                        })
-                      : undefined
-                }
-              />
-            )}
-          </CardActions>
+          <ApprovalDecisionActions
+            cliActionPresentation={cliActionPresentation}
+            computerApp={computerApp}
+            decide={decide}
+            email={Boolean(email)}
+            isCliAction={isCliAction}
+            roomCreation={roomCreation}
+            submitting={submitting}
+            words={words}
+            write={write}
+          />
         ) : done ? (
           <div className="flex min-w-0 items-center justify-between gap-2">
             <CardDone icon={done.icon} text={done.text} tone={done.tone} />
@@ -405,6 +470,134 @@ function ApprovalDecision({
         {decisionError ? <CardError>{decisionError}</CardError> : null}
       </CardBox>
     </>
+  );
+}
+
+function ApprovalDecisionActions({
+  cliActionPresentation,
+  computerApp,
+  decide,
+  email,
+  isCliAction,
+  roomCreation,
+  submitting,
+  words,
+  write,
+}: {
+  cliActionPresentation?: ReturnType<typeof resolveCliActionPresentation>;
+  computerApp:
+    | NonNullable<DecisionMessageCard["runtime_permission"]>["computer_app"]
+    | undefined;
+  decide: (
+    decision: "approve" | "deny",
+    reason?: string,
+    options?: {
+      approvalScope?: "once" | "task" | "always";
+      remember?: boolean;
+    },
+  ) => Promise<void>;
+  email: boolean;
+  isCliAction: boolean;
+  roomCreation: boolean;
+  submitting: boolean;
+  words: ApprovalWords;
+  write: DecisionMessageCard["connector_write"];
+}) {
+  const { t } = useTranslation();
+  return (
+    <CardActions>
+      {email ? (
+        <div
+          aria-label={t(cardsMessages.approvalActions)}
+          className="flex gap-2"
+          role="group"
+        >
+          <Button
+            data-voice-risk={words.approveRisk}
+            disabled={submitting}
+            onClick={() => void decide("approve")}
+            size="large"
+            tone="primary"
+          >
+            {t(words.approve)}
+          </Button>
+          <Button
+            data-voice-risk={words.denyRisk}
+            disabled={submitting}
+            onClick={() => void decide("deny")}
+            size="large"
+            tone="ghost"
+          >
+            {t(words.deny)}
+          </Button>
+        </div>
+      ) : (
+        <DecisionActions
+          allowDenyReason={!computerApp}
+          approveLabel={t(words.approve)}
+          approveRisk={words.approveRisk}
+          approveTone={
+            isCliAction
+              ? (cliActionPresentation?.approveTone ?? "danger")
+              : "primary"
+          }
+          denyLabel={t(words.deny)}
+          denyRisk={words.denyRisk}
+          disabled={submitting}
+          onApprove={() =>
+            void decide(
+              "approve",
+              undefined,
+              computerApp ? { approvalScope: "task" } : undefined,
+            )
+          }
+          onApproveRemember={
+            isCliAction
+              ? undefined
+              : write?.can_remember
+                ? () => void decide("approve", undefined, { remember: true })
+                : computerApp?.can_remember
+                  ? () =>
+                      void decide("approve", undefined, {
+                        approvalScope: "always",
+                      })
+                  : undefined
+          }
+          onDeny={(reason) => void decide("deny", reason)}
+          reasonRequired={roomCreation}
+          rememberLabel={
+            isCliAction
+              ? undefined
+              : write?.can_remember
+                ? t(cardsMessages.alwaysAllowApp, {
+                    app: connectedAppDisplayName(write.app),
+                  })
+                : computerApp?.can_remember
+                  ? t(cardsMessages.alwaysAllowApp, {
+                      app: computerApp.app_name || computerApp.bundle_id,
+                    })
+                  : undefined
+          }
+          requireSecondConfirm={
+            isCliAction
+              ? (cliActionPresentation?.requireSecondConfirm ?? true)
+              : false
+          }
+          secondConfirmCancelLabel={isCliAction ? t(words.deny) : undefined}
+          secondConfirmLabel={
+            isCliAction
+              ? t(cliActionCardsMessages.secondConfirmSubmit)
+              : undefined
+          }
+          secondConfirmPrompt={
+            isCliAction
+              ? t(cliActionCardsMessages.secondConfirmPrompt)
+              : undefined
+          }
+          secondConfirmRisk={isCliAction ? "never" : undefined}
+        />
+      )}
+    </CardActions>
   );
 }
 
@@ -446,7 +639,29 @@ interface ApprovalWords {
 }
 
 /** The buttons and outcomes in the words of what the approval does. */
-function approvalWords(card: DecisionMessageCard): ApprovalWords {
+function approvalWords(
+  card: DecisionMessageCard,
+  cliActionPresentation?: ReturnType<typeof resolveCliActionPresentation>,
+): ApprovalWords {
+  if (isCliActionConfirmationCard(card)) {
+    return {
+      approve:
+        cliActionPresentation?.approve ??
+        cliActionCardsMessages.unknownActionApprove,
+      approveRisk: "never",
+      approved:
+        cliActionPresentation?.approved ?? cliActionCardsMessages.executed,
+      deny:
+        cliActionPresentation?.deny ?? cliActionCardsMessages.unknownActionDeny,
+      denyRisk: "never",
+      denied:
+        cliActionPresentation?.denied ??
+        cliActionCardsMessages.unknownActionDenied,
+      running:
+        cliActionPresentation?.running ??
+        cliActionCardsMessages.unknownActionRunning,
+    };
+  }
   if (card.external_access_request)
     return {
       approve: cardsMessages.grantAccess,
@@ -739,7 +954,9 @@ function doneLine(
     case "expired":
       return {
         icon: Clock01Icon,
-        text: t(cardsMessages.expired),
+        text: isCliActionConfirmationCard(card)
+          ? t(cliActionCardsMessages.expiredNotExecuted)
+          : t(cardsMessages.expired),
         tone: "muted",
       };
     default:

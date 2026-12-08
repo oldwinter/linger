@@ -1,0 +1,530 @@
+import type { Translate } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
+
+import { cliActionCardsMessages as m } from "./cli-action-confirmation.messages";
+import type { DecisionMessageCard } from "./room-message-card-contract";
+
+export const CLI_ACTION_CONFIRMATION_KIND = "cli_action_confirmation" as const;
+
+export type CliActionRiskFlag = "security_downgrade" | "irreversible";
+
+export interface CliActionDiffItem {
+  readonly after?: string;
+  readonly before?: string;
+  readonly field: string;
+}
+
+/**
+ * Frozen Sponsor-facing payload produced by TeamHub W0-1
+ * (`apps/teamhub/internal/typedcard/decision_cli_action.go`), plus optional
+ * W1-A fields (`command_preview`, `risk_flags`). `can_remember` is always false.
+ */
+export interface CliActionConfirmationView {
+  readonly action_code: string;
+  readonly action_digest: string;
+  readonly agent_rationale?: string;
+  readonly can_remember: false;
+  readonly command_preview?: string;
+  readonly domain: string;
+  readonly frozen_diff?: readonly CliActionDiffItem[];
+  readonly risk_flags?: readonly CliActionRiskFlag[];
+  readonly risk_level: string;
+  readonly target_summary?: string;
+}
+
+export type CliActionDecisionCard = Omit<DecisionMessageCard, "kind"> & {
+  readonly cli_action_confirmation?: CliActionConfirmationView;
+  readonly kind: typeof CLI_ACTION_CONFIRMATION_KIND;
+};
+
+export interface CliActionCatalogEntry {
+  readonly approve: Message<string>;
+  readonly approved: Message<string>;
+  readonly defaultFlags: readonly CliActionRiskFlag[];
+  readonly denied: Message<string>;
+  readonly deny: Message<string>;
+  readonly impact: Message<string>;
+  readonly requireSecondConfirm: boolean;
+  readonly running: Message<string>;
+  readonly title: Message<string>;
+  readonly tone: "primary" | "danger";
+}
+
+/**
+ * Canonical 16-action Tier C client dictionary (1:1 aligned across W1-A,
+ * W0-3-Web, and W0-3-Mobile).
+ * Note: `privacy.intercept.allow` is permanently Hard DENY (never in Agent CLI)
+ * and is intentionally absent here.
+ */
+export const CLI_ACTION_CATALOG: Readonly<
+  Record<string, CliActionCatalogEntry>
+> = {
+  "privacy.mode.downgrade": {
+    approve: m.privacyModeDowngradeApprove,
+    approved: m.privacyModeDowngradeApproved,
+    defaultFlags: ["security_downgrade"],
+    denied: m.privacyModeDowngradeDenied,
+    deny: m.privacyModeDowngradeDeny,
+    impact: m.privacyModeDowngradeImpact,
+    requireSecondConfirm: true,
+    running: m.privacyModeDowngradeRunning,
+    title: m.privacyModeDowngradeTitle,
+    tone: "danger",
+  },
+  "privacy.routing.downgrade": {
+    approve: m.privacyRoutingDowngradeApprove,
+    approved: m.privacyRoutingDowngradeApproved,
+    defaultFlags: ["security_downgrade"],
+    denied: m.privacyRoutingDowngradeDenied,
+    deny: m.privacyRoutingDowngradeDeny,
+    impact: m.privacyRoutingDowngradeImpact,
+    requireSecondConfirm: true,
+    running: m.privacyRoutingDowngradeRunning,
+    title: m.privacyRoutingDowngradeTitle,
+    tone: "danger",
+  },
+  "privacy.glossary.remove_or_clear": {
+    approve: m.privacyGlossaryRemoveApprove,
+    approved: m.privacyGlossaryRemoveApproved,
+    defaultFlags: ["security_downgrade", "irreversible"],
+    denied: m.privacyGlossaryRemoveDenied,
+    deny: m.privacyGlossaryRemoveDeny,
+    impact: m.privacyGlossaryRemoveImpact,
+    requireSecondConfirm: true,
+    running: m.privacyGlossaryRemoveRunning,
+    title: m.privacyGlossaryRemoveTitle,
+    tone: "danger",
+  },
+  "privacy.vault.purge": {
+    approve: m.privacyVaultPurgeApprove,
+    approved: m.privacyVaultPurgeApproved,
+    defaultFlags: ["irreversible"],
+    denied: m.privacyVaultPurgeDenied,
+    deny: m.privacyVaultPurgeDeny,
+    impact: m.privacyVaultPurgeImpact,
+    requireSecondConfirm: true,
+    running: m.privacyVaultPurgeRunning,
+    title: m.privacyVaultPurgeTitle,
+    tone: "danger",
+  },
+  "models.download": {
+    approve: m.modelsDownloadApprove,
+    approved: m.modelsDownloadApproved,
+    defaultFlags: [],
+    denied: m.modelsDownloadDenied,
+    deny: m.modelsDownloadDeny,
+    impact: m.modelsDownloadImpact,
+    requireSecondConfirm: false,
+    running: m.modelsDownloadRunning,
+    title: m.modelsDownloadTitle,
+    tone: "primary",
+  },
+  "models.remove": {
+    approve: m.modelsRemoveApprove,
+    approved: m.modelsRemoveApproved,
+    defaultFlags: ["irreversible"],
+    denied: m.modelsRemoveDenied,
+    deny: m.modelsRemoveDeny,
+    impact: m.modelsRemoveImpact,
+    requireSecondConfirm: true,
+    running: m.modelsRemoveRunning,
+    title: m.modelsRemoveTitle,
+    tone: "danger",
+  },
+  "models.load.force_memory": {
+    approve: m.modelsForceMemoryApprove,
+    approved: m.modelsForceMemoryApproved,
+    defaultFlags: [],
+    denied: m.modelsForceMemoryDenied,
+    deny: m.modelsForceMemoryDeny,
+    impact: m.modelsForceMemoryImpact,
+    requireSecondConfirm: true,
+    running: m.modelsForceMemoryRunning,
+    title: m.modelsForceMemoryTitle,
+    tone: "danger",
+  },
+  "models.magpie.takeover": {
+    approve: m.modelsMagpieTakeoverApprove,
+    approved: m.modelsMagpieTakeoverApproved,
+    defaultFlags: [],
+    denied: m.modelsMagpieTakeoverDenied,
+    deny: m.modelsMagpieTakeoverDeny,
+    impact: m.modelsMagpieTakeoverImpact,
+    requireSecondConfirm: true,
+    running: m.modelsMagpieTakeoverRunning,
+    title: m.modelsMagpieTakeoverTitle,
+    tone: "danger",
+  },
+  "models.magpie.restore": {
+    approve: m.modelsMagpieRestoreApprove,
+    approved: m.modelsMagpieRestoreApproved,
+    defaultFlags: [],
+    denied: m.modelsMagpieRestoreDenied,
+    deny: m.modelsMagpieRestoreDeny,
+    impact: m.modelsMagpieRestoreImpact,
+    requireSecondConfirm: false,
+    running: m.modelsMagpieRestoreRunning,
+    title: m.modelsMagpieRestoreTitle,
+    tone: "primary",
+  },
+  "ambient.recall.enable": {
+    approve: m.ambientRecallEnableApprove,
+    approved: m.ambientRecallEnableApproved,
+    defaultFlags: ["security_downgrade"],
+    denied: m.ambientRecallEnableDenied,
+    deny: m.ambientRecallEnableDeny,
+    impact: m.ambientRecallEnableImpact,
+    requireSecondConfirm: true,
+    running: m.ambientRecallEnableRunning,
+    title: m.ambientRecallEnableTitle,
+    tone: "danger",
+  },
+  "ambient.recall.delete_recent": {
+    approve: m.ambientRecallDeleteApprove,
+    approved: m.ambientRecallDeleteApproved,
+    defaultFlags: ["irreversible"],
+    denied: m.ambientRecallDeleteDenied,
+    deny: m.ambientRecallDeleteDeny,
+    impact: m.ambientRecallDeleteImpact,
+    requireSecondConfirm: true,
+    running: m.ambientRecallDeleteRunning,
+    title: m.ambientRecallDeleteTitle,
+    tone: "danger",
+  },
+  "widgets.desktop_pin": {
+    approve: m.widgetsDesktopPinApprove,
+    approved: m.widgetsDesktopPinApproved,
+    defaultFlags: ["security_downgrade"],
+    denied: m.widgetsDesktopPinDenied,
+    deny: m.widgetsDesktopPinDeny,
+    impact: m.widgetsDesktopPinImpact,
+    requireSecondConfirm: true,
+    running: m.widgetsDesktopPinRunning,
+    title: m.widgetsDesktopPinTitle,
+    tone: "danger",
+  },
+  "room.archive": {
+    approve: m.roomArchiveApprove,
+    approved: m.roomArchiveApproved,
+    defaultFlags: [],
+    denied: m.roomArchiveDenied,
+    deny: m.roomArchiveDeny,
+    impact: m.roomArchiveImpact,
+    requireSecondConfirm: false,
+    running: m.roomArchiveRunning,
+    title: m.roomArchiveTitle,
+    tone: "primary",
+  },
+  "prefs.security.change": {
+    approve: m.prefsSecurityChangeApprove,
+    approved: m.prefsSecurityChangeApproved,
+    defaultFlags: ["security_downgrade"],
+    denied: m.prefsSecurityChangeDenied,
+    deny: m.prefsSecurityChangeDeny,
+    impact: m.prefsSecurityChangeImpact,
+    requireSecondConfirm: true,
+    running: m.prefsSecurityChangeRunning,
+    title: m.prefsSecurityChangeTitle,
+    tone: "danger",
+  },
+  "models.kit.apply": {
+    approve: m.modelsKitApplyApprove,
+    approved: m.modelsKitApplyApproved,
+    defaultFlags: [],
+    denied: m.modelsKitApplyDenied,
+    deny: m.modelsKitApplyDeny,
+    impact: m.modelsKitApplyImpact,
+    requireSecondConfirm: false,
+    running: m.modelsKitApplyRunning,
+    title: m.modelsKitApplyTitle,
+    tone: "primary",
+  },
+  "models.source.switch": {
+    approve: m.modelsSourceSwitchApprove,
+    approved: m.modelsSourceSwitchApproved,
+    defaultFlags: ["security_downgrade"],
+    denied: m.modelsSourceSwitchDenied,
+    deny: m.modelsSourceSwitchDeny,
+    impact: m.modelsSourceSwitchImpact,
+    requireSecondConfirm: true,
+    running: m.modelsSourceSwitchRunning,
+    title: m.modelsSourceSwitchTitle,
+    tone: "danger",
+  },
+};
+
+const ACTION_CODE_ALIASES: Readonly<Record<string, string>> = {
+  "privacy.vault.clear": "privacy.vault.purge",
+};
+
+const DIFF_FIELD_MESSAGES: Readonly<Record<string, Message<string>>> = {
+  airlock_mode: m.diffFieldMode,
+  capture_enabled: m.diffFieldScreenRecall,
+  computer: m.diffFieldComputer,
+  computer_name: m.diffFieldComputer,
+  desktop_pinned: m.diffFieldDesktopPin,
+  disk_size: m.diffFieldSize,
+  entry_count: m.diffFieldVaultEntries,
+  glossary_terms: m.diffFieldGlossaryTerms,
+  host: m.diffFieldComputer,
+  memory_guard: m.diffFieldMemoryGuard,
+  mode: m.diffFieldMode,
+  model: m.diffFieldModel,
+  model_id: m.diffFieldModel,
+  policy_mode: m.diffFieldMode,
+  port: m.diffFieldPort,
+  preference: m.diffFieldSetting,
+  provider: m.diffFieldRuntime,
+  room: m.diffFieldRoom,
+  room_name: m.diffFieldRoom,
+  route_tier: m.diffFieldRouteTier,
+  routing_tier: m.diffFieldRouteTier,
+  runtime: m.diffFieldRuntime,
+  screen_recall: m.diffFieldScreenRecall,
+  setting: m.diffFieldSetting,
+  size: m.diffFieldSize,
+  size_bytes: m.diffFieldSize,
+  status: m.diffFieldStatus,
+  target: m.diffFieldRuntime,
+  target_port: m.diffFieldPort,
+  task_kind: m.diffFieldTaskKind,
+  term_count: m.diffFieldGlossaryTerms,
+  terms: m.diffFieldGlossaryTerms,
+  tier: m.diffFieldRouteTier,
+  time_window: m.diffFieldWindow,
+  vault_entries: m.diffFieldVaultEntries,
+  widget: m.diffFieldWidget,
+  widget_title: m.diffFieldWidget,
+  window: m.diffFieldWindow,
+};
+
+const MAX_AGENT_RATIONALE_RUNES = 240;
+
+export function isCliActionConfirmationCard(
+  card: DecisionMessageCard,
+): boolean {
+  return (card as { kind?: unknown }).kind === CLI_ACTION_CONFIRMATION_KIND;
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parseFrozenDiff(
+  raw: unknown,
+): readonly CliActionDiffItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items: CliActionDiffItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    const field = asNonEmptyString(record.field);
+    if (!field) continue;
+    const before =
+      typeof record.before === "string" ? record.before : undefined;
+    const after = typeof record.after === "string" ? record.after : undefined;
+    items.push({
+      field,
+      ...(before !== undefined && before !== "" ? { before } : {}),
+      ...(after !== undefined && after !== "" ? { after } : {}),
+    });
+  }
+  return items.length > 0 ? items : undefined;
+}
+
+function parseRiskFlags(
+  raw: unknown,
+): readonly CliActionRiskFlag[] | undefined {
+  const seen = new Set<CliActionRiskFlag>();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item === "security_downgrade" || item === "irreversible") {
+        seen.add(item);
+      }
+    }
+    return seen.size > 0 ? [...seen] : undefined;
+  }
+  // Defensive compatibility for boolean-object encoding while string arrays
+  // (`("security_downgrade" | "irreversible")[]`) remain the canonical wire contract.
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    if (obj.security_downgrade === true) seen.add("security_downgrade");
+    if (obj.irreversible === true) seen.add("irreversible");
+    return seen.size > 0 ? [...seen] : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Safely narrows the server-frozen `cli_action_confirmation` payload off a
+ * DecisionMessageCard regardless of whether OpenAPI codegen has merged W1-A's
+ * additive fields yet. Always forces `can_remember: false`.
+ */
+export function getCliActionConfirmationView(
+  card: DecisionMessageCard,
+): CliActionConfirmationView | undefined {
+  if (!isCliActionConfirmationCard(card)) return undefined;
+  const raw = (card as { cli_action_confirmation?: unknown })
+    .cli_action_confirmation;
+  if (!raw || typeof raw !== "object") return undefined;
+  const record = raw as Record<string, unknown>;
+  const actionCode = asNonEmptyString(record.action_code);
+  const domain = asNonEmptyString(record.domain);
+  const actionDigest = asNonEmptyString(record.action_digest);
+  const riskLevel = asNonEmptyString(record.risk_level) ?? "high";
+  if (!actionCode || !domain || !actionDigest) return undefined;
+
+  const frozenDiff = parseFrozenDiff(record.frozen_diff);
+  const riskFlags = parseRiskFlags(record.risk_flags);
+  const agentRationale = asNonEmptyString(record.agent_rationale);
+  const targetSummary = asNonEmptyString(record.target_summary);
+  const commandPreview = asNonEmptyString(record.command_preview);
+
+  return {
+    action_code: actionCode,
+    action_digest: actionDigest,
+    ...(agentRationale !== undefined
+      ? { agent_rationale: agentRationale }
+      : {}),
+    // Tier C CLI confirmations must never allow "always allow" memory.
+    can_remember: false,
+    ...(commandPreview !== undefined
+      ? { command_preview: commandPreview }
+      : {}),
+    domain,
+    ...(frozenDiff ? { frozen_diff: frozenDiff } : {}),
+    ...(riskFlags ? { risk_flags: riskFlags } : {}),
+    risk_level: riskLevel,
+    ...(targetSummary !== undefined ? { target_summary: targetSummary } : {}),
+  };
+}
+
+export function lookupCliActionCatalog(
+  actionCode: string,
+): CliActionCatalogEntry | undefined {
+  const key = ACTION_CODE_ALIASES[actionCode] ?? actionCode;
+  return Object.hasOwn(CLI_ACTION_CATALOG, key)
+    ? CLI_ACTION_CATALOG[key]
+    : undefined;
+}
+
+export interface CliActionPresentation {
+  readonly approve: Message<string>;
+  readonly approved: Message<string>;
+  readonly approveTone: "primary" | "danger";
+  readonly badges: readonly {
+    readonly id: "security_downgrade" | "irreversible" | "system_change";
+    readonly label: Message<string>;
+    readonly tone: "danger" | "warning";
+  }[];
+  readonly denied: Message<string>;
+  readonly deny: Message<string>;
+  readonly impact: Message<string>;
+  readonly requireSecondConfirm: boolean;
+  readonly running: Message<string>;
+  readonly title: Message<string>;
+}
+
+/**
+ * Computes authoritative client-side presentation, risk badges, button tone,
+ * and 2-step arming strictly from `action_code`, `risk_level`, and `risk_flags`.
+ */
+export function resolveCliActionPresentation(
+  view: CliActionConfirmationView,
+): CliActionPresentation {
+  const entry = lookupCliActionCatalog(view.action_code);
+  const flags = new Set<CliActionRiskFlag>(entry?.defaultFlags ?? []);
+  for (const flag of view.risk_flags ?? []) {
+    flags.add(flag);
+  }
+  const normalizedLevel = view.risk_level.toLowerCase();
+  const serverHighRisk =
+    normalizedLevel === "high" || normalizedLevel === "critical";
+  const hasDangerFlag =
+    flags.has("security_downgrade") || flags.has("irreversible");
+  const isDanger =
+    hasDangerFlag || entry?.tone === "danger" || (!entry && serverHighRisk);
+  const requireSecondConfirm =
+    hasDangerFlag ||
+    Boolean(entry?.requireSecondConfirm) ||
+    (!entry && serverHighRisk);
+
+  const badges: {
+    readonly id: "security_downgrade" | "irreversible" | "system_change";
+    readonly label: Message<string>;
+    readonly tone: "danger" | "warning";
+  }[] = [];
+  if (flags.has("security_downgrade")) {
+    badges.push({
+      id: "security_downgrade",
+      label: m.badgeLowersProtection,
+      tone: "danger",
+    });
+  }
+  if (flags.has("irreversible")) {
+    badges.push({
+      id: "irreversible",
+      label: m.badgeCannotBeUndone,
+      tone: "danger",
+    });
+  }
+  if (badges.length === 0) {
+    badges.push({
+      id: "system_change",
+      label: m.badgeSystemChange,
+      tone: isDanger ? "danger" : "warning",
+    });
+  }
+
+  return {
+    approve: entry?.approve ?? m.unknownActionApprove,
+    approved: entry?.approved ?? m.executed,
+    approveTone: isDanger ? "danger" : "primary",
+    badges: badges.slice(0, 2),
+    denied: entry?.denied ?? m.unknownActionDenied,
+    deny: entry?.deny ?? m.unknownActionDeny,
+    impact: entry?.impact ?? m.unknownActionImpact,
+    requireSecondConfirm,
+    running: entry?.running ?? m.unknownActionRunning,
+    title: entry?.title ?? m.unknownActionTitle,
+  };
+}
+
+export function cliActionAuthoritativeHeading(
+  view: CliActionConfirmationView,
+  t: Translate,
+): string {
+  const entry = lookupCliActionCatalog(view.action_code);
+  return entry ? t(entry.title) : t(m.unknownActionTitle);
+}
+
+export function localizeCliDiffField(field: string, t: Translate): string {
+  const normalized = field.trim().toLowerCase();
+  const message = Object.hasOwn(DIFF_FIELD_MESSAGES, normalized)
+    ? DIFF_FIELD_MESSAGES[normalized]
+    : undefined;
+  return message ? t(message) : field;
+}
+
+const BIDI_CONTROL_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;
+
+export function stripUnsafeDisplayChars(raw: string): string {
+  return raw
+    .replace(/\r\n?/gu, "\n")
+    .replace(/\p{Cc}/gu, (ch) => (ch === "\n" || ch === "\t" ? ch : ""))
+    .replace(BIDI_CONTROL_RE, "");
+}
+
+/**
+ * Plain-text truncation capped at 240 Unicode code points (matching server
+ * `maxCliActionRationaleRunes`), stripping ASCII control and Unicode Bidi
+ * characters so untrusted text cannot visually spoof surrounding UI.
+ */
+export function sanitizeAgentRationaleText(raw: string): string {
+  const cleaned = stripUnsafeDisplayChars(raw).trim();
+  const chars = [...cleaned];
+  if (chars.length <= MAX_AGENT_RATIONALE_RUNES) return cleaned;
+  return `${chars.slice(0, MAX_AGENT_RATIONALE_RUNES).join("")}\u2026`;
+}

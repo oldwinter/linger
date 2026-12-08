@@ -2,6 +2,12 @@ import { webSearchBackendName } from "@/features/web-search/web-search-backends"
 import type { Translate } from "@/i18n/language";
 
 import { cardPromptsMessages as m } from "./card-prompts.messages";
+import {
+  cliActionAuthoritativeHeading,
+  getCliActionConfirmationView,
+  isCliActionConfirmationCard,
+} from "./cli-action-confirmation";
+import { cliActionCardsMessages } from "./cli-action-confirmation.messages";
 import { connectedAppDisplayName } from "./connected-app-names";
 import type { DecisionMessageCard } from "./room-message-card-contract";
 
@@ -16,6 +22,12 @@ export function decisionCardHeading(
   t: Translate,
   names: { readonly app?: string } = {},
 ): string {
+  if (isCliActionConfirmationCard(card)) {
+    const cliView = getCliActionConfirmationView(card);
+    return cliView
+      ? cliActionAuthoritativeHeading(cliView, t)
+      : t(cliActionCardsMessages.unknownActionTitle);
+  }
   switch (card.kind) {
     case "profile_setup_apps":
       return t(m.profileSetupApps);
