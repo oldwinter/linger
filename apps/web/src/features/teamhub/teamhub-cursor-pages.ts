@@ -39,12 +39,25 @@ export async function collectTeamHubCursorPages<Page extends CursorPage>(
     });
     loadedPageCount += 1;
 
-    if (items.length + current.items.length > maximumItemCount) {
+    if (!current || typeof current !== "object") {
+      throw new TeamHubError({
+        code: "INVALID_PAGINATION",
+        message: translate(m.invalidCursor),
+        status: 502,
+      });
+    }
+
+    const pageItems = Array.isArray(current.items) ? current.items : [];
+    if (items.length + pageItems.length > maximumItemCount) {
       throwPaginationLimitExceeded();
     }
-    items.push(...current.items);
+    items.push(...pageItems);
 
-    if (!current.page.has_more) {
+    const pageMeta =
+      current.page && typeof current.page === "object"
+        ? current.page
+        : undefined;
+    if (!pageMeta?.has_more) {
       return {
         ...current,
         items: items,
@@ -52,7 +65,7 @@ export async function collectTeamHubCursorPages<Page extends CursorPage>(
       };
     }
 
-    const nextCursor = current.page.next_cursor;
+    const nextCursor = pageMeta.next_cursor;
     if (!nextCursor || seenCursors.has(nextCursor)) {
       throw new TeamHubError({
         code: "INVALID_PAGINATION",

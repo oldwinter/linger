@@ -35,6 +35,10 @@ export interface DesktopUpdateSheetProps {
   readonly onClose: () => void;
   readonly onDismissRollback: () => void;
   readonly onInstall: () => void;
+  readonly onInstallNow?: () => void;
+  readonly onCancelWait?: () => void;
+  readonly onCancelDownload?: () => void;
+  readonly onOpenDownloadPage?: () => void;
   readonly onCheck: () => void;
 }
 
@@ -69,15 +73,56 @@ function formatHighlightLead(title: string, isZh: boolean): string {
   return isZh ? `${trimmed}：` : `${trimmed}: `;
 }
 
-function hasNotesContent(
+interface NormalizedNotesBlock {
+  readonly headline: string;
+  readonly highlights: ReadonlyArray<{
+    readonly title: string;
+    readonly summary: string;
+  }>;
+  readonly fixes: readonly string[];
+}
+
+function normalizeNotesBlock(
   block: DesktopChangelogLocaleBlock | undefined,
-): block is DesktopChangelogLocaleBlock {
-  if (!block) return false;
-  return Boolean(
-    block.headline.trim() ||
-    block.highlights.length > 0 ||
-    block.fixes.length > 0,
-  );
+): NormalizedNotesBlock | undefined {
+  if (!block || typeof block !== "object") return undefined;
+  const raw = block as {
+    readonly headline?: unknown;
+    readonly highlights?: unknown;
+    readonly fixes?: unknown;
+  };
+  const headline = typeof raw.headline === "string" ? raw.headline.trim() : "";
+  const highlights: Array<{
+    readonly title: string;
+    readonly summary: string;
+  }> = [];
+  if (Array.isArray(raw.highlights)) {
+    for (const entry of raw.highlights) {
+      if (!entry || typeof entry !== "object") continue;
+      const item = entry as {
+        readonly title?: unknown;
+        readonly summary?: unknown;
+      };
+      const title = typeof item.title === "string" ? item.title.trim() : "";
+      const summary =
+        typeof item.summary === "string" ? item.summary.trim() : "";
+      if (title || summary) {
+        highlights.push({ title, summary });
+      }
+    }
+  }
+  const fixes: string[] = [];
+  if (Array.isArray(raw.fixes)) {
+    for (const fix of raw.fixes) {
+      if (typeof fix === "string" && fix.trim()) {
+        fixes.push(fix.trim());
+      }
+    }
+  }
+  if (!headline && highlights.length === 0 && fixes.length === 0) {
+    return undefined;
+  }
+  return { headline, highlights, fixes };
 }
 
 export function resolveSheetKind(
@@ -105,10 +150,17 @@ export function resolveSheetKind(
 export function progressPercent(
   progress: DesktopUpdateProgress | undefined,
 ): number | null {
-  if (!progress || progress.bytesTotal <= 0) return null;
-  const raw = Math.round(
-    (progress.bytesDownloaded / progress.bytesTotal) * 100,
-  );
+  if (!progress) return null;
+  const { bytesDownloaded, bytesTotal } = progress;
+  if (
+    !Number.isFinite(bytesDownloaded) ||
+    !Number.isFinite(bytesTotal) ||
+    bytesTotal <= 0
+  ) {
+    return null;
+  }
+  const raw = Math.round((bytesDownloaded / bytesTotal) * 100);
+  if (!Number.isFinite(raw)) return null;
   return Math.max(0, Math.min(100, raw));
 }
 
@@ -127,6 +179,10 @@ export function DesktopUpdateSheet({
   onClose,
   onDismissRollback,
   onInstall,
+  onInstallNow,
+  onCancelWait,
+  onCancelDownload,
+  onOpenDownloadPage,
   onCheck,
 }: DesktopUpdateSheetProps) {
   const { language, t } = useTranslation();
@@ -211,43 +267,47 @@ export function DesktopUpdateSheet({
 
   const dlProgress = state?.kind === "downloading" ? state.progress : undefined;
   const pct = progressPercent(dlProgress);
+  const safeDownloadedBytes =
+    dlProgress && Number.isFinite(dlProgress.bytesDownloaded)
+      ? dlProgress.bytesDownloaded
+      : 0;
   const dlMetaText =
     pct !== null && dlProgress
       ? t(m.downloadingProgress, {
           percent: pct,
           ...formatBytePair(dlProgress.bytesDownloaded, dlProgress.bytesTotal),
         })
-      : dlProgress && dlProgress.bytesDownloaded > 0
-        ? dlProgress.bytesDownloaded >= MB
-          ? `${(dlProgress.bytesDownloaded / MB).toFixed(1)} MB`
-          : `${Math.max(1, Math.round(dlProgress.bytesDownloaded / KB))} KB`
+      : safeDownloadedBytes > 0
+        ? safeDownloadedBytes >= MB
+          ? `${(safeDownloadedBytes / MB).toFixed(1)} MB`
+          : `${Math.max(1, Math.round(safeDownloadedBytes / KB))} KB`
         : t(m.downloadingPreparing);
 
-  const preferredBlock = changelogEntry
-    ? isZh
-      ? changelogEntry.zh
-      : changelogEntry.en
-    : undefined;
-  const fallbackBlock = changelogEntry
-    ? isZh
-      ? changelogEntry.en
-      : changelogEntry.zh
-    : undefined;
-  const notesBlock = hasNotesContent(preferredBlock)
-    ? preferredBlock
-    : hasNotesContent(fallbackBlock)
-      ? fallbackBlock
-      : undefined;
+  const preferredBlock = normalizeNotesBlock(
+    changelogEntry ? (isZh ? changelogEntry.zh : changelogEntry.en) : undefined,
+  );
+  const fallbackBlock = normalizeNotesBlock(
+    changelogEntry ? (isZh ? changelogEntry.en : changelogEntry.zh) : undefined,
+  );
+  const notesBlock = preferredBlock ?? fallbackBlock;
   const hasBullets = Boolean(
     notesBlock &&
     (notesBlock.highlights.length > 0 || notesBlock.fixes.length > 0),
   );
   const leadText = notesBlock
-    ? notesBlock.headline.trim() || (hasBullets ? t(m.notesLeadDefault) : "")
+    ? notesBlock.headline || (hasBullets ? t(m.notesLeadDefault) : "")
     : "";
 
   const displayTitle = t(m.titleVersion, { version: targetVersion });
   const isErrorState = kind === "rollback" || kind === "failed";
+  const isServiceUpdate =
+    state !== undefined &&
+    "scope" in state &&
+    (state.scope === "web" || state.scope === "backend");
+  const failedError =
+    state?.kind === "failed" && typeof state.error === "string"
+      ? state.error
+      : "";
 
   return (
     <ModalDialog
@@ -337,7 +397,7 @@ export function DesktopUpdateSheet({
                   <ul className="linger-upd-notes-list">
                     {notesBlock.highlights.map((item, idx) => (
                       <li key={`h-${idx}-${item.title}`}>
-                        {item.title.trim() ? (
+                        {item.title ? (
                           <strong>
                             {formatHighlightLead(item.title, isZh)}
                           </strong>
@@ -374,10 +434,10 @@ export function DesktopUpdateSheet({
           <div
             className="linger-upd-err-footnote"
             role="alert"
-            title={state.error}
+            title={failedError || undefined}
           >
             <span aria-hidden="true" className="linger-upd-err-dot" />
-            <span>{t(m.failedBanner, { error: state.error })}</span>
+            <span>{t(m.failedBanner, { error: failedError })}</span>
           </div>
         ) : null}
 
@@ -387,15 +447,26 @@ export function DesktopUpdateSheet({
           </span>
           <div className="linger-upd-actions">
             {kind === "downloading" ? (
-              <button
-                className="linger-upd-btn linger-upd-btn-white"
-                data-autofocus-target
-                data-voice-close
-                onClick={onClose}
-                type="button"
-              >
-                {t(m.hide)}
-              </button>
+              <>
+                {!isServiceUpdate && onCancelDownload ? (
+                  <button
+                    className="linger-upd-btn linger-upd-btn-white"
+                    onClick={onCancelDownload}
+                    type="button"
+                  >
+                    {t(m.cancelDownload)}
+                  </button>
+                ) : null}
+                <button
+                  className="linger-upd-btn linger-upd-btn-white"
+                  data-autofocus-target
+                  data-voice-close
+                  onClick={onClose}
+                  type="button"
+                >
+                  {t(m.hide)}
+                </button>
+              </>
             ) : kind === "installing" ? (
               <button
                 className="linger-upd-btn linger-upd-btn-primary"
@@ -406,22 +477,45 @@ export function DesktopUpdateSheet({
               </button>
             ) : kind === "waiting" ? (
               <>
-                <button
-                  className="linger-upd-btn linger-upd-btn-white"
-                  data-autofocus-target
-                  data-voice-close
-                  onClick={onClose}
-                  type="button"
-                >
-                  {t(m.notNow)}
-                </button>
-                <button
-                  className="linger-upd-btn linger-upd-btn-primary"
-                  disabled
-                  type="button"
-                >
-                  {t(m.waitingCta)}
-                </button>
+                {onCancelWait ? (
+                  <button
+                    className="linger-upd-btn linger-upd-btn-white"
+                    data-autofocus-target={onInstallNow ? undefined : true}
+                    onClick={onCancelWait}
+                    type="button"
+                  >
+                    {t(m.cancelWaiting)}
+                  </button>
+                ) : (
+                  <button
+                    className="linger-upd-btn linger-upd-btn-white"
+                    data-autofocus-target={onInstallNow ? undefined : true}
+                    data-voice-close
+                    onClick={onClose}
+                    type="button"
+                  >
+                    {t(m.notNow)}
+                  </button>
+                )}
+                {onInstallNow ? (
+                  <button
+                    className="linger-upd-btn linger-upd-btn-primary"
+                    data-autofocus-target
+                    data-voice-risk="confirm"
+                    onClick={onInstallNow}
+                    type="button"
+                  >
+                    {t(m.stopTasksAndUpdateNow)}
+                  </button>
+                ) : (
+                  <button
+                    className="linger-upd-btn linger-upd-btn-primary"
+                    disabled
+                    type="button"
+                  >
+                    {t(m.waitingCta)}
+                  </button>
+                )}
               </>
             ) : kind === "rollback" ? (
               <>
@@ -458,6 +552,15 @@ export function DesktopUpdateSheet({
                 >
                   {t(m.notNow)}
                 </button>
+                {onOpenDownloadPage ? (
+                  <button
+                    className="linger-upd-btn linger-upd-btn-white"
+                    onClick={onOpenDownloadPage}
+                    type="button"
+                  >
+                    {t(m.downloadInBrowser)}
+                  </button>
+                ) : null}
                 <button
                   className="linger-upd-btn linger-upd-btn-primary"
                   data-autofocus-target

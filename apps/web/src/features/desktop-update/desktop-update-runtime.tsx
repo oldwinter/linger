@@ -15,6 +15,7 @@ import type {
   DesktopChangelogEntry,
   DesktopChangelogFeed,
   DesktopShellUpdateHost,
+  DesktopUpdateProgress,
   DesktopUpdateState,
   DesktopVersionInfo,
 } from "@/features/auth/desktop-update";
@@ -38,19 +39,46 @@ function readDesktopHost(): DesktopShellUpdateHost | undefined {
     : (window as { lingerDesktop?: DesktopShellUpdateHost }).lingerDesktop;
 }
 
-function normalizeVersion(version: string): string {
-  return version.trim().replace(/^v/i, "");
+function normalizeVersion(version: unknown): string {
+  return typeof version === "string" ? version.trim().replace(/^v/i, "") : "";
+}
+
+function computeProgressPercent(
+  progress: DesktopUpdateProgress | undefined,
+): number | null {
+  if (!progress) return null;
+  const { bytesDownloaded, bytesTotal } = progress;
+  if (
+    !Number.isFinite(bytesDownloaded) ||
+    !Number.isFinite(bytesTotal) ||
+    bytesTotal <= 0
+  ) {
+    return null;
+  }
+  const raw = Math.round((bytesDownloaded / bytesTotal) * 100);
+  if (!Number.isFinite(raw)) return null;
+  return Math.max(0, Math.min(100, raw));
 }
 
 function findReleaseEntry(
   feed: DesktopChangelogFeed | null | undefined,
-  version: string,
+  version: unknown,
 ): DesktopChangelogEntry | null {
-  if (!feed?.releases?.length || !version) return null;
   const target = normalizeVersion(version);
+  if (
+    !feed ||
+    !Array.isArray(feed.releases) ||
+    !feed.releases.length ||
+    !target
+  )
+    return null;
   return (
-    feed.releases.find((entry) => normalizeVersion(entry.version) === target) ??
-    null
+    feed.releases.find(
+      (entry) =>
+        entry !== null &&
+        typeof entry === "object" &&
+        normalizeVersion(entry.version) === target,
+    ) ?? null
   );
 }
 
@@ -94,11 +122,12 @@ export function DesktopUpdateRuntime() {
     void api
       .getState()
       .then((next) => {
-        if (active) setState(next);
+        if (active && next && typeof next === "object") setState(next);
       })
       .catch(() => undefined);
     refreshInfo();
     const off = api.onState((next) => {
+      if (!active || !next || typeof next !== "object") return;
       setState(next);
       if (next.kind === "idle" || next.kind === "failed") {
         refreshInfo();
@@ -115,7 +144,12 @@ export function DesktopUpdateRuntime() {
     return registerDesktopUpdatePanelOpener(openPanel);
   }, [api, openPanel]);
 
-  const currentVersion = info?.appVersion ?? host?.version ?? "";
+  const currentVersion =
+    typeof info?.appVersion === "string"
+      ? info.appVersion
+      : typeof host?.version === "string"
+        ? host.version
+        : "";
   const rollbackNotice = info?.rollbackNotice;
 
   const orbKind = useMemo(() => {
@@ -142,11 +176,18 @@ export function DesktopUpdateRuntime() {
         state.kind === "ready" ||
         state.kind === "waiting" ||
         state.kind === "installing" ||
-        state.kind === "available")
+        state.kind === "available") &&
+      typeof state.version === "string" &&
+      state.version.trim()
     ) {
       return state.version;
     }
-    if (rollbackNotice?.fromVersion) return rollbackNotice.fromVersion;
+    if (
+      typeof rollbackNotice?.fromVersion === "string" &&
+      rollbackNotice.fromVersion.trim()
+    ) {
+      return rollbackNotice.fromVersion;
+    }
     return currentVersion;
   }, [currentVersion, rollbackNotice, state]);
 
@@ -194,6 +235,42 @@ export function DesktopUpdateRuntime() {
   const handleInstall = useCallback(() => {
     void api?.install().catch(() => undefined);
   }, [api]);
+  const handleInstallNow = useMemo(
+    () =>
+      typeof api?.installNow === "function"
+        ? () => {
+            void api.installNow?.().catch(() => undefined);
+          }
+        : undefined,
+    [api],
+  );
+  const handleCancelWait = useMemo(
+    () =>
+      typeof api?.cancelWait === "function"
+        ? () => {
+            void api.cancelWait?.().catch(() => undefined);
+          }
+        : undefined,
+    [api],
+  );
+  const handleCancelDownload = useMemo(
+    () =>
+      typeof api?.cancelDownload === "function"
+        ? () => {
+            void api.cancelDownload?.().catch(() => undefined);
+          }
+        : undefined,
+    [api],
+  );
+  const handleOpenDownloadPage = useMemo(
+    () =>
+      typeof api?.openDownloadPage === "function"
+        ? () => {
+            void api.openDownloadPage?.().catch(() => undefined);
+          }
+        : undefined,
+    [api],
+  );
   const handleCheck = useCallback(() => {
     void api?.check().catch(() => undefined);
   }, [api]);
@@ -210,18 +287,7 @@ export function DesktopUpdateRuntime() {
   if (!api || (!orbKind && !open)) return null;
 
   const dlProgress = state?.kind === "downloading" ? state.progress : undefined;
-  const pct =
-    dlProgress && dlProgress.bytesTotal > 0
-      ? Math.max(
-          0,
-          Math.min(
-            100,
-            Math.round(
-              (dlProgress.bytesDownloaded / dlProgress.bytesTotal) * 100,
-            ),
-          ),
-        )
-      : null;
+  const pct = computeProgressPercent(dlProgress);
 
   const isDownloading = orbKind === "downloading";
   const isInstalling = orbKind === "installing";
@@ -323,10 +389,14 @@ export function DesktopUpdateRuntime() {
             changelogEntry={changelogEntry}
             changelogLoading={changelogLoading}
             currentVersion={currentVersion}
+            onCancelDownload={handleCancelDownload}
+            onCancelWait={handleCancelWait}
             onCheck={handleCheck}
             onClose={handleClose}
             onDismissRollback={handleDismissRollback}
             onInstall={handleInstall}
+            onInstallNow={handleInstallNow}
+            onOpenDownloadPage={handleOpenDownloadPage}
             rollbackNotice={rollbackNotice}
             state={state}
             targetVersion={targetVersion}

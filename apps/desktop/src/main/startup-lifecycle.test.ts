@@ -834,17 +834,43 @@ describe("Desktop startup layer decoupling & mid-boot lifecycle", () => {
       expect(h.startOrder).toContain("MobileCompanion");
     });
 
-    // IPC handlers were registered strictly BEFORE WindowManager loaded the SPA.
+    // IPC handlers were registered strictly BEFORE WindowManager loaded its
+    // boot shell, and cold boot shows Starting rather than hitting localhost
+    // before LocalServer finishes starting (#654).
     const ipcIdx = mocks.eventTimeline.indexOf("ipc.registered");
-    const loadIdx = mocks.eventTimeline.findIndex((entry) =>
-      entry.startsWith(`window.loadURL:${SERVER}`),
+    await vi.waitFor(() => {
+      expect(
+        mocks.eventTimeline.some((entry) =>
+          entry.startsWith("window.loadURL:app://offline/?starting=1"),
+        ),
+      ).toBe(true);
+    });
+    const startingLoadIdx = mocks.eventTimeline.findIndex((entry) =>
+      entry.startsWith("window.loadURL:app://offline/?starting=1"),
     );
     expect(ipcIdx).toBeGreaterThanOrEqual(0);
-    expect(loadIdx).toBeGreaterThan(ipcIdx);
+    expect(startingLoadIdx).toBeGreaterThan(ipcIdx);
+    expect(
+      mocks.eventTimeline.some((entry) =>
+        entry.startsWith(`window.loadURL:${SERVER}`),
+      ),
+    ).toBe(false);
 
     // LocalServer and SetupWindow have not finished yet (BundleStore is gated).
     expect(h.startOrder).not.toContain("LocalServer");
     expect(h.startOrder).not.toContain("SetupWindow");
+
+    // Once the SPA origin loads (e.g. hot local server or remote server), early
+    // IPC calls for theme, language, and unread badge work immediately even
+    // while LocalServer and MobileCompanion I/O are still pending.
+    h.windows.setServer(SERVER, SERVER, { reason: "resume_ready" });
+    await vi.waitFor(() => {
+      expect(
+        mocks.eventTimeline.some((entry) =>
+          entry.startsWith(`window.loadURL:${SERVER}`),
+        ),
+      ).toBe(true);
+    });
 
     // Early IPC calls for theme, language, and unread badge work immediately
     // while LocalServer and MobileCompanion I/O are still pending.

@@ -76,4 +76,36 @@ describe("TeamHub cursor page collection", () => {
     });
     expect(loadPage).toHaveBeenCalledTimes(100);
   });
+
+  it("degrades cleanly when a response omits page or returns non-array items (#631)", async () => {
+    const missingPage = vi.fn().mockResolvedValue({
+      items: [{ id: "room-1" }],
+      page: undefined,
+    });
+    await expect(
+      collectTeamHubCursorPages(missingPage as never),
+    ).resolves.toEqual({
+      items: [{ id: "room-1" }],
+      page: { has_more: false },
+    });
+
+    const missingItems = vi.fn().mockResolvedValue({
+      items: null,
+      page: { has_more: false },
+    });
+    await expect(
+      collectTeamHubCursorPages(missingItems as never),
+    ).resolves.toEqual({
+      items: [],
+      page: { has_more: false },
+    });
+
+    const nullResponse = vi.fn().mockResolvedValue(null);
+    await expect(
+      collectTeamHubCursorPages(nullResponse as never),
+    ).rejects.toMatchObject({
+      code: "INVALID_PAGINATION",
+      status: 502,
+    });
+  });
 });

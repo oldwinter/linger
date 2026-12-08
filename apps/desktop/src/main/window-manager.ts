@@ -341,7 +341,16 @@ export class WindowManagerModule implements Module {
   #openFromSetupAt: number | undefined;
   #pendingTargetOrigin: string | undefined;
   #showingShellPage: WindowLoadState["showingShellPage"] = "none";
+  #shellPageMode:
+    | "none"
+    | "starting"
+    | "updating"
+    | "updating-progress"
+    | "start-failed"
+    | "offline" = "none";
+  #shellPageContent: WebContents | undefined;
   #loadFailed = false;
+  #awaitingFailedLoadCommit = false;
   #loadFailureSeq = 0;
   #loadStartedAt: number | undefined;
   #lastLoadReason: WindowLoadReason | undefined;
@@ -892,8 +901,12 @@ export class WindowManagerModule implements Module {
         this.#cleanupWindow = undefined;
         this.#pendingTargetOrigin = undefined;
         this.#showingShellPage = "none";
+        this.#shellPageMode = "none";
+        this.#shellPageContent = undefined;
         this.#offlineActionToken = undefined;
         this.#loadFailed = false;
+        this.#awaitingFailedLoadCommit = false;
+        this.#loadFailureSeq += 1;
         this.#pendingShow = false;
         this.#pendingNavigatePath = undefined;
         this.#handlingClose = false;
@@ -1003,6 +1016,7 @@ export class WindowManagerModule implements Module {
     if (serverUrl !== previous) ctx.config.update({ serverUrl });
     if (moved) ctx.bus.emit("server.moved", movedFrom!, serverUrl);
     if (changed) ctx.bus.emit("server.changed", serverUrl);
+    this.#loadFailureSeq += 1;
     if (this.#pendingNavigationTimer !== undefined) {
       clearImmediate(this.#pendingNavigationTimer);
     }
@@ -1025,6 +1039,28 @@ export class WindowManagerModule implements Module {
     const serverUrl = this.#serverUrl();
     if (!serverUrl) {
       this.#loadOffline();
+      return;
+    }
+    if (reason === "boot" && this.#options.localServerResumable) {
+      const seq = ++this.#loadFailureSeq;
+      void this.#options
+        .localServerResumable(serverUrl)
+        .catch(() => false)
+        .then((resumable) => {
+          if (
+            this.#quitting ||
+            seq !== this.#loadFailureSeq ||
+            this.#pendingTargetOrigin !== undefined ||
+            this.#serverUrl() !== serverUrl
+          ) {
+            return;
+          }
+          if (resumable) {
+            this.showStarting();
+          } else {
+            this.#navigateToServer(serverUrl, { reason });
+          }
+        });
       return;
     }
     this.#navigateToServer(serverUrl, { reason });
@@ -1062,10 +1098,13 @@ export class WindowManagerModule implements Module {
     this.#loadFailureSeq += 1;
     this.#pendingTargetOrigin = new URL(decision.targetUrl).origin;
     this.#showingShellPage = "none";
+    this.#shellPageMode = "none";
+    this.#shellPageContent = undefined;
     this.#offlineActionToken = undefined;
     this.#updatingProgress = undefined;
     this.#updatingPageLoaded = false;
     this.#loadFailed = false;
+    this.#awaitingFailedLoadCommit = false;
     this.#loadStartedAt = Date.now();
     this.#lastLoadReason = decision.reason;
     void contents.loadURL(decision.targetUrl).catch(() => undefined);
@@ -1103,7 +1142,9 @@ export class WindowManagerModule implements Module {
     this.#loadFailureSeq += 1;
     this.#pendingTargetOrigin = undefined;
     this.#showingShellPage = "starting";
+    this.#shellPageMode = "updating-progress";
     this.#loadFailed = false;
+    this.#awaitingFailedLoadCommit = false;
     const url = new URL(`${OFFLINE_ORIGIN}/`);
     url.searchParams.set("updating", "1");
     url.searchParams.set("title", normalized.title);
@@ -1138,10 +1179,25 @@ export class WindowManagerModule implements Module {
   }
 
   #loadLocal(mode: "updating" | "starting" | "failed", value: string): void {
+    const contents = this.#content?.webContents;
+    if (
+      mode === "starting" &&
+      contents &&
+      !contents.isDestroyed() &&
+      this.#showingShellPage === "starting" &&
+      this.#shellPageMode === "starting" &&
+      this.#shellPageContent === contents
+    ) {
+      return;
+    }
     this.#loadFailureSeq += 1;
     this.#pendingTargetOrigin = undefined;
     this.#showingShellPage = mode === "failed" ? "start-failed" : "starting";
+    this.#shellPageMode = mode === "failed" ? "start-failed" : mode;
+    this.#shellPageContent =
+      contents && !contents.isDestroyed() ? contents : undefined;
     this.#loadFailed = mode === "failed";
+    this.#awaitingFailedLoadCommit = false;
     const url = new URL(`${OFFLINE_ORIGIN}/`);
     url.searchParams.set(mode, value);
     // Send Diagnostics shows only while a diagnostics server is set up.
@@ -1150,9 +1206,7 @@ export class WindowManagerModule implements Module {
       this.#ctx!.get<DiagnosticsModule>("Diagnostics").uploadUrl()
     )
       url.searchParams.set("send", "1");
-    void this.#content?.webContents
-      .loadURL(url.toString())
-      .catch(() => undefined);
+    void contents?.loadURL(url.toString()).catch(() => undefined);
   }
 
   #serverUrl(): string | undefined {
@@ -1163,7 +1217,10 @@ export class WindowManagerModule implements Module {
     this.#loadFailureSeq += 1;
     this.#pendingTargetOrigin = undefined;
     this.#showingShellPage = "offline";
+    this.#shellPageMode = "offline";
+    this.#shellPageContent = undefined;
     this.#loadFailed = Boolean(error);
+    this.#awaitingFailedLoadCommit = false;
     const url = new URL(`${OFFLINE_ORIGIN}/`);
     const serverUrl = this.#serverUrl();
     if (serverUrl) url.searchParams.set("server", serverUrl);
@@ -1341,6 +1398,14 @@ export class WindowManagerModule implements Module {
       });
     });
     contents.on("will-attach-webview", (event) => event.preventDefault());
+    contents.on(
+      "did-start-navigation",
+      (_event, _url, isInPlace, isMainFrame) => {
+        if (isMainFrame && !isInPlace) {
+          this.#awaitingFailedLoadCommit = false;
+        }
+      },
+    );
     contents.on("did-fail-load", (_event, code, description, url, isMain) => {
       // -3 is an aborted load, usually a navigation replacing another.
       if (!isMain || code === -3 || url.startsWith(OFFLINE_ORIGIN)) return;
@@ -1350,6 +1415,7 @@ export class WindowManagerModule implements Module {
       if (serverUrl && !sameOrigin(url, serverUrl)) return;
       this.#revealIfPending();
       this.#loadFailed = true;
+      this.#awaitingFailedLoadCommit = true;
       this.#pendingTargetOrigin = undefined;
       this.#ctx!.log.warn("window.load_failed", {
         code,
@@ -1387,8 +1453,14 @@ export class WindowManagerModule implements Module {
         this.#pushUpdatingProgress(contents, this.#updatingProgress);
       }
       if (!isOffline) {
+        if (this.#awaitingFailedLoadCommit) {
+          this.#awaitingFailedLoadCommit = false;
+          return;
+        }
         this.#pendingTargetOrigin = undefined;
         this.#showingShellPage = "none";
+        this.#shellPageMode = "none";
+        this.#shellPageContent = undefined;
         this.#offlineActionToken = undefined;
         this.#loadFailed = false;
         if (this.#lastLoadReason !== undefined) {

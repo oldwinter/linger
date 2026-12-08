@@ -69,4 +69,43 @@ describe("RoomSettingsPanel inline rename", () => {
       await screen.findByRole("button", { name: "Rename Release Room" }),
     ).toBeVisible();
   });
+
+  it("stops Escape propagation on cancel and ignores blur during IME composition (#631)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    acceptRoomUpdates(runtime);
+    const patchSpy = vi.fn();
+    runtime.server.on("PATCH", "/v0/rooms/{roomId}", patchSpy);
+    const parentKeyDown = vi.fn();
+    document.addEventListener("keydown", parentKeyDown);
+
+    try {
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RoomSettingsPanel roomId="room-all" tenantId="tenant-northstar" />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Rename all" }),
+      );
+      const input = screen.getByRole("textbox", { name: "Name" });
+      input.focus();
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value: "ceshi" } });
+      fireEvent.blur(input);
+      expect(patchSpy).not.toHaveBeenCalled();
+
+      fireEvent.compositionEnd(input);
+      fireEvent.keyDown(input, { key: "Escape" });
+
+      expect(parentKeyDown).not.toHaveBeenCalled();
+      expect(
+        await screen.findByRole("button", { name: "Rename all" }),
+      ).toBeVisible();
+    } finally {
+      document.removeEventListener("keydown", parentKeyDown);
+    }
+  });
 });

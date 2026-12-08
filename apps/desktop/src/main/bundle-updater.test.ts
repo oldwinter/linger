@@ -2042,4 +2042,380 @@ describe("BundleUpdaterModule", () => {
       vi.useRealTimers();
     }
   });
+
+  it("preserves intact staged release and changedModules during background poll 503/404 and backs off retry (#628)", async () => {
+    const home = await makeTempDir("linger-poll-503-404-home-");
+    const payloadV1 = await makeTempDir("linger-poll-503-404-p1-");
+    const payloadV2 = await makeTempDir("linger-poll-503-404-p2-");
+    const outDir = await makeTempDir("linger-poll-503-404-out-");
+    await writeFile(
+      path.join(payloadV1, "index.html"),
+      "<h1>base</h1>",
+      "utf8",
+    );
+    await writeFile(
+      path.join(payloadV2, "index.html"),
+      "<h1>web-v2</h1>",
+      "utf8",
+    );
+    const basePack = await packDeterministicTarZst(payloadV1, outDir, "base");
+    const webV2Pack = await packDeterministicTarZst(
+      payloadV2,
+      outDir,
+      "web-v2",
+    );
+    const baseBytes = await readFile(basePack.filePath);
+    const webV2Bytes = await readFile(webV2Pack.filePath);
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      installId: "poll-503-test-install",
+    });
+    const nodeDepsHash = `sha256:${"a".repeat(64)}`;
+    const nodeDepsShortId = `nd-${"a".repeat(16)}`;
+    const mkRef = (id: string, pack: typeof basePack) => ({
+      artifactId: `${id}-${pack.sha256.slice(0, 12)}`,
+      format: "tar.zst" as const,
+      url: `https://cdn.example.com/linger/bundles/${id}/${id}.tar.zst`,
+      sha256: pack.sha256,
+      size: pack.size,
+    });
+    const manifest: AppManifestV3 = {
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-0.2.15",
+      appVersion: "0.2.15",
+      publishedAt: "2026-12-08T00:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.2.0",
+        minNativeDepsHash: nodeDepsHash,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.2.15",
+          inputHash: "1".repeat(64),
+          artifact: mkRef("web", webV2Pack),
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.2.14",
+          inputHash: "2".repeat(64),
+          nativeDepsHash: nodeDepsHash,
+          targets: { "darwin-arm64": mkRef("backend", basePack) },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.2.0",
+          inputHash: "3".repeat(64),
+          targets: { "darwin-arm64": mkRef("node-native-deps", basePack) },
+        },
+      },
+    };
+    const signed = makeSignedPayload(manifest, privateKey);
+
+    let feedMode: "ok" | "503" | "404" = "ok";
+    let manifestFetches = 0;
+    const bus = new EventBus();
+    const transitions: string[] = [];
+    const stagedEvents: Array<{ version: string; changed: readonly string[] }> =
+      [];
+    bus.on("bundle.update_changed", (kind) => transitions.push(kind));
+    bus.on("bundle.staged", (version, changed) =>
+      stagedEvents.push({ version, changed }),
+    );
+
+    const realSetTimeout = globalThis.setTimeout;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const updater = new BundleUpdaterModule({
+        shellVersion: "0.2.0",
+        target: "darwin-arm64",
+        checkDelayMs: 500,
+        retryDelayMs: 30,
+        checkIntervalMs: 500,
+        publicKey: publicPem,
+        fetch: async (input) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          if (url.endsWith("/app-manifest.json")) {
+            manifestFetches += 1;
+            if (feedMode === "503") {
+              return new Response("service unavailable", { status: 503 });
+            }
+            if (feedMode === "404") {
+              return new Response("not found", { status: 404 });
+            }
+            return new Response(new Uint8Array(signed.bytes), { status: 200 });
+          }
+          if (url.endsWith("/app-manifest.json.sig")) {
+            if (feedMode === "503") {
+              return new Response("service unavailable", { status: 503 });
+            }
+            if (feedMode === "404") {
+              return new Response("not found", { status: 404 });
+            }
+            return new Response(signed.sig, { status: 200 });
+          }
+          if (url.includes("/web/")) {
+            return new Response(new Uint8Array(webV2Bytes), { status: 200 });
+          }
+          return new Response(new Uint8Array(baseBytes), { status: 200 });
+        },
+      });
+      const host = new ModuleHost(
+        [
+          {
+            name: "Config",
+            dependsOn: [],
+            start: async () => {},
+            stop: async () => {},
+          },
+          store,
+          updater,
+        ],
+        { config, log: noopLog, bus },
+      );
+      await host.start();
+      try {
+        await store.stageNodeDepsArchive(
+          nodeDepsShortId,
+          basePack.filePath,
+          basePack.sha256,
+        );
+        await store.stageModuleArchive(
+          "backend",
+          `backend-${basePack.sha256.slice(0, 12)}`,
+          basePack.filePath,
+          basePack.sha256,
+        );
+
+        // Initial check stages 0.2.15 with changedModules: ["web"] and schedules
+        // the next periodic background poll at checkIntervalMs (500ms).
+        await updater.check();
+        expect(updater.state()).toEqual({
+          kind: "staged",
+          version: "0.2.15",
+          changedModules: ["web"],
+        });
+        expect(stagedEvents).toEqual([{ version: "0.2.15", changed: ["web"] }]);
+        const transitionsAfterStage = [...transitions];
+
+        // Transient 503 on periodic background poll MUST preserve staged state
+        // and changedModules, emit no failed transition, record diagnostics,
+        // and schedule backoff retry (30ms, not 500ms).
+        const flushBackgroundPoll = async (
+          ready: () => boolean,
+        ): Promise<void> => {
+          const deadline = Date.now() + 5_000;
+          while (Date.now() < deadline) {
+            if (ready() && vi.getTimerCount() > 0) return;
+            await new Promise<void>((resolve) => realSetTimeout(resolve, 5));
+          }
+          throw new Error("Timed out waiting for background poll to settle");
+        };
+        feedMode = "503";
+        await vi.advanceTimersByTimeAsync(500);
+        await flushBackgroundPoll(
+          () =>
+            manifestFetches === 2 &&
+            updater.diagnostics().consecutiveFailures === 1,
+        );
+        expect(manifestFetches).toBe(2);
+        expect(updater.state()).toEqual({
+          kind: "staged",
+          version: "0.2.15",
+          changedModules: ["web"],
+        });
+        expect(updater.diagnostics()).toMatchObject({
+          consecutiveFailures: 1,
+          lastHttpStatus: 503,
+        });
+        expect(transitions).toEqual(transitionsAfterStage);
+        expect(await store.readRelease("0.2.15")).toBeDefined();
+
+        // Backoff retry runs at 30ms; transient 404 MUST also preserve staged
+        // state while descriptor remains intact on disk.
+        feedMode = "404";
+        await vi.advanceTimersByTimeAsync(30);
+        await flushBackgroundPoll(
+          () =>
+            manifestFetches === 3 &&
+            updater.diagnostics().consecutiveFailures === 0,
+        );
+        expect(manifestFetches).toBe(3);
+        expect(updater.state()).toEqual({
+          kind: "staged",
+          version: "0.2.15",
+          changedModules: ["web"],
+        });
+        expect(transitions).toEqual(transitionsAfterStage);
+        expect(stagedEvents).toHaveLength(1);
+
+        // Once the feed recovers, periodic poll reuses the intact staged
+        // release without re-emitting bundle.staged or losing changedModules.
+        feedMode = "ok";
+        await vi.advanceTimersByTimeAsync(500);
+        await flushBackgroundPoll(() => manifestFetches === 4);
+        expect(manifestFetches).toBe(4);
+        expect(updater.state()).toEqual({
+          kind: "staged",
+          version: "0.2.15",
+          changedModules: ["web"],
+        });
+        expect(stagedEvents).toEqual([{ version: "0.2.15", changed: ["web"] }]);
+        expect(transitions).toEqual(transitionsAfterStage);
+      } finally {
+        await host.stop("quit");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves shell-required during background poll 503 and 404 (#628)", async () => {
+    const home = await makeTempDir("linger-shell-req-503-home-");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+    });
+    const dummyRef = {
+      artifactId: "x-111111111111",
+      format: "tar.zst" as const,
+      url: "https://cdn.example.com/x.tar.zst",
+      sha256: "a".repeat(64),
+      size: 10,
+    };
+    const manifest: AppManifestV3 = {
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-0.2.0",
+      appVersion: "0.2.0",
+      publishedAt: "2026-12-08T00:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.2.0",
+        minNativeDepsHash: `sha256:${"a".repeat(64)}`,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.2.0",
+          inputHash: "1".repeat(64),
+          artifact: dummyRef,
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.2.0",
+          inputHash: "2".repeat(64),
+          targets: { "darwin-arm64": dummyRef },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.2.0",
+          inputHash: "3".repeat(64),
+          targets: { "darwin-arm64": dummyRef },
+        },
+      },
+    };
+    const signed = makeSignedPayload(manifest, privateKey);
+    let feedMode: "ok" | "503" | "404" = "ok";
+    const bus = new EventBus();
+    const transitions: string[] = [];
+    bus.on("bundle.update_changed", (kind) => transitions.push(kind));
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const updater = new BundleUpdaterModule({
+        shellVersion: "0.1.16",
+        target: "darwin-arm64",
+        checkDelayMs: 20,
+        retryDelayMs: 30,
+        checkIntervalMs: 40,
+        publicKey: publicPem,
+        fetch: async (input) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          if (feedMode === "503") {
+            return new Response("down", { status: 503 });
+          }
+          if (feedMode === "404") {
+            return new Response("missing", { status: 404 });
+          }
+          if (url.endsWith(".sig")) {
+            return new Response(signed.sig, { status: 200 });
+          }
+          return new Response(new Uint8Array(signed.bytes), { status: 200 });
+        },
+      });
+      const host = new ModuleHost(
+        [
+          {
+            name: "Config",
+            dependsOn: [],
+            start: async () => {},
+            stop: async () => {},
+          },
+          store,
+          updater,
+        ],
+        { config, log: noopLog, bus },
+      );
+      await host.start();
+      try {
+        await vi.advanceTimersByTimeAsync(20);
+        expect(updater.state()).toEqual({
+          kind: "shell-required",
+          version: "0.2.0",
+          minShellVersion: "0.2.0",
+        });
+
+        feedMode = "503";
+        await vi.advanceTimersByTimeAsync(40);
+        expect(updater.state()).toEqual({
+          kind: "shell-required",
+          version: "0.2.0",
+          minShellVersion: "0.2.0",
+        });
+
+        feedMode = "404";
+        await vi.advanceTimersByTimeAsync(30);
+        expect(updater.state()).toEqual({
+          kind: "shell-required",
+          version: "0.2.0",
+          minShellVersion: "0.2.0",
+        });
+        expect(transitions).toEqual(["checking", "shell-required"]);
+      } finally {
+        await host.stop("quit");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

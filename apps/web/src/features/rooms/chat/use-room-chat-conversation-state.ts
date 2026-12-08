@@ -597,7 +597,7 @@ function usePresentedRoomMessages({
   };
 }
 
-function useRoomComposerOptions(
+export function useRoomComposerOptions(
   documents: TeamHubDocument[],
   agents: TeamHubTenantAgent[],
   members: TeamHubRoomMember[],
@@ -633,10 +633,14 @@ function useRoomComposerOptions(
       ]),
     );
     for (const agent of agents) {
-      if (!roomAgentIds.has(agent.actor.id)) {
+      if (!agent?.actor?.id || !roomAgentIds.has(agent.actor.id)) {
+        continue;
+      }
+      if (!Array.isArray(agent.skill_bindings)) {
         continue;
       }
       for (const skill of agent.skill_bindings) {
+        if (!skill) continue;
         const manifest = manifestsByIdentity.get(
           `${skill.skill_id}\u0000${skill.manifest_version}`,
         );
