@@ -135,7 +135,9 @@ export function sanitizeForHarness2Context(text) {
   let sanitized = text;
   for (const marker of GRADER_VERDICT_MARKERS) {
     if (sanitized.includes(marker)) {
-      const safe = marker.replace(/_/g, "-");
+      const safe = marker.includes("_")
+        ? marker.replace(/_/g, "-")
+        : marker.replace(/\s+/g, "-");
       sanitized = sanitized.split(marker).join(safe);
     }
   }
@@ -374,9 +376,19 @@ async function streamPsqlEventsByRun(psqlUrl, sinceIso, onRunEvents) {
     { stdio: ["pipe", "pipe", "pipe"] },
   );
 
+  const exitPromise = new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (code, signal) => {
+      resolve({ code, signal });
+    });
+  });
+
   let stderrText = "";
   child.stderr.on("data", (chunk) => {
     stderrText += chunk.toString("utf8");
+  });
+  child.stdin.on("error", () => {
+    // Ignore EPIPE when psql exits early; exitPromise reports the real status.
   });
 
   child.stdin.end(sql, "utf8");
@@ -390,39 +402,41 @@ async function streamPsqlEventsByRun(psqlUrl, sinceIso, onRunEvents) {
   let currentEvents = [];
   let totalEvents = 0;
 
-  for await (const rawLine of rl) {
-    const line = rawLine.trim();
-    if (!line.startsWith("{")) {
-      continue;
+  try {
+    for await (const rawLine of rl) {
+      const line = rawLine.trim();
+      if (!line.startsWith("{")) {
+        continue;
+      }
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      totalEvents += 1;
+      const runId = event.local_run_id;
+      if (currentRunId !== null && runId !== currentRunId) {
+        await onRunEvents(currentRunId, currentEvents);
+        currentEvents = [];
+      }
+      currentRunId = runId;
+      currentEvents.push(event);
     }
-    let event;
-    try {
-      event = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    totalEvents += 1;
-    const runId = event.local_run_id;
-    if (currentRunId !== null && runId !== currentRunId) {
+
+    if (currentRunId !== null && currentEvents.length > 0) {
       await onRunEvents(currentRunId, currentEvents);
-      currentEvents = [];
     }
-    currentRunId = runId;
-    currentEvents.push(event);
+  } finally {
+    rl.close();
   }
 
-  if (currentRunId !== null && currentEvents.length > 0) {
-    await onRunEvents(currentRunId, currentEvents);
-  }
-
-  const exitCode = await new Promise((resolve, reject) => {
-    child.on("error", reject);
-    child.on("close", resolve);
-  });
+  const { code: exitCode, signal } = await exitPromise;
 
   if (exitCode !== 0) {
+    const statusDesc = signal ? `signal ${signal}` : `exit ${exitCode}`;
     throw new Error(
-      `psql event stream failed (exit ${exitCode}): ${stderrText.slice(0, 400)}`,
+      `psql event stream failed (${statusDesc}): ${stderrText.slice(0, 400)}`,
     );
   }
   return totalEvents;
@@ -1273,9 +1287,14 @@ function writeHarnessSnapshot({
     }
     const agentDir = path.join(editableDir, "sub_agents", uniqueSlug);
     mkdirSync(agentDir, { recursive: true });
-    const desc = (
+    const safeDisplayName = redactString(
+      agent.display_name || "",
+      redactionStats,
+    );
+    const desc = redactString(
       agent.description ||
-      `${agent.display_name} (${agent.local_runtime_type || "local"})`
+        `${agent.display_name} (${agent.local_runtime_type || "local"})`,
+      redactionStats,
     )
       .replace(/[\r\n]+/g, " ")
       .trim()
@@ -1286,7 +1305,7 @@ function writeHarnessSnapshot({
       `description: ${JSON.stringify(desc)}`,
       "---",
       "",
-      `# ${agent.display_name}`,
+      `# ${safeDisplayName}`,
       "",
       `- runtime: ${agent.local_runtime_type || "unknown"}`,
       `- model: ${agent.runtime_model || "unknown"}`,
@@ -1299,7 +1318,7 @@ function writeHarnessSnapshot({
     exportedAgents.push({
       slug: uniqueSlug,
       actor_id: agent.actor_id,
-      display_name: agent.display_name,
+      display_name: safeDisplayName,
       runtime: agent.local_runtime_type,
       model: agent.runtime_model,
     });
@@ -1517,7 +1536,7 @@ export async function extractTrajectories(options = {}) {
     domainByActorId.set(agent.actor_id, uniqueDomain);
     agentDirectory[uniqueDomain] = {
       actor_id: agent.actor_id,
-      display_name: agent.display_name,
+      display_name: redactString(agent.display_name || "", redactionStats),
       runtime: agent.local_runtime_type || null,
       model: agent.runtime_model || null,
       agent_type: agent.agent_type || null,
@@ -1678,7 +1697,9 @@ export async function extractTrajectories(options = {}) {
       author_actor_id: msg.author_actor_id,
       message_kind: msg.message_kind,
       card_kind: msg.card_kind,
-      card_title: msg.card_title,
+      card_title: msg.card_title
+        ? redactString(msg.card_title, redactionStats)
+        : null,
       local_run_id: msg.local_run_id,
       human_waiting: msg.human_waiting,
       created_at: msg.created_at,
@@ -1695,21 +1716,21 @@ export async function extractTrajectories(options = {}) {
   const attemptsByTaskId = new Map();
   for (const att of metadata.task_attempts) {
     const list = attemptsByTaskId.get(att.task_id) ?? [];
-    list.push(att);
+    list.push(redactValue(att, redactionStats));
     attemptsByTaskId.set(att.task_id, list);
   }
 
   const revisionsByTaskId = new Map();
   for (const rev of metadata.task_input_revisions) {
     const list = revisionsByTaskId.get(rev.task_id) ?? [];
-    list.push(rev);
+    list.push(redactValue(rev, redactionStats));
     revisionsByTaskId.set(rev.task_id, list);
   }
 
   const factsByTaskId = new Map();
   for (const fact of metadata.task_execution_facts) {
     const list = factsByTaskId.get(fact.task_id) ?? [];
-    list.push(fact);
+    list.push(redactValue(fact, redactionStats));
     factsByTaskId.set(fact.task_id, list);
   }
 
@@ -1873,7 +1894,10 @@ export async function extractTrajectories(options = {}) {
       agent: agent
         ? {
             actor_id: agent.actor_id,
-            display_name: agent.display_name,
+            display_name: redactString(
+              agent.display_name || "",
+              redactionStats,
+            ),
             runtime: agent.local_runtime_type,
             model: agent.runtime_model,
             agent_type: agent.agent_type,
@@ -1882,7 +1906,7 @@ export async function extractTrajectories(options = {}) {
       room: room
         ? {
             id: room.id,
-            name: room.name,
+            name: room.name ? redactString(room.name, redactionStats) : null,
             has_team_md: Boolean(
               room.team_md_raw_markdown && room.team_md_raw_markdown.trim(),
             ),
@@ -1890,9 +1914,17 @@ export async function extractTrajectories(options = {}) {
           }
         : null,
       task_id: taskId || null,
-      work_item_title: workItem?.title || runRow.visibility_title || null,
+      work_item_title:
+        workItem?.title || runRow.visibility_title
+          ? redactString(
+              workItem?.title || runRow.visibility_title,
+              redactionStats,
+            )
+          : null,
       session_thread_id: ctx?.session_thread_id || null,
-      workspace_path: ctxView?.workspace_path || null,
+      workspace_path: ctxView?.workspace_path
+        ? redactString(ctxView.workspace_path, redactionStats)
+        : null,
       status: runRow.status,
       policy_mode: runRow.policy_mode || null,
       attempt_count: runRow.attempt_count ?? 1,
@@ -1937,7 +1969,7 @@ export async function extractTrajectories(options = {}) {
         : teamhubMd;
       const taskPrompt = [
         workItem?.title
-          ? `# ${workItem.title}`
+          ? `# ${redactString(workItem.title, redactionStats)}`
           : `# LingerX Run ${runRow.run_id}`,
         "",
         workItem?.description
@@ -1974,7 +2006,9 @@ export async function extractTrajectories(options = {}) {
         meta: {
           run_id: runRow.run_id,
           work_item_id: taskId || null,
-          agent_name: agent?.display_name || null,
+          agent_name: agent?.display_name
+            ? redactString(agent.display_name, redactionStats)
+            : null,
           runtime: agent?.local_runtime_type || null,
           model: agent?.runtime_model || usageSummary.models[0] || null,
           status: runRow.status,

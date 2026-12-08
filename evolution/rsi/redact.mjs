@@ -8,35 +8,61 @@ const SECRET_RULES = [
   {
     name: "private_key_block",
     pattern:
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g,
     replacement: "[REDACTED:PRIVATE_KEY]",
   },
   {
     name: "private_key_header_truncated",
     pattern:
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:(?:\\n|\r?\n)[A-Za-z0-9+/]{16,}={0,2}(?=$|\r?\n|\\n))*/g,
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:(?:\\n|\r?\n)[ \t]*){1,3}(?:[A-Za-z0-9+/]{8,}={0,2}|[A-Za-z-]+:[ \t]*[^\r\n\\]*)(?=$|\r?\n|\\n))*/g,
     replacement: "[REDACTED:PRIVATE_KEY]",
   },
   {
     name: "url_credentials",
     pattern:
-      /\b((?:postgres|postgresql|mysql|redis|mongodb|amqp|https?):\/\/)([^/\s:@]+):([^/\s@]+)@/gi,
+      /\b((?:postgres(?:ql)?|mysql|rediss?|mongodb(?:\+srv)?|amqps?|https?|s?ftp|smtps?|ldaps?):\/\/)([^/\s:@]*):(?!\[REDACTED:)([^/\s@]+)@/gi,
     replacement: "$1$2:[REDACTED:URL_PASSWORD]@",
   },
   {
     name: "bearer_token",
-    pattern: /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}\b/gi,
+    pattern:
+      /\b(Bearer\s+)(?!\[REDACTED:)[A-Za-z0-9._~+/=-]{8,}(?![A-Za-z0-9._~+/=-])/gi,
     replacement: "$1[REDACTED:BEARER_TOKEN]",
+  },
+  {
+    name: "basic_auth",
+    pattern:
+      /\b(Basic\s+)(?!\[REDACTED:)[A-Za-z0-9+/=-]{8,}(?![A-Za-z0-9+/=-])/gi,
+    replacement: "$1[REDACTED:BASIC_AUTH]",
+  },
+  {
+    name: "cookie_header",
+    pattern:
+      /\b((?:Set-)?Cookie\s*:[ \t]*)(?!\[REDACTED:)([^\s\r\n][^\r\n]{3,})/gi,
+    replacement: "$1[REDACTED:COOKIE]",
+  },
+  {
+    name: "api_key_header",
+    pattern:
+      /\b(X-(?:API|Auth|Access|Secret|Session)-Key\s*:[ \t]*)(?!\[REDACTED:)([^\s\r\n]{6,})/gi,
+    replacement: "$1[REDACTED:API_KEY_HEADER]",
+  },
+  {
+    name: "linger_token",
+    pattern:
+      /\b(?:th_run|th_agent|th_sess|lmc)_[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED:LINGER_TOKEN]",
   },
   {
     name: "jwt_token",
     pattern:
-      /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+      /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g,
     replacement: "[REDACTED:JWT]",
   },
   {
     name: "openai_or_anthropic_key",
-    pattern: /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g,
+    pattern:
+      /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
     replacement: "[REDACTED:API_KEY]",
   },
   {
@@ -47,12 +73,12 @@ const SECRET_RULES = [
   },
   {
     name: "google_api_key",
-    pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g,
+    pattern: /\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/g,
     replacement: "[REDACTED:GOOGLE_API_KEY]",
   },
   {
     name: "slack_token",
-    pattern: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g,
+    pattern: /\bxox[baprs]-[0-9A-Za-z-]{10,}(?![0-9A-Za-z-])/g,
     replacement: "[REDACTED:SLACK_TOKEN]",
   },
   {
@@ -63,19 +89,33 @@ const SECRET_RULES = [
   {
     name: "env_secret_assignment",
     pattern:
-      /\b([A-Z][A-Z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_KEY|ENCRYPTION_KEY|AUTH_TOKEN|BOT_TOKEN|SIGNING_KEY))\s*([=:])\s*(["']?)([^\s"'`,;]{8,})\3/g,
+      /\b((?:[A-Za-z][A-Za-z0-9_]*_)?(?:API_KEY|SECRET_KEY|CLIENT_SECRET|SECRET|PASSWORD|PASSWD|ACCESS_TOKEN|REFRESH_TOKEN|SESSION_TOKEN|BEARER_TOKEN|API_TOKEN|GITHUB_TOKEN|SLACK_TOKEN|TEAMHUB_TOKEN|PRIVATE_KEY|ENCRYPTION_KEY|AUTH_TOKEN|BOT_TOKEN|SIGNING_KEY))\s*([=:])\s*(["']?)(?!\[REDACTED:)([^\s"'`,;\\]{6,})\3/gi,
     replacement: "$1$2$3[REDACTED:ENV_SECRET]$3",
+  },
+  {
+    name: "escaped_json_secret_field",
+    pattern:
+      /(((?:\\){1,4}")(?:[A-Za-z0-9_-]*?(?:api_?key|secret_?key|access_?token|refresh_?token|session_?token|bearer_?token|api_?token|github_?token|slack_?token|teamhub_?token|password|passwd|secret|client_?secret|private_?key|signing_?key|authorization|auth_?token|cookie|session_?cookie))\2\s*:\s*\2)(?!\[REDACTED:)((?:(?!\2)[^"\n]){4,})(\2)/gi,
+    replacement: "$1[REDACTED:JSON_SECRET]$4",
   },
   {
     name: "json_secret_field",
     pattern:
-      /("(?:api_?key|access_?token|refresh_?token|password|passwd|secret|client_?secret|private_?key|authorization|auth_?token|cookie|session_?token)"\s*:\s*")([^"\n]{8,})(")/gi,
+      /("(?:[A-Za-z0-9_-]*?(?:api_?key|secret_?key|access_?token|refresh_?token|session_?token|bearer_?token|api_?token|github_?token|slack_?token|teamhub_?token|password|passwd|secret|client_?secret|private_?key|signing_?key|authorization|auth_?token|cookie|session_?cookie))"\s*:\s*")(?!\[REDACTED:)([^"\n]{4,})(")/gi,
     replacement: "$1[REDACTED:JSON_SECRET]$3",
   },
 ];
 
 const SENSITIVE_OBJECT_KEY_RE =
-  /^(?:api_?key|access_?token|refresh_?token|password|passwd|secret|client_?secret|private_?key|authorization|auth_?token|cookie|session_?token|encryption_?key|secret_?seed)$/i;
+  /(?:^|[_-])(?:api_?key|secret_?key|access_?token|refresh_?token|session_?token|bearer_?token|api_?token|github_?token|slack_?token|teamhub_?token|oauth_?token|id_?token|csrf_?token|password|passwd|secret|client_?secret|private_?key(?:_?pem)?|authorization|auth_?token|bot_?token|cookie|set_?cookie|session_?cookie|encryption_?key|signing_?key|secret_?seed|x_?api_?key|x_?auth_?token)$/i;
+
+function isSensitiveObjectKey(key) {
+  if (typeof key !== "string" || key.length === 0) {
+    return false;
+  }
+  const normalized = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+  return SENSITIVE_OBJECT_KEY_RE.test(normalized);
+}
 
 export function createRedactionStats() {
   return {
@@ -115,6 +155,20 @@ export function redactString(input, stats = null) {
   return output;
 }
 
+function redactSensitiveFieldValue(entry, stats) {
+  if (typeof entry === "string") {
+    if (entry.trim().length > 0 && !entry.startsWith("[REDACTED:")) {
+      recordHit(stats, "sensitive_object_key", 1);
+      return "[REDACTED:SECRET_FIELD]";
+    }
+    return entry;
+  }
+  if (Array.isArray(entry)) {
+    return entry.map((item) => redactSensitiveFieldValue(item, stats));
+  }
+  return redactValue(entry, stats);
+}
+
 export function redactValue(value, stats = null) {
   if (typeof value === "string") {
     return redactString(value, stats);
@@ -125,17 +179,15 @@ export function redactValue(value, stats = null) {
   if (value !== null && typeof value === "object") {
     const out = {};
     for (const [key, entry] of Object.entries(value)) {
-      if (
-        SENSITIVE_OBJECT_KEY_RE.test(key) &&
-        typeof entry === "string" &&
-        entry.trim().length > 0 &&
-        !entry.startsWith("[REDACTED:")
-      ) {
-        recordHit(stats, "sensitive_object_key", 1);
-        out[key] = "[REDACTED:SECRET_FIELD]";
-      } else {
-        out[key] = redactValue(entry, stats);
-      }
+      const cleanEntry = isSensitiveObjectKey(key)
+        ? redactSensitiveFieldValue(entry, stats)
+        : redactValue(entry, stats);
+      Object.defineProperty(out, key, {
+        value: cleanEntry,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }

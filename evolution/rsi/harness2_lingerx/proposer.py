@@ -18,7 +18,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from harness2.core.proposer import Proposer, ProposerError, Reply, _call_fingerprint, _parse_json
 from harness2.core.spec import ChannelSpec
@@ -137,6 +137,59 @@ Follow these verified contracts derived from LingerX execution trajectories:
 """
 
 
+_SAFE_CLI_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "NO_COLOR",
+    "CI",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+)
+
+
+def _scrub_cli_env(extra_allowed_keys: tuple[str, ...] = ()) -> dict[str, str]:
+    """Build a minimal subprocess environment without leaking unrelated host secrets."""
+    allowed = set(_SAFE_CLI_ENV_KEYS) | set(extra_allowed_keys)
+    return {k: v for k, v in os.environ.items() if k in allowed}
+
+
+def _strip_symlinks_under(root: Path) -> None:
+    """Remove any symlinks created inside a harvested workspace before reading files."""
+    if not root.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        for name in list(dirnames):
+            cand = dp / name
+            if cand.is_symlink():
+                cand.unlink(missing_ok=True)
+                dirnames.remove(name)
+        for name in filenames:
+            cand = dp / name
+            if cand.is_symlink():
+                cand.unlink(missing_ok=True)
+
+
 class LocalCLIProposer(Proposer):
     """Harness2 Proposer using local authenticated CLIs (`claude` or `codex`) with audit & caching."""
 
@@ -201,6 +254,7 @@ class LocalCLIProposer(Proposer):
                     channel=self.backend,
                 )
                 if harvest:
+                    _strip_symlinks_under(tmp / harvest)
                     reply.workspace = self._harvest(tmp, harvest, label, cache_key)
                 self._write_audit(reply, mission, system, cache_key)
                 self._calls.append(reply)
@@ -234,7 +288,14 @@ class LocalCLIProposer(Proposer):
             return "", 0.0, "claude CLI not found on PATH"
         cmd = [
             cli,
-            "--dangerously-skip-permissions",
+            "--permission-mode",
+            "acceptEdits",
+            "--tools",
+            "Read,Write,Edit,Glob,Grep",
+            "--allowedTools",
+            "Read,Write,Edit,Glob,Grep",
+            "--disallowedTools",
+            "Bash,WebFetch,WebSearch,NotebookEdit",
             "--strict-mcp-config",
             "--mcp-config",
             '{"mcpServers":{}}',
@@ -246,8 +307,10 @@ class LocalCLIProposer(Proposer):
             "json",
         ]
         stdin_text = (f"# SYSTEM INSTRUCTIONS\n\n{system}\n\n---\n\n" if system else "") + mission
-        env = dict(os.environ)
-        # Keep the operator's normal Claude/Magpie auth intact, never forcing Vertex.
+        # Scrub unrelated host credentials and keep Vertex disabled.
+        env = _scrub_cli_env(
+            ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CONFIG_DIR")
+        )
         env.pop("CLAUDE_CODE_USE_VERTEX", None)
         proc = subprocess.run(
             cmd,
@@ -283,16 +346,22 @@ class LocalCLIProposer(Proposer):
             "exec",
             "Read MISSION.md and complete every instruction inside this workspace.",
             "--skip-git-repo-check",
-            "--dangerously-bypass-approvals-and-sandbox",
+            "--sandbox",
+            "workspace-write",
+            "-c",
+            'approval_policy="never"',
+            "-c",
+            "shell_environment_policy.inherit=core",
             "--ephemeral",
             "--json",
             "-C",
             str(cwd),
         ]
+        env = _scrub_cli_env(("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"))
         proc = subprocess.run(
             cmd,
             cwd=cwd,
-            env=dict(os.environ),
+            env=env,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -564,6 +633,49 @@ def _pack_context_for_http(context_dir: Path, label: str, max_chars: int = 44_00
     return "\n\n".join(sections)
 
 
+def _resolve_harness_patch_path(hroot: Path, raw_rel: object) -> Path | None:
+    """Validate and resolve a relative CODEX_SURFACE path inside hroot.
+
+    Preserves leading dotfiles (`.codex/hooks.json`, `.agents/skills/...`) while
+    rejecting absolute paths, backslashes, NUL bytes, traversal segments (`..`),
+    symlinks escaping `hroot`, and paths outside the editable harness surface.
+    """
+    if not isinstance(raw_rel, str):
+        return None
+    rel = raw_rel.strip()
+    if not rel or "\x00" in rel or "\\" in rel:
+        return None
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if rel.startswith("context/harness/"):
+        rel = rel[len("context/harness/") :]
+        while rel.startswith("./"):
+            rel = rel[2:]
+    if not rel or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel):
+        return None
+    parts = PurePosixPath(rel).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+    allowed = (
+        rel == "AGENTS.md"
+        or rel == ".codex/hooks.json"
+        or (len(parts) >= 3 and parts[0] == ".agents" and parts[1] == "skills")
+        or (len(parts) >= 2 and parts[0] in ("scripts", "sub_agents"))
+    )
+    if not allowed:
+        return None
+    hroot_resolved = hroot.resolve()
+    cur = hroot_resolved
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    target = (hroot_resolved / PurePosixPath(*parts)).resolve()
+    if target == hroot_resolved or not target.is_relative_to(hroot_resolved):
+        return None
+    return target
+
+
 def _extract_json_patch(text: str) -> dict | None:
     """Extract a JSON object from ```json ... ``` or raw reply text."""
     for match in re.finditer(r"```(?:json)?\s*\n([\s\S]*?)```", text, re.I):
@@ -709,8 +821,16 @@ class OpenAICompatProposer(Proposer):
                 reply_text = raw_text
                 if is_edit_stage:
                     patch = _extract_json_patch(raw_text)
-                    if patch is None:
+                    if not isinstance(patch, dict):
                         last_err = "response did not contain a valid JSON patch object"
+                        continue
+                    raw_writes = patch.get("writes")
+                    raw_deletes = patch.get("deletes")
+                    if raw_writes is not None and not isinstance(raw_writes, dict):
+                        last_err = "patch 'writes' field must be a JSON object"
+                        continue
+                    if raw_deletes is not None and not isinstance(raw_deletes, list):
+                        last_err = "patch 'deletes' field must be a JSON array"
                         continue
                     tmp = Path(tempfile.mkdtemp(prefix="lingerx-http-harness-"))
                     try:
@@ -720,19 +840,18 @@ class OpenAICompatProposer(Proposer):
                         else:
                             (tmp / "context" / "harness").mkdir(parents=True, exist_ok=True)
                         hroot = tmp / "context" / "harness"
-                        for rel in patch.get("deletes") or []:
-                            rel_clean = str(rel).strip().lstrip("./")
-                            if rel_clean and ".." not in rel_clean.split("/"):
-                                target = hroot / rel_clean
-                                if target.is_file():
-                                    target.unlink()
-                        for rel, body in (patch.get("writes") or {}).items():
-                            rel_clean = str(rel).strip().lstrip("./")
-                            if rel_clean.startswith("context/harness/"):
-                                rel_clean = rel_clean[len("context/harness/") :]
-                            if not rel_clean or ".." in rel_clean.split("/") or rel_clean.startswith("/"):
+                        for rel in raw_deletes or []:
+                            if not isinstance(rel, str):
                                 continue
-                            target = hroot / rel_clean
+                            target = _resolve_harness_patch_path(hroot, rel)
+                            if target is not None and target.is_file() and not target.is_symlink():
+                                target.unlink()
+                        for rel, body in (raw_writes or {}).items():
+                            if not isinstance(rel, str):
+                                continue
+                            target = _resolve_harness_patch_path(hroot, rel)
+                            if target is None:
+                                continue
                             target.parent.mkdir(parents=True, exist_ok=True)
                             target.write_text(str(body), encoding="utf-8")
                         workspace = self._harvest(tmp, harvest, label, cache_key)
