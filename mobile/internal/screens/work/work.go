@@ -88,7 +88,7 @@ type Screen struct {
 	scroll  [3]ui.ScrollState
 
 	// Issues state & sheets.
-	issueFilter        int // 0: Mine, 1: Open, 2: In Progress, 3: Waiting, 4: Resolved, 5: Archived
+	issueFilter        int // 0: Active, 1: Mine, 2: Open, 3: In Progress, 4: Waiting, 5: Resolved, 6: Archived
 	createSheetOpen    bool
 	createBusy         bool
 	createError        string
