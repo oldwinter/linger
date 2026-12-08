@@ -1568,15 +1568,26 @@ function ComposerToolbar({
   const showTools =
     !submitLabel && !voiceModeEntered && Boolean(modelSwitch || toolbarAddon);
   const hasLeftTools = showAttach || showTools;
+  const leftToolbarFlexClass =
+    showTools && modelSwitch && toolbarAddon
+      ? "min-w-[min(100%,14rem)] flex-1"
+      : showTools && modelSwitch
+        ? "min-w-[min(100%,9.5rem)] flex-1"
+        : "min-w-0 max-w-full";
   return (
-    <div className="message-composer-toolbar mt-1.5 flex min-h-7 items-center justify-between gap-3">
+    <div className="message-composer-toolbar mt-1.5 flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
       {hasLeftTools ? (
-        <div className="message-composer-toolbar-left flex min-w-0 items-center gap-2">
+        <div
+          className={cn(
+            "message-composer-toolbar-left flex items-center gap-1.5 sm:gap-2",
+            leftToolbarFlexClass,
+          )}
+        >
           {showAttach ? (
             <>
               <Button
                 aria-label={t(composerMessages.attachFile)}
-                className="composer-attach-button"
+                className="composer-attach-button shrink-0"
                 disabled={disabled}
                 onClick={() => fileInputRef.current?.click()}
                 size="compactIcon"
@@ -1627,7 +1638,7 @@ function ComposerToolbar({
             {deliveryMode !== undefined && onDeliveryModeChange ? (
               <div
                 aria-label={t(composerMessages.deliveryModeLabel)}
-                className="inline-flex h-7 items-center rounded-full border border-border bg-app-surface-soft p-0.5 text-[11px] font-medium"
+                className="inline-flex h-7 shrink-0 items-center rounded-full border border-border bg-app-surface-soft p-0.5 text-[11px] font-medium whitespace-nowrap"
                 data-delivery-mode={deliveryMode}
                 data-testid="composer-delivery-mode-toggle"
                 role="group"
@@ -1635,7 +1646,7 @@ function ComposerToolbar({
                 <button
                   aria-pressed={deliveryMode === "queue"}
                   className={cn(
-                    "inline-flex h-6 items-center rounded-full px-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
+                    "inline-flex h-6 items-center rounded-full px-2 whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
                     deliveryMode === "queue"
                       ? "bg-card text-foreground shadow-xs"
                       : "text-app-muted hover:text-foreground",
@@ -1651,7 +1662,7 @@ function ComposerToolbar({
                 <button
                   aria-pressed={deliveryMode === "steer"}
                   className={cn(
-                    "inline-flex h-6 items-center rounded-full px-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
+                    "inline-flex h-6 items-center rounded-full px-2 whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
                     deliveryMode === "steer"
                       ? "bg-primary text-primary-foreground shadow-xs"
                       : "text-app-muted hover:text-foreground",

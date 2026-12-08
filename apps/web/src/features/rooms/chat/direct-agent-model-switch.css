@@ -1,11 +1,15 @@
 .agent-model-switch {
   position: relative;
   display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   align-items: center;
 }
 
 .agent-model-switch-trigger {
   display: inline-flex;
+  min-width: 0;
   max-width: min(260px, 100%);
   align-items: center;
   gap: 5px;
@@ -28,6 +32,7 @@
 }
 
 .agent-model-switch-trigger-label {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   color: var(--app-ink);
@@ -39,6 +44,12 @@
   flex: none;
   color: var(--app-muted);
   white-space: nowrap;
+}
+
+@container (max-width: 520px) {
+  .agent-model-switch-trigger-engine {
+    display: none;
+  }
 }
 
 .agent-model-switch-trigger-chevron {

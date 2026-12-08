@@ -6,6 +6,10 @@ const globalsCss = readFileSync(
   resolve(import.meta.dirname, "../../../app/globals.css"),
   "utf8",
 );
+const modelSwitchCss = readFileSync(
+  resolve(import.meta.dirname, "./direct-agent-model-switch.css"),
+  "utf8",
+);
 
 describe("narrow chat column container query layout", () => {
   it("declares inline-size containment on the room chat column", () => {
@@ -77,6 +81,45 @@ describe("narrow chat column container query layout", () => {
     expect(narrowContainerIndex).toBeGreaterThan(baseActionsIndex);
     expect(mobileCoarseIndex).toBeGreaterThan(narrowContainerIndex);
     expect(mobileAlwaysVisibleIndex).toBeGreaterThan(mobileCoarseIndex);
+  });
+
+  it("allows the composer model switch to shrink and ellipsize instead of overlapping toolbar siblings", () => {
+    const wrapperRule = findRuleBlock(modelSwitchCss, ".agent-model-switch");
+    const triggerRule = findRuleBlock(
+      modelSwitchCss,
+      ".agent-model-switch-trigger",
+    );
+    const labelRule = findRuleBlock(
+      modelSwitchCss,
+      ".agent-model-switch-trigger-label",
+    );
+    const engineRule = findRuleBlock(
+      modelSwitchCss,
+      ".agent-model-switch-trigger-engine",
+    );
+
+    expect(wrapperRule).not.toBeNull();
+    expect(wrapperRule).toMatch(/min-width:\s*0;/u);
+    expect(wrapperRule).toMatch(/max-width:\s*100%;/u);
+
+    expect(triggerRule).not.toBeNull();
+    expect(triggerRule).toMatch(/min-width:\s*0;/u);
+
+    expect(labelRule).not.toBeNull();
+    expect(labelRule).toMatch(/min-width:\s*0;/u);
+    expect(labelRule).toMatch(/text-overflow:\s*ellipsis;/u);
+
+    expect(engineRule).not.toBeNull();
+    expect(engineRule).toMatch(/white-space:\s*nowrap;/u);
+
+    const compactEngineBlock = findAtRuleBlock(
+      modelSwitchCss,
+      "@container (max-width: 520px)",
+    );
+    expect(compactEngineBlock).not.toBeNull();
+    expect(compactEngineBlock!.body).toMatch(
+      /\.agent-model-switch-trigger-engine\s*\{[^}]*display:\s*none;/u,
+    );
   });
 });
 

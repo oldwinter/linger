@@ -2817,4 +2817,71 @@ describe("MessageComposer history", () => {
     fireEvent.keyDown(editor, { key: "ArrowUp" });
     expect(editor).toHaveValue("");
   });
+
+  it("keeps composer toolbar non-overlapping when model switch, shield addon, and Queue/Steer coexist", () => {
+    const { rerender } = render(
+      <MessageComposer
+        agentWorking
+        attachmentEnabled
+        modelSwitch={
+          <div className="agent-model-switch">
+            <button className="agent-model-switch-trigger" type="button">
+              Gemini 4 Neon Extra high
+            </button>
+          </div>
+        }
+        onSend={vi.fn()}
+        toolbarAddon={
+          <button
+            className="whitespace-nowrap"
+            data-composer-privacy-shield-trigger="true"
+            type="button"
+          >
+            Shield
+          </button>
+        }
+      />,
+    );
+
+    const attachButton = screen.getByRole("button", { name: "Attach file" });
+    const leftTools = attachButton.closest(".message-composer-toolbar-left");
+    const toolbar = leftTools?.parentElement;
+    const deliveryToggle = screen.getByTestId("composer-delivery-mode-toggle");
+
+    expect(toolbar).toHaveClass("flex-wrap");
+    expect(attachButton).toHaveClass("shrink-0");
+    expect(leftTools).toHaveClass("flex-1", "min-w-[min(100%,14rem)]");
+    expect(deliveryToggle).toHaveClass("shrink-0", "whitespace-nowrap");
+    expect(screen.getByRole("button", { name: "Queue" })).toHaveClass(
+      "whitespace-nowrap",
+    );
+    expect(screen.getByRole("button", { name: "Steer" })).toHaveClass(
+      "whitespace-nowrap",
+    );
+
+    // Group room without a direct model switch keeps natural intrinsic basis so
+    // narrow viewports wrap cleanly instead of clipping shrink-0 pills.
+    rerender(
+      <MessageComposer
+        agentWorking
+        attachmentEnabled
+        onSend={vi.fn()}
+        toolbarAddon={
+          <button
+            className="whitespace-nowrap"
+            data-composer-privacy-shield-trigger="true"
+            type="button"
+          >
+            Shield
+          </button>
+        }
+      />,
+    );
+
+    const groupLeftTools = screen
+      .getByRole("button", { name: "Attach file" })
+      .closest(".message-composer-toolbar-left");
+    expect(groupLeftTools).toHaveClass("min-w-0", "max-w-full");
+    expect(groupLeftTools).not.toHaveClass("flex-1");
+  });
 });
