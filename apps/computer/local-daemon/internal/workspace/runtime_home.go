@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -36,18 +37,39 @@ const (
 	// (still bounded by MaxDirsPerProvider when explicitly smaller).
 	DefaultRuntimeHomeMinKeepPerProvider = 4
 
-	runtimeHomeLockFile = ".runtime_lock"
+	runtimeHomeLockFile         = ".runtime_lock"
+	runtimeHomeResidentLockFile = ".resident_lock"
+	runtimeHomeEvictingPrefix   = ".evicting-"
 )
 
 // Authentication checks cannot make a newly arriving Operation fail its home claim.
 var claudeAuthCheckMu sync.Mutex
 
-var ErrRuntimeHomeInUse = errors.New("Runtime home is already in use")
+var (
+	// ErrRuntimeHomeInUse reports that another active Operation or eviction
+	// currently owns the requested Runtime home directory.
+	ErrRuntimeHomeInUse     = errors.New("Runtime home is already in use")
+	errStaleRuntimeHomeLock = errors.New("Runtime home lock was replaced during acquisition")
+)
 
-var activeRuntimeHomes = struct {
-	sync.Mutex
-	paths map[string]struct{}
-}{paths: make(map[string]struct{})}
+type runtimeHomeState struct {
+	evicting bool
+	done     chan struct{}
+}
+
+type residentHomeLease struct {
+	refs int
+	lock *os.File
+}
+
+var (
+	// residentLeaseMu serializes acquisition and final release of per-home
+	// `.resident_lock` OS locks. Lock order: residentLeaseMu -> runtimeHomeMu.
+	residentLeaseMu      sync.Mutex
+	runtimeHomeMu        sync.Mutex
+	runtimeHomeStates    = make(map[string]*runtimeHomeState)
+	residentRuntimeHomes = make(map[string]*residentHomeLease)
+)
 
 type RuntimeHomeIdentity struct {
 	TenantID     string `json:"tenant_id"`
@@ -150,10 +172,7 @@ func claimRuntimeHome(root string, identity RuntimeHomeIdentity) (*RuntimeHome, 
 		return nil, fmt.Errorf("prepare Runtime home root: %w", err)
 	}
 	homePath := filepath.Join(providerRoot, digest)
-	if err := privatefs.EnsureDir(homePath); err != nil {
-		return nil, fmt.Errorf("prepare Runtime home: %w", err)
-	}
-	return claimRuntimeHomePath(homePath)
+	return claimRuntimeHomePathWithCreate(homePath, true)
 }
 
 func touchRuntimeHome(homePath string) {
@@ -164,26 +183,227 @@ func touchRuntimeHome(homePath string) {
 	_ = os.Chtimes(homePath, now, now)
 }
 
-func claimRuntimeHomePath(homePath string) (*RuntimeHome, error) {
-	activeRuntimeHomes.Lock()
-	if _, claimed := activeRuntimeHomes.paths[homePath]; claimed {
-		activeRuntimeHomes.Unlock()
-		return nil, ErrRuntimeHomeInUse
-	}
-	activeRuntimeHomes.paths[homePath] = struct{}{}
-	activeRuntimeHomes.Unlock()
-	lock, err := LockRuntimeHome(homePath)
+func acquireVerifiedHomeLock(homePath, lockFileName string) (*os.File, error) {
+	lockPath := filepath.Join(homePath, lockFileName)
+	file, acquired, err := privatefs.AcquireLock(lockPath)
 	if err != nil {
-		activeRuntimeHomes.Lock()
-		delete(activeRuntimeHomes.paths, homePath)
-		activeRuntimeHomes.Unlock()
-		if errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	if !acquired {
+		return nil, os.ErrExist
+	}
+	fdInfo, fdErr := file.Stat()
+	pathInfo, pathErr := os.Lstat(lockPath)
+	if fdErr != nil || pathErr != nil || !pathInfo.Mode().IsRegular() || !os.SameFile(fdInfo, pathInfo) {
+		privatefs.ReleaseLock(file)
+		if errors.Is(pathErr, fs.ErrNotExist) {
+			return nil, fs.ErrNotExist
+		}
+		return nil, errStaleRuntimeHomeLock
+	}
+	homeInfo, homeErr := os.Lstat(homePath)
+	if homeErr != nil || !homeInfo.IsDir() || homeInfo.Mode()&os.ModeSymlink != 0 {
+		privatefs.ReleaseLock(file)
+		if errors.Is(homeErr, fs.ErrNotExist) {
+			return nil, fs.ErrNotExist
+		}
+		return nil, errStaleRuntimeHomeLock
+	}
+	return file, nil
+}
+
+func claimRuntimeHomePath(homePath string) (*RuntimeHome, error) {
+	return claimRuntimeHomePathWithCreate(homePath, false)
+}
+
+func claimRuntimeHomePathWithCreate(homePath string, create bool) (*RuntimeHome, error) {
+	homePath = filepath.Clean(homePath)
+	// Reserve homePath in-process before calling EnsureDir so concurrent
+	// periodic eviction cannot race between directory creation and lock claim.
+	for {
+		runtimeHomeMu.Lock()
+		if state, claimed := runtimeHomeStates[homePath]; claimed {
+			if state.evicting && create {
+				done := state.done
+				runtimeHomeMu.Unlock()
+				<-done
+				continue
+			}
+			runtimeHomeMu.Unlock()
+			return nil, ErrRuntimeHomeInUse
+		}
+		runtimeHomeStates[homePath] = &runtimeHomeState{evicting: false}
+		runtimeHomeMu.Unlock()
+		break
+	}
+
+	releaseReservation := func() {
+		runtimeHomeMu.Lock()
+		delete(runtimeHomeStates, homePath)
+		runtimeHomeMu.Unlock()
+	}
+
+	const crossProcessRetryBudget = 300 * time.Millisecond
+	deadline := time.Now().Add(crossProcessRetryBudget)
+	backoff := 2 * time.Millisecond
+	sleepBackoff := func() bool {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(backoff)
+		if backoff < 15*time.Millisecond {
+			backoff *= 2
+		}
+		return true
+	}
+
+	for {
+		if create {
+			if err := privatefs.EnsureDir(homePath); err != nil {
+				if (errors.Is(err, fs.ErrNotExist) || (runtime.GOOS == "windows" && errors.Is(err, fs.ErrPermission))) && sleepBackoff() {
+					continue
+				}
+				releaseReservation()
+				return nil, fmt.Errorf("prepare Runtime home: %w", err)
+			}
+		} else {
+			info, err := os.Lstat(homePath)
+			if err != nil {
+				releaseReservation()
+				return nil, fmt.Errorf("claim Runtime home: %w", err)
+			}
+			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				releaseReservation()
+				return nil, errors.New("Runtime home path is not a real directory")
+			}
+		}
+
+		dirBefore, _ := os.Lstat(homePath)
+		lock, err := acquireVerifiedHomeLock(homePath, runtimeHomeLockFile)
+		if err == nil {
+			touchRuntimeHome(homePath)
+			return &RuntimeHome{Path: homePath, lock: lock, claimPath: homePath}, nil
+		}
+
+		if create && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, errStaleRuntimeHomeLock) || (runtime.GOOS == "windows" && errors.Is(err, fs.ErrPermission))) {
+			if sleepBackoff() {
+				continue
+			}
+		}
+		if create && errors.Is(err, os.ErrExist) {
+			// Check whether another process only held .runtime_lock briefly to
+			// inspect or rename homePath away during eviction rather than
+			// running a live Operation.
+			dirAfter, statErr := os.Lstat(homePath)
+			if errors.Is(statErr, fs.ErrNotExist) || (dirBefore != nil && statErr == nil && !os.SameFile(dirBefore, dirAfter)) {
+				if time.Now().Before(deadline) {
+					continue
+				}
+			}
+			if sleepBackoff() {
+				continue
+			}
+		}
+
+		releaseReservation()
+		if errors.Is(err, os.ErrExist) || errors.Is(err, errStaleRuntimeHomeLock) {
 			return nil, ErrRuntimeHomeInUse
 		}
 		return nil, fmt.Errorf("claim Runtime home: %w", err)
 	}
-	touchRuntimeHome(homePath)
-	return &RuntimeHome{Path: homePath, lock: lock, claimPath: homePath}, nil
+}
+
+// IsManagedRuntimeHomePath reports whether homePath matches the isolated
+// `<root>/<provider>/<64-hex>` layout inspected and pruned by PruneRuntimeHomes.
+func IsManagedRuntimeHomePath(homePath string) bool {
+	trimmed := strings.TrimSpace(homePath)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return false
+	}
+	clean := filepath.Clean(trimmed)
+	provider := filepath.Base(filepath.Dir(clean))
+	return isSupportedProviderType(provider) && isRuntimeHomeDigestName(filepath.Base(clean))
+}
+
+// RetainManagedRuntimeHomeResident acquires a reference-counted OS lock on
+// `<homePath>/.resident_lock` when homePath is a managed runtime-home directory,
+// protecting live parked or retiring residents from both periodic and external
+// CLI `runtime-homes prune` sweeps without blocking subsequent Operation claims
+// on `.runtime_lock`. For non-managed directories it returns (nil, nil).
+func RetainManagedRuntimeHomeResident(homePath string) (func(), error) {
+	if !IsManagedRuntimeHomePath(homePath) {
+		return nil, nil
+	}
+	return RetainRuntimeHomeResident(homePath)
+}
+
+// RetainRuntimeHomeResident acquires a reference-counted `.resident_lock` OS
+// flock on homePath until the returned idempotent release callback is called.
+func RetainRuntimeHomeResident(homePath string) (func(), error) {
+	trimmed := strings.TrimSpace(homePath)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return nil, errors.New("Runtime home path must be absolute")
+	}
+	clean := filepath.Clean(trimmed)
+
+	residentLeaseMu.Lock()
+	defer residentLeaseMu.Unlock()
+
+	runtimeHomeMu.Lock()
+	if lease := residentRuntimeHomes[clean]; lease != nil && lease.refs > 0 {
+		lease.refs++
+		runtimeHomeMu.Unlock()
+		return newResidentHomeRelease(clean), nil
+	}
+	if state := runtimeHomeStates[clean]; state != nil && state.evicting {
+		runtimeHomeMu.Unlock()
+		return nil, ErrRuntimeHomeInUse
+	}
+	runtimeHomeMu.Unlock()
+
+	lock, err := acquireVerifiedHomeLock(clean, runtimeHomeResidentLockFile)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) || errors.Is(err, errStaleRuntimeHomeLock) {
+			return nil, ErrRuntimeHomeInUse
+		}
+		return nil, err
+	}
+
+	runtimeHomeMu.Lock()
+	if existing := residentRuntimeHomes[clean]; existing != nil && existing.refs > 0 {
+		existing.refs++
+		runtimeHomeMu.Unlock()
+		privatefs.ReleaseLock(lock)
+		return newResidentHomeRelease(clean), nil
+	}
+	residentRuntimeHomes[clean] = &residentHomeLease{refs: 1, lock: lock}
+	runtimeHomeMu.Unlock()
+	return newResidentHomeRelease(clean), nil
+}
+
+func newResidentHomeRelease(homePath string) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			residentLeaseMu.Lock()
+			defer residentLeaseMu.Unlock()
+
+			var toClose *os.File
+			runtimeHomeMu.Lock()
+			if lease := residentRuntimeHomes[homePath]; lease != nil {
+				lease.refs--
+				if lease.refs <= 0 {
+					toClose = lease.lock
+					delete(residentRuntimeHomes, homePath)
+				}
+			}
+			runtimeHomeMu.Unlock()
+			if toClose != nil {
+				touchRuntimeHome(homePath)
+				privatefs.ReleaseLock(toClose)
+			}
+		})
+	}
 }
 
 func (h *RuntimeHome) Close() error {
@@ -194,9 +414,9 @@ func (h *RuntimeHome) Close() error {
 		touchRuntimeHome(h.claimPath)
 		ReleaseRuntimeHomeLock(h.lock)
 		h.lock = nil
-		activeRuntimeHomes.Lock()
-		delete(activeRuntimeHomes.paths, h.claimPath)
-		activeRuntimeHomes.Unlock()
+		runtimeHomeMu.Lock()
+		delete(runtimeHomeStates, h.claimPath)
+		runtimeHomeMu.Unlock()
 	})
 	return nil
 }
@@ -508,6 +728,7 @@ func runtimeHomeLastUsed(homePath string, dirInfo fs.FileInfo) time.Time {
 	latest := dirInfo.ModTime()
 	for _, rel := range []string{
 		runtimeHomeLockFile,
+		runtimeHomeResidentLockFile,
 		"acp.log",
 		filepath.Join("gemini", "antigravity-cli", antigravityOAuthTokenFile),
 		filepath.Join("gemini", "antigravity-cli", antigravityAuthSourceFile),
@@ -519,25 +740,91 @@ func runtimeHomeLastUsed(homePath string, dirInfo fs.FileInfo) time.Time {
 	return latest
 }
 
-func isRuntimeHomeActive(homePath string) bool {
-	activeRuntimeHomes.Lock()
-	_, inProcess := activeRuntimeHomes.paths[homePath]
-	activeRuntimeHomes.Unlock()
-	if inProcess {
-		return true
-	}
-	lockPath := filepath.Join(homePath, runtimeHomeLockFile)
-	if info, err := os.Lstat(lockPath); errors.Is(err, fs.ErrNotExist) {
+func isLockFileHeld(lockPath string) bool {
+	info, err := os.Lstat(lockPath)
+	if errors.Is(err, fs.ErrNotExist) {
 		return false
-	} else if err != nil || !info.Mode().IsRegular() {
+	}
+	if err != nil || !info.Mode().IsRegular() {
 		return true
 	}
 	lock, acquired, err := privatefs.AcquireLock(lockPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
 	if err != nil || !acquired {
 		return true
 	}
 	privatefs.ReleaseLock(lock)
 	return false
+}
+
+func isRuntimeHomeActive(homePath string) bool {
+	clean := filepath.Clean(homePath)
+	runtimeHomeMu.Lock()
+	_, inProcess := runtimeHomeStates[clean]
+	resLease := residentRuntimeHomes[clean]
+	hasResident := resLease != nil && resLease.refs > 0
+	runtimeHomeMu.Unlock()
+	if inProcess || hasResident {
+		return true
+	}
+	if isLockFileHeld(filepath.Join(clean, runtimeHomeLockFile)) {
+		return true
+	}
+	return isLockFileHeld(filepath.Join(clean, runtimeHomeResidentLockFile))
+}
+
+func sweepAbandonedEvictionDir(dir string) {
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	if isLockFileHeld(filepath.Join(dir, runtimeHomeLockFile)) ||
+		isLockFileHeld(filepath.Join(dir, runtimeHomeResidentLockFile)) {
+		return
+	}
+	_ = removeDirTree(dir)
+}
+
+func randomRuntimeHomeSuffix() string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(raw[:])
+}
+
+func removeDirTree(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		child := filepath.Join(dir, entry.Name())
+		if err := os.RemoveAll(child); err != nil {
+			if runtime.GOOS == "windows" {
+				return err
+			}
+			makeOwnerWritable(child)
+			if retryErr := os.RemoveAll(child); retryErr != nil {
+				return retryErr
+			}
+		}
+	}
+	if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if runtime.GOOS == "windows" {
+			return err
+		}
+		_ = os.Chmod(dir, 0o700) //nolint:gosec // owner-only directory mode before removal
+		if retryErr := os.Remove(dir); retryErr != nil && !errors.Is(retryErr, fs.ErrNotExist) {
+			return retryErr
+		}
+	}
+	return nil
 }
 
 func pruneProviderRuntimeHomes(
@@ -558,7 +845,16 @@ func pruneProviderRuntimeHomes(
 	var active []runtimeHomeCandidate
 	var idle []runtimeHomeCandidate
 	for _, entry := range entries {
-		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() || !isRuntimeHomeDigestName(entry.Name()) {
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+			continue
+		}
+		if strings.HasPrefix(entry.Name(), runtimeHomeEvictingPrefix) {
+			if !opts.DryRun {
+				sweepAbandonedEvictionDir(filepath.Join(providerRoot, entry.Name()))
+			}
+			continue
+		}
+		if !isRuntimeHomeDigestName(entry.Name()) {
 			continue
 		}
 		homePath := filepath.Join(providerRoot, entry.Name())
@@ -648,17 +944,24 @@ func pruneProviderRuntimeHomes(
 }
 
 func evictRuntimeHomeDir(provider, homePath string, beforeRemove func(provider, homePath string) error) (removed bool, active bool, err error) {
-	activeRuntimeHomes.Lock()
-	if _, claimed := activeRuntimeHomes.paths[homePath]; claimed {
-		activeRuntimeHomes.Unlock()
+	homePath = filepath.Clean(homePath)
+	done := make(chan struct{})
+	runtimeHomeMu.Lock()
+	if _, claimed := runtimeHomeStates[homePath]; claimed {
+		runtimeHomeMu.Unlock()
 		return false, true, nil
 	}
-	activeRuntimeHomes.paths[homePath] = struct{}{}
-	activeRuntimeHomes.Unlock()
+	if lease := residentRuntimeHomes[homePath]; lease != nil && lease.refs > 0 {
+		runtimeHomeMu.Unlock()
+		return false, true, nil
+	}
+	runtimeHomeStates[homePath] = &runtimeHomeState{evicting: true, done: done}
+	runtimeHomeMu.Unlock()
 	defer func() {
-		activeRuntimeHomes.Lock()
-		delete(activeRuntimeHomes.paths, homePath)
-		activeRuntimeHomes.Unlock()
+		runtimeHomeMu.Lock()
+		delete(runtimeHomeStates, homePath)
+		runtimeHomeMu.Unlock()
+		close(done)
 	}()
 
 	info, statErr := os.Lstat(homePath)
@@ -672,10 +975,13 @@ func evictRuntimeHomeDir(provider, homePath string, beforeRemove func(provider, 
 		return false, false, errors.New("Runtime home path is not a real directory")
 	}
 
-	lock, lockErr := LockRuntimeHome(homePath)
+	lock, lockErr := acquireVerifiedHomeLock(homePath, runtimeHomeLockFile)
 	if lockErr != nil {
 		if errors.Is(lockErr, os.ErrExist) {
 			return false, true, nil
+		}
+		if errors.Is(lockErr, fs.ErrNotExist) || errors.Is(lockErr, errStaleRuntimeHomeLock) {
+			return false, false, nil
 		}
 		return false, false, lockErr
 	}
@@ -688,40 +994,88 @@ func evictRuntimeHomeDir(provider, homePath string, beforeRemove func(provider, 
 	}
 	defer releaseLock()
 
+	resLock, resLockErr := acquireVerifiedHomeLock(homePath, runtimeHomeResidentLockFile)
+	if resLockErr != nil {
+		if errors.Is(resLockErr, os.ErrExist) {
+			return false, true, nil
+		}
+		if errors.Is(resLockErr, fs.ErrNotExist) || errors.Is(resLockErr, errStaleRuntimeHomeLock) {
+			return false, false, nil
+		}
+		return false, false, resLockErr
+	}
+	resLockReleased := false
+	releaseResLock := func() {
+		if !resLockReleased {
+			privatefs.ReleaseLock(resLock)
+			resLockReleased = true
+		}
+	}
+	defer releaseResLock()
+
 	if beforeRemove != nil {
 		if err := beforeRemove(provider, homePath); err != nil {
 			return false, true, nil
 		}
 	}
 
+	if runtime.GOOS != "windows" {
+		// Atomically detach homePath from its live path while holding BOTH
+		// .runtime_lock and .resident_lock. Any concurrent Daemon claiming
+		// homePath after rename creates a brand-new directory + lock inode that
+		// this eviction never touches or unlinks.
+		stagingPath := filepath.Join(
+			filepath.Dir(homePath),
+			runtimeHomeEvictingPrefix+filepath.Base(homePath)+"-"+randomRuntimeHomeSuffix(),
+		)
+		if err := os.Rename(homePath, stagingPath); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return false, false, nil
+			}
+			return false, false, err
+		}
+		if err := removeDirTree(stagingPath); err != nil {
+			return false, false, err
+		}
+		return true, false, nil
+	}
+
+	// Windows cannot rename a directory while open file handles exist inside it.
+	// Remove all non-lock children first, then mark BOTH lock files
+	// delete-pending via os.Remove WHILE still holding their exclusive handles
+	// (preventing any concurrent process from opening them while delete-pending),
+	// close the handles so NTFS finishes unlinking them, and remove homePath
+	// only if it remains empty.
 	entries, err := os.ReadDir(homePath)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, false, nil
+		}
 		return false, false, err
 	}
 	for _, entry := range entries {
-		if entry.Name() == runtimeHomeLockFile {
+		if entry.Name() == runtimeHomeLockFile || entry.Name() == runtimeHomeResidentLockFile {
 			continue
 		}
 		child := filepath.Join(homePath, entry.Name())
 		if err := os.RemoveAll(child); err != nil {
-			if runtime.GOOS == "windows" {
-				return false, false, err
-			}
-			makeOwnerWritable(child)
-			if retryErr := os.RemoveAll(child); retryErr != nil {
-				return false, false, retryErr
-			}
+			return false, false, err
 		}
 	}
-	// Release the flock before unlinking the lock file and root directory so
-	// Windows does not reject deletion of an open handle. The in-process
-	// activeRuntimeHomes reservation remains held until this function returns.
-	releaseLock()
+	resLockPath := filepath.Join(homePath, runtimeHomeResidentLockFile)
+	if err := os.Remove(resLockPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, false, err
+	}
 	lockPath := filepath.Join(homePath, runtimeHomeLockFile)
 	if err := os.Remove(lockPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false, false, err
 	}
+	releaseResLock()
+	releaseLock()
 	if err := os.Remove(homePath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if isRuntimeHomeActive(homePath) {
+			return false, true, nil
+		}
 		return false, false, err
 	}
 	return true, false, nil

@@ -21,6 +21,7 @@ export {
   computeLumaGridFromBgraBitmap,
   createElectronScreenCapturer,
   isPrivateWindowTitle,
+  probeForegroundAppName,
   selectBestCaptureSource,
   type CommandExecutor,
   type DesktopCapturerApi,
@@ -29,6 +30,7 @@ export {
   type DesktopCapturerSourcesOptions,
   type DesktopCapturerThumbnail,
   type ElectronScreenCapturerOptions,
+  type ProbeForegroundAppOptions,
   type SelectedCaptureSource,
 } from "./electron-capturer.js";
 export {

@@ -2,7 +2,11 @@ import {
   access,
   mkdir,
   mkdtemp,
+  open,
+  readFile,
+  rename,
   rm,
+  stat,
   symlink,
   utimes,
   writeFile,
@@ -14,8 +18,10 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { resolveOapiCodegenToolsDir } from "../contracts/codegen/contracts.ts";
 import {
+  acquireNonBlockingLock,
   pruneOrphanedGoBuildTmpDirs,
   pruneShardedGoCache,
+  releaseNonBlockingLock,
   runPruneGoCache,
 } from "./prune-go-cache.mjs";
 
@@ -300,5 +306,164 @@ describe("prune-go-cache", () => {
         repoRoot,
       ),
     ).toBe(path.join("/tmp/user-home", ".cache", "linger", "teamhub-tools"));
+  });
+
+  it("closes the handle and unlinks lockPath on ENOSPC write failure so --auto never self-locks", async () => {
+    const root = await makeTempRoot("prune-go-enospc-");
+    const stateDir = path.join(root, "state");
+    const cacheDir = path.join(root, "go-build");
+    const nowMs = 1_800_000_000_000;
+    await writeCacheEntry(
+      cacheDir,
+      "ee",
+      "d",
+      "e",
+      2 * 1024 * 1024,
+      nowMs - 60 * 60 * 1000,
+    );
+
+    let closeCalls = 0;
+    let failWriteOnce = true;
+    const lockFs = {
+      open: async (target: string, flags: string) => {
+        const realHandle = await open(target, flags);
+        return {
+          writeFile: async (data: string) => {
+            if (failWriteOnce) {
+              failWriteOnce = false;
+              const enospc = Object.assign(
+                new Error("ENOSPC: no space left on device"),
+                { code: "ENOSPC" },
+              );
+              throw enospc;
+            }
+            return realHandle.writeFile(data);
+          },
+          utimes: (atime: Date, mtime: Date) => realHandle.utimes(atime, mtime),
+          close: async () => {
+            closeCalls += 1;
+            return realHandle.close();
+          },
+        };
+      },
+      readFile,
+      rename,
+      rm,
+      stat,
+      utimes,
+    };
+
+    // First --auto run hits ENOSPC while writing the PID payload to lockPath.
+    const failedRun = await runPruneGoCache({
+      auto: true,
+      env: { CI: "false" },
+      stateDir,
+      goCacheDir: cacheDir,
+      lintCacheDir: "",
+      pruneTmp: false,
+      maxMb: 1,
+      nowMs,
+      _lockFs: lockFs,
+    });
+    expect(failedRun.skipped).toBe("locked");
+    expect(closeCalls).toBe(1);
+    const lockPath = path.join(stateDir, "go-cache-prune.lock");
+    expect(await exists(lockPath)).toBe(false);
+
+    // Immediate retry (within STALE_LOCK_MS) succeeds instead of self-locking for 10 minutes.
+    const retryRun = await runPruneGoCache({
+      auto: true,
+      env: { CI: "false" },
+      stateDir,
+      goCacheDir: cacheDir,
+      lintCacheDir: "",
+      pruneTmp: false,
+      maxMb: 1,
+      minAgeMinutes: 15,
+      intervalMinutes: 15,
+      nowMs: nowMs + 1_000,
+      _lockFs: lockFs,
+    });
+    expect(retryRun.skipped).toBeNull();
+    expect(retryRun.totalFreedBytes).toBe(2 * 1024 * 1024);
+    expect(await exists(lockPath)).toBe(false);
+  });
+
+  it("prevents concurrent stale-lock takeover from deleting the winner's freshly created lock", async () => {
+    const root = await makeTempRoot("prune-go-stale-race-");
+    const stateDir = path.join(root, "state");
+    await mkdir(stateDir, { recursive: true });
+    const lockPath = path.join(stateDir, "go-cache-prune.lock");
+    const nowMs = 1_800_000_000_000;
+    const staleDate = new Date(nowMs - 20 * 60 * 1000);
+    await writeFile(lockPath, "11111:dead\n");
+    await utimes(lockPath, staleDate, staleDate);
+
+    // Deterministic interleaving: Process B observes the stale lock via stat(),
+    // pauses while Process A completes takeover and writes its fresh lock, then
+    // Process B resumes and attempts takeover. Process A's fresh lock must survive.
+    let releaseB!: () => void;
+    let bObservedStale!: () => void;
+    const bObservedPromise = new Promise<void>((resolve) => {
+      bObservedStale = resolve;
+    });
+    const bContinuePromise = new Promise<void>((resolve) => {
+      releaseB = resolve;
+    });
+    let bPausedOnce = false;
+    const fsForB = {
+      open,
+      readFile,
+      rename,
+      rm,
+      utimes,
+      stat: async (target: string) => {
+        const info = await stat(target);
+        if (target === lockPath && !bPausedOnce) {
+          bPausedOnce = true;
+          bObservedStale();
+          await bContinuePromise;
+        }
+        return info;
+      },
+    };
+
+    const leaseBPromise = acquireNonBlockingLock(lockPath, nowMs, fsForB);
+    await bObservedPromise;
+
+    const leaseA = await acquireNonBlockingLock(lockPath, nowMs);
+    expect(leaseA).not.toBeNull();
+    const lockContentAfterA = await readFile(lockPath, "utf8");
+    expect(lockContentAfterA).toBe(leaseA?.payload);
+
+    // Resume Process B after Process A already released the .reap sidecar.
+    releaseB();
+    const leaseB = await leaseBPromise;
+    expect(leaseB).toBeNull();
+
+    // Process A's freshly created lock must remain intact on disk with its exact payload.
+    expect(await exists(lockPath)).toBe(true);
+    expect(await readFile(lockPath, "utf8")).toBe(leaseA?.payload);
+
+    await releaseNonBlockingLock(leaseA);
+    expect(await exists(lockPath)).toBe(false);
+
+    // Multi-contender stress: 16 concurrent processes racing on a stale lock
+    // must yield exactly one winner.
+    await writeFile(lockPath, "22222:dead\n");
+    await utimes(lockPath, staleDate, staleDate);
+    const leases = await Promise.all(
+      Array.from({ length: 16 }, () => acquireNonBlockingLock(lockPath, nowMs)),
+    );
+    const winners = leases.filter((lease) => lease !== null);
+    expect(winners).toHaveLength(1);
+    expect(await readFile(lockPath, "utf8")).toBe(winners[0]?.payload);
+
+    // Releasing a mismatched/stale lease must never delete the current holder's lock.
+    await releaseNonBlockingLock({ lockPath, payload: "99999:wrong-token\n" });
+    expect(await exists(lockPath)).toBe(true);
+
+    await releaseNonBlockingLock(winners[0]);
+    expect(await exists(lockPath)).toBe(false);
   });
 });

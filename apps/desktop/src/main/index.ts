@@ -63,6 +63,7 @@ import { HerdrCoreBridgeModule } from "./herdr-core/module.js";
 import { HudIslandModule } from "./hud-island.js";
 import {
   createElectronScreenCapturer,
+  probeForegroundAppName,
   ScreenRecallModule,
 } from "./screen-recall/index.js";
 import {
@@ -579,6 +580,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     storeFilePath: path.join(userData, "sentinel", "ledger.json"),
     collectors: createDefaultDesktopSentinelCollectors({
       clipboard,
+      readActiveApp: () => probeForegroundAppName(),
       resolveDownloadsDir: () => app.getPath("downloads"),
     }),
   });

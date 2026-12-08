@@ -192,6 +192,7 @@ func codexLaunch(profile Profile, spec RunSpec, executable, home, key string, at
 		front: front,
 	}
 	proc.res.bind(key, profile)
+	proc.res.bindRuntimeHome(codexRuntimeHomePath(spec.RuntimeHome, home))
 	proc.transport.noticeHook = proc.dispatchNotice
 	proc.transport.serverCallHook = proc.answerServerCall
 	go func() {

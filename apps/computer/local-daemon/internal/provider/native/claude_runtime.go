@@ -219,6 +219,7 @@ func (r *claudeRuntime) launchProcess(spec RunSpec, launch claudeLaunch, front *
 	proc.stdin, proc.stdout, proc.stderr = pipes.in, pipes.out, pipes.err
 	proc.shape, proc.front, proc.mcpPath, proc.mcpCleanup, proc.release = launch.shape, front, mcpPath, mcpCleanup, release
 	proc.res.bind(launch.root, r.profile)
+	proc.res.bindRuntimeHome(claudeRuntimeHomePath(spec.RuntimeHome, launch.root))
 	proc.startOwned(cmd)
 	return proc, nil
 }

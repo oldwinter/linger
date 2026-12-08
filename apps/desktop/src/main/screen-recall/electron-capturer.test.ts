@@ -7,6 +7,7 @@ import {
   computeLumaGridFromBgraBitmap,
   createElectronScreenCapturer,
   isPrivateWindowTitle,
+  probeForegroundAppName,
   selectBestCaptureSource,
   type DesktopCapturerSourceLike,
   type DesktopCapturerSourcesOptions,
@@ -799,6 +800,46 @@ describe("electron-capturer", () => {
         "C:\\Windows\\System32\\WindowsPowerShell\\v1.0;C:\\Windows\\System32;C:\\Windows",
       );
       expect(winEnv.TEMP).toBeUndefined();
+    });
+  });
+
+  describe("probeForegroundAppName", () => {
+    it("resolves foreground application names across darwin, win32, and linux and fails safely on errors", async () => {
+      expect(
+        await probeForegroundAppName({
+          platform: "darwin",
+          execCommand: async () => "1Password\ncom.1password.1password\nVault",
+        }),
+      ).toBe("1Password");
+
+      expect(
+        await probeForegroundAppName({
+          platform: "win32",
+          execCommand: async () => "42\nKeePassXC\nVault - KeePassXC",
+        }),
+      ).toBe("KeePassXC");
+
+      expect(
+        await probeForegroundAppName({
+          platform: "linux",
+          execCommand: async (file) => {
+            if (file === "xdotool") return "12345\nBitwarden";
+            if (file === "xprop") {
+              return 'WM_CLASS(STRING) = "bitwarden", "Bitwarden"';
+            }
+            return null;
+          },
+        }),
+      ).toBe("Bitwarden");
+
+      expect(
+        await probeForegroundAppName({
+          platform: "darwin",
+          execCommand: async () => {
+            throw new Error("osascript failed");
+          },
+        }),
+      ).toBeUndefined();
     });
   });
 });

@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 // The test binary runs with residency off; a test that needs it raises its
@@ -592,4 +596,95 @@ func (s *stubbornResident) alive() bool           { return true }
 func (s *stubbornResident) residentAttrs() []any  { return nil }
 func (s *stubbornResident) stop() bool {
 	return s.res.stop(func() bool { return s.confirm.Load() })
+}
+
+func TestResidentTableParkAndHoldManageRuntimeHomeLock(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	homePath := filepath.Join(root, "codex", strings.Repeat("1a", 32))
+	if err := os.MkdirAll(homePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homePath, "state.txt"), []byte("parked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	_ = os.Chtimes(homePath, old, old)
+
+	table := newFakeTable(4)
+	p := newFakeResident(homePath, nil)
+	p.res.bindRuntimeHome(homePath)
+	if !table.park(p, fakeFence(), false, quietLogger(), nil) {
+		t.Fatal("park refused")
+	}
+	_ = os.Chtimes(homePath, old, old)
+	_ = os.Chtimes(filepath.Join(homePath, ".resident_lock"), old, old)
+
+	// External-style prune (BeforeRemove == nil) must see .resident_lock and skip homePath.
+	report, err := localworkspace.PruneRuntimeHomes(root, localworkspace.RuntimeHomePruneOptions{
+		Providers:          []string{"codex"},
+		MaxIdleAge:         time.Hour,
+		MinKeepPerProvider: 0,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.TotalActiveDirs != 1 || report.TotalRemovedDirs != 0 {
+		t.Fatalf("prune evicted parked resident home: %+v", report)
+	}
+
+	// Retiring the resident stops it and releases .resident_lock.
+	count, wait := table.retireHome("runtime_home_prune", homePath)
+	if err := wait(); count != 1 || err != nil {
+		t.Fatalf("retireHome = %d %v", count, err)
+	}
+	_ = os.Chtimes(homePath, old, old)
+	_ = os.Chtimes(filepath.Join(homePath, ".resident_lock"), old, old)
+	afterStop, err := localworkspace.PruneRuntimeHomes(root, localworkspace.RuntimeHomePruneOptions{
+		Providers:          []string{"codex"},
+		MaxIdleAge:         time.Hour,
+		MinKeepPerProvider: 0,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterStop.TotalRemovedDirs != 1 || afterStop.TotalAfterDirs != 0 {
+		t.Fatalf("expected retired resident home to be prunable: %+v", afterStop)
+	}
+
+	// Unconfirmed stop via hold() keeps .resident_lock held until confirmed stop.
+	heldPath := filepath.Join(root, "codex", strings.Repeat("2b", 32))
+	if err := os.MkdirAll(heldPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(heldPath, old, old)
+	stubTable := newResidentTable[*stubbornResident]("stubborn")
+	var confirm atomic.Bool
+	stuck := &stubbornResident{confirm: &confirm}
+	stuck.res.bind(heldPath, Profile{})
+	stuck.res.bindRuntimeHome(heldPath)
+	stubTable.hold(stuck)
+	_ = os.Chtimes(heldPath, old, old)
+	_ = os.Chtimes(filepath.Join(heldPath, ".resident_lock"), old, old)
+	heldReport, err := localworkspace.PruneRuntimeHomes(root, localworkspace.RuntimeHomePruneOptions{
+		Providers:          []string{"codex"},
+		MaxIdleAge:         time.Hour,
+		MinKeepPerProvider: 0,
+	}, nil)
+	if err != nil || heldReport.TotalActiveDirs != 1 || heldReport.TotalRemovedDirs != 0 {
+		t.Fatalf("held unconfirmed resident home was not protected: %+v err=%v", heldReport, err)
+	}
+	confirm.Store(true)
+	if !stubTable.retire(stuck) {
+		t.Fatal("confirmed retire failed")
+	}
+	_ = os.Chtimes(heldPath, old, old)
+	_ = os.Chtimes(filepath.Join(heldPath, ".resident_lock"), old, old)
+	finalReport, err := localworkspace.PruneRuntimeHomes(root, localworkspace.RuntimeHomePruneOptions{
+		Providers:          []string{"codex"},
+		MaxIdleAge:         time.Hour,
+		MinKeepPerProvider: 0,
+	}, nil)
+	if err != nil || finalReport.TotalRemovedDirs != 1 {
+		t.Fatalf("expected confirmed-stopped held home to be prunable: %+v err=%v", finalReport, err)
+	}
 }

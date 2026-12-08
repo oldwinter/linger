@@ -650,6 +650,54 @@ function encodeThumbnail(
   return null;
 }
 
+export interface ProbeForegroundAppOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly execCommand?: CommandExecutor;
+  readonly timeoutMs?: number;
+  readonly now?: () => number;
+}
+
+/**
+ * Probes the OS foreground application name using minimal, secret-free bounded
+ * subprocesses (`osascript`, `powershell.exe` with `windowsHide: true`, or
+ * `xdotool`/`xprop`), returning `undefined` when unavailable.
+ */
+export async function probeForegroundAppName(
+  options: ProbeForegroundAppOptions = {},
+): Promise<string | undefined> {
+  const platform = options.platform ?? process.platform;
+  const now = options.now ?? (() => Date.now());
+  const execCommand: CommandExecutor =
+    options.execCommand ??
+    ((file, args, timeoutMs) =>
+      defaultExecCommand(file, args, timeoutMs, platform));
+  const timeoutMs = clamp(
+    Math.round(options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS),
+    MIN_PROBE_TIMEOUT_MS,
+    MAX_PROBE_TIMEOUT_MS,
+  );
+  try {
+    let windowInfo: ActiveWindowInfo | null = null;
+    switch (platform) {
+      case "darwin":
+        windowInfo = await probeMacActiveWindow(execCommand, timeoutMs);
+        break;
+      case "win32":
+        windowInfo = await probeWindowsActiveWindow(execCommand, timeoutMs);
+        break;
+      case "linux":
+        windowInfo = await probeLinuxActiveWindow(execCommand, timeoutMs, now);
+        break;
+      default:
+        return undefined;
+    }
+    const appName = windowInfo?.appName.trim();
+    return appName ? appName : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Creates a `ScreenCapturer` backed by Electron's `desktopCapturer` with
  * macOS Screen Recording permission gating, lightweight cross-platform active

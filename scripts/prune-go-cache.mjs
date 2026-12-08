@@ -8,11 +8,14 @@
 //     [--max-mb 2048] [--lint-max-mb 512] [--min-age-minutes 15]
 //     [--tmp-max-age-minutes 60] [--interval-minutes 15] [--no-tmp]
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   lstat,
   mkdir,
   open,
   readdir,
+  readFile,
+  rename,
   rm,
   stat,
   utimes,
@@ -352,28 +355,127 @@ export async function pruneOrphanedGoBuildTmpDirs(
   return result;
 }
 
-async function acquireNonBlockingLock(lockPath, nowMs) {
+const DEFAULT_LOCK_FS = {
+  open,
+  readFile,
+  rename,
+  rm,
+  stat,
+  utimes,
+};
+
+function isSameStatIdentity(left, right) {
+  if (!left || !right) return false;
+  if (left.mtimeMs !== right.mtimeMs || left.size !== right.size) return false;
+  if (
+    typeof left.ino === "number" &&
+    typeof right.ino === "number" &&
+    left.ino !== 0 &&
+    right.ino !== 0 &&
+    left.ino !== right.ino
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function createExclusiveLockFile(lockPath, payload, nowMs, fsOps) {
+  const handle = await fsOps.open(lockPath, "wx");
+  let committed = false;
   try {
-    const handle = await open(lockPath, "wx");
-    await handle.writeFile(`${process.pid}\n`);
-    await handle.close();
-    return true;
+    await handle.writeFile(payload);
+    if (typeof handle.utimes === "function") {
+      const when = new Date(nowMs);
+      await handle.utimes(when, when).catch(() => {});
+    }
+    committed = true;
+  } finally {
+    await handle.close().catch(() => {});
+    if (!committed) {
+      await fsOps.rm(lockPath, { force: true }).catch(() => {});
+    }
+  }
+}
+
+export async function acquireNonBlockingLock(
+  lockPath,
+  nowMs,
+  fsOps = DEFAULT_LOCK_FS,
+) {
+  const payload = `${process.pid}:${randomUUID()}\n`;
+  try {
+    await createExclusiveLockFile(lockPath, payload, nowMs, fsOps);
+    return { lockPath, payload };
   } catch (error) {
-    if (error?.code !== "EEXIST") return false;
+    if (error?.code !== "EEXIST") return null;
+  }
+
+  let staleInfo;
+  try {
+    staleInfo = await fsOps.stat(lockPath);
+  } catch {
+    return null;
+  }
+  if (nowMs - staleInfo.mtimeMs < STALE_LOCK_MS) {
+    return null;
+  }
+
+  // Serialize stale-lock recovery with an exclusive sidecar reap lock so two
+  // concurrent processes observing the same stale lock cannot let Process B
+  // unlink Process A's freshly created valid lock.
+  const reapPath = `${lockPath}.reap`;
+  const reapPayload = `${process.pid}:${randomUUID()}\n`;
+  try {
+    await createExclusiveLockFile(reapPath, reapPayload, nowMs, fsOps);
+  } catch (error) {
+    if (error?.code !== "EEXIST") return null;
+    try {
+      const reapInfo = await fsOps.stat(reapPath);
+      if (nowMs - reapInfo.mtimeMs < STALE_LOCK_MS) {
+        return null;
+      }
+      const retiredReap = `${reapPath}.stale.${process.pid}.${randomUUID()}`;
+      await fsOps.rename(reapPath, retiredReap);
+      await fsOps.rm(retiredReap, { force: true }).catch(() => {});
+      await createExclusiveLockFile(reapPath, reapPayload, nowMs, fsOps);
+    } catch {
+      return null;
+    }
   }
 
   try {
-    const info = await stat(lockPath);
-    if (nowMs - info.mtimeMs < STALE_LOCK_MS) {
-      return false;
+    const currentInfo = await fsOps.stat(lockPath);
+    if (
+      nowMs - currentInfo.mtimeMs < STALE_LOCK_MS ||
+      !isSameStatIdentity(staleInfo, currentInfo)
+    ) {
+      return null;
     }
-    await rm(lockPath, { force: true });
-    const handle = await open(lockPath, "wx");
-    await handle.writeFile(`${process.pid}\n`);
-    await handle.close();
-    return true;
+    const retiredLock = `${lockPath}.stale.${process.pid}.${randomUUID()}`;
+    await fsOps.rename(lockPath, retiredLock);
+    await fsOps.rm(retiredLock, { force: true }).catch(() => {});
+    await createExclusiveLockFile(lockPath, payload, nowMs, fsOps);
+    return { lockPath, payload };
   } catch {
-    return false;
+    return null;
+  } finally {
+    await releaseNonBlockingLock(
+      { lockPath: reapPath, payload: reapPayload },
+      fsOps,
+    );
+  }
+}
+
+export async function releaseNonBlockingLock(lease, fsOps = DEFAULT_LOCK_FS) {
+  if (!lease?.lockPath) return;
+  try {
+    const content = await fsOps.readFile(lease.lockPath, "utf8");
+    if (content !== lease.payload) {
+      return;
+    }
+    await fsOps.rm(lease.lockPath, { force: true });
+  } catch {
+    // Already removed or unreadable; never unlink another holder's lock.
   }
 }
 
@@ -416,23 +518,23 @@ export async function runPruneGoCache(options = {}) {
     60 *
     1000;
 
-  let lockAcquired = false;
+  const lockFs = options._lockFs ?? DEFAULT_LOCK_FS;
+  let lockLease = null;
   if (auto) {
     if (await isRecentlyPruned(stampPath, intervalMs, nowMs)) {
       return { skipped: "interval", totalFreedBytes: 0 };
     }
     await mkdir(stateDir, { recursive: true });
-    lockAcquired = await acquireNonBlockingLock(lockPath, nowMs);
-    if (!lockAcquired) {
+    lockLease = await acquireNonBlockingLock(lockPath, nowMs, lockFs);
+    if (!lockLease) {
       return { skipped: "locked", totalFreedBytes: 0 };
-    }
-    if (await isRecentlyPruned(stampPath, intervalMs, nowMs)) {
-      await rm(lockPath, { force: true }).catch(() => {});
-      return { skipped: "interval", totalFreedBytes: 0 };
     }
   }
 
   try {
+    if (auto && (await isRecentlyPruned(stampPath, intervalMs, nowMs))) {
+      return { skipped: "interval", totalFreedBytes: 0 };
+    }
     const maxBytes =
       parsePositiveNumber(
         options.maxMb ?? env.LINGER_GO_CACHE_MAX_MB,
@@ -503,8 +605,8 @@ export async function runPruneGoCache(options = {}) {
         goCache.freedBytes + lintCache.freedBytes + tmp.freedBytes,
     };
   } finally {
-    if (lockAcquired) {
-      await rm(lockPath, { force: true }).catch(() => {});
+    if (lockLease) {
+      await releaseNonBlockingLock(lockLease, lockFs);
     }
   }
 }

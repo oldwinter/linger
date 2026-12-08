@@ -19,6 +19,7 @@ export {
   ElectronClipboardCollector,
   hasConcealedClipboardFormat,
   toElectronOsClipboardFormat,
+  type ActiveAppReader,
   type DefaultDesktopSentinelCollectorsOptions,
   type ElectronClipboardCollectorOptions,
   type ElectronClipboardLike,

@@ -31,12 +31,7 @@ func startPeriodicRuntimeHomePrune(ctx context.Context, root string, interval ti
 				return
 			case <-ticker.C:
 				opts := localworkspace.DefaultRuntimeHomePruneOptions()
-				opts.BeforeRemove = func(provider, homePath string) error {
-					if provider == "antigravity" {
-						return native.StopParkedAntigravityResidentForHome(homePath)
-					}
-					return nil
-				}
+				opts.BeforeRemove = native.StopParkedResidentForHome
 				if _, err := localworkspace.PruneRuntimeHomes(root, opts, logger); err != nil && logger != nil {
 					logger.Warn("runtime_homes.periodic_prune_failed", "root", root, "error", err)
 				}
