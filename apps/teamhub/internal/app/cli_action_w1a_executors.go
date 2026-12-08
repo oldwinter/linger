@@ -87,6 +87,12 @@ func (h cliActionHandlerFunc) Execute(ctx context.Context, decision typedcard.Cl
 	return h.execute(ctx, decision, req)
 }
 
+// cliActionFailed settles a confirmed CLI action card in the terminal "failed"
+// state with a sanitized human-readable outcome without triggering runner retries.
+func cliActionFailed(outcome string) (typedcard.DecisionResult, error) {
+	return typedcard.DecisionResult{Status: "failed", Outcome: outcome}, nil
+}
+
 // registerW1ACliActionHandlers binds all 11 Wave 1A Tier C confirmation
 // executors on the App's CliActionRegistry so approved cards execute cleanly.
 func (a *App) registerW1ACliActionHandlers() {
@@ -136,11 +142,11 @@ func (a *App) privacyPolicyDowngradeExecutor() CliActionHandler {
 		execute: func(ctx context.Context, _ typedcard.ClaimedDecision, req typedcard.CliActionConfirmationRequest) (typedcard.DecisionResult, error) {
 			var params privacyPolicyDowngradeParams
 			if err := json.Unmarshal(req.Params, &params); err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "invalid policy parameters"}, nil
+				return cliActionFailed("invalid policy parameters")
 			}
 			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computer unavailable"}, nil
+				return cliActionFailed("local computer unavailable")
 			}
 			saved, err := a.applyPrivacyPolicyUpdate(ctx, computer, localailab.PrivacyPolicyState{
 				Mode:                   params.Mode,
@@ -149,7 +155,7 @@ func (a *App) privacyPolicyDowngradeExecutor() CliActionHandler {
 				LocalClassifierEnabled: params.LocalClassifierEnabled,
 			})
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "could not apply privacy policy"}, nil
+				return cliActionFailed("could not apply privacy policy")
 			}
 			return typedcard.DecisionResult{
 				Status: "succeeded",
@@ -186,11 +192,11 @@ func (a *App) privacyRoutingDowngradeExecutor() CliActionHandler {
 		execute: func(ctx context.Context, _ typedcard.ClaimedDecision, req typedcard.CliActionConfirmationRequest) (typedcard.DecisionResult, error) {
 			var params privacyRoutingDowngradeParams
 			if err := json.Unmarshal(req.Params, &params); err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "invalid routing parameters"}, nil
+				return cliActionFailed("invalid routing parameters")
 			}
 			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computer unavailable"}, nil
+				return cliActionFailed("local computer unavailable")
 			}
 			saved, err := a.applyPrivacyRoutingUpdate(ctx, computer, localailab.TaskRoutingPolicy{
 				TaskKind:                     params.TaskKind,
@@ -202,7 +208,7 @@ func (a *App) privacyRoutingDowngradeExecutor() CliActionHandler {
 				RequirePrivacyAirlockOnCloud: params.RequirePrivacyAirlockOnCloud,
 			})
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "could not apply routing policy"}, nil
+				return cliActionFailed("could not apply routing policy")
 			}
 			return typedcard.DecisionResult{
 				Status: "succeeded",
@@ -234,15 +240,15 @@ func (a *App) privacyGlossaryMutateExecutor() CliActionHandler {
 		execute: func(ctx context.Context, _ typedcard.ClaimedDecision, req typedcard.CliActionConfirmationRequest) (typedcard.DecisionResult, error) {
 			var params privacyGlossaryMutateParams
 			if err := json.Unmarshal(req.Params, &params); err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "invalid glossary parameters"}, nil
+				return cliActionFailed("invalid glossary parameters")
 			}
 			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computer unavailable"}, nil
+				return cliActionFailed("local computer unavailable")
 			}
 			cfg, err := a.localAiLabService().GetPrivacyRouterConfig(ctx, computer.Owner.TenantID, computer.ComputerID)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "privacy config unavailable"}, nil
+				return cliActionFailed("privacy config unavailable")
 			}
 			switch params.Mode {
 			case "clear":
@@ -258,15 +264,15 @@ func (a *App) privacyGlossaryMutateExecutor() CliActionHandler {
 					filtered = append(filtered, entry)
 				}
 				if !removed {
-					return typedcard.DecisionResult{Status: "failed", Outcome: "glossary term no longer exists"}, nil
+					return cliActionFailed("glossary term no longer exists")
 				}
 				cfg.Glossary = filtered
 			default:
-				return typedcard.DecisionResult{Status: "failed", Outcome: "unsupported glossary mutation mode"}, nil
+				return cliActionFailed("unsupported glossary mutation mode")
 			}
 			saved, err := a.localAiLabService().SavePrivacyRouterConfig(ctx, cfg)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "could not save updated glossary"}, nil
+				return cliActionFailed("could not save updated glossary")
 			}
 			if localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
 				_, _ = a.dispatchDaemonLocalAiControl(ctx, computer, "update_glossary", map[string]any{
@@ -286,15 +292,15 @@ func (a *App) privacyVaultClearExecutor() CliActionHandler {
 		execute: func(ctx context.Context, _ typedcard.ClaimedDecision, req typedcard.CliActionConfirmationRequest) (typedcard.DecisionResult, error) {
 			var params privacyVaultClearParams
 			if err := json.Unmarshal(req.Params, &params); err != nil || !isSafeLocalAiPathSegment(params.SessionID) {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "invalid session_id"}, nil
+				return cliActionFailed("invalid session_id")
 			}
 			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computer unavailable"}, nil
+				return cliActionFailed("local computer unavailable")
 			}
 			if localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
 				if _, err := a.dispatchDaemonLocalAiControl(ctx, computer, "purge_vault", map[string]any{"session_id": params.SessionID}); err != nil {
-					return typedcard.DecisionResult{Status: "failed", Outcome: "could not purge session vault"}, nil
+					return cliActionFailed("could not purge session vault")
 				}
 			}
 			return typedcard.DecisionResult{
@@ -310,17 +316,17 @@ func (a *App) modelsConfirmActionExecutor(expectedAction string) CliActionHandle
 		execute: func(ctx context.Context, _ typedcard.ClaimedDecision, req typedcard.CliActionConfirmationRequest) (typedcard.DecisionResult, error) {
 			var params modelsActionConfirmParams
 			if err := json.Unmarshal(req.Params, &params); err != nil || params.Action != expectedAction || !localModelIDPattern.MatchString(params.ModelID) {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "invalid model action parameters"}, nil
+				return cliActionFailed("invalid model action parameters")
 			}
 			if a.localComputers == nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computers service unavailable"}, nil
+				return cliActionFailed("local computers service unavailable")
 			}
 			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computer unavailable"}, nil
+				return cliActionFailed("local computer unavailable")
 			}
 			if !localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computer is offline"}, nil
+				return cliActionFailed("local computer is offline")
 			}
 			refusal, err := a.localComputers.ActOnLocalModels(ctx, roomagent.LocalModelActionCommand{
 				TenantID:     computer.Owner.TenantID,
@@ -334,10 +340,10 @@ func (a *App) modelsConfirmActionExecutor(expectedAction string) CliActionHandle
 				ExpiresAt:    time.Now().UTC().Add(localModelActionLifetime),
 			})
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local model action failed"}, nil
+				return cliActionFailed("local model action failed")
 			}
 			if refusal != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "refused: " + refusal.Code}, nil
+				return cliActionFailed("refused: " + refusal.Code)
 			}
 			return typedcard.DecisionResult{
 				Status: "succeeded",
@@ -352,18 +358,18 @@ func (a *App) modelsKitApplyExecutor() CliActionHandler {
 		execute: func(ctx context.Context, _ typedcard.ClaimedDecision, req typedcard.CliActionConfirmationRequest) (typedcard.DecisionResult, error) {
 			var params modelsKitApplyParams
 			if err := json.Unmarshal(req.Params, &params); err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "invalid kit apply parameters"}, nil
+				return cliActionFailed("invalid kit apply parameters")
 			}
 			management, ok := a.localComputers.(roomagent.LocalModelsKitManagement)
 			if !ok || management == nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "kit update service unavailable"}, nil
+				return cliActionFailed("kit update service unavailable")
 			}
 			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computer unavailable"}, nil
+				return cliActionFailed("local computer unavailable")
 			}
 			if !localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computer is offline"}, nil
+				return cliActionFailed("local computer is offline")
 			}
 			var forceRetry *bool
 			if params.ForceRetry {
@@ -381,14 +387,14 @@ func (a *App) modelsKitApplyExecutor() CliActionHandler {
 				ExpiresAt:    time.Now().UTC().Add(localModelActionLifetime),
 			})
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "kit update failed"}, nil
+				return cliActionFailed("kit update failed")
 			}
 			if !result.Accepted {
 				code := "kit update refused"
 				if result.Refusal != nil && result.Refusal.Code != "" {
 					code = "refused: " + result.Refusal.Code
 				}
-				return typedcard.DecisionResult{Status: "failed", Outcome: code}, nil
+				return cliActionFailed(code)
 			}
 			return typedcard.DecisionResult{
 				Status: "succeeded",
@@ -429,26 +435,26 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 		execute: func(ctx context.Context, _ typedcard.ClaimedDecision, req typedcard.CliActionConfirmationRequest) (typedcard.DecisionResult, error) {
 			var params modelsSourceSwitchParams
 			if err := json.Unmarshal(req.Params, &params); err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "invalid switch parameters"}, nil
+				return cliActionFailed("invalid switch parameters")
 			}
 			management, ok := a.localComputers.(roomagent.ModelSourceManagement)
 			if !ok || management == nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "model source service unavailable"}, nil
+				return cliActionFailed("model source service unavailable")
 			}
 			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computer unavailable"}, nil
+				return cliActionFailed("local computer unavailable")
 			}
 			if !localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computer is offline"}, nil
+				return cliActionFailed("local computer is offline")
 			}
 			currentRaw, err := management.LocalComputerModelSource(ctx, modelSourceTarget(computer))
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "could not inspect model source"}, nil
+				return cliActionFailed("could not inspect model source")
 			}
 			currentPub, err := publicModelSourceStatus(currentRaw)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "invalid current model source"}, nil
+				return cliActionFailed("invalid current model source")
 			}
 			directPi := currentPub.DirectPi != nil && *currentPub.DirectPi
 			switchReq := httpapi.ModelSourceSwitchRequest{
@@ -459,15 +465,15 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 				switchReq.Runtime = &rt
 			}
 			if params.LocalModelID != "" {
-				id := httpapi.LocalModelId(params.LocalModelID)
+				id := params.LocalModelID
 				switchReq.LocalModelId = &id
 			}
 			if switchReq.Mode == httpapi.ModelSourceModeByok {
 				if !currentPub.Byok.Configured || !currentPub.Byok.KeySaved || currentPub.Byok.BaseUrl == nil || currentPub.Byok.Protocol == nil {
-					return typedcard.DecisionResult{Status: "failed", Outcome: "saved BYOK configuration is missing"}, nil
+					return cliActionFailed("saved BYOK configuration is missing")
 				}
 				if err := validateByokProbeBaseURL(ctx, *currentPub.Byok.BaseUrl); err != nil {
-					return typedcard.DecisionResult{Status: "failed", Outcome: "saved BYOK URL blocked by SSRF policy"}, nil
+					return cliActionFailed("saved BYOK URL blocked by SSRF policy")
 				}
 				reuse := true
 				modelID := strings.TrimSpace(params.ModelID)
@@ -489,13 +495,13 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 				Mode: switchReq.Mode, Runtime: commandRuntime, LocalModelId: switchReq.LocalModelId, Byok: switchReq.Byok,
 			})
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "could not encode switch command"}, nil
+				return cliActionFailed("could not encode switch command")
 			}
 			applyCtx, cancelApply := context.WithTimeout(ctx, modelSourceApplyLifetime)
 			defer cancelApply()
 			status, err := management.ApplyLocalComputerModelSource(applyCtx, modelSourceTarget(computer), command)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "model source switch refused or failed"}, nil
+				return cliActionFailed("model source switch refused or failed")
 			}
 			if a.agents != nil {
 				effort := ""
@@ -535,14 +541,14 @@ func (a *App) modelsMagpieTakeoverExecutor() CliActionHandler {
 		execute: func(ctx context.Context, _ typedcard.ClaimedDecision, req typedcard.CliActionConfirmationRequest) (typedcard.DecisionResult, error) {
 			var params modelsMagpieTakeoverParams
 			if err := json.Unmarshal(req.Params, &params); err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "invalid magpie takeover parameters"}, nil
+				return cliActionFailed("invalid magpie takeover parameters")
 			}
 			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computer unavailable"}, nil
+				return cliActionFailed("local computer unavailable")
 			}
 			if !localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computer is offline"}, nil
+				return cliActionFailed("local computer is offline")
 			}
 			payload := map[string]any{}
 			if len(params.Runtimes) > 0 {
@@ -562,7 +568,7 @@ func (a *App) modelsMagpieTakeoverExecutor() CliActionHandler {
 			}
 			status, err := a.dispatchLocalGatewayControl(ctx, computer, "local_gateway_takeover", payload)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: fmt.Sprintf("magpie takeover failed: %s", err.Error())}, nil
+				return cliActionFailed(fmt.Sprintf("magpie takeover failed: %s", err.Error()))
 			}
 			return typedcard.DecisionResult{
 				Status: "succeeded",
@@ -577,14 +583,14 @@ func (a *App) modelsMagpieRestoreExecutor() CliActionHandler {
 		execute: func(ctx context.Context, _ typedcard.ClaimedDecision, req typedcard.CliActionConfirmationRequest) (typedcard.DecisionResult, error) {
 			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computer unavailable"}, nil
+				return cliActionFailed("local computer unavailable")
 			}
 			if !localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
-				return typedcard.DecisionResult{Status: "failed", Outcome: "local computer is offline"}, nil
+				return cliActionFailed("local computer is offline")
 			}
 			status, err := a.dispatchLocalGatewayControl(ctx, computer, "local_gateway_restore", nil)
 			if err != nil {
-				return typedcard.DecisionResult{Status: "failed", Outcome: fmt.Sprintf("magpie restore failed: %s", err.Error())}, nil
+				return cliActionFailed(fmt.Sprintf("magpie restore failed: %s", err.Error()))
 			}
 			return typedcard.DecisionResult{
 				Status: "succeeded",

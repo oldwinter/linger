@@ -69,12 +69,12 @@ func (f *fakeW1AComputers) LocalComputerModelSource(_ context.Context, _ roomage
 }
 
 func (f *fakeW1AComputers) ApplyLocalComputerModelSource(_ context.Context, _ roomagent.ModelSourceTarget, cmd nodeservicesinternal.ModelSourceApplyCommand) (nodeservicesinternal.ModelSourceStatus, error) {
-	f.modelSourceStatus.Mode = nodeservicesinternal.ModelSourceMode(cmd.Mode)
+	f.modelSourceStatus.Mode = cmd.Mode
 	if cmd.Runtime != nil {
-		f.modelSourceStatus.Runtime = nodeservicesinternal.ModelSourceRuntime(*cmd.Runtime)
+		f.modelSourceStatus.Runtime = *cmd.Runtime
 	}
 	if cmd.LocalModelId != nil {
-		f.modelSourceStatus.RuntimeModel = "localmodels/" + string(*cmd.LocalModelId)
+		f.modelSourceStatus.RuntimeModel = "localmodels/" + *cmd.LocalModelId
 	} else if cmd.Byok != nil {
 		f.modelSourceStatus.RuntimeModel = cmd.Byok.ModelId
 	}

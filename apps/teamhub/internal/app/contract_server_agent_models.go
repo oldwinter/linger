@@ -123,7 +123,7 @@ func (a *App) getAgentModelsStatus(c *gin.Context) {
 				for _, row := range view.Models {
 					switch row.Model.State {
 					case httpapi.LocalModelStateLoaded:
-						loaded = append(loaded, string(row.Model.Id))
+						loaded = append(loaded, row.Model.Id)
 						downloadedCount++
 					case httpapi.LocalModelStateLoading, httpapi.LocalModelStateIdle:
 						downloadedCount++
@@ -1429,7 +1429,7 @@ func projectAgentModelListItem(row httpapi.LocalModelView) teamhubagentapi.Agent
 		displayName = strings.TrimSpace(m.Name)
 	}
 	if displayName == "" {
-		displayName = string(m.Id)
+		displayName = m.Id
 	}
 	engine := ""
 	if m.Engine != nil {
@@ -1446,7 +1446,7 @@ func projectAgentModelListItem(row httpapi.LocalModelView) teamhubagentapi.Agent
 		ctxLen = int(m.ContextTokens)
 	}
 	return teamhubagentapi.AgentModelsListItem{
-		Id:                string(m.Id),
+		Id:                m.Id,
 		DisplayName:       clampUTF8(StripHostPaths(displayName), 200),
 		State:             string(m.State),
 		Quantization:      clampUTF8(strings.TrimSpace(m.Quant), 64),
