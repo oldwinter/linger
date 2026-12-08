@@ -73,9 +73,11 @@ type desktopPermissionRequest struct {
 	Permission string `json:"permission,omitempty"`
 }
 
-// desktopLine is any line the Desktop app writes to the Daemon's stdin.
+// desktopLine is any line the Desktop app writes to the Daemon's stdin or
+// Desktop control socket.
 type desktopLine struct {
 	Type        string                        `json:"type"`
+	AuthToken   string                        `json:"auth_token,omitempty"`
 	Features    []string                      `json:"features"`
 	ID          string                        `json:"id"`
 	OK          bool                          `json:"ok"`
