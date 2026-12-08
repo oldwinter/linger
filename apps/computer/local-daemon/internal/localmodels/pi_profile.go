@@ -831,24 +831,6 @@ func ReadUserPiModelsReadOnly(userHomeDir string) (map[string]piProviderEntry, e
 	return out, nil
 }
 
-func managedPiMissingUserProviders(stateDir, userHomeDir string) bool {
-	if stateDir == "" || strings.TrimSpace(userHomeDir) == "" {
-		return false
-	}
-	userProviders, err := ReadUserPiModelsReadOnly(userHomeDir)
-	if err != nil || len(userProviders) == 0 {
-		return false
-	}
-	managed := readManagedPiModels(ManagedPiDir(stateDir))
-	for id := range userProviders {
-		entry, ok := managed[id]
-		if !ok || len(entry.Models) == 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // logPiCatalogWritten records provider-level add/remove/keep diffs whenever
 // managed pi-home/.pi/agent/models.json is written (Issue #497 observability).
 // Strictly logs provider IDs and integer counts — never API keys or URLs.
