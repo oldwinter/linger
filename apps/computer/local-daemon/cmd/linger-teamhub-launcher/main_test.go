@@ -147,8 +147,9 @@ func main() {
 	if err := os.MkdirAll(filepath.Dir(binaryPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("go", "build", "-o", binaryPath, ".")
+	cmd := exec.Command("go", "build", "-trimpath", "-o", binaryPath, ".")
 	cmd.Dir = srcDir
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build fake node fixture failed: %v\n%s", err, string(out))
 	}

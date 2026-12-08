@@ -21,9 +21,10 @@ func TestUnconfirmedUpgradeRollsBackBeforeDaemonInitialization(t *testing.T) {
 		t.Skip("builds the daemon binary")
 	}
 	binary := filepath.Join(t.TempDir(), "linger-computer-daemon")
-	build := exec.Command("go", "build", "-ldflags",
+	build := exec.Command("go", "build", "-trimpath", "-ldflags",
 		"-X github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport.ReleaseVersion=2.0.0",
 		"-o", binary, ".")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build daemon: %v\n%s", err, output)
 	}

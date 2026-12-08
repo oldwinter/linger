@@ -135,7 +135,8 @@ func main() {
 			windowsFakePyErr = err
 			return
 		}
-		cmd := exec.Command("go", "build", "-o", outPath, srcPath)
+		cmd := exec.Command("go", "build", "-trimpath", "-o", outPath, srcPath)
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			windowsFakePyErr = fmt.Errorf("build windows fake python: %w: %s", err, string(out))
 			return

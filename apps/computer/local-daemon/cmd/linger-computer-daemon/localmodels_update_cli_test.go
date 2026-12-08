@@ -740,7 +740,9 @@ func main() {
 			cliWinPyErr = err
 			return
 		}
-		if out, err := exec.Command("go", "build", "-o", outPath, srcPath).CombinedOutput(); err != nil {
+		cmd := exec.Command("go", "build", "-trimpath", "-o", outPath, srcPath)
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
 			cliWinPyErr = fmt.Errorf("build cli win py: %w: %s", err, string(out))
 			return
 		}

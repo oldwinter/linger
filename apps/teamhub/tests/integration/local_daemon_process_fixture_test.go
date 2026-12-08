@@ -132,9 +132,10 @@ func newLocalProcessComputer(t *testing.T, port int, owner localProcessComputerO
 	if raw, err := os.ReadFile(filepath.Join(repositoryPath(), "apps/computer/package.json")); err != nil || json.Unmarshal(raw, &manifest) != nil || manifest.Version == "" {
 		t.Fatalf("read Local Computer release version: %v", err)
 	}
-	build := exec.CommandContext(buildContext, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-ldflags",
+	build := exec.CommandContext(buildContext, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-trimpath", "-ldflags",
 		"-X github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport.ReleaseVersion="+manifest.Version, "-o", fixture.daemon, "./cmd/linger-computer-daemon")
 	build.Dir = filepath.Join(repositoryPath(), "apps/computer/local-daemon")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build real Local Daemon: %v\n%s", err, output)
 	}

@@ -5,7 +5,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -94,11 +93,11 @@ func TestStudioPaletteWCAGAAAndOverlays(t *testing.T) {
 }
 
 func TestStudioCopyZeroExclamationMarksInBothLocales(t *testing.T) {
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot resolve caller path")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("resolve working directory: %v", err)
 	}
-	localesDir := filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", "i18n", "locales"))
+	localesDir := filepath.Clean(filepath.Join(wd, "..", "..", "i18n", "locales"))
 	for _, name := range []string{"en.json", "zh-Hans.json"} {
 		raw, err := os.ReadFile(filepath.Join(localesDir, name))
 		if err != nil {

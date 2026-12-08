@@ -178,9 +178,9 @@ func buildDirectRelayHarness(t *testing.T, relayDir string) string {
 		t.Fatalf("write overlay: %v", err)
 	}
 	bin := filepath.Join(tmpDir, "relay-direct-e2e")
-	cmd := exec.Command("go", "build", "-overlay="+overlayPath, "-o", bin, "./cmd/relay")
+	cmd := exec.Command("go", "build", "-trimpath", "-overlay="+overlayPath, "-o", bin, "./cmd/relay")
 	cmd.Dir = realRelayDir
-	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build overlaid apps/relay: %v\n%s", err, string(out))
 	}
