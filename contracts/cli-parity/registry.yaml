@@ -2195,6 +2195,34 @@ operations:
     exemption_reason: human_device_pairing
     notes: Human Local Computer enrollment, browser pairing, grant revocation, or removal.
   - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway
+    operation_id: getLocalComputerLocalGateway
+    domain: models
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: Magpie M1-B local-gateway backend contract (PR #545); UI/CLI follow in M2.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/models
+    operation_id: listLocalComputerLocalGatewayModels
+    domain: models
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: Magpie M1-B local-gateway backend contract (PR #545); UI/CLI follow in M2.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/restore
+    operation_id: restoreLocalComputerLocalGateway
+    domain: models
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: Magpie M1-B local-gateway backend contract (PR #545); UI/CLI follow in M2.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/takeover
+    operation_id: takeoverLocalComputerLocalGateway
+    domain: models
+    status: exempt
+    exemption_reason: unfinished_or_retired_surface
+    notes: Magpie M1-B local-gateway backend contract (PR #545); UI/CLI follow in M2.
+  - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models
     operation_id: getLocalComputerModels
     domain: models
