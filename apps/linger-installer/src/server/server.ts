@@ -55,7 +55,6 @@ export interface ServerOptions {
   externalComputer?: boolean;
   instanceName?: string;
   port?: number;
-  webDir?: string;
   idleTimeoutMs?: number;
   managerIdentity?: ManagerIdentity;
   launchVoiceToolsBackground?: SourceInstallOptions["launchVoiceToolsBackground"];
@@ -192,7 +191,7 @@ export async function startInstallerServer(options: ServerOptions) {
       res.setHeader("Referrer-Policy", "no-referrer");
       res.setHeader(
         "Content-Security-Policy",
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
       );
       if (req.headers.host !== new URL(origin).host) {
         error(res, 403, "FORBIDDEN", "Local address validation failed.");
@@ -207,17 +206,7 @@ export async function startInstallerServer(options: ServerOptions) {
       }
       const url = new URL(req.url ?? "/", origin),
         method = req.method;
-      // Local-file launchers navigate across origins to the public HTML shell.
-      // Session exchange and every API still require the normal origin checks.
-      const launcherNavigation =
-        method === "GET" &&
-        ["/", "/index.html"].includes(url.pathname) &&
-        req.headers["sec-fetch-mode"] === "navigate" &&
-        req.headers["sec-fetch-dest"] === "document";
-      if (
-        req.headers["sec-fetch-site"] === "cross-site" &&
-        !launcherNavigation
-      ) {
+      if (req.headers["sec-fetch-site"] === "cross-site") {
         error(res, 403, "FORBIDDEN", "Invalid request origin.");
         return;
       }
@@ -713,39 +702,7 @@ export async function startInstallerServer(options: ServerOptions) {
         error(res, 404, "NOT_FOUND", "Action not found.");
         return;
       }
-      if (method !== "GET" && method !== "HEAD") {
-        error(res, 405, "METHOD_NOT_ALLOWED", "Invalid request method.");
-        return;
-      }
-      const webDir =
-        options.webDir ?? fileURLToPath(new URL("./web/", import.meta.url));
-      const relative =
-        decodeURIComponent(url.pathname).replace(/^\/+/, "") || "index.html";
-      const file = path.resolve(webDir, relative);
-      if (!file.startsWith(path.resolve(webDir) + path.sep)) {
-        error(res, 404, "NOT_FOUND", "Page not found.");
-        return;
-      }
-      let contents: Buffer;
-      try {
-        contents = await readFile(file);
-      } catch {
-        error(res, 404, "NOT_FOUND", "Page not found.");
-        return;
-      }
-      const extension = path.extname(file);
-      res.setHeader(
-        "Content-Type",
-        (
-          {
-            ".html": "text/html; charset=utf-8",
-            ".js": "text/javascript",
-            ".css": "text/css",
-            ".svg": "image/svg+xml",
-          } as Record<string, string>
-        )[extension] ?? "application/octet-stream",
-      );
-      res.end(method === "HEAD" ? undefined : contents);
+      error(res, 404, "NOT_FOUND", "Action not found.");
     } catch {
       if (!res.headersSent)
         error(

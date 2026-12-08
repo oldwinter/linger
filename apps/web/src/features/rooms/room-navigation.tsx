@@ -549,7 +549,7 @@ export function RoomNavigation({
               />
             </Suspense>
           ) : null}
-          <div className="primary-navigation-footer flex shrink-0 flex-col gap-1">
+          <div className="primary-navigation-footer flex shrink-0 flex-col gap-2.5">
             {accountMenu}
           </div>
         </nav>

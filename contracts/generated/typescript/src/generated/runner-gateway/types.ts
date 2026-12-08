@@ -85,7 +85,8 @@ export type ServiceFeature =
   | "windows_git_bash"
   | "local_models_kit_update"
   | "local_models_kit_current_engines"
-  | "local_models_engine_upgrade";
+  | "local_models_engine_upgrade"
+  | "byok_concurrency";
 export type JsonValue =
   | null
   | boolean
@@ -1804,6 +1805,10 @@ export interface ByokConfigInput {
   api_key?: string;
   model_id?: string;
   context_window?: number;
+  /**
+   * Explicit maximum concurrent model requests; omitted uses automatic concurrency.
+   */
+  concurrency?: number;
   reuse_saved_key?: boolean;
 }
 /**
@@ -2173,6 +2178,10 @@ export interface RuntimeModel {
    * True for the model the Runtime runs when none is selected.
    */
   is_default?: boolean;
+  /**
+   * Explicitly configured or statically probed maximum concurrent model requests (for example from BYOK settings or private llama.cpp /props); sent only after the Agent Service declares byok_concurrency.
+   */
+  concurrency?: number;
 }
 export interface ManagedService {
   name: string;
@@ -3873,7 +3882,7 @@ export interface ModelSourceStatus {
   byok: ByokSummary;
 }
 /**
- * path and endpoint are sent only to an Agent Service that declares byok_endpoint, and are omitted when empty: a configured summary without them appends nothing there.
+ * path and endpoint are sent only to an Agent Service that declares byok_endpoint, and are omitted when empty: a configured summary without them appends nothing there. concurrency is sent only to an Agent Service that declares byok_concurrency.
  */
 export interface ByokSummary {
   configured: boolean;
@@ -3883,6 +3892,10 @@ export interface ByokSummary {
   endpoint?: ByokUrlPath;
   model_id?: string;
   context_window?: number;
+  /**
+   * Explicit maximum concurrent model requests; sent only to an Agent Service that declares byok_concurrency.
+   */
+  concurrency?: number;
   key_saved: boolean;
 }
 export interface ByokTestResult {
@@ -4205,7 +4218,7 @@ export interface ModelInvoked {
   runner_id: Id;
   invoke_id: Id;
   /**
-   * context_too_long and unsupported are sent only after a runner.welcome whose service_features names model_invoke_outcomes; otherwise the Daemon downgrades them to failed and runtime_unavailable.
+   * context_too_long and unsupported are sent only after a runner.welcome whose service_features names model_invoke_outcomes (otherwise downgraded to failed and runtime_unavailable); rate_limited is sent only after a runner.welcome whose service_features names byok_concurrency (otherwise downgraded to failed).
    */
   outcome:
     | "completed"
@@ -4218,6 +4231,7 @@ export interface ModelInvoked {
     | "runtime_incompatible"
     | "context_too_long"
     | "unsupported"
+    | "rate_limited"
     | "failed";
   /**
    * The reply of a completed call. For a session call that timed_out, was output_limited or canceled, what the model had streamed so far, when anything.

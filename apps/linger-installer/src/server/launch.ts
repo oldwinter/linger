@@ -6,12 +6,11 @@ import {
   startInstallerServer,
   type ServerOptions,
 } from "./server.js";
-import { openLocalTarget } from "./platform.js";
 import { writeLauncher } from "./launcher.js";
 import { privateRead } from "./storage.js";
 type LaunchOptions = ServerOptions & {
+  // Kept for compatibility with Desktop and smoke callers; no browser UI exists.
   noOpen?: boolean;
-  open?: (file: string) => Promise<void>;
 };
 interface SessionMetadata {
   origin?: unknown;
@@ -203,10 +202,7 @@ async function reopenInstaller(options: LaunchOptions) {
   }
   const reopened = await control("reopen");
   if (!reopened.ok)
-    throw busy("Could not reopen the installer page. Try again later.");
-  const launcher = path.join(stateDir, "launch.html");
-  if (!options.noOpen)
-    await (options.open ?? openLocalTarget)(launcher).catch(() => {});
+    throw busy("Could not reopen the installer session. Try again later.");
   return {
     origin: validated.origin,
     bootstrapToken: "",
@@ -235,17 +231,15 @@ export async function launchInstaller(options: LaunchOptions) {
     }
   }
   try {
-    const launcher = await writeLauncher(
+    await writeLauncher(
       path.join(options.home, "installer"),
       server.origin,
       server.bootstrapToken,
     );
-    if (!options.noOpen)
-      await (options.open ?? openLocalTarget)(launcher).catch(() => {});
   } catch {
     await server.close();
     throw new Error(
-      "Could not open the installer page. Open the installer again.",
+      "Could not write the installer session launcher. Start the installer again.",
     );
   }
   return { ...server, reused: false as const };

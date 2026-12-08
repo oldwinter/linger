@@ -28,7 +28,11 @@ import {
 } from "./runtime-model-call-teamhub.js";
 import { redactSensitiveText } from "./sensitive-text.js";
 import { truncateUtf16 } from "./text-truncate.js";
-import { modelCallPolicies, type ModelCallKind } from "./model-tasks.js";
+import {
+  isBackgroundModelCall,
+  modelCallPolicies,
+  type ModelCallKind,
+} from "./model-tasks.js";
 
 export {
   createTeamHubAnotherMePlacementSource,
@@ -295,6 +299,10 @@ export interface ModelQueueWork {
   readonly priority: number;
   readonly kind: ModelCallKind;
   readonly key: string;
+  readonly batchKey?: string;
+  /** Set on a chain's steps; it aborts when the chain ends. The queue keeps
+   * a one-place endpoint for the chain's next step ahead of its peers. */
+  readonly chain?: AbortSignal;
 }
 
 /** One model a Computer reports for a Runtime. */
@@ -547,6 +555,7 @@ interface Call extends CallRequest {
 interface ChainAdmission {
   readonly runtimeType: ModelInvoke["runtime_type"];
   readonly placementCacheKey?: string;
+  readonly batchKey?: string;
   acquire(key: string, signal: AbortSignal): Promise<ModelLease>;
   releaseUnused(outcome: string): void;
 }
@@ -1113,6 +1122,7 @@ async function invokeAttempt(
         priority: policy.priority,
         kind: call.kind,
         key: call.key,
+        ...(entry.chain?.batchKey ? { batchKey: entry.chain.batchKey } : {}),
         ...(call.kind === "approval" && call.runOperationId
           ? { runOperationId: call.runOperationId }
           : {}),
@@ -1530,10 +1540,19 @@ async function runModelChain<T>(
     const resolved = resolveTarget(state.options.gateway, placement);
     const { runtimeType } = resolved;
     const policy = modelCallPolicies[spec.kind];
+    const batchKey = isBackgroundModelCall(spec.kind)
+      ? `${spec.kind}|${resolved.wireModel ?? ""}|chain`
+      : undefined;
     const acquire = (key: string, signal: AbortSignal) =>
       state.options.gateway.acquireModelCall(
         { computerId: placement.computerId, runtimeType },
-        { priority: policy.priority, kind: spec.kind, key },
+        {
+          priority: policy.priority,
+          kind: spec.kind,
+          key,
+          ...(batchKey ? { batchKey } : {}),
+          chain: controller.signal,
+        },
         signal,
       );
     try {
@@ -1548,6 +1567,7 @@ async function runModelChain<T>(
     const admission: ChainAdmission = {
       runtimeType,
       ...(placementCacheKey !== undefined ? { placementCacheKey } : {}),
+      ...(batchKey ? { batchKey } : {}),
       acquire(key, signal) {
         if (!initialPlace) return acquire(key, signal);
         const place = initialPlace;
@@ -1678,6 +1698,11 @@ function outcomeFailure(
         "failed",
         `Model invocation canceled${reason}`,
         { canceled: true },
+      );
+    case "rate_limited":
+      return new ModelCallError(
+        "failed",
+        `Model invocation rate limited${reason}`,
       );
     case "failed":
       return new ModelCallError("failed", `Model invocation failed${reason}`);

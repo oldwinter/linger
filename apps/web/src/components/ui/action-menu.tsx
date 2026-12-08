@@ -43,11 +43,14 @@ export interface ActionMenuItem {
 }
 
 export function ActionMenu({
+  anchorPoint,
   buttonClassName = "flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
   header,
   followAnchor = false,
   openOnHover = false,
+  onOpenChange,
   onTriggerClick,
+  open: controlledOpen,
   initialFocusIndex = 0,
   placement = "bottom-end",
   iconClassName = "flex size-4 shrink-0 items-center justify-center",
@@ -55,14 +58,19 @@ export function ActionMenu({
   items,
   label,
   menuClassName = "app-popover-card fixed z-[100] w-[232px] p-1",
+  separatorClassName = "-mx-1 my-1",
   trigger = <Icon icon={MoreHorizontalIcon} size={16} />,
   "data-voice-risk": triggerVoiceRisk,
 }: {
+  /** Optional viewport coordinates (e.g. from right-click) overriding the trigger rect. */
+  anchorPoint?: { x: number; y: number } | null;
   buttonClassName?: string;
   header?: ReactNode;
   followAnchor?: boolean;
   openOnHover?: boolean;
+  onOpenChange?: (open: boolean) => void;
   onTriggerClick?: () => void;
+  open?: boolean;
   initialFocusIndex?: number;
   placement?: MenuPlacement;
   iconClassName?: string;
@@ -70,11 +78,18 @@ export function ActionMenu({
   items: ActionMenuItem[];
   label: string;
   menuClassName?: string;
+  separatorClassName?: string;
   trigger?: ReactNode;
   /** What Voice Mode risks by clicking the trigger, as `data-voice-risk`. */
   "data-voice-risk"?: "confirm" | "never";
 }) {
-  const [open, setOpen] = useState(false);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const open = controlledOpen ?? uncontrolledOpen;
+  const setOpen = (next: boolean | ((current: boolean) => boolean)) => {
+    const resolved = typeof next === "function" ? next(open) : next;
+    if (controlledOpen === undefined) setUncontrolledOpen(resolved);
+    if (resolved !== open) onOpenChange?.(resolved);
+  };
   // A hover-opened menu closes on its own delay, so its next click belongs to
   // whatever is under the pointer; a menu the person opened by tap or click
   // keeps swallowing the paired click, on touch too.
@@ -124,18 +139,31 @@ export function ActionMenu({
   useLayoutEffect(() => {
     if (!open) return;
     const updatePosition = () => {
-      const triggerRect = triggerRef.current?.getBoundingClientRect();
-      if (!triggerRect) return;
+      const anchorRect = anchorPoint
+        ? ({
+            bottom: anchorPoint.y,
+            height: 0,
+            left: anchorPoint.x,
+            right: anchorPoint.x,
+            toJSON: () => ({}),
+            top: anchorPoint.y,
+            width: 0,
+            x: anchorPoint.x,
+            y: anchorPoint.y,
+          } as DOMRect)
+        : triggerRef.current?.getBoundingClientRect();
+      if (!anchorRect) return;
+      const effectivePlacement = anchorPoint ? "bottom-start" : placement;
       const next = computeMenuPosition(
-        triggerRect,
+        anchorRect,
         menuSize(menuRef.current),
-        placement,
+        effectivePlacement,
       );
       setPosition(next);
       setMenuSide(
-        placement === "right-start"
+        effectivePlacement === "right-start"
           ? "right"
-          : next.top < triggerRect.top
+          : next.top < anchorRect.top
             ? "top"
             : "bottom",
       );
@@ -155,7 +183,7 @@ export function ActionMenu({
       window.removeEventListener("resize", updatePosition);
       observer?.disconnect();
     };
-  }, [open, placement, followAnchor]);
+  }, [open, placement, followAnchor, anchorPoint]);
 
   useEffect(() => {
     itemRefs.current.length = items.length;
@@ -355,6 +383,7 @@ export function ActionMenu({
                       ref={(node) => {
                         itemRefs.current[index] = node;
                       }}
+                      separatorClassName={separatorClassName}
                       submenuOpen={activeSubmenu === index}
                     />
                   ))}
@@ -481,6 +510,7 @@ function ActionMenuItemButton({
   onOpenSubmenu,
   onSelect,
   ref,
+  separatorClassName,
   submenuOpen,
 }: {
   className: string;
@@ -491,12 +521,13 @@ function ActionMenuItemButton({
   onOpenSubmenu: (focusFirstChild: boolean) => void;
   onSelect: () => void;
   ref: Ref<HTMLButtonElement>;
+  separatorClassName: string;
   submenuOpen: boolean;
 }) {
   return (
     <div>
       {item.separatorBefore ? (
-        <div className="-mx-1 my-1" role="separator" />
+        <div className={separatorClassName} role="separator" />
       ) : null}
       <button
         aria-expanded={item.children ? submenuOpen : undefined}

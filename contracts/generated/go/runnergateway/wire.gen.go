@@ -215,6 +215,7 @@ type RuntimeModel struct {
 	ContextWindow          *uint64  `json:"context_window,omitempty"`
 	Link                   string   `json:"link,omitempty"`
 	IsDefault              *bool    `json:"is_default,omitempty"`
+	Concurrency            *uint64  `json:"concurrency,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RuntimeModel.
@@ -956,6 +957,7 @@ type ByokConfigInput struct {
 	APIKey        string  `json:"api_key,omitempty"`
 	ModelID       string  `json:"model_id,omitempty"`
 	ContextWindow *uint64 `json:"context_window,omitempty"`
+	Concurrency   *uint64 `json:"concurrency,omitempty"`
 	ReuseSavedKey *bool   `json:"reuse_saved_key,omitempty"`
 }
 
@@ -976,6 +978,7 @@ type ByokSummary struct {
 	Endpoint      string  `json:"endpoint,omitempty"`
 	ModelID       string  `json:"model_id,omitempty"`
 	ContextWindow *uint64 `json:"context_window,omitempty"`
+	Concurrency   *uint64 `json:"concurrency,omitempty"`
 	KeySaved      bool    `json:"key_saved"`
 }
 

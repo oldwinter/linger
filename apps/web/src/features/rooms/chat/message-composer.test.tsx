@@ -1039,13 +1039,75 @@ describe("MessageComposer", () => {
     fireEvent.change(editor, {
       target: { selectionStart: 3, value: "@La" },
     });
+    // Arrows stop cycling once the query is non-empty, and the chosen tab
+    // survives narrowing instead of snapping back to All.
     fireEvent.keyDown(editor, { key: "ArrowLeft" });
-    expect(screen.getByRole("tab", { name: "all" })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: "docs" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
     expect(editor).toHaveValue("@La");
     expect(screen.getByRole("option", { name: /Launch plan/ })).toBeVisible();
+  });
+
+  it("opens a fresh mention query on All but keeps a chosen tab while narrowing", () => {
+    const alice = {
+      display_name: "Alice",
+      id: "actor-alice",
+      kind: "human" as const,
+      tenant_id: "tenant-1",
+    };
+    render(
+      <MessageComposer
+        documentOptions={[
+          {
+            documentId: "document-plan",
+            name: "Launch plan",
+            updatedAt: new Date(2026, 8, 9, 14, 5, 6).toISOString(),
+          },
+        ]}
+        mentionOptions={[alice]}
+        onSend={vi.fn()}
+      />,
+    );
+    const editor = screen.getByLabelText<HTMLTextAreaElement>("Message Room");
+
+    fireEvent.change(editor, { target: { selectionStart: 1, value: "@" } });
+    fireEvent.click(screen.getByRole("tab", { name: "docs" }));
+    expect(
+      screen.queryByRole("option", { name: /Alice/ }),
+    ).not.toBeInTheDocument();
+
+    // Narrowing the open query filters Documents and keeps the chosen tab.
+    // The query matches both a person and a Document, so the absent Alice
+    // proves the Docs tab really excludes People while narrowing.
+    fireEvent.change(editor, { target: { selectionStart: 2, value: "@a" } });
+    expect(screen.getByRole("tab", { name: "docs" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByRole("option", { name: /Launch plan/ })).toBeVisible();
+    expect(
+      screen.queryByRole("option", { name: /Alice/ }),
+    ).not.toBeInTheDocument();
+
+    // Jumping to a different @ token starts on All again.
+    fireEvent.change(editor, {
+      target: { selectionStart: 11, value: "@a hello @Al" },
+    });
+    expect(screen.getByRole("tab", { name: "all" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByRole("option", { name: /Alice/ })).toBeVisible();
+
+    // Closing the query and opening a fresh one starts on All again.
+    fireEvent.change(editor, { target: { selectionStart: 0, value: "a" } });
+    fireEvent.change(editor, { target: { selectionStart: 1, value: "@" } });
+    expect(screen.getByRole("tab", { name: "all" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
   });
 
   it("asks for more Documents once the list scrolls to its end", () => {

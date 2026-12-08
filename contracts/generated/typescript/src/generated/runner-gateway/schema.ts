@@ -369,6 +369,7 @@ export const runnerGatewayEnvelopeSchema = {
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
+        "byok_concurrency",
       ],
     },
     ReasoningEffort: {
@@ -514,6 +515,13 @@ export const runnerGatewayEnvelopeSchema = {
           description:
             "True for the model the Runtime runs when none is selected.",
           type: "boolean",
+        },
+        concurrency: {
+          description:
+            "Explicitly configured or statically probed maximum concurrent model requests (for example from BYOK settings or private llama.cpp /props); sent only after the Agent Service declares byok_concurrency.",
+          type: "integer",
+          minimum: 1,
+          maximum: 32,
         },
       },
     },
@@ -2023,6 +2031,13 @@ export const runnerGatewayEnvelopeSchema = {
           minimum: 1,
           maximum: 2147483647,
         },
+        concurrency: {
+          description:
+            "Explicit maximum concurrent model requests; omitted uses automatic concurrency.",
+          type: "integer",
+          minimum: 1,
+          maximum: 32,
+        },
         reuse_saved_key: {
           type: "boolean",
         },
@@ -2030,7 +2045,7 @@ export const runnerGatewayEnvelopeSchema = {
     },
     ByokSummary: {
       description:
-        "path and endpoint are sent only to an Agent Service that declares byok_endpoint, and are omitted when empty: a configured summary without them appends nothing there.",
+        "path and endpoint are sent only to an Agent Service that declares byok_endpoint, and are omitted when empty: a configured summary without them appends nothing there. concurrency is sent only to an Agent Service that declares byok_concurrency.",
       type: "object",
       additionalProperties: false,
       required: ["configured", "key_saved"],
@@ -2059,6 +2074,13 @@ export const runnerGatewayEnvelopeSchema = {
           type: "integer",
           minimum: 1,
           maximum: 2147483647,
+        },
+        concurrency: {
+          description:
+            "Explicit maximum concurrent model requests; sent only to an Agent Service that declares byok_concurrency.",
+          type: "integer",
+          minimum: 1,
+          maximum: 32,
         },
         key_saved: {
           type: "boolean",
@@ -9447,7 +9469,7 @@ export const runnerGatewayEnvelopeSchema = {
         },
         outcome: {
           description:
-            "context_too_long and unsupported are sent only after a runner.welcome whose service_features names model_invoke_outcomes; otherwise the Daemon downgrades them to failed and runtime_unavailable.",
+            "context_too_long and unsupported are sent only after a runner.welcome whose service_features names model_invoke_outcomes (otherwise downgraded to failed and runtime_unavailable); rate_limited is sent only after a runner.welcome whose service_features names byok_concurrency (otherwise downgraded to failed).",
           enum: [
             "completed",
             "timed_out",
@@ -9459,6 +9481,7 @@ export const runnerGatewayEnvelopeSchema = {
             "runtime_incompatible",
             "context_too_long",
             "unsupported",
+            "rate_limited",
             "failed",
           ],
         },

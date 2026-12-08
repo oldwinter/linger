@@ -60,6 +60,7 @@ const (
 	ModelInvokeRuntimeIncompatible = "runtime_incompatible"
 	ModelInvokeContextTooLong      = "context_too_long"
 	ModelInvokeUnsupported         = "unsupported"
+	ModelInvokeRateLimited         = "rate_limited"
 	ModelInvokeFailed              = "failed"
 )
 
@@ -1210,6 +1211,8 @@ func classifyModelInvokeFailureWithDiagnostics(
 			return ModelInvokeResult{Outcome: ModelInvokeRuntimeIncompatible, Reason: reason}
 		case "model_service_error", "network_error":
 			return ModelInvokeResult{Outcome: ModelInvokeRuntimeUnavailable, Reason: reason}
+		case "rate_limited":
+			return ModelInvokeResult{Outcome: ModelInvokeRateLimited, Reason: reason}
 		}
 	}
 
@@ -1235,6 +1238,8 @@ func classifyModelInvokeFailureWithDiagnostics(
 			return ModelInvokeResult{Outcome: ModelInvokeAuthRequired, Reason: reason}
 		case "model_service_error":
 			return ModelInvokeResult{Outcome: ModelInvokeRuntimeUnavailable, Reason: reason}
+		case "rate_limited":
+			return ModelInvokeResult{Outcome: ModelInvokeRateLimited, Reason: reason}
 		}
 	}
 
@@ -1270,6 +1275,9 @@ func classifyNativeModelInvokeFailure(runtimeName string, err error, answer nati
 	if err != nil {
 		return ModelInvokeResult{Outcome: ModelInvokeRuntimeUnavailable, Reason: runtimeName + " background runtime failed to start"}
 	}
+	if answer.FailureCode == "rate_limited" || diagnosticFailureCode(answer.Diagnostics) == "rate_limited" {
+		return ModelInvokeResult{Outcome: ModelInvokeRateLimited, Reason: runtimeName + " background model request was rate limited"}
+	}
 	if apiErr, ok := native.ParseStructuredAPIError(answer.Error); ok {
 		classifiedCode, apiDiag := native.ClassifyStructuredAPIError(apiErr)
 		if classifiedCode == "" {
@@ -1284,6 +1292,8 @@ func classifyNativeModelInvokeFailure(runtimeName string, err error, answer nati
 			return ModelInvokeResult{Outcome: ModelInvokeAuthRequired, Reason: runtimeName + " background authentication is required"}
 		case "model_service_error":
 			return ModelInvokeResult{Outcome: ModelInvokeRuntimeUnavailable, Reason: runtimeName + " background model service is unavailable"}
+		case "rate_limited":
+			return ModelInvokeResult{Outcome: ModelInvokeRateLimited, Reason: runtimeName + " background model request was rate limited"}
 		}
 	}
 	if posixNetworkErrnoPattern.MatchString(answer.Error) {

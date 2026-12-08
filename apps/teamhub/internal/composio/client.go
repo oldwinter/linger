@@ -699,6 +699,9 @@ func (c *Client) requestJSON(ctx context.Context, method, endpoint string, input
 		}
 		response, err := noRedirectClient.Do(request)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return fmt.Errorf("Composio %s request failed", operation)
 		}
 		if response.StatusCode == http.StatusTooManyRequests && attempt < retryLimit {
@@ -727,6 +730,9 @@ func (c *Client) requestJSON(ctx context.Context, method, endpoint string, input
 			return err
 		}
 		if err != nil || closeErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return fmt.Errorf("Composio %s returned an invalid response", operation)
 		}
 		return nil
@@ -780,6 +786,9 @@ func (c *Client) requestJSONOnce(ctx context.Context, method, endpoint string, i
 	if err := decodeResponseJSON(response.Body, output, int64(c.maxThreadBytes+c.maxBodyBytes+1<<20)); err != nil {
 		if errors.Is(err, ErrResponseTooLarge) {
 			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		return fmt.Errorf("Composio %s returned an invalid response", operation)
 	}

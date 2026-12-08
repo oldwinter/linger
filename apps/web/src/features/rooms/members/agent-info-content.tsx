@@ -2,6 +2,7 @@
 import {
   ArrowDown01Icon,
   ArrowRight01Icon,
+  PencilEdit02Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
@@ -27,6 +28,7 @@ import { AgentExternalChannelsSection } from "@/features/external-channels/agent
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 import type {
   TeamHubActor,
   TeamHubTenantAgentAvailabilitySnapshot,
@@ -173,7 +175,7 @@ export function AgentInfoContent({
       </div>
       <div
         hidden={tab !== "basic"}
-        className="agent-settings-column workspace-scrollbar flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto pb-6 [overflow-anchor:none] [scrollbar-gutter:stable_both-edges]"
+        className={`agent-settings-column workspace-scrollbar flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto [overflow-anchor:none] [scrollbar-gutter:stable_both-edges] ${detailsActions ? "" : "pb-6"}`}
         role="tabpanel"
         id={`${tabId}-basic`}
         aria-labelledby={`${tabId}-tab-basic`}
@@ -366,6 +368,7 @@ function AgentInfoIdentity({
   const saving = useRef(false);
   const editNameButton = useRef<HTMLButtonElement>(null);
   const nameInput = useRef<HTMLInputElement>(null);
+  const composingRef = useRef(false);
   const restoreFocus = useRef(false);
   useEffect(() => {
     if (!editing && restoreFocus.current) {
@@ -431,8 +434,14 @@ function AgentInfoIdentity({
           maxLength={120}
           onBlur={() => void saveName()}
           onChange={(event) => setDraft(event.target.value)}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+          }}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
           onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (composingRef.current || isImeComposition(event)) return;
             if (event.key === "Enter") {
               restoreFocus.current = true;
               event.currentTarget.blur();
@@ -463,7 +472,12 @@ function AgentInfoIdentity({
             }}
             type="button"
           >
-            {actor.display_name}
+            <span className="min-w-0 truncate">{actor.display_name}</span>
+            <Icon
+              className="inline-name-pencil shrink-0"
+              icon={PencilEdit02Icon}
+              size={13}
+            />
           </button>
         </h2>
       ) : (
