@@ -2,9 +2,13 @@ package agentauth
 
 import (
 	"context"
+	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 )
 
 func TestReadOnlySweepActionAllowlist(t *testing.T) {
@@ -201,5 +205,217 @@ func TestLookAroundContextCapabilities(t *testing.T) {
 	}
 	if !businessCapability(lookAroundAuth, "search_knowledge") {
 		t.Fatal("look_around context must allow search_knowledge")
+	}
+}
+
+type stubRunPolicyTx struct {
+	pgx.Tx
+	queryRowFn func(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (s stubRunPolicyTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return s.queryRowFn(ctx, sql, args...)
+}
+
+type stubRunPolicyRow struct {
+	scanFn func(dest ...any) error
+}
+
+func (r stubRunPolicyRow) Scan(dest ...any) error {
+	return r.scanFn(dest...)
+}
+
+func TestLegacyNonPlacementRunClaimCannotBypassActiveRestrictedRun(t *testing.T) {
+	t.Parallel()
+
+	type claimRow struct {
+		notFound   bool
+		status     string
+		policyMode string
+		execKind   string
+		roomID     string
+		taskID     string
+		documentID string
+		taintJSON  []byte
+	}
+	taintedJSON := []byte(`{"tainted":true,"asker_display_name":"External Eve","link_id":"link_eve_1"}`)
+
+	cases := []struct {
+		name               string
+		action             string
+		overridePolicy     *ActionPolicy
+		runClaim           string
+		claim              claimRow
+		activePolicyMode   string
+		activeTaintJSON    []byte
+		wantFallbackCalled bool
+		wantTainted        bool
+		wantReadOnlySweep  bool
+		wantAllowed        bool
+	}{
+		{
+			name:               "omitted run claim loads active tainted run for legacy blocked write",
+			action:             "create_room",
+			runClaim:           "",
+			activePolicyMode:   "default",
+			activeTaintJSON:    taintedJSON,
+			wantFallbackCalled: true,
+			wantTainted:        true,
+			wantAllowed:        false,
+		},
+		{
+			name:   "forged nonexistent run claim cannot bypass active tainted run for tier_b",
+			action: "create_room",
+			overridePolicy: &ActionPolicy{
+				Tier:                 ActionTierB,
+				Stage1SensitiveWrite: true,
+			},
+			runClaim:           "local-run-forged-nonexistent",
+			claim:              claimRow{notFound: true},
+			activePolicyMode:   "default",
+			activeTaintJSON:    taintedJSON,
+			wantFallbackCalled: true,
+			wantTainted:        true,
+			wantAllowed:        false,
+		},
+		{
+			name:     "historical succeeded untainted run claim cannot bypass active tainted run",
+			action:   "create_room",
+			runClaim: "local-run-old-succeeded",
+			claim: claimRow{
+				status:     "succeeded",
+				policyMode: "default",
+				execKind:   "meta",
+				roomID:     "room_1",
+			},
+			activePolicyMode:   "default",
+			activeTaintJSON:    taintedJSON,
+			wantFallbackCalled: true,
+			wantTainted:        true,
+			wantAllowed:        false,
+		},
+		{
+			name:     "cross-room running untainted run claim cannot bypass active tainted run on target room",
+			action:   "create_room",
+			runClaim: "local-run-other-room",
+			claim: claimRow{
+				status:     "running",
+				policyMode: "default",
+				execKind:   "meta",
+				roomID:     "room_other",
+			},
+			activePolicyMode:   "default",
+			activeTaintJSON:    taintedJSON,
+			wantFallbackCalled: true,
+			wantTainted:        true,
+			wantAllowed:        false,
+		},
+		{
+			name:               "forged run claim cannot bypass active read_only_sweep on target room for legacy sensitive write",
+			action:             "send_message",
+			runClaim:           "local-run-forged",
+			claim:              claimRow{notFound: true},
+			activePolicyMode:   agentcredential.PolicyModeReadOnlySweep,
+			wantFallbackCalled: true,
+			wantReadOnlySweep:  true,
+			wantAllowed:        false,
+		},
+		{
+			name:     "matching active untainted run on target room does not trigger fallback",
+			action:   "create_room",
+			runClaim: "local-run-matching-clean",
+			claim: claimRow{
+				status:     "running",
+				policyMode: "default",
+				execKind:   "meta",
+				roomID:     "room_1",
+			},
+			activePolicyMode:   "default",
+			activeTaintJSON:    taintedJSON,
+			wantFallbackCalled: false,
+			wantTainted:        false,
+			wantAllowed:        true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			policy, ok := LookupActionPolicy(tc.action)
+			if !ok {
+				t.Fatalf("missing action policy for %q", tc.action)
+			}
+			if tc.overridePolicy != nil {
+				policy = *tc.overridePolicy
+			}
+			var fallbackCalled bool
+			tx := stubRunPolicyTx{
+				queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
+					switch {
+					case strings.Contains(sql, "WHERE run.run_id = $1"):
+						return stubRunPolicyRow{scanFn: func(dest ...any) error {
+							if tc.claim.notFound {
+								return pgx.ErrNoRows
+							}
+							*(dest[0].(*string)) = tc.claim.status
+							*(dest[1].(*string)) = tc.claim.policyMode
+							*(dest[2].(*string)) = tc.claim.execKind
+							*(dest[3].(*pgtype.Text)) = pgtype.Text{String: tc.claim.roomID, Valid: tc.claim.roomID != ""}
+							*(dest[4].(*pgtype.Text)) = pgtype.Text{String: tc.claim.taskID, Valid: tc.claim.taskID != ""}
+							*(dest[5].(*pgtype.Text)) = pgtype.Text{String: tc.claim.documentID, Valid: tc.claim.documentID != ""}
+							*(dest[6].(*[]byte)) = tc.claim.taintJSON
+							return nil
+						}}
+					case strings.Contains(sql, "FROM agent_look_around_configs"):
+						return stubRunPolicyRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+					case strings.Contains(sql, "ORDER BY (run.external_taint IS NOT NULL"):
+						fallbackCalled = true
+						return stubRunPolicyRow{scanFn: func(dest ...any) error {
+							*(dest[0].(*string)) = "local-run-active-restricted"
+							*(dest[1].(*string)) = tc.activePolicyMode
+							*(dest[2].(*string)) = "meta"
+							*(dest[3].(*pgtype.Text)) = pgtype.Text{}
+							*(dest[4].(*[]byte)) = tc.activeTaintJSON
+							return nil
+						}}
+					default:
+						t.Fatalf("unexpected SQL query: %s", sql)
+						return nil
+					}
+				},
+			}
+
+			ctx := context.Background()
+			if tc.runClaim != "" {
+				ctx = messagecreation.WithRunClaim(ctx, tc.runClaim)
+			}
+			auth := Authorization{
+				RoomID:     "room_1",
+				Target:     Target{Kind: "room", ID: "room_1"},
+				PolicyMode: agentcredential.PolicyModeDefault,
+				Principal: &agentcredential.Principal{
+					TenantID:                 "tenant_1",
+					AgentActorID:             "actor_agent_1",
+					AgentType:                "anotherme",
+					PlacementBound:           false,
+					UserArtifactOwnerActorID: "actor_owner_1",
+				},
+			}
+			if err := enforceStage1LegacyRunBinding(ctx, tx, &auth, tc.action, policy); err != nil {
+				t.Fatalf("enforceStage1LegacyRunBinding err=%v", err)
+			}
+			if fallbackCalled != tc.wantFallbackCalled {
+				t.Fatalf("fallbackCalled=%v, want %v", fallbackCalled, tc.wantFallbackCalled)
+			}
+			if auth.ExternalAttribution.ExternalNonOwner != tc.wantTainted {
+				t.Fatalf("ExternalNonOwner=%v, want %v", auth.ExternalAttribution.ExternalNonOwner, tc.wantTainted)
+			}
+			if gotSweep := auth.PolicyMode == agentcredential.PolicyModeReadOnlySweep; gotSweep != tc.wantReadOnlySweep {
+				t.Fatalf("readOnlySweep=%v, want %v", gotSweep, tc.wantReadOnlySweep)
+			}
+			if gotAllowed := businessCapability(auth, tc.action); gotAllowed != tc.wantAllowed {
+				t.Fatalf("businessCapability(%q)=%v, want %v (auth=%+v)", tc.action, gotAllowed, tc.wantAllowed, auth)
+			}
+		})
 	}
 }
