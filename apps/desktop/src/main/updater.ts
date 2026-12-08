@@ -1,5 +1,10 @@
 import { execFile, spawn as spawnProcess } from "node:child_process";
-import { createHash, type Hash, randomUUID } from "node:crypto";
+import {
+  createHash,
+  type Hash,
+  randomUUID,
+  timingSafeEqual,
+} from "node:crypto";
 import { once } from "node:events";
 import {
   constants as fsConstants,
@@ -35,6 +40,7 @@ import {
   configuredUpdateFeedUrl,
   isAutoInstallUpdatesWhenIdle,
 } from "./config.js";
+import { redactDiagnostics } from "./diagnostics-redaction.js";
 import { resolveIsolatedExecutableSpawn } from "./isolated-spawn.js";
 import { unpackArchive } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
@@ -162,6 +168,9 @@ export interface UpdaterOptions {
   // staged app bundle against the running app bundle. Defaults to running
   // `/usr/bin/codesign` on darwin.
   readonly verifyMacAppSignature?: VerifyMacAppSignature;
+  // Optional Windows Authenticode / signature verification hook for a staged
+  // portable Windows app directory.
+  readonly verifyWindowsAppSignature?: VerifyWindowsAppSignature;
   // Override for the expected POSIX owner UID; defaults to `process.getuid`.
   readonly currentUid?: () => number | undefined;
   readonly spawn?: SpawnSetup;
@@ -220,6 +229,7 @@ type StagedUpdate =
       readonly version: string;
       readonly pkg: UpdatePackage;
       readonly helperSha256: string;
+      readonly exeSha256: string;
     }
   | {
       readonly mode: "windows-setup";
@@ -342,6 +352,16 @@ function parseContentRange(
   return { start, end, total };
 }
 
+function sha256DigestsEqual(actualHex: string, expectedHex: string): boolean {
+  if (!SHA256_HEX_RE.test(actualHex) || !SHA256_HEX_RE.test(expectedHex)) {
+    return false;
+  }
+  return timingSafeEqual(
+    Buffer.from(actualHex, "hex"),
+    Buffer.from(expectedHex, "hex"),
+  );
+}
+
 function writeExclusiveNoFollowFlags(): number {
   const noFollow =
     process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
@@ -350,19 +370,48 @@ function writeExclusiveNoFollowFlags(): number {
   );
 }
 
-function writeAppendNoFollowFlags(): number {
+function readWriteAppendNoFollowFlags(): number {
   const noFollow =
     process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
-  return fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow;
+  return fsConstants.O_RDWR | fsConstants.O_APPEND | noFollow;
 }
 
-async function seedHashFromRegularFileNoFollow(
+async function openExclusivePartNoFollow(
+  filePath: string,
+): Promise<FileHandle> {
+  try {
+    return await open(filePath, writeExclusiveNoFollowFlags(), 0o600);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ELOOP" || code === "EISDIR") {
+      throw new DownloadIntegrityError(
+        "Update partial file is not a regular file",
+      );
+    }
+    throw error;
+  }
+}
+
+async function openResumablePartAndSeedHashNoFollow(
   filePath: string,
   expectedSize: number,
   expectedUid: number | undefined,
   signal?: AbortSignal,
-): Promise<Hash | undefined> {
-  const handle = await open(filePath, readOnlyNoFollowFlags());
+): Promise<{ readonly handle: FileHandle; readonly hash: Hash } | undefined> {
+  let handle: FileHandle;
+  try {
+    handle = await open(filePath, readWriteAppendNoFollowFlags(), 0o600);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ELOOP" || code === "EISDIR") {
+      throw new DownloadIntegrityError(
+        "Update partial file is not a regular file",
+      );
+    }
+    if (code === "ENOENT") return undefined;
+    throw error;
+  }
+  let keepOpen = false;
   try {
     const fdInfo = await handle.stat();
     if (!fdInfo.isFile() || fdInfo.size !== expectedSize) return undefined;
@@ -379,13 +428,103 @@ async function seedHashFromRegularFileNoFollow(
     const buffer = Buffer.allocUnsafe(64 * 1024);
     for (;;) {
       signal?.throwIfAborted();
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, total);
       if (bytesRead === 0) break;
       total += bytesRead;
       if (total > expectedSize) return undefined;
       hash.update(buffer.subarray(0, bytesRead));
     }
-    return total === expectedSize ? hash : undefined;
+    const afterInfo = await handle.stat();
+    if (!afterInfo.isFile() || afterInfo.size !== expectedSize) {
+      return undefined;
+    }
+    if (process.platform !== "win32") {
+      if (
+        afterInfo.dev !== fdInfo.dev ||
+        afterInfo.ino !== fdInfo.ino ||
+        (expectedUid !== undefined && afterInfo.uid !== expectedUid) ||
+        (afterInfo.mode & 0o077) !== 0
+      ) {
+        return undefined;
+      }
+    }
+    if (total !== expectedSize) return undefined;
+    keepOpen = true;
+    return { handle, hash };
+  } finally {
+    if (!keepOpen) {
+      await handle.close().catch(() => undefined);
+    }
+  }
+}
+
+async function verifyDownloadedRegularFileNoFollow(
+  filePath: string,
+  pkg: UpdatePackage,
+  expectedUid: number | undefined,
+  signal?: AbortSignal,
+): Promise<void> {
+  let handle: FileHandle;
+  try {
+    handle = await open(filePath, readOnlyNoFollowFlags());
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ELOOP" || code === "EISDIR") {
+      throw new DownloadIntegrityError(
+        "Update partial file is not a regular file",
+      );
+    }
+    throw new DownloadIntegrityError(
+      "Update package could not be verified on disk",
+    );
+  }
+  try {
+    const fdInfo = await handle.stat();
+    if (!fdInfo.isFile()) {
+      throw new DownloadIntegrityError(
+        "Update partial file is not a regular file",
+      );
+    }
+    if (process.platform !== "win32") {
+      if (expectedUid !== undefined && fdInfo.uid !== expectedUid) {
+        throw new DownloadIntegrityError(
+          "Update partial file is not owned by the current user",
+        );
+      }
+      if ((fdInfo.mode & 0o077) !== 0) {
+        throw new DownloadIntegrityError(
+          "Update partial file has unsafe permissions",
+        );
+      }
+    }
+    if (fdInfo.size !== pkg.size) {
+      throw new DownloadIntegrityError(
+        "Update package does not match its checksum",
+      );
+    }
+    const hash = createHash("sha256");
+    let total = 0;
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > pkg.size) {
+        throw new DownloadIntegrityError(
+          "Update package is larger than announced",
+        );
+      }
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    if (
+      total !== pkg.size ||
+      !sha256DigestsEqual(hash.digest("hex"), pkg.sha256)
+    ) {
+      throw new DownloadIntegrityError(
+        "Update package does not match its checksum",
+      );
+    }
   } finally {
     await handle.close();
   }
@@ -475,6 +614,8 @@ export type VerifyMacAppSignature = (
   stagedApp: string,
   runningApp: string,
 ) => Promise<void>;
+
+export type VerifyWindowsAppSignature = (stagedAppDir: string) => Promise<void>;
 
 export interface CodesignDetails {
   readonly teamIdentifier: string | undefined;
@@ -1406,7 +1547,7 @@ const unpackWindowsApp = (
 
 const verifyStagedWindowsApp = async (
   appDir: string,
-): Promise<{ readonly helperSha256: string }> => {
+): Promise<{ readonly helperSha256: string; readonly exeSha256: string }> => {
   const resourcesDir = path.join(appDir, "resources");
   const computerDir = path.join(resourcesDir, "computer");
   const exePath = path.join(appDir, "LingerX.exe");
@@ -1435,8 +1576,14 @@ const verifyStagedWindowsApp = async (
     helperStat.size <= 0
   )
     throw new UpdateError("Update package has no update helper");
-  const hashed = await sha256RegularFileNoFollow(helperPath, undefined);
-  return { helperSha256: hashed.sha256 };
+  const [hashedHelper, hashedExe] = await Promise.all([
+    sha256RegularFileNoFollow(helperPath, undefined),
+    sha256RegularFileNoFollow(exePath, undefined),
+  ]);
+  return {
+    helperSha256: hashedHelper.sha256,
+    exeSha256: hashedExe.sha256,
+  };
 };
 
 function isExdev(error: unknown): boolean {
@@ -2232,6 +2379,7 @@ export class UpdaterModule implements Module {
             let extractedWin: {
               readonly path: string;
               readonly helperSha256: string;
+              readonly exeSha256: string;
             };
             try {
               extractedWin = await this.#extractWindowsArchive(
@@ -2252,6 +2400,7 @@ export class UpdaterModule implements Module {
               version,
               pkg: selectedPkg,
               helperSha256: extractedWin.helperSha256,
+              exeSha256: extractedWin.exeSha256,
             };
           } else {
             staged = {
@@ -2505,13 +2654,12 @@ export class UpdaterModule implements Module {
     }
     if (info.size === pkg.size) {
       try {
-        const hashed = await sha256RegularFileNoFollow(
+        await verifyDownloadedRegularFileNoFollow(
           partFile,
+          pkg,
           this.#expectedUid(),
         );
-        if (hashed.size === pkg.size && hashed.sha256 === pkg.sha256) {
-          return { kind: "complete" };
-        }
+        return { kind: "complete" };
       } catch {
         // Re-download from scratch below after deleting the unreadable/invalid file.
       }
@@ -2671,7 +2819,9 @@ export class UpdaterModule implements Module {
             version,
             attempt: retryNumber,
             max_retries: maxRetries,
-            error: error instanceof Error ? error.message : String(error),
+            error: redactDiagnostics(
+              error instanceof Error ? error.message : String(error),
+            ),
           });
           await delayWithSignal(retryDelayBase * retryNumber, signal);
         }
@@ -2760,7 +2910,7 @@ export class UpdaterModule implements Module {
           await rm(partFile, this.#rmOptions()).catch(() => undefined);
           throw new RestartFromZeroError("Invalid Content-Range header");
         }
-        const seeded = await seedHashFromRegularFileNoFollow(
+        const seeded = await openResumablePartAndSeedHashNoFollow(
           partFile,
           offset,
           this.#expectedUid(),
@@ -2771,21 +2921,13 @@ export class UpdaterModule implements Module {
           await rm(partFile, this.#rmOptions()).catch(() => undefined);
           throw new RestartFromZeroError("Partial file changed before resume");
         }
-        fileHandle = await open(partFile, writeAppendNoFollowFlags(), 0o600);
-        const appendInfo = await fileHandle.stat();
-        if (!appendInfo.isFile() || appendInfo.size !== offset) {
-          await fileHandle.close().catch(() => undefined);
-          fileHandle = undefined;
-          await response.body.cancel().catch(() => undefined);
-          await rm(partFile, this.#rmOptions()).catch(() => undefined);
-          throw new RestartFromZeroError("Partial file changed before append");
-        }
-        hash = seeded;
+        fileHandle = seeded.handle;
+        hash = seeded.hash;
         startOffset = offset;
       } else if (offset > 0 && response.status === 200) {
         // Server ignored Range and returned the full representation.
         await rm(partFile, this.#rmOptions()).catch(() => undefined);
-        fileHandle = await open(partFile, writeExclusiveNoFollowFlags(), 0o600);
+        fileHandle = await openExclusivePartNoFollow(partFile);
       } else if (offset === 0 && response.status === 206) {
         await response.body.cancel().catch(() => undefined);
         throw new DownloadHttpStatusError(
@@ -2793,7 +2935,7 @@ export class UpdaterModule implements Module {
           false,
         );
       } else {
-        fileHandle = await open(partFile, writeExclusiveNoFollowFlags(), 0o600);
+        fileHandle = await openExclusivePartNoFollow(partFile);
       }
 
       sink = fileHandle.createWriteStream({ autoClose: true });
@@ -2818,6 +2960,18 @@ export class UpdaterModule implements Module {
       );
       clearTimeout(idleTimer);
       idleTimer = undefined;
+      if (!sink.closed) await once(sink, "close");
+      sink = undefined;
+      signal?.throwIfAborted();
+      // Re-open the finished .part file with O_NOFOLLOW and recompute the full
+      // on-disk SHA-256 before renaming into place so any pre-resume or
+      // concurrent tamper of earlier bytes can never bypass verification.
+      await verifyDownloadedRegularFileNoFollow(
+        partFile,
+        pkg,
+        this.#expectedUid(),
+        attemptAbort.signal,
+      );
       signal?.throwIfAborted();
       await rename(partFile, file);
       emitProgress(pkg.size, true);
@@ -2885,7 +3039,10 @@ export class UpdaterModule implements Module {
     }
     if (sink) await pipeline(source, meter, sink, signal ? { signal } : {});
     else for await (const _chunk of meter(source));
-    if (received !== pkg.size || hash.digest("hex") !== pkg.sha256)
+    if (
+      received !== pkg.size ||
+      !sha256DigestsEqual(hash.digest("hex"), pkg.sha256)
+    )
       throw new DownloadIntegrityError(
         "Update package does not match its checksum",
       );
@@ -2958,17 +3115,25 @@ export class UpdaterModule implements Module {
       await this.#ensureSafeDownloadDirectory();
       await mkdir(logDirectory, { recursive: true, mode: 0o700 });
       const verified = await verifyStagedWindowsApp(staged.path);
-      if (verified.helperSha256 !== staged.helperSha256) {
+      if (!sha256DigestsEqual(verified.helperSha256, staged.helperSha256)) {
         throw new UpdateError(
           "Staged Windows update helper does not match its verified checksum",
         );
+      }
+      if (!sha256DigestsEqual(verified.exeSha256, staged.exeSha256)) {
+        throw new UpdateError(
+          "Staged Windows app executable does not match its verified checksum",
+        );
+      }
+      if (this.#options.verifyWindowsAppSignature) {
+        await this.#options.verifyWindowsAppSignature(staged.path);
       }
       await copyFile(sourceHelper, helperPath, fsConstants.COPYFILE_EXCL);
       const copiedDigest = await sha256RegularFileNoFollow(
         helperPath,
         undefined,
       );
-      if (copiedDigest.sha256 !== staged.helperSha256) {
+      if (!sha256DigestsEqual(copiedDigest.sha256, staged.helperSha256)) {
         throw new UpdateError(
           "Copied Windows update helper failed checksum verification",
         );
@@ -3041,7 +3206,11 @@ export class UpdaterModule implements Module {
     version: string,
     installDir: string,
     trackPath: (target: string) => void,
-  ): Promise<{ readonly path: string; readonly helperSha256: string }> {
+  ): Promise<{
+    readonly path: string;
+    readonly helperSha256: string;
+    readonly exeSha256: string;
+  }> {
     const parent = path.dirname(installDir);
     const stagedParent = path.join(parent, `${STAGED_PREFIX}${version}`);
     trackPath(stagedParent);
@@ -3051,8 +3220,11 @@ export class UpdaterModule implements Module {
       const app = path.join(stagedParent, "Linger");
       if (this.#options.extract) await this.#options.extract(archive, app);
       else await unpackWindowsApp(archive, app, this.#options.platform);
-      const { helperSha256 } = await verifyStagedWindowsApp(app);
-      return { path: app, helperSha256 };
+      const { helperSha256, exeSha256 } = await verifyStagedWindowsApp(app);
+      if (this.#options.verifyWindowsAppSignature) {
+        await this.#options.verifyWindowsAppSignature(app);
+      }
+      return { path: app, helperSha256, exeSha256 };
     } catch (error) {
       await rm(stagedParent, this.#rmOptions(true)).catch((cleanupError) => {
         this.#ctx?.log.warn("update.cleanup_failed", {
@@ -3887,12 +4059,13 @@ export class UpdaterModule implements Module {
   // attaching structured target/status metadata and escalating persistent runs.
   #failCheck(error: unknown, fallbackUrl?: URL, preserveReady = false): void {
     const diag = classifyUpdateCheckError(error, { url: fallbackUrl });
-    const message =
+    const rawMessage =
       error instanceof UpdateError ||
       error instanceof ManifestError ||
       error instanceof UpdateFetchError
         ? error.message
         : diag.message;
+    const message = redactDiagnostics(rawMessage);
     this.#consecutiveCheckFailures += 1;
     const retryMs = this.#nextRetryDelayMs();
     const threshold = this.#escalationThreshold();
@@ -3940,10 +4113,11 @@ export class UpdaterModule implements Module {
   }
 
   #fail(event: string, error: unknown): void {
-    const message =
+    const rawMessage =
       error instanceof UpdateError || error instanceof ManifestError
         ? error.message
         : String(error);
+    const message = redactDiagnostics(rawMessage);
     this.#ctx!.log.warn(event, { error: message });
     this.#setState({ kind: "failed", error: message });
   }
