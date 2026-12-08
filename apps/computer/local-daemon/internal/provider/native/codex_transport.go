@@ -17,6 +17,9 @@ const codexReplyQueueCapacity = 64
 var (
 	errCodexChildGone     = errors.New("codex process exited")
 	errCodexReplyOverflow = errors.New("Codex reply queue exceeded capacity")
+	// codexWriteCancelGrace bounds how long write waits for a non-blocked stdin
+	// write to report completion after ctx ends before closing stdin.
+	codexWriteCancelGrace = newCodexTunable(200 * time.Millisecond)
 )
 
 // codexRPCError is a JSON-RPC error answered by the app-server.
@@ -145,6 +148,12 @@ func codexUnsent(err error) bool {
 // unless keepInput is set. A line that was never started fails with a
 // codexUnsentError.
 func (t *codexTransport) write(ctx context.Context, method string, line []byte, keepInput bool) error {
+	if ctx.Err() != nil {
+		return codexUnsentError{context.Cause(ctx)}
+	}
+	if err := t.err(); err != nil {
+		return codexUnsentError{err}
+	}
 	select {
 	case t.writeSlot <- struct{}{}:
 	case <-ctx.Done():
@@ -171,9 +180,26 @@ func (t *codexTransport) write(ctx context.Context, method string, line []byte, 
 			return writeResult(method, err)
 		default:
 		}
-		if !keepInput {
-			t.closeInput()
+		if keepInput {
+			return context.Cause(ctx)
 		}
+		if grace := codexWriteCancelGrace.get(); grace > 0 {
+			timer := time.NewTimer(grace)
+			select {
+			case err := <-done:
+				timer.Stop()
+				return writeResult(method, err)
+			case <-t.dead:
+				timer.Stop()
+			case <-timer.C:
+			}
+			select {
+			case err := <-done:
+				return writeResult(method, err)
+			default:
+			}
+		}
+		t.closeInput()
 		return context.Cause(ctx)
 	}
 }
