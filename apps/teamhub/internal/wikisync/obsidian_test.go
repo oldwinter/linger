@@ -86,3 +86,44 @@ func TestVaultFrontmatterAndObsidianLinkRoundTrip(t *testing.T) {
 		t.Fatalf("expected same-folder wikilink round-trip, got:\n%s", restored)
 	}
 }
+
+func TestYAMLQuoteUnquoteRoundTripPreservesBackslashesAndEscapes(t *testing.T) {
+	cases := []string{
+		`C:\notes\new-doc`,
+		`C:\t\r\n"quoted"\end`,
+		"line1\nline2\\nliteral",
+		`trailing-backslash\`,
+		`escaped\"quote and \\n sequence`,
+		"tab\tand\rcr",
+	}
+	for _, want := range cases {
+		quoted := yamlQuote(want)
+		got := yamlUnquote(quoted)
+		if got != want {
+			t.Errorf("yamlUnquote(yamlQuote(%q)) = %q (quoted=%s), want %q", want, got, quoted, want)
+		}
+
+		// Verify end-to-end vault frontmatter round-trip as well.
+		rendered := RenderVaultMarkdown(VaultFrontmatter{
+			Title:      want,
+			Collection: "topics",
+			PageKey:    "topics/escapes.md",
+			DocumentID: "doc_escape",
+			VersionID:  "ver_escape",
+			SHA256:     strings.Repeat("b", 64),
+			Tags:       []string{"lingerx-wiki", want},
+		}, "# Body\n", false)
+		parsed, _, ok := ParseVaultMarkdown(rendered)
+		if !ok {
+			t.Fatalf("failed to parse rendered frontmatter for %q:\n%s", want, rendered)
+		}
+		if parsed.Title != want {
+			t.Errorf("frontmatter title round-trip for %q got %q", want, parsed.Title)
+		}
+	}
+
+	// Single-quoted YAML preserves backslashes literally and unescapes doubled quotes.
+	if got := yamlUnquote(`'C:\notes\it''s'`); got != `C:\notes\it's` {
+		t.Errorf("single-quoted yamlUnquote got %q", got)
+	}
+}

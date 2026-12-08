@@ -275,3 +275,124 @@ func TestSanitizeForGardenRedactsIntranetAddressesChinesePhonesAndPrivateLinks(t
 		t.Errorf("expected internal_addresses redaction count >= 7, got %+v", res.Redactions)
 	}
 }
+
+func TestSanitizeForGardenClosesFivePrivacyBypasses(t *testing.T) {
+	titleWithPII := "\u548c alice@corp.com (+86 138-1234-5678) \u5728 room_0123456789abcdef \u7684\u590d\u76d8"
+	raw := strings.Join([]string{
+		"# " + titleWithPII,
+		"",
+		"\u4e0e [\u5f20\u603b](contacts/\u5f20\u603b.md)\u3001[[contacts/Alice Smith]]\u3001[CEO](CONTACTS/Alice%20Smith.MD) \u6c9f\u901a\uff0c\u8bb0\u5f55\u5728 [[sessions/2026-12-08-\u8463\u4e8b\u4f1a]] \u548c [\u590d\u76d8\u4f1a](sessions/2026-12-08-\u8463\u4e8b\u4f1a.md)\u3002",
+		"\u751f\u4ea7\u94fe\u63a5\uff1a[\u673a\u5bc6\u9875](https://teamhub.acme.io/t/acme-prod/wiki/contacts/ceo) \u4e0e [\u4f1a\u8bae\u5ba4](https://teamhub.acme.io/t/acme-prod/rooms/q4-ma)\uff0c\u4ee5\u53ca\u88f8\u94fe https://teamhub.acme.io/t/acme-prod/memory/2026-12-08 \u3002",
+		"",
+		"```text",
+		"teamhub://room/secret-deal-123",
+		"[Alice](contacts/alice.md)",
+		"[[sessions/board-2026]]",
+		"https://teamhub.acme.io/t/acme-prod/wiki/contacts/ceo",
+		"```",
+		"",
+		"## \u6765\u6e90",
+		"- \u79c1\u804a\uff1a\u6628\u665a\u548c\u5f20\u603b\u786e\u8ba4\u62a5\u4ef7 5000 \u4e07",
+		"- \u90ae\u4ef6\uff1a\u6cd5\u52a1\u5df2\u53d1\u7ec8\u7248\u534f\u8bae",
+		"",
+		"## \u53c2\u8003\u6765\u6e90",
+		"- \u5185\u90e8\u90ae\u4ef6\uff1a\u8463\u4e8b\u4f1a\u7eaa\u8981",
+		"- [\u516c\u5f00 RFC](https://datatracker.ietf.org/doc/html/rfc9110)",
+		"",
+	}, "\n")
+
+	res := SanitizeForGarden(GardenExportInput{
+		PageKey:    "topics/\u67b6\u6784\u8bbe\u8ba1.md",
+		Title:      titleWithPII,
+		Collection: "topics",
+		UpdatedAt:  "2026-12-08T12:00:00Z",
+		Markdown:   raw,
+		Options:    DefaultGardenExportOptions(),
+	})
+
+	if res.Blocked {
+		t.Fatalf("unexpected block on non-secret page: %+v", res.Findings)
+	}
+
+	out := res.SanitizedMarkdown
+	for _, forbidden := range []string{
+		"alice@corp.com",
+		"138-1234-5678",
+		"room_0123456789abcdef",
+		"contacts/\u5f20\u603b.md",
+		"Alice Smith",
+		"Alice%20Smith",
+		"2026-12-08-\u8463\u4e8b\u4f1a",
+		"teamhub://",
+		"secret-deal-123",
+		"contacts/alice.md",
+		"sessions/board-2026",
+		"teamhub.acme.io",
+		"/t/acme-prod/",
+		"\u62a5\u4ef7 5000 \u4e07",
+		"\u6cd5\u52a1\u5df2\u53d1\u7ec8\u7248\u534f\u8bae",
+		"\u8463\u4e8b\u4f1a\u7eaa\u8981",
+		"## \u6765\u6e90",
+	} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("sanitized markdown leaked %q:\n%s", forbidden, out)
+		}
+	}
+
+	// Sanitized title (both frontmatter and result metadata) must not leak PII.
+	for _, forbidden := range []string{"alice@corp.com", "138-1234-5678", "room_0123456789abcdef"} {
+		if strings.Contains(res.Title, forbidden) {
+			t.Errorf("result Title leaked %q: %q", forbidden, res.Title)
+		}
+	}
+	wantFMTitle := "title: \"\u548c [redacted-email] ([redacted-phone]) \u5728 [redacted-id] \u7684\u590d\u76d8\""
+	if !strings.Contains(out, wantFMTitle) {
+		t.Errorf("expected sanitized YAML frontmatter title %q, got:\n%s", wantFMTitle, out)
+	}
+	// Public bullet under localized references heading must survive; links rewritten cleanly without residual host.
+	for _, required := range []string{
+		"\u673a\u5bc6\u9875",
+		"\u4f1a\u8bae\u5ba4",
+		"## \u53c2\u8003\u6765\u6e90",
+		"https://datatracker.ietf.org/doc/html/rfc9110",
+		"sanitized: true",
+	} {
+		if !strings.Contains(out, required) {
+			t.Errorf("expected sanitized output to retain %q:\n%s", required, out)
+		}
+	}
+
+	// Secret placed only in Title must also hard-block.
+	secretTitleRes := SanitizeForGarden(GardenExportInput{
+		PageKey:  "topics/leak-title.md",
+		Title:    "Key " + "ghp" + "_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+		Markdown: "# Clean body\n",
+		Options:  DefaultGardenExportOptions(),
+	})
+	if !secretTitleRes.Blocked {
+		t.Fatalf("expected secret in Title to hard-block export")
+	}
+}
+
+func TestGardenSlugGeneratesDistinctStableSlugsForCJKPages(t *testing.T) {
+	s1 := GardenSlug("topics/\u67b6\u6784\u8bbe\u8ba1.md", "\u67b6\u6784\u8bbe\u8ba1")
+	s2 := GardenSlug("topics/\u7a33\u5b9a\u6027\u590d\u76d8.md", "\u7a33\u5b9a\u6027\u590d\u76d8")
+	s3 := GardenSlug("topics/\u53d1\u5e03\u89c4\u8303.md", "\u53d1\u5e03\u89c4\u8303")
+
+	for _, s := range []string{s1, s2, s3} {
+		if !strings.HasPrefix(s, "wiki-page-") || len(s) <= len("wiki-page-") {
+			t.Fatalf("expected hashed wiki-page slug for CJK page, got %q", s)
+		}
+	}
+	if s1 == s2 || s2 == s3 || s1 == s3 {
+		t.Fatalf("expected distinct CJK slugs, got %q %q %q", s1, s2, s3)
+	}
+	// Deterministic across calls.
+	if again := GardenSlug("topics/\u67b6\u6784\u8bbe\u8ba1.md", ""); again != s1 {
+		t.Fatalf("expected deterministic slug, got %q vs %q", again, s1)
+	}
+	// ASCII slugs remain unchanged.
+	if got := GardenSlug("topics/architecture-adr.md", "Architecture ADR"); got != "architecture-adr" {
+		t.Fatalf("expected unchanged ASCII slug, got %q", got)
+	}
+}

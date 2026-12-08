@@ -151,8 +151,13 @@ const TERMINAL_ERROR_WORDS = new Set([
 
 const MAX_REGEX_LENGTH = 120;
 const MAX_REGEX_BRACE_BOUND = 32;
-const MAX_UNBOUNDED_QUANTIFIERS = 2;
+const MAX_UNBOUNDED_QUANTIFIERS = 1;
+const MAX_OPTIONAL_QUANTIFIERS = 4;
 const MAX_BOUNDED_REPEATERS = 4;
+const MAX_BACKTRACK_CHOICES = 256;
+const MAX_BACKTRACK_CHOICES_WITH_UNBOUNDED = 4;
+const MAX_REGEX_GROUP_DEPTH = 8;
+const MAX_REGEX_EXPANDED_LENGTH = 256;
 const MAX_REGEXES_PER_RULE = 8;
 const MAX_REGEX_INPUT_CHARS = 4_096;
 const EXPLICIT_REGEX_RE = /\/([^/\n]{1,120})\/([gimsuy]*)/g;
@@ -254,45 +259,160 @@ function parseFrequency(condition: string): FrequencyPredicate | undefined {
 }
 
 interface RegexGroupFrame {
-  hasRepeater: boolean;
+  branchSumChoices: number;
+  branchChoices: number;
+  branchChoicesBeforeLastAtom: number;
+  branchExpandedLen: number;
+  branchExpandedLenBeforeLastAtom: number;
+  maxBranchExpandedLen: number;
   hasAlternation: boolean;
-  endsWithUnbounded: boolean;
-  outerPrevUnbounded: boolean;
+  hasVariable: boolean;
+  hasUnbounded: boolean;
+  lastAtomChoices: number;
+  lastAtomExpandedLen: number;
+  lastAtomVariable: boolean;
+  lastAtomUnbounded: boolean;
+  lastWasQuantifiableAtom: boolean;
+  prevUnitUnbounded: boolean;
+  currAtomPrecededByUnbounded: boolean;
+}
+
+function makeRegexGroupFrame(): RegexGroupFrame {
+  return {
+    branchSumChoices: 0,
+    branchChoices: 1,
+    branchChoicesBeforeLastAtom: 1,
+    branchExpandedLen: 0,
+    branchExpandedLenBeforeLastAtom: 0,
+    maxBranchExpandedLen: 0,
+    hasAlternation: false,
+    hasVariable: false,
+    hasUnbounded: false,
+    lastAtomChoices: 1,
+    lastAtomExpandedLen: 0,
+    lastAtomVariable: false,
+    lastAtomUnbounded: false,
+    lastWasQuantifiableAtom: false,
+    prevUnitUnbounded: false,
+    currAtomPrecededByUnbounded: false,
+  };
+}
+
+function multiplyRegexChoices(a: number, b: number, limit: number): number {
+  const product = a * b;
+  return !Number.isFinite(product) || product > limit ? Infinity : product;
+}
+
+function quantifiedRegexChoices(
+  atomChoices: number,
+  min: number,
+  max: number,
+  limit: number,
+): number {
+  if (atomChoices === 1) {
+    const span = max - min + 1;
+    return span > limit ? Infinity : span;
+  }
+  let sum = 0;
+  let power = 1;
+  for (let k = 0; k <= max; k += 1) {
+    if (k >= min) {
+      sum += power;
+      if (sum > limit) return Infinity;
+    }
+    if (k < max) {
+      power *= atomChoices;
+      if (power > limit) return Infinity;
+    }
+  }
+  return sum;
 }
 
 /**
  * Validates that a rule regex cannot trigger catastrophic exponential or
- * high-order polynomial backtracking (ReDoS).
+ * high-order polynomial backtracking (ReDoS). Enforces hard caps on unbounded
+ * quantifiers, optional `?`/`{0,1}` chains, bounded repeaters,
+ * alternation/quantifier path products, and NFA expansion length.
  */
 export function isSafeSentinelRegex(source: string): boolean {
   if (source.length === 0 || source.length > MAX_REGEX_LENGTH) {
     return false;
   }
-  const stack: RegexGroupFrame[] = [];
+  const stack: RegexGroupFrame[] = [makeRegexGroupFrame()];
   let inCharClass = false;
-  let prevUnitUnbounded = false;
-  let currAtomPrecededByUnbounded = false;
-  let lastWasQuantifiableAtom = false;
   let unboundedCount = 0;
+  let optionalCount = 0;
   let boundedRepeaterCount = 0;
+
+  const currentFrame = (): RegexGroupFrame => stack[stack.length - 1]!;
+
+  const pushAtom = (
+    frame: RegexGroupFrame,
+    choices: number,
+    expandedLen: number,
+    isVariable: boolean,
+    isUnbounded: boolean,
+  ): boolean => {
+    frame.branchChoicesBeforeLastAtom = frame.branchChoices;
+    frame.branchExpandedLenBeforeLastAtom = frame.branchExpandedLen;
+    frame.branchChoices = multiplyRegexChoices(
+      frame.branchChoices,
+      choices,
+      MAX_BACKTRACK_CHOICES,
+    );
+    frame.branchExpandedLen += expandedLen;
+    if (
+      !Number.isFinite(frame.branchChoices) ||
+      frame.branchExpandedLen > MAX_REGEX_EXPANDED_LENGTH
+    ) {
+      return false;
+    }
+    if (isVariable) frame.hasVariable = true;
+    if (isUnbounded) frame.hasUnbounded = true;
+    frame.lastAtomChoices = choices;
+    frame.lastAtomExpandedLen = expandedLen;
+    frame.lastAtomVariable = isVariable;
+    frame.lastAtomUnbounded = isUnbounded;
+    frame.currAtomPrecededByUnbounded = frame.prevUnitUnbounded;
+    frame.prevUnitUnbounded = isUnbounded;
+    frame.lastWasQuantifiableAtom = true;
+    return true;
+  };
 
   const parseQuantifierAt = (
     idx: number,
   ): {
     readonly endIndex: number;
-    readonly repeating: boolean;
-    readonly unbounded: boolean;
+    readonly min: number;
+    readonly max: number;
+    readonly isUnbounded: boolean;
+    readonly isOptional: boolean;
+    readonly isVariableBounded: boolean;
   } | null => {
     const ch = source[idx];
     if (ch === "+" || ch === "*") {
       let end = idx + 1;
       if (source[end] === "?") end += 1;
-      return { endIndex: end, repeating: true, unbounded: true };
+      return {
+        endIndex: end,
+        min: ch === "+" ? 1 : 0,
+        max: Infinity,
+        isUnbounded: true,
+        isOptional: false,
+        isVariableBounded: false,
+      };
     }
     if (ch === "?") {
       let end = idx + 1;
       if (source[end] === "?") end += 1;
-      return { endIndex: end, repeating: false, unbounded: false };
+      return {
+        endIndex: end,
+        min: 0,
+        max: 1,
+        isUnbounded: false,
+        isOptional: true,
+        isVariableBounded: false,
+      };
     }
     if (ch === "{") {
       const match = /^\{(\d{1,6})(?:,(\d{0,6}))?\}/.exec(source.slice(idx));
@@ -308,19 +428,105 @@ export function isSafeSentinelRegex(source: string): boolean {
       if (
         !Number.isFinite(min) ||
         min > MAX_REGEX_BRACE_BOUND ||
+        max === 0 ||
         (Number.isFinite(max) && (max > MAX_REGEX_BRACE_BOUND || max < min))
       ) {
-        return { endIndex: -1, repeating: true, unbounded: true };
+        return {
+          endIndex: -1,
+          min: 0,
+          max: Infinity,
+          isUnbounded: true,
+          isOptional: false,
+          isVariableBounded: false,
+        };
       }
       let end = idx + match[0].length;
       if (source[end] === "?") end += 1;
+      const isUnbounded = !Number.isFinite(max);
+      const isOptional = !isUnbounded && min === 0 && max === 1;
+      const isVariableBounded = !isUnbounded && !isOptional && max > min;
       return {
         endIndex: end,
-        repeating: max > 1,
-        unbounded: !Number.isFinite(max),
+        min,
+        max,
+        isUnbounded,
+        isOptional,
+        isVariableBounded,
       };
     }
     return null;
+  };
+
+  const applyQuantifier = (
+    frame: RegexGroupFrame,
+    quant: NonNullable<ReturnType<typeof parseQuantifierAt>>,
+  ): boolean => {
+    if (quant.endIndex < 0 || !frame.lastWasQuantifiableAtom) return false;
+    if (frame.lastAtomUnbounded) return false;
+
+    if (quant.isUnbounded) {
+      if (
+        frame.lastAtomVariable ||
+        frame.lastAtomChoices > 1 ||
+        frame.currAtomPrecededByUnbounded
+      ) {
+        return false;
+      }
+      unboundedCount += 1;
+      if (unboundedCount > MAX_UNBOUNDED_QUANTIFIERS) return false;
+      frame.hasVariable = true;
+      frame.hasUnbounded = true;
+      frame.prevUnitUnbounded = true;
+      frame.lastWasQuantifiableAtom = false;
+      return true;
+    }
+
+    if (
+      quant.max > 1 &&
+      (frame.lastAtomVariable || frame.lastAtomChoices > 1)
+    ) {
+      return false;
+    }
+
+    if (quant.isOptional) {
+      if (frame.currAtomPrecededByUnbounded) return false;
+      optionalCount += 1;
+      if (optionalCount > MAX_OPTIONAL_QUANTIFIERS) return false;
+    } else if (quant.isVariableBounded) {
+      if (frame.currAtomPrecededByUnbounded) return false;
+      boundedRepeaterCount += 1;
+      if (boundedRepeaterCount > MAX_BOUNDED_REPEATERS) return false;
+    }
+
+    const qChoices = quantifiedRegexChoices(
+      frame.lastAtomChoices,
+      quant.min,
+      quant.max,
+      MAX_BACKTRACK_CHOICES,
+    );
+    const nextChoices = multiplyRegexChoices(
+      frame.branchChoicesBeforeLastAtom,
+      qChoices,
+      MAX_BACKTRACK_CHOICES,
+    );
+    const nextExpandedLen =
+      frame.branchExpandedLenBeforeLastAtom +
+      frame.lastAtomExpandedLen * quant.max;
+    if (
+      !Number.isFinite(qChoices) ||
+      !Number.isFinite(nextChoices) ||
+      nextExpandedLen > MAX_REGEX_EXPANDED_LENGTH
+    ) {
+      return false;
+    }
+
+    frame.branchChoices = nextChoices;
+    frame.branchExpandedLen = nextExpandedLen;
+    const isVariable = quant.max > quant.min || frame.lastAtomVariable;
+    if (isVariable) frame.hasVariable = true;
+    frame.prevUnitUnbounded = false;
+    frame.lastWasQuantifiableAtom = false;
+    return true;
   };
 
   let i = 0;
@@ -332,11 +538,23 @@ export function isSafeSentinelRegex(source: string): boolean {
       if (!inCharClass && ((next >= "1" && next <= "9") || next === "k")) {
         return false;
       }
-      i += 2;
+      let nextIdx = i + 2;
+      if (
+        (next === "u" || next === "p" || next === "P") &&
+        source[nextIdx] === "{"
+      ) {
+        const closeBrace = source.indexOf("}", nextIdx + 1);
+        if (closeBrace < 0) return false;
+        nextIdx = closeBrace + 1;
+      }
+      i = nextIdx;
       if (!inCharClass) {
-        currAtomPrecededByUnbounded = prevUnitUnbounded;
-        prevUnitUnbounded = false;
-        lastWasQuantifiableAtom = true;
+        const frame = currentFrame();
+        if (next === "b" || next === "B") {
+          frame.lastWasQuantifiableAtom = false;
+        } else if (!pushAtom(frame, 1, 1, false, false)) {
+          return false;
+        }
       }
       continue;
     }
@@ -344,7 +562,7 @@ export function isSafeSentinelRegex(source: string): boolean {
     if (inCharClass) {
       if (ch === "]") {
         inCharClass = false;
-        lastWasQuantifiableAtom = true;
+        if (!pushAtom(currentFrame(), 1, 1, false, false)) return false;
       }
       i += 1;
       continue;
@@ -352,99 +570,89 @@ export function isSafeSentinelRegex(source: string): boolean {
 
     if (ch === "[") {
       inCharClass = true;
-      currAtomPrecededByUnbounded = prevUnitUnbounded;
-      prevUnitUnbounded = false;
-      lastWasQuantifiableAtom = false;
+      currentFrame().lastWasQuantifiableAtom = false;
       i += 1;
       continue;
     }
 
     if (ch === "(") {
-      if (source[i + 1] === "?") {
-        const marker = source[i + 2];
-        if (marker === "=" || marker === "!") {
-          return false;
-        }
-        if (
-          marker === "<" &&
-          (source[i + 3] === "=" || source[i + 3] === "!")
-        ) {
+      if (stack.length > MAX_REGEX_GROUP_DEPTH) return false;
+      let nextIdx = i + 1;
+      if (source[nextIdx] === "?") {
+        const marker = source[nextIdx + 1];
+        if (marker === ":") {
+          nextIdx += 2;
+        } else if (marker === "<") {
+          const afterAngle = source[nextIdx + 2];
+          if (afterAngle === "=" || afterAngle === "!") return false;
+          const closeAngle = source.indexOf(">", nextIdx + 2);
+          if (closeAngle < 0) return false;
+          const groupName = source.slice(nextIdx + 2, closeAngle);
+          if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(groupName)) return false;
+          nextIdx = closeAngle + 1;
+        } else {
           return false;
         }
       }
-      stack.push({
-        hasRepeater: false,
-        hasAlternation: false,
-        endsWithUnbounded: false,
-        outerPrevUnbounded: prevUnitUnbounded,
-      });
-      currAtomPrecededByUnbounded = prevUnitUnbounded;
-      lastWasQuantifiableAtom = false;
-      i += 1;
+      currentFrame().lastWasQuantifiableAtom = false;
+      stack.push(makeRegexGroupFrame());
+      i = nextIdx;
       continue;
     }
 
     if (ch === "|") {
-      const top = stack[stack.length - 1];
-      if (top) {
-        top.hasAlternation = true;
-        if (prevUnitUnbounded) top.endsWithUnbounded = true;
-        prevUnitUnbounded = top.outerPrevUnbounded;
-      } else {
-        prevUnitUnbounded = false;
-      }
-      currAtomPrecededByUnbounded = prevUnitUnbounded;
-      lastWasQuantifiableAtom = false;
+      const frame = currentFrame();
+      frame.hasAlternation = true;
+      frame.hasVariable = true;
+      frame.branchSumChoices += frame.branchChoices;
+      if (frame.branchSumChoices > MAX_BACKTRACK_CHOICES) return false;
+      frame.maxBranchExpandedLen = Math.max(
+        frame.maxBranchExpandedLen,
+        frame.branchExpandedLen,
+      );
+      frame.branchChoices = 1;
+      frame.branchChoicesBeforeLastAtom = 1;
+      frame.branchExpandedLen = 0;
+      frame.branchExpandedLenBeforeLastAtom = 0;
+      frame.prevUnitUnbounded = false;
+      frame.currAtomPrecededByUnbounded = false;
+      frame.lastWasQuantifiableAtom = false;
       i += 1;
       continue;
     }
 
     if (ch === ")") {
-      const frame = stack.pop();
-      if (!frame) return false;
-      const groupEndsUnbounded = frame.endsWithUnbounded || prevUnitUnbounded;
+      if (stack.length <= 1) return false;
+      const frame = stack.pop()!;
+      const groupChoices = frame.branchSumChoices + frame.branchChoices;
+      const groupExpandedLen = Math.max(
+        frame.maxBranchExpandedLen,
+        frame.branchExpandedLen,
+      );
+      if (
+        groupChoices > MAX_BACKTRACK_CHOICES ||
+        groupExpandedLen > MAX_REGEX_EXPANDED_LENGTH
+      ) {
+        return false;
+      }
+      const parent = currentFrame();
+      if (
+        !pushAtom(
+          parent,
+          groupChoices,
+          groupExpandedLen,
+          frame.hasVariable || frame.hasAlternation,
+          frame.hasUnbounded,
+        )
+      ) {
+        return false;
+      }
       const quant = parseQuantifierAt(i + 1);
       if (quant) {
-        if (quant.endIndex < 0) return false;
-        if (quant.repeating && (frame.hasRepeater || frame.hasAlternation)) {
-          return false;
-        }
-        if (quant.unbounded) {
-          unboundedCount += 1;
-          if (
-            unboundedCount > MAX_UNBOUNDED_QUANTIFIERS ||
-            frame.outerPrevUnbounded
-          ) {
-            return false;
-          }
-          prevUnitUnbounded = true;
-        } else {
-          if (quant.repeating) {
-            boundedRepeaterCount += 1;
-            if (boundedRepeaterCount > MAX_BOUNDED_REPEATERS) return false;
-          }
-          prevUnitUnbounded = groupEndsUnbounded;
-        }
-        const parent = stack[stack.length - 1];
-        if (parent) {
-          if (frame.hasRepeater || quant.repeating || quant.unbounded) {
-            parent.hasRepeater = true;
-          }
-          if (frame.hasAlternation) parent.hasAlternation = true;
-        }
-        currAtomPrecededByUnbounded = false;
-        lastWasQuantifiableAtom = false;
+        if (!applyQuantifier(parent, quant)) return false;
         i = quant.endIndex;
         continue;
       }
-      const parent = stack[stack.length - 1];
-      if (parent) {
-        if (frame.hasRepeater) parent.hasRepeater = true;
-        if (frame.hasAlternation) parent.hasAlternation = true;
-      }
-      lastWasQuantifiableAtom = true;
-      currAtomPrecededByUnbounded = frame.outerPrevUnbounded;
-      prevUnitUnbounded = groupEndsUnbounded;
       i += 1;
       continue;
     }
@@ -452,43 +660,34 @@ export function isSafeSentinelRegex(source: string): boolean {
     if (ch === "+" || ch === "*" || ch === "?" || ch === "{") {
       const quant = parseQuantifierAt(i);
       if (quant) {
-        if (quant.endIndex < 0 || !lastWasQuantifiableAtom) return false;
-        if (quant.unbounded) {
-          unboundedCount += 1;
-          if (
-            unboundedCount > MAX_UNBOUNDED_QUANTIFIERS ||
-            currAtomPrecededByUnbounded
-          ) {
-            return false;
-          }
-          prevUnitUnbounded = true;
-        } else {
-          if (quant.repeating) {
-            boundedRepeaterCount += 1;
-            if (boundedRepeaterCount > MAX_BOUNDED_REPEATERS) return false;
-          }
-          prevUnitUnbounded = false;
-        }
-        const top = stack[stack.length - 1];
-        if (top && (quant.repeating || quant.unbounded || ch === "?")) {
-          top.hasRepeater = true;
-        }
-        currAtomPrecededByUnbounded = false;
-        lastWasQuantifiableAtom = false;
+        if (!applyQuantifier(currentFrame(), quant)) return false;
         i = quant.endIndex;
         continue;
       }
     }
 
-    lastWasQuantifiableAtom = ch !== "^" && ch !== "$";
-    if (ch !== "^" && ch !== "$") {
-      currAtomPrecededByUnbounded = prevUnitUnbounded;
-      prevUnitUnbounded = false;
+    const frame = currentFrame();
+    if (ch === "^" || ch === "$") {
+      frame.lastWasQuantifiableAtom = false;
+    } else if (!pushAtom(frame, 1, 1, false, false)) {
+      return false;
     }
     i += 1;
   }
 
-  return !inCharClass && stack.length === 0;
+  if (inCharClass || stack.length !== 1) return false;
+  const root = stack[0]!;
+  const totalChoices = root.branchSumChoices + root.branchChoices;
+  if (totalChoices > MAX_BACKTRACK_CHOICES) return false;
+  if (unboundedCount > 0) {
+    if (
+      boundedRepeaterCount > 0 ||
+      totalChoices > MAX_BACKTRACK_CHOICES_WITH_UNBOUNDED
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function extractSafeRegexSources(condition: string): string[] {

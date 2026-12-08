@@ -627,3 +627,64 @@ func TestFormatVaultCorrectionAnnotationBoundsLength(t *testing.T) {
 		t.Fatalf("annotation exceeded MaxWikiAnnotationContentRunes: got %d", len([]rune(bounded)))
 	}
 }
+
+func TestDeriveWikiPageTitleHandlesUTF8BasenamesAndGardenSanitizesTitle(t *testing.T) {
+	t.Parallel()
+
+	// Multi-byte UTF-8 fallback filename must not slice mid-rune.
+	gotCJK := deriveWikiPageTitle("topics/\u67b6\u6784\u8bbe\u8ba1.md", "\u6b63\u6587\u6ca1\u6709\u4e00\u7ea7\u6807\u9898")
+	if gotCJK != "\u67b6\u6784\u8bbe\u8ba1" {
+		t.Fatalf("deriveWikiPageTitle CJK = %q, want %q", gotCJK, "\u67b6\u6784\u8bbe\u8ba1")
+	}
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	leakyTitleMD := "# \u548c alice@corp.com (+86 138-1234-5678) \u5728 room_0123456789abcdef \u7684\u590d\u76d8\n\n\u5e72\u51c0\u6b63\u6587\u3002\n"
+	app := &App{
+		agentAuth:           stubConnectorAuthorizer{auth: wikiSyncTestAuth()},
+		externalAttribution: stubExternalAttribution{},
+		wikiSyncStoreOverride: &stubWikiSyncStore{
+			revision: document.WikiDocumentRevision{
+				ID:          "rev_cjk",
+				PublishedAt: now,
+				Pages: []document.WikiDocumentPage{
+					{
+						PageKey:           "topics/review.md",
+						DocumentID:        "document_review111111",
+						DocumentVersionID: "version_review111111",
+						SHA256:            shaHex(leakyTitleMD),
+						SizeBytes:         int64(len(leakyTitleMD)),
+					},
+				},
+			},
+			bodies: map[string]string{
+				"document_review111111:version_review111111": leakyTitleMD,
+			},
+		},
+	}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/wiki/garden/export", strings.NewReader(`{"page_key":"topics/review.md"}`))
+	req.Header.Set("Authorization", "Bearer th_agent_test")
+	c.Request = req
+	app.exportAgentWikiGarden(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	var resp api.WikiGardenExportResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(resp.Pages) != 1 {
+		t.Fatalf("expected 1 page, got %+v", resp.Pages)
+	}
+	page := resp.Pages[0]
+	for _, forbidden := range []string{"alice@corp.com", "138-1234-5678", "room_0123456789abcdef"} {
+		if strings.Contains(page.Title, forbidden) {
+			t.Errorf("exported page.Title leaked %q: %q", forbidden, page.Title)
+		}
+		if strings.Contains(page.SanitizedMarkdown, forbidden) {
+			t.Errorf("exported page.SanitizedMarkdown leaked %q:\n%s", forbidden, page.SanitizedMarkdown)
+		}
+	}
+}

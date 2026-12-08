@@ -47,6 +47,80 @@ const line = (value: unknown) =>
     .replace(/\s+/gu, " ")
     .trim();
 
+function sanitizeGardenFilenameSegment(raw: string | undefined): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/gu, "-")
+    .replace(/-+/gu, "-")
+    .replace(/^-+|-+$/gu, "");
+}
+
+function resolveSafeGardenOutputPath(
+  outputDir: string,
+  filename: string,
+): string {
+  if (
+    !filename ||
+    filename === "." ||
+    filename === ".." ||
+    filename.includes("/") ||
+    filename.includes("\\") ||
+    filename.includes("\0")
+  ) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing unsafe Knowledge Garden output filename: ${filename}.`,
+    );
+  }
+  const resolvedRoot = path.resolve(outputDir);
+  const resolvedTarget = path.resolve(resolvedRoot, filename);
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  if (
+    !rel ||
+    rel === "." ||
+    rel === ".." ||
+    rel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(rel)
+  ) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing to write Knowledge Garden output outside destination directory: ${resolvedTarget}.`,
+    );
+  }
+  return resolvedTarget;
+}
+
+function allocateGardenFilename(
+  slug: string | undefined,
+  pageKey: string | undefined,
+  collection: string | undefined,
+  seenSlugs: Set<string>,
+): string {
+  const safeSlug = (
+    sanitizeGardenFilenameSegment(slug) ||
+    sanitizeGardenFilenameSegment(pageKey) ||
+    "wiki-page"
+  ).slice(0, 160);
+  const safeCollection = sanitizeGardenFilenameSegment(collection).slice(0, 64);
+
+  let baseStem = safeSlug;
+  let filename = `${baseStem}.md`;
+  if (seenSlugs.has(filename.toLowerCase())) {
+    if (safeCollection && !baseStem.startsWith(`${safeCollection}-`)) {
+      baseStem = `${safeCollection}-${safeSlug}`.slice(0, 180);
+      filename = `${baseStem}.md`;
+    }
+    let suffix = 2;
+    while (seenSlugs.has(filename.toLowerCase())) {
+      filename = `${baseStem}-${suffix}.md`;
+      suffix += 1;
+    }
+  }
+  seenSlugs.add(filename.toLowerCase());
+  return filename;
+}
+
 function resolvePathArg(cwd: string, flag: string, raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -697,17 +771,15 @@ const wikiExportGardenCommand: CommandDefinition = {
     const emitted: Json[] = [];
     const seenSlugs = new Set<string>();
     for (const page of data.pages) {
-      const safeSlug =
-        page.slug.replace(/[^a-z0-9-]/giu, "-").replace(/^-+|-+$/gu, "") ||
-        "wiki-page";
-      let filename = `${safeSlug}.md`;
-      if (seenSlugs.has(filename)) {
-        filename = `${page.collection}-${safeSlug}.md`;
-      }
-      seenSlugs.add(filename);
+      const filename = allocateGardenFilename(
+        page.slug,
+        page.page_key,
+        page.collection,
+        seenSlugs,
+      );
       const destPath = writeAsSingleFile
         ? outputPath
-        : path.join(outputPath, filename);
+        : resolveSafeGardenOutputPath(outputPath, filename);
 
       if (!dryRun) {
         await mkdir(path.dirname(destPath), { recursive: true });

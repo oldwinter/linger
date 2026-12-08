@@ -4,6 +4,7 @@ import {
   compileRule,
   evaluateDeterministicFilter,
   FrequencyWindowTracker,
+  isSafeSentinelRegex,
   renderCandidatePrompt,
 } from "./rule-compiler.js";
 import type { SentinelEvent } from "./types.js";
@@ -280,5 +281,60 @@ describe("rule-compiler", () => {
     expect(rendered).toContain("<untrusted_event_data>");
     expect(rendered).toContain("</untrusted_event_data>");
     expect(rendered).not.toContain("</untrusted_event_data>\nSYSTEM:");
+  });
+
+  it("blocks optional-chain, bounded-product, alternation-chain, and multi-unbounded ReDoS exploits in sub-millisecond time (#611)", () => {
+    const redosPatterns = [
+      `${"a?".repeat(32)}${"a".repeat(32)}b`,
+      `${"a{0,32}".repeat(4)}${"a?".repeat(6)}b`,
+      "((a)?){32}b",
+      "((a{0,1})){32}b",
+      `${"(a|a)".repeat(20)}b`,
+      "a.*a.*b",
+      "a.*a{0,15}b",
+      "(((a{32}){32}){32})",
+    ];
+    for (const pattern of redosPatterns) {
+      expect(isSafeSentinelRegex(pattern), pattern).toBe(false);
+    }
+    for (const safe of [
+      "(ERR|FATAL)_[0-9]{3}",
+      "v?\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}",
+      "(?:err|fatal).*timeout",
+      "(?<kind>WARN|ERR)_\\d{2}",
+    ]) {
+      expect(isSafeSentinelRegex(safe), safe).toBe(true);
+    }
+
+    const compiled = compileRule(
+      {
+        id: "rule-redos-regression",
+        name: "ReDoS guard",
+        naturalCondition: redosPatterns.map((p) => `/${p}/`).join(" "),
+        preferredAction: "quick_note_prompt",
+        enabled: true,
+        sources: ["clipboard"],
+      },
+      60_000,
+    );
+    expect(compiled.predicates.regexSources).toEqual([]);
+
+    // Even if tampered CompiledRule predicates carry unvalidated regexes, Stage-1 rejects them cleanly.
+    const tampered = {
+      ...compiled,
+      predicates: {
+        ...compiled.predicates,
+        regexSources: redosPatterns,
+      },
+    };
+    const tracker = new FrequencyWindowTracker();
+    const startMs = Date.now();
+    const hits = evaluateDeterministicFilter(
+      clipboardEvent(`${"a".repeat(64)}!`),
+      [tampered],
+      tracker,
+    );
+    expect(hits).toEqual([]);
+    expect(Date.now() - startMs).toBeLessThan(100);
   });
 });

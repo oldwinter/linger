@@ -314,4 +314,124 @@ describe("teamhub wiki sync & export-garden commands", () => {
     expect(existsSync(outFile)).toBe(false);
     expect(res.stdout + res.stderr).not.toContain(fakeSecret);
   });
+
+  it("sanitizes page.collection to prevent path traversal on slug collisions (#606)", async () => {
+    const env = await createEnv(async () =>
+      Response.json({
+        blocked: false,
+        pages: [
+          {
+            document_id: "doc_1",
+            page_key: "topics/note.md",
+            slug: "note",
+            title: "Note 1",
+            collection: "topics",
+            updated_at: "2026-12-08T12:00:00Z",
+            original_markdown: "# Note 1\n",
+            sanitized_markdown: "# Note 1\n",
+            redactions: [],
+          },
+          {
+            document_id: "doc_2",
+            page_key: "topics/note-2.md",
+            slug: "note",
+            title: "Note 2",
+            collection: "../../escaped",
+            updated_at: "2026-12-08T12:00:00Z",
+            original_markdown: "# Note 2\n",
+            sanitized_markdown: "# Note 2\n",
+            redactions: [],
+          },
+        ],
+      }),
+    );
+
+    const outDir = path.join(env.cwd, "nested/garden");
+    const escapedTarget = path.resolve(outDir, "../../escaped-note.md");
+    const res = await env.run([
+      "wiki",
+      "export-garden",
+      "--output",
+      outDir,
+      "--force",
+      "--json",
+    ]);
+    expect(res.code).toBe(0);
+    expect(existsSync(escapedTarget)).toBe(false);
+    const parsed = JSON.parse(res.stdout) as {
+      pages: Array<{ output_path: string }>;
+    };
+    expect(parsed.pages).toHaveLength(2);
+    for (const p of parsed.pages) {
+      const rel = path.relative(path.resolve(outDir), p.output_path);
+      expect(rel.startsWith("..")).toBe(false);
+      expect(path.isAbsolute(rel)).toBe(false);
+      expect(existsSync(p.output_path)).toBe(true);
+    }
+    expect(await readFile(path.join(outDir, "escaped-note.md"), "utf8")).toBe(
+      "# Note 2\n",
+    );
+  });
+
+  it("deduplicates 3+ colliding slugs in the same collection without EEXIST crash or --force silent overwrite (#606)", async () => {
+    const pagesPayload = [1, 2, 3, 4].map((idx) => ({
+      document_id: `doc_cjk_${idx}`,
+      page_key: `topics/cjk-${idx}.md`,
+      slug: "wiki-page",
+      title: `\u4e2d\u6587\u9875\u9762 ${idx}`,
+      collection: "topics",
+      updated_at: "2026-12-08T12:00:00Z",
+      original_markdown: `Page ${idx} content\n`,
+      sanitized_markdown: `Page ${idx} content\n`,
+      redactions: [],
+    }));
+    const env = await createEnv(async () =>
+      Response.json({ blocked: false, pages: pagesPayload }),
+    );
+
+    // Without --force: must succeed without EEXIST crash.
+    const outNoForce = path.join(env.cwd, "garden-no-force");
+    const res1 = await env.run([
+      "wiki",
+      "export-garden",
+      "--output",
+      outNoForce,
+      "--json",
+    ]);
+    expect(res1.code).toBe(0);
+    const parsed1 = JSON.parse(res1.stdout) as {
+      pages: Array<{ output_path: string }>;
+    };
+    const names1 = parsed1.pages.map((p) => path.basename(p.output_path));
+    expect(names1).toEqual([
+      "wiki-page.md",
+      "topics-wiki-page.md",
+      "topics-wiki-page-2.md",
+      "topics-wiki-page-3.md",
+    ]);
+
+    // With --force: all 4 pages must remain distinct and none silently overwritten.
+    const outForce = path.join(env.cwd, "garden-force");
+    const res2 = await env.run([
+      "wiki",
+      "export-garden",
+      "--output",
+      outForce,
+      "--force",
+      "--json",
+    ]);
+    expect(res2.code).toBe(0);
+    expect(await readFile(path.join(outForce, "wiki-page.md"), "utf8")).toBe(
+      "Page 1 content\n",
+    );
+    expect(
+      await readFile(path.join(outForce, "topics-wiki-page.md"), "utf8"),
+    ).toBe("Page 2 content\n");
+    expect(
+      await readFile(path.join(outForce, "topics-wiki-page-2.md"), "utf8"),
+    ).toBe("Page 3 content\n");
+    expect(
+      await readFile(path.join(outForce, "topics-wiki-page-3.md"), "utf8"),
+    ).toBe("Page 4 content\n");
+  });
 });
