@@ -248,3 +248,63 @@ func TestChatJuryChipDecoupledAndStrictDraftGuardOverrideConfirm(t *testing.T) {
 		return len(srv.SnapshotRoomMessages("room_general")) == beforeCount+1
 	})
 }
+
+func TestRoomChatDisplaysBackgroundTaskBannerAndOpensWorkItem(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	srv.SeedWaveC1Fixtures()
+	srv.SetRunningTasks([]api.TenantRunningTask{
+		{
+			TaskID:       "bg_task_wait_1",
+			Title:        "Migrate audit table",
+			OriginRoomID: "room_general",
+			StartedAt:    time.Now().Add(-30 * time.Second),
+			WorkItemID:   "wi_audit_42",
+			Status:       api.TenantRunningTaskStatusWaitingForApproval,
+		},
+	})
+	t.Cleanup(srv.Close)
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	t.Cleanup(store.Disconnect)
+	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+	waitRoomsCond(t, 3*time.Second, "running tasks loaded", func() bool {
+		return len(store.RunningTasksForRoom("room_general")) == 1
+	})
+
+	var openedWorkItemID string
+	ctl := NewController(store, NavigationHooks{
+		OnOpenWorkItem: func(workItemID string) {
+			openedWorkItemID = workItemID
+		},
+	})
+	t.Cleanup(ctl.Close)
+	ctl.OpenRoom("room_general")
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ctl.viewChat(c, store.Snapshot(), "room_general", "", false)
+	}, testutil.StandardMobileViewports[1])
+	testutil.SettleAnimations(tt)
+
+	if !tt.HasText("Migrate audit table") {
+		t.Fatalf("expected background task banner title in chat view, texts=%v", tt.Texts())
+	}
+	if err := tt.Click(i18n.T("chat.bg_task_review")); err != nil {
+		t.Fatalf("click %q: %v", i18n.T("chat.bg_task_review"), err)
+	}
+	if openedWorkItemID != "wi_audit_42" {
+		t.Fatalf("expected OnOpenWorkItem(wi_audit_42), got %q", openedWorkItemID)
+	}
+}

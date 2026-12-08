@@ -34,6 +34,7 @@ type NavigationHooks struct {
 	OnOpenDocument            func(docID string)
 	OnOpenRoutine             func(routineID, roomID string)
 	OnOpenPinnedCards         func(widgetID string)
+	OnOpenWorkItem            func(workItemID string)
 	ShellHandlesOfflineBanner bool
 }
 

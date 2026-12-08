@@ -143,6 +143,7 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnOpenDocument:            s.OpenLibraryDocument,
 		OnOpenRoutine:             s.OpenRoutine,
 		OnOpenPinnedCards:         s.OpenPinnedCards,
+		OnOpenWorkItem:            s.OpenWorkItem,
 		ShellHandlesOfflineBanner: true,
 	})
 	s.liveCtl = live.NewController(store, live.NavigationHooks{

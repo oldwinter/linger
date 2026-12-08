@@ -160,6 +160,59 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 			})
 		}
 
+		// Background Task activity banner mirroring Rooms list badges inside the chat view.
+		if bgTasks := snap.RunningTasksForRoom(roomID); len(bgTasks) > 0 {
+			badgeLbl, badgeTone := roomRunningTasksBadge(bgTasks)
+			anyWaiting := false
+			var targetTask *api.TenantRunningTask
+			for i := range bgTasks {
+				if bgTasks[i].IsWaitingForApproval() {
+					anyWaiting = true
+					if targetTask == nil && strings.TrimSpace(bgTasks[i].WorkItemID) != "" {
+						cp := bgTasks[i]
+						targetTask = &cp
+					}
+				}
+			}
+			if targetTask == nil {
+				for i := range bgTasks {
+					if strings.TrimSpace(bgTasks[i].WorkItemID) != "" {
+						cp := bgTasks[i]
+						targetTask = &cp
+						break
+					}
+				}
+			}
+			bannerTone := badgeTone
+			if anyWaiting {
+				bannerTone = components.ToneWarning
+			} else if bannerTone == components.ToneSuccess {
+				bannerTone = components.ToneInfo
+			}
+			bannerMsg := badgeLbl
+			if len(bgTasks) == 1 && strings.TrimSpace(bgTasks[0].Title) != "" {
+				bannerMsg = badgeLbl + " \u00b7 " + strings.TrimSpace(bgTasks[0].Title)
+			} else if targetTask != nil && anyWaiting && strings.TrimSpace(targetTask.Title) != "" {
+				bannerMsg = badgeLbl + " \u00b7 " + strings.TrimSpace(targetTask.Title)
+			}
+			actionLbl := ""
+			var onAction func()
+			if targetTask != nil && ctl.nav.OnOpenWorkItem != nil {
+				targetWorkItemID := strings.TrimSpace(targetTask.WorkItemID)
+				actionLbl = i18n.T("chat.bg_task_view")
+				if anyWaiting {
+					actionLbl = i18n.T("chat.bg_task_review")
+				}
+				onAction = func() {
+					components.HapticLight()
+					ctl.nav.OnOpenWorkItem(targetWorkItemID)
+				}
+			}
+			ui.Box(c.Key("bg_tasks_banner_"+roomID)).FillWidth().Padding(6, 12, 0, 12).Children(func() {
+				components.StatusBanner(c, bannerTone, bannerMsg, actionLbl, onAction)
+			})
+		}
+
 		// Optional focused pinned message banner (when jumped from Room Inspector > Pins)
 		// or deep-link focused message banner (when opened via lingerx://room/<id>?message=<msgId>).
 		ctl.mu.Lock()
