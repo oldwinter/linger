@@ -5,11 +5,12 @@ import {
   ArrowTurnBackwardIcon,
   Cancel01Icon,
   Edit02Icon,
+  PinIcon,
   SentIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { type MouseEvent, useEffect, useReducer, useRef } from "react";
 import { useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -25,7 +26,11 @@ import type {
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { roomMessagesQueryKey } from "../room-queries";
+import { roomMessagesQueryKey, roomQueryKey } from "../room-queries";
+import {
+  SideChatContextMenu,
+  type SideChatContextMenuItem,
+} from "./side-chat-context-menu";
 import { sideChatMessages } from "./side-chat.messages";
 import {
   invalidateRoomSideChats,
@@ -33,6 +38,8 @@ import {
   roomSideChatsQueryOptions,
   updateRoomSideChat,
 } from "./side-chat-queries";
+import { sideChatShortcutLabel } from "./side-chat-shortcut";
+import { resolveNextRoomIdAfterClose } from "./side-chat-strip-helpers";
 
 interface SideChatStripProps {
   canCreate: boolean;
@@ -43,6 +50,147 @@ interface SideChatStripProps {
   onCreateSideChat: () => void;
   runningRoomIds: readonly string[];
   tenantId: string;
+}
+
+interface SideChatTarget {
+  id: string;
+  title: string;
+}
+
+type SideChatContextMenuState =
+  | {
+      anchor: HTMLElement | null;
+      kind: "main";
+      roomId: string;
+      x: number;
+      y: number;
+    }
+  | {
+      anchor: HTMLElement | null;
+      archived: boolean;
+      item: TeamHubSideChatSummary;
+      kind: "side-chat";
+      roomId: string;
+      x: number;
+      y: number;
+    };
+
+interface RenameState {
+  draft: string;
+  roomId: string;
+  target: SideChatTarget;
+}
+
+interface RecapState {
+  archive: boolean;
+  error: string | null;
+  summary: string;
+  target: SideChatTarget;
+}
+
+interface StripUiState {
+  archivedMenuRoomId: string | null;
+  contextMenu: SideChatContextMenuState | null;
+  recap: RecapState | null;
+  rename: RenameState | null;
+}
+
+type StripUiAction =
+  | { kind: "toggle-archived"; roomId: string }
+  | { kind: "close-archived" }
+  | { kind: "open-context-menu"; menu: SideChatContextMenuState }
+  | { kind: "close-context-menu" }
+  | { kind: "begin-rename"; roomId: string; target: SideChatTarget }
+  | { kind: "set-rename-draft"; draft: string }
+  | { kind: "cancel-rename" }
+  | { kind: "clear-rename-if-archived"; ids: ReadonlySet<string> }
+  | { kind: "open-recap"; target: SideChatTarget }
+  | { kind: "set-recap-summary"; summary: string }
+  | { kind: "set-recap-archive"; archive: boolean }
+  | { kind: "set-recap-error"; error: string | null }
+  | { kind: "close-recap" };
+
+const INITIAL_STRIP_UI_STATE: StripUiState = {
+  archivedMenuRoomId: null,
+  contextMenu: null,
+  recap: null,
+  rename: null,
+};
+
+function stripUiReducer(
+  state: StripUiState,
+  action: StripUiAction,
+): StripUiState {
+  switch (action.kind) {
+    case "toggle-archived":
+      return {
+        ...state,
+        archivedMenuRoomId:
+          state.archivedMenuRoomId === action.roomId ? null : action.roomId,
+        contextMenu: null,
+      };
+    case "close-archived":
+      return state.archivedMenuRoomId === null
+        ? state
+        : { ...state, archivedMenuRoomId: null };
+    case "open-context-menu":
+      return {
+        ...state,
+        archivedMenuRoomId: null,
+        contextMenu: action.menu,
+      };
+    case "close-context-menu":
+      return state.contextMenu === null
+        ? state
+        : { ...state, contextMenu: null };
+    case "begin-rename":
+      return {
+        ...state,
+        archivedMenuRoomId: null,
+        contextMenu: null,
+        rename: {
+          draft: action.target.title,
+          roomId: action.roomId,
+          target: action.target,
+        },
+      };
+    case "set-rename-draft":
+      return state.rename
+        ? { ...state, rename: { ...state.rename, draft: action.draft } }
+        : state;
+    case "cancel-rename":
+      return state.rename === null ? state : { ...state, rename: null };
+    case "clear-rename-if-archived":
+      return state.rename && action.ids.has(state.rename.target.id)
+        ? { ...state, rename: null }
+        : state;
+    case "open-recap":
+      return {
+        ...state,
+        archivedMenuRoomId: null,
+        contextMenu: null,
+        recap: {
+          archive: true,
+          error: null,
+          summary: "",
+          target: action.target,
+        },
+      };
+    case "set-recap-summary":
+      return state.recap
+        ? { ...state, recap: { ...state.recap, summary: action.summary } }
+        : state;
+    case "set-recap-archive":
+      return state.recap
+        ? { ...state, recap: { ...state.recap, archive: action.archive } }
+        : state;
+    case "set-recap-error":
+      return state.recap
+        ? { ...state, recap: { ...state.recap, error: action.error } }
+        : state;
+    case "close-recap":
+      return state.recap === null ? state : { ...state, recap: null };
+  }
 }
 
 function roomChatHref(tenantId: string, roomId: string) {
@@ -78,27 +226,21 @@ export function SideChatStrip({
     currentRoom.archived_at || currentSideChat?.archived_at,
   );
 
-  const [archivedOpen, setArchivedOpen] = useState(false);
-  const [renaming, setRenaming] = useState(false);
-  const [renameDraft, setRenameDraft] = useState(currentRoom.name);
-  const [recapOpen, setRecapOpen] = useState(false);
-  const [recapSummary, setRecapSummary] = useState("");
-  const [recapArchive, setRecapArchive] = useState(true);
-  const [recapError, setRecapError] = useState<string | null>(null);
+  const [ui, dispatch] = useReducer(stripUiReducer, INITIAL_STRIP_UI_STATE);
   const archivedMenuRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    if (!renaming) return;
-    renameInputRef.current?.focus();
-    renameInputRef.current?.select();
-  }, [renaming]);
+  const archivedOpen = ui.archivedMenuRoomId === currentRoom.id;
+  const activeRename = ui.rename?.roomId === currentRoom.id ? ui.rename : null;
+  const activeContextMenu =
+    ui.contextMenu?.roomId === currentRoom.id ? ui.contextMenu : null;
+  const renameTargetId = activeRename?.target.id ?? null;
 
   useEffect(() => {
-    setRenaming(false);
-    setRenameDraft(currentRoom.name);
-    setArchivedOpen(false);
-  }, [currentRoom.id, currentRoom.name]);
+    if (!renameTargetId) return;
+    renameInputRef.current?.focus();
+    renameInputRef.current?.select();
+  }, [renameTargetId]);
 
   useEffect(() => {
     if (!archivedOpen) return;
@@ -108,11 +250,20 @@ export function SideChatStrip({
         event.target instanceof Node &&
         !archivedMenuRef.current.contains(event.target)
       ) {
-        setArchivedOpen(false);
+        dispatch({ kind: "close-archived" });
+      }
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        dispatch({ kind: "close-archived" });
       }
     }
     document.addEventListener("pointerdown", onPointerDown);
-    return () => document.removeEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
   }, [archivedOpen]);
 
   const updateMutation = useMutation({
@@ -132,15 +283,25 @@ export function SideChatStrip({
     onSuccess: (updated, variables) => {
       invalidateRoomSideChats(queryClient, tenantId, directRoomId, updated.id);
       if (variables.title !== undefined) {
-        setRenaming(false);
+        dispatch({ kind: "cancel-rename" });
       }
       if (variables.archived === true) {
+        dispatch({
+          kind: "clear-rename-if-archived",
+          ids: new Set([updated.id]),
+        });
         showToast({
           message: t(sideChatMessages.archivedNotice),
           tone: "neutral",
         });
-        if (updated.id === currentRoom.id) {
-          void navigate(roomChatHref(tenantId, directRoomId));
+        const nextRoomId = resolveNextRoomIdAfterClose(
+          activeItems,
+          new Set([updated.id]),
+          currentRoom.id,
+          directRoomId,
+        );
+        if (nextRoomId) {
+          void navigate(roomChatHref(tenantId, nextRoomId));
         }
       } else if (variables.archived === false) {
         showToast({
@@ -157,21 +318,94 @@ export function SideChatStrip({
     },
   });
 
+  const batchArchiveMutation = useMutation({
+    mutationFn: async (sideChatIds: readonly string[]) => {
+      const results = await Promise.allSettled(
+        sideChatIds.map((sideChatId) =>
+          updateRoomSideChat(client, directRoomId, sideChatId, {
+            archived: true,
+          }),
+        ),
+      );
+      const archivedIds: string[] = [];
+      let failedCount = 0;
+      for (const result of results) {
+        if (result.status === "fulfilled") {
+          archivedIds.push(result.value.id);
+        } else {
+          failedCount += 1;
+        }
+      }
+      return { archivedIds, failedCount };
+    },
+    onSuccess: ({ archivedIds, failedCount }) => {
+      if (archivedIds.length > 0) {
+        const archivedSet = new Set(archivedIds);
+        dispatch({ kind: "clear-rename-if-archived", ids: archivedSet });
+        invalidateRoomSideChats(queryClient, tenantId, directRoomId);
+        for (const id of archivedIds) {
+          void queryClient.invalidateQueries({
+            queryKey: roomQueryKey(tenantId, id),
+          });
+        }
+        const nextRoomId = resolveNextRoomIdAfterClose(
+          activeItems,
+          archivedSet,
+          currentRoom.id,
+          directRoomId,
+        );
+        if (nextRoomId) {
+          void navigate(roomChatHref(tenantId, nextRoomId));
+        }
+      }
+      if (failedCount > 0) {
+        showToast({
+          message: t(sideChatMessages.updateFailed),
+          tone: "danger",
+        });
+      } else if (archivedIds.length === 1) {
+        showToast({
+          message: t(sideChatMessages.archivedNotice),
+          tone: "neutral",
+        });
+      } else if (archivedIds.length > 1) {
+        showToast({
+          message: t(sideChatMessages.archivedMultipleNotice, {
+            count: archivedIds.length,
+          }),
+          tone: "neutral",
+        });
+      }
+    },
+    onError: () => {
+      showToast({
+        message: t(sideChatMessages.updateFailed),
+        tone: "danger",
+      });
+    },
+  });
+
   const recapMutation = useMutation({
-    mutationFn: () =>
-      recapRoomSideChat(client, directRoomId, currentRoom.id, {
-        ...(recapSummary.trim() ? { summary: recapSummary.trim() } : {}),
-        archive: recapArchive,
+    mutationFn: ({
+      archive,
+      sideChatId,
+      summary,
+    }: {
+      archive: boolean;
+      sideChatId: string;
+      summary: string;
+    }) =>
+      recapRoomSideChat(client, directRoomId, sideChatId, {
+        ...(summary.trim() ? { summary: summary.trim() } : {}),
+        archive,
       }),
-    onSuccess: (result) => {
-      setRecapError(null);
-      setRecapOpen(false);
-      setRecapSummary("");
+    onSuccess: (result, variables) => {
+      dispatch({ kind: "close-recap" });
       invalidateRoomSideChats(
         queryClient,
         tenantId,
         directRoomId,
-        currentRoom.id,
+        variables.sideChatId,
       );
       void queryClient.invalidateQueries({
         queryKey: roomMessagesQueryKey(tenantId, directRoomId),
@@ -180,16 +414,25 @@ export function SideChatStrip({
         message: t(sideChatMessages.recapSuccess),
         tone: "success",
       });
-      if (result.side_chat.archived_at) {
+      if (
+        result.side_chat.archived_at &&
+        variables.sideChatId === currentRoom.id
+      ) {
         void navigate(roomChatHref(tenantId, directRoomId));
       }
     },
     onError: (error) => {
       if (error instanceof TeamHubError && error.code === "SIDE_CHAT_EMPTY") {
-        setRecapError(t(sideChatMessages.recapEmptyError));
+        dispatch({
+          kind: "set-recap-error",
+          error: t(sideChatMessages.recapEmptyError),
+        });
         return;
       }
-      setRecapError(t(sideChatMessages.recapFailed));
+      dispatch({
+        kind: "set-recap-error",
+        error: t(sideChatMessages.recapFailed),
+      });
     },
   });
 
@@ -198,70 +441,271 @@ export function SideChatStrip({
   }
 
   const mainChatRunning = runningRoomIds.includes(directRoomId);
+  const mutating = updateMutation.isPending || batchArchiveMutation.isPending;
 
   function submitRename() {
-    const trimmed = renameDraft.trim();
-    if (!trimmed || trimmed === currentRoom.name) {
-      setRenaming(false);
-      setRenameDraft(currentRoom.name);
+    if (!activeRename) return;
+    const trimmed = activeRename.draft.trim();
+    if (!trimmed || trimmed === activeRename.target.title) {
+      dispatch({ kind: "cancel-rename" });
       return;
     }
-    updateMutation.mutate({ sideChatId: currentRoom.id, title: trimmed });
+    updateMutation.mutate({
+      sideChatId: activeRename.target.id,
+      title: trimmed,
+    });
   }
+
+  function archiveSideChat(sideChatId: string) {
+    if (mutating) return;
+    updateMutation.mutate({ sideChatId, archived: true });
+  }
+
+  function restoreSideChat(sideChatId: string) {
+    if (mutating) return;
+    updateMutation.mutate({ sideChatId, archived: false });
+  }
+
+  function archiveMultipleSideChats(sideChatIds: readonly string[]) {
+    if (mutating || sideChatIds.length === 0) return;
+    batchArchiveMutation.mutate(sideChatIds);
+  }
+
+  function openMainContextMenu(event: MouseEvent<HTMLButtonElement>) {
+    if (!canCreate && activeItems.length === 0) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    dispatch({
+      kind: "open-context-menu",
+      menu: {
+        anchor: event.currentTarget,
+        kind: "main",
+        roomId: currentRoom.id,
+        x: event.clientX,
+        y: event.clientY,
+      },
+    });
+  }
+
+  function openSideChatContextMenu(
+    event: MouseEvent<HTMLElement>,
+    item: TeamHubSideChatSummary,
+    archived: boolean,
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+    dispatch({
+      kind: "open-context-menu",
+      menu: {
+        anchor: event.currentTarget,
+        archived,
+        item,
+        kind: "side-chat",
+        roomId: currentRoom.id,
+        x: event.clientX,
+        y: event.clientY,
+      },
+    });
+  }
+
+  function buildContextMenuItems(
+    state: SideChatContextMenuState,
+  ): SideChatContextMenuItem[] {
+    if (state.kind === "main") {
+      const items: SideChatContextMenuItem[] = [];
+      if (canCreate) {
+        items.push({
+          disabled: creating,
+          icon: Add01Icon,
+          id: "new-side-chat",
+          label: t(sideChatMessages.newSideChatAction),
+          onSelect: onCreateSideChat,
+          testId: "side-chat-context-new",
+        });
+      }
+      if (activeItems.length >= 1) {
+        items.push({
+          disabled: mutating,
+          icon: Archive02Icon,
+          id: "close-all",
+          label: t(sideChatMessages.closeAllSideChats),
+          onSelect: () =>
+            archiveMultipleSideChats(activeItems.map((item) => item.id)),
+          separatorBefore: items.length > 0,
+          testId: "side-chat-context-close-all",
+          voiceClose: true,
+          voiceRisk: "never",
+        });
+      }
+      return items;
+    }
+
+    const { archived, item } = state;
+    const items: SideChatContextMenuItem[] = [
+      {
+        icon: Edit02Icon,
+        id: "rename",
+        label: t(sideChatMessages.renameAction),
+        onSelect: () =>
+          dispatch({
+            kind: "begin-rename",
+            roomId: currentRoom.id,
+            target: { id: item.id, title: item.title },
+          }),
+        testId: "side-chat-context-rename",
+      },
+      {
+        disabled: currentRoom.direct_peer_active === false,
+        icon: SentIcon,
+        id: "recap",
+        label: t(sideChatMessages.recapAction),
+        onSelect: () =>
+          dispatch({
+            kind: "open-recap",
+            target: { id: item.id, title: item.title },
+          }),
+        testId: "side-chat-context-recap",
+      },
+    ];
+
+    if (archived) {
+      items.push({
+        disabled: mutating,
+        icon: ArrowTurnBackwardIcon,
+        id: "restore",
+        label: t(sideChatMessages.restoreAction),
+        onSelect: () => restoreSideChat(item.id),
+        separatorBefore: true,
+        testId: "side-chat-context-restore",
+      });
+    } else {
+      items.push({
+        disabled: mutating,
+        icon: Archive02Icon,
+        id: "close",
+        label: t(sideChatMessages.closeAction),
+        onSelect: () => archiveSideChat(item.id),
+        separatorBefore: true,
+        testId: "side-chat-context-close",
+        voiceClose: true,
+        voiceRisk: "never",
+      });
+      if (activeItems.length >= 2) {
+        const otherIds: string[] = [];
+        for (const candidate of activeItems) {
+          if (candidate.id !== item.id) {
+            otherIds.push(candidate.id);
+          }
+        }
+        items.push({
+          disabled: mutating,
+          icon: Cancel01Icon,
+          id: "close-others",
+          label: t(sideChatMessages.closeOtherSideChats),
+          onSelect: () => archiveMultipleSideChats(otherIds),
+          testId: "side-chat-context-close-others",
+          voiceClose: true,
+          voiceRisk: "never",
+        });
+      }
+    }
+    return items;
+  }
+
+  const showRightActions = isSideChat || activeRename !== null;
 
   return (
     <div
       aria-label={t(sideChatMessages.sideChatsRegion)}
-      className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-app-surface/95 px-3 py-1.5"
+      className="@container flex w-full min-w-0 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-app-surface px-3 py-1.5"
       data-testid="side-chat-strip"
       role="region"
     >
       <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5">
-        <button
-          aria-current={!isSideChat ? "page" : undefined}
-          className={cn(
-            "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            !isSideChat
-              ? "bg-primary/12 text-foreground shadow-xs ring-1 ring-primary/25"
-              : "bg-transparent text-app-muted hover:bg-app-hover hover:text-foreground",
-          )}
-          data-testid="side-chat-tab-main"
-          onClick={() => {
-            if (isSideChat) {
-              void navigate(roomChatHref(tenantId, directRoomId));
-            }
-          }}
-          title={mainChatLabel}
-          type="button"
+        <div
+          className="sticky left-0 z-10 -my-0.5 flex shrink-0 items-center self-stretch bg-app-surface py-0.5 pr-1.5"
+          data-testid="side-chat-main-pinned"
         >
-          <span
-            aria-label={
-              mainChatRunning
-                ? t(sideChatMessages.runningStatus)
-                : t(sideChatMessages.idleStatus)
-            }
+          <button
+            aria-current={!isSideChat ? "page" : undefined}
             className={cn(
-              "size-1.5 shrink-0 rounded-full",
-              mainChatRunning
-                ? "motion-safe:animate-pulse bg-emerald-500"
-                : "bg-muted-foreground/40",
+              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              !isSideChat
+                ? "bg-primary/12 text-foreground shadow-xs ring-1 ring-primary/25"
+                : "bg-transparent text-app-muted hover:bg-app-hover hover:text-foreground",
             )}
+            data-pinned="true"
+            data-testid="side-chat-tab-main"
+            onAuxClick={(event) => {
+              if (event.button === 1) {
+                event.preventDefault();
+              }
+            }}
+            onClick={() => {
+              if (isSideChat) {
+                void navigate(roomChatHref(tenantId, directRoomId));
+              }
+            }}
+            onContextMenu={openMainContextMenu}
+            onMouseDown={(event) => {
+              if (event.button === 1) {
+                event.preventDefault();
+              }
+            }}
+            title={t(sideChatMessages.pinnedMainChatTitle, {
+              name: mainChatLabel,
+            })}
+            type="button"
+          >
+            <span
+              aria-hidden="true"
+              className="inline-flex shrink-0 text-app-muted/80"
+              data-testid="side-chat-main-pin-icon"
+            >
+              <Icon icon={PinIcon} size={11} />
+            </span>
+            <span
+              aria-label={
+                mainChatRunning
+                  ? t(sideChatMessages.runningStatus)
+                  : t(sideChatMessages.idleStatus)
+              }
+              className={cn(
+                "size-1.5 shrink-0 rounded-full",
+                mainChatRunning
+                  ? "motion-safe:animate-pulse bg-emerald-500"
+                  : "bg-muted-foreground/40",
+              )}
+            />
+            <span className="max-w-32 truncate">
+              {t(sideChatMessages.mainChatTab)}
+            </span>
+          </button>
+          <span
+            aria-hidden="true"
+            className="ml-1.5 h-4 w-px shrink-0 bg-border/70"
+            data-testid="side-chat-main-divider"
           />
-          <span className="max-w-32 truncate">
-            {t(sideChatMessages.mainChatTab)}
-          </span>
-        </button>
+        </div>
 
         {activeItems.map((item) => (
           <SideChatTabPill
             active={item.id === currentRoom.id}
+            closing={mutating}
             item={item}
             key={item.id}
+            onClose={() => archiveSideChat(item.id)}
+            onContextMenu={(event) =>
+              openSideChatContextMenu(event, item, false)
+            }
             onSelect={() => {
               if (item.id !== currentRoom.id) {
                 void navigate(roomChatHref(tenantId, item.id));
               }
             }}
+            renaming={renameTargetId === item.id}
             running={
               item.run_state === "running" || runningRoomIds.includes(item.id)
             }
@@ -272,8 +716,13 @@ export function SideChatStrip({
           <SideChatTabPill
             active
             archived
+            closing={mutating}
             item={currentSideChat}
+            onContextMenu={(event) =>
+              openSideChatContextMenu(event, currentSideChat, true)
+            }
             onSelect={() => undefined}
+            renaming={renameTargetId === currentSideChat.id}
             running={
               currentSideChat.run_state === "running" ||
               runningRoomIds.includes(currentSideChat.id)
@@ -288,7 +737,9 @@ export function SideChatStrip({
             data-testid="side-chat-strip-add"
             disabled={creating}
             onClick={onCreateSideChat}
-            title={t(sideChatMessages.newSideChatAria)}
+            title={t(sideChatMessages.newSideChatTooltip, {
+              shortcut: sideChatShortcutLabel(),
+            })}
             type="button"
           >
             <Icon icon={Add01Icon} size={14} />
@@ -296,210 +747,241 @@ export function SideChatStrip({
         ) : null}
       </div>
 
-      {archivedItems.length > 0 ? (
-        <div className="relative shrink-0" ref={archivedMenuRef}>
-          <button
-            aria-expanded={archivedOpen}
-            className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            data-testid="side-chat-archived-toggle"
-            data-voice-risk="never"
-            onClick={() => setArchivedOpen((open) => !open)}
-            type="button"
-          >
-            <Icon icon={Archive02Icon} size={13} />
-            <span>
-              {t(sideChatMessages.archivedToggle, {
-                count: archivedItems.length,
-              })}
-            </span>
-            <Icon icon={ArrowDown01Icon} size={12} />
-          </button>
-          {archivedOpen ? (
-            <div
-              className="absolute right-0 top-full z-30 mt-1 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-1.5 shadow-lg"
-              data-testid="side-chat-archived-menu"
+      <div className="flex shrink-0 items-center gap-1">
+        {archivedItems.length > 0 ? (
+          <div className="relative shrink-0" ref={archivedMenuRef}>
+            <button
+              aria-expanded={archivedOpen}
+              className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-full px-2 text-xs text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-testid="side-chat-archived-toggle"
+              data-voice-risk="never"
+              onClick={() =>
+                dispatch({ kind: "toggle-archived", roomId: currentRoom.id })
+              }
+              type="button"
             >
-              {archivedItems.map((item) => (
-                <div
-                  className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-app-hover"
-                  key={item.id}
-                >
-                  <button
-                    className="min-w-0 flex-1 truncate text-left text-foreground"
-                    onClick={() => {
-                      setArchivedOpen(false);
-                      void navigate(roomChatHref(tenantId, item.id));
-                    }}
-                    title={item.title}
-                    type="button"
+              <Icon icon={Archive02Icon} size={13} />
+              <span>
+                {t(sideChatMessages.archivedToggle, {
+                  count: archivedItems.length,
+                })}
+              </span>
+              <Icon icon={ArrowDown01Icon} size={12} />
+            </button>
+            {archivedOpen ? (
+              <div
+                className="absolute right-0 top-full z-30 mt-1 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-1.5 shadow-lg"
+                data-testid="side-chat-archived-menu"
+              >
+                {archivedItems.map((item) => (
+                  <div
+                    className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-app-hover"
+                    key={item.id}
                   >
-                    {item.title}
-                  </button>
-                  <Button
-                    className="!h-6 !rounded-md !px-2 text-2xs"
-                    disabled={updateMutation.isPending}
-                    onClick={() => {
-                      setArchivedOpen(false);
-                      updateMutation.mutate({
-                        sideChatId: item.id,
-                        archived: false,
-                      });
-                    }}
-                    size="compact"
-                    tone="ghost"
-                  >
-                    {t(sideChatMessages.restoreAction)}
-                  </Button>
-                </div>
-              ))}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+                    <button
+                      className="min-w-0 flex-1 truncate text-left text-foreground"
+                      onClick={() => {
+                        dispatch({ kind: "close-archived" });
+                        void navigate(roomChatHref(tenantId, item.id));
+                      }}
+                      title={item.title}
+                      type="button"
+                    >
+                      {item.title}
+                    </button>
+                    <Button
+                      className="!h-6 !rounded-md !px-2 text-2xs"
+                      disabled={mutating}
+                      onClick={() => {
+                        dispatch({ kind: "close-archived" });
+                        restoreSideChat(item.id);
+                      }}
+                      size="compact"
+                      tone="ghost"
+                    >
+                      {t(sideChatMessages.restoreAction)}
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
-      {isSideChat ? (
-        <div
-          className="flex shrink-0 items-center gap-1"
-          data-testid="side-chat-actions"
-        >
-          {renaming ? (
-            <form
-              className="flex items-center gap-1"
-              onSubmit={(event) => {
-                event.preventDefault();
-                submitRename();
-              }}
-            >
-              <input
-                aria-label={t(sideChatMessages.renameTitle)}
-                className="h-7 w-40 rounded-lg border border-border bg-background px-2 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring"
-                data-testid="side-chat-rename-input"
-                maxLength={120}
-                onChange={(event) => setRenameDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.nativeEvent.isComposing || event.keyCode === 229) {
-                    if (event.key === "Enter") {
-                      event.preventDefault();
+        {showRightActions ? (
+          <div
+            className="flex shrink-0 items-center gap-0.5 @2xl:gap-1"
+            data-testid="side-chat-actions"
+          >
+            {activeRename ? (
+              <form
+                className="flex items-center gap-1"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  submitRename();
+                }}
+              >
+                <input
+                  aria-label={t(sideChatMessages.renameTitle)}
+                  className="h-7 w-32 rounded-lg border border-border bg-background px-2 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring @xl:w-40"
+                  data-testid="side-chat-rename-input"
+                  maxLength={120}
+                  onChange={(event) =>
+                    dispatch({
+                      kind: "set-rename-draft",
+                      draft: event.target.value,
+                    })
+                  }
+                  onKeyDown={(event) => {
+                    if (
+                      event.nativeEvent.isComposing ||
+                      event.keyCode === 229
+                    ) {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                      }
+                      return;
                     }
-                    return;
-                  }
-                  if (event.key === "Escape") {
-                    setRenaming(false);
-                    setRenameDraft(currentRoom.name);
-                  }
-                }}
-                placeholder={t(sideChatMessages.renamePlaceholder)}
-                ref={renameInputRef}
-                value={renameDraft}
-              />
-              <Button
-                aria-label={t(sideChatMessages.saveAction)}
-                className="!rounded-lg"
-                data-testid="side-chat-rename-save"
-                disabled={updateMutation.isPending}
-                size="compactIcon"
-                tone="primary"
-                type="submit"
-              >
-                <Icon icon={Tick02Icon} size={13} />
-              </Button>
-              <Button
-                aria-label={t(sideChatMessages.cancelAction)}
-                className="!rounded-lg"
-                onClick={() => {
-                  setRenaming(false);
-                  setRenameDraft(currentRoom.name);
-                }}
-                size="compactIcon"
-                tone="ghost"
-              >
-                <Icon icon={Cancel01Icon} size={13} />
-              </Button>
-            </form>
-          ) : (
-            <>
-              <Button
-                className="!h-7 !rounded-lg !px-2 text-xs"
-                data-testid="side-chat-rename-button"
-                onClick={() => {
-                  setRenameDraft(currentRoom.name);
-                  setRenaming(true);
-                }}
-                size="compact"
-                tone="ghost"
-              >
-                <Icon icon={Edit02Icon} size={13} />
-                <span className="hidden sm:inline">
-                  {t(sideChatMessages.renameAction)}
-                </span>
-              </Button>
-              <Button
-                className="!h-7 !rounded-lg !px-2 text-xs"
-                data-testid="side-chat-recap-button"
-                disabled={currentRoom.direct_peer_active === false}
-                onClick={() => {
-                  setRecapError(null);
-                  setRecapOpen(true);
-                }}
-                size="compact"
-                tone="ghost"
-              >
-                <Icon icon={SentIcon} size={13} />
-                <span className="hidden sm:inline">
-                  {t(sideChatMessages.recapAction)}
-                </span>
-              </Button>
-              {currentIsArchived ? (
+                    if (event.key === "Escape") {
+                      dispatch({ kind: "cancel-rename" });
+                    }
+                  }}
+                  placeholder={t(sideChatMessages.renamePlaceholder)}
+                  ref={renameInputRef}
+                  value={activeRename.draft}
+                />
                 <Button
-                  className="!h-7 !rounded-lg !px-2 text-xs"
-                  data-testid="side-chat-restore-button"
+                  aria-label={t(sideChatMessages.saveAction)}
+                  className="!rounded-lg"
+                  data-testid="side-chat-rename-save"
                   disabled={updateMutation.isPending}
-                  onClick={() =>
-                    updateMutation.mutate({
-                      sideChatId: currentRoom.id,
-                      archived: false,
-                    })
-                  }
-                  size="compact"
-                  tone="subtle"
+                  size="compactIcon"
+                  tone="primary"
+                  type="submit"
                 >
-                  <Icon icon={ArrowTurnBackwardIcon} size={13} />
-                  <span>{t(sideChatMessages.restoreAction)}</span>
+                  <Icon icon={Tick02Icon} size={13} />
                 </Button>
-              ) : (
                 <Button
-                  className="!h-7 !rounded-lg !px-2 text-xs"
-                  data-testid="side-chat-archive-button"
-                  data-voice-risk="never"
-                  disabled={updateMutation.isPending}
-                  onClick={() =>
-                    updateMutation.mutate({
-                      sideChatId: currentRoom.id,
-                      archived: true,
-                    })
-                  }
-                  size="compact"
+                  aria-label={t(sideChatMessages.cancelAction)}
+                  className="!rounded-lg"
+                  onClick={() => dispatch({ kind: "cancel-rename" })}
+                  size="compactIcon"
                   tone="ghost"
                 >
-                  <Icon icon={Archive02Icon} size={13} />
-                  <span className="hidden sm:inline">
-                    {t(sideChatMessages.archiveAction)}
+                  <Icon icon={Cancel01Icon} size={13} />
+                </Button>
+              </form>
+            ) : (
+              <>
+                <Button
+                  aria-label={t(sideChatMessages.renameAction)}
+                  className="!h-7 !rounded-lg !px-1.5 text-xs @3xl:!px-2"
+                  data-testid="side-chat-rename-button"
+                  onClick={() =>
+                    dispatch({
+                      kind: "begin-rename",
+                      roomId: currentRoom.id,
+                      target: {
+                        id: currentRoom.id,
+                        title: currentSideChat?.title ?? currentRoom.name,
+                      },
+                    })
+                  }
+                  size="compact"
+                  title={t(sideChatMessages.renameAction)}
+                  tone="ghost"
+                >
+                  <Icon icon={Edit02Icon} size={13} />
+                  <span className="hidden @3xl:inline">
+                    {t(sideChatMessages.renameAction)}
                   </span>
                 </Button>
-              )}
-            </>
-          )}
-        </div>
+                <Button
+                  aria-label={t(sideChatMessages.recapAction)}
+                  className="!h-7 !rounded-lg !px-1.5 text-xs @2xl:!px-2"
+                  data-testid="side-chat-recap-button"
+                  disabled={currentRoom.direct_peer_active === false}
+                  onClick={() =>
+                    dispatch({
+                      kind: "open-recap",
+                      target: {
+                        id: currentRoom.id,
+                        title: currentSideChat?.title ?? currentRoom.name,
+                      },
+                    })
+                  }
+                  size="compact"
+                  title={t(sideChatMessages.recapAction)}
+                  tone="ghost"
+                >
+                  <Icon icon={SentIcon} size={13} />
+                  <span className="hidden @2xl:inline">
+                    {t(sideChatMessages.recapAction)}
+                  </span>
+                </Button>
+                {currentIsArchived ? (
+                  <Button
+                    aria-label={t(sideChatMessages.restoreAction)}
+                    className="!h-7 !rounded-lg !px-1.5 text-xs @lg:!px-2"
+                    data-testid="side-chat-restore-button"
+                    disabled={mutating}
+                    onClick={() => restoreSideChat(currentRoom.id)}
+                    size="compact"
+                    title={t(sideChatMessages.restoreAction)}
+                    tone="subtle"
+                  >
+                    <Icon icon={ArrowTurnBackwardIcon} size={13} />
+                    <span className="hidden @lg:inline">
+                      {t(sideChatMessages.restoreAction)}
+                    </span>
+                  </Button>
+                ) : (
+                  <Button
+                    aria-label={t(sideChatMessages.archiveAction)}
+                    className="!h-7 !rounded-lg !px-1.5 text-xs @3xl:!px-2"
+                    data-testid="side-chat-archive-button"
+                    data-voice-risk="never"
+                    disabled={mutating}
+                    onClick={() => archiveSideChat(currentRoom.id)}
+                    size="compact"
+                    title={t(sideChatMessages.archiveAction)}
+                    tone="ghost"
+                  >
+                    <Icon icon={Archive02Icon} size={13} />
+                    <span className="hidden @3xl:inline">
+                      {t(sideChatMessages.archiveAction)}
+                    </span>
+                  </Button>
+                )}
+              </>
+            )}
+          </div>
+        ) : null}
+      </div>
+
+      {activeContextMenu ? (
+        <SideChatContextMenu
+          anchor={activeContextMenu.anchor}
+          ariaLabel={
+            activeContextMenu.kind === "main"
+              ? t(sideChatMessages.mainContextMenuAria)
+              : t(sideChatMessages.tabContextMenuAria)
+          }
+          items={buildContextMenuItems(activeContextMenu)}
+          onClose={() => dispatch({ kind: "close-context-menu" })}
+          x={activeContextMenu.x}
+          y={activeContextMenu.y}
+        />
       ) : null}
 
-      {recapOpen ? (
+      {ui.recap ? (
         <ModalDialog
           description={t(sideChatMessages.recapDialogDescription)}
           footer={
             <div className="flex items-center justify-end gap-2">
               <Button
                 disabled={recapMutation.isPending}
-                onClick={() => setRecapOpen(false)}
+                onClick={() => dispatch({ kind: "close-recap" })}
                 tone="secondary"
               >
                 {t(sideChatMessages.cancelAction)}
@@ -508,42 +990,66 @@ export function SideChatStrip({
                 data-testid="side-chat-recap-submit"
                 disabled={recapMutation.isPending}
                 loading={recapMutation.isPending}
-                onClick={() => recapMutation.mutate()}
+                onClick={() => {
+                  if (!ui.recap) return;
+                  recapMutation.mutate({
+                    archive: ui.recap.archive,
+                    sideChatId: ui.recap.target.id,
+                    summary: ui.recap.summary,
+                  });
+                }}
                 tone="primary"
               >
                 {t(sideChatMessages.recapSubmit)}
               </Button>
             </div>
           }
-          onClose={() => setRecapOpen(false)}
+          onClose={() => dispatch({ kind: "close-recap" })}
           size="sm"
           title={t(sideChatMessages.recapDialogTitle)}
         >
           <div className="flex flex-col gap-3">
+            <p
+              className="truncate text-xs font-medium text-app-muted"
+              data-testid="side-chat-recap-target"
+              title={ui.recap.target.title}
+            >
+              {ui.recap.target.title}
+            </p>
             <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
               <span>{t(sideChatMessages.recapSummaryLabel)}</span>
               <textarea
                 className="min-h-24 w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus:outline-none focus:ring-2 focus:ring-ring"
                 data-testid="side-chat-recap-textarea"
                 maxLength={10000}
-                onChange={(event) => setRecapSummary(event.target.value)}
+                onChange={(event) =>
+                  dispatch({
+                    kind: "set-recap-summary",
+                    summary: event.target.value,
+                  })
+                }
                 placeholder={t(sideChatMessages.recapSummaryPlaceholder)}
-                value={recapSummary}
+                value={ui.recap.summary}
               />
             </label>
             <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
               <input
-                checked={recapArchive}
+                checked={ui.recap.archive}
                 className="size-4 rounded border-border accent-primary"
                 data-testid="side-chat-recap-archive-checkbox"
-                onChange={(event) => setRecapArchive(event.target.checked)}
+                onChange={(event) =>
+                  dispatch({
+                    kind: "set-recap-archive",
+                    archive: event.target.checked,
+                  })
+                }
                 type="checkbox"
               />
               <span>{t(sideChatMessages.recapArchiveCheckbox)}</span>
             </label>
-            {recapError ? (
+            {ui.recap.error ? (
               <p className="text-xs text-destructive" role="alert">
-                {recapError}
+                {ui.recap.error}
               </p>
             ) : null}
           </div>
@@ -556,62 +1062,118 @@ export function SideChatStrip({
 function SideChatTabPill({
   active,
   archived = false,
+  closing = false,
   item,
+  onClose,
+  onContextMenu,
   onSelect,
+  renaming = false,
   running,
 }: {
   active: boolean;
   archived?: boolean;
+  closing?: boolean;
   item: TeamHubSideChatSummary;
+  onClose?: () => void;
+  onContextMenu?: (event: MouseEvent<HTMLElement>) => void;
   onSelect: () => void;
+  renaming?: boolean;
   running: boolean;
 }) {
   const t = useT();
   const unread = !active ? item.unread_message_count : 0;
+  const canClose = !archived && Boolean(onClose);
+
   return (
-    <button
-      aria-current={active ? "page" : undefined}
+    <div
       className={cn(
-        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "group relative inline-flex h-7 shrink-0 items-center rounded-full text-xs font-medium transition-colors duration-150",
         active
           ? "bg-primary/12 text-foreground shadow-xs ring-1 ring-primary/25"
           : "bg-muted/50 text-app-muted hover:bg-app-hover hover:text-foreground",
+        renaming && "ring-1 ring-primary/60",
       )}
-      data-run-state={running ? "running" : "idle"}
-      data-testid={`side-chat-tab-${item.id}`}
-      data-voice-risk={archived ? "never" : undefined}
-      onClick={onSelect}
-      title={item.title}
-      type="button"
     >
-      <span
-        aria-label={
-          running
-            ? t(sideChatMessages.runningStatus)
-            : t(sideChatMessages.idleStatus)
-        }
+      <button
+        aria-current={active ? "page" : undefined}
         className={cn(
-          "size-1.5 shrink-0 rounded-full",
-          running
-            ? "motion-safe:animate-pulse bg-emerald-500"
-            : "bg-muted-foreground/40",
+          "inline-flex h-full items-center gap-1.5 rounded-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          canClose ? "pl-2.5 pr-1" : "px-2.5",
         )}
-      />
-      <span className="max-w-44 truncate">{item.title}</span>
-      {archived ? (
-        <span className="rounded bg-muted px-1 py-0.5 text-2xs text-muted-foreground">
-          {t(sideChatMessages.archivedBadge)}
-        </span>
-      ) : null}
-      {unread > 0 ? (
+        data-run-state={running ? "running" : "idle"}
+        data-testid={`side-chat-tab-${item.id}`}
+        data-voice-risk={archived ? "never" : undefined}
+        onAuxClick={(event) => {
+          if (event.button === 1 && canClose && !closing) {
+            event.preventDefault();
+            event.stopPropagation();
+            onClose?.();
+          }
+        }}
+        onClick={onSelect}
+        onContextMenu={onContextMenu}
+        onMouseDown={(event) => {
+          if (event.button === 1 && canClose) {
+            event.preventDefault();
+          }
+        }}
+        title={item.title}
+        type="button"
+      >
         <span
-          aria-label={t(sideChatMessages.unreadCount, { count: unread })}
-          className="inline-flex min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-2xs font-semibold text-destructive-foreground"
-          data-testid={`side-chat-unread-${item.id}`}
+          aria-label={
+            running
+              ? t(sideChatMessages.runningStatus)
+              : t(sideChatMessages.idleStatus)
+          }
+          className={cn(
+            "size-1.5 shrink-0 rounded-full",
+            running
+              ? "motion-safe:animate-pulse bg-emerald-500"
+              : "bg-muted-foreground/40",
+          )}
+        />
+        <span className="max-w-36 truncate">{item.title}</span>
+        {archived ? (
+          <span className="rounded bg-muted px-1 py-0.5 text-2xs text-muted-foreground">
+            {t(sideChatMessages.archivedBadge)}
+          </span>
+        ) : null}
+        {unread > 0 ? (
+          <span
+            aria-label={t(sideChatMessages.unreadCount, { count: unread })}
+            className="inline-flex min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-2xs font-semibold text-destructive-foreground"
+            data-testid={`side-chat-unread-${item.id}`}
+          >
+            {unread > 99 ? "99+" : unread}
+          </span>
+        ) : null}
+      </button>
+
+      {canClose ? (
+        <button
+          aria-label={t(sideChatMessages.closeTabAria, { title: item.title })}
+          className={cn(
+            "mr-1 inline-flex size-4 shrink-0 items-center justify-center rounded-full text-app-muted transition-[opacity,background-color,color] duration-150 hover:bg-foreground/10 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40",
+            active
+              ? "opacity-75 hover:opacity-100"
+              : "opacity-0 group-hover:opacity-80 group-focus-within:opacity-80 hover:!opacity-100",
+          )}
+          data-testid={`side-chat-tab-close-${item.id}`}
+          data-voice-close=""
+          data-voice-risk="never"
+          disabled={closing}
+          onClick={(event) => {
+            event.stopPropagation();
+            onClose?.();
+          }}
+          onContextMenu={onContextMenu}
+          title={t(sideChatMessages.closeAction)}
+          type="button"
         >
-          {unread > 99 ? "99+" : unread}
-        </span>
+          <Icon icon={Cancel01Icon} size={11} />
+        </button>
       ) : null}
-    </button>
+    </div>
   );
 }
