@@ -3733,8 +3733,31 @@ export class LocalServerModule implements Module {
       ?.get<WindowManagerModule>("WindowManager")
       ?.setServer(record.origin, undefined, { reason: "local_ready" });
     this.#ctx?.config.update({ localServer: true });
+    const reEnrollIfStillLocal = async (): Promise<void> => {
+      const origin = this.#origin ?? record.origin;
+      if (!sameOrigin(this.#ctx?.config.get().serverUrl ?? "", origin)) return;
+      await this.signInWithAccount(origin).catch(() => undefined);
+      if (
+        !sameOrigin(this.#ctx?.config.get().serverUrl ?? "", origin) ||
+        this.#ctx?.config.get().computerId
+      ) {
+        return;
+      }
+      await this.#ctx
+        ?.get<EnrollmentModule>("Enrollment")
+        .enroll()
+        .catch((error: unknown) => {
+          this.#ctx?.log.warn("local_server.re_enroll_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+    };
     if (!this.#origin || !sameOrigin(this.#origin, record.origin)) {
-      void this.#resume(record, this.#abort.signal);
+      void this.#resume(record, this.#abort.signal)
+        .then(() => reEnrollIfStillLocal())
+        .catch(() => undefined);
+    } else {
+      void reEnrollIfStillLocal();
     }
     return record.origin;
   }

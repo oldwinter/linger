@@ -5,7 +5,7 @@ import {
   LinkSquare01Icon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -14,10 +14,15 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
+import { cn } from "@/lib/cn";
+
 import {
   type DesktopTailscaleMeshBridge,
   type DesktopTailscaleMeshCommand,
+  type DesktopTailscaleMeshEndpointKind,
   type DesktopTailscaleMeshState,
+  meshAllowsLan,
+  resolveMeshEndpoints,
 } from "./desktop-tailscale-mesh";
 import { tailscaleMeshMessages as m } from "./tailscale-mesh.messages";
 
@@ -37,6 +42,8 @@ export function DesktopTailscaleMeshSection({
   bridge,
 }: DesktopTailscaleMeshSectionProps) {
   const t = useT();
+  const allowLanId = useId();
+  const allowLanHintId = useId();
   const [state, setState] = useState<DesktopTailscaleMeshState | null>(null);
   const [busy, setBusy] = useState(false);
   const [joining, setJoining] = useState(false);
@@ -45,6 +52,7 @@ export function DesktopTailscaleMeshSection({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [draftPort, setDraftPort] = useState(String(DEFAULT_MESH_PORT));
   const [draftCustomHost, setDraftCustomHost] = useState("");
+  const [selectedHubUrl, setSelectedHubUrl] = useState("");
   const [joinTarget, setJoinTarget] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const draftInitializedRef = useRef(false);
@@ -98,6 +106,21 @@ export function DesktopTailscaleMeshSection({
       window.clearInterval(id);
     };
   }, [inviteExpiresAt]);
+
+  const endpoints = useMemo(
+    () => (state ? resolveMeshEndpoints(state) : []),
+    [state],
+  );
+
+  const effectiveHubUrl = useMemo(() => {
+    if (
+      selectedHubUrl &&
+      endpoints.some((endpoint) => endpoint.url === selectedHubUrl)
+    ) {
+      return selectedHubUrl;
+    }
+    return endpoints[0]?.url ?? "";
+  }, [endpoints, selectedHubUrl]);
 
   const onlinePeers = useMemo(
     () =>
@@ -215,6 +238,21 @@ export function DesktopTailscaleMeshSection({
         ? t(m.modeLocalHub)
         : t(m.modeUnconfigured);
 
+  const allowLan = meshAllowsLan(state);
+  const primaryLanIp = state.lanAddresses?.[0];
+  const hasAnyNetwork = Boolean(primaryLanIp || state.tailscale.running);
+
+  function endpointKindLabel(kind: DesktopTailscaleMeshEndpointKind): string {
+    switch (kind) {
+      case "lan":
+        return t(m.endpointLan);
+      case "tailscale":
+        return t(m.endpointTailscale);
+      case "custom":
+        return t(m.endpointCustom);
+    }
+  }
+
   return (
     <section
       aria-labelledby="tailscale-mesh-heading"
@@ -231,7 +269,20 @@ export function DesktopTailscaleMeshSection({
               {t(m.title)}
             </h2>
             <StatusPill tone={modeTone}>{modeLabel}</StatusPill>
-            <StatusPill tone={state.tailscale.running ? "success" : "warning"}>
+            {primaryLanIp ? (
+              <StatusPill tone="info">
+                {t(m.statusLanReady, { ip: primaryLanIp })}
+              </StatusPill>
+            ) : null}
+            <StatusPill
+              tone={
+                state.tailscale.running
+                  ? "success"
+                  : hasAnyNetwork
+                    ? "neutral"
+                    : "warning"
+              }
+            >
               {state.tailscale.running
                 ? t(m.statusTailscaleOnline)
                 : t(m.statusTailscaleOffline)}
@@ -306,7 +357,7 @@ export function DesktopTailscaleMeshSection({
                   </StatusPill>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  {t(m.hubSectionHint)}
+                  {t(allowLan ? m.hubSectionHintLan : m.hubSectionHint)}
                 </p>
               </div>
               <Button
@@ -322,6 +373,34 @@ export function DesktopTailscaleMeshSection({
               >
                 {state.config.enabled ? t(m.disableHub) : t(m.enableHub)}
               </Button>
+            </div>
+
+            <div className="flex items-start gap-2.5 rounded-lg border border-border/70 bg-card/70 px-3 py-2.5 text-xs">
+              <input
+                aria-describedby={allowLanHintId}
+                checked={allowLan}
+                className="mt-0.5 size-4 cursor-pointer rounded border-border accent-primary"
+                disabled={busy}
+                id={allowLanId}
+                onChange={(event) =>
+                  void run({
+                    op: "config.update",
+                    patch: { allowLan: event.target.checked },
+                  })
+                }
+                type="checkbox"
+              />
+              <div className="space-y-0.5">
+                <label
+                  className="block cursor-pointer font-medium text-foreground"
+                  htmlFor={allowLanId}
+                >
+                  {t(m.allowLanLabel)}
+                </label>
+                <p className="text-muted-foreground" id={allowLanHintId}>
+                  {t(m.allowLanHint)}
+                </p>
+              </div>
             </div>
 
             <div className="grid gap-3 sm:grid-cols-[120px_1fr_auto] sm:items-end">
@@ -357,42 +436,102 @@ export function DesktopTailscaleMeshSection({
 
             {state.hubRunning ? (
               <div className="space-y-3 border-t border-border/70 pt-3">
-                {state.hubUrls.length > 0 ? (
+                {endpoints.length > 0 ? (
                   <div className="space-y-1.5">
                     <p className="text-xs font-medium text-foreground">
                       {t(m.hubAddressLabel)}
                     </p>
+                    {endpoints.length > 1 ? (
+                      <p className="text-xs text-muted-foreground">
+                        {t(m.endpointSelectHint)}
+                      </p>
+                    ) : null}
                     <div className="space-y-1.5">
-                      {state.hubUrls.map((url) => (
-                        <div
-                          className="flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2"
-                          key={url}
-                        >
-                          <code className="min-w-0 flex-1 truncate text-xs text-foreground">
-                            {url}
-                          </code>
-                          <Button
-                            onClick={() => handleCopy(`url:${url}`, url)}
-                            size="compact"
-                            tone="ghost"
+                      {endpoints.map((endpoint) => {
+                        const selected = endpoint.url === effectiveHubUrl;
+                        return (
+                          <div
+                            className={cn(
+                              "flex items-center justify-between gap-2 rounded-lg border px-3 py-2",
+                              selected
+                                ? "border-foreground/40 bg-card"
+                                : "border-border bg-card/70",
+                            )}
+                            key={endpoint.url}
                           >
-                            <Icon
-                              icon={
-                                copiedKey === `url:${url}`
-                                  ? CheckmarkCircle02Icon
-                                  : Copy01Icon
+                            {endpoints.length > 1 ? (
+                              <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                                <input
+                                  checked={selected}
+                                  className="size-3.5 accent-primary"
+                                  name="mesh-section-hub-url"
+                                  onChange={() =>
+                                    setSelectedHubUrl(endpoint.url)
+                                  }
+                                  type="radio"
+                                />
+                                <StatusPill
+                                  tone={
+                                    endpoint.kind === "lan"
+                                      ? "info"
+                                      : endpoint.kind === "tailscale"
+                                        ? "success"
+                                        : "neutral"
+                                  }
+                                >
+                                  {endpointKindLabel(endpoint.kind)}
+                                </StatusPill>
+                                <code className="min-w-0 flex-1 truncate text-xs text-foreground">
+                                  {endpoint.url}
+                                </code>
+                              </label>
+                            ) : (
+                              <div className="flex min-w-0 flex-1 items-center gap-2">
+                                <StatusPill
+                                  tone={
+                                    endpoint.kind === "lan"
+                                      ? "info"
+                                      : endpoint.kind === "tailscale"
+                                        ? "success"
+                                        : "neutral"
+                                  }
+                                >
+                                  {endpointKindLabel(endpoint.kind)}
+                                </StatusPill>
+                                <code className="min-w-0 flex-1 truncate text-xs text-foreground">
+                                  {endpoint.url}
+                                </code>
+                              </div>
+                            )}
+                            <Button
+                              onClick={() =>
+                                handleCopy(`url:${endpoint.url}`, endpoint.url)
                               }
-                              size={14}
-                            />
-                            {copiedKey === `url:${url}`
-                              ? t(m.copied)
-                              : t(m.copyUrl)}
-                          </Button>
-                        </div>
-                      ))}
+                              size="compact"
+                              tone="ghost"
+                            >
+                              <Icon
+                                icon={
+                                  copiedKey === `url:${endpoint.url}`
+                                    ? CheckmarkCircle02Icon
+                                    : Copy01Icon
+                                }
+                                size={14}
+                              />
+                              {copiedKey === `url:${endpoint.url}`
+                                ? t(m.copied)
+                                : t(m.copyUrl)}
+                            </Button>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
-                ) : null}
+                ) : (
+                  <FormFeedback tone="warning">
+                    {t(m.noAddressesHint)}
+                  </FormFeedback>
+                )}
 
                 {state.activeConnections > 0 ? (
                   <p className="text-xs text-muted-foreground">
@@ -423,8 +562,15 @@ export function DesktopTailscaleMeshSection({
                         </Button>
                       ) : null}
                       <Button
-                        disabled={busy || state.hubUrls.length === 0}
-                        onClick={() => void run({ op: "invite.create" })}
+                        disabled={busy || endpoints.length === 0}
+                        onClick={() =>
+                          void run({
+                            op: "invite.create",
+                            ...(effectiveHubUrl
+                              ? { hubUrl: effectiveHubUrl }
+                              : {}),
+                          })
+                        }
                         size="compact"
                         tone="primary"
                       >
@@ -459,9 +605,16 @@ export function DesktopTailscaleMeshSection({
                             : t(m.copyInvite)}
                         </Button>
                       </div>
-                      <p className="text-xs text-muted-foreground">
-                        {t(m.inviteExpiresIn, { seconds: inviteRemainingSec })}
-                      </p>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                        <span>
+                          {t(m.inviteForAddress, { url: state.invite.hubUrl })}
+                        </span>
+                        <span>
+                          {t(m.inviteExpiresIn, {
+                            seconds: inviteRemainingSec,
+                          })}
+                        </span>
+                      </div>
                     </div>
                   ) : null}
                 </div>

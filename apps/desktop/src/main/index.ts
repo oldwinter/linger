@@ -1008,10 +1008,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         buttons: ["Join Hub", "Cancel"],
         defaultId: 0,
         cancelId: 1,
-        title: "Join Tailscale Hub",
+        title: "Join LingerX Hub",
         message: `Connect this LingerX device to ${targetLabel}?`,
         detail:
-          "Your Rooms, Documents, and Wiki will sync with that Hub over Tailscale, and this computer's local Agents will connect to it. Your local LingerX data will be preserved.",
+          "Your Rooms, Documents, and Wiki will sync with that Hub over your local network or Tailscale, and this computer's local Agents will connect to it. Your local LingerX data will be preserved.",
       };
       const result = parent
         ? await dialog.showMessageBox(parent, options)

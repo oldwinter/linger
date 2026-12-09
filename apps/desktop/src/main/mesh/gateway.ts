@@ -7,6 +7,8 @@ import {
   discoverAddresses,
   extractHostName,
   isAllowedHostHeader,
+  isPrivateLanIpv6,
+  isRfc1918Ipv4,
   isTailscaleIpv4,
   isTailscaleIpv6,
   type DiscoveredAddresses,
@@ -37,6 +39,7 @@ export interface TailscaleMeshGatewayOptions {
   readonly onConnectionsChanged?: () => void;
   readonly log?: Logger;
   readonly allowLoopbackPeers?: boolean;
+  readonly allowLanPeers?: boolean;
   readonly redeemRateLimitMax?: number;
   readonly redeemRateLimitWindowMs?: number;
   readonly stopTimeoutMs?: number;
@@ -52,18 +55,29 @@ export function normalizeRemoteIp(raw: string | undefined): string {
   return zoneIdx === -1 ? trimmed : trimmed.slice(0, zoneIdx);
 }
 
+export interface MeshPeerIpPolicy {
+  readonly allowLoopback?: boolean;
+  readonly allowLan?: boolean;
+}
+
 /**
- * Permits only Tailscale overlay peer addresses (`100.64.0.0/10` IPv4 or
- * `fd7a:115c:a1e0::/48` IPv6), plus loopback (`127.0.0.1` / `::1`) so
- * `tailscale serve` can reverse-proxy locally over HTTPS.
+ * Permits Tailscale overlay peer addresses (`100.64.0.0/10` IPv4 or
+ * `fd7a:115c:a1e0::/48` IPv6), optional private LAN peer addresses
+ * (RFC 1918 IPv4 or IPv6 ULA `fc00::/7`), and optional loopback
+ * (`127.0.0.1` / `::1`) so `tailscale serve` can reverse-proxy locally over HTTPS.
  */
 export function isAllowedMeshPeerIp(
   rawIp: string | undefined,
-  allowLoopback = true,
+  policy: boolean | MeshPeerIpPolicy = true,
 ): boolean {
+  const allowLoopback =
+    typeof policy === "boolean" ? policy : (policy.allowLoopback ?? true);
+  const allowLan =
+    typeof policy === "boolean" ? false : (policy.allowLan ?? false);
   const ip = normalizeRemoteIp(rawIp);
   if (!ip) return false;
   if (isTailscaleIpv4(ip) || isTailscaleIpv6(ip)) return true;
+  if (allowLan && (isRfc1918Ipv4(ip) || isPrivateLanIpv6(ip))) return true;
   if (allowLoopback && (ip === "127.0.0.1" || ip === "::1")) return true;
   return false;
 }
@@ -231,14 +245,15 @@ function readUpstreamBody(
 }
 
 /**
- * Tailscale-only reverse proxy that exposes a Desktop Hub's local LingerX
- * Web + TeamHub + Document Collaboration + Runner Gateway stack to peer
- * devices on the same Tailnet without restarting local services.
+ * Local-network / Tailscale reverse proxy that exposes a Desktop Hub's local
+ * LingerX Web + TeamHub + Document Collaboration + Runner Gateway stack to
+ * peer devices on the same LAN or Tailnet without restarting local services.
  */
 export class TailscaleMeshGateway {
   readonly #options: TailscaleMeshGatewayOptions;
   readonly #hostname: string;
   readonly #allowLoopbackPeers: boolean;
+  readonly #allowLanPeers: boolean;
   readonly #redeemRateLimitMax: number;
   readonly #redeemRateLimitWindowMs: number;
   readonly #stopTimeoutMs: number;
@@ -254,6 +269,7 @@ export class TailscaleMeshGateway {
     this.#options = options;
     this.#hostname = options.hostname ?? os.hostname();
     this.#allowLoopbackPeers = options.allowLoopbackPeers ?? true;
+    this.#allowLanPeers = options.allowLanPeers ?? false;
     this.#redeemRateLimitMax =
       options.redeemRateLimitMax ?? DEFAULT_REDEEM_RATE_LIMIT_MAX;
     this.#redeemRateLimitWindowMs =
@@ -347,7 +363,12 @@ export class TailscaleMeshGateway {
       return this.#cachedIps.ips;
     }
     const discovered = (this.#options.getAddresses ?? discoverAddresses)();
-    const ips = new Set<string>(["127.0.0.1", "::1", ...discovered.tailscale]);
+    const ips = new Set<string>([
+      "127.0.0.1",
+      "::1",
+      ...discovered.tailscale,
+      ...(this.#allowLanPeers ? discovered.lan : []),
+    ]);
     this.#cachedIps = { at: now, ips };
     return ips;
   }
@@ -387,7 +408,12 @@ export class TailscaleMeshGateway {
     readonly requestHost: string;
   } {
     const peerIp = normalizeRemoteIp(req.socket.remoteAddress);
-    if (!isAllowedMeshPeerIp(peerIp, this.#allowLoopbackPeers)) {
+    if (
+      !isAllowedMeshPeerIp(peerIp, {
+        allowLoopback: this.#allowLoopbackPeers,
+        allowLan: this.#allowLanPeers,
+      })
+    ) {
       return {
         ok: false,
         status: 403,
@@ -606,7 +632,9 @@ export class TailscaleMeshGateway {
     });
 
     res.on("close", () => {
-      proxyReq.destroy();
+      if (!res.writableEnded) {
+        proxyReq.destroy();
+      }
     });
 
     req.pipe(proxyReq);

@@ -193,6 +193,10 @@ describe("window policy", () => {
     expect(parseServerUrl("http://mac-mini.tail1234.ts.net:48220")).toBe(
       "http://mac-mini.tail1234.ts.net:48220",
     );
+    expect(parseServerUrl("http://mac-mini.local:48220")).toBe(
+      "http://mac-mini.local:48220",
+    );
+    expect(parseServerUrl("http://.local:48220")).toBeUndefined();
     expect(parseServerUrl("http://100.63.0.1:48220")).toBeUndefined();
     expect(parseServerUrl("http://ts.net:48220")).toBeUndefined();
     expect(parseServerUrl("http://onlyone.ts.net:48220")).toBeUndefined();

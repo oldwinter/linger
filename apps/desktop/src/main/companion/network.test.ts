@@ -5,6 +5,10 @@ import { describe, expect, it } from "vitest";
 import {
   discoverAddresses,
   isBenchmarkOrProxyTunIpv4,
+  isLocalMdnsName,
+  isMeshReachableHost,
+  isPrivateLanHost,
+  isPrivateLanIpv6,
   isVirtualOrNonLanInterface,
 } from "./network.js";
 
@@ -104,5 +108,33 @@ describe("companion network address discovery", () => {
     });
 
     expect(discovered.lan).toEqual(["192.168.1.42", "10.0.0.8", "172.20.10.4"]);
+  });
+
+  it("classifies private LAN IPv4/IPv6, .local mDNS names, and mesh-reachable hosts safely", () => {
+    expect(isPrivateLanIpv6("fd12:3456:789a::1")).toBe(true);
+    expect(isPrivateLanIpv6("fc00::1")).toBe(true);
+    expect(isPrivateLanIpv6("fd7a:115c:a1e0::1")).toBe(false);
+    expect(isPrivateLanIpv6("2001:4860:4860::8888")).toBe(false);
+
+    expect(isLocalMdnsName("mac-mini.local")).toBe(true);
+    expect(isLocalMdnsName("Mac-Mini.LOCAL.")).toBe(true);
+    expect(isLocalMdnsName(".local")).toBe(false);
+    expect(isLocalMdnsName("example.com")).toBe(false);
+
+    expect(isPrivateLanHost("192.168.1.10")).toBe(true);
+    expect(isPrivateLanHost("10.0.0.5")).toBe(true);
+    expect(isPrivateLanHost("172.16.4.2")).toBe(true);
+    expect(isPrivateLanHost("[fd12:3456::1]")).toBe(true);
+    expect(isPrivateLanHost("workstation.local")).toBe(true);
+    expect(isPrivateLanHost("198.18.0.1")).toBe(false);
+    expect(isPrivateLanHost("8.8.8.8")).toBe(false);
+    expect(isPrivateLanHost("example.com")).toBe(false);
+
+    expect(isMeshReachableHost("192.168.1.10")).toBe(true);
+    expect(isMeshReachableHost("workstation.local")).toBe(true);
+    expect(isMeshReachableHost("100.64.10.1")).toBe(true);
+    expect(isMeshReachableHost("mac-mini.tail1234.ts.net")).toBe(true);
+    expect(isMeshReachableHost("example.com")).toBe(false);
+    expect(isMeshReachableHost("1.1.1.1")).toBe(false);
   });
 });
