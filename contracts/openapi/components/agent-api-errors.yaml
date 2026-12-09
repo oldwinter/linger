@@ -42,6 +42,9 @@ components:
         - tool_execution_failed
         - incomplete_response
         - dependency_unavailable
+        - sensitive_verdict_blocked
+        - jury_busy
+        - multi_local_model_blocked
         - internal_error
     AgentApiErrorIssue:
       type: object
@@ -224,6 +227,12 @@ components:
             $ref: "#/components/schemas/AgentApiErrorEnvelope"
     TooManyRequests:
       description: A connected application Provider rejected a pre-dispatch request due to rate limiting.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/AgentApiErrorEnvelope"
+    UnprocessableEntity:
+      description: The request payload was semantically blocked by server policy or secret scanning.
       content:
         application/json:
           schema:

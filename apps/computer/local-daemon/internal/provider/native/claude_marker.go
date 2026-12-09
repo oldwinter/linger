@@ -222,3 +222,13 @@ func claudeWriteMarker(root, identity, prompt string) error {
 	}
 	return syncDirectory(root)
 }
+
+// claudeRemoveMarker deletes a stale session marker if present.
+func claudeRemoveMarker(root, identity string) {
+	if err := claudeCheckMarkerTarget(root, identity); err != nil {
+		return
+	}
+	claudeMarkerWrites.Lock()
+	defer claudeMarkerWrites.Unlock()
+	_ = os.Remove(claudeMarkerPath(strings.TrimSpace(root), identity))
+}

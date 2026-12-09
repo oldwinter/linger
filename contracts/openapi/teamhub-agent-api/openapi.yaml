@@ -1716,6 +1716,12 @@ paths:
     $ref: "../paths/agent-models.yaml#/magpieRestore"
   /api/agent/v1/system/status:
     $ref: "../paths/agent-system.yaml#/status"
+  /api/agent/v1/local-arena/guard:
+    $ref: "../paths/agent-jury.yaml#/guard"
+  /api/agent/v1/local-arena/debates:
+    $ref: "../paths/agent-jury.yaml#/debates"
+  /api/agent/v1/rooms/jury-verdicts:
+    $ref: "../paths/agent-jury.yaml#/roomVerdicts"
 components:
   schemas:
     AgentMessageCommitMetadata:

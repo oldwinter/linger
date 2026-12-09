@@ -1042,8 +1042,8 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	}
 	// Wait until session/resume, session/load, or stale-session fallback
 	// session/new settles the authoritative sessionID before emitting
-	// run.started. Otherwise a dropped_stale_created_new replacement followed
-	// by scheduler_yield cancellation would persist the stale ResumeID again.
+	// run.started so scheduler_yield and session checkpoints always record the
+	// active replacement session ID instead of a deleted ResumeID.
 	resumed := spec.ResumeID != ""
 
 	var sessionID string

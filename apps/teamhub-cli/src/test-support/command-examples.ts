@@ -509,6 +509,22 @@ export const commandExamples: Record<string, string[]> = {
   ],
   models_magpie_restore: ["--reason", "Restore original configs"],
   system_status: [],
+  jury_guard: [],
+  jury_run: [
+    "Adaptive KV Compression Paper",
+    "--preset",
+    "magi",
+    "--model",
+    "qwen3.5-9b",
+    "--rounds",
+    "1",
+  ],
+  jury_post_verdict: [
+    "--verdict-file",
+    "playground/magi-verdict.json",
+    "--format",
+    "html_card",
+  ],
 };
 
 export const fileExamples = [

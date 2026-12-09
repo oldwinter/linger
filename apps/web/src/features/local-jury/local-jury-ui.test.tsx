@@ -923,4 +923,318 @@ describe("MessageComposer layered slash menu", () => {
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     expect(editor).toHaveValue("Secret draft body");
   });
+
+  it("supports 1-click Nightly MAGI Reading preset pack, IME-guarded Wiki grounding scope, and capped 3-proposition verdict card", async () => {
+    const magiCard: JuryVerdictCard = {
+      ...sampleCard,
+      debate_id: "deb_magi_1",
+      topic: "Overnight MAGI Reading: Adaptive KV Compression",
+      verdict_label: "split",
+      tallies: { support: 2, caution: 0, oppose: 1, abstain: 0 },
+      jurors: [
+        {
+          persona_id: "magi_melchior",
+          name: "MELCHIOR",
+          role_label: "Empirical Verifier",
+          model_id: "qwen3.5-9b",
+          provider: "local",
+          stance: "support",
+          light: "green",
+          headline: "Verified 1.7x decode throughput in section 4.2.",
+          latency_ms: 490,
+        },
+        {
+          persona_id: "magi_balthasar",
+          name: "BALTHASAR",
+          role_label: "Personal Vault Skeptic",
+          model_id: "qwen3.5-9b",
+          provider: "local",
+          stance: "oppose",
+          light: "red",
+          headline: "Conflicts with [[2026-11-oMLX-Bench]] 32k recall test.",
+          latency_ms: 520,
+        },
+        {
+          persona_id: "magi_casper",
+          name: "CASPER",
+          role_label: "Migration Architect",
+          model_id: "qwen3.5-9b",
+          provider: "local",
+          stance: "support",
+          light: "green",
+          headline: "Run a 15-minute 16k replay tomorrow morning.",
+          latency_ms: 460,
+        },
+      ],
+      divergences: [
+        {
+          topic: "32k context recall regression",
+          positions: [
+            {
+              personaId: "magi_balthasar",
+              stance: "Observed drop in [[2026-11-oMLX-Bench]].",
+            },
+          ],
+        },
+      ],
+      recommended_next_steps: [
+        "[Adopt into Wiki] Record section 4.2 latency benchmarks.",
+        "[Mark for Experiment] Replay 16k recall test.",
+        "[Reject & Archive] Skip custom CUDA kernel patch.",
+        "[Reject & Archive] Overflow fourth item must not render visibly.",
+      ],
+    };
+
+    const runDebate = vi.fn().mockResolvedValue({
+      debateId: "deb_magi_1",
+      topic: magiCard.topic,
+      verdict_card: magiCard,
+    });
+    const client: LocalJuryClient = {
+      getGuardStatus: vi.fn().mockResolvedValue(sampleGuard),
+      runDebate,
+      postRoomVerdict: vi.fn(),
+    };
+
+    const { baseElement } = render(
+      <JuryComposerDialog
+        activeLocalModelId="qwen3.5-9b"
+        client={client}
+        initialTopic={magiCard.topic}
+        onClose={vi.fn()}
+        roomId="room_1"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/24 GB guard/)).toBeInTheDocument();
+    });
+
+    // Switch to Hybrid in Standard first, then switch to Nightly MAGI Reading:
+    // MAGI must lock mode back to Single local and disable the Hybrid cloud button.
+    const hybridBtn = screen.getByRole("button", {
+      name: "Hybrid · 1 local + Airlock cloud",
+    });
+    fireEvent.click(hybridBtn);
+    expect(hybridBtn).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Nightly MAGI Reading" }),
+    );
+    expect(hybridBtn).toBeDisabled();
+    expect(hybridBtn).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(hybridBtn);
+    expect(hybridBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByLabelText("Cloud juror model ID")).toBeNull();
+
+    expect(screen.getByText("MELCHIOR")).toBeInTheDocument();
+    expect(screen.getByText("BALTHASAR")).toBeInTheDocument();
+    expect(screen.getByText("CASPER")).toBeInTheDocument();
+    const melchiorBtn = screen.getByRole("button", { name: /MELCHIOR/i });
+    expect(melchiorBtn).toHaveClass("min-h-11");
+    expect(
+      baseElement.querySelector('[data-jury-magi-isolation="true"]'),
+    ).not.toBeNull();
+
+    const scopeInput = screen.getByLabelText(
+      "Personal Wiki & Obsidian grounding scope",
+    );
+    expect(scopeInput).toHaveValue("Personal Wiki & Obsidian notes");
+
+    // IME composition must not trigger deliberation.
+    fireEvent.keyDown(scopeInput, {
+      isComposing: true,
+      key: "Enter",
+      metaKey: true,
+    });
+    fireEvent.keyDown(scopeInput, {
+      ctrlKey: true,
+      key: "Enter",
+      keyCode: 229,
+    });
+    expect(runDebate).not.toHaveBeenCalled();
+
+    fireEvent.change(scopeInput, {
+      target: { value: "Obsidian oMLX benchmark notes" },
+    });
+    fireEvent.keyDown(scopeInput, { ctrlKey: true, key: "Enter" });
+
+    await waitFor(() => expect(runDebate).toHaveBeenCalledTimes(1));
+    const callArgs = runDebate.mock.calls[0]![0];
+    expect(callArgs.presetPack).toBe("magi_reading_club");
+    expect(callArgs.modelId).toBe("qwen3.5-9b");
+    expect(callArgs.personas).toBeUndefined();
+    expect(callArgs.moderatorProvider).toBe("local");
+    expect(callArgs.context).toContain(
+      "Personal Notes Context Scope: Obsidian oMLX benchmark notes",
+    );
+
+    // Compact MAGI verdict card renders sync badge + strictly <=3 propositions + collapsed details without duplicating propositions.
+    await waitFor(() => {
+      expect(
+        baseElement.querySelector('[data-magi-sync-badge="true"]'),
+      ).toHaveTextContent(
+        "Nightly MAGI Reading · 2/3 Consensus · 1 Divergence",
+      );
+    });
+    const propList = baseElement.querySelector(
+      '[data-magi-propositions-list="true"]',
+    )!;
+    expect(propList.querySelectorAll("li")).toHaveLength(3);
+    expect(propList).not.toHaveTextContent("Overflow fourth item");
+    const detailsEl = baseElement.querySelector("details")!;
+    expect(detailsEl.open).toBe(false);
+    expect(detailsEl).not.toHaveTextContent("Recommended next steps");
+    expect(detailsEl).not.toHaveTextContent("Replay 16k recall test.");
+  });
+
+  it("renders accurate MAGI sync rate badges for 3/3 support, 2/3 caution/oppose, 1-1-1 split, and 0/3 abstain in EN and zh-CN", async () => {
+    const baseMagiJurors: JuryVerdictCard["jurors"] = [
+      {
+        persona_id: "magi_melchior",
+        name: "MELCHIOR",
+        role_label: "Empirical Verifier",
+        model_id: "qwen3.5-9b",
+        provider: "local",
+        stance: "support",
+        light: "green",
+        headline: "Verified.",
+        latency_ms: 400,
+      },
+      {
+        persona_id: "magi_balthasar",
+        name: "BALTHASAR",
+        role_label: "Personal Vault Skeptic",
+        model_id: "qwen3.5-9b",
+        provider: "local",
+        stance: "caution",
+        light: "amber",
+        headline: "Recall risk.",
+        latency_ms: 420,
+      },
+      {
+        persona_id: "magi_casper",
+        name: "CASPER",
+        role_label: "Migration Architect",
+        model_id: "qwen3.5-9b",
+        provider: "local",
+        stance: "oppose",
+        light: "red",
+        headline: "Defer.",
+        latency_ms: 410,
+      },
+    ];
+
+    const scenarios = [
+      {
+        tallies: { support: 3, caution: 0, oppose: 0, abstain: 0 },
+        divergences: [],
+        en: "Nightly MAGI Reading · 3/3 Consensus",
+        zh: "\u6df1\u591c\u7cbe\u8bfb\u4f1a \u00b7 3/3 \u5171\u8bc6",
+      },
+      {
+        tallies: { support: 1, caution: 2, oppose: 0, abstain: 0 },
+        divergences: [],
+        en: "Nightly MAGI Reading · 2/3 aligned (caution) · 1 Divergence",
+        zh: "\u6df1\u591c\u7cbe\u8bfb\u4f1a \u00b7 2/3 \u540c\u9891\uff08\u8c28\u614e\uff09 \u00b7 1 \u9879\u5206\u6b67",
+      },
+      {
+        tallies: { support: 1, caution: 0, oppose: 2, abstain: 0 },
+        divergences: [],
+        en: "Nightly MAGI Reading · 2/3 aligned (oppose) · 1 Divergence",
+        zh: "\u6df1\u591c\u7cbe\u8bfb\u4f1a \u00b7 2/3 \u540c\u9891\uff08\u53cd\u5bf9\uff09 \u00b7 1 \u9879\u5206\u6b67",
+      },
+      {
+        tallies: { support: 1, caution: 1, oppose: 1, abstain: 0 },
+        divergences: [],
+        en: "Nightly MAGI Reading · No consensus",
+        zh: "\u6df1\u591c\u7cbe\u8bfb\u4f1a \u00b7 \u4e09\u65b9\u5206\u6b67",
+      },
+      {
+        tallies: { support: 0, caution: 0, oppose: 0, abstain: 3 },
+        divergences: [],
+        en: "Nightly MAGI Reading · No votes",
+        zh: "\u6df1\u591c\u7cbe\u8bfb\u4f1a \u00b7 \u6682\u65e0\u8868\u51b3",
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const card: JuryVerdictCard = {
+        ...sampleCard,
+        jurors: baseMagiJurors,
+        tallies: scenario.tallies,
+        divergences: scenario.divergences,
+      };
+      const { container, unmount } = render(
+        <JuryVerdictCardView card={card} />,
+      );
+      expect(
+        container.querySelector('[data-magi-sync-badge="true"]'),
+      ).toHaveTextContent(scenario.en);
+      expect(
+        container.querySelector('[data-magi-sync-badge="true"]'),
+      ).not.toHaveTextContent("1/3 Consensus");
+      expect(
+        container.querySelector('[data-magi-sync-badge="true"]'),
+      ).not.toHaveTextContent("0/3 Consensus");
+      unmount();
+    }
+
+    await setLanguage("zh-CN");
+    try {
+      for (const scenario of scenarios) {
+        const card: JuryVerdictCard = {
+          ...sampleCard,
+          jurors: baseMagiJurors,
+          tallies: scenario.tallies,
+          divergences: scenario.divergences,
+        };
+        const { container, unmount } = render(
+          <JuryVerdictCardView card={card} />,
+        );
+        expect(
+          container.querySelector('[data-magi-sync-badge="true"]'),
+        ).toHaveTextContent(scenario.zh);
+        unmount();
+      }
+    } finally {
+      resetLanguageForTest();
+    }
+  });
+
+  it("localizes Nightly MAGI Reading in zh-CN with zero exclamation marks", async () => {
+    await setLanguage("zh-CN");
+    try {
+      const client: LocalJuryClient = {
+        getGuardStatus: vi.fn().mockResolvedValue(sampleGuard),
+        runDebate: vi.fn(),
+        postRoomVerdict: vi.fn(),
+      };
+      render(
+        <JuryComposerDialog
+          client={client}
+          initialTopic="MAGI zh-CN check"
+          onClose={vi.fn()}
+          roomId="room_1"
+        />,
+      );
+      const magiBtn = screen.getByRole("button", {
+        name: "\u6df1\u591c\u7cbe\u8bfb\u4f1a",
+      });
+      fireEvent.click(magiBtn);
+      expect(
+        screen.getByText(zhCN.localJury.juryMagiIsolationHint),
+      ).toBeInTheDocument();
+      for (const value of Object.values(zhCN.localJury)) {
+        const texts =
+          typeof value === "string" ? [value] : Object.values(value);
+        for (const text of texts) {
+          expect(text).not.toContain("!");
+          expect(text).not.toContain("\uff01");
+        }
+      }
+    } finally {
+      resetLanguageForTest();
+    }
+  });
 });

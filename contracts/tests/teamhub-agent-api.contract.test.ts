@@ -346,6 +346,7 @@ describe("TeamHub Agent API contract", () => {
         "ServiceUnavailable",
         "TooManyRequests",
         "Unauthenticated",
+        "UnprocessableEntity",
       ].sort(),
     );
   });

@@ -586,14 +586,15 @@ export class RemoteRuntimeProvider implements AgentProvider {
         throw localRunFailure(error, false, this.#runtime.type);
       }
     }
-    let replacedSession: OpaqueObject | undefined;
+    const checkpoint = first.value.session;
+    const checkpointId =
+      checkpoint &&
+      typeof checkpoint.threadId === "string" &&
+      checkpoint.threadId.trim()
+        ? checkpoint.threadId.trim()
+        : "";
     if (mutableSession.threadId === "") {
-      const checkpoint = first.value.session;
-      if (
-        !checkpoint ||
-        typeof checkpoint.threadId !== "string" ||
-        !checkpoint.threadId.trim()
-      ) {
+      if (!checkpoint || !checkpointId) {
         await this.#cancel(
           operation,
           "missing initial RuntimeSession checkpoint",
@@ -605,28 +606,24 @@ export class RemoteRuntimeProvider implements AgentProvider {
         });
       }
       replaceOpaqueObject(mutableSession, checkpoint);
-    } else if (
-      first.value.session?.canYield === true &&
-      typeof first.value.session.threadId === "string" &&
-      first.value.session.threadId.trim()
-    ) {
-      const reportedId = first.value.session.threadId;
+    } else if (checkpoint?.canYield === true && checkpointId) {
       if (
-        this.#runtime.type === "antigravity" &&
         typeof mutableSession.threadId === "string" &&
-        reportedId !== mutableSession.threadId
+        mutableSession.threadId !== "" &&
+        mutableSession.threadId !== checkpointId
       ) {
-        replacedSession = { threadId: reportedId };
+        replaceOpaqueObject(mutableSession, { threadId: checkpointId });
       } else if (
-        this.#runtime.type === "claude" &&
+        (this.#runtime.type === "claude" || this.#runtime.type === "pi") &&
         typeof mutableSession.sessionId === "string" &&
-        reportedId !== mutableSession.sessionId
+        mutableSession.sessionId !== "" &&
+        mutableSession.sessionId !== checkpointId
       ) {
-        replacedSession = {
-          provider: "claude",
-          sessionId: reportedId,
+        replaceOpaqueObject(mutableSession, {
+          provider: this.#runtime.type,
+          sessionId: checkpointId,
           lingerMaterialized: true,
-        };
+        });
       }
     }
     const reviewPermission = this.#onPermissionReview;
@@ -756,7 +753,6 @@ export class RemoteRuntimeProvider implements AgentProvider {
         ? {}
         : { dispatchedAtUnixMs: first.value.dispatched_at_unix_ms }),
       session: mutableSession,
-      ...(replacedSession ? { replacedSession } : {}),
       cancel: (reason) => this.#cancel(operation, reason),
       inputContextViewRef: () =>
         this.#contextRunResources.currentContextViewRef(),
@@ -1110,7 +1106,6 @@ class RemoteAgentRun implements AgentRun {
   readonly #stream: StreamingAgentRun;
   readonly #streamAbortController: AbortController;
   readonly #session: OpaqueObject;
-  readonly #replacedSession?: OpaqueObject;
   readonly #cancelOperation: (reason: string) => Promise<void>;
   readonly #inputContextViewRef: () => ContextViewRef;
   readonly #withContextView?: RemoteContextRunResourceResolver["withContextView"];
@@ -1126,7 +1121,6 @@ class RemoteAgentRun implements AgentRun {
     processReused?: boolean;
     dispatchedAtUnixMs?: number;
     session: OpaqueObject;
-    replacedSession?: OpaqueObject;
     cancel(reason: string): Promise<void>;
     inputContextViewRef(): ContextViewRef;
     withContextView?: RemoteContextRunResourceResolver["withContextView"];
@@ -1137,7 +1131,6 @@ class RemoteAgentRun implements AgentRun {
     if (options.dispatchedAtUnixMs !== undefined)
       this.dispatchedAtUnixMs = options.dispatchedAtUnixMs;
     this.#session = options.session;
-    this.#replacedSession = options.replacedSession;
     this.#cancelOperation = options.cancel;
     this.#inputContextViewRef = options.inputContextViewRef;
     this.#withContextView = options.withContextView;
@@ -1239,8 +1232,6 @@ class RemoteAgentRun implements AgentRun {
     } catch (error) {
       if (error instanceof ProviderRunYieldedError)
         replaceOpaqueObject(this.#session, error.session);
-      else if (this.#replacedSession)
-        replaceOpaqueObject(this.#session, this.#replacedSession);
       throw localRunFailure(error, true);
     }
   }

@@ -9,6 +9,7 @@ import {
 
 import {
   createLocalJuryClient,
+  getMagiSyncMetrics,
   LocalJuryApiError,
   MAX_JURY_LIST_ITEMS,
   MAX_JURY_TOPIC_RUNES,
@@ -189,6 +190,126 @@ describe("room slash command parsing", () => {
     ).toMatchObject({
       command: { id: "jury" },
       remainder: "Should we ship today?",
+    });
+  });
+});
+
+describe("getMagiSyncMetrics", () => {
+  const threeMagiJurors: JuryVerdictCard["jurors"] = [
+    {
+      persona_id: "magi_melchior",
+      name: "MELCHIOR",
+      role_label: "Empirical Verifier",
+      model_id: "qwen3.5-9b",
+      provider: "local",
+      stance: "support",
+      light: "green",
+      headline: "Verified.",
+      latency_ms: 400,
+    },
+    {
+      persona_id: "magi_balthasar",
+      name: "BALTHASAR",
+      role_label: "Personal Vault Skeptic",
+      model_id: "qwen3.5-9b",
+      provider: "local",
+      stance: "caution",
+      light: "amber",
+      headline: "Check recall.",
+      latency_ms: 420,
+    },
+    {
+      persona_id: "magi_casper",
+      name: "CASPER",
+      role_label: "Migration Architect",
+      model_id: "qwen3.5-9b",
+      provider: "local",
+      stance: "oppose",
+      light: "red",
+      headline: "Defer.",
+      latency_ms: 410,
+    },
+  ];
+
+  it("distinguishes 3/3 support consensus, 2/3 caution/oppose alignment, 1-1-1 no_consensus, and 0/3 no_votes", () => {
+    expect(
+      getMagiSyncMetrics(
+        makeCard({
+          jurors: threeMagiJurors,
+          tallies: { support: 3, caution: 0, oppose: 0, abstain: 0 },
+          divergences: [],
+        }),
+      ),
+    ).toEqual({
+      kind: "consensus",
+      leading: 3,
+      total: 3,
+      leadingStance: "support",
+      divergences: 0,
+    });
+
+    expect(
+      getMagiSyncMetrics(
+        makeCard({
+          jurors: threeMagiJurors,
+          tallies: { support: 1, caution: 2, oppose: 0, abstain: 0 },
+          divergences: [],
+        }),
+      ),
+    ).toEqual({
+      kind: "aligned",
+      leading: 2,
+      total: 3,
+      leadingStance: "caution",
+      divergences: 1,
+    });
+
+    expect(
+      getMagiSyncMetrics(
+        makeCard({
+          jurors: threeMagiJurors,
+          tallies: { support: 1, caution: 0, oppose: 2, abstain: 0 },
+          divergences: [],
+        }),
+      ),
+    ).toEqual({
+      kind: "aligned",
+      leading: 2,
+      total: 3,
+      leadingStance: "oppose",
+      divergences: 1,
+    });
+
+    expect(
+      getMagiSyncMetrics(
+        makeCard({
+          jurors: threeMagiJurors,
+          tallies: { support: 1, caution: 1, oppose: 1, abstain: 0 },
+          divergences: [],
+        }),
+      ),
+    ).toEqual({
+      kind: "no_consensus",
+      leading: 1,
+      total: 3,
+      leadingStance: null,
+      divergences: 2,
+    });
+
+    expect(
+      getMagiSyncMetrics(
+        makeCard({
+          jurors: threeMagiJurors,
+          tallies: { support: 0, caution: 0, oppose: 0, abstain: 3 },
+          divergences: [],
+        }),
+      ),
+    ).toEqual({
+      kind: "no_votes",
+      leading: 0,
+      total: 3,
+      leadingStance: null,
+      divergences: 0,
     });
   });
 });
