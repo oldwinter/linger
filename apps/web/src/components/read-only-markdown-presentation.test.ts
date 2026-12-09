@@ -723,4 +723,107 @@ describe("extractReadOnlyKnowledgeMetadata and provenance chips", () => {
       ),
     ).toBe("architecture-lessons.md#L30-35");
   });
+
+  it("guards lightweight YAML and JSON frontmatter parsing against prototype pollution", () => {
+    const yamlAttack = [
+      "---",
+      "__proto__:",
+      "  polluted: true",
+      "constructor:",
+      "  prototype:",
+      "    polluted: true",
+      "sources:",
+      "  __proto__:",
+      "    polluted: true",
+      "  R1:",
+      "    __proto__: polluted",
+      "    href: topics/architecture.md:L18-27",
+      "    label: Architecture",
+      "lint_warnings:",
+      "  - __proto__: polluted",
+      "    constructor: bad",
+      "    prototype: bad",
+      "    id: lint_safe",
+      '    claim: "Valid claim"',
+      '    concern: "Valid concern"',
+      '    source_ref: "#L18-27"',
+      "    severity: high",
+      '    checked_by: "llama-3.3-8b (heterogeneous)"',
+      "---",
+      "",
+      "# Safe",
+    ].join("\n");
+
+    const meta = extractReadOnlyKnowledgeMetadata(yamlAttack);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(
+      Object.prototype.hasOwnProperty.call(Object.prototype, "polluted"),
+    ).toBe(false);
+    expect(meta.sources.R1?.href).toBe("topics/architecture.md#L18-27");
+    expect(meta.lintWarnings).toHaveLength(1);
+    expect(meta.lintWarnings[0]).toMatchObject({
+      id: "lint_safe",
+      sourceRef: "#L18-27",
+      sourceLine: 18,
+      sourceEndLine: 27,
+    });
+
+    const jsonAttack = [
+      "---",
+      '{"__proto__":{"pollutedJson":true},"lint_warnings":[{"__proto__":{"pollutedJson":true},"id":"j1","claim":"C","concern":"D","source_ref":"#L2","severity":"medium","checked_by":"qwen"}]}',
+      "---",
+      "",
+      "# Safe JSON",
+    ].join("\n");
+    const jsonMeta = extractReadOnlyKnowledgeMetadata(jsonAttack);
+    expect(({} as Record<string, unknown>).pollutedJson).toBeUndefined();
+    expect(jsonMeta.lintWarnings).toHaveLength(1);
+    expect(jsonMeta.lintWarnings[0]?.sourceRef).toBe("#L2");
+  });
+
+  it("parses Obsidian-style 0-indent YAML lists for lint_warnings and sources", () => {
+    const obsidianYaml = [
+      "---",
+      'type: "Project"',
+      "sources:",
+      "- id: R1",
+      '  href: "topics/architecture.md:L4-9"',
+      '  label: "Architecture"',
+      "lint_warnings:",
+      "- id: lint_zero_1",
+      '  claim: "Ships May 1 vs July 9"',
+      '  concern: "Two conflicting dates"',
+      '  source_ref: "#L4-9"',
+      "  severity: high",
+      '  checked_by: "llama-3.3-8b (heterogeneous)"',
+      "- id: lint_zero_2",
+      '  claim: "Owner mismatch"',
+      '  concern: "Alice vs Bob"',
+      '  source_ref: "R1"',
+      "  severity: medium",
+      '  checked_by: "qwen3-14b (single-model fallback)"',
+      'resource: "projects/alpha.md"',
+      "---",
+      "",
+      "# Alpha",
+    ].join("\n");
+
+    const meta = extractReadOnlyKnowledgeMetadata(obsidianYaml);
+    expect(meta.pageResource).toBe("projects/alpha.md");
+    expect(meta.sources.R1).toEqual({
+      id: "R1",
+      label: "Architecture",
+      href: "topics/architecture.md#L4-9",
+      line: 4,
+      endLine: 9,
+    });
+    expect(meta.lintWarnings).toHaveLength(2);
+    expect(meta.lintWarnings[0]).toMatchObject({
+      id: "lint_zero_1",
+      sourceRef: "#L4-9",
+      sourceLine: 4,
+      sourceEndLine: 9,
+    });
+    expect(meta.lintWarnings[1]?.id).toBe("lint_zero_2");
+  });
 });

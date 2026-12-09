@@ -12,6 +12,12 @@ import { useT } from "@/i18n/use-translation";
 
 import { extractRenderedDocumentHeadings } from "./document-headings";
 
+const PROVENANCE_LINE_ANCHOR_PATTERN = /^#L\d+(?:-\d+)?$/u;
+
+function isProvenanceLineAnchor(hash: string): boolean {
+  return PROVENANCE_LINE_ANCHOR_PATTERN.test(hash.trim());
+}
+
 export function scrollToDocumentAnchor(root: HTMLElement | null, hash: string) {
   if (!root || !hash.startsWith("#")) return false;
   let target: string;
@@ -59,7 +65,7 @@ export function useDocumentAnchorLinks(
   const [failure, setFailure] = useState<{ identity: string } | null>(null);
   useEffect(() => {
     const root = rootRef.current;
-    if (!identity || !hash || !root) return;
+    if (!identity || !hash || !root || isProvenanceLineAnchor(hash)) return;
     const update = () => {
       if (
         !root.querySelector(
@@ -98,6 +104,7 @@ export function useDocumentAnchorLinks(
     if (
       !identity ||
       !reference?.startsWith("#") ||
+      isProvenanceLineAnchor(reference) ||
       !rootRef.current?.contains(anchor)
     )
       return false;

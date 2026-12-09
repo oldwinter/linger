@@ -52,6 +52,7 @@ export interface ReadOnlyBlockNoteDocumentProps {
   markdown: string;
   presentation?: ReadOnlyMarkdownPresentation;
   documentTitle?: string;
+  pageResource?: string;
   hiddenSectionTitles?: readonly string[];
   resolveLink?: (reference: string) => string | null | undefined;
   onRequestLintFix?: (
@@ -66,6 +67,7 @@ export function ReadOnlyBlockNoteDocument({
   markdown,
   presentation = "default",
   documentTitle,
+  pageResource,
   hiddenSectionTitles,
   resolveLink,
   onRequestLintFix,
@@ -82,6 +84,8 @@ export function ReadOnlyBlockNoteDocument({
         : EMPTY_KNOWLEDGE_METADATA,
     [markdown, presentation],
   );
+  const effectivePageResource =
+    pageResource?.trim() || knowledgeMetadata.pageResource;
 
   const initialContent = useMemo(
     () =>
@@ -93,6 +97,7 @@ export function ReadOnlyBlockNoteDocument({
         documentTitle,
         hiddenSectionTitles,
         resolveLink,
+        effectivePageResource,
       ),
     [
       assetBaseUrl,
@@ -102,6 +107,7 @@ export function ReadOnlyBlockNoteDocument({
       documentTitle,
       hiddenSectionTitles,
       resolveLink,
+      effectivePageResource,
     ],
   );
   const editor = useCreateBlockNote(
@@ -141,7 +147,14 @@ export function ReadOnlyBlockNoteDocument({
       targetBlock.classList.add(PROVENANCE_HIGHLIGHT_CLASS);
       targetBlock.setAttribute("data-provenance-highlighted", "true");
       if (typeof targetBlock.scrollIntoView === "function") {
-        targetBlock.scrollIntoView({ behavior: "smooth", block: "center" });
+        const reducedMotion =
+          typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        targetBlock.scrollIntoView({
+          behavior: reducedMotion ? "auto" : "smooth",
+          block: "center",
+        });
       }
       return true;
     },
@@ -201,6 +214,11 @@ export function ReadOnlyBlockNoteDocument({
     const root = articleRef.current;
     if (!root) return;
 
+    const normalizedEffectiveResource = effectivePageResource
+      ?.trim()
+      .replace(/^\/+/u, "")
+      .toLowerCase();
+
     const handleArticleClick = (event: globalThis.MouseEvent) => {
       const anchor =
         event.target instanceof Element
@@ -209,9 +227,9 @@ export function ReadOnlyBlockNoteDocument({
       if (!(anchor instanceof HTMLAnchorElement)) return;
       const href = anchor.getAttribute("href")?.trim() ?? "";
       const isSamePageResourceAnchor =
-        Boolean(knowledgeMetadata.pageResource) &&
-        href.split("#")[0]?.trim().toLowerCase() ===
-          knowledgeMetadata.pageResource?.trim().toLowerCase() &&
+        Boolean(normalizedEffectiveResource) &&
+        href.split("#")[0]?.trim().replace(/^\/+/u, "").toLowerCase() ===
+          normalizedEffectiveResource &&
         href.includes("#L");
       if (!href.startsWith("#L") && !isSamePageResourceAnchor) return;
       const range = parseProvenanceLineAnchor(href);
@@ -225,7 +243,7 @@ export function ReadOnlyBlockNoteDocument({
     return () => {
       root.removeEventListener("click", handleArticleClick);
     };
-  }, [jumpToLineRange, knowledgeMetadata.pageResource, presentation]);
+  }, [effectivePageResource, jumpToLineRange, presentation]);
 
   return (
     <article
@@ -247,9 +265,10 @@ export function ReadOnlyBlockNoteDocument({
         <Suspense fallback={null}>
           <WikiLintStrip
             documentTitle={documentTitle}
+            key={effectivePageResource ?? documentTitle}
             onJumpToLine={jumpToLineRange}
             onRequestFix={onRequestLintFix}
-            pageResource={knowledgeMetadata.pageResource}
+            pageResource={effectivePageResource}
             resolveLink={resolveLink}
             sources={knowledgeMetadata.sources}
             warnings={knowledgeMetadata.lintWarnings}
@@ -282,6 +301,7 @@ function parseSafeMarkdown(
   documentTitle?: string,
   hiddenSectionTitles?: readonly string[],
   resolveLink?: ReadOnlyBlockNoteDocumentProps["resolveLink"],
+  effectivePageResource?: string,
 ): PartialBlock[] {
   const parser = BlockNoteEditor.create();
   try {
@@ -299,6 +319,7 @@ function parseSafeMarkdown(
       assetBaseUrl,
       presentation,
       resolveLink,
+      effectivePageResource,
     );
     return blocks.length ? blocks : [{ type: "paragraph", content: "" }];
   } finally {
@@ -313,6 +334,7 @@ function sanitizeEmbeddedContent(
   assetBaseUrl: string | undefined,
   presentation: ReadOnlyMarkdownPresentation,
   resolveLink?: ReadOnlyBlockNoteDocumentProps["resolveLink"],
+  effectivePageResource?: string,
 ): PartialBlock[] {
   return blocks.map((block) => {
     if (block.type === "image") {
@@ -354,12 +376,14 @@ function sanitizeEmbeddedContent(
         assetBaseUrl,
         presentation,
         resolveLink,
+        effectivePageResource,
       ),
       content: sanitizeInlineLinks(
         block.content,
         assetBaseUrl,
         presentation,
         resolveLink,
+        effectivePageResource,
       ),
     } as PartialBlock;
   });
@@ -382,6 +406,7 @@ function sanitizeInlineLinks(
   assetBaseUrl: string | undefined,
   presentation: ReadOnlyMarkdownPresentation,
   resolveLink?: ReadOnlyBlockNoteDocumentProps["resolveLink"],
+  effectivePageResource?: string,
 ): Block["content"] {
   if (!Array.isArray(content)) {
     if (content?.type !== "tableContent") return content;
@@ -391,7 +416,13 @@ function sanitizeInlineLinks(
         ...row,
         cells: row.cells.map((cell) =>
           Array.isArray(cell)
-            ? sanitizeInlineLinks(cell, assetBaseUrl, presentation, resolveLink)
+            ? sanitizeInlineLinks(
+                cell,
+                assetBaseUrl,
+                presentation,
+                resolveLink,
+                effectivePageResource,
+              )
             : {
                 ...cell,
                 content: sanitizeInlineLinks(
@@ -399,12 +430,17 @@ function sanitizeInlineLinks(
                   assetBaseUrl,
                   presentation,
                   resolveLink,
+                  effectivePageResource,
                 ),
               },
         ),
       })),
     } as Block["content"];
   }
+  const normalizedEffectiveResource = effectivePageResource
+    ?.trim()
+    .replace(/^\/+/u, "")
+    .toLowerCase();
   return content.flatMap((item) => {
     if (item.type !== "link") return item;
     const rawHref = item.href.trim();
@@ -412,11 +448,21 @@ function sanitizeInlineLinks(
       return item.content;
     }
 
-    // Same-page line anchors (`#L18`, `#L18-27`) and in-app Room citation links
-    // stay clickable even when a page-only `resolveLink` callback returns null.
+    // Same-page line anchors (`#L18`, `#L18-27`), same-page resource line
+    // anchors, and in-app Room citation links stay clickable even when a
+    // page-only `resolveLink` callback returns null.
     const isSamePageLineAnchor =
       rawHref.startsWith("#L") && parseProvenanceLineAnchor(rawHref) !== null;
+    const isSamePageResourceLineAnchor =
+      Boolean(normalizedEffectiveResource) &&
+      rawHref.split("#")[0]?.trim().replace(/^\/+/u, "").toLowerCase() ===
+        normalizedEffectiveResource &&
+      parseProvenanceLineAnchor(rawHref) !== null;
     const isCitationLink = isWikiCitationHref(rawHref);
+
+    if (isSamePageResourceLineAnchor) {
+      return { ...item, href: rawHref };
+    }
 
     const resolved = resolveLink?.(rawHref);
     if (typeof resolved === "string") {
@@ -428,6 +474,13 @@ function sanitizeInlineLinks(
     }
     if (resolved === null) return item.content;
     if (!isRelativeReference(rawHref)) return item;
+    if (
+      presentation === "knowledge" &&
+      isSafeProvenanceHref(rawHref) &&
+      (rawHref.includes("#L") || /\.md(?:#|$)/iu.test(rawHref))
+    ) {
+      return { ...item, href: rawHref };
+    }
     const href = resolvePreviewAssetUrl(rawHref, assetBaseUrl);
     if (href) return { ...item, href };
     if (

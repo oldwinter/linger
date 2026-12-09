@@ -2,6 +2,7 @@ export {
   applyWikiLintWarningsToMarkdown,
   computeWikiLintBodyHash,
   extractCompilerModelPreference,
+  formatNumberedBodyForLint,
   formatWikiLintCheckedBy,
   MAX_WIKI_LINT_WARNINGS,
   normalizeWikiLintWarnings,

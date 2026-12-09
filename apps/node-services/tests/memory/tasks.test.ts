@@ -8,7 +8,10 @@ import type { MemoryScheduledTask } from "../../src/memory/scheduler.js";
 import type { DailyRunResult } from "../../src/memory/daily-cli.js";
 import type { SessionlyRunResult } from "../../src/memory/sync-runners.js";
 import { memoryWikiRefreshLog } from "../../src/memory/run-telemetry.js";
-import { runMemoryTask } from "../../src/memory/tasks.js";
+import {
+  runMemoryTask,
+  runNightlyWikiLintForSubject,
+} from "../../src/memory/tasks.js";
 import type { WikiSyncResult } from "../../src/memory/wiki-sync-cli.js";
 import {
   wikiPendingPath,
@@ -716,5 +719,59 @@ describe("runMemoryTask", () => {
     ).resolves.toBeUndefined();
     expect(taskSteps.wikiSync).toHaveBeenCalledTimes(1);
     expect(wikiLint).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails closed in runNightlyWikiLintForSubject without calling the model when no Another Me owner matches memorySubjectKey", async () => {
+    const tempRoot = await fs.mkdtemp(
+      path.join(os.tmpdir(), "wiki-lint-owner-fail-closed-"),
+    );
+    try {
+      const knowledgeDir = path.join(tempRoot, "agent_missing", "knowledge");
+      await fs.mkdir(knowledgeDir, { recursive: true });
+      await fs.writeFile(
+        path.join(knowledgeDir, "note.md"),
+        "---\ntitle: Secret\n---\n\nPrivate note.\n",
+        "utf8",
+      );
+
+      const call = vi.fn();
+      const loadSubjects = vi.fn(async () => [
+        {
+          tenantId: "tenant_1",
+          agentId: "agent_other",
+          agentManagementId: "mgmt_other",
+          agentActorId: "actor_other",
+          agentDisplayName: "Other Agent",
+          representedHumanActorId: "human_other",
+          representedHumanDisplayName: "Other Human",
+          representedHumanAccountId: "acct_other",
+          memorySubjectKey: "agent_other",
+        },
+      ]);
+
+      const result = await runNightlyWikiLintForSubject(
+        {
+          memoryRoot: tempRoot,
+          date: "2026-12-09",
+          memorySubjectKey: "agent_missing",
+          modelCall: { call } as unknown as NonNullable<
+            Parameters<typeof runNightlyWikiLintForSubject>[0]["modelCall"]
+          >,
+        },
+        { loadSubjects },
+      );
+
+      expect(loadSubjects).toHaveBeenCalledTimes(1);
+      expect(call).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        scannedPages: 0,
+        lintedPages: 0,
+        updatedPages: 0,
+        localOnlySkipped: true,
+      });
+      expect(result.skippedReason).toContain("agent_missing");
+    } finally {
+      await fs.rm(tempRoot, { recursive: true, force: true });
+    }
   });
 });

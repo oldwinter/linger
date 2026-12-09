@@ -496,4 +496,146 @@ describe("Heterogeneous model routing", () => {
     });
     expect("heterogeneous" in resolved).toBe(false);
   });
+
+  it.each([
+    [
+      "extgw-magpie cloud gateway models",
+      [
+        {
+          id: "extgw-magpie/claude-sonnet-4-6",
+          runtimeModel: "extgw-magpie/claude-sonnet-4-6",
+          isDefault: true,
+        },
+        {
+          id: "extgw-magpie/gpt-5.4",
+          runtimeModel: "extgw-magpie/gpt-5.4",
+        },
+      ],
+    ],
+    [
+      "localmodels-byok-* prefixed BYOK models",
+      [
+        {
+          id: "localmodels-byok-openai/gpt-5.4",
+          runtimeModel: "localmodels-byok-openai/gpt-5.4",
+          isDefault: true,
+        },
+        {
+          id: "localmodels-byok-anthropic/claude-sonnet-4-6",
+          runtimeModel: "localmodels-byok-anthropic/claude-sonnet-4-6",
+        },
+      ],
+    ],
+    [
+      "direct cloud provider prefixes (anthropic/* and openai/*)",
+      [
+        {
+          id: "anthropic/claude-sonnet-4-6",
+          runtimeModel: "anthropic/claude-sonnet-4-6",
+          isDefault: true,
+        },
+        {
+          id: "openai/gpt-5.4",
+          runtimeModel: "openai/gpt-5.4",
+        },
+      ],
+    ],
+    ["empty Pi model catalog", []],
+  ] as const)(
+    "fails closed with localOnlyBlocked on Pi placement when catalog has only %s",
+    async (_label, piCatalog) => {
+      const { gateway, invokeModel } = makeGateway({
+        catalogs: {
+          pi: piCatalog,
+          claude: [
+            {
+              id: "claude-sonnet-4-6",
+              runtimeModel: "claude-sonnet-4-6",
+              isDefault: true,
+            },
+          ],
+        },
+      });
+      const resolved = resolveTarget(gateway, piPlacement, {
+        runtimeType: "pi",
+        modelId: "localmodels-lib-qwen/qwen3-14b-4bit",
+        localOnly: true,
+      });
+      expect(resolved.localOnlyBlocked).toBe(true);
+      expect(resolved.model).toBeUndefined();
+
+      const modelCall = createRuntimeModelCall({
+        gateway,
+        placements: async () => [piPlacement],
+      });
+      await expect(
+        modelCall.call({
+          kind: "wiki",
+          key: `wiki:lint:blocked:${_label}`,
+          owner: { tenantId: "tenant_1", ownerActorId: "alice" },
+          preferHeterogeneousFrom: {
+            runtimeType: "pi",
+            modelId: "localmodels-lib-qwen/qwen3-14b-4bit",
+            localOnly: true,
+          },
+          input: "Must stay strictly local.",
+          schemaName: "lint",
+          outputSchema: schema,
+        }),
+      ).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+      } satisfies Partial<ModelCallError>);
+      expect(invokeModel).not.toHaveBeenCalled();
+    },
+  );
+
+  it("fails closed on Pi placement when localOnly is true and Pi runtime does not support model invoke", async () => {
+    const { gateway, invokeModel } = makeGateway({
+      ready: (_computerId, runtime) => runtime !== "pi",
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-lib-qwen/qwen3-14b-4bit",
+            runtimeModel: "localmodels-lib-qwen/qwen3-14b-4bit",
+            isDefault: true,
+          },
+          {
+            id: "localmodels-lib-llama/llama-3.3-8b-4bit",
+            runtimeModel: "localmodels-lib-llama/llama-3.3-8b-4bit",
+          },
+        ],
+      },
+    });
+
+    const resolved = resolveTarget(gateway, piPlacement, {
+      runtimeType: "pi",
+      modelId: "localmodels-lib-qwen/qwen3-14b-4bit",
+      localOnly: true,
+    });
+    expect(resolved.localOnlyBlocked).toBe(true);
+    expect(resolved.model).toBeUndefined();
+
+    const modelCall = createRuntimeModelCall({
+      gateway,
+      placements: async () => [piPlacement],
+    });
+    await expect(
+      modelCall.call({
+        kind: "wiki",
+        key: "wiki:lint:pi-not-ready",
+        owner: { tenantId: "tenant_1", ownerActorId: "alice" },
+        preferHeterogeneousFrom: {
+          runtimeType: "pi",
+          modelId: "localmodels-lib-qwen/qwen3-14b-4bit",
+          localOnly: true,
+        },
+        input: "Must require ready Pi.",
+        schemaName: "lint",
+        outputSchema: schema,
+      }),
+    ).rejects.toMatchObject({
+      kind: "runtime_unavailable",
+    } satisfies Partial<ModelCallError>);
+    expect(invokeModel).not.toHaveBeenCalled();
+  });
 });

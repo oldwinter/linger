@@ -321,4 +321,106 @@ describe("ReadOnlyBlockNoteDocument", () => {
       screen.queryByRole("heading", { name: "Nightly Wiki Lint" }),
     ).toBeNull();
   });
+
+  it("preserves relative .md/#L provenance hrefs when assetBaseUrl is set, honors pageResource and prefers-reduced-motion, and resets lint strip state across pages", async () => {
+    localStorage.clear();
+    const scrollIntoView = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn(() => ({
+        matches: true,
+        media: "(prefers-reduced-motion: reduce)",
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      })),
+    );
+
+    const alphaMarkdown = [
+      "---",
+      'type: "Project"',
+      'title: "Alpha"',
+      "lint_warnings:",
+      "  - id: lint_alpha_1",
+      '    claim: "Alpha date conflict"',
+      '    concern: "May 1 vs July 9"',
+      '    source_ref: "projects/alpha.md:L3"',
+      "    source_line: 3",
+      "    severity: high",
+      '    checked_by: "llama-3.3-8b (heterogeneous)"',
+      "---",
+      "",
+      "Intro paragraph.",
+      "",
+      "Architecture notes live at ^[topics/architecture.md:L18-27].",
+    ].join("\n");
+
+    const betaMarkdown = [
+      "---",
+      'type: "Topic"',
+      'title: "Architecture"',
+      "lint_warnings:",
+      "  - id: lint_arch_1",
+      '    claim: "Architecture conflict"',
+      '    concern: "Two port numbers"',
+      '    source_ref: "#L2"',
+      "    severity: medium",
+      '    checked_by: "llama-3.3-8b (heterogeneous)"',
+      "---",
+      "",
+      "Architecture body.",
+    ].join("\n");
+
+    const view = render(
+      <ReadOnlyBlockNoteDocument
+        ariaLabel="Alpha"
+        assetBaseUrl="https://preview.example.test/v0/document-previews/token/projects/alpha.md"
+        documentTitle="Alpha"
+        markdown={alphaMarkdown}
+        pageResource="projects/alpha.md"
+        presentation="knowledge"
+      />,
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "Nightly Wiki Lint" }),
+    ).toBeVisible();
+
+    // `assetBaseUrl` must NOT hijack `.md` / `#L` provenance links in knowledge mode.
+    const archChip = screen.getByRole("link", {
+      name: "topics/architecture.md:L18-27",
+    });
+    expect(archChip).toHaveAttribute("href", "topics/architecture.md#L18-27");
+    expect(archChip).toHaveAttribute("data-provenance-chip", "true");
+
+    // `pageResource` prop enables same-page jump even without `resource:` frontmatter,
+    // and respects prefers-reduced-motion (`behavior: "auto"`).
+    const jumpButton = screen.getByRole("button", {
+      name: /Jump to source.*projects\/alpha\.md:L3/u,
+    });
+    act(() => {
+      jumpButton.click();
+    });
+    expect(scrollIntoView).toHaveBeenCalledWith({
+      behavior: "auto",
+      block: "center",
+    });
+
+    // Collapse the strip on Alpha, then navigate to Architecture -> strip remounts expanded.
+    act(() => {
+      screen.getByRole("button", { name: "Hide checks" }).click();
+    });
+    expect(screen.queryByText("Alpha date conflict")).toBeNull();
+
+    view.rerender(
+      <ReadOnlyBlockNoteDocument
+        ariaLabel="Architecture"
+        assetBaseUrl="https://preview.example.test/v0/document-previews/token/topics/architecture.md"
+        documentTitle="Architecture"
+        markdown={betaMarkdown}
+        pageResource="topics/architecture.md"
+        presentation="knowledge"
+      />,
+    );
+    expect(await screen.findByText("Architecture conflict")).toBeVisible();
+  });
 });

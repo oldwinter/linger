@@ -241,6 +241,9 @@ async function runWikiSyncStep(
  */
 export async function runNightlyWikiLintForSubject(
   input: NightlyWikiLintTaskInput,
+  dependencies?: {
+    readonly loadSubjects?: typeof loadAnotherMeSubjects;
+  },
 ): Promise<WikiLintRunResult> {
   const wikiRoot = path.join(
     agentMemoryRoot(input.memoryRoot, input.memorySubjectKey),
@@ -257,7 +260,8 @@ export async function runNightlyWikiLintForSubject(
   let owner = input.owner;
   if (!owner) {
     try {
-      const subjects = await loadAnotherMeSubjects();
+      const loadSubjects = dependencies?.loadSubjects ?? loadAnotherMeSubjects;
+      const subjects = await loadSubjects();
       const matched = subjects.find(
         (subject) => subject.memorySubjectKey === input.memorySubjectKey,
       );
@@ -281,10 +285,23 @@ export async function runNightlyWikiLintForSubject(
     }
   }
 
+  if (!owner) {
+    return {
+      scannedPages: 0,
+      skippedUnchangedPages: 0,
+      lintedPages: 0,
+      updatedPages: 0,
+      warningsWritten: 0,
+      failedPages: 0,
+      localOnlySkipped: true,
+      skippedReason: `No Another Me owner found for subject ${input.memorySubjectKey}`,
+    };
+  }
+
   return runWikiDirectoryLint({
     wikiRoot,
     stateFilePath,
-    ...(owner ? { owner } : {}),
+    owner,
     ...(input.modelCall
       ? { modelCall: input.modelCall }
       : { runModelChain: runMemoryModelChain }),

@@ -246,8 +246,19 @@ function normalizeSafeLintSourceRef(reference: unknown): {
 
   const normalizedHref = normalizeSafeProvenanceHref(trimmed);
   if (!normalizedHref) return null;
-  if (isWikiCitationHref(normalizedHref.href)) {
-    return { sourceRef: normalizedHref.href };
+  if (
+    isWikiCitationHref(normalizedHref.href) ||
+    normalizedHref.href.startsWith("#L")
+  ) {
+    return {
+      sourceRef: normalizedHref.href,
+      ...(normalizedHref.line !== undefined
+        ? { sourceLine: normalizedHref.line }
+        : {}),
+      ...(normalizedHref.endLine !== undefined
+        ? { sourceEndLine: normalizedHref.endLine }
+        : {}),
+    };
   }
   const sourceRef = normalizedHref.href.replace(/#L(\d+(?:-\d+)?)$/u, ":L$1");
   return {
@@ -358,6 +369,31 @@ function parseYamlScalar(rawValue: string): unknown {
   return trimmed;
 }
 
+const DANGEROUS_YAML_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function createSafeRecord(): Record<string, unknown> {
+  return Object.create(null) as Record<string, unknown>;
+}
+
+function isDangerousYamlKey(key: string): boolean {
+  return DANGEROUS_YAML_KEYS.has(key);
+}
+
+function sanitizeParsedJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(sanitizeParsedJsonValue);
+  }
+  if (value && typeof value === "object") {
+    const safe = createSafeRecord();
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (isDangerousYamlKey(k)) continue;
+      safe[k] = sanitizeParsedJsonValue(v);
+    }
+    return safe;
+  }
+  return value;
+}
+
 function parseFrontmatterBlock(
   lines: readonly string[],
 ): Record<string, unknown> | null {
@@ -382,7 +418,7 @@ function parseFrontmatterBlock(
     try {
       const parsed: unknown = JSON.parse(rawJoined);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
+        return sanitizeParsedJsonValue(parsed) as Record<string, unknown>;
       }
       return null;
     } catch {
@@ -396,12 +432,12 @@ function parseFrontmatterBlock(
 /**
  * Lightweight, zero-dependency, fail-safe YAML frontmatter parser for top-level
  * `sources` and `lint_warnings` collections (sequences of mappings, scalar
- * sequences, or flat string maps).
+ * sequences, or flat string maps), including Obsidian-style 0-indent lists.
  */
 function parseSimpleYamlFrontmatter(
   fmLines: readonly string[],
 ): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
+  const result = createSafeRecord();
   let index = 0;
 
   while (index < fmLines.length) {
@@ -418,20 +454,22 @@ function parseSimpleYamlFrontmatter(
     const key = topMatch[1]!;
     const inlineValue = (topMatch[2] ?? "").trim();
     if (inlineValue) {
-      if (inlineValue.startsWith("[") || inlineValue.startsWith("{")) {
-        try {
-          result[key] = JSON.parse(inlineValue);
-        } catch {
+      if (!isDangerousYamlKey(key)) {
+        if (inlineValue.startsWith("[") || inlineValue.startsWith("{")) {
+          try {
+            result[key] = sanitizeParsedJsonValue(JSON.parse(inlineValue));
+          } catch {
+            result[key] = parseYamlScalar(inlineValue);
+          }
+        } else {
           result[key] = parseYamlScalar(inlineValue);
         }
-      } else {
-        result[key] = parseYamlScalar(inlineValue);
       }
       index += 1;
       continue;
     }
 
-    // Collect indented block belonging to this top-level key.
+    // Collect indented block (or 0-indent Obsidian YAML sequence) belonging to this key.
     const blockLines: string[] = [];
     index += 1;
     while (index < fmLines.length) {
@@ -441,12 +479,15 @@ function parseSimpleYamlFrontmatter(
         index += 1;
         continue;
       }
-      if (!/^\s/u.test(next)) break;
+      if (!/^\s/u.test(next) && !/^-(?:\s|$)/u.test(next)) break;
       blockLines.push(next);
       index += 1;
     }
 
-    if (key === "sources" || key === "lint_warnings") {
+    if (
+      !isDangerousYamlKey(key) &&
+      (key === "sources" || key === "lint_warnings")
+    ) {
       result[key] = parseIndentedYamlCollection(blockLines);
     }
   }
@@ -485,12 +526,12 @@ function parseIndentedYamlCollection(blockLines: readonly string[]): unknown {
         flushCurrent();
         const afterDash = trimmed === "-" ? "" : trimmed.slice(2).trim();
         if (!afterDash) {
-          currentObj = {};
+          currentObj = createSafeRecord();
           continue;
         }
         if (afterDash.startsWith("{") && afterDash.endsWith("}")) {
           try {
-            items.push(JSON.parse(afterDash));
+            items.push(sanitizeParsedJsonValue(JSON.parse(afterDash)));
             continue;
           } catch {
             // Fall through to key: value check.
@@ -498,13 +539,16 @@ function parseIndentedYamlCollection(blockLines: readonly string[]): unknown {
         }
         const kv = /^([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*))?$/u.exec(afterDash);
         if (kv) {
-          currentObj = { [kv[1]!]: parseYamlScalar(kv[2] ?? "") };
+          currentObj = createSafeRecord();
+          if (!isDangerousYamlKey(kv[1]!)) {
+            currentObj[kv[1]!] = parseYamlScalar(kv[2] ?? "");
+          }
         } else {
           items.push(parseYamlScalar(afterDash));
         }
       } else if (indent > baseIndent && currentObj !== null) {
         const kv = /^([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*))?$/u.exec(trimmed);
-        if (kv) {
+        if (kv && !isDangerousYamlKey(kv[1]!)) {
           currentObj[kv[1]!] = parseYamlScalar(kv[2] ?? "");
         }
       }
@@ -514,7 +558,7 @@ function parseIndentedYamlCollection(blockLines: readonly string[]): unknown {
   }
 
   // Mapping: `R1: architecture-lessons.md:L18-27` or nested `R1:\n  href: ...`
-  const mapping: Record<string, unknown> = {};
+  const mapping = createSafeRecord();
   let currentKey: string | null = null;
   let currentNested: Record<string, unknown> | null = null;
   for (const line of nonEmpty) {
@@ -524,6 +568,11 @@ function parseIndentedYamlCollection(blockLines: readonly string[]): unknown {
     if (!kv) continue;
     if (indent === baseIndent) {
       const key = kv[1]!;
+      if (isDangerousYamlKey(key)) {
+        currentKey = null;
+        currentNested = null;
+        continue;
+      }
       const rawValue = (kv[2] ?? "").trim();
       if (rawValue) {
         mapping[key] = parseYamlScalar(rawValue);
@@ -531,11 +580,13 @@ function parseIndentedYamlCollection(blockLines: readonly string[]): unknown {
         currentNested = null;
       } else {
         currentKey = key;
-        currentNested = {};
+        currentNested = createSafeRecord();
         mapping[key] = currentNested;
       }
     } else if (indent > baseIndent && currentKey && currentNested) {
-      currentNested[kv[1]!] = parseYamlScalar(kv[2] ?? "");
+      if (!isDangerousYamlKey(kv[1]!)) {
+        currentNested[kv[1]!] = parseYamlScalar(kv[2] ?? "");
+      }
     }
   }
   return mapping;

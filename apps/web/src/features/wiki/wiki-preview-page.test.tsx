@@ -278,3 +278,94 @@ it("keeps the read-only BlockNote editor mounted across unchanged 2s refresh pol
     createEditorSpy.mockRestore();
   }
 });
+
+it("passes pageResource to preview documents and preserves #L line hashes on cross-preview provenance links", async () => {
+  localStorage.clear();
+  const runtime = createTestTeamHubRuntime();
+  serveWikiDocuments(runtime).mockResolvedValue({
+    items: [],
+    page: { has_more: false },
+  });
+  serveWikiStatus(runtime).mockResolvedValue({
+    created_at: "2026-12-09T00:00:00.000Z",
+    id: "wiki-tenant-northstar",
+    latest_refresh_id: "refresh-1",
+    owner_actor_id: "actor-human",
+    preview_revision: 1,
+    published_generation: 1,
+    state: "refreshing",
+    tenant_id: "tenant-northstar",
+    updated_at: "2026-12-09T00:00:00.000Z",
+  });
+  runtime.server.on(
+    "GET",
+    "/v0/tenants/{tenantId}/personal-wiki/preview",
+    () => ({
+      "projects/alpha.md": [
+        "---",
+        'type: "Project"',
+        'title: "Alpha"',
+        "lint_warnings:",
+        "  - id: lint_same_page",
+        '    claim: "Date conflict"',
+        '    concern: "May 1 vs July 9"',
+        '    source_ref: "projects/alpha.md:L3"',
+        "    source_line: 3",
+        "    severity: high",
+        '    checked_by: "llama-3.3-8b (heterogeneous)"',
+        "---",
+        "",
+        "# Alpha",
+        "",
+        "Launch details reference ^[topics/architecture.md:L18-27].",
+      ].join("\n"),
+      "topics/architecture.md": [
+        "---",
+        'type: "Topic"',
+        'title: "Architecture"',
+        "---",
+        "",
+        "# Architecture",
+        "",
+        "Canonical details.",
+      ].join("\n"),
+    }),
+  );
+
+  const router = createMemoryRouter(
+    [{ path: "/t/:tenantId/wiki-preview", element: <WikiPreviewPage /> }],
+    {
+      initialEntries: [
+        "/t/tenant-northstar/wiki-preview?page=projects%2Falpha.md",
+      ],
+    },
+  );
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <RouterProvider router={router} />
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+
+  const archChip = await screen.findByRole(
+    "link",
+    { name: "topics/architecture.md:L18-27" },
+    { timeout: 15_000 },
+  );
+  expect(archChip).toHaveAttribute(
+    "href",
+    "/t/tenant-northstar/wiki-preview?page=topics%2Farchitecture.md#L18-27",
+  );
+
+  // Same-page lint jump works via pageResource={path} even with no `resource:` frontmatter.
+  expect(
+    await screen.findByRole("button", {
+      name: /Jump to source.*projects\/alpha\.md:L3/u,
+    }),
+  ).toBeVisible();
+}, 20_000);
