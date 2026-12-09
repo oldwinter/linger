@@ -8,10 +8,11 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type {
-  DesktopTailscaleMeshBridge,
-  DesktopTailscaleMeshCommand,
-  DesktopTailscaleMeshState,
+import {
+  buildMeshPeerCandidateUrl,
+  type DesktopTailscaleMeshBridge,
+  type DesktopTailscaleMeshCommand,
+  type DesktopTailscaleMeshState,
 } from "./desktop-tailscale-mesh";
 import { DesktopTailscaleMeshSection } from "./desktop-tailscale-mesh-section";
 
@@ -236,5 +237,128 @@ describe("DesktopTailscaleMeshSection", () => {
         hubUrl: "http://192.168.1.10:48220",
       });
     });
+  });
+
+  it("handles malformed null bridge fields without crashing and renders error + retry when getState fails (#741)", async () => {
+    const partialPayload = {
+      mode: "local_hub",
+      hubRunning: true,
+      hubUrls: null,
+      tailscale: null,
+      config: null,
+      hostName: "Mac",
+      hasLocalInstance: true,
+      activeConnections: 0,
+    } as unknown as DesktopTailscaleMeshState;
+
+    const { bridge } = makeBridge(partialPayload);
+    render(<DesktopTailscaleMeshSection bridge={bridge} />);
+    expect(await screen.findByText("Multi-Device Network")).toBeTruthy();
+    expect(screen.getByText("Hub Live")).toBeTruthy();
+    cleanup();
+
+    const failingBridge: DesktopTailscaleMeshBridge = {
+      getState: vi
+        .fn<() => Promise<DesktopTailscaleMeshState>>()
+        .mockRejectedValueOnce(new Error("IPC timeout"))
+        .mockResolvedValueOnce(makeState()),
+      onState: () => () => undefined,
+      run: vi.fn(async () => makeState()),
+    };
+    render(<DesktopTailscaleMeshSection bridge={failingBridge} />);
+    expect(await screen.findByText("IPC timeout")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("LAN 192.168.1.10")).toBeTruthy();
+  });
+
+  it("formats IPv6 and blank-dnsName peer URLs safely, disables empty peers, submits via Enter, and stops expired invite timers (#741)", async () => {
+    expect(
+      buildMeshPeerCandidateUrl({ dnsName: "", ip: "100.88.12.77" }, 48220),
+    ).toBe("http://100.88.12.77:48220");
+    expect(buildMeshPeerCandidateUrl({ ip: "fd7a:115c:a1e0::99" }, 48220)).toBe(
+      "http://[fd7a:115c:a1e0::99]:48220",
+    );
+    expect(
+      buildMeshPeerCandidateUrl({ dnsName: " ", ip: "" }, 48220),
+    ).toBeNull();
+
+    const setIntervalSpy = vi.spyOn(window, "setInterval");
+    const { bridge, run } = makeBridge(
+      makeState({
+        hubRunning: true,
+        invite: {
+          inviteToken: "linger-mesh-v1.expiredToken",
+          hubUrl: "http://100.64.10.1:48220",
+          expiresAt: Date.now() - 5_000,
+        },
+        tailscale: {
+          cliAvailable: true,
+          running: true,
+          selfIp: "100.64.10.1",
+          addresses: ["100.64.10.1"],
+          peers: [
+            {
+              id: "peer-empty-dns",
+              hostName: "blank-dns-box",
+              dnsName: "",
+              ip: "100.88.12.77",
+              online: true,
+              self: false,
+            },
+            {
+              id: "peer-ipv6",
+              hostName: "ipv6-box",
+              ip: "fd7a:115c:a1e0::99",
+              online: true,
+              self: false,
+            },
+            {
+              id: "peer-no-addr",
+              hostName: "ghost-box",
+              dnsName: "",
+              ip: "",
+              online: true,
+              self: false,
+            },
+          ],
+        },
+      }),
+    );
+
+    render(<DesktopTailscaleMeshSection bridge={bridge} />);
+    expect(await screen.findByText("Invite expired")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Copy Invite Token" }),
+    ).toBeDisabled();
+    // Already-expired invite does not start a 1-second countdown interval.
+    const countdownIntervals = setIntervalSpy.mock.calls.filter(
+      ([, delay]) => delay === 1_000,
+    );
+    expect(countdownIntervals).toHaveLength(0);
+
+    // Blank dnsName falls back to IPv4; IPv6 gets bracketed; empty peer button is disabled.
+    const joinInput = screen.getByLabelText<HTMLInputElement>(
+      "Invite Token or Hub URL",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Use blank-dns-box" }));
+    expect(joinInput.value).toBe("http://100.88.12.77:48220");
+
+    fireEvent.click(screen.getByRole("button", { name: "Use ipv6-box" }));
+    expect(joinInput.value).toBe("http://[fd7a:115c:a1e0::99]:48220");
+
+    expect(
+      screen.getByRole("button", { name: "Use ghost-box" }),
+    ).toBeDisabled();
+
+    // Pressing Enter inside the Join form submits hub.join.
+    fireEvent.submit(joinInput.closest("form")!);
+    await waitFor(() => {
+      expect(run).toHaveBeenCalledWith({
+        op: "hub.join",
+        target: "http://[fd7a:115c:a1e0::99]:48220",
+      });
+    });
+
+    setIntervalSpy.mockRestore();
   });
 });

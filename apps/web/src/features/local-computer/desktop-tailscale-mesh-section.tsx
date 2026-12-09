@@ -17,16 +17,21 @@ import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 
 import {
+  DEFAULT_MESH_PORT,
   type DesktopTailscaleMeshBridge,
   type DesktopTailscaleMeshCommand,
   type DesktopTailscaleMeshEndpointKind,
   type DesktopTailscaleMeshState,
+  buildMeshPeerCandidateUrl,
   meshAllowsLan,
+  normalizeDesktopTailscaleMeshState,
   resolveMeshEndpoints,
 } from "./desktop-tailscale-mesh";
 import { tailscaleMeshMessages as m } from "./tailscale-mesh.messages";
 
-const DEFAULT_MESH_PORT = 48220;
+type LoadErrorState =
+  | { readonly kind: "default" }
+  | { readonly kind: "message"; readonly text: string };
 
 export interface DesktopTailscaleMeshSectionProps {
   readonly bridge: DesktopTailscaleMeshBridge;
@@ -45,6 +50,8 @@ export function DesktopTailscaleMeshSection({
   const allowLanId = useId();
   const allowLanHintId = useId();
   const [state, setState] = useState<DesktopTailscaleMeshState | null>(null);
+  const [loadError, setLoadError] = useState<LoadErrorState | null>(null);
+  const [retryingLoad, setRetryingLoad] = useState(false);
   const [busy, setBusy] = useState(false);
   const [joining, setJoining] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -76,18 +83,34 @@ export function DesktopTailscaleMeshSection({
       .getState()
       .then((initial) => {
         if (!active) return;
-        setState(initial);
+        const normalized = normalizeDesktopTailscaleMeshState(initial);
+        if (!normalized) {
+          setLoadError({ kind: "default" });
+          return;
+        }
+        setLoadError(null);
+        setState(normalized);
         if (!draftInitializedRef.current) {
           draftInitializedRef.current = true;
-          setDraftPort(String(initial.config.port));
-          setDraftCustomHost(initial.config.customHost ?? "");
+          setDraftPort(String(normalized.config.port));
+          setDraftCustomHost(normalized.config.customHost ?? "");
         }
       })
-      .catch(() => undefined);
+      .catch((error: unknown) => {
+        if (!active) return;
+        setLoadError(
+          error instanceof Error && error.message
+            ? { kind: "message", text: error.message }
+            : { kind: "default" },
+        );
+      });
 
     const off = bridge.onState((next) => {
       if (!active) return;
-      setState(next);
+      const normalized = normalizeDesktopTailscaleMeshState(next);
+      if (!normalized) return;
+      setLoadError(null);
+      setState(normalized);
     });
     return () => {
       active = false;
@@ -98,9 +121,15 @@ export function DesktopTailscaleMeshSection({
   const inviteExpiresAt = state?.invite?.expiresAt;
   useEffect(() => {
     if (!inviteExpiresAt) return;
-    setNowMs(Date.now());
+    const now = Date.now();
+    setNowMs(now);
+    if (now >= inviteExpiresAt) return;
     const id = window.setInterval(() => {
-      setNowMs(Date.now());
+      const tick = Date.now();
+      setNowMs(tick);
+      if (tick >= inviteExpiresAt) {
+        window.clearInterval(id);
+      }
     }, 1_000);
     return () => {
       window.clearInterval(id);
@@ -130,21 +159,88 @@ export function DesktopTailscaleMeshSection({
     [state?.tailscale.peers],
   );
 
-  if (!state) return null;
+  async function handleRetryLoad(): Promise<void> {
+    setRetryingLoad(true);
+    try {
+      const initial = await bridge.getState();
+      if (!mountedRef.current) return;
+      const normalized = normalizeDesktopTailscaleMeshState(initial);
+      if (!normalized) {
+        setLoadError({ kind: "default" });
+        return;
+      }
+      setLoadError(null);
+      setState(normalized);
+      if (!draftInitializedRef.current) {
+        draftInitializedRef.current = true;
+        setDraftPort(String(normalized.config.port));
+        setDraftCustomHost(normalized.config.customHost ?? "");
+      }
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setLoadError(
+        error instanceof Error && error.message
+          ? { kind: "message", text: error.message }
+          : { kind: "default" },
+      );
+    } finally {
+      if (mountedRef.current) setRetryingLoad(false);
+    }
+  }
+
+  if (!state) {
+    if (!loadError) return null;
+    return (
+      <section
+        aria-labelledby="tailscale-mesh-heading"
+        className="mt-8 rounded-2xl border border-border bg-card p-5"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Icon icon={LaptopIcon} size={18} />
+              <h2
+                className="text-base font-medium text-foreground"
+                id="tailscale-mesh-heading"
+              >
+                {t(m.title)}
+              </h2>
+            </div>
+            <p className="text-sm text-muted-foreground">{t(m.description)}</p>
+          </div>
+          <Button
+            disabled={retryingLoad}
+            onClick={() => void handleRetryLoad()}
+            size="compact"
+            tone="secondary"
+          >
+            <Icon icon={RefreshIcon} size={14} />
+            {t(m.retryLoad)}
+          </Button>
+        </div>
+        <div className="mt-4">
+          <FormFeedback tone="danger">
+            {loadError.kind === "message" ? loadError.text : t(m.loadFailed)}
+          </FormFeedback>
+        </div>
+      </section>
+    );
+  }
 
   async function run(command: DesktopTailscaleMeshCommand): Promise<boolean> {
     setBusy(true);
     setErrorMessage(null);
     try {
-      const next = await bridge.run(command);
-      if (mountedRef.current) {
+      const rawNext = await bridge.run(command);
+      const next = normalizeDesktopTailscaleMeshState(rawNext);
+      if (mountedRef.current && next) {
         setState(next);
         if (command.op === "config.update") {
           setDraftPort(String(next.config.port));
           setDraftCustomHost(next.config.customHost ?? "");
         }
       }
-      return true;
+      return Boolean(next);
     } catch (error) {
       if (mountedRef.current) {
         setErrorMessage(
@@ -224,6 +320,7 @@ export function DesktopTailscaleMeshSection({
   const inviteRemainingSec = state.invite
     ? Math.max(0, Math.ceil((state.invite.expiresAt - nowMs) / 1_000))
     : 0;
+  const inviteExpired = Boolean(state.invite && inviteRemainingSec <= 0);
 
   const modeTone =
     state.mode === "remote_spoke"
@@ -319,7 +416,7 @@ export function DesktopTailscaleMeshSection({
               {t(m.remoteConnectedHeading)}
             </h3>
             {state.currentServerUrl ? (
-              <p className="font-mono text-xs text-foreground">
+              <p className="break-all font-mono text-xs text-foreground">
                 {t(m.remoteConnectedAddress, { url: state.currentServerUrl })}
               </p>
             ) : null}
@@ -403,7 +500,13 @@ export function DesktopTailscaleMeshSection({
               </div>
             </div>
 
-            <div className="grid gap-3 sm:grid-cols-[120px_1fr_auto] sm:items-end">
+            <form
+              className="grid gap-3 sm:grid-cols-[120px_1fr_auto] sm:items-end"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void handleSaveConfig();
+              }}
+            >
               <label className="block text-xs text-muted-foreground">
                 {t(m.portLabel)}
                 <input
@@ -426,13 +529,13 @@ export function DesktopTailscaleMeshSection({
               </label>
               <Button
                 disabled={busy}
-                onClick={() => void handleSaveConfig()}
                 size="compact"
                 tone="secondary"
+                type="submit"
               >
                 {t(m.saveSettings)}
               </Button>
-            </div>
+            </form>
 
             {state.hubRunning ? (
               <div className="space-y-3 border-t border-border/70 pt-3">
@@ -586,6 +689,7 @@ export function DesktopTailscaleMeshSection({
                           {state.invite.inviteToken}
                         </code>
                         <Button
+                          disabled={inviteExpired}
                           onClick={() =>
                             handleCopy("invite", state.invite!.inviteToken)
                           }
@@ -606,13 +710,21 @@ export function DesktopTailscaleMeshSection({
                         </Button>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                        <span>
+                        <span className="break-all">
                           {t(m.inviteForAddress, { url: state.invite.hubUrl })}
                         </span>
-                        <span>
-                          {t(m.inviteExpiresIn, {
-                            seconds: inviteRemainingSec,
-                          })}
+                        <span
+                          className={
+                            inviteExpired
+                              ? "font-medium text-destructive"
+                              : undefined
+                          }
+                        >
+                          {inviteExpired
+                            ? t(m.inviteExpired)
+                            : t(m.inviteExpiresIn, {
+                                seconds: inviteRemainingSec,
+                              })}
                         </span>
                       </div>
                     </div>
@@ -635,7 +747,13 @@ export function DesktopTailscaleMeshSection({
           </p>
         </div>
 
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+        <form
+          className="flex flex-col gap-2 sm:flex-row sm:items-end"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void handleJoinHub();
+          }}
+        >
           <label className="min-w-0 flex-1 text-xs text-muted-foreground">
             {t(m.joinInputLabel)}
             <input
@@ -648,33 +766,41 @@ export function DesktopTailscaleMeshSection({
           </label>
           <Button
             disabled={busy || joining || !joinTarget.trim()}
-            onClick={() => void handleJoinHub()}
             size="compact"
             tone="primary"
+            type="submit"
           >
             <Icon icon={LinkSquare01Icon} size={14} />
             {joining ? t(m.joiningButton) : t(m.joinButton)}
           </Button>
-        </div>
+        </form>
 
         {onlinePeers.length > 0 ? (
           <div className="space-y-1.5 pt-1">
             <p className="text-xs font-medium text-muted-foreground">
               {t(m.peersHeading)}
             </p>
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
               {onlinePeers.map((peer) => {
-                const candidateHost = peer.dnsName ?? peer.ip;
-                const candidateUrl = `http://${candidateHost}:${state.config.port || DEFAULT_MESH_PORT}`;
+                const candidateUrl = buildMeshPeerCandidateUrl(
+                  peer,
+                  state.config.port,
+                );
                 return (
                   <Button
-                    disabled={busy || joining}
+                    className="max-w-full"
+                    disabled={busy || joining || !candidateUrl}
                     key={peer.id}
-                    onClick={() => setJoinTarget(candidateUrl)}
+                    onClick={() => {
+                      if (candidateUrl) setJoinTarget(candidateUrl);
+                    }}
                     size="compact"
+                    title={candidateUrl ?? peer.hostName}
                     tone="secondary"
                   >
-                    {t(m.peerUseAddress, { host: peer.hostName })}
+                    <span className="truncate">
+                      {t(m.peerUseAddress, { host: peer.hostName })}
+                    </span>
                   </Button>
                 );
               })}

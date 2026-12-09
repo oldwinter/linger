@@ -110,6 +110,201 @@ function classifyFallbackEndpointKind(
   }
 }
 
+export const DEFAULT_MESH_PORT = 48220;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (entry): entry is string =>
+      typeof entry === "string" && entry.trim().length > 0,
+  );
+}
+
+function normalizeEndpointKind(
+  value: unknown,
+): DesktopTailscaleMeshEndpointKind | null {
+  if (value === "custom" || value === "tailscale" || value === "lan") {
+    return value;
+  }
+  return null;
+}
+
+function normalizePeer(raw: unknown): DesktopTailscalePeerView | null {
+  if (!isRecord(raw)) return null;
+  const id = typeof raw.id === "string" ? raw.id.trim() : "";
+  const hostName = typeof raw.hostName === "string" ? raw.hostName.trim() : "";
+  const ip = typeof raw.ip === "string" ? raw.ip.trim() : "";
+  const dnsName =
+    typeof raw.dnsName === "string" && raw.dnsName.trim()
+      ? raw.dnsName.trim()
+      : undefined;
+  if (!id) return null;
+  return {
+    id,
+    hostName: hostName || dnsName || ip || id,
+    ...(dnsName ? { dnsName } : {}),
+    ip,
+    ...(typeof raw.os === "string" && raw.os.trim()
+      ? { os: raw.os.trim() }
+      : {}),
+    online: raw.online === true,
+    self: raw.self === true,
+  };
+}
+
+/**
+ * Normalizes a bridge payload from `window.lingerDesktop.tailscaleMesh` so
+ * partial or malformed nested fields (`hubUrls`, `tailscale`, `config`,
+ * `invite`) never throw inside Settings › Computers components.
+ */
+export function normalizeDesktopTailscaleMeshState(
+  raw: unknown,
+): DesktopTailscaleMeshState | null {
+  if (!isRecord(raw)) return null;
+  const mode: DesktopTailscaleMeshMode =
+    raw.mode === "local_hub" ||
+    raw.mode === "remote_spoke" ||
+    raw.mode === "unconfigured"
+      ? raw.mode
+      : "unconfigured";
+
+  const rawTailscale = isRecord(raw.tailscale) ? raw.tailscale : {};
+  const peers = Array.isArray(rawTailscale.peers)
+    ? rawTailscale.peers
+        .map((peer) => normalizePeer(peer))
+        .filter((peer): peer is DesktopTailscalePeerView => peer !== null)
+    : [];
+
+  const rawConfig = isRecord(raw.config) ? raw.config : {};
+  const rawPort =
+    typeof rawConfig.port === "number" &&
+    Number.isInteger(rawConfig.port) &&
+    rawConfig.port >= 1024 &&
+    rawConfig.port <= 65535
+      ? rawConfig.port
+      : DEFAULT_MESH_PORT;
+
+  const rawEndpoints = Array.isArray(raw.hubEndpoints)
+    ? raw.hubEndpoints
+        .map((entry): DesktopTailscaleMeshEndpoint | null => {
+          if (!isRecord(entry) || typeof entry.url !== "string") return null;
+          const url = entry.url.trim();
+          const kind = normalizeEndpointKind(entry.kind);
+          if (!url || !kind) return null;
+          return { url, kind };
+        })
+        .filter(
+          (entry): entry is DesktopTailscaleMeshEndpoint => entry !== null,
+        )
+    : undefined;
+
+  let invite: DesktopTailscaleMeshInviteState | undefined;
+  if (
+    isRecord(raw.invite) &&
+    typeof raw.invite.inviteToken === "string" &&
+    raw.invite.inviteToken.trim() &&
+    typeof raw.invite.hubUrl === "string" &&
+    raw.invite.hubUrl.trim() &&
+    typeof raw.invite.expiresAt === "number" &&
+    Number.isFinite(raw.invite.expiresAt)
+  ) {
+    invite = {
+      inviteToken: raw.invite.inviteToken.trim(),
+      hubUrl: raw.invite.hubUrl.trim(),
+      expiresAt: raw.invite.expiresAt,
+    };
+  }
+
+  return {
+    mode,
+    hubRunning: raw.hubRunning === true,
+    ...(typeof raw.hubListenPort === "number" &&
+    Number.isFinite(raw.hubListenPort)
+      ? { hubListenPort: raw.hubListenPort }
+      : {}),
+    ...(typeof raw.hubError === "string" && raw.hubError.trim()
+      ? { hubError: raw.hubError }
+      : {}),
+    hubUrls: normalizeStringArray(raw.hubUrls),
+    ...(rawEndpoints ? { hubEndpoints: rawEndpoints } : {}),
+    ...(Array.isArray(raw.lanAddresses)
+      ? { lanAddresses: normalizeStringArray(raw.lanAddresses) }
+      : {}),
+    ...(typeof raw.currentServerUrl === "string" && raw.currentServerUrl.trim()
+      ? { currentServerUrl: raw.currentServerUrl }
+      : {}),
+    hostName: typeof raw.hostName === "string" ? raw.hostName : "",
+    hasLocalInstance: raw.hasLocalInstance === true,
+    tailscale: {
+      cliAvailable: rawTailscale.cliAvailable === true,
+      running: rawTailscale.running === true,
+      ...(typeof rawTailscale.selfIp === "string" && rawTailscale.selfIp.trim()
+        ? { selfIp: rawTailscale.selfIp.trim() }
+        : {}),
+      ...(typeof rawTailscale.dnsName === "string" &&
+      rawTailscale.dnsName.trim()
+        ? { dnsName: rawTailscale.dnsName.trim() }
+        : {}),
+      ...(typeof rawTailscale.tailnetName === "string" &&
+      rawTailscale.tailnetName.trim()
+        ? { tailnetName: rawTailscale.tailnetName.trim() }
+        : {}),
+      addresses: normalizeStringArray(rawTailscale.addresses),
+      peers,
+    },
+    config: {
+      enabled: rawConfig.enabled === true,
+      port: rawPort,
+      ...(typeof rawConfig.allowLan === "boolean"
+        ? { allowLan: rawConfig.allowLan }
+        : {}),
+      ...(typeof rawConfig.customHost === "string" &&
+      rawConfig.customHost.trim()
+        ? { customHost: rawConfig.customHost.trim() }
+        : {}),
+    },
+    ...(invite ? { invite } : {}),
+    activeConnections:
+      typeof raw.activeConnections === "number" &&
+      Number.isFinite(raw.activeConnections) &&
+      raw.activeConnections >= 0
+        ? Math.trunc(raw.activeConnections)
+        : 0,
+  };
+}
+
+/**
+ * Builds a valid HTTP Hub candidate URL from a discovered Tailscale peer,
+ * falling back from blank MagicDNS names to the peer's IP and bracketing IPv6
+ * literals (`http://[fd7a:...]:48220`). Returns `null` when neither host nor
+ * IP is available.
+ */
+export function buildMeshPeerCandidateUrl(
+  peer: Pick<DesktopTailscalePeerView, "dnsName" | "ip">,
+  port?: number,
+): string | null {
+  const dns = typeof peer.dnsName === "string" ? peer.dnsName.trim() : "";
+  const ip = typeof peer.ip === "string" ? peer.ip.trim() : "";
+  const candidateHost = dns || ip;
+  if (!candidateHost) return null;
+  const formattedHost =
+    candidateHost.includes(":") && !candidateHost.startsWith("[")
+      ? `[${candidateHost}]`
+      : candidateHost;
+  const effectivePort =
+    typeof port === "number" &&
+    Number.isInteger(port) &&
+    port >= 1 &&
+    port <= 65535
+      ? port
+      : DEFAULT_MESH_PORT;
+  return `http://${formattedHost}:${effectivePort}`;
+}
+
 /**
  * Returns structured Hub endpoints with LAN / Tailscale / Custom classification,
  * gracefully deriving kinds from `hubUrls` on older Desktop builds.
@@ -117,18 +312,20 @@ function classifyFallbackEndpointKind(
 export function resolveMeshEndpoints(
   state: DesktopTailscaleMeshState,
 ): readonly DesktopTailscaleMeshEndpoint[] {
-  if (state.hubEndpoints && state.hubEndpoints.length > 0) {
+  if (Array.isArray(state.hubEndpoints) && state.hubEndpoints.length > 0) {
     return state.hubEndpoints;
   }
-  return state.hubUrls.map((url) => ({
+  const urls = Array.isArray(state.hubUrls) ? state.hubUrls : [];
+  const customHost = state.config?.customHost;
+  return urls.map((url) => ({
     url,
-    kind: classifyFallbackEndpointKind(url, state.config.customHost),
+    kind: classifyFallbackEndpointKind(url, customHost),
   }));
 }
 
 /** Whether LAN peer connections are currently enabled on this Hub. */
 export function meshAllowsLan(state: DesktopTailscaleMeshState): boolean {
-  return state.config.allowLan === true;
+  return state.config?.allowLan === true;
 }
 
 /** Returns the Electron Desktop Multi-Device Mesh bridge when running inside LingerX Desktop. */

@@ -281,16 +281,14 @@ export function RoomChatComposerSection({
     );
     const labels = new Map<string, string>();
     for (const agent of agentDirectory.data?.items ?? []) {
-      if (
-        agent.runtime.placement?.type !== "local" ||
-        !agent.runtime.placement.computer_id
-      ) {
+      const placement = agent?.runtime?.placement;
+      if (placement?.type !== "local" || !placement.computer_id) {
         continue;
       }
-      const computerName = computerNames.get(
-        agent.runtime.placement.computer_id,
-      );
-      if (computerName) labels.set(agent.actor.id, computerName);
+      const computerName = computerNames.get(placement.computer_id);
+      if (computerName && agent.actor?.id) {
+        labels.set(agent.actor.id, computerName);
+      }
     }
     return labels.size > 0 ? labels : undefined;
   }, [agentDirectory.data?.items, localComputers.data?.items]);

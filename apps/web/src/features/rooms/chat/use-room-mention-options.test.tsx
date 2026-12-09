@@ -223,4 +223,51 @@ describe("useRoomMentionOptions", () => {
     unmount();
     queryClient.clear();
   });
+
+  it("does not throw when a tenant agent has runtime: null (#741)", async () => {
+    const runtime = setupMentionRuntime();
+    const template = runtime.seed.tenantAgents[0]!;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [
+        {
+          ...template,
+          actor: { ...template.actor, ...cloudAgent },
+          agent_management_id: "management-null-runtime",
+          runtime: null as unknown as TeamHubTenantAgent["runtime"],
+        },
+      ],
+      page: { has_more: false },
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const members = makeMembers([jenny, maya, cloudAgent]);
+
+    const { result, unmount } = renderHook(
+      () =>
+        useRoomMentionOptions({
+          client: runtime.client,
+          currentActorId: jenny.id,
+          members,
+          tenantId,
+        }),
+      { wrapper },
+    );
+
+    await waitFor(() => {
+      expect(result.current.agentDirectory.isSuccess).toBe(true);
+    });
+
+    expect(result.current.mentionOptions.map((actor) => actor.id)).toEqual([
+      maya.id,
+      cloudAgent.id,
+    ]);
+
+    unmount();
+    queryClient.clear();
+  });
 });

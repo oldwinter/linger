@@ -46,6 +46,7 @@ export const tailscaleMeshMessages = defineMessages("tailscaleMesh", {
   revokeInvite: "Revoke Invite",
   copyInvite: "Copy Invite Token",
   inviteExpiresIn: "Expires in {seconds}s",
+  inviteExpired: "Invite expired",
   activeConnections: {
     one: "{count} active peer connection",
     other: "{count} active peer connections",
@@ -68,6 +69,8 @@ export const tailscaleMeshMessages = defineMessages("tailscaleMesh", {
   invalidPort: "Port must be an integer between 1024 and 65535.",
   joinTargetRequired: "Enter a join invite token or a LAN / Tailscale Hub URL.",
   actionFailed: "Multi-device network action failed.",
+  loadFailed: "Could not load multi-device network status.",
+  retryLoad: "Retry",
 
   // Guided Connect Computer dialog (Settings › Computers › Connect).
   connectDialogTitle: "Connect another computer",
