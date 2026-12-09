@@ -88,7 +88,10 @@ export function AgentAvatarEditor({
         className={`agent-avatar-upload group relative ${compact ? "size-24" : "size-40"} shrink-0 rounded-[20%] outline-none focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:ring-offset-2 disabled:cursor-default`}
         data-testid="agent-avatar-hero"
         disabled={disabled}
-        onClick={() => setGalleryOpen(true)}
+        onClick={() => {
+          setUploadFailed(false);
+          setGalleryOpen(true);
+        }}
         title={t(agentInfoMessages.chooseAvatar)}
         type="button"
       >
@@ -115,7 +118,7 @@ export function AgentAvatarEditor({
           type="file"
         />
       ) : null}
-      {uploadFailed ? (
+      {uploadFailed && !galleryOpen ? (
         <p className="mt-2 text-xs text-app-danger" role="alert">
           {t(agentInfoMessages.avatarUnusable)}
         </p>
@@ -123,7 +126,10 @@ export function AgentAvatarEditor({
       {galleryOpen ? (
         <ModalDialog
           closeOnBackdrop
-          onClose={() => setGalleryOpen(false)}
+          onClose={() => {
+            setGalleryOpen(false);
+            setUploadFailed(false);
+          }}
           size="sm"
           title={t(agentInfoMessages.chooseAvatar)}
         >
@@ -147,6 +153,7 @@ export function AgentAvatarEditor({
                   key={figure}
                   onClick={() => {
                     // The character comes with its own background.
+                    setUploadFailed(false);
                     onChange(figureKey(figure));
                     setGalleryOpen(false);
                   }}
@@ -169,6 +176,11 @@ export function AgentAvatarEditor({
               </button>
             ) : null}
           </div>
+          {uploadFailed ? (
+            <p className="px-5 pb-4 text-xs text-app-danger" role="alert">
+              {t(agentInfoMessages.avatarUnusable)}
+            </p>
+          ) : null}
         </ModalDialog>
       ) : null}
       <div className="mt-4 flex w-full justify-center">
