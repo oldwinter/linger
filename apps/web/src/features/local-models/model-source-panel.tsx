@@ -41,13 +41,26 @@ import {
 
 const modes: readonly ModelSourceMode[] = ["local", "subscription", "byok"];
 
+function safeRuntimeLabel(runtime: string | null | undefined): string {
+  if (runtime && Object.hasOwn(modelSourceRuntimeLabels, runtime)) {
+    return modelSourceRuntimeLabels[
+      runtime as keyof typeof modelSourceRuntimeLabels
+    ];
+  }
+  return typeof runtime === "string" ? runtime : "";
+}
+
 /** What the page says the Computer's Agents run on now. */
 export function activeSourceLabel(status: ModelSourceStatus, t: Translate) {
-  const runtime = modelSourceRuntimeLabels[status.runtime];
+  const runtime = safeRuntimeLabel(status.runtime);
   if (status.mode === "byok")
-    return t(m.sourceByok, { model: status.byok.model_id ?? runtime });
+    return t(m.sourceByok, {
+      model: status.byok?.model_id || runtime || t(m.modeByok),
+    });
   if (status.mode === "subscription")
-    return t(m.sourceSubscription, { runtime });
+    return t(m.sourceSubscription, {
+      runtime: runtime || t(m.modeSubscription),
+    });
   return t(m.modeLocal);
 }
 
@@ -308,8 +321,12 @@ export function useModelSourceSwitch({
             leaveSubscription.mode,
             currentStatus.direct_pi,
           )}
-          runtimeLabel={modelSourceRuntimeLabels[currentStatus.runtime]}
-          targetLabel={t(modelSourceModeLabels[leaveSubscription.mode])}
+          runtimeLabel={safeRuntimeLabel(currentStatus.runtime)}
+          targetLabel={t(
+            Object.hasOwn(modelSourceModeLabels, leaveSubscription.mode)
+              ? modelSourceModeLabels[leaveSubscription.mode]
+              : m.modeLocal,
+          )}
         />
       ) : null}
       {busy ? (
@@ -347,9 +364,13 @@ function isPiScopedSwitch(
 function switchedNotice(view: ModelSourceView, t: Translate) {
   if (!view.status) return t(m.switched);
   const updated = view.updated_agent_count ?? 0;
-  const deferredAgents = view.deferred_agents ?? [];
+  const deferredAgents = Array.isArray(view.deferred_agents)
+    ? view.deferred_agents
+    : [];
   const deferred = view.deferred_agent_count ?? deferredAgents.length;
-  const skippedAgents = view.skipped_agents ?? [];
+  const skippedAgents = Array.isArray(view.skipped_agents)
+    ? view.skipped_agents
+    : [];
   const skipped = view.skipped_agent_count ?? skippedAgents.length;
   const ended = view.terminated_run_count ?? 0;
   const piScoped = isPiScopedSwitch(view.status.mode, view.status.direct_pi);
@@ -359,7 +380,7 @@ function switchedNotice(view: ModelSourceView, t: Translate) {
     !view.status.runtime_model.endsWith("-default")
       ? t(m.sourceSubscriptionDetail, {
           model: view.status.runtime_model,
-          runtime: modelSourceRuntimeLabels[view.status.runtime],
+          runtime: safeRuntimeLabel(view.status.runtime),
         })
       : activeSourceLabel(view.status, t);
   const parts = [

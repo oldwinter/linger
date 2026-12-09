@@ -16,11 +16,12 @@ import {
   tenantAgentsQueryKey,
 } from "@/features/rooms/room-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { tenantLocalModelsQueryKey } from "./local-models-queries";
-import { useModelSourceSwitch } from "./model-source-panel";
+import { activeSourceLabel, useModelSourceSwitch } from "./model-source-panel";
 import {
   type ModelSourceStatus,
   type ModelSourceSwitchRequest,
@@ -449,5 +450,30 @@ describe("useModelSourceSwitch hardening", () => {
     expect(
       screen.getByText(/1 busy Agent skipped \(Reviewer\)/u),
     ).toBeVisible();
+  });
+
+  it("handles null byok and unknown or prototype runtime keys safely in activeSourceLabel (#720)", () => {
+    const byokNullLabel = activeSourceLabel(
+      {
+        byok: null,
+        mode: "byok",
+        runtime: "claude",
+        runtime_model: "",
+      } as unknown as ModelSourceStatus,
+      translate,
+    );
+    expect(byokNullLabel).toContain("Claude Code");
+
+    const protoRuntimeLabel = activeSourceLabel(
+      {
+        byok: null,
+        mode: "subscription",
+        runtime: "toString",
+        runtime_model: "",
+      } as unknown as ModelSourceStatus,
+      translate,
+    );
+    expect(protoRuntimeLabel).toContain("toString");
+    expect(protoRuntimeLabel).not.toContain("function");
   });
 });

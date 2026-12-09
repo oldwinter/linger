@@ -152,6 +152,14 @@ function disclosureCopy(
         summary: t(m.disclosureAutoUpdateSummary),
         title: t(m.disclosureAutoUpdateTitle),
       };
+    default: {
+      const raw: unknown = id;
+      const fallback = typeof raw === "string" ? raw : "";
+      return {
+        summary: fallback,
+        title: fallback,
+      };
+    }
   }
 }
 
@@ -265,7 +273,7 @@ export function MagpieGatewayCard({
     !readOnly &&
     !computerOffline &&
     view?.supported !== false &&
-    status?.probe.ready &&
+    status?.probe?.ready &&
     status.model_count > 0,
   );
   const modelsQuery = useQuery({
@@ -287,18 +295,25 @@ export function MagpieGatewayCard({
   });
 
   const computerAgents = useMemo(() => {
-    const items = agentsQuery.data?.items ?? [];
+    const items = Array.isArray(agentsQuery.data?.items)
+      ? agentsQuery.data.items
+      : [];
     return items.filter(
       (agent) =>
-        agent.runtime.placement?.type === "local" &&
+        agent?.runtime?.placement?.type === "local" &&
         agent.runtime.placement.computer_id === computerId,
     );
   }, [agentsQuery.data?.items, computerId]);
 
   const takenOverRuntimeSet = useMemo(() => {
-    const runtimes = new Set<string>(status?.taken_over_runtimes ?? []);
-    for (const capability of status?.capabilities ?? []) {
-      if (capability.taken_over) {
+    const runtimes = new Set<string>(
+      Array.isArray(status?.taken_over_runtimes)
+        ? status.taken_over_runtimes
+        : [],
+    );
+    const caps = Array.isArray(status?.capabilities) ? status.capabilities : [];
+    for (const capability of caps) {
+      if (capability?.taken_over && capability.runtime) {
         runtimes.add(capability.runtime);
       }
     }
@@ -307,8 +322,9 @@ export function MagpieGatewayCard({
 
   const eligibleRuntimeSet = useMemo(() => {
     const runtimes = new Set<string>();
-    for (const capability of status?.capabilities ?? []) {
-      if (capability.takeover_eligible) {
+    const caps = Array.isArray(status?.capabilities) ? status.capabilities : [];
+    for (const capability of caps) {
+      if (capability?.takeover_eligible && capability.runtime) {
         runtimes.add(capability.runtime);
       }
     }
@@ -318,54 +334,65 @@ export function MagpieGatewayCard({
   const managedAttributionAgents = useMemo(
     () =>
       computerAgents.filter((agent) => {
-        const runtimeType = agent.runtime.placement?.runtime_type;
+        const runtimeType = agent?.runtime?.placement?.runtime_type;
         if (!runtimeType || !takenOverRuntimeSet.has(runtimeType)) {
           return false;
         }
         if (runtimeType === "pi") {
-          return isExternalGatewayPiModel(agent.runtime.model);
+          return isExternalGatewayPiModel(agent.runtime?.model);
         }
         return true;
       }),
     [computerAgents, takenOverRuntimeSet],
   );
 
-  const busyIds = useMemo(
-    () =>
-      new Set(
-        (availabilityQuery.data?.items ?? [])
-          .filter((item) => (item.availability.active_task_count ?? 0) > 0)
-          .map((item) => item.actor_id),
-      ),
-    [availabilityQuery.data?.items],
-  );
+  const busyIds = useMemo(() => {
+    const items = Array.isArray(availabilityQuery.data?.items)
+      ? availabilityQuery.data.items
+      : [];
+    return new Set(
+      items
+        .filter(
+          (item) =>
+            Boolean(item?.actor_id) &&
+            (item.availability?.active_task_count ?? 0) > 0,
+        )
+        .map((item) => item.actor_id),
+    );
+  }, [availabilityQuery.data?.items]);
 
   const takeoverBusyAgentNames = useMemo(
     () =>
       computerAgents
         .filter((agent) => {
-          if (!busyIds.has(agent.actor.id)) return false;
-          const runtimeType = agent.runtime.placement?.runtime_type;
+          const actorId = agent?.actor?.id;
+          if (!actorId || !busyIds.has(actorId)) return false;
+          const runtimeType = agent.runtime?.placement?.runtime_type;
           if (!runtimeType || !eligibleRuntimeSet.has(runtimeType)) {
             return false;
           }
           if (
             runtimeType === "pi" &&
-            isLocalLibraryPiModel(agent.runtime.model)
+            isLocalLibraryPiModel(agent.runtime?.model)
           ) {
             return false;
           }
           return true;
         })
-        .map((agent) => agent.actor.display_name),
+        .map((agent) => agent.actor?.display_name ?? agent.actor?.id ?? "")
+        .filter(Boolean),
     [busyIds, computerAgents, eligibleRuntimeSet],
   );
 
   const restoreBusyAgentNames = useMemo(
     () =>
       managedAttributionAgents
-        .filter((agent) => busyIds.has(agent.actor.id))
-        .map((agent) => agent.actor.display_name),
+        .filter((agent) => {
+          const actorId = agent?.actor?.id;
+          return Boolean(actorId && busyIds.has(actorId));
+        })
+        .map((agent) => agent.actor?.display_name ?? agent.actor?.id ?? "")
+        .filter(Boolean),
     [busyIds, managedAttributionAgents],
   );
 
@@ -413,7 +440,7 @@ export function MagpieGatewayCard({
         localGatewayQueryKey(tenantId, computerId),
         nextView,
       );
-      if (nextView.status?.probe.ready) {
+      if (nextView.status?.probe?.ready) {
         setWaitingHandshake(false);
         setHandshakeTimedOut(false);
         void queryClient.invalidateQueries({
@@ -569,7 +596,7 @@ export function MagpieGatewayCard({
           localGatewayQueryKey(tenantId, computerId),
           nextView,
         );
-        if (nextView.status?.probe.ready) {
+        if (nextView.status?.probe?.ready) {
           setWaitingHandshake(false);
           setHandshakeTimedOut(false);
           void queryClient.invalidateQueries({
@@ -638,7 +665,9 @@ export function MagpieGatewayCard({
     return null;
   }
 
-  const capabilities = status?.capabilities ?? [];
+  const capabilities = Array.isArray(status?.capabilities)
+    ? status.capabilities
+    : [];
   const directOnlyCapabilities = capabilities.filter(
     (item) => item.status === "direct_only",
   );
@@ -771,10 +800,10 @@ export function MagpieGatewayCard({
           ? t(m.computerOfflineTitle)
           : t(m.gatewayOfflineTitle);
       case "stopped":
-        if (status?.probe.code === "port_mismatch") {
+        if (status?.probe?.code === "port_mismatch") {
           return t(m.portMismatchTitle);
         }
-        if (status?.probe.code === "timeout") {
+        if (status?.probe?.code === "timeout") {
           return t(m.timeoutTitle);
         }
         return t(m.stoppedTitle);
@@ -803,10 +832,10 @@ export function MagpieGatewayCard({
           ? t(m.gatewayOfflineAirlockDescription)
           : t(m.gatewayOfflineDescription);
       case "stopped":
-        if (status?.probe.code === "port_mismatch") {
+        if (status?.probe?.code === "port_mismatch") {
           return t(m.portMismatchDescription);
         }
-        if (status?.probe.code === "timeout") {
+        if (status?.probe?.code === "timeout") {
           return t(m.timeoutDescription);
         }
         return t(m.stoppedDescription);
@@ -1260,19 +1289,20 @@ export function MagpieGatewayCard({
                   {t(m.attributionHint)}
                 </p>
                 <div className="mt-2 divide-y divide-border/45 overflow-hidden rounded-xl border border-border/55">
-                  {managedAttributionAgents.map((agent) => {
-                    const attributionId = formatMagpieAttributionId(
-                      agent.actor.id,
-                    );
-                    const copied = copiedAgentId === agent.actor.id;
+                  {managedAttributionAgents.map((agent, index) => {
+                    const actorId = agent.actor?.id ?? "";
+                    const displayName = agent.actor?.display_name || actorId;
+                    const attributionId = formatMagpieAttributionId(actorId);
+                    const copied =
+                      Boolean(actorId) && copiedAgentId === actorId;
                     return (
                       <div
                         className="flex items-center justify-between gap-2 px-3.5 py-2"
-                        key={agent.actor.id}
+                        key={actorId || `agent-${index}`}
                       >
                         <div className="min-w-0 flex-1">
                           <span className="block truncate font-medium text-foreground">
-                            {agent.actor.display_name}
+                            {displayName}
                           </span>
                           <code className="block truncate font-mono text-[11px] text-muted-foreground">
                             {attributionId}
@@ -1281,7 +1311,7 @@ export function MagpieGatewayCard({
                         <button
                           className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-muted/65 px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
                           onClick={() =>
-                            void copyAttribution(agent.actor.id, attributionId)
+                            void copyAttribution(actorId, attributionId)
                           }
                           type="button"
                         >
@@ -1437,16 +1467,16 @@ function MagpieInstallDialog({
   const fallbackSpec = useMemo(() => getDefaultMagpieInstallSpec(), []);
   const homebrewCommandText = useMemo(() => {
     const candidate =
-      desktopSpec?.homebrewCommand ?? status?.install.homebrew_command;
+      desktopSpec?.homebrewCommand ?? status?.install?.homebrew_command;
     return isAllowedMagpieHomebrewCommand(candidate)
       ? candidate.join(" ")
       : MAGPIE_HOMEBREW_COMMAND.join(" ");
-  }, [desktopSpec?.homebrewCommand, status?.install.homebrew_command]);
+  }, [desktopSpec?.homebrewCommand, status?.install?.homebrew_command]);
 
   const releasesUrl = useMemo(() => {
     const candidate =
       desktopSpec?.releasesUrl ??
-      status?.install.releases_url ??
+      status?.install?.releases_url ??
       fallbackSpec.releasesUrl;
     return isAllowedMagpieReleasesUrl(candidate)
       ? candidate
@@ -1454,7 +1484,7 @@ function MagpieInstallDialog({
   }, [
     desktopSpec?.releasesUrl,
     fallbackSpec.releasesUrl,
-    status?.install.releases_url,
+    status?.install?.releases_url,
   ]);
 
   const allAcknowledged = REQUIRED_MAGPIE_DISCLOSURE_IDS.every(

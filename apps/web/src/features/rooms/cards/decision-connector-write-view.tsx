@@ -61,7 +61,7 @@ export function EmailDecisionView({
           />
         </button>
       </h3>
-      {message.to?.length ? (
+      {Array.isArray(message.to) && message.to.length ? (
         <AutoHeight open={!open}>
           <p className="pt-1 text-sm text-app-muted [overflow-wrap:anywhere]">
             {t(cardsMessages.emailToLine, {
@@ -80,7 +80,9 @@ export function EmailDecisionView({
 }
 
 function displayEmailAddress(address: string) {
-  return address.trim().replace(/^<([^<>]+)>$/, "$1");
+  return typeof address === "string"
+    ? address.trim().replace(/^<([^<>]+)>$/, "$1")
+    : "";
 }
 
 /**
@@ -94,7 +96,8 @@ export function ConnectorWriteDecisionView({
 }: {
   view: ConnectorWriteView;
 }) {
-  const fields = view.fields?.length ? view.fields : undefined;
+  const fields =
+    Array.isArray(view.fields) && view.fields.length ? view.fields : undefined;
   return (
     <>
       {view.message ? <MessagePreview message={view.message} /> : null}
@@ -116,10 +119,10 @@ function MessagePreview({
 }) {
   const t = useT();
   const email = emailFrom !== undefined;
+  const bodyText = typeof message.body === "string" ? message.body : "";
   function recipients(addresses?: string[]) {
-    return (email ? addresses?.map(displayEmailAddress) : addresses)?.join(
-      ", ",
-    );
+    if (!Array.isArray(addresses)) return undefined;
+    return (email ? addresses.map(displayEmailAddress) : addresses).join(", ");
   }
   const rows: [Message<string>, string | undefined][] = [
     [
@@ -174,18 +177,14 @@ function MessagePreview({
           ))}
         </dl>
       ) : null}
-      {message.body.trim() ? (
-        <MessageBody
-          body={message.body}
-          expanded={email}
-          format={message.format}
-        />
+      {bodyText.trim() ? (
+        <MessageBody body={bodyText} expanded={email} format={message.format} />
       ) : (
         <p className="px-3 py-2.5 text-xs text-app-muted">
           {t(cardsMessages.noMessageText)}
         </p>
       )}
-      {message.attachments?.length ? (
+      {Array.isArray(message.attachments) && message.attachments.length ? (
         <ul
           aria-label={t(cardsMessages.attachments)}
           className="flex flex-wrap gap-1.5 px-3 py-2"
@@ -315,20 +314,23 @@ function htmlEmailDocument(html: string, expanded: boolean) {
 function ChangeFields({ fields }: { fields: ConnectorWriteField[] }) {
   return (
     <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 rounded-lg border border-app-border bg-app-surface px-3 py-2 text-xs leading-5">
-      {fields.map((field, index) => (
-        <Fragment key={`${index}:${field.label}`}>
-          <dt className="text-app-muted">{field.label}</dt>
-          <dd className="min-w-0 text-app-ink">
-            {field.value.includes("\n") ? (
-              <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-md bg-app-surface-soft px-2 py-1.5 font-mono [overflow-wrap:anywhere]">
-                {field.value}
-              </pre>
-            ) : (
-              <span className="[overflow-wrap:anywhere]">{field.value}</span>
-            )}
-          </dd>
-        </Fragment>
-      ))}
+      {fields.map((field, index) => {
+        const value = typeof field?.value === "string" ? field.value : "";
+        return (
+          <Fragment key={`${index}:${field?.label ?? ""}`}>
+            <dt className="text-app-muted">{field?.label ?? ""}</dt>
+            <dd className="min-w-0 text-app-ink">
+              {value.includes("\n") ? (
+                <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-md bg-app-surface-soft px-2 py-1.5 font-mono [overflow-wrap:anywhere]">
+                  {value}
+                </pre>
+              ) : (
+                <span className="[overflow-wrap:anywhere]">{value}</span>
+              )}
+            </dd>
+          </Fragment>
+        );
+      })}
     </dl>
   );
 }

@@ -68,6 +68,7 @@ export function LiveStudioPage() {
 
   const whip = useStudioWhip({
     onOpenNeedsYouAgent: (agent) => setSelectedActorId(agent.actor_id),
+    suspendEscape: Boolean(selectedAgent),
     tenantId,
   });
 

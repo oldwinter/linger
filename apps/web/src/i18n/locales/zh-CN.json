@@ -2627,6 +2627,14 @@
     "apiKeyPlaceholder": "粘贴 API 密钥",
     "appIcon": "{name} 图标",
     "applicationConnections": "应用连接",
+    "applyPolicyAlwaysAllowConfirmDescription": {
+      "other": "这会将 {account} 下全部 {count} 个已授权 Agent 设为“始终允许写入”，允许它们在不经询问的情况下执行常规工作区写入。"
+    },
+    "applyPolicyConfirmAction": "确认应用",
+    "applyPolicyConfirmDescription": {
+      "other": "这会将 {account} 下全部 {count} 个已授权 Agent 的写入策略覆盖为“{policy}”。"
+    },
+    "applyPolicyConfirmTitle": "应用到全部已授权 Agent？",
     "applyPolicyToAllAgents": "应用到全部已授权 Agent",
     "applyingPolicyToAllAgents": "应用中…",
     "authorizationComplete": "授权完成",
@@ -2802,7 +2810,8 @@
     "writePolicyAlwaysAsk": "始终询问",
     "writePolicyAuto": "自动",
     "writePolicyFor": "{account} 的写入策略",
-    "writePolicyForAgent": "{agent} 的写入策略"
+    "writePolicyForAgent": "{agent} 的写入策略",
+    "writePolicyUnknown": "未知策略（{policy}）"
   },
   "createAgent": {
     "accountUnconfirmed": "无法确认你的账号，请重试。",
@@ -4312,7 +4321,7 @@
     "unavailableTitle": "微缩工作室动态暂未就绪",
     "whipBadgeRecovered": "已发恢复催工",
     "whipBadgeSending": "催工中…",
-    "whipBadgeSteered": "已发 Steer",
+    "whipBadgeSteered": "已插队引导",
     "whipBadgeVisualOnly": "特效加速",
     "whipBadgeWoken": "已唤醒干活",
     "whipBubbleBoosted": "收到！立刻加紧推进 ⚡",

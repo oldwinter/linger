@@ -1177,4 +1177,249 @@ describe("Side Chat UI", () => {
       }
     });
   });
+
+  it("does not yank the user away when they navigate to another Room while a single or batch close is in flight (#723)", async () => {
+    const sc1 = makeSideChat({ id: "room_sc_1", title: "Branch One" });
+    const sc2 = makeSideChat({ id: "room_sc_2", title: "Branch Two" });
+
+    let resolvePatch!: (value: TeamHubSideChatSummary) => void;
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/rooms/{roomId}/side-chats", () => ({
+        items: [sc1, sc2],
+      }))
+      .on(
+        "PATCH",
+        "/v0/rooms/{roomId}/side-chats/{sideChatId}",
+        () =>
+          new Promise<TeamHubSideChatSummary>((resolve) => {
+            resolvePatch = resolve;
+          }),
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <>
+              <SideChatStrip
+                canCreate
+                creating={false}
+                currentRoom={makeRoom({
+                  id: "room_sc_1",
+                  name: "Branch One",
+                  side_chat_of_room_id: directRoomId,
+                })}
+                directRoomId={directRoomId}
+                mainChatLabel="Linger"
+                onCreateSideChat={vi.fn()}
+                runningRoomIds={[]}
+                tenantId={tenantId}
+              />
+              <LocationProbe />
+            </>
+          ),
+          path: "/t/:tenantId/rooms/room_sc_1/chat",
+        },
+        {
+          element: <LocationProbe />,
+          path: "/t/:tenantId/rooms/room_all/chat",
+        },
+        {
+          element: <LocationProbe />,
+          path: "/t/:tenantId/rooms/:roomId/chat",
+        },
+      ],
+      { initialEntries: [`/t/${tenantId}/rooms/room_sc_1/chat`] },
+    );
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      const closeBtn = await screen.findByTestId(
+        "side-chat-tab-close-room_sc_1",
+      );
+      fireEvent.click(closeBtn);
+
+      // Navigate away to another Room while PATCH is still in flight
+      await act(async () => {
+        await router.navigate(`/t/${tenantId}/rooms/room_all/chat`);
+      });
+      expect(screen.getByTestId("current-path").textContent).toBe(
+        `/t/${tenantId}/rooms/room_all/chat`,
+      );
+
+      // Late PATCH response resolves -> must NOT yank user back to room_sc_2
+      await act(async () => {
+        resolvePatch({ ...sc1, archived_at: "2026-12-09T09:00:00Z" });
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(router.state.location.pathname).toBe(
+          `/t/${tenantId}/rooms/room_all/chat`,
+        );
+      });
+    } finally {
+      router.dispose();
+    }
+  });
+
+  it("does not yank the user away when they switch tabs while batch archive is in flight, exposes accessible close hit targets, and guards rename double-submit and Escape propagation (#723)", async () => {
+    const sc1 = makeSideChat({ id: "room_sc_1", title: "Branch One" });
+    const sc2 = makeSideChat({ id: "room_sc_2", title: "Branch Two" });
+
+    const patchResolvers: Array<(value: TeamHubSideChatSummary) => void> = [];
+    let renamePatchCount = 0;
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/rooms/{roomId}/side-chats", () => ({
+        items: [sc1, sc2],
+      }))
+      .on(
+        "PATCH",
+        "/v0/rooms/{roomId}/side-chats/{sideChatId}",
+        ({ params, body }) => {
+          const payload = body as { archived?: boolean; title?: string };
+          if (payload.title !== undefined) {
+            renamePatchCount += 1;
+            return new Promise<TeamHubSideChatSummary>((resolve) => {
+              patchResolvers.push(resolve);
+            });
+          }
+          return new Promise<TeamHubSideChatSummary>((resolve) => {
+            patchResolvers.push(resolve);
+          }).then((val) => ({
+            ...val,
+            id: params.sideChatId!,
+          }));
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const parentKeyDown = vi.fn();
+    window.addEventListener("keydown", parentKeyDown);
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <div>
+              <SideChatStrip
+                canCreate
+                creating={false}
+                currentRoom={makeRoom({
+                  id: "room_sc_1",
+                  name: "Branch One",
+                  side_chat_of_room_id: directRoomId,
+                })}
+                directRoomId={directRoomId}
+                mainChatLabel="Linger"
+                onCreateSideChat={vi.fn()}
+                runningRoomIds={[]}
+                tenantId={tenantId}
+              />
+              <LocationProbe />
+            </div>
+          ),
+          path: "/t/:tenantId/rooms/:roomId/chat",
+        },
+      ],
+      { initialEntries: [`/t/${tenantId}/rooms/room_sc_1/chat`] },
+    );
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      // Inactive tab close button has touch-friendly 36px / desktop 28px sizing and mobile/coarse visibility
+      const inactiveCloseBtn = await screen.findByTestId(
+        "side-chat-tab-close-room_sc_2",
+      );
+      expect(inactiveCloseBtn).toHaveClass(
+        "size-9",
+        "sm:size-7",
+        "pointer-coarse:size-9",
+        "opacity-80",
+        "pointer-coarse:opacity-80",
+      );
+
+      // Inline rename Escape stops propagation and calls preventDefault
+      fireEvent.click(screen.getByTestId("side-chat-rename-button"));
+      const renameInput = screen.getByTestId("side-chat-rename-input");
+      const escEvent = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "Escape",
+      });
+      act(() => {
+        renameInput.dispatchEvent(escEvent);
+      });
+      expect(escEvent.defaultPrevented).toBe(true);
+      expect(parentKeyDown).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("side-chat-rename-input")).toBeNull();
+
+      // Rapid double submit during rename sends only ONE PATCH
+      fireEvent.click(screen.getByTestId("side-chat-rename-button"));
+      const inputAgain = screen.getByTestId("side-chat-rename-input");
+      fireEvent.change(inputAgain, { target: { value: "Renamed Once" } });
+      const form = inputAgain.closest("form")!;
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+      await waitFor(() => {
+        expect(renamePatchCount).toBe(1);
+      });
+      // Another submit while PATCH is still pending must still be ignored
+      fireEvent.submit(form);
+      expect(renamePatchCount).toBe(1);
+
+      // Finish rename mutation so mutating clears
+      await act(async () => {
+        patchResolvers.shift()?.({ ...sc1, title: "Renamed Once" });
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId("side-chat-rename-input")).toBeNull();
+      });
+
+      // Batch archive ("Close all") from main tab context menu, then switch route to room_other before responses resolve
+      fireEvent.contextMenu(screen.getByTestId("side-chat-tab-main"));
+      fireEvent.click(await screen.findByTestId("side-chat-context-close-all"));
+
+      await act(async () => {
+        await router.navigate(`/t/${tenantId}/rooms/room_other/chat`);
+      });
+
+      await act(async () => {
+        while (patchResolvers.length > 0) {
+          patchResolvers.shift()?.({
+            ...sc1,
+            archived_at: "2026-12-09T09:05:00Z",
+          });
+        }
+        await Promise.resolve();
+      });
+
+      expect(router.state.location.pathname).toBe(
+        `/t/${tenantId}/rooms/room_other/chat`,
+      );
+    } finally {
+      window.removeEventListener("keydown", parentKeyDown);
+      router.dispose();
+    }
+  });
 });

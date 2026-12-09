@@ -89,18 +89,23 @@ export function resolveWhipTargetRoom(
     return { kind: "blocked_quota" };
   }
 
-  const activeRooms = rooms.filter((room) => !room.archived_at);
+  const activeRooms = rooms.filter((room) => room && !room.archived_at);
   const directRoom = activeRooms.find(
     (room) => room.kind === "direct" && room.direct_peer?.id === agent.actor_id,
   );
-  const activeContextRoom = agent.room_id
-    ? activeRooms.find((room) => room.id === agent.room_id)
+  const contextRoomEntry = agent.room_id
+    ? rooms.find((room) => room && room.id === agent.room_id)
     : undefined;
+  const contextRoomIsArchived = Boolean(contextRoomEntry?.archived_at);
+  const activeContextRoom =
+    contextRoomEntry && !contextRoomEntry.archived_at
+      ? contextRoomEntry
+      : undefined;
 
   if (agent.state === "working" || agent.state === "look_around") {
     const target = activeContextRoom ?? directRoom;
     if (!target) {
-      if (agent.room_id) {
+      if (agent.room_id && !contextRoomIsArchived) {
         return {
           deliveryMode: agent.state === "working" ? "steer" : undefined,
           intent: "steer",
@@ -130,7 +135,7 @@ export function resolveWhipTargetRoom(
       roomId: wakeRoom.id,
     };
   }
-  if (agent.state === "error" && agent.room_id) {
+  if (agent.state === "error" && agent.room_id && !contextRoomIsArchived) {
     return {
       intent: "recover",
       isDirect: false,
@@ -201,9 +206,11 @@ function pickComboBubble(
  */
 export function useStudioWhip({
   onOpenNeedsYouAgent,
+  suspendEscape = false,
   tenantId,
 }: {
   readonly onOpenNeedsYouAgent?: (agent: LiveStudioAgentEntry) => void;
+  readonly suspendEscape?: boolean;
   readonly tenantId: string;
 }): StudioWhipController {
   const t = useT();
@@ -254,17 +261,25 @@ export function useStudioWhip({
     return () => window.clearInterval(id);
   }, [hasActiveTimers]);
 
-  // Escape cleanly puts the whip down.
+  // Escape cleanly puts the whip down unless an open drawer/dialog handled it.
   useEffect(() => {
     if (!whipMode) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setWhipMode(false);
+      if (event.key !== "Escape") return;
+      if (
+        event.defaultPrevented ||
+        suspendEscape ||
+        document.querySelector(
+          '[data-testid="live-studio-approval-drawer"], [role="dialog"], dialog[open]',
+        )
+      ) {
+        return;
       }
+      setWhipMode(false);
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [whipMode]);
+  }, [suspendEscape, whipMode]);
 
   // Clean up all timers on unmount.
   useEffect(() => {
@@ -295,6 +310,29 @@ export function useStudioWhip({
     });
   }, []);
 
+  const scheduleBubbleCleanup = useCallback(
+    (actorId: string, crackSeq: number) => {
+      const prevBubble = bubbleTimersRef.current.get(actorId);
+      if (prevBubble !== undefined) window.clearTimeout(prevBubble);
+      bubbleTimersRef.current.set(
+        actorId,
+        window.setTimeout(() => {
+          bubbleTimersRef.current.delete(actorId);
+          if (!mountedRef.current) return;
+          setEffectsByActor((prev) => {
+            const cur = prev[actorId];
+            if (!cur || cur.crackSeq !== crackSeq) return prev;
+            return {
+              ...prev,
+              [actorId]: { ...cur, bubbleText: null },
+            };
+          });
+        }, WHIP_BUBBLE_DURATION_MS),
+      );
+    },
+    [],
+  );
+
   const scheduleCleanup = useCallback(
     (
       actorId: string,
@@ -320,23 +358,7 @@ export function useStudioWhip({
         }, WHIP_IMPACT_DURATION_MS),
       );
 
-      const prevBubble = bubbleTimersRef.current.get(actorId);
-      if (prevBubble !== undefined) window.clearTimeout(prevBubble);
-      bubbleTimersRef.current.set(
-        actorId,
-        window.setTimeout(() => {
-          bubbleTimersRef.current.delete(actorId);
-          if (!mountedRef.current) return;
-          setEffectsByActor((prev) => {
-            const cur = prev[actorId];
-            if (!cur || cur.crackSeq !== crackSeq) return prev;
-            return {
-              ...prev,
-              [actorId]: { ...cur, bubbleText: null },
-            };
-          });
-        }, WHIP_BUBBLE_DURATION_MS),
-      );
+      scheduleBubbleCleanup(actorId, crackSeq);
 
       if (hasOverdrive) {
         const prevOverdrive = overdriveTimersRef.current.get(actorId);
@@ -359,7 +381,7 @@ export function useStudioWhip({
         );
       }
     },
-    [],
+    [scheduleBubbleCleanup],
   );
 
   const whipAgent = useCallback(
@@ -542,6 +564,8 @@ export function useStudioWhip({
             lastSentAtRef.current.delete(actorId);
           }
           if (!mountedRef.current) return;
+          const activeCrackSeq =
+            crackMetaRef.current.get(actorId)?.crackSeq ?? nextCrackSeq;
           setEffectsByActor((prev) => {
             const cur = prev[actorId];
             if (!cur) return prev;
@@ -557,7 +581,7 @@ export function useStudioWhip({
               },
             };
           });
-          scheduleCleanup(actorId, nextCrackSeq, true, nextOverdriveUntil);
+          scheduleBubbleCleanup(actorId, activeCrackSeq);
           return;
         }
 
@@ -606,6 +630,8 @@ export function useStudioWhip({
           lastSentAtRef.current.delete(actorId);
         }
         if (!mountedRef.current) return;
+        const activeCrackSeq =
+          crackMetaRef.current.get(actorId)?.crackSeq ?? nextCrackSeq;
         setEffectsByActor((prev) => {
           const cur = prev[actorId];
           if (!cur) return prev;
@@ -621,13 +647,14 @@ export function useStudioWhip({
             },
           };
         });
-        scheduleCleanup(actorId, nextCrackSeq, true, nextOverdriveUntil);
+        scheduleBubbleCleanup(actorId, activeCrackSeq);
       });
     },
     [
       onOpenNeedsYouAgent,
       queryClient,
       runtime,
+      scheduleBubbleCleanup,
       scheduleCleanup,
       soundEnabled,
       t,

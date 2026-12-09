@@ -1346,4 +1346,67 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
       within(bDrawer).queryByText("Create Launch War Room"),
     ).not.toBeInTheDocument();
   });
+
+  it("renders StudioApprovalDrawer safely when inbox decisions have null requester or null card (#721)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () => ({
+        agents: [
+          {
+            activity_label: "Awaiting confirmation",
+            actor_id: "actor-null-req",
+            compacting: false,
+            display_name: "NullRequesterAgent",
+            error_streak: 0,
+            role: "Builder",
+            room_id: "room-shared",
+            state: "needs_you",
+          },
+        ],
+        generated_at: "2026-12-09T07:00:00Z",
+        handoff_edges: [],
+        studio_lighting: "day",
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", () =>
+        makeOvernightTimelapse(true),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        decisions: [
+          {
+            card: null,
+            decision_id: "dec-broken",
+            message_id: "msg-broken",
+            room_id: "room-other",
+            room_name: "Broken Room",
+          },
+          {
+            card: {
+              id: "dec-null-req",
+              kind: "room_creation",
+              requester: null,
+              room_creation: {
+                brief: "Null requester fallback check",
+                name: "Fallback Room",
+              },
+              status: "pending",
+              title: "Pending card with null requester",
+              version: 1,
+            },
+            decision_id: "dec-null-req",
+            message_id: "msg-null-req",
+            room_id: "room-shared",
+            room_name: "Shared Room",
+          },
+        ],
+        waiting_work_items: [{ work_item: null }],
+      }));
+
+    renderStudio(runtime);
+
+    fireEvent.click(await screen.findByTestId("studio-desk-actor-null-req"));
+    const drawer = await screen.findByTestId("live-studio-approval-drawer");
+    expect(
+      await within(drawer).findByText("Pending card with null requester"),
+    ).toBeVisible();
+  });
 });
