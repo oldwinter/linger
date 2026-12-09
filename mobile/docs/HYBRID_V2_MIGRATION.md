@@ -63,11 +63,11 @@ Legend: core action ✓ means it already exists in `corebridge`; **new** means i
 
 | Feature                                                        | Legacy source             | Core action                                                                                            | Status  |
 | -------------------------------------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------ | ------- |
-| Agent detail, editor, create, delete, templates                | `screens/live/agents.go`  | **new** (`*TenantAgent`)                                                                               | Pending |
-| Agent Skill bindings                                           | `screens/live/agents.go`  | **new** (`*AgentSkillBinding`)                                                                         | Pending |
-| Local Computers: health, permissions, browser link, skill scan | `screens/live/compute.go` | `live` scope `computers` ✓; mutations **new**                                                          | Pending |
-| Local Models: download, load, unload, remove, recheck          | `screens/live/compute.go` | `live` scope `local_models` ✓; **new** wrapping `ActOnLocalModelWithOptions`, `RecheckLocalModels`     | Pending |
-| Model Source / BYOK switch, test, model browser                | `screens/live/compute.go` | **new** (`SwitchModelSource`, `TestLocalComputerModelSourceTyped`, `ListLocalComputerByokModelsTyped`) | Pending |
+| Agent detail, editor, create, delete, templates                | `screens/live/agents.go`  | `ops.agents.{list,create,update,delete}` ✓                                                                         | Ported  |
+| Agent Skill bindings                                           | `screens/live/agents.go`  | `ops.agents.skills.{list,set}` ✓                                                                                   | Ported  |
+| Local Computers: health, permissions, browser link, skill scan | `screens/live/compute.go` | `live` scope `computers` ✓; `ops.compute.refresh`, `ops.computer.{permissions,grants,browser,skills,remove}` ✓     | Ported  |
+| Local Models: download, load, unload, remove, recheck          | `screens/live/compute.go` | `live` scope `local_models` ✓; `ops.models.{act,recheck}` ✓ (`ActOnLocalModelWithOptions`, `RecheckLocalModels`)   | Ported  |
+| Model Source / BYOK switch, test, model browser                | `screens/live/compute.go` | `ops.modelSource.{switch,test,byokModels}` ✓ (`SwitchModelSource`, `TestLocalComputerModelSourceTyped`, `ListLocalComputerByokModelsTyped`) | Ported  |
 | Terminals list, detail, launch (herdr)                         | `screens/terminals/*`     | **new** (wrap `internal/herdr`)                                                                        | Pending |
 | Workspace files and Git view                                   | `screens/workspace/*`     | **new** (`ListCompanionWorkspaces`, `GetCompanionWorkspaceTree/File/Git`)                              | Pending |
 
