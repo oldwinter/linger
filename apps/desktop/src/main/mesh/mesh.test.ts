@@ -799,17 +799,23 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
     ]);
 
     // Gateway accepts Host header matching the LAN IP when allowLan is true.
+    // Disable http.globalAgent keep-alive pooling so the follow-up request
+    // after restarting the gateway on the same port never reuses a closed socket.
     const lanHostStatus = await new Promise<number>((resolve, reject) => {
       const req = http.request(
         {
+          agent: false,
           hostname: "127.0.0.1",
           port: enabled.hubListenPort,
           path: "/__mesh/health",
-          headers: { host: `192.168.1.10:${enabled.hubListenPort}` },
+          headers: {
+            connection: "close",
+            host: `192.168.1.10:${enabled.hubListenPort}`,
+          },
         },
         (res) => {
           res.resume();
-          resolve(res.statusCode ?? 0);
+          res.once("end", () => resolve(res.statusCode ?? 0));
         },
       );
       req.on("error", reject);
@@ -848,14 +854,18 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
     const rejectedHostStatus = await new Promise<number>((resolve, reject) => {
       const req = http.request(
         {
+          agent: false,
           hostname: "127.0.0.1",
           port: tailscaleOnly.hubListenPort,
           path: "/__mesh/health",
-          headers: { host: `192.168.1.10:${tailscaleOnly.hubListenPort}` },
+          headers: {
+            connection: "close",
+            host: `192.168.1.10:${tailscaleOnly.hubListenPort}`,
+          },
         },
         (res) => {
           res.resume();
-          resolve(res.statusCode ?? 0);
+          res.once("end", () => resolve(res.statusCode ?? 0));
         },
       );
       req.on("error", reject);
