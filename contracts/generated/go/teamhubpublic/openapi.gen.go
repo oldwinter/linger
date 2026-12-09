@@ -7688,6 +7688,24 @@ func (e SideChatEphemeralFilter) Valid() bool {
 	}
 }
 
+// Defines values for SideChatKind.
+const (
+	Btw      SideChatKind = "btw"
+	Standard SideChatKind = "standard"
+)
+
+// Valid indicates whether the value is a known member of the SideChatKind enum.
+func (e SideChatKind) Valid() bool {
+	switch e {
+	case Btw:
+		return true
+	case Standard:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SideChatRunState.
 const (
 	SideChatRunStateIdle    SideChatRunState = "idle"
@@ -18337,7 +18355,13 @@ type Room struct {
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id   Id       `json:"id"`
 	Kind RoomKind `json:"kind"`
-	Name string   `json:"name"`
+
+	// MemoryExcluded True when messages in this Room are excluded from memory and profile pipelines.
+	MemoryExcluded *bool `json:"memory_excluded,omitempty"`
+
+	// MuteNotifications True when this Room suppresses push notifications, inbox badges, and unread counts.
+	MuteNotifications *bool  `json:"mute_notifications,omitempty"`
+	Name              string `json:"name"`
 
 	// ParentRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ParentRoomId *Id `json:"parent_room_id,omitempty"`
@@ -18347,6 +18371,9 @@ type Room struct {
 
 	// RootMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RootMessageId *Id `json:"root_message_id,omitempty"`
+
+	// SideChatKind Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+	SideChatKind *SideChatKind `json:"side_chat_kind,omitempty"`
 
 	// SideChatOfRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	SideChatOfRoomId *Id `json:"side_chat_of_room_id,omitempty"`
@@ -19359,8 +19386,14 @@ type SideChatCreateRequest struct {
 	ForkedFromMessageId *Id `json:"forked_from_message_id,omitempty"`
 
 	// InitialPrompt Optional opening Human message posted immediately into the new Side Chat to wake its Agent.
-	InitialPrompt           *string               `json:"initial_prompt,omitempty"`
+	InitialPrompt *string `json:"initial_prompt,omitempty"`
+
+	// Kind Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+	Kind                    *SideChatKind         `json:"kind,omitempty"`
 	ReasoningEffortOverride *AgentReasoningEffort `json:"reasoning_effort_override,omitempty"`
+
+	// TargetAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentActorId *Id `json:"target_agent_actor_id,omitempty"`
 
 	// Title Optional custom title. When omitted, a title is derived or auto-filled from the first prompt.
 	Title *string `json:"title,omitempty"`
@@ -19369,6 +19402,9 @@ type SideChatCreateRequest struct {
 // SideChatEphemeralFilter Controls whether unpromoted Quick Ask ephemeral Side Chats are excluded (default), returned exclusively, or included alongside regular Side Chats.
 type SideChatEphemeralFilter string
 
+// SideChatKind Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+type SideChatKind string
+
 // SideChatList defines model for SideChatList.
 type SideChatList struct {
 	Items []SideChatSummary `json:"items"`
@@ -19376,8 +19412,11 @@ type SideChatList struct {
 
 // SideChatRecapRequest defines model for SideChatRecapRequest.
 type SideChatRecapRequest struct {
-	// Archive When true, archives the Side Chat in the same operation after posting the recap to the main Direct Room.
+	// Archive When true, archives the Side Chat in the same operation after posting the recap to the parent Room.
 	Archive *bool `json:"archive,omitempty"`
+
+	// Steer When true, submits the reviewed recap as a Human mid-flight steer message into the parent Room subject to steer security boundaries.
+	Steer *bool `json:"steer,omitempty"`
 
 	// Summary Optional edited summary text. When omitted, TeamHub extracts a concise recap from recent Side Chat messages.
 	Summary *string `json:"summary,omitempty"`
@@ -19385,16 +19424,24 @@ type SideChatRecapRequest struct {
 
 // SideChatRecapResult defines model for SideChatRecapResult.
 type SideChatRecapResult struct {
-	Message Message `json:"message"`
+	// DowngradedToQueue True when steer was requested but safely downgraded to queue mode because no steerable run was active or steer boundaries prohibited interruption.
+	DowngradedToQueue *bool `json:"downgraded_to_queue,omitempty"`
 
-	// SideChat Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat owns an independent Meta Execution Context so it runs concurrently with the main Direct Room.
+	// LocalRunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	LocalRunId *Id     `json:"local_run_id,omitempty"`
+	Message    Message `json:"message"`
+
+	// SideChat Summary of a parallel Side Chat or stealth /btw Side Cabin attached to a Room. Each owns an independent Meta Execution Context so it runs concurrently with the parent Room.
 	SideChat SideChatSummary `json:"side_chat"`
+
+	// Steered True when steer was requested and bound to an active running Run in the parent Room.
+	Steered *bool `json:"steered,omitempty"`
 }
 
 // SideChatRunState Current Meta Agent execution state for this Side Chat.
 type SideChatRunState string
 
-// SideChatSummary Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat owns an independent Meta Execution Context so it runs concurrently with the main Direct Room.
+// SideChatSummary Summary of a parallel Side Chat or stealth /btw Side Cabin attached to a Room. Each owns an independent Meta Execution Context so it runs concurrently with the parent Room.
 type SideChatSummary struct {
 	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	ArchivedAt *Timestamp `json:"archived_at,omitempty"`
@@ -19409,12 +19456,21 @@ type SideChatSummary struct {
 	ForkedFromMessageId *Id `json:"forked_from_message_id,omitempty"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	Id                      Id                    `json:"id"`
-	LatestMessage           *LatestMessageSummary `json:"latest_message,omitempty"`
+	Id            Id                    `json:"id"`
+	LatestMessage *LatestMessageSummary `json:"latest_message,omitempty"`
+
+	// MemoryExcluded True when messages in this Side Chat are excluded from memory and profile pipelines.
+	MemoryExcluded *bool `json:"memory_excluded,omitempty"`
+
+	// MuteNotifications True when this Side Chat never emits push notifications, inbox items, or unread badges.
+	MuteNotifications       *bool                 `json:"mute_notifications,omitempty"`
 	ReasoningEffortOverride *AgentReasoningEffort `json:"reasoning_effort_override,omitempty"`
 
 	// RunState Current Meta Agent execution state for this Side Chat.
 	RunState SideChatRunState `json:"run_state"`
+
+	// SideChatKind Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+	SideChatKind *SideChatKind `json:"side_chat_kind,omitempty"`
 
 	// SideChatOfRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	SideChatOfRoomId Id `json:"side_chat_of_room_id"`
@@ -22576,6 +22632,7 @@ type ListRoomRuntimePresentationRunsParams struct {
 type ListRoomSideChatsParams struct {
 	IncludeArchived *bool                    `form:"include_archived,omitempty" json:"include_archived,omitempty"`
 	Ephemeral       *SideChatEphemeralFilter `form:"ephemeral,omitempty" json:"ephemeral,omitempty"`
+	Kind            *SideChatKind            `form:"kind,omitempty" json:"kind,omitempty"`
 }
 
 // ListRoomWorkItemsParams defines parameters for ListRoomWorkItems.

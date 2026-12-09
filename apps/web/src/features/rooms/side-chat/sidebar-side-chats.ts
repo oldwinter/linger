@@ -57,7 +57,7 @@ export function indexActiveSideChats(
   const parentBySideChatId = new Map<string, string>();
 
   for (const item of items) {
-    if (item.archived_at) continue;
+    if (item.archived_at || item.side_chat_kind === "btw") continue;
     parentBySideChatId.set(item.id, item.side_chat_of_room_id);
     const list = grouped.get(item.side_chat_of_room_id);
     if (list) {

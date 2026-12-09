@@ -44,7 +44,7 @@ collection:
   get:
     tags: [Rooms]
     operationId: listRoomSideChats
-    summary: List parallel Side Chats of a Direct Room.
+    summary: List parallel Side Chats or caller-owned /btw Side Cabins of a Room.
     parameters:
       - name: include_archived
         in: query
@@ -57,9 +57,14 @@ collection:
         required: false
         schema:
           $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatEphemeralFilter"
+      - name: kind
+        in: query
+        required: false
+        schema:
+          $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatKind"
     responses:
       "200":
-        description: Side Chats attached to the Direct Room.
+        description: Side Chats attached to the Room and visible to the caller.
         content:
           application/json:
             schema:
@@ -75,7 +80,7 @@ collection:
   post:
     tags: [Rooms]
     operationId: createRoomSideChat
-    summary: Create a parallel Side Chat for a Direct Room without approval.
+    summary: Create a parallel Side Chat or stealth /btw Side Cabin without approval.
     requestBody:
       required: false
       content:
@@ -134,6 +139,19 @@ item:
         $ref: "../components/common.yaml#/components/responses/NotFound"
       "409":
         $ref: "../components/common.yaml#/components/responses/Conflict"
+  delete:
+    tags: [Rooms]
+    operationId: deleteRoomSideChat
+    summary: Delete a caller-owned /btw Side Cabin cleanly.
+    responses:
+      "204":
+        description: Side Cabin deleted.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
 recap:
   parameters:
     - name: roomId
@@ -149,7 +167,7 @@ recap:
   post:
     tags: [Rooms]
     operationId: recapRoomSideChat
-    summary: Post a concise Side Chat recap card back to the parent Direct Room.
+    summary: Post a reviewed Side Chat recap or mid-flight steer back to the parent Room.
     requestBody:
       required: false
       content:
@@ -158,7 +176,7 @@ recap:
             $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatRecapRequest"
     responses:
       "201":
-        description: Recap posted to the parent Direct Room.
+        description: Recap posted to the parent Room.
         content:
           application/json:
             schema:

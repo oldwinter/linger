@@ -156,6 +156,7 @@ JOIN active_room_members membership
  AND membership.actor_id=caller.id
 LEFT JOIN room_events event ON event.room_id=r.id
 WHERE r.id=$1 AND room_actor_participating(r.id,caller.id)
+  AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
 GROUP BY r.id
 `
 
@@ -184,6 +185,7 @@ WHERE r.id = ANY($1::text[])
       ON membership.actor_id=caller.id
      AND membership.room_id=collaboration_membership_room_id(r.id)
     WHERE caller.tenant_id=r.tenant_id AND caller.account_id=$2::text AND caller.kind='human'
+      AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
       AND room_actor_participating(r.id,caller.id)
   )
 ORDER BY r.id
@@ -246,6 +248,7 @@ WHERE e.room_id=$1
       ON membership.actor_id=caller.id
      AND membership.room_id=collaboration_membership_room_id(r.id)
     WHERE caller.tenant_id=r.tenant_id AND caller.account_id=$2 AND caller.kind='human'
+      AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
       AND room_actor_participating(r.id,caller.id)
   )
   AND e.room_seq > $3 AND e.room_seq <= $4
@@ -304,6 +307,55 @@ func (q *Queries) ListRoomEventsForAccount(ctx context.Context, arg ListRoomEven
 			&i.OccurredAt,
 			&i.ActorKind,
 			&i.ActorDisplayName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRoomRealtimeVisibilities = `-- name: ListRoomRealtimeVisibilities :many
+SELECT r.id,
+       r.tenant_id,
+       (r.side_chat_kind = 'btw')::boolean AS is_btw,
+       CASE
+         WHEN r.side_chat_kind = 'btw' THEN coalesce(owner_actor.account_id, '')
+         ELSE ''
+       END::text AS btw_owner_account_id
+FROM rooms r
+LEFT JOIN actors owner_actor
+  ON owner_actor.id = r.owner_human_actor_id
+ AND owner_actor.tenant_id = r.tenant_id
+WHERE r.id = ANY($1::text[])
+`
+
+type ListRoomRealtimeVisibilitiesRow struct {
+	ID                string `json:"id"`
+	TenantID          string `json:"tenant_id"`
+	IsBtw             bool   `json:"is_btw"`
+	BtwOwnerAccountID string `json:"btw_owner_account_id"`
+}
+
+// Resolves each Room's Tenant and whether realtime invalidation hints must stay
+// private to a single /btw cabin owner Account.
+func (q *Queries) ListRoomRealtimeVisibilities(ctx context.Context, roomIds []string) ([]ListRoomRealtimeVisibilitiesRow, error) {
+	rows, err := q.db.Query(ctx, listRoomRealtimeVisibilities, roomIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRoomRealtimeVisibilitiesRow{}
+	for rows.Next() {
+		var i ListRoomRealtimeVisibilitiesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.IsBtw,
+			&i.BtwOwnerAccountID,
 		); err != nil {
 			return nil, err
 		}

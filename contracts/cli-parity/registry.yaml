@@ -1478,6 +1478,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: DELETE
+    path: /v0/rooms/{roomId}/side-chats/{sideChatId}
+    operation_id: deleteRoomSideChat
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
   - method: POST
     path: /v0/rooms/{roomId}/side-chats/{sideChatId}/recap
     operation_id: recapRoomSideChat

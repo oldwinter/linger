@@ -209,6 +209,16 @@ export function LiveRunDetailsPanel({
             if (steerSentFor) setSteerSentFor(null);
             if (steerError) setSteerError(null);
           }}
+          onKeyDown={(event) => {
+            if (
+              event.key === "Enter" &&
+              (event.nativeEvent.isComposing ||
+                event.keyCode === 229 ||
+                event.nativeEvent.keyCode === 229)
+            ) {
+              event.preventDefault();
+            }
+          }}
           placeholder={t(m.steerPlaceholder, {
             name: run.agent.display_name,
           })}

@@ -377,6 +377,8 @@ WITH latest AS (
       AND run.created_at > clock_timestamp() - interval '7 days'
       AND context.tenant_id=$2::text
       AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+      AND NOT room.mute_notifications
+      AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
     ORDER BY room.id, run.created_at DESC, run.run_id DESC
 )
 SELECT latest.room_id,
@@ -703,6 +705,7 @@ WHERE context.context_kind='meta'
   AND room_actor_participating(status_room.id,caller.id)
   AND room.deleted_at IS NULL
   AND room.deletion_started_at IS NULL
+  AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
   AND room_actor_participating(room.id,caller.id)
 ORDER BY room.id
 `

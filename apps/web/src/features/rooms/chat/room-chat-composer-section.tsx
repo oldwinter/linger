@@ -4,6 +4,7 @@ import {
   Suspense,
   useCallback,
   useDeferredValue,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -27,8 +28,11 @@ import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { RoomArchivedBanner } from "../room-archived-banner";
+import { useRoomOutletContext } from "../room-connectivity";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import { roomDocumentsQueryKey, roomMessagesQueryKey } from "../room-queries";
+import { btwCabinShortcutLabel } from "../side-chat/btw-side-cabin-shortcut";
+import { btwSideCabinMessages } from "../side-chat/btw-side-cabin.messages";
 import { ChatComposerNotice, ChatNoticeRetryButton } from "./chat-notice-bar";
 import { MessageComposer, type MessageComposition } from "./message-composer";
 import {
@@ -36,6 +40,7 @@ import {
   type ComposerSlashCommand,
   type MessageDocumentOption,
 } from "./message-composer-references";
+import { MidFlightSteerBar } from "./mid-flight-steer-bar";
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
 import { RoomExecutionDock } from "./message-timeline";
 import { QueuedMessagesBar } from "./queued-messages-bar";
@@ -128,6 +133,8 @@ export function RoomChatComposerSection({
   state,
 }: RoomChatComposerSectionProps) {
   const t = useT();
+  const { btwCabinOpen, openBtwCabin, reportMainRunSteerable } =
+    useRoomOutletContext();
   const {
     client,
     documentsPending,
@@ -180,9 +187,14 @@ export function RoomChatComposerSection({
       ? room.direct_peer
       : undefined;
   const busyAgentIdsList: string[] = [];
+  let activeSteerableRun: (typeof agentStreaming.runStatuses)[number] | null =
+    null;
   for (const runStatus of agentStreaming.runStatuses) {
     if (isRunWorking(runStatus)) {
       busyAgentIdsList.push(runStatus.agent.id);
+      if (!activeSteerableRun && !runStatus.queued) {
+        activeSteerableRun = runStatus;
+      }
     }
   }
   const busyAgentIdsKey = busyAgentIdsList.join("\0");
@@ -192,6 +204,28 @@ export function RoomChatComposerSection({
     [busyAgentIdsKey],
   );
   const agentWorking = busyAgentIds.length > 0;
+  const activeSteerableAgentId = activeSteerableRun?.agent.id ?? null;
+  const activeSteerableAgentName =
+    activeSteerableRun?.agent.display_name ?? null;
+  useEffect(() => {
+    reportMainRunSteerable?.(
+      activeSteerableAgentId && activeSteerableAgentName
+        ? {
+            agentId: activeSteerableAgentId,
+            agentName: activeSteerableAgentName,
+          }
+        : null,
+    );
+  }, [
+    activeSteerableAgentId,
+    activeSteerableAgentName,
+    reportMainRunSteerable,
+  ]);
+  useEffect(() => {
+    return () => {
+      reportMainRunSteerable?.(null);
+    };
+  }, [reportMainRunSteerable]);
   const isRoomOwner = useMemo(
     () =>
       Boolean(currentActorId) &&
@@ -372,6 +406,32 @@ export function RoomChatComposerSection({
 
   const slashCommands = useMemo<readonly ComposerSlashCommand[]>(
     () => [
+      ...(openBtwCabin
+        ? [
+            {
+              id: "btw",
+              command: t(btwSideCabinMessages.slashCommand),
+              title: t(btwSideCabinMessages.slashTitle),
+              description: t(btwSideCabinMessages.slashDescription),
+              hint: t(btwSideCabinMessages.slashHint),
+              keywords: [
+                "btw",
+                "side",
+                "cabin",
+                "private",
+                "stealth",
+                "whisper",
+              ],
+              onSelect: (remainder: string) =>
+                openBtwCabin({
+                  ...(remainder ? { initialPrompt: remainder } : {}),
+                  ...(activeSteerableAgentId
+                    ? { targetAgentActorId: activeSteerableAgentId }
+                    : {}),
+                }),
+            },
+          ]
+        : []),
       {
         id: "jury",
         command: t(localJuryMessages.slashJuryCommand),
@@ -397,7 +457,13 @@ export function RoomChatComposerSection({
         },
       },
     ],
-    [interactions.composerRef, openJuryDialog, t],
+    [
+      activeSteerableAgentId,
+      interactions.composerRef,
+      openBtwCabin,
+      openJuryDialog,
+      t,
+    ],
   );
 
   const commitSend = useCallback(
@@ -860,6 +926,14 @@ export function RoomChatComposerSection({
           />
         </Suspense>
       ) : null}
+      {agentWorking && activeSteerableRun ? (
+        <MidFlightSteerBar
+          onSendSteer={sendMessage}
+          roomKind={room.kind}
+          run={activeSteerableRun}
+          tenantId={tenantId}
+        />
+      ) : null}
       <MessageComposer
         agentPeek={agentPeek}
         agentOptionsReady={agentDirectory.isSuccess}
@@ -916,21 +990,46 @@ export function RoomChatComposerSection({
         slashCommands={slashCommands}
         slashSectionLabel={t(localJuryMessages.slashSectionRoomActions)}
         toolbarAddon={
-          <Suspense fallback={null}>
-            <ComposerPrivacyShield
-              agentWorking={agentWorking}
-              directAgentRuntime={directAgentRegistration?.runtime}
-              draftBody={deferredDraftBody}
-              onChannelSync={handleChannelSync}
-              onDraftCheckerSync={handleDraftCheckerSync}
-              onOpenJury={openJuryDialog}
-              onOverviewSync={handleOverviewSync}
-              onReplaceDraftBody={handleReplaceDraftBody}
-              roomId={roomId}
-              teamHubClient={client}
-              tenantId={tenantId}
-            />
-          </Suspense>
+          <div className="flex items-center gap-1">
+            {openBtwCabin ? (
+              <button
+                aria-label={t(btwSideCabinMessages.toolbarTooltip, {
+                  shortcut: btwCabinShortcutLabel(),
+                })}
+                aria-pressed={Boolean(btwCabinOpen)}
+                className="inline-flex min-h-11 items-center rounded-lg px-2 text-xs font-medium text-app-muted transition-colors duration-150 motion-reduce:transition-none hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-7"
+                data-testid="composer-btw-trigger"
+                onClick={() =>
+                  openBtwCabin(
+                    activeSteerableAgentId
+                      ? { targetAgentActorId: activeSteerableAgentId }
+                      : undefined,
+                  )
+                }
+                title={t(btwSideCabinMessages.toolbarTooltip, {
+                  shortcut: btwCabinShortcutLabel(),
+                })}
+                type="button"
+              >
+                {t(btwSideCabinMessages.toolbarButton)}
+              </button>
+            ) : null}
+            <Suspense fallback={null}>
+              <ComposerPrivacyShield
+                agentWorking={agentWorking}
+                directAgentRuntime={directAgentRegistration?.runtime}
+                draftBody={deferredDraftBody}
+                onChannelSync={handleChannelSync}
+                onDraftCheckerSync={handleDraftCheckerSync}
+                onOpenJury={openJuryDialog}
+                onOverviewSync={handleOverviewSync}
+                onReplaceDraftBody={handleReplaceDraftBody}
+                roomId={roomId}
+                teamHubClient={client}
+                tenantId={tenantId}
+              />
+            </Suspense>
+          </div>
         }
         onVoiceModePresentation={updateVoiceLiveDraft}
         onCancelAttachment={delivery.cancelAttachment}

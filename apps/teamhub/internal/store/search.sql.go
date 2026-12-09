@@ -49,6 +49,7 @@ WITH page AS (
   WHERE r.tenant_id=$2::text
     AND r.deleted_at IS NULL
     AND r.deletion_started_at IS NULL
+    AND r.side_chat_kind <> 'btw'
     AND ($3::text='' OR r.id=$3::text)
     AND m.message_kind='conversation'
     AND m.card_context_message_id IS NULL

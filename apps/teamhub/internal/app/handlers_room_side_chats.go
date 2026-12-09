@@ -57,12 +57,17 @@ func (a *App) listRoomSideChats(c *gin.Context) {
 	if params.Ephemeral != nil {
 		ephemeralFilter = string(*params.Ephemeral)
 	}
+	kindFilter := ""
+	if params.Kind != nil {
+		kindFilter = string(*params.Kind)
+	}
 	result, err := a.collaboration.ListSideChats(
 		c.Request.Context(),
 		currentPrincipal(c).Session.AccountID,
 		c.Param("roomId"),
 		includeArchived,
 		ephemeralFilter,
+		kindFilter,
 	)
 	switch {
 	case errors.Is(err, collaboration.ErrSideChatInvalidInput):
@@ -94,11 +99,19 @@ func (a *App) createRoomSideChat(c *gin.Context) {
 	case errors.Is(err, collaboration.ErrSideChatParentNotDirect):
 		a.writeError(c, http.StatusConflict, "SIDE_CHAT_PARENT_NOT_DIRECT", "Side Chats are only available for 1:1 Direct Rooms")
 	case errors.Is(err, collaboration.ErrDirectRoomPeerInactive):
-		a.writeError(c, http.StatusConflict, "DIRECT_ROOM_PEER_INACTIVE", "The Direct Room Agent is unavailable")
+		a.writeError(c, http.StatusConflict, "DIRECT_ROOM_PEER_INACTIVE", "The target Agent is unavailable")
+	case errors.Is(err, collaboration.ErrSideChatTargetAgentUnavailable):
+		a.writeError(c, http.StatusConflict, "SIDE_CHAT_TARGET_AGENT_UNAVAILABLE", "No active Agent is available for a /btw Side Cabin in this Room")
+	case errors.Is(err, collaboration.ErrSideChatTargetAgentNotFound):
+		a.writeError(c, http.StatusNotFound, "AGENT_NOT_FOUND", "Target Agent was not found")
+	case errors.Is(err, collaboration.ErrRoomParticipationLeft):
+		a.writeError(c, http.StatusConflict, "ROOM_PARTICIPATION_LEFT", "Rejoin this Room before opening a /btw Side Cabin")
+	case errors.Is(err, collaboration.ErrRoomArchived):
+		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore this Room before opening a /btw Side Cabin")
 	case errors.Is(err, collaboration.ErrSideChatForkMessageNotFound):
 		a.writeError(c, http.StatusNotFound, "MESSAGE_NOT_FOUND", "Forked source Message was not found")
 	case errors.Is(err, pgx.ErrNoRows):
-		a.writeError(c, http.StatusNotFound, "ROOM_NOT_FOUND", "Direct Room was not found")
+		a.writeError(c, http.StatusNotFound, "ROOM_NOT_FOUND", "Room was not found")
 	case err != nil:
 		a.notFoundOrError(c, "create Side Chat", err)
 	default:
@@ -133,6 +146,27 @@ func (a *App) updateRoomSideChat(c *gin.Context) {
 	}
 }
 
+func (a *App) deleteRoomSideChat(c *gin.Context) {
+	err := a.collaboration.DeleteSideChat(
+		c.Request.Context(),
+		currentPrincipal(c).Session.AccountID,
+		c.Param("roomId"),
+		c.Param("sideChatId"),
+	)
+	switch {
+	case errors.Is(err, collaboration.ErrDirectRoomImmutable):
+		a.writeError(c, http.StatusConflict, "DIRECT_ROOM_IMMUTABLE", "Standard Side Chats can be archived rather than deleted")
+	case errors.Is(err, collaboration.ErrPendingCardDecision):
+		a.writeError(c, http.StatusConflict, "PENDING_CARD_DECISION", "Resolve pending decisions before deleting this Side Cabin")
+	case errors.Is(err, pgx.ErrNoRows):
+		a.writeError(c, http.StatusNotFound, "SIDE_CHAT_NOT_FOUND", "Side Chat was not found")
+	case err != nil:
+		a.notFoundOrError(c, "delete Side Chat", err)
+	default:
+		c.Status(http.StatusNoContent)
+	}
+}
+
 func (a *App) recapRoomSideChat(c *gin.Context) {
 	var request httpapi.SideChatRecapRequest
 	if err := decodeOptionalJSON(c, &request); err != nil {
@@ -153,6 +187,10 @@ func (a *App) recapRoomSideChat(c *gin.Context) {
 		a.writeError(c, http.StatusConflict, "SIDE_CHAT_PARENT_NOT_DIRECT", "Side Chats are only available for 1:1 Direct Rooms")
 	case errors.Is(err, collaboration.ErrDirectRoomPeerInactive):
 		a.writeError(c, http.StatusConflict, "DIRECT_ROOM_PEER_INACTIVE", "The Direct Room Agent is unavailable")
+	case errors.Is(err, collaboration.ErrRoomParticipationLeft):
+		a.writeError(c, http.StatusConflict, "ROOM_PARTICIPATION_LEFT", "Rejoin this Room before posting a recap")
+	case errors.Is(err, collaboration.ErrRoomArchived):
+		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore this Room before posting a recap")
 	case errors.Is(err, collaboration.ErrSideChatEmpty):
 		a.writeError(c, http.StatusConflict, "SIDE_CHAT_EMPTY", "Side Chat has no messages to summarize")
 	case errors.Is(err, pgx.ErrNoRows):

@@ -242,9 +242,9 @@ func (s *Service) CreateMessage(ctx context.Context, accountID, roomID string, r
 		return promotion.RoomSeq, nil
 	}
 	// AnotherMe reads its setup status just ahead of the Human's first own
-	// Message while setup is open. A Live voice turn wakes no one, so it
-	// leaves the status to the next typed Message.
-	if s.typedCards != nil && content.voiceLiveTurn == nil {
+	// Message while setup is open. A Live voice turn or stealth /btw cabin
+	// leaves onboarding status to normal Rooms.
+	if s.typedCards != nil && content.voiceLiveTurn == nil && room.SideChatKind != "btw" {
 		status, found, err := s.typedCards.OnboardingProgressTx(ctx, tx, queries, room, actor)
 		if err != nil {
 			return idempotency.Result{}, err
