@@ -395,22 +395,20 @@ func ScanGardenMetadataForSecrets(
 	index []GardenSearchIndexEntry,
 ) []SecretFinding {
 	var all []SecretFinding
-	appendUnique := func(next []SecretFinding) {
-		for _, f := range next {
-			all = append(all, f)
-		}
+	appendFindings := func(next []SecretFinding) {
+		all = append(all, next...)
 	}
 	if strings.TrimSpace(title) != "" {
-		appendUnique(ScanSecretsForGarden("snapshot:title", title))
+		appendFindings(ScanSecretsForGarden("snapshot:title", title))
 	}
 	if strings.TrimSpace(description) != "" {
-		appendUnique(ScanSecretsForGarden("snapshot:description", description))
+		appendFindings(ScanSecretsForGarden("snapshot:description", description))
 	}
 	if graphJSON, err := json.Marshal(graph); err == nil {
-		appendUnique(ScanSecretsForGarden("garden:graph.json", string(graphJSON)))
+		appendFindings(ScanSecretsForGarden("garden:graph.json", string(graphJSON)))
 	}
 	if indexJSON, err := json.Marshal(index); err == nil {
-		appendUnique(ScanSecretsForGarden("garden:search-index.json", string(indexJSON)))
+		appendFindings(ScanSecretsForGarden("garden:search-index.json", string(indexJSON)))
 	}
 	return all
 }
