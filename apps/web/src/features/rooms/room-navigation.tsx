@@ -17,7 +17,15 @@ import { Link, useLocation, useNavigate, useParams } from "react-router";
 
 import {
   ArrowDown01Icon,
+  ArrowLeft02Icon,
+  ArrowRight02Icon,
   ArrowUp01Icon,
+  BookOpen01Icon,
+  ChartRelationshipIcon,
+  CrosshairIcon,
+  KanbanIcon,
+  LibrariesIcon,
+  ListViewIcon,
   MoreHorizontalIcon,
   PinIcon,
   Search01Icon,
@@ -31,7 +39,12 @@ import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { BrandMark } from "@/components/ui/brand-mark";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { NavigationDrawer } from "@/components/ui/navigation-drawer";
-import { useRoomListWidth } from "@/components/ui/use-sidebar-width";
+import {
+  useRoomListWidth,
+  useSecondarySidebarCollapsed,
+  writeSecondarySidebarCollapsed,
+} from "@/components/ui/use-sidebar-width";
+import { libraryMessages } from "@/features/library/library.messages";
 import { searchShortcutLabel } from "@/features/search/search-shortcut";
 import { useT } from "@/i18n/use-translation";
 import {
@@ -44,6 +57,7 @@ import type {
   TeamHubTenant,
 } from "@/features/teamhub/teamhub-types";
 import { dashboardPath } from "@/features/work-items/work-item-routes";
+import { workItemsViewMessages } from "@/features/work-items/work-items-view.messages";
 
 import {
   OPEN_ACTION_CENTER_EVENT,
@@ -66,6 +80,10 @@ import {
 } from "./chat-list-toggle-focus-bridge";
 import { PRIMARY_NAV_PRESENTATION } from "./primary-navigation/primary-nav-icons";
 import {
+  resolveContextualRailTools,
+  type ContextualViewSwitchId,
+} from "./primary-navigation/contextual-rail-tools";
+import {
   getPrimaryNavDefinition,
   getPrimaryNavPlacement,
   isPrimaryNavItemId,
@@ -77,6 +95,13 @@ import {
   type PrimaryNavPlacement,
 } from "./primary-navigation/primary-nav-registry";
 import { usePrimaryNavPreferences } from "./primary-navigation/primary-nav-storage";
+import { dispatchRevealCurrent } from "./primary-navigation/shell-navigation-bridge";
+import {
+  historyBackShortcutLabel,
+  historyForwardShortcutLabel,
+  useHistoryNavigationShortcuts,
+  useNavigationHistory,
+} from "./primary-navigation/use-navigation-history";
 import { roomListMessages } from "./room-list.messages";
 import { navigationMessages } from "./room-navigation.messages";
 import { useRoomActivity } from "./use-room-activity";
@@ -129,6 +154,7 @@ export function RoomNavigation({
   pendingPathname,
   rooms,
   tenant,
+  webTopBarHost,
 }: {
   /** Scopes the away recap's dismissal and rail layout to this Account in this Tenant. */
   accountId?: string;
@@ -156,6 +182,8 @@ export function RoomNavigation({
   pendingPathname?: string;
   rooms: TeamHubRoomListItem[];
   tenant: TeamHubTenant;
+  /** Unified top bar container in browser mode for sidebar toggle + Back/Forward. */
+  webTopBarHost?: HTMLElement | null;
 }) {
   const location = useLocation();
   const navigate = useNavigate();
@@ -238,10 +266,17 @@ export function RoomNavigation({
     const timer = setTimeout(() => setRailToggling(false), RAIL_TOGGLE_MS + 80);
     return () => clearTimeout(timer);
   }, [railToggling, expanded]);
-  // The desktop app lets the Chat list beside the rail collapse.
+  // Both Desktop and Web (when mounted in RoomShell) allow collapsing the
+  // active module's secondary sidebar from one consistent top-bar toggle.
   const desktopShell = isDesktopShell();
   const navigationWidth = useRoomListWidth(tenant.id);
   const [listCollapsed, setListCollapsed] = useDesktopListCollapsed(tenant.id);
+  const [librarySidebarCollapsed, setLibrarySidebarCollapsed] =
+    useSecondarySidebarCollapsed(tenant.id, "library");
+  const [wikiSidebarCollapsed, setWikiSidebarCollapsed] =
+    useSecondarySidebarCollapsed(tenant.id, "wiki");
+  const [dashboardSidebarCollapsed, setDashboardSidebarCollapsed] =
+    useSecondarySidebarCollapsed(tenant.id, "dashboard");
   const { roomId, documentId } = useParams();
   const { client } = useTeamHubRuntime();
   const identity = useQuery({
@@ -262,12 +297,11 @@ export function RoomNavigation({
   const roomNavigationVisible = effectivePathname.startsWith(
     `${tenantPrefix}/rooms`,
   );
+  const canCollapseRoomList = desktopShell || Boolean(webTopBarHost);
   const effectiveListCollapsed =
-    (desktopShell && listCollapsed) || autoListCollapsed;
+    (canCollapseRoomList && listCollapsed) || autoListCollapsed;
   const secondaryNavigationVisible =
     roomNavigationVisible && !effectiveListCollapsed;
-  const showChatListToggle =
-    roomNavigationVisible && (desktopShell || autoListCollapsed);
   const [secondaryMounted, setSecondaryMounted] = useState(
     secondaryNavigationVisible,
   );
@@ -327,20 +361,6 @@ export function RoomNavigation({
     secondaryMounted,
     secondaryNavigationVisible,
   ]);
-  const handleToggleChatList = useCallback(() => {
-    if (secondaryNavigationVisible) {
-      if (desktopShell) setListCollapsed(true);
-      return;
-    }
-    if (desktopShell && listCollapsed) setListCollapsed(false);
-    onExpandAutoCollapsedList?.();
-  }, [
-    desktopShell,
-    listCollapsed,
-    onExpandAutoCollapsedList,
-    secondaryNavigationVisible,
-    setListCollapsed,
-  ]);
   const mobilePrimaryOnly = mobileOpen && !secondaryNavigationVisible;
   const railExpanded = expanded || mobilePrimaryOnly;
   const wikiVisible =
@@ -399,6 +419,123 @@ export function RoomNavigation({
                       ? "connectors"
                       : null;
 
+  const activeSidebarModule:
+    | "messages"
+    | "library"
+    | "wiki"
+    | "dashboard"
+    | null =
+    activeRouteItemId === "messages" ||
+    activeRouteItemId === "library" ||
+    activeRouteItemId === "wiki" ||
+    activeRouteItemId === "dashboard"
+      ? activeRouteItemId
+      : null;
+
+  const activeSidebarOpen =
+    activeSidebarModule === "messages"
+      ? secondaryNavigationVisible
+      : activeSidebarModule === "library"
+        ? !librarySidebarCollapsed
+        : activeSidebarModule === "wiki"
+          ? !wikiSidebarCollapsed
+          : activeSidebarModule === "dashboard"
+            ? !dashboardSidebarCollapsed
+            : false;
+
+  const showUnifiedSidebarToggle =
+    activeSidebarModule !== null &&
+    (desktopShell ||
+      Boolean(webTopBarHost) ||
+      (activeSidebarModule === "messages" && autoListCollapsed));
+
+  const handleToggleActiveSidebar = useCallback(() => {
+    switch (activeSidebarModule) {
+      case "messages": {
+        if (secondaryNavigationVisible) {
+          if (canCollapseRoomList) setListCollapsed(true);
+          return;
+        }
+        if (canCollapseRoomList && listCollapsed) setListCollapsed(false);
+        onExpandAutoCollapsedList?.();
+        return;
+      }
+      case "library":
+        setLibrarySidebarCollapsed(!librarySidebarCollapsed);
+        return;
+      case "wiki":
+        setWikiSidebarCollapsed(!wikiSidebarCollapsed);
+        return;
+      case "dashboard":
+        setDashboardSidebarCollapsed(!dashboardSidebarCollapsed);
+        return;
+      case null:
+        return;
+    }
+  }, [
+    activeSidebarModule,
+    canCollapseRoomList,
+    dashboardSidebarCollapsed,
+    librarySidebarCollapsed,
+    listCollapsed,
+    onExpandAutoCollapsedList,
+    secondaryNavigationVisible,
+    setDashboardSidebarCollapsed,
+    setLibrarySidebarCollapsed,
+    setListCollapsed,
+    setWikiSidebarCollapsed,
+    wikiSidebarCollapsed,
+  ]);
+
+  const navHistory = useNavigationHistory();
+  useHistoryNavigationShortcuts({
+    ...navHistory,
+    enabled: desktopShell || Boolean(webTopBarHost),
+  });
+
+  const contextualTools = useMemo(
+    () =>
+      resolveContextualRailTools({
+        activeRoomId: effectiveRoomId,
+        activeRouteItemId,
+        documentId,
+        pathname: effectivePathname,
+        search: location.search,
+        tenantId: tenant.id,
+      }),
+    [
+      activeRouteItemId,
+      documentId,
+      effectivePathname,
+      effectiveRoomId,
+      location.search,
+      tenant.id,
+    ],
+  );
+
+  const handleRevealCurrent = useCallback(() => {
+    const reveal = contextualTools.reveal;
+    if (!reveal) return;
+    onCloseMobile();
+    if (reveal.scope === "messages") {
+      if (canCollapseRoomList && listCollapsed) setListCollapsed(false);
+      onExpandAutoCollapsedList?.();
+    } else if (reveal.scope === "library") {
+      writeSecondarySidebarCollapsed(tenant.id, "library", false);
+    } else if (reveal.scope === "wiki") {
+      writeSecondarySidebarCollapsed(tenant.id, "wiki", false);
+    }
+    dispatchRevealCurrent(reveal.scope);
+  }, [
+    canCollapseRoomList,
+    contextualTools.reveal,
+    listCollapsed,
+    onCloseMobile,
+    onExpandAutoCollapsedList,
+    setListCollapsed,
+    tenant.id,
+  ]);
+
   const navZones = useMemo(
     () => resolvePrimaryNavZones(navPreferences, activeRouteItemId),
     [activeRouteItemId, navPreferences],
@@ -435,16 +572,19 @@ export function RoomNavigation({
   });
   const chatListToggleRef = useRef<HTMLButtonElement>(null);
   const chatListToggleAnchorRef = useRef<HTMLSpanElement>(null);
+  const usesDesktopOverlayHost = desktopShell && Boolean(chatListToggleHost);
   useChatListToggleFocusBridge({
     anchorRef: chatListToggleAnchorRef,
-    enabled: Boolean(showChatListToggle && chatListToggleHost),
+    enabled: Boolean(showUnifiedSidebarToggle && usesDesktopOverlayHost),
     toggleRef: chatListToggleRef,
   });
-  useChatListToggleShortcut(handleToggleChatList, {
-    enabled: showChatListToggle,
+  useChatListToggleShortcut(handleToggleActiveSidebar, {
+    enabled: showUnifiedSidebarToggle,
     toggleRef: chatListToggleRef,
   });
   const chatListShortcut = chatListToggleShortcutLabel();
+  const backShortcut = historyBackShortcutLabel();
+  const forwardShortcut = historyForwardShortcutLabel();
 
   const routeTargetFor = useCallback(
     (id: PrimaryNavItemId): string | null => {
@@ -849,36 +989,166 @@ export function RoomNavigation({
   const morePassiveDotTone =
     runningTasks.length > 0 ? "bg-app-success" : "bg-app-info";
 
-  const chatListToggle = showChatListToggle ? (
-    <button
-      aria-expanded={secondaryNavigationVisible}
-      aria-keyshortcuts="Control+\ Meta+\"
-      aria-label={t(
-        secondaryNavigationVisible
-          ? roomListMessages.hideChatList
-          : navigationMessages.showChatList,
-      )}
-      className={`chat-list-persistent-toggle hidden size-8 shrink-0 items-center justify-center rounded-lg md:flex ${
-        secondaryNavigationVisible
-          ? "bg-card text-foreground shadow-outline hover:bg-muted"
-          : "bg-transparent text-app-muted hover:bg-app-hover hover:text-app-ink"
-      }`}
-      data-testid="chat-list-toggle"
-      data-voice-close={secondaryNavigationVisible || undefined}
-      onClick={handleToggleChatList}
-      ref={chatListToggleRef}
-      tabIndex={chatListToggleHost ? -1 : undefined}
-      title={t(
-        secondaryNavigationVisible
-          ? roomListMessages.hideChatListShortcut
-          : navigationMessages.showChatListShortcut,
-        { shortcut: chatListShortcut },
-      )}
-      type="button"
+  const sidebarToggleCopy = useMemo(() => {
+    switch (activeSidebarModule) {
+      case "messages":
+        return activeSidebarOpen
+          ? {
+              ariaLabel: t(roomListMessages.hideChatList),
+              title: t(roomListMessages.hideChatListShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            }
+          : {
+              ariaLabel: t(navigationMessages.showChatList),
+              title: t(navigationMessages.showChatListShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            };
+      case "library":
+        return activeSidebarOpen
+          ? {
+              ariaLabel: t(libraryMessages.hideLibrarySidebar),
+              title: t(navigationMessages.hideSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            }
+          : {
+              ariaLabel: t(libraryMessages.showLibrarySidebar),
+              title: t(navigationMessages.showSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            };
+      case "wiki":
+        return activeSidebarOpen
+          ? {
+              ariaLabel: t(libraryMessages.hideWikiSidebar),
+              title: t(navigationMessages.hideSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            }
+          : {
+              ariaLabel: t(libraryMessages.showWikiSidebar),
+              title: t(navigationMessages.showSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            };
+      case "dashboard":
+        return activeSidebarOpen
+          ? {
+              ariaLabel: t(workItemsViewMessages.hideDashboardSidebar),
+              title: t(navigationMessages.hideSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            }
+          : {
+              ariaLabel: t(workItemsViewMessages.showDashboardSidebar),
+              title: t(navigationMessages.showSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            };
+      case null:
+        return null;
+    }
+  }, [activeSidebarModule, activeSidebarOpen, chatListShortcut, t]);
+
+  const renderInWebTopBar = !desktopShell && Boolean(webTopBarHost);
+
+  const unifiedSidebarToggle =
+    showUnifiedSidebarToggle && sidebarToggleCopy ? (
+      <button
+        aria-expanded={activeSidebarOpen}
+        aria-keyshortcuts="Control+\ Meta+\"
+        aria-label={sidebarToggleCopy.ariaLabel}
+        className={
+          renderInWebTopBar
+            ? `inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                activeSidebarOpen
+                  ? "bg-muted/70 text-foreground hover:bg-app-hover"
+                  : "text-app-muted hover:bg-app-hover hover:text-app-ink"
+              }`
+            : `chat-list-persistent-toggle hidden size-8 shrink-0 items-center justify-center rounded-lg md:flex ${
+                activeSidebarOpen
+                  ? "bg-card text-foreground shadow-outline hover:bg-muted"
+                  : "bg-transparent text-app-muted hover:bg-app-hover hover:text-app-ink"
+              }`
+        }
+        data-sidebar-module={activeSidebarModule ?? undefined}
+        data-testid={
+          activeSidebarModule === "messages"
+            ? "chat-list-toggle"
+            : "secondary-sidebar-toggle"
+        }
+        data-unified-sidebar-toggle=""
+        data-voice-close={activeSidebarOpen || undefined}
+        onClick={handleToggleActiveSidebar}
+        ref={chatListToggleRef}
+        tabIndex={usesDesktopOverlayHost ? -1 : undefined}
+        title={sidebarToggleCopy.title}
+        type="button"
+      >
+        <SidebarLeftVisibilityIcon open={activeSidebarOpen} />
+      </button>
+    ) : null;
+
+  const historyButtons = (
+    <div
+      className={
+        renderInWebTopBar
+          ? "inline-flex items-center gap-0.5"
+          : "desktop-history-controls hidden items-center gap-0.5 md:flex"
+      }
+      data-has-sidebar-toggle={showUnifiedSidebarToggle ? "true" : undefined}
+      data-testid="shell-history-controls"
     >
-      <SidebarLeftVisibilityIcon open={secondaryNavigationVisible} />
-    </button>
-  ) : null;
+      <button
+        aria-keyshortcuts="Meta+[ Control+["
+        aria-label={t(navigationMessages.historyBack)}
+        className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-35"
+        data-testid="nav-history-back"
+        disabled={!navHistory.canGoBack}
+        onClick={navHistory.goBack}
+        tabIndex={usesDesktopOverlayHost ? -1 : undefined}
+        title={t(navigationMessages.historyBackShortcut, {
+          shortcut: backShortcut,
+        })}
+        type="button"
+      >
+        <Icon icon={ArrowLeft02Icon} size={15} />
+      </button>
+      <button
+        aria-keyshortcuts="Meta+] Control+]"
+        aria-label={t(navigationMessages.historyForward)}
+        className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-35"
+        data-testid="nav-history-forward"
+        disabled={!navHistory.canGoForward}
+        onClick={navHistory.goForward}
+        tabIndex={usesDesktopOverlayHost ? -1 : undefined}
+        title={t(navigationMessages.historyForwardShortcut, {
+          shortcut: forwardShortcut,
+        })}
+        type="button"
+      >
+        <Icon icon={ArrowRight02Icon} size={15} />
+      </button>
+    </div>
+  );
+
+  const revealLabel =
+    contextualTools.reveal?.scope === "messages"
+      ? t(navigationMessages.revealCurrentMessages)
+      : contextualTools.reveal?.scope === "library"
+        ? t(navigationMessages.revealCurrentLibrary)
+        : contextualTools.reveal?.scope === "wiki"
+          ? t(navigationMessages.revealCurrentWiki)
+          : t(navigationMessages.revealCurrent);
+
+  const viewSwitchPresentation = contextualTools.viewSwitch
+    ? contextualViewSwitchPresentation(contextualTools.viewSwitch.id, t)
+    : null;
+  const hasContextualTools = Boolean(
+    contextualTools.reveal || viewSwitchPresentation,
+  );
 
   return (
     <NavigationDrawer
@@ -1031,6 +1301,55 @@ export function RoomNavigation({
                 }
               />
             </div>
+            {hasContextualTools ? (
+              <>
+                <div
+                  aria-hidden="true"
+                  className="primary-navigation-divider"
+                />
+                <div
+                  aria-label={t(navigationMessages.contextualTools)}
+                  className="primary-navigation-contextual-zone shrink-0"
+                  data-rail-zone="contextual"
+                  data-testid="rail-contextual-tools"
+                  role="group"
+                >
+                  {contextualTools.reveal ? (
+                    <button
+                      aria-label={revealLabel}
+                      className="room-rail-link flex cursor-pointer select-none items-center text-app-muted"
+                      data-testid="rail-reveal-current"
+                      onClick={handleRevealCurrent}
+                      title={revealLabel}
+                      type="button"
+                    >
+                      <RoomRailGlyph icon={CrosshairIcon} />
+                      <span className="primary-navigation-label truncate">
+                        {revealLabel}
+                      </span>
+                    </button>
+                  ) : null}
+                  {contextualTools.viewSwitch && viewSwitchPresentation ? (
+                    <button
+                      aria-label={viewSwitchPresentation.label}
+                      className="room-rail-link flex cursor-pointer select-none items-center text-app-muted"
+                      data-testid="rail-contextual-view-switch"
+                      onClick={() => {
+                        onCloseMobile();
+                        void navigate(contextualTools.viewSwitch!.to);
+                      }}
+                      title={viewSwitchPresentation.label}
+                      type="button"
+                    >
+                      <RoomRailGlyph icon={viewSwitchPresentation.icon} />
+                      <span className="primary-navigation-label truncate">
+                        {viewSwitchPresentation.label}
+                      </span>
+                    </button>
+                  ) : null}
+                </div>
+              </>
+            ) : null}
             {navZones.utilityItems.length > 0 || draggingId ? (
               <>
                 <div
@@ -1178,15 +1497,73 @@ export function RoomNavigation({
           />
         ) : null}
         {/* Keep the toggle last in DOM order (or portaled into the shell's
-            trailing overlay) so no subsequent drag region can swallow hits. */}
-        {chatListToggle
-          ? chatListToggleHost
-            ? createPortal(chatListToggle, chatListToggleHost)
-            : chatListToggle
-          : null}
+            trailing overlay / web topbar) so no subsequent drag region can
+            swallow hits on Desktop and Web stays aligned to one topbar. */}
+        {renderInWebTopBar && webTopBarHost
+          ? createPortal(
+              <>
+                {unifiedSidebarToggle}
+                {unifiedSidebarToggle ? (
+                  <span
+                    aria-hidden="true"
+                    className="h-3.5 w-px shrink-0 bg-border/80"
+                  />
+                ) : null}
+                {historyButtons}
+              </>,
+              webTopBarHost,
+            )
+          : desktopShell && chatListToggleHost
+            ? createPortal(
+                <>
+                  {unifiedSidebarToggle}
+                  {historyButtons}
+                </>,
+                chatListToggleHost,
+              )
+            : unifiedSidebarToggle
+              ? chatListToggleHost
+                ? createPortal(unifiedSidebarToggle, chatListToggleHost)
+                : unifiedSidebarToggle
+              : null}
       </aside>
     </NavigationDrawer>
   );
+}
+
+function contextualViewSwitchPresentation(
+  id: ContextualViewSwitchId,
+  t: ReturnType<typeof useT>,
+): { readonly icon: IconSvgElement; readonly label: string } {
+  switch (id) {
+    case "task-board":
+      return { icon: KanbanIcon, label: t(navigationMessages.openTaskBoard) };
+    case "dashboard-list":
+      return {
+        icon: ListViewIcon,
+        label: t(navigationMessages.switchToListView),
+      };
+    case "dashboard-board":
+      return {
+        icon: KanbanIcon,
+        label: t(navigationMessages.switchToBoardView),
+      };
+    case "wiki-graph":
+      return {
+        icon: ChartRelationshipIcon,
+        label: t(navigationMessages.openKnowledgeGraph),
+      };
+    case "wiki-pages":
+      return {
+        icon: BookOpen01Icon,
+        label: t(navigationMessages.openWikiPages),
+      };
+    case "library-overview":
+      return {
+        icon: LibrariesIcon,
+        label: t(navigationMessages.openLibraryOverview),
+      };
+  }
 }
 
 function SidebarLeftVisibilityIcon({ open }: { open: boolean }) {

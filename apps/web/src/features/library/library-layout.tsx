@@ -12,6 +12,7 @@ import { isDesktopShell } from "@/app/desktop-shell";
 import { Icon } from "@/components/ui/icon";
 import { NavigationDrawer } from "@/components/ui/navigation-drawer";
 import { useSecondarySidebarCollapsed } from "@/components/ui/use-sidebar-width";
+import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { documentQueryOptions } from "@/features/rooms/room-queries";
 import { RouteContentBoundary } from "@/features/rooms/route-content-boundary";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
@@ -76,12 +77,13 @@ export function LibraryLayout() {
         (source) => source.binding_kind === "wiki_page",
       ));
   const isWikiSidebar = section === "wiki" || holdsWikiPage;
+  const hasUnifiedToggle = useHasUnifiedSidebarToggle();
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] =
     useSecondarySidebarCollapsed(tenantId, isWikiSidebar ? "wiki" : "library");
   const sidebarVisible = hasList && (!desktopSidebarCollapsed || treeOpen);
 
   useEffect(() => {
-    if (!hasList) return;
+    if (!hasList || hasUnifiedToggle) return;
     function onKeyDown(event: KeyboardEvent) {
       if (
         !(event.metaKey || event.ctrlKey) ||
@@ -97,7 +99,12 @@ export function LibraryLayout() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [desktopSidebarCollapsed, hasList, setDesktopSidebarCollapsed]);
+  }, [
+    desktopSidebarCollapsed,
+    hasList,
+    hasUnifiedToggle,
+    setDesktopSidebarCollapsed,
+  ]);
 
   const sharedTree = useQuery({
     enabled: hasList && !holdsWikiPage && documentId !== undefined,
@@ -175,7 +182,7 @@ export function LibraryLayout() {
                   />
                 </LibrarySidebar>
               </NavigationDrawer>
-            ) : hasList ? (
+            ) : hasList && !hasUnifiedToggle ? (
               <button
                 aria-expanded={false}
                 aria-label={t(

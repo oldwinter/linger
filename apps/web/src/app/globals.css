@@ -2048,14 +2048,45 @@ a[href][aria-disabled="true"],
       color var(--app-micro-duration) var(--app-emphasized-curve),
       box-shadow var(--app-micro-duration) var(--app-emphasized-curve);
   }
+  .desktop-history-controls {
+    position: absolute;
+    top: calc((var(--app-header-height) - 28px) / 2);
+    left: calc(
+      var(--effective-rail-width, var(--app-rail-width)) +
+        var(--chat-list-toggle-inset-x, 10px)
+    );
+    z-index: 45;
+    pointer-events: auto;
+    -webkit-app-region: no-drag;
+    app-region: no-drag;
+    transition: left var(--app-emphasized-duration) var(--app-emphasized-curve);
+  }
+  .desktop-history-controls[data-has-sidebar-toggle="true"] {
+    left: calc(
+      var(--effective-rail-width, var(--app-rail-width)) +
+        var(--chat-list-toggle-inset-x, 10px) + 38px
+    );
+  }
   .app-shell:has(.app-navigation[data-expanded="true"])
     .chat-list-persistent-toggle,
   .app-navigation[data-expanded="true"] .chat-list-persistent-toggle {
     --effective-rail-width: 220px;
   }
+  .app-shell:has(.app-navigation[data-expanded="true"])
+    .desktop-history-controls,
+  .app-navigation[data-expanded="true"] .desktop-history-controls {
+    --effective-rail-width: 220px;
+  }
   :root[data-desktop-shell][data-desktop-chrome="inset"]
     .chat-list-persistent-toggle {
     --chat-list-toggle-inset-x: 16px;
+  }
+  :root[data-desktop-shell][data-desktop-chrome="inset"]
+    .desktop-history-controls {
+    --chat-list-toggle-inset-x: 16px;
+  }
+  :root[data-desktop-shell] [data-chat-list-toggle-slot] {
+    width: 98px;
   }
   .app-shell:has(.app-navigation:not([data-secondary-navigation]))
     .room-header-list-toggle-slot {
@@ -2069,6 +2100,50 @@ a[href][aria-disabled="true"],
   }
   .app-shell:has(.panel-sidebar[data-maximized="true"])
     .chat-list-persistent-toggle {
+    display: none;
+  }
+  .app-shell:has(.panel-sidebar[data-maximized="true"])
+    .desktop-history-controls {
+    display: none;
+  }
+  /* Unified browser topbar anchored cleanly beside the primary icon rail so
+     the secondary-sidebar toggle and Back/Forward controls stay in one fixed
+     position across Messages, Library, Wiki, Dashboard, and full-width pages. */
+  :root:not([data-desktop-shell]) .app-shell-body:has(> .app-web-topbar) {
+    --app-web-topbar-height: 40px;
+  }
+  :root:not([data-desktop-shell])
+    .app-shell-body:has(> .app-web-topbar)
+    .primary-navigation-topbar {
+    height: var(--app-web-topbar-height);
+    padding: 0 12px;
+    margin-bottom: 10px;
+  }
+  :root:not([data-desktop-shell])
+    .app-shell-body:has(> .app-web-topbar)
+    .secondary-navigation-viewport,
+  :root:not([data-desktop-shell])
+    .app-shell-body:has(> .app-web-topbar)
+    > .app-work-surface {
+    padding-top: var(--app-web-topbar-height);
+  }
+  :root:not([data-desktop-shell]) .app-web-topbar {
+    position: absolute;
+    top: 0;
+    right: 0;
+    left: var(--effective-rail-width, var(--app-rail-width));
+    z-index: 45;
+    height: var(--app-web-topbar-height, 40px);
+    transition: left var(--app-emphasized-duration) var(--app-emphasized-curve);
+  }
+  :root:not([data-desktop-shell])
+    .app-shell:has(.app-navigation[data-expanded="true"])
+    .app-web-topbar {
+    --effective-rail-width: 220px;
+  }
+  :root:not([data-desktop-shell])
+    .app-shell:has(.panel-sidebar[data-maximized="true"])
+    .app-web-topbar {
     display: none;
   }
 }
@@ -2087,7 +2162,7 @@ a[href][aria-disabled="true"],
     background: var(--app-sidebar);
     box-shadow: none;
   }
-  :root[data-desktop-shell] .app-shell > .app-work-surface {
+  :root[data-desktop-shell] .app-shell .app-work-surface {
     background: transparent;
   }
   /* The seam is drawn once, by the module on its right; any other edge
@@ -2337,7 +2412,7 @@ a[href][aria-disabled="true"],
     flex-shrink: 0;
     align-items: center;
     height: var(--desktop-drag-height, 44px);
-    padding-inline: 6px;
+    padding-inline: 112px 6px;
   }
   :root[data-desktop-shell]
     .app-work-surface:has(.app-room-surface, .library-layout)
@@ -2391,9 +2466,9 @@ a[href][aria-disabled="true"],
     box-shadow: var(--app-card-shadow);
   }
 }
-/* Titles and controls on the frame move clear of the traffic lights. */
+/* Titles and controls on the frame move clear of the traffic lights and history buttons. */
 :root[data-desktop-chrome="inset"] .desktop-frame-bar {
-  padding-left: 24px;
+  padding-left: 120px;
 }
 .library-desktop-bar {
   flex-shrink: 0;
@@ -5998,10 +6073,36 @@ button.question-choice:focus-visible {
   width: 100%;
   margin-inline: 0;
 }
+.primary-navigation-contextual-zone {
+  padding-top: 2px;
+}
 .primary-navigation-utility-zone {
   padding-top: 2px;
   border-radius: 10px;
   transition: background-color var(--app-micro-duration) var(--app-out-quint);
+}
+@keyframes reveal-highlight-pulse {
+  0% {
+    box-shadow: 0 0 0 2px var(--app-focus);
+    background-color: color-mix(in srgb, var(--app-focus) 14%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--app-focus) 55%, transparent);
+    background-color: color-mix(in srgb, var(--app-focus) 8%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+[data-reveal-highlight="true"] {
+  border-radius: 8px;
+  animation: reveal-highlight-pulse 1.35s var(--app-out-quint) 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-reveal-highlight="true"] {
+    animation: none;
+    box-shadow: 0 0 0 2px var(--app-focus);
+  }
 }
 .primary-navigation-utility-zone[data-drop-zone-active="true"] {
   background: hsl(var(--town-sidebar-muted) / 0.65);

@@ -1,6 +1,7 @@
 import {
   type CSSProperties,
   type HTMLAttributes,
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -12,12 +13,46 @@ import { useT } from "@/i18n/use-translation";
 
 const SECONDARY_NAVIGATION_DEFAULT_WIDTH = 240;
 
+export type SecondarySidebarSectionKey = "dashboard" | "library" | "wiki";
+
+const savedCollapsedListeners = new Map<
+  string,
+  Set<(collapsed: boolean) => void>
+>();
+
+export function secondarySidebarCollapsedKey(
+  tenantId: string,
+  sectionKey: SecondarySidebarSectionKey,
+): string {
+  return `linger:secondary-sidebar-collapsed:${sectionKey}:${tenantId}`;
+}
+
+export function writeSecondarySidebarCollapsed(
+  tenantId: string,
+  sectionKey: SecondarySidebarSectionKey,
+  next: boolean,
+): void {
+  const storageKey = secondarySidebarCollapsedKey(tenantId, sectionKey);
+  try {
+    if (next) {
+      localStorage.setItem(storageKey, "1");
+    } else {
+      localStorage.removeItem(storageKey);
+    }
+  } catch {
+    // Collapsed state remains in-memory when storage is unavailable.
+  }
+  savedCollapsedListeners.get(storageKey)?.forEach((listener) => {
+    listener(next);
+  });
+}
+
 /** Shared collapsed state for module secondary sidebars (Library, Wiki, Dashboard). */
 export function useSecondarySidebarCollapsed(
   tenantId: string,
-  sectionKey: "dashboard" | "library" | "wiki",
+  sectionKey: SecondarySidebarSectionKey,
 ): [boolean, (collapsed: boolean) => void] {
-  const storageKey = `linger:secondary-sidebar-collapsed:${sectionKey}:${tenantId}`;
+  const storageKey = secondarySidebarCollapsedKey(tenantId, sectionKey);
   const [state, setState] = useState(() => ({
     storageKey,
     collapsed: readCollapsedFlag(storageKey),
@@ -27,18 +62,25 @@ export function useSecondarySidebarCollapsed(
       ? state.collapsed
       : readCollapsedFlag(storageKey);
 
-  const setCollapsed = (next: boolean) => {
-    setState({ storageKey, collapsed: next });
-    try {
-      if (next) {
-        localStorage.setItem(storageKey, "1");
-      } else {
-        localStorage.removeItem(storageKey);
-      }
-    } catch {
-      // Collapsed state remains in-memory when storage is unavailable.
-    }
-  };
+  useEffect(() => {
+    const listeners = savedCollapsedListeners.get(storageKey) ?? new Set();
+    savedCollapsedListeners.set(storageKey, listeners);
+    const listener = (next: boolean) =>
+      setState({ storageKey, collapsed: next });
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0) savedCollapsedListeners.delete(storageKey);
+    };
+  }, [storageKey]);
+
+  const setCollapsed = useCallback(
+    (next: boolean) => {
+      setState({ storageKey, collapsed: next });
+      writeSecondarySidebarCollapsed(tenantId, sectionKey, next);
+    },
+    [sectionKey, storageKey, tenantId],
+  );
 
   return [collapsed, setCollapsed];
 }
