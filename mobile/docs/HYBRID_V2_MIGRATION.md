@@ -68,7 +68,7 @@ Legend: core action ✓ means it already exists in `corebridge`; **new** means i
 | Local Computers: health, permissions, browser link, skill scan | `screens/live/compute.go` | `live` scope `computers` ✓; mutations **new**                                                          | Pending |
 | Local Models: download, load, unload, remove, recheck          | `screens/live/compute.go` | `live` scope `local_models` ✓; **new** wrapping `ActOnLocalModelWithOptions`, `RecheckLocalModels`     | Pending |
 | Model Source / BYOK switch, test, model browser                | `screens/live/compute.go` | **new** (`SwitchModelSource`, `TestLocalComputerModelSourceTyped`, `ListLocalComputerByokModelsTyped`) | Pending |
-| Terminals list, detail, launch (herdr)                         | `screens/terminals/*`     | **new** (wrap `internal/herdr`)                                                                        | Pending |
+| Terminals list, detail, launch (herdr)                         | `screens/terminals/*`     | `terminals.{list,read,attach.{start,stop},sendPrompt,sendKeys,interrupt,kill,remove,launch}` ✓ (`internal/herdr`) | Ported  |
 | Workspace files and Git view                                   | `screens/workspace/*`     | **new** (`ListCompanionWorkspaces`, `GetCompanionWorkspaceTree/File/Git`)                              | Pending |
 
 ## Wave 5: Settings depth, voice, and secondary surfaces

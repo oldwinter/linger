@@ -102,6 +102,7 @@ fun MoreScreen(
     onRefresh: () -> Unit,
     onOpenConnect: () -> Unit,
     onDisconnect: () -> Unit,
+    onOpenTerminals: () -> Unit = {},
     onShowToast: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -261,6 +262,52 @@ fun MoreScreen(
                         onRevoke = { sheet = MoreSheet.ConfirmRevoke(device) },
                     )
                 }
+            }
+        }
+
+        // Developer Tools
+        SectionEyebrow(stringResource(R.string.terminals_more_section_title))
+        SettingsCard(verticalPadding = 4.dp) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 54.dp)
+                    .clickable(role = Role.Button) {
+                        haptics?.tick()
+                        onOpenTerminals()
+                    }
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TownIcon(
+                    resId = R.drawable.ic_town_terminal,
+                    contentDescription = null,
+                    size = 19.dp,
+                    tint = colors.ink,
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = stringResource(R.string.terminals_title),
+                        style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = stringResource(R.string.terminals_more_entry_subtitle),
+                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                        color = colors.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                TownIcon(
+                    resId = R.drawable.ic_town_chevron_right,
+                    contentDescription = null,
+                    size = 15.dp,
+                    tint = colors.inkSubtle,
+                )
             }
         }
 

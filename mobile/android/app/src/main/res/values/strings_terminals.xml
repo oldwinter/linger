@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Entry points & Navigation -->
+    <string name="terminals_nav_a11y">Open Terminals</string>
+    <string name="terminals_more_section_title">Developer Tools</string>
+    <string name="terminals_more_entry_subtitle">Monitor, approve, and launch remote agent terminals</string>
+
+    <!-- Terminals List -->
+    <string name="terminals_launch_short">Launch</string>
+    <string name="terminals_launch_btn">Launch Terminal</string>
+    <string name="terminals_launching">Launching...</string>
+    <string name="terminals_search_a11y">Search terminals</string>
+    <string name="terminals_search_placeholder">Search name, app, command, or path...</string>
+    <string name="terminals_machine_all">All</string>
+    <string name="terminals_machine_local">Local</string>
+    <string name="terminals_filter_all">All</string>
+    <string name="terminals_filter_blocked">Blocked</string>
+    <string name="terminals_filter_running">Running</string>
+    <string name="terminals_filter_idle">Idle</string>
+    <string name="terminals_status_blocked">Blocked</string>
+    <string name="terminals_status_running">Running</string>
+    <string name="terminals_status_idle">Idle</string>
+    <string name="terminals_status_done">Done</string>
+    <string name="terminals_status_error">Error</string>
+    <string name="terminals_core_summary">herdr v%1$s &#183; %2$d live &#183; %3$d blocked &#183; %4$d running</string>
+    <string name="terminals_core_summary_no_ver">herdr &#183; %1$d live &#183; %2$d blocked &#183; %3$d running</string>
+    <string name="terminals_select_computer_title">Switch Computer</string>
+    <string name="terminals_select_computer_a11y">Select computer %1$s</string>
+    <string name="terminals_list_room_badge">Room: %1$s</string>
+    <string name="terminals_list_work_item_badge">Item: %1$s</string>
+    <string name="terminals_list_subagent_of">Sub-agent of %1$s</string>
+    <string name="terminals_list_exit_code">Exit %1$d</string>
+    <string name="terminals_list_keep_badge">Keep</string>
+    <string name="terminals_list_inspect">Inspect</string>
+    <string name="terminals_block_kind_permission">Permission</string>
+    <string name="terminals_block_kind_question">Question</string>
+    <string name="terminals_block_kind_auth">Auth</string>
+
+    <!-- Empty & Unavailable States -->
+    <string name="terminals_empty_connect_title">Connect a Host for Terminals</string>
+    <string name="terminals_empty_connect_body">Pair LingerX Desktop or sign in to TeamHub to monitor and control remote terminals.</string>
+    <string name="terminals_empty_unavailable_title">Remote Terminals Unavailable</string>
+    <string name="terminals_empty_unavailable_body">The selected computer is offline, or herdr-core is not running yet.</string>
+    <string name="terminals_empty_offline_body">This Local Computer is currently offline. Retry once it reconnects.</string>
+    <string name="terminals_empty_none_title">No Terminals Running</string>
+    <string name="terminals_empty_none_body">Launch an agent preset or shell command on local or remote SSH machines.</string>
+    <string name="terminals_empty_filtered_title">No Matching Terminals</string>
+    <string name="terminals_empty_filtered_body">Adjust the machine, status, or search filter, or launch a new terminal.</string>
+    <string name="terminals_empty_show_all">Show All</string>
+
+    <!-- Terminal Detail -->
+    <string name="terminals_detail_attach_btn">Live</string>
+    <string name="terminals_detail_detach_btn">Pause</string>
+    <string name="terminals_detail_stream_ws">Live stream</string>
+    <string name="terminals_detail_stream_poll">Polling</string>
+    <string name="terminals_detail_stream_off">Snapshot</string>
+    <string name="terminals_detail_lines_count">%1$d lines</string>
+    <string name="terminals_detail_depth_lines">%1$dL</string>
+    <string name="terminals_detail_search_btn">Find</string>
+    <string name="terminals_detail_search_placeholder">Filter terminal output lines...</string>
+    <string name="terminals_detail_filter_matches">%1$d matches</string>
+    <string name="terminals_detail_filter_no_matches">No output lines match this filter.</string>
+    <string name="terminals_detail_wrap_on">Wrap</string>
+    <string name="terminals_detail_wrap_off">Pan</string>
+    <string name="terminals_detail_jump_bottom">Bottom</string>
+    <string name="terminals_detail_copy_output">Copy output</string>
+    <string name="terminals_detail_screen_empty">No terminal output captured yet.</string>
+    <string name="terminals_detail_blocked_label">Waiting for input</string>
+    <string name="terminals_detail_blocked_fallback">Terminal is waiting for confirmation</string>
+    <string name="terminals_detail_partial_hint">Partial capture (%1$s): %2$s</string>
+    <string name="terminals_detail_more_keys_btn">More</string>
+    <string name="terminals_detail_prompt_placeholder">Send command or reply...</string>
+    <string name="terminals_detail_send_btn">Send</string>
+    <string name="terminals_detail_interrupt_btn">Interrupt (SIGINT)</string>
+    <string name="terminals_detail_kill_btn">Kill</string>
+    <string name="terminals_detail_remove_btn">Remove</string>
+
+    <!-- Confirmations -->
+    <string name="terminals_confirm_interrupt_title">Interrupt %1$s?</string>
+    <string name="terminals_confirm_interrupt_body">Sends SIGINT (Ctrl+C) to cancel the running foreground command without closing the terminal.</string>
+    <string name="terminals_confirm_interrupt_cta">Send SIGINT</string>
+    <string name="terminals_confirm_kill_title">Kill %1$s?</string>
+    <string name="terminals_confirm_kill_body">Terminates the terminal process immediately. Unsaved work inside the session may be lost.</string>
+    <string name="terminals_confirm_kill_cta">Kill Terminal</string>
+    <string name="terminals_confirm_remove_title">Remove %1$s?</string>
+    <string name="terminals_confirm_remove_body">Removes this finished terminal record from herdr-core.</string>
+    <string name="terminals_confirm_remove_cta">Remove</string>
+    <string name="terminals_confirm_enter_title">Confirm High-Risk Action</string>
+    <string name="terminals_confirm_enter_cta">Send Enter</string>
+
+    <!-- Launch Sheet -->
+    <string name="terminals_launch_sheet_title">Launch Terminal</string>
+    <string name="terminals_launch_sheet_subtitle">Start an agent CLI, template, or custom shell command</string>
+    <string name="terminals_launch_mode_preset">Preset</string>
+    <string name="terminals_launch_mode_command">Command</string>
+    <string name="terminals_launch_templates_label">Host Templates</string>
+    <string name="terminals_launch_cli_presets_label">Quick Agent CLI</string>
+    <string name="terminals_launch_task_label">Initial Task (optional)</string>
+    <string name="terminals_launch_task_placeholder">e.g. Review PR diff and run race tests</string>
+    <string name="terminals_launch_cmd_label">Command</string>
+    <string name="terminals_launch_cmd_placeholder">e.g. claude, codex, or go test ./...</string>
+    <string name="terminals_launch_machine_label">Target Machine</string>
+    <string name="terminals_launch_cwd_label">Working Directory (optional)</string>
+    <string name="terminals_launch_cwd_placeholder">/path/to/repo</string>
+    <string name="terminals_launch_name_label">Title / Name (optional)</string>
+    <string name="terminals_launch_name_placeholder">e.g. mobile-agent</string>
+    <string name="terminals_launch_defaults_hint">Defaults: keep after exit &#183; origin: mobile</string>
+    <string name="terminals_launch_err_select_preset">Select a preset or template first.</string>
+    <string name="terminals_launch_err_enter_command">Enter a command to launch.</string>
+
+    <!-- Toasts & Errors -->
+    <string name="terminals_toast_launched">Terminal launched</string>
+    <string name="terminals_toast_sent">Sent to terminal</string>
+    <string name="terminals_toast_key_sent">Sent key</string>
+    <string name="terminals_toast_cas_stale">Terminal left blocked state; refreshed</string>
+    <string name="terminals_toast_interrupted">Interrupt (SIGINT) sent</string>
+    <string name="terminals_toast_killed">Terminal killed</string>
+    <string name="terminals_toast_removed">Terminal removed</string>
+    <string name="terminals_toast_copied">Terminal output copied</string>
+    <string name="terminals_err_load">Unable to load terminals</string>
+    <string name="terminals_err_read">Unable to read terminal output</string>
+    <string name="terminals_err_action">Terminal action failed</string>
+    <string name="terminals_err_launch">Failed to launch terminal</string>
+</resources>

@@ -69,6 +69,12 @@ sealed interface AppRoute {
         val initialTitle: String = "",
         val returnRoute: AppRoute? = null,
     ) : AppRoute
+    data object Terminals : AppRoute
+    data class TerminalDetail(
+        val address: String,
+        val computerId: String = "",
+        val returnToLive: Boolean = false,
+    ) : AppRoute
 }
 
 data class MinimizedVoiceCall(
@@ -144,6 +150,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private var toastSeq = 0L
     private var toastDismissJob: Job? = null
     private var refreshJob: Job? = null
+    private var terminalsReturnTab: RootTab = RootTab.LIVE
 
     // Cold-start deep links arrive before the native core finishes booting, so
     // they are parked here and replayed once CoreBridge.start() succeeds (#620).
@@ -201,6 +208,19 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     val wikiMemory = WikiMemoryController(
         scope = viewModelScope,
         isNativeCoreActive = { _uiState.value.nativeCoreActive },
+        showToast = { message, isError -> showToast(message, isError = isError) },
+        strings = { resId -> appString(resId) },
+    )
+
+    /** Wave 4 herdr-core Terminals controller (TerminalsController.kt). */
+    val terminals = TerminalsController(
+        scope = viewModelScope,
+        isNativeCoreActive = { _uiState.value.nativeCoreActive },
+        refreshLiveScope = {
+            if (_uiState.value.nativeCoreActive) {
+                viewModelScope.launch(Dispatchers.IO) { refreshScopes(listOf("core", "live")) }
+            }
+        },
         showToast = { message, isError -> showToast(message, isError = isError) },
         strings = { resId -> appString(resId) },
     )
@@ -408,6 +428,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 viewModelScope.launch(Dispatchers.IO) {
                     refreshScopes(scopes)
                 }
+            }
+
+            "terminals.output" -> {
+                val data = event.data ?: return
+                runCatching { CoreBridgeJson.decodeFromJsonElement<TerminalAttachEventDto>(data) }
+                    .onSuccess { terminals.handleAttachEvent(it) }
             }
 
             "nav.replace" -> {
@@ -773,8 +799,41 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun openTerminals(returnTab: RootTab? = null) {
+        val currentTab = (_uiState.value.route as? AppRoute.Main)?.tab
+        terminalsReturnTab = returnTab ?: currentTab ?: terminalsReturnTab
+        _uiState.update { it.copy(route = AppRoute.Terminals) }
+    }
+
+    fun openTerminalDetail(
+        address: String,
+        computerId: String = "",
+        returnToLive: Boolean = false,
+    ) {
+        val cleanAddr = address.trim()
+        if (cleanAddr.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                route = AppRoute.TerminalDetail(
+                    address = cleanAddr,
+                    computerId = computerId.trim(),
+                    returnToLive = returnToLive,
+                ),
+            )
+        }
+    }
+
     fun navigateBack(): Boolean {
         return when (val route = _uiState.value.route) {
+            is AppRoute.TerminalDetail -> {
+                val dest = if (route.returnToLive) AppRoute.Main(RootTab.LIVE) else AppRoute.Terminals
+                _uiState.update { it.copy(route = dest) }
+                true
+            }
+            is AppRoute.Terminals -> {
+                _uiState.update { it.copy(route = AppRoute.Main(terminalsReturnTab)) }
+                true
+            }
             is AppRoute.DocumentReader -> {
                 val dest = route.returnRoute ?: AppRoute.Main(RootTab.LIBRARY)
                 _uiState.update { it.copy(route = dest) }
@@ -1660,6 +1719,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         voiceController.disconnect()
         docs.clearCaches()
         wikiMemory.reset()
+        terminals.reset()
         clearDemoRuntimeCaches()
         localMessages.clear()
         previousWorkStatuses.clear()
@@ -1887,6 +1947,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     override fun onCleared() {
         toastDismissJob?.cancel()
         refreshJob?.cancel()
+        terminals.reset()
         voiceController.disconnect()
         CoreBridge.stop()
         super.onCleared()

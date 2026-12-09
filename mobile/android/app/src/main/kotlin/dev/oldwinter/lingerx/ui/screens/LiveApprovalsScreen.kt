@@ -88,6 +88,8 @@ fun LiveApprovalsScreen(
     nativeCoreActive: Boolean = false,
     onSubmitDecision: ((roomId: String, decisionId: String, submission: DecisionSubmission, onDone: (Boolean, String?) -> Unit) -> Unit)? = null,
     currentActorId: String = "",
+    onOpenTerminals: () -> Unit = {},
+    onOpenTerminalDetail: (address: String, computerId: String) -> Unit = { _, _ -> },
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -171,6 +173,14 @@ fun LiveApprovalsScreen(
                 )
             }
             Spacer(Modifier.weight(1f))
+            TownCompactIconButton(
+                iconRes = R.drawable.ic_town_terminal,
+                contentDescription = stringResource(R.string.terminals_nav_a11y),
+                onClick = {
+                    haptics?.tick()
+                    onOpenTerminals()
+                },
+            )
             TownCompactIconButton(
                 iconRes = R.drawable.ic_town_refresh,
                 contentDescription = stringResource(R.string.common_refresh),
@@ -413,6 +423,10 @@ fun LiveApprovalsScreen(
                         ) { idx, term ->
                             BlockedTerminalRow(
                                 terminal = term,
+                                onOpenDetail = {
+                                    haptics?.tick()
+                                    onOpenTerminalDetail(term.address, term.computerId)
+                                },
                                 onSendKey = { keyText ->
                                     haptics?.confirm()
                                     onReplyTerminal(term, keyText)
@@ -491,6 +505,7 @@ fun LiveApprovalsScreen(
 @Composable
 private fun BlockedTerminalRow(
     terminal: BlockedTerminalDto,
+    onOpenDetail: () -> Unit,
     onSendKey: (String) -> Unit,
     onSnooze: (() -> Unit)? = null,
 ) {
@@ -504,7 +519,10 @@ private fun BlockedTerminalRow(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(role = Role.Button, onClick = onOpenDetail),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -531,15 +549,22 @@ private fun BlockedTerminalRow(
                 label = stringResource(R.string.live_terminal_waiting),
                 dotColor = colors.warn,
             )
+            TownIcon(
+                resId = R.drawable.ic_town_chevron_right,
+                contentDescription = null,
+                size = 15.dp,
+                tint = colors.inkSubtle,
+            )
         }
 
-        // Warm obsidian monospace plate (zero cold blue-slate cast)
+        // Warm obsidian monospace plate (zero cold blue-slate cast); tapping opens Terminal Detail
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
                 .background(colors.codePlateBg)
                 .border(0.75.dp, colors.codePlateBorder, RoundedCornerShape(10.dp))
+                .clickable(role = Role.Button, onClick = onOpenDetail)
                 .padding(horizontal = 11.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
