@@ -10,6 +10,30 @@ plugins {
 val hasPrebuiltCore = file("src/main/jniLibs/arm64-v8a/liblingercore.so").exists() ||
     file("src/main/jniLibs/x86_64/liblingercore.so").exists()
 
+val releaseVersionName: String = (findProperty("lingerVersionName") as String?)
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?: "0.1.0"
+
+fun computeVersionCode(version: String): Int {
+    val core = version.substringBefore('-').substringBefore('+')
+    val parts = core.split('.').mapNotNull { it.toIntOrNull() }
+    val major = parts.getOrElse(0) { 0 }.coerceIn(0, 999)
+    val minor = parts.getOrElse(1) { 0 }.coerceIn(0, 99)
+    val patch = parts.getOrElse(2) { 0 }.coerceIn(0, 99)
+    // Offset above legacy MyGo builds so existing installations upgrade in place.
+    return 1_000_000 + major * 10_000 + minor * 100 + patch
+}
+
+val releaseVersionCode: Int = (findProperty("lingerVersionCode") as String?)
+    ?.trim()
+    ?.toIntOrNull()
+    ?.takeIf { it > 0 }
+    ?: computeVersionCode(releaseVersionName)
+
+val releaseKeystorePath: String = System.getenv("ANDROID_KEYSTORE_PATH").orEmpty().trim()
+val hasReleaseKeystore: Boolean = releaseKeystorePath.isNotEmpty() && file(releaseKeystorePath).isFile
+
 android {
     namespace = "dev.oldwinter.lingerx"
     compileSdk = 36
@@ -17,11 +41,11 @@ android {
     ndkVersion = "27.2.12479018"
 
     defaultConfig {
-        applicationId = "dev.oldwinter.lingerx"
+        applicationId = "dev.oldwinter.lingerx.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0-compose"
+        versionCode = releaseVersionCode
+        versionName = releaseVersionName
 
         vectorDrawables {
             useSupportLibrary = false
@@ -44,6 +68,19 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD").orEmpty()
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS").orEmpty().ifBlank { "lingerx" }
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: System.getenv("ANDROID_KEYSTORE_PASSWORD").orEmpty()
+            }
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
@@ -52,6 +89,11 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -123,8 +165,9 @@ dependencies {
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
 
-    // Biometric / device-credential App Lock.
+    // Biometric / device-credential App Lock (pin Fragment >= 1.3.0 for ActivityResult).
     implementation(libs.androidx.biometric)
+    implementation(libs.androidx.fragment.ktx)
 
     // Native LiveKit WebRTC SDK for Live Voice microphone streaming (16 KB ELF aligned).
     implementation(libs.livekit.android)

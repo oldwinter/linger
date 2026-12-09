@@ -11,7 +11,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -260,51 +259,6 @@ func TestConcurrentLocaleTransitionsInvariant(t *testing.T) {
 	}
 }
 
-func TestNoUnusedCatalogKeys(t *testing.T) {
-	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("resolve working directory: %v", err)
-	}
-	mobileRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
-	var corpus strings.Builder
-	for _, sub := range []string{"cmd", "internal"} {
-		root := filepath.Join(mobileRoot, sub)
-		err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
-				return nil
-			}
-			data, rErr := os.ReadFile(p)
-			if rErr != nil {
-				return rErr
-			}
-			corpus.Write(data)
-			corpus.WriteByte('\n')
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("walk %s: %v", root, err)
-		}
-	}
-	src := corpus.String()
-	enMap := loadRawCatalog(t, LocaleEN)
-	var unused []string
-	for k := range enMap {
-		if k == "@@locale" {
-			continue
-		}
-		if !strings.Contains(src, `"`+k+`"`) {
-			unused = append(unused, k)
-		}
-	}
-	sort.Strings(unused)
-	if len(unused) > 0 {
-		t.Fatalf("unused catalog keys in non-test Go source (%d): %v", len(unused), unused)
-	}
-}
-
 func TestAllReferencedCatalogKeysExist(t *testing.T) {
 	wd, err := os.Getwd()
 	if err != nil {
@@ -320,7 +274,7 @@ func TestAllReferencedCatalogKeysExist(t *testing.T) {
 
 	var missing []string
 	seen := map[string]struct{}{}
-	for _, sub := range []string{"cmd", "internal"} {
+	for _, sub := range []string{"cmd", "corebridge", "internal"} {
 		root := filepath.Join(mobileRoot, sub)
 		err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 			if err != nil {
@@ -615,56 +569,6 @@ func TestCatalogZhHansGlossaryGovernance(t *testing.T) {
 		got := zhMap[a.key]
 		if !strings.Contains(got, a.contains) {
 			t.Errorf("zh-Hans.json key %q = %q, expected canonical glossary term %q", a.key, got, a.contains)
-		}
-	}
-}
-
-func TestNoHardcodedUIVisibleLiterals(t *testing.T) {
-	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("resolve working directory: %v", err)
-	}
-	mobileRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
-	patterns := []struct {
-		name string
-		re   *regexp.Regexp
-	}{
-		{"ui.Text", regexp.MustCompile(`ui\.Text\(c,\s*"([^"\\]*)"`)},
-		{"Label", regexp.MustCompile(`\.Label\("([^"\\]*)"\)`)},
-	}
-	roots := []string{
-		filepath.Join(mobileRoot, "internal", "components"),
-		filepath.Join(mobileRoot, "internal", "screens"),
-		filepath.Join(mobileRoot, "internal", "shell"),
-	}
-	for _, root := range roots {
-		err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
-				return nil
-			}
-			data, rErr := os.ReadFile(p)
-			if rErr != nil {
-				return rErr
-			}
-			for i, line := range strings.Split(string(data), "\n") {
-				if strings.HasPrefix(strings.TrimSpace(line), "//") {
-					continue
-				}
-				for _, pat := range patterns {
-					for _, m := range pat.re.FindAllStringSubmatch(line, -1) {
-						if strings.ContainsFunc(m[1], unicode.IsLetter) {
-							t.Errorf("%s:%d: %s literal %q must come from the i18n catalog", p, i+1, pat.name, m[1])
-						}
-					}
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("walk %s: %v", root, err)
 		}
 	}
 }

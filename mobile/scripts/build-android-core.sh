@@ -112,7 +112,6 @@ build_abi() {
       CGO_LDFLAGS="-Wl,-z,max-page-size=16384" \
       go build \
         -trimpath \
-        -tags corebridge \
         -buildmode=c-shared \
         -ldflags "-s -w -extldflags '-Wl,-z,max-page-size=16384 -Wl,-soname,liblingercore.so'" \
         -o "${out_so}" \

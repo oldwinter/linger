@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Verify Mobile Hybrid v2 invariants:
-#   1. Zero forbidden MyGo/WebRTC/Opus/purego imports across corebridge packages
-#   2. Race-enabled Go unit tests under -tags corebridge
+#   1. Zero forbidden legacy MyGo/WebRTC/Opus/purego imports across core packages
+#   2. Race-enabled Go unit tests across shared mobile packages and corebridge
 #   3. Host C ABI shared library smoke build (./cmd/liblingercore)
 #   4. Android EN vs zh-rCN strings.xml key/format parity & ASCII-clean base strings
 #   5. Canonical 24 agent avatars present under mobile/android/app/src/main/res/drawable-nodpi/
@@ -157,7 +157,7 @@ if [[ "${1:-}" == "--verify-apk" ]]; then
   exit 0
 fi
 
-echo "==> [1/5] Checking -tags corebridge dependency isolation..."
+echo "==> [1/5] Checking mobile Go core dependency isolation..."
 python3 - "${MOBILE_DIR}" <<'PY'
 import subprocess, sys
 
@@ -171,6 +171,7 @@ packages = [
     "./internal/deeplink",
     "./internal/discovery",
     "./internal/edgemodel",
+    "./internal/herdr",
     "./internal/i18n",
     "./internal/pushbridge",
     "./internal/qrscan",
@@ -191,7 +192,7 @@ forbidden = (
 failed = False
 for pkg in packages:
     res = subprocess.run(
-        ["go", "list", "-tags", "corebridge", "-f", '{{join .Deps "\\n"}}', pkg],
+        ["go", "list", "-f", '{{join .Deps "\\n"}}', pkg],
         cwd=mobile_dir,
         capture_output=True,
         text=True,
@@ -202,23 +203,24 @@ for pkg in packages:
         continue
     leaks = [d for d in res.stdout.splitlines() if any(f in d for f in forbidden)]
     if leaks:
-        print(f"ERROR: {pkg} leaks forbidden deps under -tags corebridge: {leaks[:8]}", file=sys.stderr)
+        print(f"ERROR: {pkg} leaks forbidden deps: {leaks[:8]}", file=sys.stderr)
         failed = True
 if failed:
     sys.exit(1)
-print(f"OK: {len(packages)} corebridge packages have zero forbidden imports")
+print(f"OK: {len(packages)} mobile core packages have zero forbidden imports")
 PY
 
-echo "==> [2/5] Running -tags corebridge Go vet & race tests..."
+echo "==> [2/5] Running mobile core Go vet & race tests..."
 (
   cd "${MOBILE_DIR}"
-  go vet -tags corebridge ./corebridge/... ./cmd/liblingercore/... ./internal/qrscan/...
-  go test -race -count=1 -tags corebridge \
+  go vet ./corebridge/... ./cmd/liblingercore/... ./internal/qrscan/...
+  go test -race -count=1 \
     ./internal/i18n/... \
     ./internal/config/... \
     ./internal/cache/... \
     ./internal/deeplink/... \
     ./internal/discovery/... \
+    ./internal/herdr/... \
     ./internal/pushbridge/... \
     ./internal/qrscan/... \
     ./internal/relaytransport/... \
@@ -237,7 +239,7 @@ case "$(uname -s)" in
 esac
 (
   cd "${MOBILE_DIR}"
-  CGO_ENABLED=1 go build -tags corebridge -buildmode=c-shared -o "${SMOKE_LIB}" ./cmd/liblingercore
+  CGO_ENABLED=1 go build -buildmode=c-shared -o "${SMOKE_LIB}" ./cmd/liblingercore
 )
 if [[ ! -s "${SMOKE_LIB}" || ! -s "${SMOKE_DIR}/liblingercore.h" ]]; then
   echo "ERROR: Missing C ABI smoke build output or generated header" >&2
