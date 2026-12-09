@@ -781,6 +781,13 @@ func escalateQuotaWaitingTaskTx(
 	} else if err != nil {
 		return QuotaResumeDecision{}, err
 	}
+	if _, err := queries.FinishActiveQuotaResetRemindersForTask(ctx, store.FinishActiveQuotaResetRemindersForTaskParams{
+		Detail:   "task escalated to manual quota intervention",
+		TenantID: snapshot.TenantID,
+		TaskID:   snapshot.TaskID,
+	}); err != nil {
+		return QuotaResumeDecision{}, err
+	}
 	report := formatQuotaEscalationReport(snapshot.Title, snapshot.TaskID, maxResumes, waitReason, snapshot.Quiet)
 	if err := appendTaskReport(ctx, queries, snapshot, generation, report); err != nil {
 		return QuotaResumeDecision{}, err

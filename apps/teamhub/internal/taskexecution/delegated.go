@@ -432,6 +432,19 @@ func setDelegatedTaskStatus(
 	if updated != 1 {
 		return 0, ErrConflict
 	}
+	if snapshot.WorkItemState == "waiting" && (toStatus == "running" || toStatus == "canceled") {
+		detail := "task resumed before quota reset deadline"
+		if toStatus == "canceled" {
+			detail = "task stopped before quota reset deadline"
+		}
+		if _, err := queries.FinishActiveQuotaResetRemindersForTask(ctx, store.FinishActiveQuotaResetRemindersForTaskParams{
+			Detail:   detail,
+			TenantID: snapshot.TenantID,
+			TaskID:   snapshot.TaskID,
+		}); err != nil {
+			return 0, err
+		}
+	}
 	primaryRoomIDs := []string{snapshot.EventRoomID}
 	// Execution Events go to the Task's work Room. The origin Room, or the
 	// home Room of a Task Live started, lists its running background Tasks and

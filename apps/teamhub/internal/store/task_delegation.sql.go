@@ -421,11 +421,27 @@ const setDelegatedTaskStatus = `-- name: SetDelegatedTaskStatus :execrows
 UPDATE work_items
 SET task_execution_status=$1::text,
     task_execution_reason_code=$2::text,
-    state=CASE WHEN $1::text='running' AND state IN ('waiting', 'resolved') THEN 'in_progress' ELSE state END,
+    state=CASE
+        WHEN $1::text='running' AND state IN ('waiting', 'resolved') THEN 'in_progress'
+        WHEN $1::text='canceled' AND state='waiting' THEN 'in_progress'
+        ELSE state
+    END,
     resolution=CASE WHEN $1::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE resolution END,
-    wait_reason=CASE WHEN $1::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE wait_reason END,
-    wake_source=CASE WHEN $1::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE wake_source END,
-    snoozed_until=CASE WHEN $1::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE snoozed_until END,
+    wait_reason=CASE
+        WHEN ($1::text='running' AND state IN ('waiting', 'resolved'))
+          OR ($1::text='canceled' AND state='waiting') THEN NULL
+        ELSE wait_reason
+    END,
+    wake_source=CASE
+        WHEN ($1::text='running' AND state IN ('waiting', 'resolved'))
+          OR ($1::text='canceled' AND state='waiting') THEN NULL
+        ELSE wake_source
+    END,
+    snoozed_until=CASE
+        WHEN ($1::text='running' AND state IN ('waiting', 'resolved'))
+          OR ($1::text='canceled' AND state='waiting') THEN NULL
+        ELSE snoozed_until
+    END,
     task_execution_revision=task_execution_revision+1,
     task_execution_updated_at=clock_timestamp(),
     task_next_reconcile_at=clock_timestamp(),
@@ -451,7 +467,9 @@ type SetDelegatedTaskStatusParams struct {
 }
 
 // A Meta input or stop changes a Task outside the Worker lease, so it
-// releases any lease and makes the Task due at once.
+// releases any lease and makes the Task due at once. Stopping a waiting Task
+// also leaves waiting and clears its stale wait metadata so it cannot remain
+// wedged in a waiting+canceled state.
 func (q *Queries) SetDelegatedTaskStatus(ctx context.Context, arg SetDelegatedTaskStatusParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setDelegatedTaskStatus,
 		arg.NextStatus,
