@@ -5437,6 +5437,11 @@ export interface components {
       include_frontmatter: boolean;
       /** @default true */
       anonymize_contacts: boolean;
+      /**
+       * @description When true (default), strictly exports only pages approved via wiki_page_display_states.publish_approved or strict YAML boolean publish: true. Permanently private collections are always blocked.
+       * @default true
+       */
+      only_published: boolean;
     };
     WikiGardenRedaction: {
       kind: string;
@@ -5453,6 +5458,12 @@ export interface components {
       original_markdown: string;
       sanitized_markdown: string;
       redactions: components["schemas"]["WikiGardenRedaction"][];
+      /** @description Whether the owner explicitly approved this page in wiki_page_display_states.publish_approved. */
+      publish_approved?: boolean;
+      /** @description Whether this page's YAML frontmatter declares strict boolean publish: true. */
+      frontmatter_publish?: boolean;
+      /** @description Whether this page currently passes the fail-closed Public Garden allowlist. */
+      allowlisted?: boolean;
     };
     WikiGardenExportResponse: {
       /** @description Always false on 200 OK; secret-blocked responses return HTTP 422 with blocked=true. */

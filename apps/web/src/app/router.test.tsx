@@ -285,7 +285,11 @@ describe("Web app route contract", () => {
       new QueryClient({ defaultOptions: { queries: { retry: false } } }),
       createTestTeamHubRuntime(),
     );
-    for (const path of ["/shared-room-history", "/oauth/composio-complete"]) {
+    for (const path of [
+      "/shared-room-history",
+      "/s/garden/:token",
+      "/oauth/composio-complete",
+    ]) {
       const route = routes.find((entry) => entry.path === path);
       expect(route?.ErrorBoundary).toBeTypeOf("function");
     }
@@ -632,13 +636,17 @@ describe("Web app route contract", () => {
     queryClient.clear();
   });
 
-  it("provides HydrateFallback on /shared-room-history and /connect-computer", () => {
+  it("provides HydrateFallback on /shared-room-history, /s/garden/:token, and /connect-computer", () => {
     const routes = createAppRoutes(
       new QueryClient({ defaultOptions: { queries: { retry: false } } }),
       createTestTeamHubRuntime(),
     );
 
-    for (const path of ["/shared-room-history", "/connect-computer"]) {
+    for (const path of [
+      "/shared-room-history",
+      "/s/garden/:token",
+      "/connect-computer",
+    ]) {
       const route = routes.find((candidate) => candidate.path === path);
       expect(route).toBeDefined();
       expect(route?.HydrateFallback).toBe(InitialAppLoading);

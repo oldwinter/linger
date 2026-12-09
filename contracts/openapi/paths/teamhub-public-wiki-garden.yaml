@@ -37,3 +37,187 @@ exportGarden:
               $ref: "../components/wiki-sync.yaml#/components/schemas/WikiGardenBlockedResponse"
       "503":
         $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+publishApprovals:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  get:
+    tags: [Personal Wiki]
+    operationId: listPersonalWikiGardenPublishApprovals
+    summary: Preview Public Garden publish allowlist status across the owner's Personal Wiki pages.
+    responses:
+      "200":
+        description: Per-page allowlist eligibility, DB publish_approved flag, and strict frontmatter publish flag.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wiki-sync.yaml#/components/schemas/WikiGardenPublishApprovalsResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  put:
+    tags: [Personal Wiki]
+    operationId: putPersonalWikiGardenPublishApprovals
+    summary: Update explicit owner publish_approved flags for eligible Personal Wiki pages.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/wiki-sync.yaml#/components/schemas/PutWikiGardenPublishApprovalsRequest"
+    responses:
+      "200":
+        description: Updated Public Garden allowlist preview.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wiki-sync.yaml#/components/schemas/WikiGardenPublishApprovalsResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+snapshots:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  get:
+    tags: [Personal Wiki]
+    operationId: listPersonalWikiGardenSnapshots
+    summary: List the authenticated Human's Public Garden snapshots without exposing raw share tokens.
+    responses:
+      "200":
+        description: Owner's Public Garden snapshots ordered newest first.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wiki-sync.yaml#/components/schemas/WikiGardenSnapshotListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  post:
+    tags: [Personal Wiki]
+    operationId: createPersonalWikiGardenSnapshot
+    summary: Freeze approved and sanitized Personal Wiki pages into an immutable Public Garden snapshot.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/wiki-sync.yaml#/components/schemas/CreateWikiGardenSnapshotRequest"
+    responses:
+      "201":
+        description: Created immutable Public Garden snapshot with a one-time share token.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wiki-sync.yaml#/components/schemas/WikiGardenSnapshotSummary"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "422":
+        description: Snapshot creation hard-blocked because the secret scanner detected potential credentials.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wiki-sync.yaml#/components/schemas/WikiGardenBlockedResponse"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+snapshotItem:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: snapshotId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+  delete:
+    tags: [Personal Wiki]
+    operationId: revokePersonalWikiGardenSnapshot
+    summary: Revoke a Public Garden snapshot immediately invalidating public read and guide access.
+    responses:
+      "204":
+        description: Snapshot revoked.
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+sharedRead:
+  post:
+    tags: [Personal Wiki]
+    operationId: readSharedWikiGarden
+    summary: Read an immutable Public Garden snapshot and its approved pages using an opaque token in the POST body.
+    security: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/wiki-sync.yaml#/components/schemas/ReadSharedWikiGardenRequest"
+    responses:
+      "200":
+        description: Frozen sanitized Public Garden snapshot metadata, page index, active page, and safe link graph.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wiki-sync.yaml#/components/schemas/ReadSharedWikiGardenResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+sharedAsk:
+  post:
+    tags: [Personal Wiki]
+    operationId: askSharedWikiGarden
+    summary: Ask the read-only Public Garden guide a question grounded strictly in the frozen snapshot pages.
+    security: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/wiki-sync.yaml#/components/schemas/AskSharedWikiGardenRequest"
+    responses:
+      "200":
+        description: Snapshot-grounded prose answer and structured page citations.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wiki-sync.yaml#/components/schemas/AskSharedWikiGardenResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "429":
+        description: Public Garden guide rate limit exceeded.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

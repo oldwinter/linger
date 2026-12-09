@@ -3058,6 +3058,66 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** Preview Public Garden publish allowlist status across the owner's Personal Wiki pages. */
+    get: operations["listPersonalWikiGardenPublishApprovals"];
+    /** Update explicit owner publish_approved flags for eligible Personal Wiki pages. */
+    put: operations["putPersonalWikiGardenPublishApprovals"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List the authenticated Human's Public Garden snapshots without exposing raw share tokens. */
+    get: operations["listPersonalWikiGardenSnapshots"];
+    put?: never;
+    /** Freeze approved and sanitized Personal Wiki pages into an immutable Public Garden snapshot. */
+    post: operations["createPersonalWikiGardenSnapshot"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots/{snapshotId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        snapshotId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Revoke a Public Garden snapshot immediately invalidating public read and guide access. */
+    delete: operations["revokePersonalWikiGardenSnapshot"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/personal-wiki/graph": {
     parameters: {
       query?: never;
@@ -4309,6 +4369,40 @@ export interface paths {
     get?: never;
     put?: never;
     post: operations["readRoomHistoryShareAsset"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/shared-wiki-garden/read": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Read an immutable Public Garden snapshot and its approved pages using an opaque token in the POST body. */
+    post: operations["readSharedWikiGarden"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/shared-wiki-garden/ask": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Ask the read-only Public Garden guide a question grounded strictly in the frozen snapshot pages. */
+    post: operations["askSharedWikiGarden"];
     delete?: never;
     options?: never;
     head?: never;
@@ -13078,6 +13172,11 @@ export interface components {
       include_frontmatter: boolean;
       /** @default true */
       anonymize_contacts: boolean;
+      /**
+       * @description When true (default), strictly exports only pages approved via wiki_page_display_states.publish_approved or strict YAML boolean publish: true. Permanently private collections are always blocked.
+       * @default true
+       */
+      only_published: boolean;
     };
     WikiGardenRedaction: {
       kind: string;
@@ -13094,6 +13193,12 @@ export interface components {
       original_markdown: string;
       sanitized_markdown: string;
       redactions: components["schemas"]["WikiGardenRedaction"][];
+      /** @description Whether the owner explicitly approved this page in wiki_page_display_states.publish_approved. */
+      publish_approved?: boolean;
+      /** @description Whether this page's YAML frontmatter declares strict boolean publish: true. */
+      frontmatter_publish?: boolean;
+      /** @description Whether this page currently passes the fail-closed Public Garden allowlist. */
+      allowlisted?: boolean;
     };
     WikiGardenExportResponse: {
       /** @description Always false on 200 OK; secret-blocked responses return HTTP 422 with blocked=true. */
@@ -13120,6 +13225,60 @@ export interface components {
       code: string;
       message: string;
       findings: components["schemas"]["AgentPackageSecretFinding"][];
+    };
+    /** @enum {string} */
+    WikiGardenPublishBlockedReason: "private_collection";
+    WikiGardenPublishApprovalItem: {
+      page_key: string;
+      document_id: components["schemas"]["Id"];
+      slug: string;
+      title: string;
+      collection: string;
+      /** @description False for permanently private collections (contacts, clients, sessions, timeline, daily, private) and index files. */
+      eligible: boolean;
+      blocked_reason?: components["schemas"]["WikiGardenPublishBlockedReason"];
+      publish_approved: boolean;
+      frontmatter_publish: boolean;
+      allowlisted: boolean;
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    WikiGardenPublishApprovalsResponse: {
+      items: components["schemas"]["WikiGardenPublishApprovalItem"][];
+    };
+    WikiGardenPublishApprovalUpdate: {
+      page_key: string;
+      publish_approved: boolean;
+    };
+    PutWikiGardenPublishApprovalsRequest: {
+      updates: components["schemas"]["WikiGardenPublishApprovalUpdate"][];
+    };
+    WikiGardenSnapshotSummary: {
+      id: components["schemas"]["Id"];
+      title: string;
+      description: string;
+      wiki_revision_id: string;
+      page_count: number;
+      guide_enabled: boolean;
+      revoked: boolean;
+      revoked_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+      /** @description One-time opaque share token returned only when the snapshot is created. */
+      token?: string;
+      /** @description Relative browser route for the one-time share token returned only on creation. */
+      share_path?: string;
+    };
+    WikiGardenSnapshotListResponse: {
+      items: components["schemas"]["WikiGardenSnapshotSummary"][];
+    };
+    CreateWikiGardenSnapshotRequest: {
+      title?: string;
+      description?: string;
+      /** @default false */
+      guide_enabled: boolean;
+      /** @default markdown */
+      link_format: components["schemas"]["WikiSyncLinkFormat"];
+      /** @default true */
+      anonymize_contacts: boolean;
     };
     /**
      * @description hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
@@ -14073,6 +14232,88 @@ export interface components {
       /** Format: int64 */
       next_after: number;
       items: components["schemas"]["RoomHistoryMessage"][];
+    };
+    ReadSharedWikiGardenRequest: {
+      token: string;
+      page_slug?: string;
+    };
+    SharedWikiGardenSnapshotMeta: {
+      id: components["schemas"]["Id"];
+      title: string;
+      description: string;
+      page_count: number;
+      guide_enabled: boolean;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    SharedWikiGardenPageSummary: {
+      slug: string;
+      title: string;
+      collection: string;
+      sha256: string;
+      excerpt?: string;
+    };
+    SharedWikiGardenBacklink: {
+      slug: string;
+      title: string;
+      collection: string;
+    };
+    SharedWikiGardenActivePage: {
+      slug: string;
+      title: string;
+      collection: string;
+      sanitized_markdown: string;
+      sha256: string;
+      backlinks: components["schemas"]["SharedWikiGardenBacklink"][];
+    };
+    SharedWikiGardenGraphNode: {
+      slug: string;
+      title: string;
+      collection: string;
+    };
+    SharedWikiGardenGraphEdge: {
+      source_slug: string;
+      target_slug: string;
+    };
+    SharedWikiGardenGraph: {
+      nodes: components["schemas"]["SharedWikiGardenGraphNode"][];
+      edges: components["schemas"]["SharedWikiGardenGraphEdge"][];
+    };
+    ReadSharedWikiGardenResponse: {
+      snapshot: components["schemas"]["SharedWikiGardenSnapshotMeta"];
+      pages: components["schemas"]["SharedWikiGardenPageSummary"][];
+      active_page?: components["schemas"]["SharedWikiGardenActivePage"];
+      graph: components["schemas"]["SharedWikiGardenGraph"];
+    };
+    /** @enum {string} */
+    SharedWikiGardenAskHistoryRole: "user" | "assistant";
+    SharedWikiGardenAskHistoryMessage: {
+      role: components["schemas"]["SharedWikiGardenAskHistoryRole"];
+      content: string;
+    };
+    AskSharedWikiGardenRequest: {
+      token: string;
+      question: string;
+      history?: components["schemas"]["SharedWikiGardenAskHistoryMessage"][];
+    };
+    /** @enum {string} */
+    SharedWikiGardenGuideMode: "model" | "extractive_fallback" | "out_of_scope";
+    SharedWikiGardenCitation: {
+      page_slug: string;
+      title: string;
+      excerpt: string;
+    };
+    /** @enum {string} */
+    SharedWikiGardenSandboxGuarantee:
+      | "snapshot_only"
+      | "zero_tools"
+      | "zero_personal_data"
+      | "zero_persistence";
+    AskSharedWikiGardenResponse: {
+      answer: string;
+      grounded: boolean;
+      mode: components["schemas"]["SharedWikiGardenGuideMode"];
+      citations: components["schemas"]["SharedWikiGardenCitation"][];
+      sandbox_guarantees: components["schemas"]["SharedWikiGardenSandboxGuarantee"][];
     };
     /** @enum {string} */
     DocumentAgentMentionRelationshipV1: "sponsor" | "ordinary_direct";
@@ -22179,6 +22420,150 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
+  listPersonalWikiGardenPublishApprovals: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Per-page allowlist eligibility, DB publish_approved flag, and strict frontmatter publish flag. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiGardenPublishApprovalsResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  putPersonalWikiGardenPublishApprovals: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PutWikiGardenPublishApprovalsRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Public Garden allowlist preview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiGardenPublishApprovalsResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listPersonalWikiGardenSnapshots: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Owner's Public Garden snapshots ordered newest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiGardenSnapshotListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  createPersonalWikiGardenSnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateWikiGardenSnapshotRequest"];
+      };
+    };
+    responses: {
+      /** @description Created immutable Public Garden snapshot with a one-time share token. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiGardenSnapshotSummary"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      /** @description Snapshot creation hard-blocked because the secret scanner detected potential credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiGardenBlockedResponse"];
+        };
+      };
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  revokePersonalWikiGardenSnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        snapshotId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Snapshot revoked. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   getPersonalKnowledgeGraphVisualization: {
     parameters: {
       query?: never;
@@ -24411,6 +24796,70 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  readSharedWikiGarden: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ReadSharedWikiGardenRequest"];
+      };
+    };
+    responses: {
+      /** @description Frozen sanitized Public Garden snapshot metadata, page index, active page, and safe link graph. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ReadSharedWikiGardenResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  askSharedWikiGarden: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AskSharedWikiGardenRequest"];
+      };
+    };
+    responses: {
+      /** @description Snapshot-grounded prose answer and structured page citations. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AskSharedWikiGardenResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      /** @description Public Garden guide rate limit exceeded. */
+      429: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   listDocumentAgentMentionCandidates: {

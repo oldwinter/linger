@@ -235,6 +235,10 @@ type App struct {
 	lifeAlchemy                lifeAlchemyService
 	wikiSyncStoreOverride      wikiSyncStore
 	wikiCorrectionSinkOverride WikiCorrectionSink
+	wikiGardenStoreOverride    wikiGardenSnapshotStore
+	wikiGardenGuideOverride    wikiGardenGuideRunner
+	wikiGardenGuideOnce        sync.Once
+	wikiGardenGuide            wikiGardenGuideRunner
 	agentMessages              *agentmessages.Service
 	canvas                     *agentconnectedapps.Canvas
 	mailCanvas                 *mailcanvas.Service

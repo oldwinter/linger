@@ -17,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/wikisync"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -36,11 +37,17 @@ const (
 	maxWikiGardenFindings     = 200
 )
 
+var errGardenPrivateCollectionBlocked = errors.New("private wiki collection cannot be published to public garden")
+
 type wikiSyncStore interface {
 	GetPersonalWiki(ctx context.Context, accountID, tenantID string) (document.PersonalWiki, error)
 	GetCurrentWikiDocumentRevision(ctx context.Context, actorID string) (document.WikiDocumentRevision, error)
 	OpenWikiDocumentVersion(ctx context.Context, actorID, wikiRevisionID, documentID, documentVersionID string) (io.ReadCloser, error)
 	SponsorAccountForActor(ctx context.Context, tenantID, actorID string) (string, error)
+}
+
+type wikiSyncPublishApprovalReader interface {
+	ListPublishApprovedPageKeys(ctx context.Context, tenantID, ownerActorID string) (map[string]bool, error)
 }
 
 // WikiCorrectionInput describes one non-conflicting local Git/Obsidian Vault
@@ -71,6 +78,27 @@ type WikiCorrectionSink interface {
 type defaultWikiSyncStore struct {
 	documents     *document.Service
 	agentPackages agentPackageService
+	queries       *store.Queries
+}
+
+func (s defaultWikiSyncStore) ListPublishApprovedPageKeys(ctx context.Context, tenantID, ownerActorID string) (map[string]bool, error) {
+	if s.queries == nil {
+		return map[string]bool{}, nil
+	}
+	rows, err := s.queries.ListWikiPublishApprovedPages(ctx, store.ListWikiPublishApprovedPagesParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if row.PublishApproved {
+			out[wikisync.NormalizeGardenPageLookupKey(row.PageKey)] = true
+		}
+	}
+	return out, nil
 }
 
 func (s defaultWikiSyncStore) GetPersonalWiki(ctx context.Context, accountID, tenantID string) (document.PersonalWiki, error) {
@@ -229,7 +257,7 @@ func (a *App) wikiSyncStore() wikiSyncStore {
 	if a.wikiSyncStoreOverride != nil {
 		return a.wikiSyncStoreOverride
 	}
-	return defaultWikiSyncStore{documents: a.documents, agentPackages: a.agentPackages}
+	return defaultWikiSyncStore{documents: a.documents, agentPackages: a.agentPackages, queries: a.queries}
 }
 
 func (a *App) wikiCorrectionSink() WikiCorrectionSink {
@@ -613,28 +641,33 @@ type gardenExportParams struct {
 	LinkFormat         wikisync.GardenLinkFormat
 	IncludeFrontmatter bool
 	AnonymizeContacts  bool
+	OnlyPublished      bool
 }
 
 type gardenExportOutcome struct {
-	Blocked  bool
-	Findings []wikisync.SecretFinding
-	Pages    []gardenExportPageData
+	WikiRevisionID string
+	Blocked        bool
+	Findings       []wikisync.SecretFinding
+	Pages          []gardenExportPageData
 }
 
 type gardenExportPageData struct {
-	DocumentID        string
-	PageKey           string
-	Slug              string
-	Title             string
-	Collection        string
-	UpdatedAt         time.Time
-	OriginalMarkdown  string
-	SanitizedMarkdown string
-	Redactions        []wikisync.GardenRedaction
+	DocumentID         string
+	PageKey            string
+	Slug               string
+	Title              string
+	Collection         string
+	UpdatedAt          time.Time
+	OriginalMarkdown   string
+	SanitizedMarkdown  string
+	Redactions         []wikisync.GardenRedaction
+	PublishApproved    bool
+	FrontmatterPublish bool
+	Allowlisted        bool
 }
 
 func (a *App) exportAgentWikiGarden(c *gin.Context) {
-	_, ownerActorID, ok := a.authorizeAgentWikiSync(c, wikiGardenExportAction)
+	auth, ownerActorID, ok := a.authorizeAgentWikiSync(c, wikiGardenExportAction)
 	if !ok {
 		return
 	}
@@ -642,12 +675,19 @@ func (a *App) exportAgentWikiGarden(c *gin.Context) {
 	if !a.decodeAgentRequest(c, &req) {
 		return
 	}
-	params, err := parseGardenExportParams(req.DocumentId, req.PageKey, req.Collection, (*string)(req.LinkFormat), req.IncludeFrontmatter, req.AnonymizeContacts)
+	// Agent CLI Knowledge Garden export is strictly fail-closed allowlist-only:
+	// an Agent may never disable only_published to export unapproved pages.
+	if req.OnlyPublished != nil && !*req.OnlyPublished {
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "only_published cannot be disabled for Agent Knowledge Garden export")
+		return
+	}
+	onlyPublished := true
+	params, err := parseGardenExportParams(req.DocumentId, req.PageKey, req.Collection, (*string)(req.LinkFormat), req.IncludeFrontmatter, req.AnonymizeContacts, &onlyPublished)
 	if err != nil {
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, err.Error())
 		return
 	}
-	outcome, err := runWikiGardenExport(c.Request.Context(), a.wikiSyncStore(), ownerActorID, params)
+	outcome, err := runWikiGardenExport(c.Request.Context(), a.wikiSyncStore(), auth.TenantID, ownerActorID, params)
 	if a.writeAgentWikiSyncError(c, "export Wiki for Knowledge Garden", err) {
 		return
 	}
@@ -667,7 +707,7 @@ func (a *App) exportAgentWikiGarden(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, api.WikiGardenBlockedResponse{
 			Blocked:  true,
 			Code:     "SECRET_SCAN_BLOCKED",
-			Message:  fmt.Sprintf("Export blocked: detected %d potential secret finding(s). Remove credentials before publishing to a public Knowledge Garden.", len(findings)),
+			Message:  fmt.Sprintf("Export blocked: detected %d potential secret finding(s). Remove credentials before publishing to a Public Garden.", len(findings)),
 			Findings: findings,
 		})
 		return
@@ -682,16 +722,22 @@ func (a *App) exportAgentWikiGarden(c *gin.Context) {
 				Description: r.Description,
 			})
 		}
+		publishApproved := p.PublishApproved
+		fmPublish := p.FrontmatterPublish
+		allowlisted := p.Allowlisted
 		pages = append(pages, api.WikiGardenExportPage{
-			DocumentId:        p.DocumentID,
-			PageKey:           p.PageKey,
-			Slug:              p.Slug,
-			Title:             p.Title,
-			Collection:        p.Collection,
-			UpdatedAt:         p.UpdatedAt,
-			OriginalMarkdown:  p.OriginalMarkdown,
-			SanitizedMarkdown: p.SanitizedMarkdown,
-			Redactions:        redactions,
+			DocumentId:         p.DocumentID,
+			PageKey:            p.PageKey,
+			Slug:               p.Slug,
+			Title:              p.Title,
+			Collection:         p.Collection,
+			UpdatedAt:          p.UpdatedAt,
+			OriginalMarkdown:   p.OriginalMarkdown,
+			SanitizedMarkdown:  p.SanitizedMarkdown,
+			Redactions:         redactions,
+			PublishApproved:    &publishApproved,
+			FrontmatterPublish: &fmPublish,
+			Allowlisted:        &allowlisted,
 		})
 	}
 	c.JSON(http.StatusOK, api.WikiGardenExportResponse{
@@ -702,7 +748,8 @@ func (a *App) exportAgentWikiGarden(c *gin.Context) {
 
 func (a *App) exportPersonalWikiGarden(c *gin.Context) {
 	store := a.wikiSyncStore()
-	wiki, err := store.GetPersonalWiki(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"))
+	tenantID := c.Param("tenantId")
+	wiki, err := store.GetPersonalWiki(c.Request.Context(), currentPrincipal(c).Session.AccountID, tenantID)
 	if a.writePersonalWikiError(c, "authorize Personal Wiki Knowledge Garden export", err) {
 		return
 	}
@@ -714,12 +761,17 @@ func (a *App) exportPersonalWikiGarden(c *gin.Context) {
 			return
 		}
 	}
-	params, err := parseGardenExportParams(req.DocumentId, req.PageKey, req.Collection, (*string)(req.LinkFormat), req.IncludeFrontmatter, req.AnonymizeContacts)
+	params, err := parseGardenExportParams(req.DocumentId, req.PageKey, req.Collection, (*string)(req.LinkFormat), req.IncludeFrontmatter, req.AnonymizeContacts, req.OnlyPublished)
 	if err != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	outcome, err := runWikiGardenExport(c.Request.Context(), store, wiki.OwnerActorID, params)
+	// Batch exports without an explicit single document_id or page_key ALWAYS
+	// enforce the strict fail-closed publish allowlist.
+	if params.DocumentID == "" && params.PageKey == "" {
+		params.OnlyPublished = true
+	}
+	outcome, err := runWikiGardenExport(c.Request.Context(), store, tenantID, wiki.OwnerActorID, params)
 	if a.writePublicWikiSyncError(c, "export Personal Wiki for Knowledge Garden", err) {
 		return
 	}
@@ -739,7 +791,7 @@ func (a *App) exportPersonalWikiGarden(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, httpapi.WikiGardenBlockedResponse{
 			Blocked:  true,
 			Code:     "SECRET_SCAN_BLOCKED",
-			Message:  fmt.Sprintf("Export blocked: detected %d potential secret finding(s). Remove credentials before publishing to a public Knowledge Garden.", len(findings)),
+			Message:  fmt.Sprintf("Export blocked: detected %d potential secret finding(s). Remove credentials before publishing to a Public Garden.", len(findings)),
 			Findings: findings,
 		})
 		return
@@ -754,16 +806,22 @@ func (a *App) exportPersonalWikiGarden(c *gin.Context) {
 				Description: r.Description,
 			})
 		}
+		publishApproved := p.PublishApproved
+		fmPublish := p.FrontmatterPublish
+		allowlisted := p.Allowlisted
 		pages = append(pages, httpapi.WikiGardenExportPage{
-			DocumentId:        p.DocumentID,
-			PageKey:           p.PageKey,
-			Slug:              p.Slug,
-			Title:             p.Title,
-			Collection:        p.Collection,
-			UpdatedAt:         p.UpdatedAt,
-			OriginalMarkdown:  p.OriginalMarkdown,
-			SanitizedMarkdown: p.SanitizedMarkdown,
-			Redactions:        redactions,
+			DocumentId:         p.DocumentID,
+			PageKey:            p.PageKey,
+			Slug:               p.Slug,
+			Title:              p.Title,
+			Collection:         p.Collection,
+			UpdatedAt:          p.UpdatedAt,
+			OriginalMarkdown:   p.OriginalMarkdown,
+			SanitizedMarkdown:  p.SanitizedMarkdown,
+			Redactions:         redactions,
+			PublishApproved:    &publishApproved,
+			FrontmatterPublish: &fmPublish,
+			Allowlisted:        &allowlisted,
 		})
 	}
 	c.JSON(http.StatusOK, httpapi.WikiGardenExportResponse{
@@ -774,13 +832,14 @@ func (a *App) exportPersonalWikiGarden(c *gin.Context) {
 
 func parseGardenExportParams(
 	documentID, pageKey, collection, linkFormat *string,
-	includeFrontmatter, anonymizeContacts *bool,
+	includeFrontmatter, anonymizeContacts, onlyPublished *bool,
 ) (gardenExportParams, error) {
 	defaults := wikisync.DefaultGardenExportOptions()
 	params := gardenExportParams{
 		LinkFormat:         defaults.LinkFormat,
 		IncludeFrontmatter: defaults.IncludeFrontmatter,
 		AnonymizeContacts:  defaults.AnonymizeContacts,
+		OnlyPublished:      true,
 	}
 	if documentID != nil {
 		params.DocumentID = strings.TrimSpace(*documentID)
@@ -811,70 +870,177 @@ func parseGardenExportParams(
 	if anonymizeContacts != nil {
 		params.AnonymizeContacts = *anonymizeContacts
 	}
+	if onlyPublished != nil {
+		params.OnlyPublished = *onlyPublished
+	}
 	return params, nil
 }
 
-func runWikiGardenExport(
+type loadedWikiGardenCandidate struct {
+	page               document.WikiDocumentPage
+	collection         string
+	title              string
+	rawMarkdown        string
+	eligible           bool
+	publishApproved    bool
+	frontmatterPublish bool
+	allowlisted        bool
+}
+
+func loadWikiGardenCandidates(
 	ctx context.Context,
 	store wikiSyncStore,
-	ownerActorID string,
-	params gardenExportParams,
-) (gardenExportOutcome, error) {
+	tenantID, ownerActorID string,
+) (document.WikiDocumentRevision, time.Time, []loadedWikiGardenCandidate, error) {
 	rev, err := store.GetCurrentWikiDocumentRevision(ctx, ownerActorID)
 	if err != nil {
-		return gardenExportOutcome{}, err
+		return document.WikiDocumentRevision{}, time.Time{}, nil, err
 	}
 	updatedAt := rev.PublishedAt.UTC()
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
 	}
+
+	approvedKeys := map[string]bool{}
+	if reader, ok := store.(wikiSyncPublishApprovalReader); ok && tenantID != "" {
+		loaded, loadErr := reader.ListPublishApprovedPageKeys(ctx, tenantID, ownerActorID)
+		if loadErr != nil {
+			return document.WikiDocumentRevision{}, time.Time{}, nil, loadErr
+		}
+		approvedKeys = loaded
+	}
+
+	candidates := make([]loadedWikiGardenCandidate, 0, len(rev.Pages))
+	var totalBytes int64
+	for _, page := range rev.Pages {
+		collection := wikisync.CollectionFromPageKey(page.PageKey)
+		isPrivate := wikisync.IsPermanentlyPrivateGardenPage(page.PageKey, collection)
+		if isPrivate {
+			candidates = append(candidates, loadedWikiGardenCandidate{
+				page:       page,
+				collection: collection,
+				title:      deriveWikiPageTitle(page.PageKey, ""),
+				eligible:   false,
+			})
+			continue
+		}
+		rawMarkdown, readErr := readWikiPageMarkdown(ctx, store, ownerActorID, rev.ID, page, &totalBytes)
+		if readErr != nil {
+			return document.WikiDocumentRevision{}, time.Time{}, nil, readErr
+		}
+		normKey := wikisync.NormalizeGardenPageLookupKey(page.PageKey)
+		dbApproved := approvedKeys[normKey] || approvedKeys[strings.ToLower(page.PageKey)]
+		fmPublish := wikisync.HasStrictFrontmatterPublishTrue(rawMarkdown)
+		allowlisted := wikisync.IsGardenPagePublishable(page.PageKey, collection, rawMarkdown, dbApproved)
+		candidates = append(candidates, loadedWikiGardenCandidate{
+			page:               page,
+			collection:         collection,
+			title:              deriveWikiPageTitle(page.PageKey, rawMarkdown),
+			rawMarkdown:        rawMarkdown,
+			eligible:           true,
+			publishApproved:    dbApproved,
+			frontmatterPublish: fmPublish,
+			allowlisted:        allowlisted,
+		})
+	}
+	return rev, updatedAt, candidates, nil
+}
+
+func runWikiGardenExport(
+	ctx context.Context,
+	store wikiSyncStore,
+	tenantID, ownerActorID string,
+	params gardenExportParams,
+) (gardenExportOutcome, error) {
+	if params.Collection != "" && wikisync.IsPermanentlyPrivateGardenPage("", params.Collection) {
+		return gardenExportOutcome{}, errGardenPrivateCollectionBlocked
+	}
+	if params.PageKey != "" && wikisync.IsPermanentlyPrivateGardenPage(params.PageKey, wikisync.CollectionFromPageKey(params.PageKey)) {
+		return gardenExportOutcome{}, errGardenPrivateCollectionBlocked
+	}
+
+	rev, updatedAt, candidates, err := loadWikiGardenCandidates(ctx, store, tenantID, ownerActorID)
+	if err != nil {
+		return gardenExportOutcome{}, err
+	}
 	updatedAtText := updatedAt.Format(time.RFC3339)
 
-	unfiltered := params.DocumentID == "" && params.PageKey == "" && params.Collection == ""
-	var matched []document.WikiDocumentPage
-	for _, page := range rev.Pages {
-		if params.DocumentID != "" && page.DocumentID != params.DocumentID {
-			continue
+	// Allocate deterministic unique slugs across all allowlisted pages first so
+	// link rewriting and pruning strictly know which targets are published.
+	approvedSlugInputs := make([]wikisync.GardenSlugCandidate, 0, len(candidates))
+	for _, cand := range candidates {
+		if cand.allowlisted {
+			approvedSlugInputs = append(approvedSlugInputs, wikisync.GardenSlugCandidate{
+				PageKey:    cand.page.PageKey,
+				Title:      cand.title,
+				Collection: cand.collection,
+			})
 		}
-		if params.PageKey != "" && page.PageKey != params.PageKey {
-			continue
-		}
-		collection := wikisync.CollectionFromPageKey(page.PageKey)
-		if params.Collection != "" && !strings.EqualFold(collection, params.Collection) {
-			continue
-		}
-		if unfiltered && isPrivateGardenPage(page.PageKey, collection) {
-			continue
-		}
-		matched = append(matched, page)
 	}
-	if len(matched) == 0 && (params.DocumentID != "" || params.PageKey != "") {
-		return gardenExportOutcome{}, document.ErrNotFound
+	approvedSlugsByKey := wikisync.AllocateGardenSlugs(approvedSlugInputs)
+	allowedPageSlugs := wikisync.BuildAllowedPageSlugMap(approvedSlugsByKey)
+
+	explicitTarget := params.DocumentID != "" || params.PageKey != ""
+	var matched []loadedWikiGardenCandidate
+	for _, cand := range candidates {
+		if params.DocumentID != "" && cand.page.DocumentID != params.DocumentID {
+			continue
+		}
+		if params.PageKey != "" && cand.page.PageKey != params.PageKey {
+			continue
+		}
+		if params.Collection != "" && !strings.EqualFold(cand.collection, params.Collection) {
+			continue
+		}
+		if !cand.eligible {
+			if explicitTarget {
+				return gardenExportOutcome{}, errGardenPrivateCollectionBlocked
+			}
+			continue
+		}
+		if params.OnlyPublished && !cand.allowlisted {
+			continue
+		}
+		matched = append(matched, cand)
+	}
+	if len(matched) == 0 && explicitTarget {
+		// Check whether the requested page exists in the revision (just not allowlisted yet)
+		// versus genuinely not found so the caller gets accurate feedback without leaking private data.
+		foundInRevision := false
+		for _, cand := range candidates {
+			if (params.DocumentID != "" && cand.page.DocumentID == params.DocumentID) ||
+				(params.PageKey != "" && cand.page.PageKey == params.PageKey) {
+				foundInRevision = true
+				break
+			}
+		}
+		if !foundInRevision {
+			return gardenExportOutcome{}, document.ErrNotFound
+		}
 	}
 
 	var allFindings []wikisync.SecretFinding
 	pages := make([]gardenExportPageData, 0, len(matched))
-	var totalBytes int64
-	opts := wikisync.GardenExportOptions{
-		LinkFormat:         params.LinkFormat,
-		IncludeFrontmatter: params.IncludeFrontmatter,
-		AnonymizeContacts:  params.AnonymizeContacts,
-	}
-
-	for _, page := range matched {
-		rawMarkdown, readErr := readWikiPageMarkdown(ctx, store, ownerActorID, rev.ID, page, &totalBytes)
-		if readErr != nil {
-			return gardenExportOutcome{}, readErr
+	for _, cand := range matched {
+		slug := approvedSlugsByKey[cand.page.PageKey]
+		if slug == "" {
+			slug = wikisync.GardenSlug(cand.page.PageKey, cand.title)
 		}
-		collection := wikisync.CollectionFromPageKey(page.PageKey)
-		title := deriveWikiPageTitle(page.PageKey, rawMarkdown)
+		opts := wikisync.GardenExportOptions{
+			LinkFormat:          params.LinkFormat,
+			IncludeFrontmatter:  params.IncludeFrontmatter,
+			AnonymizeContacts:   params.AnonymizeContacts,
+			EnforceAllowedLinks: true,
+			AllowedPageSlugs:    allowedPageSlugs,
+			SlugOverride:        slug,
+		}
 		res := wikisync.SanitizeForGarden(wikisync.GardenExportInput{
-			DocumentID: page.DocumentID,
-			PageKey:    page.PageKey,
-			Title:      title,
-			Collection: collection,
+			DocumentID: cand.page.DocumentID,
+			PageKey:    cand.page.PageKey,
+			Title:      cand.title,
+			Collection: cand.collection,
 			UpdatedAt:  updatedAtText,
-			Markdown:   rawMarkdown,
+			Markdown:   cand.rawMarkdown,
 			Options:    opts,
 		})
 		if res.Blocked {
@@ -892,29 +1058,54 @@ func runWikiGardenExport(
 				safeTitle = res.Slug
 			}
 			pages = append(pages, gardenExportPageData{
-				DocumentID:        page.DocumentID,
-				PageKey:           page.PageKey,
-				Slug:              res.Slug,
-				Title:             safeTitle,
-				Collection:        collection,
-				UpdatedAt:         updatedAt,
-				OriginalMarkdown:  rawMarkdown,
-				SanitizedMarkdown: res.SanitizedMarkdown,
-				Redactions:        res.Redactions,
+				DocumentID:         cand.page.DocumentID,
+				PageKey:            cand.page.PageKey,
+				Slug:               res.Slug,
+				Title:              safeTitle,
+				Collection:         cand.collection,
+				UpdatedAt:          updatedAt,
+				OriginalMarkdown:   cand.rawMarkdown,
+				SanitizedMarkdown:  res.SanitizedMarkdown,
+				Redactions:         res.Redactions,
+				PublishApproved:    cand.publishApproved,
+				FrontmatterPublish: cand.frontmatterPublish,
+				Allowlisted:        cand.allowlisted,
 			})
 		}
 	}
 
+	if len(allFindings) == 0 && len(pages) > 0 {
+		publicInputs := make([]wikisync.GardenPublicPageInput, 0, len(pages))
+		for _, p := range pages {
+			publicInputs = append(publicInputs, wikisync.GardenPublicPageInput{
+				Slug:              p.Slug,
+				Title:             p.Title,
+				Collection:        p.Collection,
+				SanitizedMarkdown: p.SanitizedMarkdown,
+			})
+		}
+		graph := wikisync.BuildGardenPublicGraph(publicInputs)
+		index := wikisync.BuildGardenSearchIndex(publicInputs)
+		for _, f := range wikisync.ScanGardenMetadataForSecrets("", "", graph, index) {
+			if len(allFindings) >= maxWikiGardenFindings {
+				break
+			}
+			allFindings = append(allFindings, f)
+		}
+	}
+
 	if len(allFindings) > 0 {
-		// Fail closed: emit zero sanitized pages when any page contains a secret finding.
+		// Fail closed: emit zero sanitized pages when any page or derived metadata contains a secret finding.
 		return gardenExportOutcome{
-			Blocked:  true,
-			Findings: allFindings,
+			WikiRevisionID: rev.ID,
+			Blocked:        true,
+			Findings:       allFindings,
 		}, nil
 	}
 	return gardenExportOutcome{
-		Blocked: false,
-		Pages:   pages,
+		WikiRevisionID: rev.ID,
+		Blocked:        false,
+		Pages:          pages,
 	}, nil
 }
 
@@ -949,6 +1140,8 @@ func (a *App) writeAgentWikiSyncError(c *gin.Context, action string, err error) 
 		return false
 	}
 	switch {
+	case errors.Is(err, errGardenPrivateCollectionBlocked):
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Pages in private collections (contacts, clients, sessions, timeline, daily, private) cannot be published to a Public Garden")
 	case errors.Is(err, document.ErrInvalidInput):
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Wiki request is invalid or exceeds payload limits")
 	case errors.Is(err, document.ErrNotFound):
@@ -969,6 +1162,8 @@ func (a *App) writePublicWikiSyncError(c *gin.Context, action string, err error)
 		return false
 	}
 	switch {
+	case errors.Is(err, errGardenPrivateCollectionBlocked):
+		a.writeError(c, http.StatusBadRequest, "PRIVATE_COLLECTION_BLOCKED", "Pages in private collections (contacts, clients, sessions, timeline, daily, private) cannot be published to a Public Garden")
 	case errors.Is(err, document.ErrInvalidInput):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Personal Wiki Knowledge Garden export request is invalid or exceeds size limits")
 	case errors.Is(err, document.ErrNotFound):
@@ -1043,18 +1238,6 @@ func shaPtrIfValid(value string) *string {
 	}
 	v := value
 	return &v
-}
-
-func isPrivateGardenPage(pageKey, collection string) bool {
-	if pageKey == "index.md" || strings.HasSuffix(pageKey, "/index.md") {
-		return true
-	}
-	switch strings.ToLower(strings.TrimSpace(collection)) {
-	case "contacts", "clients", "sessions", "timeline", "daily", "private":
-		return true
-	default:
-		return false
-	}
 }
 
 func fallbackPageKeyLabel(raw string) string {

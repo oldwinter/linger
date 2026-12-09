@@ -98,22 +98,29 @@ export const wikiLivingMessages = defineMessages("wikiLiving", {
   diffTruncatedNotice:
     "Large document diff simplified for responsiveness ({lines} lines).",
 
-  // Public Knowledge Garden sanitized export dialog.
-  gardenExportAction: "Export to Knowledge Garden",
-  gardenExportTitle: "Export to public Knowledge Garden",
+  // Public Garden sanitized export, allowlist, and immutable snapshots dialog.
+  gardenExportAction: "Public Garden",
+  gardenExportTitle: "Public Garden",
   gardenExportDescription:
-    "Scans for leaked credentials and strips private teamhub:// links, emails, phone numbers, internal IDs, and private contact links before export.",
+    "Scans for leaked credentials and strips private teamhub:// links, emails, phone numbers, internal IDs, unpublished links, and private contact links before export or snapshot publishing.",
+  gardenHomeAction: "Public Garden",
+  gardenHomeActionHint:
+    "Manage Public Garden publish allowlist and immutable snapshot links",
+  gardenSectionPreview: "Page export",
+  gardenSectionAllowlist: "Publish allowlist",
+  gardenSectionSnapshots: "Public snapshots",
   gardenLinkFormatLabel: "Link format",
   gardenLinkFormatMarkdown: "Markdown (./slug.md)",
   gardenLinkFormatObsidian: "Obsidian ([[slug]])",
   gardenIncludeFrontmatter: "Include public YAML frontmatter",
   gardenAnonymizeContacts: "Anonymize private contact names",
   gardenScanning: "Scanning for secrets and sanitizing private references…",
-  gardenScanFailed: "Could not prepare Knowledge Garden export right now.",
+  gardenScanFailed: "Could not prepare Public Garden export right now.",
   gardenRetryScan: "Re-scan",
   gardenBlockedTitle: "Export blocked: potential secrets detected",
   gardenBlockedSummary:
     "Remove these suspected credentials from your Wiki sources before publishing publicly. Secret values are hidden.",
+  gardenBlockedEditPage: "Open Wiki page to edit",
   gardenFindingCount: {
     one: "{count} finding",
     other: "{count} findings",
@@ -134,11 +141,69 @@ export const wikiLivingMessages = defineMessages("wikiLiving", {
   gardenDownloadSanitized: "Download .md",
   gardenConfirmHint:
     "Review the sanitization diff above before copying or downloading for public release.",
+  gardenPageNotAllowlistedHint:
+    "This page is not yet in the Public Garden allowlist. Approve it in the allowlist tab before publishing a snapshot.",
+  gardenPageAllowlistedBadge: "In Public Garden allowlist",
+  gardenAllowlistLoading: "Loading Public Garden allowlist…",
+  gardenAllowlistLoadFailed:
+    "Could not load Public Garden allowlist right now.",
+  gardenAllowlistSaveFailed: "Could not update publish approval right now.",
+  gardenAllowlistSummary:
+    "Pages stay private by default. Only explicitly approved pages or pages with strict YAML frontmatter publish: true can enter a Public Garden export or snapshot.",
+  gardenAllowlistCount: "{approved} of {eligible} eligible pages approved",
+  gardenAllowlistEligibleHeading: "Eligible Wiki pages",
+  gardenAllowlistNoEligible:
+    "No eligible Wiki pages are available yet. Pages in topics or projects appear here after your Wiki refreshes.",
+  gardenAllowlistFrontmatterBadge: "Frontmatter publish: true",
+  gardenAllowlistApprovedBadge: "Approved",
+  gardenAllowlistPrivateHeading: "Permanently private collections ({count})",
+  gardenAllowlistPrivateHint:
+    "Contacts, clients, sessions, timeline, daily, and private pages can never be published publicly.",
+  gardenAllowlistPrivateLocked: "Locked private",
+  gardenAllowlistNextSnapshots: "Publish snapshot",
+  gardenSnapshotsLoading: "Loading Public Garden snapshots…",
+  gardenSnapshotsLoadFailed:
+    "Could not load Public Garden snapshots right now.",
+  gardenSnapshotsPreviewHeading: "Pages included in next snapshot ({count})",
+  gardenSnapshotsPreviewEmpty:
+    "No pages are currently approved. Select pages in the Publish allowlist tab first.",
+  gardenSnapshotTitleLabel: "Snapshot title (optional)",
+  gardenSnapshotTitlePlaceholder: "e.g. Architecture notes",
+  gardenSnapshotDescriptionLabel: "Description (optional)",
+  gardenSnapshotDescriptionPlaceholder:
+    "Short note shown at the top of the public snapshot",
+  gardenSnapshotGuideToggle:
+    "Enable read-only snapshot guide (strictly isolated to approved pages)",
+  gardenSnapshotPublishAction: "Publish immutable snapshot",
+  gardenSnapshotPublishing: "Scanning and freezing snapshot…",
+  gardenSnapshotPublishFailed:
+    "Could not publish Public Garden snapshot right now.",
+  gardenSnapshotCreatedTitle: "Snapshot published",
+  gardenSnapshotCreatedHint:
+    "Copy this link now. Only a one-way hash is stored, so the full link is shown once.",
+  gardenSnapshotCopyLink: "Copy share link",
+  gardenSnapshotCopiedLink: "Copied share link",
+  gardenSnapshotOpenLink: "Open snapshot",
+  gardenSnapshotsListHeading: "Published snapshots",
+  gardenSnapshotsListEmpty:
+    "No Public Garden snapshots have been published yet.",
+  gardenSnapshotPageCount: {
+    one: "{count} page",
+    other: "{count} pages",
+  },
+  gardenSnapshotGuideBadge: "Read-only guide on",
+  gardenSnapshotActiveBadge: "Active",
+  gardenSnapshotRevokedBadge: "Revoked",
+  gardenSnapshotRevokeAction: "Revoke",
+  gardenSnapshotRevoking: "Revoking…",
+  gardenSnapshotRevokeFailed: "Could not revoke this snapshot right now.",
   gardenRedactionInternalFrontmatter:
     "Stripped internal LingerX sync frontmatter metadata",
   gardenRedactionTeamhubLinks: "Stripped internal teamhub:// private links",
   gardenRedactionInternalCitations:
     "Stripped internal workspace room and document citation links",
+  gardenRedactionUnpublishedLinks:
+    "Neutralized links to unpublished or private Wiki pages",
   gardenRedactionPersonalEmails: "Redacted personal email addresses",
   gardenRedactionPhoneNumbers: "Redacted phone numbers",
   gardenRedactionInternalIds:

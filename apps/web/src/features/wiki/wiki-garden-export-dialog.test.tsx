@@ -153,6 +153,12 @@ describe("WikiGardenExportDialog", () => {
       screen.getByText("topics/hybrid-search.md:7:12 [redacted 38 chars]"),
     ).toBeTruthy();
     expect(screen.getByText(/Critical · OpenAI API key/)).toBeTruthy();
+    const editLink = screen.getByRole("link", {
+      name: "Open Wiki page to edit",
+    });
+    expect(editLink.getAttribute("href")).toBe(
+      "/t/tenant_1/documents/document_wiki_1",
+    );
     expect(
       screen.queryByRole("button", { name: "Copy sanitized Markdown" }),
     ).toBeNull();
@@ -179,7 +185,7 @@ describe("WikiGardenExportDialog", () => {
     renderDialog(runtime);
 
     await screen.findByText(
-      "Could not prepare Knowledge Garden export right now.",
+      "Could not prepare Public Garden export right now.",
     );
     expect(screen.getByRole("button", { name: "Re-scan" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Download .md" })).toBeNull();
@@ -331,5 +337,281 @@ describe("WikiGardenExportDialog", () => {
       URL.createObjectURL = origCreate;
       URL.revokeObjectURL = origRevoke;
     }
+  });
+
+  it("manages explicit fail-closed publish allowlist without pre-checking unapproved pages and locks private collections", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let approved = false;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+      () => ({
+        items: [
+          {
+            page_key: "topics/hybrid-search.md",
+            document_id: "doc_topic_1",
+            slug: "hybrid-search",
+            title: "Hybrid Search ADR",
+            collection: "topics",
+            eligible: true,
+            publish_approved: approved,
+            frontmatter_publish: false,
+            allowlisted: approved,
+            updated_at: "2026-12-09T08:00:00Z",
+          },
+          {
+            page_key: "contacts/alice.md",
+            document_id: "doc_contact_1",
+            slug: "alice",
+            title: "Alice Private",
+            collection: "contacts",
+            eligible: false,
+            blocked_reason: "private_collection",
+            publish_approved: false,
+            frontmatter_publish: false,
+            allowlisted: false,
+            updated_at: "2026-12-09T08:00:00Z",
+          },
+        ],
+      }),
+    );
+
+    const seenUpdates: unknown[] = [];
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+      async ({ request }) => {
+        const body = (await request.json()) as {
+          updates: Array<{ page_key: string; publish_approved: boolean }>;
+        };
+        seenUpdates.push(body);
+        approved = Boolean(body.updates[0]?.publish_approved);
+        return {
+          items: [
+            {
+              page_key: "topics/hybrid-search.md",
+              document_id: "doc_topic_1",
+              slug: "hybrid-search",
+              title: "Hybrid Search ADR",
+              collection: "topics",
+              eligible: true,
+              publish_approved: approved,
+              frontmatter_publish: false,
+              allowlisted: approved,
+              updated_at: "2026-12-09T08:00:00Z",
+            },
+            {
+              page_key: "contacts/alice.md",
+              document_id: "doc_contact_1",
+              slug: "alice",
+              title: "Alice Private",
+              collection: "contacts",
+              eligible: false,
+              blocked_reason: "private_collection",
+              publish_approved: false,
+              frontmatter_publish: false,
+              allowlisted: false,
+              updated_at: "2026-12-09T08:00:00Z",
+            },
+          ],
+        };
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <WikiGardenExportDialog
+            initialSection="allowlist"
+            onClose={vi.fn()}
+            tenantId="tenant_1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const topicCheckbox = await screen.findByRole<HTMLInputElement>(
+      "checkbox",
+      {
+        name: "Hybrid Search ADR",
+      },
+    );
+    // Unapproved pages must NEVER be pre-checked.
+    expect(topicCheckbox.checked).toBe(false);
+    // Permanently private collection pages are locked and never offered as checkable inputs.
+    expect(screen.getByText("Alice Private")).toBeTruthy();
+    expect(screen.getByText("Locked private")).toBeTruthy();
+    expect(
+      screen.queryByRole("checkbox", { name: "Alice Private" }),
+    ).toBeNull();
+
+    fireEvent.click(topicCheckbox);
+    await waitFor(() => {
+      expect(seenUpdates).toHaveLength(1);
+    });
+    expect(seenUpdates[0]).toEqual({
+      updates: [
+        { page_key: "topics/hybrid-search.md", publish_approved: true },
+      ],
+    });
+    await waitFor(() => {
+      expect(topicCheckbox.checked).toBe(true);
+    });
+  });
+
+  it("publishes immutable snapshot, shows one-time share link, handles 422 with edit link, and revokes snapshot", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let blockNextPublish = true;
+    const snapshots: Array<{
+      id: string;
+      title: string;
+      description: string;
+      wiki_revision_id: string;
+      page_count: number;
+      guide_enabled: boolean;
+      revoked: boolean;
+      created_at: string;
+    }> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+      () => ({
+        items: [
+          {
+            page_key: "topics/hybrid-search.md",
+            document_id: "doc_topic_1",
+            slug: "hybrid-search",
+            title: "Hybrid Search ADR",
+            collection: "topics",
+            eligible: true,
+            publish_approved: true,
+            frontmatter_publish: false,
+            allowlisted: true,
+            updated_at: "2026-12-09T08:00:00Z",
+          },
+        ],
+      }),
+    );
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+      () => ({ items: snapshots }),
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+      async ({ request }) => {
+        const body = (await request.json()) as {
+          title?: string;
+          guide_enabled?: boolean;
+        };
+        if (blockNextPublish) {
+          return new Response(
+            JSON.stringify({
+              blocked: true,
+              code: "SECRET_SCAN_BLOCKED",
+              message: "Blocked",
+              findings: [
+                {
+                  file: "topics/hybrid-search.md",
+                  line: 3,
+                  column: 5,
+                  rule: "github_token",
+                  severity: "critical",
+                  masked_location:
+                    "topics/hybrid-search.md:3:5 [redacted 40 chars]",
+                },
+              ],
+            }),
+            {
+              status: 422,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        const created = {
+          id: "snap_created_1",
+          title: body.title || "Public Garden",
+          description: "",
+          wiki_revision_id: "rev_1",
+          page_count: 1,
+          guide_enabled: Boolean(body.guide_enabled),
+          revoked: false,
+          created_at: "2026-12-09T08:00:00Z",
+        };
+        snapshots.splice(0, snapshots.length, created);
+        return {
+          ...created,
+          token: `garden_share_${"B".repeat(43)}`,
+          share_path: `/s/garden/garden_share_${"B".repeat(43)}`,
+        };
+      },
+    );
+
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots/{snapshotId}",
+      () => {
+        if (snapshots[0]) {
+          snapshots[0] = { ...snapshots[0], revoked: true };
+        }
+        return new Response(null, { status: 204 });
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <WikiGardenExportDialog
+            initialSection="snapshots"
+            onClose={vi.fn()}
+            tenantId="tenant_1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText("Pages included in next snapshot (1)");
+    const guideCheckbox = screen.getByRole<HTMLInputElement>("checkbox", {
+      name: /Enable read-only snapshot guide/i,
+    });
+    // Guide defaults strictly to OFF.
+    expect(guideCheckbox.checked).toBe(false);
+
+    // 1. Secret scan 422 blocks publishing and links directly to the offending Wiki page.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Publish immutable snapshot" }),
+    );
+    await screen.findByText("Export blocked: potential secrets detected");
+    const editLink = screen.getByRole("link", {
+      name: "Open Wiki page to edit",
+    });
+    expect(editLink.getAttribute("href")).toBe(
+      "/t/tenant_1/documents/doc_topic_1",
+    );
+
+    // 2. Clean publish succeeds and reveals one-time /s/garden/:token share link.
+    blockNextPublish = false;
+    fireEvent.click(guideCheckbox);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Publish immutable snapshot" }),
+    );
+    await screen.findByText("Snapshot published");
+    expect(screen.getByText(/\/s\/garden\/garden_share_B+/)).toBeTruthy();
+
+    // 3. Revoke invalidates active snapshot in list.
+    const revokeBtn = await screen.findByRole("button", { name: "Revoke" });
+    fireEvent.click(revokeBtn);
+    await screen.findByText("Revoked");
   });
 });
