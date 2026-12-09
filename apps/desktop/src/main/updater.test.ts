@@ -24,6 +24,12 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { ZipFile } from "yazl";
 
+import {
+  writeJsonAtomic,
+  type LocalReleaseDescriptor,
+  type ReleasePointer,
+} from "@linger/local-installation/release-descriptor";
+import { BundleStoreModule } from "./bundle-store.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
 import { ConfigStore, type DesktopConfig } from "./config.js";
 import { EventBus, ModuleHost } from "./modules.js";
@@ -39,6 +45,7 @@ import {
   parseCodesignDetails,
   updateInstallFor,
   validateTarListing,
+  inspectMacAppSigning,
   verifyMacAppBundleSignature,
 } from "./updater.js";
 
@@ -86,6 +93,13 @@ const release = (
     target = "darwin-arm64",
     file = `LingerX-${version}-macos-arm64.app.tar.gz`,
     feed = RELEASES,
+    channel = "stable",
+  }: {
+    body?: Buffer;
+    target?: string;
+    file?: string;
+    feed?: string;
+    channel?: "stable" | "daily" | "latest";
   } = {},
 ) => {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
@@ -102,9 +116,16 @@ const release = (
       },
     }),
   );
+  const isGithub = /^https:\/\/github\.com\/.*\/releases\/?$/i.test(feed);
+  const manifestDir =
+    channel === "latest"
+      ? `${feed}/latest/download`
+      : isGithub
+        ? `${feed}/download/desktop-channel-${channel}`
+        : `${feed}/channels/${channel}`;
   const files: Record<string, Buffer> = {
-    [`${feed}/latest/download/manifest.json`]: manifest,
-    [`${feed}/latest/download/manifest.json.sig`]: Buffer.from(
+    [`${manifestDir}/manifest.json`]: manifest,
+    [`${manifestDir}/manifest.json.sig`]: Buffer.from(
       sign(null, manifest, privateKey).toString("base64"),
     ),
     [`${feed}/download/v${version}/${file}`]: body,
@@ -222,8 +243,8 @@ describe("UpdaterModule", () => {
     await updater.check();
     expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
     expect(feed.requested).toEqual([
-      `${RELEASES}/latest/download/manifest.json`,
-      `${RELEASES}/latest/download/manifest.json.sig`,
+      `${RELEASES}/download/desktop-channel-stable/manifest.json`,
+      `${RELEASES}/download/desktop-channel-stable/manifest.json.sig`,
       // From the release the signed manifest names, not whatever is latest
       // by the time of the download.
       `${RELEASES}/download/v0.17.0/LingerX-0.17.0-macos-arm64.app.tar.gz`,
@@ -472,7 +493,7 @@ describe("UpdaterModule", () => {
         fields: {
           error: "TypeError: fetch failed",
           error_category: "network",
-          url: "https://github.com/oldwinter/linger/releases/latest/download/manifest.json",
+          url: "https://github.com/oldwinter/linger/releases/download/desktop-channel-stable/manifest.json",
           host: "github.com",
           consecutive_failures: 1,
           retry_ms: 5 * 60_000,
@@ -503,7 +524,7 @@ describe("UpdaterModule", () => {
         fields: {
           error: "Error: timed out",
           error_category: "timeout",
-          url: "https://github.com/oldwinter/linger/releases/latest/download/manifest.json",
+          url: "https://github.com/oldwinter/linger/releases/download/desktop-channel-stable/manifest.json",
           host: "github.com",
           consecutive_failures: 4,
           retry_ms: 40 * 60_000,
@@ -535,7 +556,7 @@ describe("UpdaterModule", () => {
         fields: {
           error: "TypeError: fetch failed",
           error_category: "network",
-          url: "https://github.com/oldwinter/linger/releases/latest/download/manifest.json",
+          url: "https://github.com/oldwinter/linger/releases/download/desktop-channel-stable/manifest.json",
           host: "github.com",
           consecutive_failures: 1,
           retry_ms: 5 * 60_000,
@@ -685,7 +706,9 @@ describe("UpdaterModule", () => {
 
   it("stays idle when the latest release has no manifest", async () => {
     const feed = release("0.17.0");
-    delete feed.files[`${RELEASES}/latest/download/manifest.json.sig`];
+    delete feed.files[
+      `${RELEASES}/download/desktop-channel-stable/manifest.json.sig`
+    ];
     const { updater, announced } = await setup(feed);
     await updater.check();
     expect(updater.state()).toEqual({ kind: "idle" });
@@ -698,7 +721,7 @@ describe("UpdaterModule", () => {
     const { updater } = await setup(feed, {}, { updateFeedUrl: own });
     await updater.check();
     expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
-    expect(feed.requested[0]).toBe(`${own}/latest/download/manifest.json`);
+    expect(feed.requested[0]).toBe(`${own}/channels/stable/manifest.json`);
 
     const plain = await setup(
       release("0.17.0"),
@@ -1191,8 +1214,8 @@ describe("UpdaterModule", () => {
         await run.updater.check();
         expect(run.updater.state().kind).toBe("failed");
         expect(feed.requested).toEqual([
-          `${RELEASES}/latest/download/manifest.json`,
-          `${RELEASES}/latest/download/manifest.json.sig`,
+          `${RELEASES}/download/desktop-channel-stable/manifest.json`,
+          `${RELEASES}/download/desktop-channel-stable/manifest.json.sig`,
         ]);
         expect(prepareUpdate).not.toHaveBeenCalled();
         expect(run.announced).toEqual([]);
@@ -1241,10 +1264,9 @@ describe("UpdaterModule", () => {
         }),
       );
       const files: Record<string, Buffer> = {
-        [`${RELEASES}/latest/download/manifest.json`]: manifest,
-        [`${RELEASES}/latest/download/manifest.json.sig`]: Buffer.from(
-          sign(null, manifest, privateKey).toString("base64"),
-        ),
+        [`${RELEASES}/download/desktop-channel-stable/manifest.json`]: manifest,
+        [`${RELEASES}/download/desktop-channel-stable/manifest.json.sig`]:
+          Buffer.from(sign(null, manifest, privateKey).toString("base64")),
         [`${RELEASES}/download/v0.17.0/${file}`]: tarBytes,
       };
       const darwinFeed = {
@@ -1472,10 +1494,9 @@ describe("UpdaterModule with Windows archive self-update", () => {
     const manifest = Buffer.from(
       JSON.stringify({ schema: 2, version, packages }),
     );
-    files[`${feed}/latest/download/manifest.json`] = manifest;
-    files[`${feed}/latest/download/manifest.json.sig`] = Buffer.from(
-      sign(null, manifest, privateKey).toString("base64"),
-    );
+    files[`${feed}/download/desktop-channel-stable/manifest.json`] = manifest;
+    files[`${feed}/download/desktop-channel-stable/manifest.json.sig`] =
+      Buffer.from(sign(null, manifest, privateKey).toString("base64"));
     const requested: string[] = [];
     const fetch = (async (url: URL) => {
       requested.push(url.toString());
@@ -1578,8 +1599,8 @@ describe("UpdaterModule with Windows archive self-update", () => {
       "Linger",
     );
     expect(feed.requested).toEqual([
-      `${RELEASES}/latest/download/manifest.json`,
-      `${RELEASES}/latest/download/manifest.json.sig`,
+      `${RELEASES}/download/desktop-channel-stable/manifest.json`,
+      `${RELEASES}/download/desktop-channel-stable/manifest.json.sig`,
       `${RELEASES}/download/v0.17.0/${ARCHIVE}`,
     ]);
     expect(preparedPaths).toEqual([expectedStaged]);
@@ -2905,8 +2926,8 @@ describe("UpdaterModule deferred startup cleanup", () => {
         proxyBypassRules: "corp.example,localhost,127.0.0.1,[::1],<local>",
       });
       expect(requestedViaProxy).toEqual([
-        `${RELEASES}/latest/download/manifest.json`,
-        `${RELEASES}/latest/download/manifest.json.sig`,
+        `${RELEASES}/download/desktop-channel-stable/manifest.json`,
+        `${RELEASES}/download/desktop-channel-stable/manifest.json.sig`,
         `${RELEASES}/download/v0.17.0/LingerX-0.17.0-macos-arm64.app.tar.gz`,
       ]);
     } finally {
@@ -2938,8 +2959,8 @@ describe("UpdaterModule deferred startup cleanup", () => {
       });
       expect(createProxySession).not.toHaveBeenCalled();
       expect(requestedViaSystem).toEqual([
-        `${RELEASES}/latest/download/manifest.json`,
-        `${RELEASES}/latest/download/manifest.json.sig`,
+        `${RELEASES}/download/desktop-channel-stable/manifest.json`,
+        `${RELEASES}/download/desktop-channel-stable/manifest.json.sig`,
         `${RELEASES}/download/v0.17.1/LingerX-0.17.1-macos-arm64.app.tar.gz`,
       ]);
     } finally {
@@ -2989,10 +3010,10 @@ describe("UpdaterModule ready-state re-check", () => {
       const manifest = Buffer.from(
         JSON.stringify({ schema: 2, version, packages: manifestPackages }),
       );
-      files[`${RELEASES}/latest/download/manifest.json`] = manifest;
-      files[`${RELEASES}/latest/download/manifest.json.sig`] = Buffer.from(
-        sign(null, manifest, privateKey).toString("base64"),
-      );
+      files[`${RELEASES}/download/desktop-channel-stable/manifest.json`] =
+        manifest;
+      files[`${RELEASES}/download/desktop-channel-stable/manifest.json.sig`] =
+        Buffer.from(sign(null, manifest, privateKey).toString("base64"));
     };
     const fetch = (async (url: URL) => {
       const href = url.toString();
@@ -3050,8 +3071,8 @@ describe("UpdaterModule ready-state re-check", () => {
     const beforeSame = feed.requested.length;
     await updater.check();
     expect(feed.requested.slice(beforeSame)).toEqual([
-      `${RELEASES}/latest/download/manifest.json`,
-      `${RELEASES}/latest/download/manifest.json.sig`,
+      `${RELEASES}/download/desktop-channel-stable/manifest.json`,
+      `${RELEASES}/download/desktop-channel-stable/manifest.json.sig`,
     ]);
     expect(emitted).toEqual([]);
     expect(updater.state()).toEqual({ kind: "ready", version: "0.2.0" });
@@ -4435,6 +4456,122 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
     ).rejects.toThrow(/signing authority does not match/i);
   });
 
+  it("supports persistent self-signed certificate transitions and signing inspection", async () => {
+    const adhoc = [
+      "Identifier=dev.oldwinter.lingerx.desktop",
+      "TeamIdentifier=not set",
+      "Signature=adhoc",
+    ].join("\n");
+    const selfSignedA = [
+      "Identifier=dev.oldwinter.lingerx.desktop",
+      "TeamIdentifier=not set",
+      "Authority=LingerX Self-Signed",
+    ].join("\n");
+    const selfSignedB = [
+      "Identifier=dev.oldwinter.lingerx.desktop",
+      "TeamIdentifier=not set",
+      "Authority=Other Self-Signed",
+    ].join("\n");
+    const devId = [
+      "Identifier=dev.oldwinter.lingerx.desktop",
+      "TeamIdentifier=883S554N33",
+      "Authority=Developer ID Application: Example (883S554N33)",
+    ].join("\n");
+
+    // Upgrading from ad-hoc to persistent self-signed succeeds.
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return {
+            stdout: "",
+            stderr: args.at(-1) === "/Apps/LingerX.app" ? adhoc : selfSignedA,
+          };
+        },
+      ),
+    ).resolves.toBeUndefined();
+
+    // Upgrading from self-signed to the same self-signed identity succeeds.
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return { stdout: "", stderr: selfSignedA };
+        },
+      ),
+    ).resolves.toBeUndefined();
+
+    // Downgrading from self-signed back to ad-hoc is rejected.
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return {
+            stdout: "",
+            stderr: args.at(-1) === "/Apps/LingerX.app" ? selfSignedA : adhoc,
+          };
+        },
+      ),
+    ).rejects.toThrow(/cannot downgrade to an ad-hoc signature/i);
+
+    // Switching self-signed authorities unexpectedly is rejected.
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return {
+            stdout: "",
+            stderr:
+              args.at(-1) === "/Apps/LingerX.app" ? selfSignedA : selfSignedB,
+          };
+        },
+      ),
+    ).rejects.toThrow(/signing authority does not match/i);
+
+    await expect(
+      inspectMacAppSigning("/Apps/LingerX.app", async () => ({
+        stdout: "",
+        stderr: adhoc,
+      })),
+    ).resolves.toEqual({ mode: "adhoc", stableIdentity: false });
+
+    await expect(
+      inspectMacAppSigning("/Apps/LingerX.app", async () => ({
+        stdout: "",
+        stderr: selfSignedA,
+      })),
+    ).resolves.toEqual({
+      mode: "self-signed",
+      stableIdentity: true,
+      authority: "LingerX Self-Signed",
+    });
+
+    await expect(
+      inspectMacAppSigning("/Apps/LingerX.app", async () => ({
+        stdout: "",
+        stderr: devId,
+      })),
+    ).resolves.toEqual({
+      mode: "developer-id",
+      stableIdentity: true,
+      authority: "Developer ID Application: Example (883S554N33)",
+      teamIdentifier: "883S554N33",
+    });
+
+    await expect(inspectMacAppSigning(undefined)).resolves.toEqual({
+      mode: "unknown",
+      stableIdentity: false,
+    });
+  });
+
   it.skipIf(process.platform === "win32")(
     "rejects dangling chained symlink escape inside staged bundle, symlinked LingerX.app on swap, and symlinked downloadDirectory",
     async () => {
@@ -4659,10 +4796,9 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       }),
     );
     const files: Record<string, Buffer> = {
-      [`${RELEASES}/latest/download/manifest.json`]: manifest,
-      [`${RELEASES}/latest/download/manifest.json.sig`]: Buffer.from(
-        sign(null, manifest, privateKey).toString("base64"),
-      ),
+      [`${RELEASES}/download/desktop-channel-stable/manifest.json`]: manifest,
+      [`${RELEASES}/download/desktop-channel-stable/manifest.json.sig`]:
+        Buffer.from(sign(null, manifest, privateKey).toString("base64")),
       [`${RELEASES}/download/v${version}/${file}`]: payload,
     };
     const requested: string[] = [];
@@ -5786,6 +5922,511 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       } finally {
         await host.stop("quit");
       }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("enforces all 4 rollback security locks and persists previousVersion in lastUpdateInstall", async () => {
+    const home = tempDirectory();
+    const store = new BundleStoreModule({ home });
+    const makeDesc = (
+      version: string,
+      opts: {
+        rollbackSafe?: boolean;
+        dbSchemaEpoch?: number;
+        webSha?: string;
+        backendSha?: string;
+      } = {},
+    ): LocalReleaseDescriptor => ({
+      schema: 1,
+      appVersion: version,
+      channel: "stable",
+      installedAt: "2026-12-09T00:00:00Z",
+      source: "incremental-update",
+      compat: {
+        minShellVersion: "0.3.0",
+        minNativeDepsHash: "deps-1",
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: opts.dbSchemaEpoch ?? 15,
+        rollbackSafe: opts.rollbackSafe ?? true,
+      },
+      infra: {
+        node: "infra/node/v26",
+        postgres: "infra/postgres/17",
+        voiceTools: "infra/voice/v1",
+        nodeDeps: "infra/node-deps/deps-1",
+      },
+      modules: {
+        web: {
+          artifactId: `web-${version}`,
+          originAppVersion: version,
+          sha256: opts.webSha ?? "a".repeat(64),
+          path: `store/web/web-${version}`,
+          source: "store",
+        },
+        backend: {
+          artifactId: `backend-${version}`,
+          originAppVersion: version,
+          sha256: opts.backendSha ?? "b".repeat(64),
+          path: `store/backend/backend-${version}`,
+          source: "store",
+        },
+      },
+    });
+    const seedVerified = async (desc: LocalReleaseDescriptor) => {
+      await store.writeReleaseDescriptor(desc);
+      for (const mod of ["web", "backend"] as const) {
+        const dir = store.moduleDir(mod, desc.modules[mod].artifactId);
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        await writeJsonAtomic(path.join(dir, "verified.json"), {
+          artifactId: desc.modules[mod].artifactId,
+          sha256: desc.modules[mod].sha256,
+          verifiedAt: "2026-12-09T00:00:00Z",
+        });
+      }
+      const depsDir = store.nodeDepsDir("deps-1");
+      mkdirSync(depsDir, { recursive: true, mode: 0o700 });
+      await writeJsonAtomic(path.join(depsDir, "verified.json"), {
+        shortId: "deps-1",
+        sha256: "f".repeat(64),
+        verifiedAt: "2026-12-09T00:00:00Z",
+      });
+    };
+    const writePtr = async (kind: "current" | "previous", version: string) => {
+      await writeJsonAtomic(path.join(store.stateDir, `${kind}.json`), {
+        appVersion: version,
+        releaseFile: `releases/${version}/release.json`,
+        updatedAt: "2026-12-09T00:00:00Z",
+        confirmedAt: "2026-12-09T00:00:00Z",
+      } satisfies ReleasePointer);
+    };
+
+    const prevDesc = makeDesc("0.3.9", {
+      rollbackSafe: true,
+      dbSchemaEpoch: 15,
+      webSha: "1".repeat(64),
+      backendSha: "2".repeat(64),
+    });
+    const currUnsafeDesc = makeDesc("0.4.0", {
+      rollbackSafe: false,
+      dbSchemaEpoch: 15,
+      webSha: "3".repeat(64),
+      backendSha: "2".repeat(64),
+    });
+    await seedVerified(prevDesc);
+    await seedVerified(currUnsafeDesc);
+    await writePtr("previous", "0.3.9");
+    await writePtr("current", "0.4.0");
+
+    let activeRuns = 0;
+    const stopTasks = vi.fn(async () => {});
+    const activatePreviousRelease = vi.fn(async () => {});
+    const onRollbackComplete = vi.fn(async () => {});
+    const runtime = {
+      ...stubModule("ComputerDaemon"),
+      running: () => activeRuns,
+      modelInvokes: () => 0,
+    };
+    const config = new ConfigStore(path.join(home, "config.json"), {});
+    const updater = new UpdaterModule({
+      version: "0.4.0",
+      platform: "darwin",
+      arch: "arm64",
+      install: undefined,
+      downloadDirectory: path.join(home, "updates"),
+      logDirectory: path.join(home, "logs"),
+      restart: async () => {},
+      quit: async () => {},
+      stopTasksBeforeUpdate: stopTasks,
+      openExternal: async () => {},
+      rollback: {
+        activatePreviousRelease,
+        isTransitioning: () => false,
+        onRollbackComplete,
+      },
+    });
+    const host = new ModuleHost(
+      [stubModule("Config"), runtime, store, updater],
+      {
+        config,
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+        bus: new EventBus(),
+      },
+    );
+    await host.start();
+    try {
+      // Lock 1 negative test: renderer-supplied arbitrary version/path is rejected.
+      const rejectedArg =
+        await updater.rollbackToPreviousVersion("../../etc/passwd");
+      expect(rejectedArg).toMatchObject({ ok: false, code: "invalid_request" });
+      expect(activatePreviousRelease).not.toHaveBeenCalled();
+
+      // Lock 2 negative test: rollbackSafe: false rejects rollback in main process.
+      const unsafeResult = await updater.rollbackToPreviousVersion();
+      expect(unsafeResult).toMatchObject({
+        ok: false,
+        code: "rollback_unsafe",
+      });
+      expect(activatePreviousRelease).not.toHaveBeenCalled();
+      expect((await store.readCurrent())?.appVersion).toBe("0.4.0");
+
+      // Upgrade descriptor to rollbackSafe: true, but simulate active operations.
+      const currSafeDesc = makeDesc("0.4.0", {
+        rollbackSafe: true,
+        dbSchemaEpoch: 15,
+        webSha: "3".repeat(64),
+        backendSha: "2".repeat(64),
+      });
+      await seedVerified(currSafeDesc);
+      activeRuns = 2;
+
+      // Lock 4 negative test: active operations block rollback without cancelling runs (!runs.canceled).
+      const busyResult = await updater.rollbackToPreviousVersion();
+      expect(busyResult).toMatchObject({
+        ok: false,
+        code: "active_operations",
+      });
+      expect(stopTasks).not.toHaveBeenCalled();
+      expect(activatePreviousRelease).not.toHaveBeenCalled();
+
+      // Once idle, verified 1-click rollback succeeds, switches only changed modules, and updates pointers + config.
+      activeRuns = 0;
+      const okResult = await updater.rollbackToPreviousVersion();
+      expect(okResult).toEqual({
+        ok: true,
+        fromVersion: "0.4.0",
+        toVersion: "0.3.9",
+        scope: "web",
+      });
+      expect(activatePreviousRelease).toHaveBeenCalledExactlyOnceWith(
+        prevDesc,
+        ["web"],
+      );
+      expect(onRollbackComplete).toHaveBeenCalledExactlyOnceWith({
+        fromVersion: "0.4.0",
+        toVersion: "0.3.9",
+        scope: "web",
+      });
+      expect((await store.readCurrent())?.appVersion).toBe("0.3.9");
+      expect(config.get().lastUpdateInstall).toMatchObject({
+        version: "0.3.9",
+        previousVersion: "0.4.0",
+        mode: "web",
+      });
+      expect(config.get().lastSeenChangelogVersion).toBe("0.3.9");
+
+      // Repeating rollback immediately is rejected (current === previous).
+      const secondAttempt = await updater.rollbackToPreviousVersion();
+      expect(secondAttempt).toMatchObject({
+        ok: false,
+        code: "no_previous_release",
+      });
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("enforces bidirectional rollback mutex, merged V2 busy checks, and stops watchdog observation before service switch", async () => {
+    const home = tempDirectory();
+    const store = new BundleStoreModule({ home });
+    const makeDesc = (
+      version: string,
+      webSha: string,
+      opts?: { shellWeb?: boolean; originAppVersion?: string },
+    ): LocalReleaseDescriptor => ({
+      schema: 1,
+      appVersion: version,
+      channel: "stable",
+      installedAt: "2026-12-09T00:00:00Z",
+      source: "incremental-update",
+      compat: {
+        minShellVersion: "0.3.0",
+        minNativeDepsHash: "deps-1",
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 15,
+        rollbackSafe: true,
+      },
+      infra: {
+        node: "infra/node/v26",
+        postgres: "infra/postgres/17",
+        voiceTools: "infra/voice/v1",
+        nodeDeps: "infra/node-deps/deps-1",
+      },
+      modules: {
+        web: opts?.shellWeb
+          ? {
+              source: "shell",
+              artifactId: `web-${version}`,
+              sha256: webSha,
+              path: "shell/web",
+              originAppVersion: opts.originAppVersion ?? version,
+            }
+          : {
+              source: "store",
+              artifactId: `web-${version}`,
+              sha256: webSha,
+              path: `store/web/web-${version}`,
+              originAppVersion: version,
+            },
+        backend: {
+          source: "store",
+          artifactId: `backend-${version}`,
+          sha256: "2".repeat(64),
+          path: `store/backend/backend-${version}`,
+          originAppVersion: version,
+        },
+      },
+    });
+    const seedVerified = async (desc: LocalReleaseDescriptor) => {
+      await store.writeReleaseDescriptor(desc);
+      for (const mod of ["web", "backend"] as const) {
+        if (desc.modules[mod].source === "shell") continue;
+        const dir = store.moduleDir(mod, desc.modules[mod].artifactId);
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        await writeJsonAtomic(path.join(dir, "verified.json"), {
+          artifactId: desc.modules[mod].artifactId,
+          sha256: desc.modules[mod].sha256,
+          verifiedAt: "2026-12-09T00:00:00Z",
+        });
+      }
+      const depsDir = store.nodeDepsDir("deps-1");
+      mkdirSync(depsDir, { recursive: true, mode: 0o700 });
+      await writeJsonAtomic(path.join(depsDir, "verified.json"), {
+        shortId: "deps-1",
+        sha256: "f".repeat(64),
+        verifiedAt: "2026-12-09T00:00:00Z",
+      });
+    };
+    const writePtr = async (kind: "current" | "previous", version: string) => {
+      await writeJsonAtomic(path.join(store.stateDir, `${kind}.json`), {
+        appVersion: version,
+        releaseFile: `releases/${version}/release.json`,
+        updatedAt: "2026-12-09T00:00:00Z",
+        confirmedAt: "2026-12-09T00:00:00Z",
+      } satisfies ReleasePointer);
+    };
+
+    const prevDesc = makeDesc("0.3.9", "1".repeat(64));
+    const currDesc = makeDesc("0.4.0", "3".repeat(64));
+    await seedVerified(prevDesc);
+    await seedVerified(currDesc);
+    await writePtr("previous", "0.3.9");
+    await writePtr("current", "0.4.0");
+
+    let bundleState: { kind: string } = { kind: "idle" };
+    let orchestratorState: { kind: string } = { kind: "idle" };
+    const callOrder: string[] = [];
+    let releaseActivate!: () => void;
+    let markActivate!: () => void;
+    const activateStarted = new Promise<void>((resolve) => {
+      markActivate = resolve;
+    });
+    const activateGate = new Promise<void>((resolve) => {
+      releaseActivate = resolve;
+    });
+    const restart = vi.fn(async () => {});
+    const stopTasks = vi.fn(async () => {});
+
+    const runtime = {
+      ...stubModule("ComputerDaemon"),
+      running: () => 0,
+      modelInvokes: () => 0,
+    };
+    const updater = new UpdaterModule({
+      version: "0.4.0",
+      platform: "darwin",
+      arch: "arm64",
+      install: undefined,
+      downloadDirectory: path.join(home, "updates"),
+      logDirectory: path.join(home, "logs"),
+      restart,
+      quit: async () => {},
+      stopTasksBeforeUpdate: stopTasks,
+      openExternal: async () => {},
+      rollback: {
+        activatePreviousRelease: async () => {
+          callOrder.push("activate");
+          markActivate();
+          await activateGate;
+        },
+        getBundleUpdaterState: () => bundleState,
+        getOrchestratorState: () => orchestratorState,
+        stopWatchdogObservation: () => {
+          callOrder.push("stopWatchdog");
+        },
+      },
+    });
+    const host = new ModuleHost(
+      [stubModule("Config"), runtime, store, updater],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {}),
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+        bus: new EventBus(),
+      },
+    );
+    await host.start();
+    try {
+      // Blocked when bundleUpdater is downloading/checking or orchestrator is waiting/applying.
+      bundleState = { kind: "downloading" };
+      expect(await updater.rollbackToPreviousVersion()).toMatchObject({
+        ok: false,
+        code: "update_in_progress",
+      });
+      bundleState = { kind: "checking" };
+      expect(await updater.rollbackToPreviousVersion()).toMatchObject({
+        ok: false,
+        code: "update_in_progress",
+      });
+      bundleState = { kind: "idle" };
+      orchestratorState = { kind: "waiting" };
+      expect(await updater.rollbackToPreviousVersion()).toMatchObject({
+        ok: false,
+        code: "update_in_progress",
+      });
+      orchestratorState = { kind: "applying" };
+      expect(await updater.rollbackToPreviousVersion()).toMatchObject({
+        ok: false,
+        code: "update_in_progress",
+      });
+      orchestratorState = { kind: "idle" };
+
+      // Start rollback and verify isRollingBack() mutex blocks install() and stops watchdog first.
+      const rollbackPromise = updater.rollbackToPreviousVersion();
+      await activateStarted;
+      expect(updater.isRollingBack()).toBe(true);
+      expect(callOrder).toEqual(["stopWatchdog", "activate"]);
+      await updater.install({ force: true, userInitiated: true });
+      expect(restart).not.toHaveBeenCalled();
+      expect(stopTasks).not.toHaveBeenCalled();
+
+      releaseActivate();
+      expect(await rollbackPromise).toMatchObject({
+        ok: true,
+        fromVersion: "0.4.0",
+        toVersion: "0.3.9",
+      });
+      expect(updater.isRollingBack()).toBe(false);
+
+      // Mismatched source: "shell" originAppVersion is rejected as shell_incompatible.
+      const shellPrev = makeDesc("0.3.8", "4".repeat(64), {
+        shellWeb: true,
+        originAppVersion: "0.3.8",
+      });
+      await seedVerified(shellPrev);
+      await writePtr("previous", "0.3.8");
+      expect(await updater.rollbackToPreviousVersion()).toMatchObject({
+        ok: false,
+        code: "shell_incompatible",
+      });
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("fetches channel-specific feeds for stable, daily, and latest and applies HTTPS download mirrors", async () => {
+    const dailyFeed = release("0.18.0", { channel: "daily" });
+    const dailyRun = await setup(dailyFeed, {}, { updateChannel: "daily" });
+    await dailyRun.updater.check();
+    expect(dailyRun.updater.state()).toEqual({
+      kind: "ready",
+      version: "0.18.0",
+    });
+    expect(dailyFeed.requested[0]).toBe(
+      `${RELEASES}/download/desktop-channel-daily/manifest.json`,
+    );
+    expect(dailyRun.updater.diagnostics()).toMatchObject({
+      lastChannel: "daily",
+      lastManifestUrl: `${RELEASES}/download/desktop-channel-daily/manifest.json`,
+      consecutiveFailures: 0,
+    });
+    await dailyRun.host.stop("quit");
+
+    const latestFeed = release("0.19.0", { channel: "latest" });
+    const latestRun = await setup(latestFeed, {}, { updateChannel: "latest" });
+    await latestRun.updater.check();
+    expect(latestRun.updater.state()).toEqual({
+      kind: "ready",
+      version: "0.19.0",
+    });
+    expect(latestFeed.requested[0]).toBe(
+      `${RELEASES}/latest/download/manifest.json`,
+    );
+    await latestRun.host.stop("quit");
+
+    const mirror = "https://mirror.example.com";
+    const mirroredFeed = release("0.20.0", { channel: "stable" });
+    const mirrorRequests: string[] = [];
+    const mirrorFetch = (async (url: URL) => {
+      mirrorRequests.push(url.toString());
+      const stripped = url.toString().replace(`${mirror}/`, "");
+      return mirroredFeed.fetch(new URL(stripped));
+    }) as unknown as typeof globalThis.fetch;
+    const mirroredRun = await setup(
+      { ...mirroredFeed, fetch: mirrorFetch },
+      {},
+      { updateChannel: "stable", updateMirrorUrl: mirror },
+    );
+    await mirroredRun.updater.check();
+    expect(mirroredRun.updater.state()).toEqual({
+      kind: "ready",
+      version: "0.20.0",
+    });
+    expect(mirrorRequests).toEqual([
+      `${mirror}/${RELEASES}/download/desktop-channel-stable/manifest.json`,
+      `${mirror}/${RELEASES}/download/desktop-channel-stable/manifest.json.sig`,
+      `${mirror}/${RELEASES}/download/v0.20.0/LingerX-0.20.0-macos-arm64.app.tar.gz`,
+    ]);
+    await mirroredRun.host.stop("quit");
+  });
+
+  it("defers downloads when autoDownloadUpdates is false and downloads on explicit download()", async () => {
+    const feed = release("0.18.0", { channel: "stable" });
+    const { updater, host } = await setup(
+      feed,
+      {},
+      { autoDownloadUpdates: false },
+    );
+    await updater.check();
+    expect(updater.state()).toEqual({
+      kind: "available",
+      version: "0.18.0",
+      url: `${RELEASES}/tag/v0.18.0`,
+      downloadPending: true,
+      packageSize: PACKAGE.length,
+    });
+    expect(feed.requested).toEqual([
+      `${RELEASES}/download/desktop-channel-stable/manifest.json`,
+      `${RELEASES}/download/desktop-channel-stable/manifest.json.sig`,
+    ]);
+
+    await updater.download();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.18.0" });
+    expect(feed.requested.slice(2)).toEqual([
+      `${RELEASES}/download/desktop-channel-stable/manifest.json`,
+      `${RELEASES}/download/desktop-channel-stable/manifest.json.sig`,
+      `${RELEASES}/download/v0.18.0/LingerX-0.18.0-macos-arm64.app.tar.gz`,
+    ]);
+    await host.stop("quit");
+  });
+
+  it("skips scheduled background checks when autoCheckUpdates is false", async () => {
+    vi.useFakeTimers();
+    try {
+      const feed = release("0.18.0", { channel: "stable" });
+      const { updater, host } = await setup(
+        feed,
+        { checkDelayMs: 1_000, checkIntervalMs: 5_000 },
+        { autoCheckUpdates: false },
+      );
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(feed.requested).toHaveLength(0);
+      expect(updater.state()).toEqual({ kind: "idle" });
+
+      // Manual check still works even with automatic background checks disabled.
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.18.0" });
+      await host.stop("quit");
     } finally {
       vi.useRealTimers();
     }

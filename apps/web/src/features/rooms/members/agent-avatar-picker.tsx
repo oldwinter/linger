@@ -31,6 +31,7 @@ const AVATAR_IMAGE_MAX_LENGTH = 131_072;
 export function AgentAvatarEditor({
   compact = false,
   disabled = false,
+  fallbackSeed,
   image,
   onChange,
   onImageChange,
@@ -38,6 +39,8 @@ export function AgentAvatarEditor({
 }: {
   compact?: boolean;
   disabled?: boolean;
+  /** Stable per-Agent seed for deterministic mascot fallback behind custom images. */
+  fallbackSeed?: string;
   /** The uploaded image data URL, when the Agent uses one. */
   image?: string;
   onChange: (value: AgentAvatarKey) => void;
@@ -49,7 +52,7 @@ export function AgentAvatarEditor({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [galleryOpen, setGalleryOpen] = useState(false);
   const [uploadFailed, setUploadFailed] = useState(false);
-  const appearance = agentAvatarAppearance(value);
+  const appearance = agentAvatarAppearance(value, fallbackSeed);
   const showsImage = appearance.kind === "image" && Boolean(image);
 
   // Dismissing the file picker fires a bubbling "cancel" on the input, which a
@@ -91,6 +94,7 @@ export function AgentAvatarEditor({
       >
         <AgentAvatarPortrait
           avatarKey={value}
+          fallbackSeed={fallbackSeed}
           image={image}
           presentation="hero"
         />

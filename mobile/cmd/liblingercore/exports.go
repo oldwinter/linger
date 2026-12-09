@@ -58,6 +58,11 @@ import (
 // C.int truncation panics and unbounded mobile heap allocations.
 const maxCABIInputBytes = 64 << 20
 
+type runtimeHandle struct {
+	rt *corebridge.Runtime
+	wg sync.WaitGroup
+}
+
 var (
 	errPayloadTooLarge = errors.New("liblingercore: payload exceeds maximum allowed size")
 
@@ -65,8 +70,18 @@ var (
 	// cannot double-stop or leak an initialized Runtime.
 	lifecycleMu sync.Mutex
 	runtimeMu   sync.RWMutex
-	activeRT    *corebridge.Runtime
+	activeRT    *runtimeHandle
 )
+
+func acquireActiveRuntime() *runtimeHandle {
+	runtimeMu.RLock()
+	h := activeRT
+	if h != nil {
+		h.wg.Add(1)
+	}
+	runtimeMu.RUnlock()
+	return h
+}
 
 type cHostBridge struct {
 	ctx      unsafe.Pointer
@@ -192,12 +207,14 @@ func linger_start(
 		return -1
 	}
 
+	next := &runtimeHandle{rt: rt}
 	runtimeMu.Lock()
 	prev := activeRT
-	activeRT = rt
+	activeRT = next
 	runtimeMu.Unlock()
 	if prev != nil {
-		_ = prev.Stop()
+		_ = prev.rt.Stop()
+		prev.wg.Wait()
 	}
 	return 0
 }
@@ -213,17 +230,16 @@ func linger_dispatch(action *C.char, length C.size_t) (out C.LingerBuf) {
 		}
 	}()
 
-	runtimeMu.RLock()
-	rt := activeRT
-	runtimeMu.RUnlock()
-	if rt == nil {
+	h := acquireActiveRuntime()
+	if h == nil {
 		return bytesToBuf(marshalErrorEnvelope("NOT_STARTED", "corebridge runtime is not started"))
 	}
+	defer h.wg.Done()
 	actionBytes, err := cInputToBytes(action, length)
 	if err != nil {
 		return bytesToBuf(marshalErrorEnvelope("PAYLOAD_TOO_LARGE", err.Error()))
 	}
-	resp, err := rt.Dispatch(actionBytes)
+	resp, err := h.rt.Dispatch(actionBytes)
 	if len(resp) > 0 {
 		return bytesToBuf(resp)
 	}
@@ -244,17 +260,16 @@ func linger_snapshot(scope *C.char, length C.size_t) (out C.LingerBuf) {
 		}
 	}()
 
-	runtimeMu.RLock()
-	rt := activeRT
-	runtimeMu.RUnlock()
-	if rt == nil {
+	h := acquireActiveRuntime()
+	if h == nil {
 		return bytesToBuf(marshalErrorEnvelope("NOT_STARTED", "corebridge runtime is not started"))
 	}
+	defer h.wg.Done()
 	scopeBytes, err := cInputToBytes(scope, length)
 	if err != nil {
 		return bytesToBuf(marshalErrorEnvelope("PAYLOAD_TOO_LARGE", err.Error()))
 	}
-	resp, err := rt.Snapshot(scopeBytes)
+	resp, err := h.rt.Snapshot(scopeBytes)
 	if len(resp) > 0 {
 		return bytesToBuf(resp)
 	}
@@ -278,13 +293,15 @@ func linger_stop() (rc C.int32_t) {
 	defer lifecycleMu.Unlock()
 
 	runtimeMu.Lock()
-	rt := activeRT
+	h := activeRT
 	activeRT = nil
 	runtimeMu.Unlock()
-	if rt == nil {
+	if h == nil {
 		return 0
 	}
-	if err := rt.Stop(); err != nil {
+	stopErr := h.rt.Stop()
+	h.wg.Wait()
+	if stopErr != nil {
 		return -1
 	}
 	return 0

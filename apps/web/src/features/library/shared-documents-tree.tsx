@@ -25,6 +25,7 @@ import { Link, useNavigate } from "react-router";
 
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Spinner } from "@/components/ui/spinner";
+import { subscribeRevealCurrent } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { documentQueryKey } from "@/features/rooms/room-queries";
 import { writeDocumentLinkClipboard } from "@/features/rooms/files/document-clipboard-link";
 import {
@@ -140,6 +141,37 @@ function useSharedDocumentsTreeModel({
     "shared-folders",
     () => new Set(),
   );
+  useEffect(() => {
+    if (!holdsActiveDocument) return;
+    return subscribeRevealCurrent("library", () => {
+      window.sessionStorage.setItem(collectionCollapsedKey, "false");
+      setCollectionCollapsed(false);
+      if (!activeDocumentId) return;
+      const itemsById = new Map(items.map((item) => [item.id, item]));
+      const activePlacement = items.find(
+        (item) =>
+          item.node_kind === "document" &&
+          item.document_id === activeDocumentId,
+      );
+      const ancestors = new Set<string>();
+      let parentId = activePlacement?.parent_id;
+      while (parentId !== undefined) {
+        ancestors.add(parentId);
+        parentId = itemsById.get(parentId)?.parent_id;
+      }
+      if (ancestors.size === 0) return;
+      setCollapsed((current) => {
+        if (![...ancestors].some((id) => current.has(id))) return current;
+        return new Set([...current].filter((id) => !ancestors.has(id)));
+      });
+    });
+  }, [
+    activeDocumentId,
+    collectionCollapsedKey,
+    holdsActiveDocument,
+    items,
+    setCollapsed,
+  ]);
   const [creating, setCreating] = useState(false);
   const [renaming, setRenaming] = useState<SharedTreeRenaming>(null);
   const [moving, setMoving] = useState<TeamHubDocumentPlacementNode | null>(

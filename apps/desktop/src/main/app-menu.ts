@@ -1,7 +1,11 @@
 import type { MenuItemConstructorOptions } from "electron";
 
 import type { Translate } from "../i18n/language.js";
-import { DEFAULT_QUICK_NOTE_ACCELERATOR, IPC } from "../shared/api.js";
+import {
+  DEFAULT_QUICK_NOTE_ACCELERATOR,
+  DEFAULT_QUICK_PANEL_ACCELERATOR,
+  IPC,
+} from "../shared/api.js";
 import { appMenuMessages as am } from "./app-menu.messages.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
 import { configuredUpdateFeedUrl } from "./config.js";
@@ -32,6 +36,7 @@ import type { UpdaterModule } from "./updater.js";
 import type { WindowManagerModule } from "./window-manager.js";
 
 export interface AppMenuActions {
+  readonly openAbout?: () => void;
   readonly openSettings?: () => void;
   readonly openActionCenter?: () => void;
   readonly showMainWindow?: () => void;
@@ -39,6 +44,7 @@ export interface AppMenuActions {
   readonly installUpdate: () => void;
   readonly installUpdateNow?: () => void;
   readonly cancelUpdateWait?: () => void;
+  readonly quickAsk?: () => void;
   readonly newNote: () => void;
   readonly reconnect?: () => void;
   readonly togglePreventSleep?: () => void;
@@ -60,6 +66,7 @@ export interface MacAppMenuOptions {
   readonly preventSleep?: boolean;
   readonly hudIslandVisible?: boolean;
   readonly hudIslandCustomPosition?: boolean;
+  readonly quickPanelAccelerator?: string | null;
   readonly quickNoteAccelerator?: string | null;
 }
 
@@ -166,6 +173,7 @@ export function buildMacAppMenuTemplate({
   preventSleep = false,
   hudIslandVisible = false,
   hudIslandCustomPosition = false,
+  quickPanelAccelerator = DEFAULT_QUICK_PANEL_ACCELERATOR,
   quickNoteAccelerator = DEFAULT_QUICK_NOTE_ACCELERATOR,
 }: MacAppMenuOptions): MenuItemConstructorOptions[] {
   const helpSubmenu: MenuItemConstructorOptions[] = [
@@ -191,7 +199,12 @@ export function buildMacAppMenuTemplate({
     {
       label: appName,
       submenu: [
-        { role: "about", label: t(am.about) },
+        actions.openAbout
+          ? {
+              label: t(am.about),
+              click: () => actions.openAbout?.(),
+            }
+          : { role: "about", label: t(am.about) },
         { type: "separator" },
         {
           label: t(am.settings),
@@ -200,6 +213,17 @@ export function buildMacAppMenuTemplate({
         },
         ...updateMenuItems(update, actions, t),
         { type: "separator" },
+        ...(actions.quickAsk
+          ? [
+              {
+                label: t(tm.quickAsk),
+                ...(quickPanelAccelerator
+                  ? { accelerator: quickPanelAccelerator }
+                  : {}),
+                click: () => actions.quickAsk?.(),
+              },
+            ]
+          : []),
         {
           label: t(tm.newNote),
           ...(quickNoteAccelerator
@@ -419,6 +443,10 @@ export class AppMenuModule implements Module {
     }
   }
 
+  #openAbout(): void {
+    this.#navigate("/settings/about");
+  }
+
   #openSettings(): void {
     this.#navigate("/settings");
   }
@@ -450,12 +478,18 @@ export class AppMenuModule implements Module {
       preventSleep: power?.alwaysOn() ?? false,
       hudIslandVisible: hudIsland?.isEnabled() ?? false,
       hudIslandCustomPosition: hudIsland?.hasCustomPosition() ?? false,
+      quickPanelAccelerator: shortcutState?.quickPanel
+        ? shortcutState.quickPanel.enabled
+          ? shortcutState.quickPanel.accelerator
+          : null
+        : DEFAULT_QUICK_PANEL_ACCELERATOR,
       quickNoteAccelerator: shortcutState
         ? shortcutState.enabled
           ? shortcutState.accelerator
           : null
         : DEFAULT_QUICK_NOTE_ACCELERATOR,
       actions: {
+        openAbout: () => this.#openAbout(),
         openSettings: () => this.#openSettings(),
         openActionCenter: () => this.#openActionCenter(),
         showMainWindow: () => this.#showMainWindow(),
@@ -492,7 +526,8 @@ export class AppMenuModule implements Module {
             ),
           });
         },
-        newNote: () => ctx.get<QuickNoteModule>("QuickNote").show(),
+        quickAsk: () => ctx.get<QuickNoteModule>("QuickNote").show("ask"),
+        newNote: () => ctx.get<QuickNoteModule>("QuickNote").show("note"),
         ...(enrollment
           ? {
               reconnect: () =>

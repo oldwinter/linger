@@ -94,3 +94,77 @@ func TestBuildSideChatRecapBody(t *testing.T) {
 		}
 	})
 }
+
+func TestIsValidReasoningEffortOverride(t *testing.T) {
+	t.Parallel()
+	valid := []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "custom_1-2"}
+	for _, value := range valid {
+		if !isValidReasoningEffortOverride(value) {
+			t.Fatalf("isValidReasoningEffortOverride(%q) = false, want true", value)
+		}
+	}
+	invalid := []string{"", " low", "low ", "-low", "_low", "bad effort", "too_long_effort_token_123"}
+	for _, value := range invalid {
+		if isValidReasoningEffortOverride(value) {
+			t.Fatalf("isValidReasoningEffortOverride(%q) = true, want false", value)
+		}
+	}
+}
+
+func TestNormalizeSideChatEphemeralFilter(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{raw: "", want: "exclude"},
+		{raw: "exclude", want: "exclude"},
+		{raw: "only", want: "only"},
+		{raw: "include", want: "include"},
+		{raw: "all", wantErr: true},
+	}
+	for _, tc := range cases {
+		got, err := normalizeSideChatEphemeralFilter(tc.raw)
+		if tc.wantErr {
+			if !errors.Is(err, ErrSideChatInvalidInput) {
+				t.Fatalf("normalizeSideChatEphemeralFilter(%q) err = %v, want ErrSideChatInvalidInput", tc.raw, err)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Fatalf("normalizeSideChatEphemeralFilter(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+}
+
+func TestSideChatSummaryModelIncludesQuickAskMetadata(t *testing.T) {
+	t.Parallel()
+	model := sideChatSummaryModel(sideChatSummaryRow{
+		ID:                      "room_sc_quick",
+		TenantID:                "tenant_1",
+		SideChatOfRoomID:        "room_am",
+		Title:                   "Quick check",
+		QuickAskEphemeral:       true,
+		ReasoningEffortOverride: "low",
+	})
+	if model.Ephemeral == nil || !*model.Ephemeral {
+		t.Fatalf("expected Ephemeral=true, got %v", model.Ephemeral)
+	}
+	if model.ReasoningEffortOverride == nil || *model.ReasoningEffortOverride != "low" {
+		t.Fatalf("expected ReasoningEffortOverride=low, got %v", model.ReasoningEffortOverride)
+	}
+
+	regular := sideChatSummaryModel(sideChatSummaryRow{
+		ID:               "room_sc_regular",
+		TenantID:         "tenant_1",
+		SideChatOfRoomID: "room_am",
+		Title:            "Normal side chat",
+	})
+	if regular.Ephemeral != nil {
+		t.Fatalf("expected nil Ephemeral for regular side chat, got %v", *regular.Ephemeral)
+	}
+	if regular.ReasoningEffortOverride != nil {
+		t.Fatalf("expected nil ReasoningEffortOverride for regular side chat, got %v", *regular.ReasoningEffortOverride)
+	}
+}

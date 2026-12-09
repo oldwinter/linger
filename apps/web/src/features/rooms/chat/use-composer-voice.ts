@@ -67,7 +67,9 @@ export type ComposerVoiceState = ReturnType<typeof useComposerVoiceState>;
 export interface ComposerVoiceTurnInput {
   draft: ComposerDraft;
   isVoiceDraftCurrent?: (expectedText: string) => boolean;
-  onSend: (composition: MessageComposition) => Promise<void> | void;
+  onSend: (
+    composition: MessageComposition,
+  ) => Promise<boolean | void> | boolean | void;
   onVoiceModePresentation?: (presentation: VoiceModePresentation) => void;
   selectedContextMessages: TeamHubMessage[];
   selectedFileCount: number;

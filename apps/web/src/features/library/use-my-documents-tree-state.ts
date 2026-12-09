@@ -6,6 +6,7 @@ import {
 } from "react";
 
 import type { TeamHubDocumentPlacementNode } from "@/features/teamhub/teamhub-types";
+import { subscribeRevealCurrent } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 
 import { compareTreeItems } from "./document-tree-order";
 import type { DocumentTreeFolder } from "./my-documents-tree-helpers";
@@ -90,25 +91,31 @@ export function useMyDocumentsTreeState({
   }, [focusedNodeId, items]);
 
   // Runs after the collapse seeding above so a first visit still opens the
-  // active Document's ancestors.
+  // active Document's ancestors, and re-runs on explicit Reveal Current clicks.
   useEffect(() => {
-    if (!activeDocumentId) return;
-    const itemsById = new Map(items.map((item) => [item.id, item]));
-    const activePlacement = items.find(
-      (item) =>
-        item.node_kind === "document" && item.document_id === activeDocumentId,
-    );
-    const ancestors = new Set<string>();
-    let parentId = activePlacement?.parent_id;
-    while (parentId !== undefined) {
-      ancestors.add(parentId);
-      parentId = itemsById.get(parentId)?.parent_id;
-    }
-    if (ancestors.size === 0) return;
-    setCollapsed((current) => {
-      if (![...ancestors].some((id) => current.has(id))) return current;
-      return new Set([...current].filter((id) => !ancestors.has(id)));
-    });
+    const expandActiveAncestors = () => {
+      if (!activeDocumentId) return;
+      const itemsById = new Map(items.map((item) => [item.id, item]));
+      const activePlacement = items.find(
+        (item) =>
+          item.node_kind === "document" &&
+          item.document_id === activeDocumentId,
+      );
+      const ancestors = new Set<string>();
+      let parentId = activePlacement?.parent_id;
+      while (parentId !== undefined) {
+        ancestors.add(parentId);
+        parentId = itemsById.get(parentId)?.parent_id;
+      }
+      if (ancestors.size === 0) return;
+      setCollapsed((current) => {
+        if (![...ancestors].some((id) => current.has(id))) return current;
+        return new Set([...current].filter((id) => !ancestors.has(id)));
+      });
+    };
+
+    expandActiveAncestors();
+    return subscribeRevealCurrent("library", expandActiveAncestors);
   }, [activeDocumentId, items, setCollapsed]);
 
   function expandFolder(folderId?: string) {

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="participation_swipe_leave">Leave</string>
+    <string name="participation_swipe_rejoin">Rejoin</string>
+    <string name="participation_left_label">Left</string>
+    <string name="participation_actions_title">Room actions</string>
+    <string name="participation_leave_action">Leave room</string>
+    <string name="participation_rejoin_action">Rejoin room</string>
+    <string name="participation_leave_title">Leave %1$s?</string>
+    <string name="participation_leave_body">You will step out of this room and stop receiving updates until you rejoin.</string>
+    <string name="participation_leave_confirm">Leave Room</string>
+    <string name="participation_left_toast">Left %1$s</string>
+    <string name="participation_rejoined_toast">Rejoined %1$s</string>
+</resources>

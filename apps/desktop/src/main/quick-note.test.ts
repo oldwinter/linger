@@ -578,4 +578,251 @@ describe("QuickNoteModule", () => {
     );
     await f.host.stop("quit");
   });
+
+  it("supports unified Quick Ask ephemeral side chats, promote to Another Me Side Chat, and primary-config Dispatch", async () => {
+    const openedRooms: string[] = [];
+    const requests: { method: string; path: string; body?: unknown }[] = [];
+    const fetcher: typeof fetch = vi.fn(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      const rawBody = init?.body ? requestBodyText(init.body) : "";
+      const parsedBody = rawBody ? (JSON.parse(rawBody) as unknown) : undefined;
+      requests.push({
+        method,
+        path: url.pathname + url.search,
+        body: parsedBody,
+      });
+      if (url.pathname === `/v0/tenants/${TENANT}/another-me`) {
+        return new Response(
+          JSON.stringify({
+            agent_actor_id: "actor-am",
+            room_id: "room-am",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === `/v0/tenants/${TENANT}/agents`) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                actor: { id: "actor-am", display_name: "Another Me" },
+                runtime: {
+                  model: "claude-opus-4-6",
+                  reasoning_effort: "high",
+                  placement: {
+                    type: "local",
+                    computer_id: "computer-1",
+                    runtime_type: "claude",
+                  },
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === `/v0/tenants/${TENANT}/local-computers`) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                computer_id: "computer-1",
+                runtimes: [
+                  {
+                    type: "claude",
+                    models: [
+                      {
+                        id: "claude-opus-4-6",
+                        allowed_reasoning_effort: ["low", "medium", "high"],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (
+        method === "GET" &&
+        url.pathname === "/v0/rooms/room-am/side-chats" &&
+        url.search === "?ephemeral=only"
+      ) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: "sc-recent-1",
+                title: "Earlier quick check",
+                updated_at: "2026-12-09T10:00:00Z",
+                run_state: "idle",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (
+        method === "POST" &&
+        url.pathname === "/v0/rooms/room-am/side-chats"
+      ) {
+        const body = parsedBody as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            id: body.ephemeral ? "sc-ask-1" : "sc-task-1",
+            title: body.ephemeral ? "Check build error" : "Refactor CI script",
+            ephemeral: Boolean(body.ephemeral),
+            ...(body.reasoning_effort_override
+              ? { reasoning_effort_override: body.reasoning_effort_override }
+              : {}),
+            run_state: "running",
+            updated_at: "2026-12-09T12:00:00Z",
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/v0/rooms/sc-ask-1/messages" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: "m1",
+                message_kind: "conversation",
+                raw_message: "Check build error",
+                author: { id: "u1", kind: "human", display_name: "You" },
+                created_at: "2026-12-09T12:00:00Z",
+              },
+              {
+                id: "m2",
+                message_kind: "conversation",
+                raw_message: "Found a missing import in `main.ts`.",
+                author: {
+                  id: "actor-am",
+                  kind: "agent",
+                  display_name: "Another Me",
+                },
+                created_at: "2026-12-09T12:00:02Z",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/v0/rooms/sc-ask-1/run-statuses") {
+        return new Response(JSON.stringify({ items: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (
+        method === "PATCH" &&
+        url.pathname === "/v0/rooms/room-am/side-chats/sc-ask-1"
+      ) {
+        return new Response(
+          JSON.stringify({ id: "sc-ask-1", title: "Check build error" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const module = new QuickNoteModule({
+      preload: "/preload/quick-note.cjs",
+      sessionCookie: vi.fn(async () => COOKIE),
+      openInMainWindow: (roomId) => openedRooms.push(roomId),
+      fetcher,
+    });
+    const bus = new EventBus();
+    const host = testHost(
+      [stubModule("Config"), language, module],
+      { serverUrl: SERVER, tenantId: TENANT, computerId: "computer-1" },
+      bus,
+    );
+    await host.start();
+    module.show("ask");
+    const win = fake.windows.at(-1)!;
+    const event = {
+      sender: win.webContents,
+      senderFrame: { url: QUICK_NOTE_URL },
+    };
+
+    const ctxResult = (await fake.handlers.get(QUICK_NOTE_IPC.getContext)!(
+      event,
+    )) as {
+      anotherMeRoomId?: string;
+      model?: string;
+      allowedReasoningEfforts: string[];
+      askReasoningEffort: string;
+      recentQuickAsks: { id: string }[];
+    };
+    expect(ctxResult.anotherMeRoomId).toBe("room-am");
+    expect(ctxResult.model).toBe("claude-opus-4-6");
+    expect(ctxResult.allowedReasoningEfforts).toEqual([
+      "low",
+      "medium",
+      "high",
+    ]);
+    expect(ctxResult.askReasoningEffort).toBe("low");
+    expect(ctxResult.recentQuickAsks.map((r) => r.id)).toEqual(["sc-recent-1"]);
+
+    // Start ephemeral Quick Ask with low reasoning effort.
+    const askResult = (await fake.handlers.get(QUICK_NOTE_IPC.askStart)!(
+      event,
+      { prompt: "Check build error", reasoningEffort: "low" },
+    )) as { ok: true; snapshot: { sideChatId: string; messages: unknown[] } };
+    expect(askResult.ok).toBe(true);
+    expect(askResult.snapshot.sideChatId).toBe("sc-ask-1");
+    expect(askResult.snapshot.messages).toHaveLength(2);
+    expect(
+      requests.find(
+        (r) => r.method === "POST" && r.path === "/v0/rooms/room-am/side-chats",
+      )?.body,
+    ).toEqual({
+      initial_prompt: "Check build error",
+      ephemeral: true,
+      reasoning_effort_override: "low",
+    });
+
+    // Promote Quick Ask into Another Me Side Chat -> clears override and opens main window.
+    const promoted = (await fake.handlers.get(QUICK_NOTE_IPC.askPromote)!(
+      event,
+      "sc-ask-1",
+    )) as { ok: boolean };
+    expect(promoted).toEqual({ ok: true });
+    expect(
+      requests.find(
+        (r) =>
+          r.method === "PATCH" &&
+          r.path === "/v0/rooms/room-am/side-chats/sc-ask-1",
+      )?.body,
+    ).toEqual({ promote: true });
+    expect(openedRooms).toEqual(["sc-ask-1"]);
+
+    // Reopen and dispatch a task -> regular visible Side Chat with NO effort override.
+    module.show("dispatch");
+    const win2 = fake.windows.at(-1)!;
+    const event2 = {
+      sender: win2.webContents,
+      senderFrame: { url: QUICK_NOTE_URL },
+    };
+    const dispatched = (await fake.handlers.get(QUICK_NOTE_IPC.dispatch)!(
+      event2,
+      "Refactor CI script",
+    )) as { ok: true; sideChatId: string };
+    expect(dispatched.ok).toBe(true);
+    expect(dispatched.sideChatId).toBe("sc-task-1");
+    const dispatchReq = requests
+      .filter(
+        (r) => r.method === "POST" && r.path === "/v0/rooms/room-am/side-chats",
+      )
+      .at(-1);
+    expect(dispatchReq?.body).toEqual({
+      initial_prompt: "Refactor CI script",
+    });
+
+    await host.stop("quit");
+  });
 });

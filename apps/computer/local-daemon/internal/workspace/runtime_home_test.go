@@ -810,7 +810,7 @@ func TestPruneRuntimeHomesProtectsRecentActiveMultiAgentSessionsUnderByteBudget(
 	// Simulate a multi-Agent daemon restart (active_dirs=0):
 	// - 45 antigravity homes active within the last 18h (< 2 GiB)
 	// - 140 claude homes active within the last 12h (> DefaultRuntimeHomeMaxDirsPerProvider=128, << 2 GiB)
-	// - 10 older claude homes (3 days idle, outside 24h ProtectRecentAge)
+	// - 10 older claude homes (3 days idle, outside 24h RecentProtectAge)
 	// - 5 expired antigravity homes (10 days idle, outside 7d MaxIdleAge)
 	recentAgy := make([]string, 45)
 	for i := range len(recentAgy) {
@@ -872,11 +872,11 @@ func TestPruneRuntimeHomesProtectsRecentActiveMultiAgentSessionsUnderByteBudget(
 	}
 }
 
-func TestPruneRuntimeHomesEnforcesByteBudgetAndMaxIdleEvenWithProtectRecentAge(t *testing.T) {
+func TestPruneRuntimeHomesEnforcesByteBudgetAndMaxIdleEvenWithRecentProtectAge(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	now := time.Date(2026, 12, 9, 15, 30, 0, 0, time.UTC)
 
-	// 20 very recent homes (all within 2h <= 24h ProtectRecentAge), 10 KiB each = 200 KiB.
+	// 20 very recent homes (all within 2h <= 24h RecentProtectAge), 10 KiB each = 200 KiB.
 	// With MaxBytesPerProvider=60 KiB, byte budget must still evict down to <= 60 KiB (6 dirs)
 	// so #599 disk-bloat protection never regresses.
 	dirs := make([]string, 20)
@@ -890,7 +890,7 @@ func TestPruneRuntimeHomesEnforcesByteBudgetAndMaxIdleEvenWithProtectRecentAge(t
 		MaxBytesPerProvider: 60 * 1024,
 		MaxIdleAge:          7 * 24 * time.Hour,
 		MinKeepPerProvider:  2,
-		ProtectRecentAge:    24 * time.Hour,
+		RecentProtectAge:    24 * time.Hour,
 		Now:                 func() time.Time { return now },
 	}, nil)
 	if err != nil {
@@ -900,14 +900,14 @@ func TestPruneRuntimeHomesEnforcesByteBudgetAndMaxIdleEvenWithProtectRecentAge(t
 		t.Fatalf("byte-budget prune report = %+v, want afterDirs=6 afterBytes=61440 removed=14", report)
 	}
 
-	// If MaxIdleAge is shorter than ProtectRecentAge, expired dirs must not be protected.
+	// If MaxIdleAge is shorter than RecentProtectAge, expired dirs must not be protected.
 	expiredReport, err := PruneRuntimeHomes(root, RuntimeHomePruneOptions{
 		Providers:           []string{"antigravity"},
 		MaxDirsPerProvider:  2,
 		MaxBytesPerProvider: 2 << 30,
 		MaxIdleAge:          10 * time.Minute,
 		MinKeepPerProvider:  0,
-		ProtectRecentAge:    24 * time.Hour,
+		RecentProtectAge:    24 * time.Hour,
 		Now:                 func() time.Time { return now },
 	}, nil)
 	if err != nil {
@@ -917,4 +917,111 @@ func TestPruneRuntimeHomesEnforcesByteBudgetAndMaxIdleEvenWithProtectRecentAge(t
 	if expiredReport.TotalAfterDirs != 2 || expiredReport.TotalRemovedDirs != 4 {
 		t.Fatalf("max-idle precedence report = %+v, want afterDirs=2 removed=4", expiredReport)
 	}
+}
+
+func TestPruneRuntimeHomesStartupProtectsRecentActiveMultiAgentHomes(t *testing.T) {
+	now := time.Date(2026, 12, 9, 15, 17, 0, 0, time.UTC)
+
+	t.Run("startup_default_options_preserves_multi_agent_recent_homes", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		// Reproduce Issue #700: daemon restart (active_dirs=0) with 43 recent
+		// Antigravity dirs (~43 KiB << 2 GiB) and 54 recent Claude dirs (< 24h old).
+		for i := range 43 {
+			age := time.Duration(1+(i%11)) * time.Hour
+			makeFakeRuntimeHomeDir(t, root, "antigravity", fmt.Sprintf("%02x", i+1), 1024, now.Add(-age))
+		}
+		for i := range 54 {
+			age := time.Duration(1+(i%11)) * time.Hour
+			makeFakeRuntimeHomeDir(t, root, "claude", fmt.Sprintf("%02x", i+1), 512, now.Add(-age))
+		}
+
+		opts := DefaultRuntimeHomePruneOptions()
+		opts.Now = func() time.Time { return now }
+		report, err := PruneRuntimeHomes(root, opts, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.TotalBeforeDirs != 97 || report.TotalAfterDirs != 97 || report.TotalRemovedDirs != 0 {
+			t.Fatalf("startup prune evicted recently active multi-agent homes: %+v", report)
+		}
+	})
+
+	t.Run("recent_protect_window_shields_above_max_dirs_while_evicting_stale_and_expired", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		recentDirs := make([]string, 30)
+		for i := range 30 {
+			age := time.Duration(1+(i%12)) * time.Hour
+			recentDirs[i] = makeFakeRuntimeHomeDir(t, root, "antigravity", fmt.Sprintf("%02x", i+1), 1024, now.Add(-age))
+		}
+		staleOverCap := make([]string, 5)
+		for i := range 5 {
+			age := time.Duration(36+i*6) * time.Hour // > 24h recent protect, < 7d max idle
+			staleOverCap[i] = makeFakeRuntimeHomeDir(t, root, "antigravity", fmt.Sprintf("%02x", 40+i), 1024, now.Add(-age))
+		}
+		expired := make([]string, 3)
+		for i := range 3 {
+			expired[i] = makeFakeRuntimeHomeDir(t, root, "antigravity", fmt.Sprintf("%02x", 60+i), 1024, now.Add(-10*24*time.Hour))
+		}
+
+		report, err := PruneRuntimeHomes(root, RuntimeHomePruneOptions{
+			Providers:           []string{"antigravity"},
+			MaxDirsPerProvider:  16,
+			MaxBytesPerProvider: 100 * 1024,
+			MaxIdleAge:          7 * 24 * time.Hour,
+			RecentProtectAge:    24 * time.Hour,
+			MinKeepPerProvider:  4,
+			Now:                 func() time.Time { return now },
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.TotalBeforeDirs != 38 || report.TotalAfterDirs != 30 || report.TotalRemovedDirs != 8 {
+			t.Fatalf("unexpected report: %+v", report)
+		}
+		for i, p := range recentDirs {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("recent dir %d (%s) was evicted: %v", i, p, err)
+			}
+		}
+		for _, p := range append(staleOverCap, expired...) {
+			if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected stale/expired dir %s to be evicted, err=%v", p, err)
+			}
+		}
+	})
+
+	t.Run("byte_budget_still_evicts_recent_homes_beyond_min_keep", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		dirs := make([]string, 20)
+		for i := range 20 {
+			// i=19 is newest (1m old), i=0 is oldest (20m old); all within 24h.
+			dirs[i] = makeFakeRuntimeHomeDir(t, root, "antigravity", fmt.Sprintf("%02x", i+1), 2048, now.Add(-time.Duration(20-i)*time.Minute))
+		}
+
+		report, err := PruneRuntimeHomes(root, RuntimeHomePruneOptions{
+			Providers:           []string{"antigravity"},
+			MaxDirsPerProvider:  16,
+			MaxBytesPerProvider: 10 * 2048,
+			MaxIdleAge:          7 * 24 * time.Hour,
+			RecentProtectAge:    24 * time.Hour,
+			MinKeepPerProvider:  4,
+			Now:                 func() time.Time { return now },
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.TotalBeforeDirs != 20 || report.TotalAfterDirs != 10 || report.TotalRemovedDirs != 10 || report.TotalAfterBytes > 10*2048 {
+			t.Fatalf("byte budget did not bound recent dirs: %+v", report)
+		}
+		for i := range 10 {
+			if _, err := os.Lstat(dirs[i]); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected oldest over-budget dir %d to be evicted, err=%v", i, err)
+			}
+		}
+		for i := 10; i < 20; i++ {
+			if _, err := os.Stat(dirs[i]); err != nil {
+				t.Fatalf("expected newest within-budget dir %d to survive: %v", i, err)
+			}
+		}
+	})
 }

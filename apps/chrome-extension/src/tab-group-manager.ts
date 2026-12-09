@@ -33,6 +33,7 @@ interface SessionGroupConfig {
   readonly title: string;
   readonly color: ChromeTabGroupColor;
   readonly groupIds: Set<number>;
+  readonly tabGroups: Map<number, number>;
 }
 
 /**
@@ -79,7 +80,12 @@ export class TabGroupManager {
         ? requested
         : DEFAULT_GROUP_COLOR;
     const title = options?.title?.trim() || DEFAULT_GROUP_TITLE;
-    this.#sessions.set(session, { title, color, groupIds: new Set() });
+    this.#sessions.set(session, {
+      title,
+      color,
+      groupIds: new Set(),
+      tabGroups: new Map(),
+    });
   }
 
   async setTakeoverPaused(
@@ -110,12 +116,28 @@ export class TabGroupManager {
     for (const groupId of config.groupIds) {
       if (this.#hasActiveSessionInGroup(groupId)) {
         // Another Agent session is still active in this shared Linger group;
-        // move only the stopped session's tabs out so the purple group only
-        // highlights actively controlled tabs.
+        // move only the stopped session's tabs that belong to this specific
+        // group out so tabs in other windows remain intact.
         if (releasedTabIds.length > 0) {
-          await this.#changeGroups(() =>
-            this.#api.tabs.ungroup([...releasedTabIds]),
-          ).catch(() => {});
+          const tabsInGroup: number[] = [];
+          for (const tabId of releasedTabIds) {
+            const liveTab = await this.#api.tabs
+              .get(tabId)
+              .catch(() => undefined);
+            if (!liveTab) continue;
+            const effectiveGroupId =
+              liveTab.groupId !== undefined
+                ? liveTab.groupId
+                : config.tabGroups.get(tabId);
+            if (effectiveGroupId === groupId) {
+              tabsInGroup.push(tabId);
+            }
+          }
+          if (tabsInGroup.length > 0) {
+            await this.#changeGroups(() =>
+              this.#api.tabs.ungroup(tabsInGroup),
+            ).catch(() => {});
+          }
         }
         await this.#syncGroupAppearance(groupId, config);
         continue;
@@ -204,6 +226,7 @@ export class TabGroupManager {
       this.#sessions.has(session)
     ) {
       config.groupIds.add(assignedGroupId);
+      config.tabGroups.set(tabId, assignedGroupId);
       await this.#recordClientGroups();
     }
   }
@@ -290,6 +313,11 @@ export class TabGroupManager {
     }
     for (const config of this.#sessions.values()) {
       config.groupIds.delete(groupId);
+      for (const [tabId, trackedGroupId] of [...config.tabGroups.entries()]) {
+        if (trackedGroupId === groupId) {
+          config.tabGroups.delete(tabId);
+        }
+      }
     }
   }
 

@@ -227,9 +227,26 @@ export function createLoraForgeApp(
           "outputDir must be a subdirectory inside forgeRootDir",
         );
       }
-      const sources = services.loadPersonalSources
+      const loadedSources = services.loadPersonalSources
         ? await services.loadPersonalSources()
         : {};
+      const sourceFlags = isRecord(body.sources) ? body.sources : undefined;
+      const includeFlag = (key: string): boolean =>
+        sourceFlags?.[key] !== false;
+      const sources: PersonalDatasetSources = {
+        ...(includeFlag("wiki") && loadedSources.wikiExcerpts
+          ? { wikiExcerpts: loadedSources.wikiExcerpts }
+          : {}),
+        ...(includeFlag("pocketNotes") && loadedSources.pocketNotes
+          ? { pocketNotes: loadedSources.pocketNotes }
+          : {}),
+        ...(includeFlag("myRules") && loadedSources.myRulesCorrections
+          ? { myRulesCorrections: loadedSources.myRulesCorrections }
+          : {}),
+        ...(includeFlag("blindBattles") && loadedSources.battlePairs
+          ? { battlePairs: loadedSources.battlePairs }
+          : {}),
+      };
       const built = await buildPersonalDataset({
         outputDir: validatedOutput,
         allowedRootDir: resolvedForgeRoot,

@@ -150,4 +150,62 @@ describe("model-arena-forge chaos resilience (#593)", () => {
       ),
     ).toBe("");
   });
+
+  it("never leaks {trainCount} or {count} when backend nests datasetProvenance and omits zero byCategory keys", async () => {
+    const client = makeStubClient({
+      getLoraForgeOverview: vi.fn().mockResolvedValue({
+        idleGate: { checks: [], permitted: false, blockingReasons: [] },
+        latestDataset: {
+          datasetId: "ds-sparse",
+          format: "sft",
+          trainCount: 256,
+          evalCount: 28,
+          sourceCounts: {
+            wiki: 200,
+            pocket_note: 56,
+            my_rules: 0,
+            blind_battle: 0,
+          },
+          totalRedactions: 8,
+          byCategory: { email: 6, phone: 2 },
+          createdAt: "2026-12-09T05:30:00Z",
+        },
+        activeJob: null,
+        adapters: [
+          {
+            id: "adapter-nested",
+            version: 3,
+            name: "tone-v3",
+            backend: "mlx",
+            baseModelId: "qwen3.5-9b-q4",
+            weightsPath: "lora-forge/adapters/v3/adapters.safetensors",
+            datasetProvenance: {
+              datasetId: "ds-sparse",
+              format: "sft",
+              trainCount: 256,
+              evalCount: 28,
+              totalRedactions: 8,
+            },
+            finalTrainLoss: 0.345,
+            totalSteps: 120,
+            createdAt: "2026-12-09T04:00:00Z",
+            status: "ready",
+            active: true,
+          },
+        ],
+      }),
+    });
+
+    const { container } = render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <LoraForgePanel availableModels={["qwen3.5-9b-q4"]} client={client} />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("tone-v3")).toBeVisible();
+    const text = container.textContent ?? "";
+    expect(text).toContain("256");
+    expect(text).not.toContain("{trainCount}");
+    expect(text).not.toContain("{count}");
+  });
 });

@@ -32,7 +32,9 @@ vi.mock("electron", () => ({
 const {
   GlobalShortcutModule,
   QUICK_NOTE_ACCELERATOR,
+  QUICK_PANEL_ACCELERATOR,
   isValidGlobalAccelerator,
+  isValidReasoningEffortPreference,
 } = await import("./global-shortcut.js");
 
 beforeEach(() => {
@@ -43,18 +45,23 @@ beforeEach(() => {
 
 const setup = () => {
   const show = vi.fn();
+  const toggle = vi.fn();
   const logs: { event: string; fields?: Record<string, unknown> }[] = [];
   const log: Logger = {
     info: () => {},
     warn: (event, fields) => logs.push({ event, fields }),
     error: () => {},
   };
-  const quickNote: Module & { show: () => void } = {
+  const quickNote: Module & {
+    show: (mode?: string) => void;
+    toggle: (mode?: string) => void;
+  } = {
     name: "QuickNote",
     dependsOn: [],
     start: async () => {},
     stop: async () => {},
     show,
+    toggle,
   };
   const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
   const bus = new EventBus();
@@ -64,7 +71,7 @@ const setup = () => {
     log,
     bus,
   });
-  return { bus, config, host, logs, module, show };
+  return { bus, config, host, logs, module, show, toggle };
 };
 
 describe("GlobalShortcut module", () => {
@@ -108,6 +115,14 @@ describe("GlobalShortcut module", () => {
       defaultAccelerator: QUICK_NOTE_ACCELERATOR,
       registered: false,
       conflict: true,
+      quickPanel: {
+        enabled: true,
+        accelerator: QUICK_PANEL_ACCELERATOR,
+        defaultAccelerator: QUICK_PANEL_ACCELERATOR,
+        registered: true,
+        conflict: false,
+      },
+      quickAskReasoningEffort: "low",
     });
     expect(logs).toEqual([
       {
@@ -117,7 +132,7 @@ describe("GlobalShortcut module", () => {
     ]);
     expect(show).not.toHaveBeenCalled();
     await expect(host.stop("quit")).resolves.toBeUndefined();
-    expect(fake.unregister).not.toHaveBeenCalled();
+    expect(fake.unregister.mock.calls).toEqual([[QUICK_PANEL_ACCELERATOR]]);
   });
 
   it("supports disabling, remapping, resetting, and persisting the Quick Note shortcut", async () => {
@@ -132,6 +147,14 @@ describe("GlobalShortcut module", () => {
       defaultAccelerator: QUICK_NOTE_ACCELERATOR,
       registered: true,
       conflict: false,
+      quickPanel: {
+        enabled: true,
+        accelerator: QUICK_PANEL_ACCELERATOR,
+        defaultAccelerator: QUICK_PANEL_ACCELERATOR,
+        registered: true,
+        conflict: false,
+      },
+      quickAskReasoningEffort: "low",
     });
 
     // Disable unregisters immediately and persists.
@@ -142,6 +165,14 @@ describe("GlobalShortcut module", () => {
       defaultAccelerator: QUICK_NOTE_ACCELERATOR,
       registered: false,
       conflict: false,
+      quickPanel: {
+        enabled: true,
+        accelerator: QUICK_PANEL_ACCELERATOR,
+        defaultAccelerator: QUICK_PANEL_ACCELERATOR,
+        registered: true,
+        conflict: false,
+      },
+      quickAskReasoningEffort: "low",
     });
     expect(fake.unregister).toHaveBeenCalledWith(QUICK_NOTE_ACCELERATOR);
     expect(config.get().shortcuts?.quickNoteEnabled).toBe(false);
@@ -158,16 +189,27 @@ describe("GlobalShortcut module", () => {
       defaultAccelerator: QUICK_NOTE_ACCELERATOR,
       registered: true,
       conflict: false,
+      quickPanel: {
+        enabled: true,
+        accelerator: QUICK_PANEL_ACCELERATOR,
+        defaultAccelerator: QUICK_PANEL_ACCELERATOR,
+        registered: true,
+        conflict: false,
+      },
+      quickAskReasoningEffort: "low",
     });
-    expect(fake.register).toHaveBeenLastCalledWith(
+    expect(fake.register).toHaveBeenCalledWith(
       "CommandOrControl+Alt+K",
       expect.any(Function),
     );
     fake.callbacks.get("CommandOrControl+Alt+K")!();
-    expect(show).toHaveBeenCalledTimes(1);
+    expect(show).toHaveBeenCalledWith("note");
     expect(config.get().shortcuts).toEqual({
       quickNoteEnabled: true,
       quickNoteAccelerator: "CommandOrControl+Alt+K",
+      quickPanelEnabled: true,
+      quickPanelAccelerator: QUICK_PANEL_ACCELERATOR,
+      quickAskReasoningEffort: "low",
     });
 
     // Invalid accelerator is rejected without disturbing current registration.
@@ -187,13 +229,67 @@ describe("GlobalShortcut module", () => {
     await host.stop("quit");
   });
 
-  it("unregisters its shortcut, and stopping twice is safe", async () => {
+  it("supports remapping, cancelling, collision guarding, and effort preferences for Quick Panel", async () => {
+    const { config, host, module, toggle } = setup();
+    await host.start();
+
+    expect(QUICK_PANEL_ACCELERATOR).toBe("CommandOrControl+Alt+Space");
+    fake.callbacks.get(QUICK_PANEL_ACCELERATOR)!();
+    expect(toggle).toHaveBeenCalledWith("ask");
+
+    // Cancelling (disabling) Quick Panel unregisters it without touching Quick Note.
+    const cancelled = module.update({ quickPanel: { enabled: false } });
+    expect(cancelled.quickPanel.enabled).toBe(false);
+    expect(cancelled.quickPanel.registered).toBe(false);
+    expect(cancelled.registered).toBe(true);
+
+    // Remapping and re-enabling Quick Panel registers the custom accelerator.
+    const remapped = module.update({
+      quickPanel: { enabled: true, accelerator: "CommandOrControl+Shift+A" },
+      quickAskReasoningEffort: "minimal",
+    });
+    expect(remapped.quickPanel.accelerator).toBe("CommandOrControl+Shift+A");
+    expect(remapped.quickPanel.registered).toBe(true);
+    expect(remapped.quickAskReasoningEffort).toBe("minimal");
+    expect(config.get().shortcuts?.quickPanelAccelerator).toBe(
+      "CommandOrControl+Shift+A",
+    );
+    expect(config.get().shortcuts?.quickAskReasoningEffort).toBe("minimal");
+
+    // Colliding with the enabled Quick Note accelerator flags conflict cleanly.
+    const collided = module.update({
+      quickPanel: { accelerator: QUICK_NOTE_ACCELERATOR },
+    });
+    expect(collided.quickPanel.conflict).toBe(true);
+    expect(collided.quickPanel.registered).toBe(false);
+    expect(collided.registered).toBe(true);
+
+    // Passing null for quickAskReasoningEffort follows Another Me's default.
+    expect(isValidReasoningEffortPreference("default")).toBe(true);
+    expect(isValidReasoningEffortPreference("bad effort")).toBe(false);
+    expect(() =>
+      module.update({ quickAskReasoningEffort: "bad effort" }),
+    ).toThrow();
+    const followDefault = module.update({
+      quickPanel: { accelerator: null },
+      quickAskReasoningEffort: null,
+    });
+    expect(followDefault.quickPanel.accelerator).toBe(QUICK_PANEL_ACCELERATOR);
+    expect(followDefault.quickAskReasoningEffort).toBe("default");
+
+    await host.stop("quit");
+  });
+
+  it("unregisters its shortcuts, and stopping twice is safe", async () => {
     const { host, module } = setup();
     await host.start();
 
     await module.stop();
     await module.stop();
 
-    expect(fake.unregister.mock.calls).toEqual([[QUICK_NOTE_ACCELERATOR]]);
+    expect(fake.unregister.mock.calls).toEqual([
+      [QUICK_PANEL_ACCELERATOR],
+      [QUICK_NOTE_ACCELERATOR],
+    ]);
   });
 });

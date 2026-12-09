@@ -148,4 +148,127 @@ describe("What this Mac can do", () => {
       }),
     ).toBeVisible();
   });
+
+  it("opens System Settings when a permission is denied even if prompt is available", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const posted: unknown[] = [];
+    runtime.server.on("GET", permissionsPath, () => status("denied"));
+    runtime.server.on("POST", permissionsPath, ({ body }) => {
+      posted.push(body);
+      return status("denied");
+    });
+    renderPage(runtime);
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Open Settings for Screen Recording",
+      }),
+    );
+    await waitFor(() =>
+      expect(posted).toEqual([
+        {
+          action: "open_settings",
+          permission: "screen_recording",
+          subject: "linger",
+        },
+      ]),
+    );
+  });
+
+  it("shows signing health banner and extended permissions from local Desktop overview", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", permissionsPath, () => status("granted"));
+    const acted: unknown[] = [];
+    const previousDesktop = (window as { lingerDesktop?: unknown })
+      .lingerDesktop;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      computer: {
+        enroll: async () => ({ computerId: "computer-jenny-mac" }),
+        getStatus: async () => ({
+          activeOperations: 0,
+          bridge: "online",
+          computerId: "computer-jenny-mac",
+          runtime: "ready",
+        }),
+        onStatus: () => () => {},
+      },
+      permissions: {
+        act: async (step: unknown) => {
+          acted.push(step);
+        },
+        getOverview: async () => ({
+          permissions: [
+            {
+              id: "screen_recording",
+              prompt: "available",
+              relaunch_required: false,
+              state: "granted",
+            },
+            {
+              id: "accessibility",
+              prompt: "available",
+              relaunch_required: false,
+              state: "granted",
+            },
+            {
+              id: "microphone",
+              prompt: "available",
+              relaunch_required: false,
+              state: "granted",
+            },
+            {
+              id: "automation",
+              prompt: "available",
+              relaunch_required: false,
+              state: "not_determined",
+            },
+            {
+              id: "folders",
+              prompt: "available",
+              relaunch_required: false,
+              state: "granted",
+            },
+            {
+              id: "full_disk",
+              prompt: "settings_only",
+              relaunch_required: false,
+              state: "denied",
+            },
+            {
+              id: "app_management",
+              prompt: "settings_only",
+              relaunch_required: false,
+              state: "unknown",
+            },
+          ],
+          signing: {
+            mode: "adhoc",
+            stableIdentity: false,
+          },
+        }),
+      },
+    };
+    try {
+      renderPage(runtime);
+      expect(await screen.findByText(/Ad-hoc signed build/i)).toBeVisible();
+      expect(screen.getByText("App Management")).toBeVisible();
+      expect(screen.getByText("Full Disk Access")).toBeVisible();
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "Open Settings for App Management",
+        }),
+      );
+      await waitFor(() =>
+        expect(acted).toEqual([
+          {
+            action: "open_settings",
+            permission: "app_management",
+            subject: "linger",
+          },
+        ]),
+      );
+    } finally {
+      (window as { lingerDesktop?: unknown }).lingerDesktop = previousDesktop;
+    }
+  });
 });

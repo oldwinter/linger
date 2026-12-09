@@ -165,7 +165,7 @@ export function BackgroundTasksPopover({
           <Icon icon={ArrowUpRight01Icon} size={12} />
         </button>
       </div>
-      <ul className="flex max-h-72 flex-col gap-0.5 overflow-y-auto">
+      <ul className="flex max-h-[min(18rem,calc(100dvh-12rem))] flex-col gap-0.5 overflow-y-auto">
         {sortedTasks.map((task) => {
           const isWaiting = task.status === "waiting_for_approval";
           const isCrossRoom = Boolean(

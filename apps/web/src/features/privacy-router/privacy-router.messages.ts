@@ -50,6 +50,25 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   policyModeBadgeStrict: "Strict",
   policyModeBadgePermissive: "Permissive",
   policyModeBadgeOff: "Off",
+  policyDescStandard:
+    "Recommended: auto-masks personal info and keys; pauses on private keys.",
+  policyDescStrict:
+    "Pauses for confirmation whenever API keys, IDs, payment cards, or private keys appear.",
+  policyDescPermissive:
+    "Auto-masks all detected sensitive items without pausing requests.",
+  policyDescOff:
+    "Protection paused. Content is sent as-is until you turn protection back on.",
+  policyLevelLabel: "Protection level",
+  localClassifierLabel: "Local semantic detection",
+  localClassifierHint:
+    "Uses an already-loaded local model to catch names, companies, and contract clauses without loading extra models.",
+  localClassifierOn: "On",
+  localClassifierOff: "Off",
+  shieldMemoryFooterNote:
+    "Originals stay in local memory only and are never saved to disk.",
+  shieldClearSessionLink: "Clear session",
+  shieldSessionProtectedHeading: "Protected in this session",
+  shieldRestoredBadge: "Restored {count}",
   policyDowngradeOffTitle: "Turn off Privacy Airlock?",
   policyDowngradeOffDescription:
     "Sensitive entities, API keys, and private keys will no longer be redacted or blocked before prompts are sent to cloud models.",
@@ -171,4 +190,73 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   savingsColTokens: "Local tokens",
   savingsColSaved: "Est. saved",
   tokenUnit: "tokens",
+
+  // Dual Privacy Classifier Engine Selector & Comparison Lab
+  classifierEngineHeading: "Privacy detection engine",
+  classifierEngineDescription:
+    "Choose which local detector backs Privacy Shield before prompts leave your Mac, or compare Hot Local LLM against Dedicated ONNX NER side by side.",
+  engineL1Title: "L1 Rules Only",
+  engineL1Meta: "< 1 ms · 0 extra RAM",
+  engineL1Desc:
+    "Deterministic regex, ID checksums, API keys, and your custom glossary.",
+  engineDedicatedNerTitle: "Dedicated ONNX NER",
+  engineDedicatedNerMeta: "~30–80 ms · ~250 MB CPU",
+  engineDedicatedNerDesc:
+    "Always-on lightweight PII/NER model (GLiNER / Piiranha ONNX) on CPU without loading an LLM.",
+  engineHotLlmTitle: "Hot Local LLM",
+  engineHotLlmMeta: "~400–1500 ms · 0 extra RAM",
+  engineHotLlmDesc:
+    "Reuses an already-loaded local model for context-aware names and contract clauses; never cold-loads.",
+  engineCascadeTitle: "Cascade (NER + Hot LLM)",
+  engineCascadeMeta: "Highest recall · parallel",
+  engineCascadeDesc:
+    "Runs Dedicated NER and Hot Local LLM in parallel and merges spans with L1 rules.",
+  engineStatusReady: "Ready",
+  engineStatusActive: "Active",
+  engineStatusOffline: "Offline",
+  engineStatusNoHotModel: "No hot model loaded",
+  engineStatusModelRss: "{model} · {rss} MB",
+  engineUseAction: "Use this engine",
+  engineActiveLabel: "Active engine",
+  nerSidecarSetupHint:
+    "To test Dedicated ONNX NER locally, start the loopback sidecar:",
+  compareLabHeading: "Engine Comparison Lab",
+  compareLabDescription:
+    "Paste a sample prompt to run Hot Local LLM and Dedicated ONNX NER side by side in memory. Test text is never logged or stored.",
+  compareSampleLabel: "Quick samples:",
+  compareSampleCredentials: "Keys & CN PII",
+  compareSampleCredentialsText:
+    "Forward Q3 invoice to Dr. Elena Rostova (elena@northstar.io, 13800138000, ID 11010519491231002X) with key sk-live-9876543210abcdefghij from 10.24.8.15.",
+  compareSampleSemantic: "Names & Deal Context",
+  compareSampleSemanticText:
+    "Ask Lin Wei at Xinghe Cloud to review the Project Helios term sheet with Northstar Holdings before Friday.",
+  compareSampleTechTrap: "False-Positive Trap",
+  compareSampleTechTrapText:
+    "Compare React, TypeScript, PostgreSQL, Redis, Docker, and Tailscale on DNS 8.8.8.8 for release v10.0.1.2.3.",
+  compareSampleContract: "Mixed Contract Excerpt",
+  compareSampleContractText:
+    "Between Meridian Capital and Mr. Marcus Chen (13911112222): db postgres://svc:topSecret99@172.16.0.12:5432/core, card 4532-0151-1283-0366.",
+  compareInputLabel: "Test prompt",
+  compareInputPlaceholder:
+    "Paste a prompt with names, companies, phones, or keys to compare engines…",
+  compareRunAction: "Run side-by-side compare",
+  compareRunningAction: "Comparing engines…",
+  compareSummaryL1: "L1 rules: {count}",
+  compareSummaryAgreed: "L2 agreed: {count}",
+  compareSummaryOnlyHotLlm: "Hot LLM only: {count}",
+  compareSummaryOnlyNer: "Dedicated NER only: {count}",
+  compareTrackFindings: {
+    one: "{count} finding",
+    other: "{count} findings",
+  },
+  compareTrackLatency: "{ms} ms",
+  compareTrackUnavailable: "Engine unavailable — fell back to L1 rules only.",
+  compareTrackDegraded: "Engine returned an error — fell back to L1 rules.",
+  compareTrackNoFindings: "No sensitive items detected.",
+  compareHighlightedLabel: "Detected spans",
+  compareMaskedLabel: "Sent to cloud (masked)",
+  compareSourceL1: "L1",
+  compareSourceHotLlm: "Hot LLM",
+  compareSourceNer: "NER",
+  compareSecondaryTracksToggle: "L1 baseline & Cascade tracks",
 });

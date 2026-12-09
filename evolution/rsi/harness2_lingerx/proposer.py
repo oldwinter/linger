@@ -9,11 +9,13 @@ Compose, Select, and Experience-Reflection stages can run with:
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -139,7 +141,6 @@ Follow these verified contracts derived from LingerX execution trajectories:
 
 _SAFE_CLI_ENV_KEYS = (
     "PATH",
-    "HOME",
     "USER",
     "LOGNAME",
     "SHELL",
@@ -147,12 +148,6 @@ _SAFE_CLI_ENV_KEYS = (
     "LANG",
     "LC_ALL",
     "LC_CTYPE",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
     "NO_COLOR",
     "CI",
     "HTTP_PROXY",
@@ -167,10 +162,86 @@ _SAFE_CLI_ENV_KEYS = (
 )
 
 
-def _scrub_cli_env(extra_allowed_keys: tuple[str, ...] = ()) -> dict[str, str]:
-    """Build a minimal subprocess environment without leaking unrelated host secrets."""
+def _scrub_cli_env(
+    extra_allowed_keys: tuple[str, ...] = (),
+    *,
+    isolated_home: Path | None = None,
+) -> dict[str, str]:
+    """Build a minimal subprocess environment without leaking unrelated host secrets or real HOME."""
     allowed = set(_SAFE_CLI_ENV_KEYS) | set(extra_allowed_keys)
-    return {k: v for k, v in os.environ.items() if k in allowed}
+    env = {k: v for k, v in os.environ.items() if k in allowed}
+    if isolated_home is not None:
+        home_str = str(isolated_home.resolve())
+        env["HOME"] = home_str
+        env["TMPDIR"] = home_str
+        env["TEMP"] = home_str
+        env["TMP"] = home_str
+        env["XDG_CONFIG_HOME"] = str((isolated_home / ".config").resolve())
+        env["XDG_CACHE_HOME"] = str((isolated_home / ".cache").resolve())
+        env["XDG_DATA_HOME"] = str((isolated_home / ".local" / "share").resolve())
+    return env
+
+
+def _escape_seatbelt_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+@functools.lru_cache(maxsize=1)
+def _can_apply_seatbelt_sandbox() -> bool:
+    if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+        return False
+    try:
+        probe = subprocess.run(
+            ["/usr/bin/sandbox-exec", "-p", "(version 1)\n(allow default)", "/usr/bin/true"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _wrap_cli_sandbox_cmd(
+    cmd: list[str], cwd: Path, isolated_home: Path
+) -> list[str]:
+    """Restrict local proposer CLI file access on macOS via Seatbelt when not nested."""
+    if not _can_apply_seatbelt_sandbox():
+        return cmd
+    cwd_real = _escape_seatbelt_string(str(cwd.resolve()))
+    home_real = _escape_seatbelt_string(str(isolated_home.resolve()))
+    rules = [
+        "(version 1)",
+        "(allow default)",
+        "(deny file-write*)",
+        f'(allow file-write* (subpath "{cwd_real}"))',
+        f'(allow file-write* (subpath "{home_real}"))',
+    ]
+    real_home = Path.home().resolve()
+    for rel_secret in (
+        ".ssh",
+        ".lingerx",
+        ".linger",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".docker",
+        ".zshrc",
+        ".bashrc",
+        ".bash_profile",
+        ".zprofile",
+        ".profile",
+        "Library/Application Support/LingerX",
+    ):
+        secret_path = real_home / rel_secret
+        if secret_path.exists():
+            escaped = _escape_seatbelt_string(str(secret_path.resolve()))
+            pred = "subpath" if secret_path.is_dir() else "literal"
+            rules.append(f'(deny file-read* ({pred} "{escaped}"))')
+    # Re-allow only the ephemeral workspace and isolated home in case TMPDIR sits under a denied path.
+    rules.append(f'(allow file-read* (subpath "{cwd_real}"))')
+    rules.append(f'(allow file-read* (subpath "{home_real}"))')
+    return ["/usr/bin/sandbox-exec", "-p", "\n".join(rules), *cmd]
 
 
 def _strip_symlinks_under(root: Path) -> None:
@@ -286,16 +357,22 @@ class LocalCLIProposer(Proposer):
         cli = shutil.which("claude")
         if not cli:
             return "", 0.0, "claude CLI not found on PATH"
-        cmd = [
+        cwd_real = str(cwd.resolve())
+        scoped_tools = ",".join(
+            f"{tool}(//{cwd_real}/**)" for tool in ("Read", "Write", "Edit", "Glob", "Grep")
+        )
+        base_cmd = [
             cli,
             "--permission-mode",
             "acceptEdits",
             "--tools",
             "Read,Write,Edit,Glob,Grep",
             "--allowedTools",
-            "Read,Write,Edit,Glob,Grep",
+            scoped_tools,
             "--disallowedTools",
             "Bash,WebFetch,WebSearch,NotebookEdit",
+            "--setting-sources",
+            "",
             "--strict-mcp-config",
             "--mcp-config",
             '{"mcpServers":{}}',
@@ -307,21 +384,25 @@ class LocalCLIProposer(Proposer):
             "json",
         ]
         stdin_text = (f"# SYSTEM INSTRUCTIONS\n\n{system}\n\n---\n\n" if system else "") + mission
-        # Scrub unrelated host credentials and keep Vertex disabled.
-        env = _scrub_cli_env(
-            ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CONFIG_DIR")
-        )
-        env.pop("CLAUDE_CODE_USE_VERTEX", None)
-        proc = subprocess.run(
-            cmd,
-            input=stdin_text,
-            cwd=cwd,
-            env=env,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=wall,
-        )
+        with tempfile.TemporaryDirectory(prefix="lingerx-h2-claude-home-") as home_tmp:
+            isolated_home = Path(home_tmp)
+            # Scrub unrelated host credentials, isolate HOME, and keep Vertex disabled.
+            env = _scrub_cli_env(
+                ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CONFIG_DIR"),
+                isolated_home=isolated_home,
+            )
+            env.pop("CLAUDE_CODE_USE_VERTEX", None)
+            cmd = _wrap_cli_sandbox_cmd(base_cmd, cwd, isolated_home)
+            proc = subprocess.run(
+                cmd,
+                input=stdin_text,
+                cwd=cwd,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=wall,
+            )
         payload = _parse_json(proc.stdout)
         text = str(payload.get("result") or payload.get("text") or "")
         err = ""
@@ -341,7 +422,7 @@ class LocalCLIProposer(Proposer):
         (cwd / "MISSION.md").write_text(
             (f"{system}\n\n---\n\n" if system else "") + mission, encoding="utf-8"
         )
-        cmd = [
+        base_cmd = [
             cli,
             "exec",
             "Read MISSION.md and complete every instruction inside this workspace.",
@@ -357,16 +438,22 @@ class LocalCLIProposer(Proposer):
             "-C",
             str(cwd),
         ]
-        env = _scrub_cli_env(("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"))
-        proc = subprocess.run(
-            cmd,
-            cwd=cwd,
-            env=env,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=wall,
-        )
+        with tempfile.TemporaryDirectory(prefix="lingerx-h2-codex-home-") as home_tmp:
+            isolated_home = Path(home_tmp)
+            env = _scrub_cli_env(
+                ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"),
+                isolated_home=isolated_home,
+            )
+            cmd = _wrap_cli_sandbox_cmd(base_cmd, cwd, isolated_home)
+            proc = subprocess.run(
+                cmd,
+                cwd=cwd,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=wall,
+            )
         last_msg = ""
         for line in (proc.stdout or "").splitlines():
             line = line.strip()

@@ -3,7 +3,11 @@
 
 import { isIP } from "node:net";
 
-import { isTailscaleDnsName, isTailscaleIpv4 } from "./companion/network.js";
+import {
+  isLocalMdnsName,
+  isTailscaleDnsName,
+  isTailscaleIpv4,
+} from "./companion/network.js";
 
 export const OFFLINE_ORIGIN = "app://offline";
 // The local title bar page.
@@ -335,6 +339,7 @@ export const permissionAllowed = (
 export const isLocalNetworkHost = (hostname: string): boolean => {
   const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (isLocalMdnsName(host)) return true;
   if (isTailscaleDnsName(host)) return true;
   if (isIP(host) === 4) {
     if (isTailscaleIpv4(host)) return true;

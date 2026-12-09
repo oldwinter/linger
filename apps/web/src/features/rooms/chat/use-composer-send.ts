@@ -27,7 +27,9 @@ export interface ComposerSendInput {
   draft: ComposerDraft;
   history: ComposerHistory;
   onDidSend?: (deliveryMode: TeamHubMessageDeliveryMode | undefined) => void;
-  onSend: (composition: MessageComposition) => Promise<void> | void;
+  onSend: (
+    composition: MessageComposition,
+  ) => Promise<boolean | void> | boolean | void;
   onStageAttachment?: MessageComposerProps["onStageAttachment"];
   picker: ComposerPicker;
   resolveDocumentLink?: MessageComposerProps["resolveDocumentLink"];
@@ -145,10 +147,13 @@ export function useComposerSend({
       const materials =
         voiceMaterials?.materials.map((item) => ({ ...item })) ?? [];
       if (materials.length) await authorizeVoiceMaterials(materials);
-      const result = onSend(
+      const pending = onSend(
         withVoiceMaterials(value, materials, reservedVoiceTokens()),
       );
-      if (result) await result;
+      const result = pending instanceof Promise ? await pending : pending;
+      if (result === false) {
+        return;
+      }
       history.record({
         body: normalized,
         documentReferences,

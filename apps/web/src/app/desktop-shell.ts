@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 export type DesktopPlatform = "darwin" | "win32" | "linux";
 
@@ -182,7 +182,7 @@ export function markDesktopShell(root: HTMLElement = document.documentElement) {
   }
 }
 
-export interface DesktopQuickNoteShortcutState {
+export interface DesktopGlobalShortcutBindingState {
   readonly enabled: boolean;
   readonly accelerator: string;
   readonly defaultAccelerator: string;
@@ -190,9 +190,19 @@ export interface DesktopQuickNoteShortcutState {
   readonly conflict: boolean;
 }
 
-export interface DesktopQuickNoteShortcutPatch {
+export interface DesktopGlobalShortcutBindingPatch {
   readonly enabled?: boolean;
   readonly accelerator?: string | null;
+}
+
+export interface DesktopQuickNoteShortcutState extends DesktopGlobalShortcutBindingState {
+  readonly quickPanel?: DesktopGlobalShortcutBindingState;
+  readonly quickAskReasoningEffort?: string;
+}
+
+export interface DesktopQuickNoteShortcutPatch extends DesktopGlobalShortcutBindingPatch {
+  readonly quickPanel?: DesktopGlobalShortcutBindingPatch;
+  readonly quickAskReasoningEffort?: string | null;
 }
 
 export interface DesktopShortcutsApi {
@@ -379,7 +389,12 @@ export function subscribeDesktopPocketNoteUpdated(
     : () => undefined;
 }
 
-/** Whether the Chats list beside the rail is collapsed (desktop only). */
+const desktopListCollapsedListeners = new Map<
+  string,
+  Set<(collapsed: boolean) => void>
+>();
+
+/** Whether the Chats list beside the rail is collapsed (shared across Web & Desktop). */
 export function useDesktopListCollapsed(tenantId: string) {
   const storageKey = `linger:desktop-list-collapsed:chats:${tenantId}`;
   const [state, setState] = useState(() => ({
@@ -390,15 +405,37 @@ export function useDesktopListCollapsed(tenantId: string) {
     state.storageKey === storageKey
       ? state.collapsed
       : readCollapsed(storageKey);
-  function setCollapsed(next: boolean) {
-    setState({ storageKey, collapsed: next });
-    try {
-      if (next) localStorage.setItem(storageKey, "1");
-      else localStorage.removeItem(storageKey);
-    } catch {
-      // Collapsing still works for this session without saved preferences.
-    }
-  }
+
+  useEffect(() => {
+    const listeners =
+      desktopListCollapsedListeners.get(storageKey) ?? new Set();
+    desktopListCollapsedListeners.set(storageKey, listeners);
+    const listener = (next: boolean) =>
+      setState({ storageKey, collapsed: next });
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0)
+        desktopListCollapsedListeners.delete(storageKey);
+    };
+  }, [storageKey]);
+
+  const setCollapsed = useCallback(
+    (next: boolean) => {
+      setState({ storageKey, collapsed: next });
+      try {
+        if (next) localStorage.setItem(storageKey, "1");
+        else localStorage.removeItem(storageKey);
+      } catch {
+        // Collapsing still works for this session without saved preferences.
+      }
+      desktopListCollapsedListeners.get(storageKey)?.forEach((listener) => {
+        listener(next);
+      });
+    },
+    [storageKey],
+  );
+
   return [collapsed, setCollapsed] as const;
 }
 

@@ -1,0 +1,1295 @@
+import {
+  AlertCircleIcon,
+  Archive02Icon,
+  ArrowRight01Icon,
+  Calendar03Icon,
+  CheckmarkCircle02Icon,
+  Delete02Icon,
+  Flag01Icon,
+  Idea01Icon,
+  LockIcon,
+  PlusSignIcon,
+  SentIcon,
+  Shield01Icon,
+  ShieldCheckIcon,
+  TaskAdd01Icon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
+import { useMemo, useState, type FormEvent } from "react";
+import { Link, useParams, useSearchParams } from "react-router";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Skeleton } from "@/components/ui/skeleton";
+import { UnderlineTabs } from "@/components/ui/underline-tabs";
+import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { TeamHubError } from "@/features/teamhub/teamhub-client";
+import { useTranslation } from "@/i18n/use-translation";
+
+import { personalPulseMessages as m } from "./personal-pulse.messages";
+import {
+  useCreatePersonalGoal,
+  useDeletePersonalGoal,
+  usePersonalGoals,
+  useSendToAnotherMe,
+  useSpawnGoalWorkItem,
+  useUpdatePersonalGoal,
+  type GoalStatusFilter,
+  type PersonalGoal,
+  type PersonalGoalCadence,
+  type PersonalGoalCheckpoint,
+  type PersonalGoalHealth,
+} from "./queries";
+
+function healthBadgeClass(health: PersonalGoalHealth): string {
+  switch (health) {
+    case "on_track":
+    case "achieved":
+      return "town-badge-success";
+    case "drifting":
+      return "town-badge-warning";
+    case "waiting_on_you":
+      return "town-badge-danger";
+    case "paused":
+      return "town-badge-neutral";
+  }
+}
+
+function healthMessage(health: PersonalGoalHealth | undefined) {
+  switch (health) {
+    case "on_track":
+      return m.goalHealthOnTrack;
+    case "drifting":
+      return m.goalHealthDrifting;
+    case "waiting_on_you":
+      return m.goalHealthWaiting;
+    case "achieved":
+      return m.goalHealthAchieved;
+    case "paused":
+      return m.goalHealthPaused;
+    default:
+      return m.goalHealthOnTrack;
+  }
+}
+
+function cadenceMessage(cadence: PersonalGoalCadence | undefined) {
+  switch (cadence) {
+    case "daily":
+      return m.goalCadenceDaily;
+    case "weekly":
+      return m.goalCadenceWeekly;
+    case "on_change":
+      return m.goalCadenceOnChange;
+    case "manual":
+      return m.goalCadenceManual;
+    default:
+      return m.goalCadenceWeekly;
+  }
+}
+
+function checkpointKindMessage(
+  kind: PersonalGoalCheckpoint["kind"] | undefined,
+) {
+  switch (kind) {
+    case "manual":
+      return m.checkpointKindManual;
+    case "work_item":
+      return m.checkpointKindWorkItem;
+    case "local_evidence":
+      return m.checkpointKindEvidence;
+    default:
+      return m.checkpointKindManual;
+  }
+}
+
+export function GoalsPage() {
+  const { t } = useTranslation();
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [statusFilter, setStatusFilter] = useState<GoalStatusFilter>("active");
+  const [createOpen, setCreateOpen] = useState(false);
+  const [banner, setBanner] = useState<{
+    text: string;
+    isError?: boolean;
+    linkTo?: string;
+    linkLabel?: string;
+  } | null>(null);
+
+  const goalsQuery = usePersonalGoals(tenantId, statusFilter);
+  const createGoal = useCreatePersonalGoal(tenantId);
+  const updateGoal = useUpdatePersonalGoal(tenantId);
+  const deleteGoal = useDeletePersonalGoal(tenantId);
+  const spawnWorkItem = useSpawnGoalWorkItem(tenantId);
+  const sendToAnotherMe = useSendToAnotherMe(tenantId);
+
+  const goals = useMemo(
+    () => goalsQuery.data?.items ?? [],
+    [goalsQuery.data?.items],
+  );
+  const summary = goalsQuery.data?.summary ?? {
+    achieved: 0,
+    active: 0,
+    locked_contracts: 0,
+    total_checkpoints: 0,
+    verified_checkpoints: 0,
+  };
+
+  const requestedGoalId = searchParams.get("goal");
+  const selectedGoal = useMemo(() => {
+    if (requestedGoalId) {
+      const match = goals.find((g) => g.id === requestedGoalId);
+      if (match) return match;
+    }
+    return goals[0] ?? null;
+  }, [goals, requestedGoalId]);
+
+  const statusTabs: readonly { id: GoalStatusFilter; label: string }[] =
+    useMemo(
+      () => [
+        { id: "active", label: `${t(m.goalsTabActive)} (${summary.active})` },
+        {
+          id: "achieved",
+          label: `${t(m.goalsTabAchieved)} (${summary.achieved})`,
+        },
+        { id: "paused", label: t(m.goalsTabPaused) },
+        { id: "archived", label: t(m.goalsTabArchived) },
+        { id: "all", label: t(m.goalsTabAll) },
+      ],
+      [summary.achieved, summary.active, t],
+    );
+
+  function selectGoal(goalId: string) {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.set("goal", goalId);
+      return next;
+    });
+  }
+
+  function handleGoalMutationError(error: unknown) {
+    if (
+      error instanceof TeamHubError &&
+      error.code === "GOAL_CONTRACT_LOCKED"
+    ) {
+      setBanner({ isError: true, text: t(m.goalContractLockedError) });
+      return;
+    }
+    setBanner({ isError: true, text: t(m.goalSaveFailed) });
+  }
+
+  return (
+    <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-surface">
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-5 py-7 sm:px-8 sm:py-9">
+        {/* Header */}
+        <header className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+          <div className="max-w-2xl">
+            <span className="town-badge town-badge-neutral">
+              {t(m.localFirstBadge)}
+            </span>
+            <h1 className="mt-2 text-2xl font-medium tracking-tight text-foreground sm:text-[26px]">
+              {t(m.goalsTitle)}
+            </h1>
+            <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+              {t(m.goalsSubtitle)}
+            </p>
+          </div>
+
+          <Button
+            onClick={() => setCreateOpen(true)}
+            size="compact"
+            tone="primary"
+            type="button"
+          >
+            <Icon icon={PlusSignIcon} size={14} />
+            {t(m.newGoalButton)}
+          </Button>
+        </header>
+
+        {/* Stationery Summary Ledger */}
+        <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-4">
+          <SummaryCell
+            label={t(m.metricActiveGoals)}
+            value={`${summary.active}`}
+          />
+          <SummaryCell
+            label={t(m.metricLockedContracts)}
+            value={`${summary.locked_contracts}`}
+          />
+          <SummaryCell
+            label={t(m.metricVerifiedProofs)}
+            value={`${summary.verified_checkpoints} / ${summary.total_checkpoints}`}
+          />
+          <SummaryCell
+            label={t(m.goalsTabAchieved)}
+            value={`${summary.achieved}`}
+          />
+        </dl>
+
+        {banner ? (
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs ${
+              banner.isError
+                ? "border-destructive/30 bg-destructive/5 text-destructive"
+                : "border-border bg-card text-foreground"
+            }`}
+            role="status"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Icon
+                icon={banner.isError ? AlertCircleIcon : CheckmarkCircle02Icon}
+                size={14}
+              />
+              {banner.text}
+            </span>
+            {banner.linkTo && banner.linkLabel ? (
+              <Link
+                className="inline-flex items-center gap-1 font-medium underline underline-offset-2"
+                to={banner.linkTo}
+              >
+                {banner.linkLabel}
+                <Icon icon={ArrowRight01Icon} size={12} />
+              </Link>
+            ) : null}
+          </div>
+        ) : null}
+
+        <UnderlineTabs
+          items={statusTabs}
+          label={t(m.goalsTitle)}
+          onChange={setStatusFilter}
+          value={statusFilter}
+        />
+
+        {/* Master-Detail Command Deck */}
+        {goalsQuery.isError ? (
+          <div
+            className="flex flex-col items-start gap-3 rounded-xl border border-border bg-card p-5"
+            role="alert"
+          >
+            <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
+            <Button
+              onClick={() => void goalsQuery.refetch()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(m.retry)}
+            </Button>
+          </div>
+        ) : goalsQuery.isPending && !goalsQuery.data ? (
+          <div className="grid gap-5 lg:grid-cols-[360px_minmax(0,1fr)]">
+            <Skeleton className="h-72 rounded-xl" />
+            <Skeleton className="h-96 rounded-xl" />
+          </div>
+        ) : goals.length > 0 && selectedGoal ? (
+          <div className="grid items-start gap-5 lg:grid-cols-[minmax(300px,360px)_minmax(0,1fr)]">
+            {/* Left Goal Brief List */}
+            <div className="flex flex-col gap-2.5">
+              {goals.map((goal) => {
+                const active = goal.id === selectedGoal.id;
+                const verifiedCount = goal.checkpoints.filter(
+                  (cp) => cp.verified,
+                ).length;
+                return (
+                  <button
+                    aria-current={active ? "true" : undefined}
+                    className={`flex w-full flex-col gap-3 rounded-xl border p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                      active
+                        ? "border-foreground bg-card shadow-xs"
+                        : "border-border bg-card/75 hover:border-border-hover hover:bg-card"
+                    }`}
+                    key={goal.id}
+                    onClick={() => selectGoal(goal.id)}
+                    type="button"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span
+                        className={`town-badge ${healthBadgeClass(goal.health)}`}
+                      >
+                        {t(healthMessage(goal.health))}
+                      </span>
+                      {goal.contract_locked ? (
+                        <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground">
+                          <Icon icon={LockIcon} size={11} />v
+                          {goal.contract_revision}
+                        </span>
+                      ) : (
+                        <span className="font-mono text-[10px] text-muted-foreground">
+                          rev #{goal.contract_revision}
+                        </span>
+                      )}
+                    </div>
+
+                    <div>
+                      <h2 className="text-[15px] font-medium leading-snug text-foreground">
+                        {goal.title}
+                      </h2>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        {t(cadenceMessage(goal.cadence))}
+                        {goal.target_date
+                          ? ` · ${t(m.goalTargetDateLabel, { date: goal.target_date })}`
+                          : ""}
+                      </p>
+                    </div>
+
+                    {/* Architectural Linear Progress Bar */}
+                    <div className="flex flex-col gap-1.5">
+                      <div className="flex items-center justify-between text-[11px] tabular-nums text-muted-foreground">
+                        <span>
+                          {t(m.goalCheckpointCount, {
+                            total: goal.checkpoints.length,
+                            verified: verifiedCount,
+                          })}
+                        </span>
+                        <span className="font-medium text-foreground">
+                          {goal.progress_percent}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                        <div
+                          className="h-full rounded-full bg-foreground transition-all duration-300"
+                          style={{ width: `${goal.progress_percent}%` }}
+                        />
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Right Command Deck Inspector */}
+            <GoalInspectorPanel
+              goal={selectedGoal}
+              isSaving={updateGoal.isPending}
+              isSpawning={spawnWorkItem.isPending}
+              isSteering={sendToAnotherMe.isPending}
+              key={selectedGoal.id}
+              onDelete={async () => {
+                setBanner(null);
+                try {
+                  await deleteGoal.mutateAsync(selectedGoal.id);
+                } catch (err) {
+                  handleGoalMutationError(err);
+                }
+              }}
+              onSpawnWorkItem={async (title, description, checkpointId) => {
+                setBanner(null);
+                try {
+                  const res = await spawnWorkItem.mutateAsync({
+                    checkpointId,
+                    description,
+                    goalId: selectedGoal.id,
+                    goalTitle: selectedGoal.title,
+                    title,
+                  });
+                  setBanner({
+                    linkLabel: t(m.checkpointOpenWorkItem),
+                    linkTo: `/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(res.workItem.id)}`,
+                    text: t(m.goalSpawnSuccess),
+                  });
+                } catch (err) {
+                  handleGoalMutationError(err);
+                }
+              }}
+              onSteer={async (directive) => {
+                setBanner(null);
+                try {
+                  const prompt = [
+                    `[Goal Steer · ${selectedGoal.title} · Contract rev #${selectedGoal.contract_revision}]`,
+                    selectedGoal.outcome
+                      ? `Outcome: ${selectedGoal.outcome}`
+                      : "",
+                    selectedGoal.boundaries.write_policy
+                      ? `Write policy guardrail: ${selectedGoal.boundaries.write_policy}`
+                      : "",
+                    `Directive: ${directive}`,
+                  ]
+                    .filter(Boolean)
+                    .join("\n");
+                  const { roomId } = await sendToAnotherMe.mutateAsync(prompt);
+                  await updateGoal.mutateAsync({
+                    body: { record_checkin: true },
+                    goalId: selectedGoal.id,
+                  });
+                  setBanner({
+                    linkLabel: t(m.openAnotherMeChat),
+                    linkTo: `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`,
+                    text: t(m.goalSteerSent),
+                  });
+                } catch {
+                  setBanner({ isError: true, text: t(m.anotherMeUnavailable) });
+                }
+              }}
+              onUpdate={async (body) => {
+                setBanner(null);
+                try {
+                  await updateGoal.mutateAsync({
+                    body,
+                    goalId: selectedGoal.id,
+                  });
+                } catch (err) {
+                  handleGoalMutationError(err);
+                }
+              }}
+              tenantId={tenantId}
+            />
+          </div>
+        ) : (
+          <div className="flex flex-col items-start gap-3 rounded-xl border border-dashed border-border bg-card/60 p-7">
+            <p className="text-sm font-medium text-foreground">
+              {t(m.goalsEmptyTitle)}
+            </p>
+            <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
+              {t(m.goalsEmptyBody)}
+            </p>
+            <Button
+              onClick={() => setCreateOpen(true)}
+              size="compact"
+              tone="primary"
+              type="button"
+            >
+              <Icon icon={PlusSignIcon} size={14} />
+              {t(m.newGoalButton)}
+            </Button>
+          </div>
+        )}
+      </div>
+
+      {createOpen ? (
+        <CreateGoalModal
+          isSubmitting={createGoal.isPending}
+          onClose={() => setCreateOpen(false)}
+          onSubmit={async (body) => {
+            setBanner(null);
+            try {
+              const created = await createGoal.mutateAsync(body);
+              setCreateOpen(false);
+              setStatusFilter("active");
+              selectGoal(created.id);
+            } catch (err) {
+              handleGoalMutationError(err);
+            }
+          }}
+        />
+      ) : null}
+    </main>
+  );
+}
+
+function GoalInspectorPanel({
+  goal,
+  isSaving,
+  isSpawning,
+  isSteering,
+  onDelete,
+  onSpawnWorkItem,
+  onSteer,
+  onUpdate,
+  tenantId,
+}: {
+  readonly goal: PersonalGoal;
+  readonly isSaving: boolean;
+  readonly isSpawning: boolean;
+  readonly isSteering: boolean;
+  readonly onDelete: () => Promise<void>;
+  readonly onSpawnWorkItem: (
+    title: string,
+    description: string,
+    checkpointId?: string,
+  ) => Promise<void>;
+  readonly onSteer: (directive: string) => Promise<void>;
+  readonly onUpdate: (
+    body: Parameters<
+      ReturnType<typeof useUpdatePersonalGoal>["mutateAsync"]
+    >[0]["body"],
+  ) => Promise<void>;
+  readonly tenantId: string;
+}) {
+  const { t } = useTranslation();
+  const [verifyingCpId, setVerifyingCpId] = useState<string | null>(null);
+  const [evidenceInput, setEvidenceInput] = useState("");
+  const [newCheckpointTitle, setNewCheckpointTitle] = useState("");
+  const [steerInput, setSteerInput] = useState("");
+
+  async function handleAddCheckpoint(event: FormEvent) {
+    event.preventDefault();
+    const cleaned = newCheckpointTitle.trim();
+    if (!cleaned || goal.contract_locked) return;
+    await onUpdate({
+      checkpoints: [
+        ...goal.checkpoints.map((cp) => ({
+          evidence_note: cp.evidence_note,
+          id: cp.id,
+          kind: cp.kind,
+          title: cp.title,
+          verified: cp.verified,
+          work_item_id: cp.work_item_id,
+        })),
+        { kind: "local_evidence", title: cleaned },
+      ],
+      expected_contract_revision: goal.contract_revision,
+    });
+    setNewCheckpointTitle("");
+  }
+
+  async function handleSteerSubmit(event: FormEvent) {
+    event.preventDefault();
+    const text = steerInput.trim();
+    if (!text) return;
+    await onSteer(text);
+    setSteerInput("");
+  }
+
+  return (
+    <section className="flex min-w-0 flex-col gap-5 rounded-2xl border border-border bg-card p-6 shadow-xs">
+      {/* Goal Header */}
+      <div className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-4">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className={`town-badge ${healthBadgeClass(goal.health)}`}>
+              {t(healthMessage(goal.health))}
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+              <Icon icon={Calendar03Icon} size={12} />
+              {t(cadenceMessage(goal.cadence))}
+            </span>
+            {goal.target_date ? (
+              <span className="text-xs text-muted-foreground">
+                {t(m.goalTargetDateLabel, { date: goal.target_date })}
+              </span>
+            ) : null}
+            {goal.source_idea_id ? (
+              <Link
+                className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground hover:underline"
+                to={`/t/${encodeURIComponent(tenantId)}/ideas`}
+              >
+                <Icon icon={Idea01Icon} size={12} />
+                {t(m.goalBornFromIdea)}
+              </Link>
+            ) : null}
+          </div>
+
+          <h2 className="mt-2 text-xl font-medium tracking-tight text-foreground">
+            {goal.title}
+          </h2>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {goal.status === "active" ? (
+            <>
+              <Button
+                disabled={isSaving}
+                onClick={() => void onUpdate({ status: "paused" })}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {t(m.goalStatusPause)}
+              </Button>
+              <Button
+                disabled={isSaving}
+                onClick={() => void onUpdate({ status: "achieved" })}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                <Icon icon={CheckmarkCircle02Icon} size={13} />
+                {t(m.goalStatusAchieve)}
+              </Button>
+            </>
+          ) : (
+            <Button
+              disabled={isSaving}
+              onClick={() =>
+                void onUpdate({ health: "on_track", status: "active" })
+              }
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(m.goalStatusResume)}
+            </Button>
+          )}
+          <button
+            aria-label={t(m.goalStatusArchive)}
+            className="rounded-lg border border-border p-1.5 text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground"
+            data-voice-risk="never"
+            onClick={() => void onUpdate({ status: "archived" })}
+            title={t(m.goalStatusArchive)}
+            type="button"
+          >
+            <Icon icon={Archive02Icon} size={14} />
+          </button>
+          <button
+            aria-label={t(m.goalDeleteConfirm)}
+            className="rounded-lg border border-border p-1.5 text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive"
+            data-voice-risk="never"
+            onClick={() => void onDelete()}
+            title={t(m.goalDeleteConfirm)}
+            type="button"
+          >
+            <Icon icon={Delete02Icon} size={14} />
+          </button>
+        </div>
+      </div>
+
+      {/* Outcome Brief */}
+      <div className="rounded-xl bg-muted/55 p-4">
+        <p className="text-[11px] font-medium tracking-wide text-muted-foreground">
+          {t(m.goalOutcomeLabel)}
+        </p>
+        <p className="mt-1.5 text-sm leading-relaxed text-foreground">
+          {goal.outcome || t(m.goalOutcomeEmpty)}
+        </p>
+      </div>
+
+      {/* Host-Owned Acceptance Contract Panel */}
+      <div className="flex flex-col gap-3 rounded-xl border border-border p-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <span
+              className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg ${
+                goal.contract_locked
+                  ? "bg-foreground text-background"
+                  : "bg-muted text-foreground"
+              }`}
+            >
+              <Icon
+                icon={goal.contract_locked ? ShieldCheckIcon : Shield01Icon}
+                size={16}
+              />
+            </span>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-medium text-foreground">
+                  {t(m.contractLockTitle)}
+                </h3>
+                <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                  {t(
+                    goal.contract_locked
+                      ? m.contractLockedBadge
+                      : m.contractDraftBadge,
+                    { revision: goal.contract_revision },
+                  )}
+                </span>
+              </div>
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                {t(
+                  goal.contract_locked
+                    ? m.contractLockedExplainer
+                    : m.contractDraftExplainer,
+                )}
+              </p>
+            </div>
+          </div>
+
+          <Button
+            className="shrink-0"
+            disabled={isSaving}
+            onClick={() =>
+              void onUpdate({
+                contract_locked: !goal.contract_locked,
+                expected_contract_revision: goal.contract_revision,
+              })
+            }
+            size="compact"
+            tone={goal.contract_locked ? "secondary" : "primary"}
+            type="button"
+          >
+            <Icon icon={LockIcon} size={13} />
+            {t(
+              goal.contract_locked
+                ? m.unlockContractButton
+                : m.lockContractButton,
+            )}
+          </Button>
+        </div>
+
+        {/* Checkpoints List */}
+        <div className="mt-1 flex flex-col gap-2">
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <span className="font-medium text-foreground">
+              {t(m.goalCheckpointsTitle)}
+            </span>
+            <span className="tabular-nums">
+              {t(m.goalCheckpointCount, {
+                total: goal.checkpoints.length,
+                verified: goal.checkpoints.filter((cp) => cp.verified).length,
+              })}
+            </span>
+          </div>
+
+          <ul className="flex flex-col divide-y divide-border/70 rounded-xl border border-border/80 bg-app-surface">
+            {goal.checkpoints.map((cp) => {
+              const isVerifying = verifyingCpId === cp.id;
+              return (
+                <li className="flex flex-col gap-2 p-3" key={cp.id}>
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                      <button
+                        aria-label={
+                          cp.verified
+                            ? t(m.checkpointUnverify)
+                            : t(m.checkpointVerify)
+                        }
+                        className={`mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                          cp.verified
+                            ? "border-foreground bg-foreground text-background"
+                            : "border-border-hover bg-card text-transparent hover:border-foreground"
+                        }`}
+                        disabled={isSaving}
+                        onClick={() => {
+                          if (cp.verified) {
+                            void onUpdate({
+                              checkpoint_verification: {
+                                checkpoint_id: cp.id,
+                                verified: false,
+                              },
+                            });
+                          } else {
+                            setVerifyingCpId(cp.id);
+                            setEvidenceInput(cp.evidence_note ?? "");
+                          }
+                        }}
+                        type="button"
+                      >
+                        <Icon icon={Tick02Icon} size={12} />
+                      </button>
+
+                      <div className="min-w-0 flex-1">
+                        <p
+                          className={`text-sm leading-snug ${
+                            cp.verified
+                              ? "text-muted-foreground line-through"
+                              : "text-foreground"
+                          }`}
+                        >
+                          {cp.title}
+                        </p>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                            {t(checkpointKindMessage(cp.kind))}
+                          </span>
+                          {cp.evidence_digest ? (
+                            <span className="rounded bg-card px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                              {cp.evidence_digest}
+                            </span>
+                          ) : null}
+                          {cp.work_item_id ? (
+                            <Link
+                              className="inline-flex items-center gap-1 rounded bg-card px-1.5 py-0.5 text-[10px] font-medium text-foreground underline-offset-2 hover:underline"
+                              to={`/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(cp.work_item_id)}`}
+                            >
+                              {t(m.checkpointOpenWorkItem)}
+                              <Icon icon={ArrowRight01Icon} size={10} />
+                            </Link>
+                          ) : null}
+                        </div>
+                        {cp.evidence_note ? (
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            {cp.evidence_note}
+                          </p>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {!cp.work_item_id ? (
+                        <button
+                          className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground disabled:opacity-50"
+                          disabled={isSpawning}
+                          onClick={() =>
+                            void onSpawnWorkItem(
+                              cp.title,
+                              goal.outcome || cp.title,
+                              cp.id,
+                            )
+                          }
+                          type="button"
+                        >
+                          <Icon icon={TaskAdd01Icon} size={12} />
+                          {t(m.checkpointSpawnWorkItem)}
+                        </button>
+                      ) : null}
+                      {!cp.verified && !isVerifying ? (
+                        <button
+                          className="rounded-md border border-border bg-card px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-foreground"
+                          onClick={() => {
+                            setVerifyingCpId(cp.id);
+                            setEvidenceInput(cp.evidence_note ?? "");
+                          }}
+                          type="button"
+                        >
+                          {t(m.checkpointVerify)}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {isVerifying ? (
+                    <div className="ml-7 flex flex-col gap-2 rounded-lg border border-border bg-card p-2.5">
+                      <input
+                        className="w-full bg-transparent text-xs text-foreground placeholder:text-app-placeholder focus:outline-none"
+                        maxLength={320}
+                        onChange={(e) => setEvidenceInput(e.target.value)}
+                        placeholder={t(m.checkpointEvidencePlaceholder)}
+                        type="text"
+                        value={evidenceInput}
+                      />
+                      <div className="flex justify-end gap-1.5">
+                        <Button
+                          onClick={() => setVerifyingCpId(null)}
+                          size="compact"
+                          tone="secondary"
+                          type="button"
+                        >
+                          {t(m.cancel)}
+                        </Button>
+                        <Button
+                          loading={isSaving}
+                          onClick={() => {
+                            void onUpdate({
+                              checkpoint_verification: {
+                                checkpoint_id: cp.id,
+                                evidence_note:
+                                  evidenceInput.trim() || undefined,
+                                verified: true,
+                              },
+                            }).then(() => {
+                              setVerifyingCpId(null);
+                              setEvidenceInput("");
+                            });
+                          }}
+                          size="compact"
+                          tone="primary"
+                          type="button"
+                        >
+                          <Icon icon={ShieldCheckIcon} size={12} />
+                          {t(m.checkpointVerifyConfirm)}
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+
+          {!goal.contract_locked ? (
+            <form
+              className="mt-1 flex items-center gap-2"
+              onSubmit={(event) => void handleAddCheckpoint(event)}
+            >
+              <input
+                className="min-w-0 flex-1 rounded-lg border border-border bg-app-surface px-3 py-1.5 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
+                maxLength={180}
+                onChange={(e) => setNewCheckpointTitle(e.target.value)}
+                placeholder={t(m.checkpointAddPlaceholder)}
+                type="text"
+                value={newCheckpointTitle}
+              />
+              <Button
+                disabled={!newCheckpointTitle.trim() || isSaving}
+                size="compact"
+                tone="secondary"
+                type="submit"
+              >
+                <Icon icon={PlusSignIcon} size={12} />
+                {t(m.checkpointAddButton)}
+              </Button>
+            </form>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Boundaries & Linked Work Items */}
+      <div className="grid gap-4 md:grid-cols-2">
+        <div className="rounded-xl border border-border p-4">
+          <h3 className="text-xs font-medium tracking-wide text-muted-foreground">
+            {t(m.goalBoundariesTitle)}
+          </h3>
+          <dl className="mt-3 flex flex-col gap-2.5 text-xs">
+            <BoundaryRow
+              label={t(m.boundaryWritePolicyLabel)}
+              value={
+                goal.boundaries.write_policy || t(m.boundaryWritePolicyDefault)
+              }
+            />
+            {goal.boundaries.budget_cap ? (
+              <BoundaryRow
+                label={t(m.boundaryBudgetCapLabel)}
+                value={goal.boundaries.budget_cap}
+              />
+            ) : null}
+            <BoundaryRow
+              label={t(m.boundaryQuietHoursLabel)}
+              value={
+                goal.boundaries.quiet_hours || t(m.boundaryQuietHoursDefault)
+              }
+            />
+            {goal.boundaries.notes ? (
+              <BoundaryRow
+                label={t(m.boundaryNotesLabel)}
+                value={goal.boundaries.notes}
+              />
+            ) : null}
+          </dl>
+        </div>
+
+        <div className="flex flex-col justify-between gap-3 rounded-xl border border-border p-4">
+          <div>
+            <h3 className="text-xs font-medium tracking-wide text-muted-foreground">
+              {t(m.goalLinkedWorkTitle)}
+            </h3>
+            {goal.linked_work_item_ids.length > 0 ? (
+              <ul className="mt-2.5 flex flex-col gap-1.5">
+                {goal.linked_work_item_ids.map((wiId) => (
+                  <li key={wiId}>
+                    <Link
+                      className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-border bg-app-surface px-3 py-2 text-xs font-medium text-foreground transition-colors hover:border-border-hover"
+                      to={`/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(wiId)}`}
+                    >
+                      <span className="min-w-0 flex-1 truncate font-mono">
+                        {wiId}
+                      </span>
+                      <Icon
+                        className="shrink-0"
+                        icon={ArrowRight01Icon}
+                        size={12}
+                      />
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+                {t(m.goalLinkedWorkEmpty)}
+              </p>
+            )}
+          </div>
+
+          <Button
+            loading={isSpawning}
+            onClick={() =>
+              void onSpawnWorkItem(
+                `Advance goal: ${goal.title}`,
+                goal.outcome || goal.title,
+              )
+            }
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            <Icon icon={TaskAdd01Icon} size={13} />
+            {t(m.goalSpawnWorkButton)}
+          </Button>
+        </div>
+      </div>
+
+      {/* Steer Another Me Bar */}
+      <form
+        className="flex flex-col gap-2 rounded-xl border border-border bg-muted/45 p-3.5 sm:flex-row sm:items-center"
+        onSubmit={(event) => void handleSteerSubmit(event)}
+      >
+        <input
+          className="min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-app-placeholder focus:outline-none"
+          maxLength={400}
+          onChange={(e) => setSteerInput(e.target.value)}
+          placeholder={t(m.goalSteerPlaceholder)}
+          type="text"
+          value={steerInput}
+        />
+        <Button
+          data-voice-risk="never"
+          disabled={!steerInput.trim()}
+          loading={isSteering}
+          size="compact"
+          tone="primary"
+          type="submit"
+        >
+          <Icon icon={SentIcon} size={13} />
+          {t(m.goalSteerButton)}
+        </Button>
+      </form>
+    </section>
+  );
+}
+
+function CreateGoalModal({
+  isSubmitting,
+  onClose,
+  onSubmit,
+}: {
+  readonly isSubmitting: boolean;
+  readonly onClose: () => void;
+  readonly onSubmit: (
+    body: Parameters<
+      ReturnType<typeof useCreatePersonalGoal>["mutateAsync"]
+    >[0],
+  ) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [title, setTitle] = useState("");
+  const [outcome, setOutcome] = useState("");
+  const [cadence, setCadence] = useState<PersonalGoalCadence>("weekly");
+  const [targetDate, setTargetDate] = useState("");
+  const [checkpointsText, setCheckpointsText] = useState("");
+  const [writePolicy, setWritePolicy] = useState(
+    t(m.boundaryWritePolicyDefault),
+  );
+  const [budgetCap, setBudgetCap] = useState("");
+  const [quietHours, setQuietHours] = useState(t(m.boundaryQuietHoursDefault));
+  const [lockContract, setLockContract] = useState(true);
+
+  const templates = [
+    {
+      checkpoints:
+        "Audit local Wiki & Pocket Notes sources\nGenerate first zero-token Sunday digest\nVerify 3 consecutive weekly editions",
+      outcome: t(m.templateResearchOutcome),
+      title: t(m.templateResearchTitle),
+    },
+    {
+      checkpoints:
+        "Identify open commitments older than 48h\nDraft local reply templates awaiting approval\nVerify zero dropped replies for 2 weeks",
+      outcome: t(m.templateFollowupOutcome),
+      title: t(m.templateFollowupTitle),
+    },
+    {
+      checkpoints:
+        "Configure quiet-hours rule in Proactive Rules\nProtect 10 morning deep-work blocks\nShip 3 linked Work Items with proof",
+      outcome: t(m.templateDeepWorkOutcome),
+      title: t(m.templateDeepWorkTitle),
+    },
+  ];
+
+  async function handleFormSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (!title.trim()) return;
+    const lines = checkpointsText
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const checkpoints = lines.map((line, idx) => ({
+      kind:
+        idx === lines.length - 1
+          ? ("local_evidence" as const)
+          : ("work_item" as const),
+      title: line,
+    }));
+    await onSubmit({
+      boundaries: {
+        budget_cap: budgetCap.trim() || undefined,
+        quiet_hours: quietHours.trim() || undefined,
+        write_policy: writePolicy.trim() || undefined,
+      },
+      cadence,
+      checkpoints: checkpoints.length > 0 ? checkpoints : undefined,
+      contract_locked: lockContract,
+      outcome: outcome.trim() || undefined,
+      target_date: targetDate.trim() || undefined,
+      title: title.trim(),
+    });
+  }
+
+  return (
+    <ModalDialog
+      closeOnBackdrop
+      description={t(m.goalModalSubtitle)}
+      footer={
+        <>
+          <Button
+            onClick={onClose}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(m.cancel)}
+          </Button>
+          <Button
+            disabled={!title.trim()}
+            form="create-goal-form"
+            loading={isSubmitting}
+            size="compact"
+            tone="primary"
+            type="submit"
+          >
+            <Icon icon={Flag01Icon} size={13} />
+            {t(m.createGoalSubmit)}
+          </Button>
+        </>
+      }
+      onClose={onClose}
+      size="lg"
+      title={t(m.goalModalTitle)}
+    >
+      <form
+        className="flex flex-col gap-4"
+        id="create-goal-form"
+        onSubmit={(event) => void handleFormSubmit(event)}
+      >
+        <div>
+          <p className="text-[11px] font-medium text-muted-foreground">
+            {t(m.goalModalTemplatesLabel)}
+          </p>
+          <div className="mt-2 grid gap-2 sm:grid-cols-3">
+            {templates.map((tpl) => (
+              <button
+                className="rounded-lg border border-border bg-app-surface p-2.5 text-left text-xs font-medium text-foreground transition-colors hover:border-foreground"
+                key={tpl.title}
+                onClick={() => {
+                  setTitle(tpl.title);
+                  setOutcome(tpl.outcome);
+                  setCheckpointsText(tpl.checkpoints);
+                }}
+                type="button"
+              >
+                {tpl.title}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+          {t(m.fieldTitleLabel)}
+          <input
+            className="rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
+            maxLength={140}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder={t(m.fieldTitlePlaceholder)}
+            required
+            type="text"
+            value={title}
+          />
+        </label>
+
+        <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+          {t(m.fieldOutcomeLabel)}
+          <textarea
+            className="min-h-20 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
+            maxLength={800}
+            onChange={(e) => setOutcome(e.target.value)}
+            placeholder={t(m.fieldOutcomePlaceholder)}
+            value={outcome}
+          />
+        </label>
+
+        <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+          {t(m.fieldCheckpointsLabel)}
+          <textarea
+            className="min-h-20 rounded-lg border border-border bg-card px-3 py-2 text-xs leading-relaxed text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
+            onChange={(e) => setCheckpointsText(e.target.value)}
+            placeholder={t(m.fieldCheckpointsPlaceholder)}
+            value={checkpointsText}
+          />
+        </label>
+
+        <div className="grid gap-3 sm:grid-cols-3">
+          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+            {t(m.fieldCadenceLabel)}
+            <select
+              className="rounded-lg border border-border bg-card px-2.5 py-2 text-xs text-foreground focus:border-foreground focus:outline-none"
+              onChange={(e) =>
+                setCadence(e.target.value as PersonalGoalCadence)
+              }
+              value={cadence}
+            >
+              <option value="daily">{t(m.goalCadenceDaily)}</option>
+              <option value="weekly">{t(m.goalCadenceWeekly)}</option>
+              <option value="on_change">{t(m.goalCadenceOnChange)}</option>
+              <option value="manual">{t(m.goalCadenceManual)}</option>
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+            {t(m.fieldTargetDateLabel)}
+            <input
+              className="rounded-lg border border-border bg-card px-2.5 py-2 text-xs text-foreground focus:border-foreground focus:outline-none"
+              onChange={(e) => setTargetDate(e.target.value)}
+              type="date"
+              value={targetDate}
+            />
+          </label>
+
+          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+            {t(m.fieldQuietHoursLabel)}
+            <input
+              className="rounded-lg border border-border bg-card px-2.5 py-2 text-xs text-foreground focus:border-foreground focus:outline-none"
+              maxLength={80}
+              onChange={(e) => setQuietHours(e.target.value)}
+              type="text"
+              value={quietHours}
+            />
+          </label>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+            {t(m.fieldWritePolicyLabel)}
+            <input
+              className="rounded-lg border border-border bg-card px-3 py-2 text-xs text-foreground focus:border-foreground focus:outline-none"
+              maxLength={120}
+              onChange={(e) => setWritePolicy(e.target.value)}
+              type="text"
+              value={writePolicy}
+            />
+          </label>
+
+          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+            {t(m.fieldBudgetCapLabel)}
+            <input
+              className="rounded-lg border border-border bg-card px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
+              maxLength={120}
+              onChange={(e) => setBudgetCap(e.target.value)}
+              placeholder={t(m.fieldBudgetCapPlaceholder)}
+              type="text"
+              value={budgetCap}
+            />
+          </label>
+        </div>
+
+        <label className="flex items-center gap-2.5 rounded-lg border border-border bg-muted/50 px-3 py-2.5 text-xs font-medium text-foreground">
+          <input
+            checked={lockContract}
+            className="size-4 accent-foreground"
+            onChange={(e) => setLockContract(e.target.checked)}
+            type="checkbox"
+          />
+          {t(m.fieldLockContractLabel)}
+        </label>
+      </form>
+    </ModalDialog>
+  );
+}
+
+function SummaryCell({
+  label,
+  value,
+}: {
+  readonly label: string;
+  readonly value: string;
+}) {
+  return (
+    <div className="flex flex-col gap-0.5 bg-card px-4 py-3">
+      <dt className="text-[11px] text-muted-foreground">{label}</dt>
+      <dd className="text-lg font-medium tabular-nums text-foreground">
+        {value}
+      </dd>
+    </div>
+  );
+}
+
+function BoundaryRow({
+  label,
+  value,
+}: {
+  readonly label: string;
+  readonly value: string;
+}) {
+  return (
+    <div className="flex flex-col gap-0.5">
+      <dt className="text-[11px] text-muted-foreground">{label}</dt>
+      <dd className="text-foreground">{value}</dd>
+    </div>
+  );
+}

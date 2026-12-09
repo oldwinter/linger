@@ -1,5 +1,3 @@
-//go:build corebridge
-
 package cache
 
 import (

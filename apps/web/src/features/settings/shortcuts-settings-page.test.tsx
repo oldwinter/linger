@@ -294,4 +294,98 @@ describe("Shortcuts settings page", () => {
       }
     }
   });
+
+  it("remaps, cancels (disables), resets Quick Panel shortcut and updates Quick Ask thinking effort", async () => {
+    let current = {
+      enabled: true,
+      accelerator: "CommandOrControl+Alt+Shift+N",
+      defaultAccelerator: "CommandOrControl+Alt+Shift+N",
+      registered: true,
+      conflict: false,
+      quickPanel: {
+        enabled: true,
+        accelerator: "CommandOrControl+Alt+Space",
+        defaultAccelerator: "CommandOrControl+Alt+Space",
+        registered: true,
+        conflict: false,
+      },
+      quickAskReasoningEffort: "low",
+    };
+    const set = vi.fn(async (patch: Record<string, unknown>) => {
+      const qp = patch.quickPanel as
+        | { enabled?: boolean; accelerator?: string | null }
+        | undefined;
+      current = {
+        ...current,
+        ...(qp
+          ? {
+              quickPanel: {
+                ...current.quickPanel,
+                ...(qp.enabled !== undefined ? { enabled: qp.enabled } : {}),
+                ...(qp.accelerator === null
+                  ? { accelerator: current.quickPanel.defaultAccelerator }
+                  : qp.accelerator !== undefined
+                    ? { accelerator: qp.accelerator }
+                    : {}),
+              },
+            }
+          : {}),
+        ...(typeof patch.quickAskReasoningEffort === "string"
+          ? { quickAskReasoningEffort: patch.quickAskReasoningEffort }
+          : {}),
+      };
+      return current;
+    });
+
+    Object.defineProperty(window, "lingerDesktop", {
+      configurable: true,
+      value: {
+        platform: "darwin",
+        shortcuts: {
+          get: vi.fn(async () => current),
+          set,
+          onChange: () => () => undefined,
+        },
+      },
+    });
+
+    render(<ShortcutsSettingsPage />);
+
+    const panelToggle = await screen.findByRole("switch", {
+      name: "Enable Quick Ask Another Me global shortcut",
+    });
+    expect(panelToggle).toHaveAttribute("aria-checked", "true");
+
+    // Disable (cancel) Quick Panel shortcut.
+    fireEvent.click(panelToggle);
+    await waitFor(() =>
+      expect(set).toHaveBeenCalledWith({ quickPanel: { enabled: false } }),
+    );
+
+    // Remap Quick Panel shortcut via key capture.
+    const changeButtons = screen.getAllByRole("button", {
+      name: "Change shortcut",
+    });
+    fireEvent.click(changeButtons[0]!);
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyA",
+      key: "å",
+      metaKey: true,
+    });
+    await waitFor(() =>
+      expect(set).toHaveBeenCalledWith({
+        quickPanel: { accelerator: "CommandOrControl+Alt+A", enabled: true },
+      }),
+    );
+
+    // Adjust Quick Ask thinking effort.
+    const effortSelect = screen.getByLabelText("Quick Ask thinking effort");
+    fireEvent.change(effortSelect, { target: { value: "minimal" } });
+    await waitFor(() =>
+      expect(set).toHaveBeenCalledWith({ quickAskReasoningEffort: "minimal" }),
+    );
+
+    delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  });
 });

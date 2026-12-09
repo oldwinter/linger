@@ -131,8 +131,32 @@ export class ClientSession implements OwnedTabSession {
         if (sessionId !== undefined && typeof sessionId !== "string") {
           throw new Error("CDP sessionId must be a string");
         }
-        assertAllowedCdpMethod(cdpMethod, rawCdpParams);
-        return await owned.sendCommand(sessionId, cdpMethod, rawCdpParams);
+        let effectiveCdpParams = rawCdpParams;
+        if (
+          cdpMethod === "Page.createIsolatedWorld" &&
+          rawCdpParams !== undefined &&
+          typeof rawCdpParams["worldName"] === "string" &&
+          /^__playwright_utility_world_page@[a-f0-9]+$/u.test(
+            rawCdpParams["worldName"],
+          ) &&
+          rawCdpParams["grantUniveralAccess"] === true &&
+          rawCdpParams["grantUniversalAccess"] === undefined
+        ) {
+          // Playwright's CRPage requests grantUniveralAccess: true when
+          // creating its utility world on already-loaded frames (e.g. dragged
+          // tabs or post-takeover resume). Downgrade to false so same-origin
+          // isolation stays strictly enforced while Playwright stays functional.
+          effectiveCdpParams = {
+            ...rawCdpParams,
+            grantUniveralAccess: false,
+          };
+        }
+        assertAllowedCdpMethod(cdpMethod, effectiveCdpParams);
+        return await owned.sendCommand(
+          sessionId,
+          cdpMethod,
+          effectiveCdpParams,
+        );
       }
       case "chrome.tabs.create": {
         const [rawInput] = params;

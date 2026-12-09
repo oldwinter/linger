@@ -69,6 +69,8 @@ export const explicitNonReadOnlyCommandApprovals: Readonly<
   "tracking-items update": "allow",
   "tracking-items done": "allow",
   "agent suggest": "allow",
+  "agent avatar set": "allow",
+  "agent avatar reset": "allow",
   "proactive shadow-divergence": "allow",
   "proactive unsubscribe": "allow",
 };

@@ -426,6 +426,77 @@ func (s *Service) appendGuideline(ctx context.Context, owner Owner, ruleID, note
 	})
 }
 
+// AddHumanRule appends one active Human-authored rule to the owner's proactive
+// guideline book. If an active rule with the same text already exists, it is
+// returned unchanged so repeated clicks from Moments feedback stay idempotent.
+func (s *Service) AddHumanRule(ctx context.Context, owner Owner, text string, changeNote string) (Rule, error) {
+	cleaned := strings.TrimSpace(text)
+	if cleaned == "" || utf8.RuneCountInString(cleaned) > maxRuleRunes {
+		return Rule{}, ErrInvalidRule
+	}
+	note := strings.TrimSpace(changeNote)
+	if note == "" {
+		note = "human added rule"
+	}
+	for attempt := 0; ; attempt++ {
+		queries := store.New(s.pool)
+		guideline, err := latestGuideline(ctx, queries, owner)
+		if err != nil {
+			return Rule{}, err
+		}
+		for _, existing := range guideline.Rules {
+			if existing.Status == RuleActive && strings.EqualFold(strings.TrimSpace(existing.Text), cleaned) {
+				return existing, nil
+			}
+		}
+		now := s.clockNow().UTC()
+		nextVersion := guideline.Version + 1
+		created := Rule{
+			ID:               ids.New("rule"),
+			Text:             cleaned,
+			Status:           RuleActive,
+			Pinned:           false,
+			Source:           RuleByHuman,
+			CreatedAt:        now,
+			PromotedAt:       &now,
+			GuidelineVersion: nextVersion,
+			Mandate:          MandateNone,
+		}
+		guideline.Rules = append(guideline.Rules, created)
+		rulesJSON, err := json.Marshal(guideline.Rules)
+		if err != nil {
+			return Rule{}, err
+		}
+		if guideline.DeletedRules == nil {
+			guideline.DeletedRules = []DeletedRule{}
+		}
+		deletedJSON, err := json.Marshal(guideline.DeletedRules)
+		if err != nil {
+			return Rule{}, err
+		}
+		cluesJSON := guideline.Clues
+		if len(cluesJSON) == 0 {
+			cluesJSON = json.RawMessage("[]")
+		}
+		err = queries.InsertProactiveGuideline(ctx, store.InsertProactiveGuidelineParams{
+			TenantID:     owner.TenantID,
+			OwnerActorID: owner.ActorID,
+			Version:      int32(nextVersion),
+			Rules:        rulesJSON,
+			DeletedRules: deletedJSON,
+			Clues:        cluesJSON,
+			ChangeNote:   note,
+		})
+		if attempt < 2 && isGuidelineVersionTaken(err) {
+			continue
+		}
+		if err != nil {
+			return Rule{}, err
+		}
+		return created, nil
+	}
+}
+
 func isGuidelineVersionTaken(err error) bool {
 	return pgutil.IsUniqueViolation(err, "proactive_guidelines_pkey")
 }

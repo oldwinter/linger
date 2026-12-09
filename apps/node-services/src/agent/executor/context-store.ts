@@ -787,6 +787,9 @@ function contextRecord(context: RuntimeContext): ExecutionContextRecord {
     ...(context.forked_from_message_id !== undefined
       ? { forkedFromMessageId: context.forked_from_message_id }
       : {}),
+    ...(context.reasoning_effort_override !== undefined
+      ? { reasoningEffortOverride: context.reasoning_effort_override }
+      : {}),
     ...(sharedTaskScope === undefined ? {} : { sharedTaskScope }),
     targetResidency: context.target_residency,
     ...(context.terminal_reason !== undefined

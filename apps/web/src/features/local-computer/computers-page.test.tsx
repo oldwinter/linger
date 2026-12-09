@@ -788,6 +788,141 @@ describe("ComputersPage", () => {
         await screen.findByRole("dialog", { name: "Connect a computer" }),
       ).toBeVisible();
     });
+
+    it("exposes Connect button on desktop local server when multi-device mesh bridge is available and supports LAN Hub + Join flows", async () => {
+      let meshState = {
+        mode: "local_hub" as const,
+        hubRunning: false,
+        hubUrls: ["http://192.168.1.10:48220"],
+        hubEndpoints: [
+          { url: "http://192.168.1.10:48220", kind: "lan" as const },
+        ],
+        lanAddresses: ["192.168.1.10"],
+        currentServerUrl: "http://127.0.0.1:3000",
+        hostName: "Studio Mac",
+        hasLocalInstance: true,
+        tailscale: {
+          cliAvailable: false,
+          running: false,
+          addresses: [],
+          peers: [],
+        },
+        config: { enabled: false, port: 48220, allowLan: true },
+        activeConnections: 0,
+      };
+      const listeners = new Set<(state: typeof meshState) => void>();
+      const runMesh = vi.fn(
+        async (command: {
+          op: string;
+          patch?: { enabled?: boolean; allowLan?: boolean };
+          hubUrl?: string;
+          target?: string;
+        }) => {
+          if (command.op === "config.update") {
+            meshState = {
+              ...meshState,
+              hubRunning: command.patch?.enabled ?? meshState.hubRunning,
+              config: {
+                ...meshState.config,
+                enabled: command.patch?.enabled ?? meshState.config.enabled,
+                allowLan: command.patch?.allowLan ?? meshState.config.allowLan,
+              },
+            };
+          } else if (command.op === "invite.create") {
+            meshState = {
+              ...meshState,
+              invite: {
+                inviteToken: "linger-mesh-v1.lanInviteToken",
+                hubUrl: command.hubUrl ?? "http://192.168.1.10:48220",
+                expiresAt: Date.now() + 300_000,
+              },
+            } as typeof meshState;
+          }
+          for (const listener of listeners) listener(meshState);
+          return meshState;
+        },
+      );
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        localServer: { owned: vi.fn(async () => true) },
+        tailscaleMesh: {
+          getState: vi.fn(async () => meshState),
+          onState: (listener: (state: typeof meshState) => void) => {
+            listeners.add(listener);
+            return () => {
+              listeners.delete(listener);
+            };
+          },
+          run: runMesh,
+        },
+      };
+
+      const fixture = await authenticatedFixture();
+      const queryClient = await renderPage(fixture);
+
+      // Header Connect button is exposed even in Desktop local-server mode.
+      const connect = await screen.findByRole("button", {
+        name: "Connect a Local Computer",
+      });
+      fireEvent.click(connect);
+
+      const dialog = await screen.findByRole("dialog", {
+        name: "Connect another computer",
+      });
+      expect(dialog).toBeVisible();
+
+      // Step 1: Enable Hub over LAN.
+      fireEvent.click(
+        await within(dialog).findByRole("button", {
+          name: "Enable Multi-Device Hub",
+        }),
+      );
+      await waitFor(() => {
+        expect(runMesh).toHaveBeenCalledWith({
+          op: "config.update",
+          patch: { enabled: true, allowLan: true },
+        });
+      });
+
+      // Step 2: Generate a one-time LAN invite token.
+      fireEvent.click(
+        await within(dialog).findByRole("button", {
+          name: "Generate Join Invite",
+        }),
+      );
+      expect(
+        await within(dialog).findByText("linger-mesh-v1.lanInviteToken"),
+      ).toBeVisible();
+
+      // When a newly connected LAN computer appears online, the dialog shows
+      // confirmation and lets the user immediately add the second device.
+      act(() => {
+        queryClient.setQueryData(localComputersQueryKey("tenant-northstar"), {
+          items: [
+            ...fixture.seed.localComputers,
+            replacementComputerInventory().items[0]!,
+          ],
+        });
+      });
+      expect(
+        await within(dialog).findByText("New computer connected"),
+      ).toBeVisible();
+
+      // Tab 2: Join another Hub accepts a LAN Hub address.
+      fireEvent.click(
+        within(dialog).getByRole("tab", { name: "Join another Hub" }),
+      );
+      fireEvent.change(
+        within(dialog).getByLabelText("Invite Token or Hub URL"),
+        { target: { value: "192.168.1.50:48220" } },
+      );
+      fireEvent.click(within(dialog).getByRole("button", { name: "Join Hub" }));
+      await waitFor(() => {
+        expect(runMesh).toHaveBeenCalledWith({
+          op: "hub.join",
+          target: "192.168.1.50:48220",
+        });
+      });
+    });
   });
 
   it("keeps the page container non-shrinking inside the Settings scroll container", async () => {

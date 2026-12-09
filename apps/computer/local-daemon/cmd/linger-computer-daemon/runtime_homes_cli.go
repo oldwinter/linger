@@ -66,7 +66,7 @@ func runRuntimeHomesCLI(args []string, environment map[string]string, stdout, st
 		maxBytes      = defaults.MaxBytesPerProvider
 		maxAge        = defaults.MaxIdleAge
 		minKeep       = defaults.MinKeepPerProvider
-		protectRecent = defaults.ProtectRecentAge
+		protectRecent = defaults.RecentProtectAge
 		dryRun        = sub == "stats"
 	)
 	if sub == "prune" {
@@ -74,7 +74,7 @@ func runRuntimeHomesCLI(args []string, environment map[string]string, stdout, st
 		fs.Int64Var(&maxBytes, "max-bytes", defaults.MaxBytesPerProvider, "maximum regular-file bytes to retain per provider (0 disables)")
 		fs.DurationVar(&maxAge, "max-age", defaults.MaxIdleAge, "maximum idle age before eviction (0 disables)")
 		fs.IntVar(&minKeep, "min-keep", defaults.MinKeepPerProvider, "minimum most-recently-used homes to retain against age/byte limits")
-		fs.DurationVar(&protectRecent, "protect-recent", defaults.ProtectRecentAge, "preserve homes active within this duration against max-dirs eviction while within max-bytes (0 disables)")
+		fs.DurationVar(&protectRecent, "protect-recent", defaults.RecentProtectAge, "preserve homes active within this duration against max-dirs eviction while within max-bytes (0 disables)")
 		fs.BoolVar(&dryRun, "dry-run", false, "report planned removals without deleting files")
 	}
 
@@ -128,7 +128,7 @@ func runRuntimeHomesCLI(args []string, environment map[string]string, stdout, st
 			MaxBytesPerProvider: maxBytes,
 			MaxIdleAge:          maxAge,
 			MinKeepPerProvider:  minKeep,
-			ProtectRecentAge:    protectRecent,
+			RecentProtectAge:    protectRecent,
 			DryRun:              dryRun,
 		}, nil)
 	}

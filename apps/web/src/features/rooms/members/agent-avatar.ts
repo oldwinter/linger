@@ -71,7 +71,10 @@ function isAgentAvatarKey(value: string): value is AgentAvatarKey {
 }
 
 /** How a key renders: a character or an uploaded image, on a background. */
-export function agentAvatarAppearance(key: AgentAvatarKey): {
+export function agentAvatarAppearance(
+  key: AgentAvatarKey,
+  fallbackSeed?: string,
+): {
   color: string;
   figure: AgentFigure;
   kind: "figure" | "image";
@@ -79,12 +82,15 @@ export function agentAvatarAppearance(key: AgentAvatarKey): {
 } {
   const [scheme, first = "", second = ""] = key.split(":");
   if (scheme === "image" && /^[0-9a-fA-F]{6}$/.test(first)) {
-    const figure = AGENT_FIGURE_NAMES[0]!;
+    const seeded = fallbackSeed?.trim()
+      ? agentAvatarAppearance(avatarKeyFromSeed(fallbackSeed.trim()))
+      : undefined;
+    const figure = seeded?.figure ?? AGENT_FIGURE_NAMES[0]!;
     return {
       color: `#${first.toUpperCase()}`,
       figure,
       kind: "image",
-      motion: figureMotions.get(figure)!,
+      motion: seeded?.motion ?? figureMotions.get(figure)!,
     };
   }
   if (

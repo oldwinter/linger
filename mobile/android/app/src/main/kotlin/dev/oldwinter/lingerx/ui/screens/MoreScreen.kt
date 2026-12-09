@@ -1,0 +1,1194 @@
+package dev.oldwinter.lingerx.ui.screens
+
+import android.content.Context
+import android.content.Intent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.oldwinter.lingerx.BuildConfig
+import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.ApkInstaller
+import dev.oldwinter.lingerx.core.CompanionDeviceDto
+import dev.oldwinter.lingerx.core.CoreScopeDto
+import dev.oldwinter.lingerx.core.HostProfileDto
+import dev.oldwinter.lingerx.core.RoutePreference
+import dev.oldwinter.lingerx.core.SettingsBusy
+import dev.oldwinter.lingerx.core.SettingsController
+import dev.oldwinter.lingerx.core.SettingsDetailSection
+import dev.oldwinter.lingerx.core.SettingsScopeDto
+import dev.oldwinter.lingerx.core.SettingsUiState
+import dev.oldwinter.lingerx.core.UpdatePhase
+import dev.oldwinter.lingerx.core.UpdaterSnapshotDto
+import dev.oldwinter.lingerx.core.canRotateToken
+import dev.oldwinter.lingerx.core.effectivePreferredRoute
+import dev.oldwinter.lingerx.core.formatByteSize
+import dev.oldwinter.lingerx.core.fraction
+import dev.oldwinter.lingerx.core.hasRelayConfig
+import dev.oldwinter.lingerx.core.phase
+import dev.oldwinter.lingerx.core.routeOptions
+import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownHairline
+import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
+import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
+import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
+import dev.oldwinter.lingerx.ui.theme.TownTheme
+import dev.oldwinter.lingerx.ui.theme.tabular
+
+private sealed interface MoreSheet {
+    data class HostActions(val host: HostProfileDto) : MoreSheet
+    data class RoutePicker(val host: HostProfileDto) : MoreSheet
+    data class ConfirmUnpair(val host: HostProfileDto) : MoreSheet
+    data object ConfirmRotate : MoreSheet
+    data object ConfirmClearCache : MoreSheet
+    data class ConfirmRevoke(val device: CompanionDeviceDto) : MoreSheet
+}
+
+/**
+ * Grouped Settings / More tab: active connection, saved computers (switch, route,
+ * unpair), paired devices, preferences (theme, language, haptics, Return key,
+ * app lock), offline cache, in-app updates, and About. Ports the legacy
+ * screens/settings/{settings,preferences,updates}.go and shell/host_switcher.go.
+ */
+@Composable
+fun MoreScreen(
+    core: CoreScopeDto,
+    settings: SettingsScopeDto,
+    settingsUi: SettingsUiState,
+    controller: SettingsController,
+    nativeCoreActive: Boolean,
+    biometricAvailable: Boolean,
+    onSelectTheme: (String) -> Unit,
+    onSelectLanguage: (String) -> Unit,
+    onToggleHaptics: (Boolean) -> Unit,
+    onRefresh: () -> Unit,
+    onOpenConnect: () -> Unit,
+    onOpenWorkspace: () -> Unit = {},
+    onDisconnect: () -> Unit,
+    onOpenTerminals: () -> Unit = {},
+    onOpenBriefing: () -> Unit = {},
+    onOpenQuickTalk: () -> Unit = {},
+    onOpenPinnedCards: () -> Unit = {},
+    onOpenSettingsDetail: (SettingsDetailSection) -> Unit = {},
+    onShowToast: (String) -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val context = LocalContext.current
+    val refreshedToast = stringResource(R.string.more_refreshed_toast)
+    val shareTitle = stringResource(R.string.settings_diag_share_title)
+    val host = settings.activeHost ?: core.activeHost
+    var sheet by remember { mutableStateOf<MoreSheet?>(null) }
+    val busy = settingsUi.busy
+
+    LaunchedEffect(host?.id, core.phase) { controller.refreshDevices() }
+
+    val hostSubtitle = if (core.demoMode) {
+        stringResource(R.string.more_host_demo_subtitle)
+    } else {
+        buildString {
+            append(stringResource(R.string.more_host_connected_subtitle))
+            if (core.rttMs > 0) append(" · ${core.rttMs} ms")
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.canvas)
+            .statusBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.tab_more),
+            style = TownTheme.typography.rootHeader,
+            color = colors.ink,
+            modifier = Modifier.padding(top = 12.dp, bottom = 2.dp),
+        )
+
+        // Connection
+        SectionEyebrow(stringResource(R.string.more_section_connection))
+        SettingsCard(verticalPadding = 12.dp, spacing = 8.dp) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TownIcon(resId = R.drawable.ic_town_cpu, contentDescription = null, size = 19.dp, tint = colors.ink)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = host?.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.connect_nearby_heading),
+                        style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = hostSubtitle,
+                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                        color = colors.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                TownBadge(
+                    label = stringResource(if (core.online) R.string.status_online else R.string.status_offline),
+                    dotColor = if (core.online) colors.successDot else colors.inkSubtle,
+                )
+            }
+            TownHairline()
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsInlineButton(
+                    label = stringResource(R.string.more_pair_action),
+                    onClick = {
+                        haptics?.tick()
+                        onOpenConnect()
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                SettingsInlineButton(
+                    label = stringResource(R.string.common_refresh),
+                    onClick = {
+                        haptics?.tick()
+                        onRefresh()
+                        onShowToast(refreshedToast)
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                SettingsInlineButton(
+                    label = stringResource(R.string.more_disconnect_action),
+                    destructive = true,
+                    onClick = {
+                        haptics?.confirm()
+                        onDisconnect()
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            if (host != null && host.routeOptions().isNotEmpty()) {
+                TownHairline()
+                SettingsValueRow(
+                    label = stringResource(R.string.settings_route_label),
+                    value = routeLabel(host.effectivePreferredRoute()),
+                    onClick = { sheet = MoreSheet.RoutePicker(host) },
+                )
+            }
+            val canRotate = host != null && host.canRotateToken() && core.isConnected && !core.demoMode
+            TownHairline()
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (canRotate) {
+                    SettingsInlineButton(
+                        label = stringResource(R.string.settings_rotate_token),
+                        enabled = busy == null,
+                        onClick = { sheet = MoreSheet.ConfirmRotate },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                SettingsInlineButton(
+                    label = stringResource(R.string.settings_diag_export),
+                    enabled = busy == null,
+                    onClick = {
+                        haptics?.tick()
+                        controller.exportDiagnostics { text -> shareText(context, text, shareTitle) }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        // Desktop & Developer Tools (Workspaces + Terminals)
+        SectionEyebrow(stringResource(R.string.workspace_more_section))
+        SettingsCard(verticalPadding = 4.dp) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 54.dp)
+                    .clickable(role = Role.Button) {
+                        haptics?.tick()
+                        onOpenWorkspace()
+                    }
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TownIcon(
+                    resId = R.drawable.ic_town_folder,
+                    contentDescription = null,
+                    size = 18.dp,
+                    tint = colors.ink,
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = stringResource(R.string.workspace_more_entry_title),
+                        style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = stringResource(R.string.workspace_more_entry_subtitle),
+                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                        color = colors.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                TownIcon(
+                    resId = R.drawable.ic_town_chevron_right,
+                    contentDescription = null,
+                    size = 15.dp,
+                    tint = colors.inkSubtle,
+                )
+            }
+            TownHairline()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 54.dp)
+                    .clickable(role = Role.Button) {
+                        haptics?.tick()
+                        onOpenTerminals()
+                    }
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TownIcon(
+                    resId = R.drawable.ic_town_terminal,
+                    contentDescription = null,
+                    size = 18.dp,
+                    tint = colors.ink,
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = stringResource(R.string.terminals_title),
+                        style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = stringResource(R.string.terminals_more_entry_subtitle),
+                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                        color = colors.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                TownIcon(
+                    resId = R.drawable.ic_town_chevron_right,
+                    contentDescription = null,
+                    size = 15.dp,
+                    tint = colors.inkSubtle,
+                )
+            }
+        }
+
+        // Companion Surfaces (Briefing, QuickTalk, Pinned Cards)
+        SectionEyebrow(stringResource(R.string.companion_more_section))
+        SettingsCard(verticalPadding = 4.dp) {
+            CompanionEntryRow(
+                iconRes = R.drawable.ic_town_waveform,
+                title = stringResource(R.string.companion_entry_briefing_title),
+                subtitle = stringResource(R.string.companion_entry_briefing_subtitle),
+                onClick = {
+                    haptics?.tick()
+                    onOpenBriefing()
+                },
+            )
+            TownHairline()
+            CompanionEntryRow(
+                iconRes = R.drawable.ic_town_mic,
+                title = stringResource(R.string.companion_entry_quicktalk_title),
+                subtitle = stringResource(R.string.companion_entry_quicktalk_subtitle),
+                onClick = {
+                    haptics?.tick()
+                    onOpenQuickTalk()
+                },
+            )
+            TownHairline()
+            CompanionEntryRow(
+                iconRes = R.drawable.ic_town_pin,
+                title = stringResource(R.string.companion_entry_pinned_title),
+                subtitle = stringResource(R.string.companion_entry_pinned_subtitle),
+                onClick = {
+                    haptics?.tick()
+                    onOpenPinnedCards()
+                },
+            )
+        }
+
+        // Saved computers
+        if (settings.hosts.isNotEmpty()) {
+            SectionEyebrow(stringResource(R.string.settings_section_hosts))
+            SettingsCard(verticalPadding = 4.dp) {
+                settings.hosts.forEachIndexed { index, saved ->
+                    if (index > 0) TownHairline()
+                    HostRow(
+                        host = saved,
+                        isActive = saved.id == host?.id,
+                        switching = busy == SettingsBusy.SWITCH_HOST,
+                        enabled = busy == null,
+                        onSwitch = { controller.switchHost(saved) },
+                        onOpenActions = { sheet = MoreSheet.HostActions(saved) },
+                    )
+                }
+            }
+        }
+
+        // Paired devices on the active Companion desktop
+        if (host?.mode == "companion" && settings.companionDevices.isNotEmpty()) {
+            SectionEyebrow(stringResource(R.string.settings_section_devices))
+            SettingsCard(verticalPadding = 4.dp) {
+                settings.companionDevices.forEachIndexed { index, device ->
+                    if (index > 0) TownHairline()
+                    DeviceRow(
+                        device = device,
+                        enabled = busy == null,
+                        onRevoke = { sheet = MoreSheet.ConfirmRevoke(device) },
+                    )
+                }
+            }
+        }
+
+        // Preferences
+        SectionEyebrow(stringResource(R.string.more_section_preferences))
+        SettingsCard(verticalPadding = 6.dp) {
+            SettingsPillRow(
+                label = stringResource(R.string.connect_theme_label),
+                options = listOf(
+                    "system" to stringResource(R.string.common_auto),
+                    "light" to stringResource(R.string.connect_theme_light),
+                    "dark" to stringResource(R.string.connect_theme_dark),
+                ),
+                selectedKey = core.prefs.theme.ifBlank { "system" },
+                onSelect = onSelectTheme,
+            )
+            TownHairline()
+            SettingsPillRow(
+                label = stringResource(R.string.connect_language_label),
+                options = listOf(
+                    "system" to stringResource(R.string.common_auto),
+                    "en" to stringResource(R.string.lang_en),
+                    "zh-Hans" to stringResource(R.string.lang_zh),
+                ),
+                selectedKey = core.prefs.language.ifBlank { "system" },
+                onSelect = onSelectLanguage,
+            )
+            TownHairline()
+            SettingsToggleRow(
+                label = stringResource(R.string.more_haptics_label),
+                checked = !core.prefs.hapticsDisabled,
+                onCheckedChange = { enabled ->
+                    onToggleHaptics(enabled)
+                    if (enabled) haptics?.tick()
+                },
+            )
+            TownHairline()
+            SettingsToggleRow(
+                label = stringResource(R.string.settings_return_sends_label),
+                subtitle = stringResource(R.string.settings_return_sends_hint),
+                checked = core.composerReturnSends || core.prefs.composerReturnSends,
+                onCheckedChange = { controller.setComposerReturnSends(it) },
+            )
+            TownHairline()
+            SettingsToggleRow(
+                label = stringResource(R.string.settings_biometric_label),
+                subtitle = stringResource(
+                    if (biometricAvailable) R.string.settings_biometric_hint else R.string.settings_biometric_unavailable,
+                ),
+                checked = core.prefs.biometricLock,
+                enabled = biometricAvailable || core.prefs.biometricLock,
+                onCheckedChange = { controller.setBiometricLock(it) },
+            )
+        }
+
+        // Workspace & AI Settings (Rules, Profile, Connectors & Keys, Edge AI, Privacy Router, Push)
+        SectionEyebrow(stringResource(R.string.sdepth_more_section))
+        SettingsCard(verticalPadding = 4.dp) {
+            val entries = listOf(
+                Triple(
+                    SettingsDetailSection.RULES,
+                    R.drawable.ic_town_work,
+                    R.string.sdepth_more_rules_title to R.string.sdepth_more_rules_sub,
+                ),
+                Triple(
+                    SettingsDetailSection.PROFILE,
+                    R.drawable.ic_town_library,
+                    R.string.sdepth_more_profile_title to R.string.sdepth_more_profile_sub,
+                ),
+                Triple(
+                    SettingsDetailSection.INTEGRATIONS,
+                    R.drawable.ic_town_globe,
+                    R.string.sdepth_more_integ_title to R.string.sdepth_more_integ_sub,
+                ),
+                Triple(
+                    SettingsDetailSection.EDGE_AI,
+                    R.drawable.ic_town_sparkles,
+                    R.string.sdepth_more_edge_title to R.string.sdepth_more_edge_sub,
+                ),
+                Triple(
+                    SettingsDetailSection.PRIVACY_ROUTER,
+                    R.drawable.ic_town_shield,
+                    R.string.sdepth_more_privacy_title to R.string.sdepth_more_privacy_sub,
+                ),
+                Triple(
+                    SettingsDetailSection.PUSH_NOTIFICATIONS,
+                    R.drawable.ic_town_live,
+                    R.string.sdepth_more_push_title to R.string.sdepth_more_push_sub,
+                ),
+            )
+            entries.forEachIndexed { idx, (section, iconRes, textPair) ->
+                if (idx > 0) TownHairline()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp)
+                        .clickable(role = Role.Button) {
+                            haptics?.tick()
+                            onOpenSettingsDetail(section)
+                        }
+                        .padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    TownIcon(
+                        resId = iconRes,
+                        contentDescription = null,
+                        size = 18.dp,
+                        tint = colors.ink,
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = stringResource(textPair.first),
+                            style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+                            color = colors.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = stringResource(textPair.second),
+                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TownIcon(
+                        resId = R.drawable.ic_town_chevron_right,
+                        contentDescription = null,
+                        size = 15.dp,
+                        tint = colors.inkSubtle,
+                    )
+                }
+            }
+        }
+
+        // Offline cache
+        SectionEyebrow(stringResource(R.string.settings_section_cache))
+        SettingsCard(verticalPadding = 12.dp, spacing = 8.dp) {
+            val stats = settings.cacheStats
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.settings_cache_items),
+                        style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+                        color = colors.ink,
+                    )
+                    Text(
+                        text = stringResource(R.string.settings_cache_breakdown, stats.rooms, stats.messages, stats.documents),
+                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                        color = colors.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = stats.totalRows.toString(),
+                    style = TownTheme.typography.meta.tabular(),
+                    color = colors.inkMuted,
+                )
+            }
+            SettingsInlineButton(
+                label = stringResource(R.string.settings_cache_clear),
+                destructive = true,
+                enabled = busy == null,
+                onClick = { sheet = MoreSheet.ConfirmClearCache },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        // Updates
+        SectionEyebrow(stringResource(R.string.settings_section_updates))
+        SettingsCard(verticalPadding = 12.dp, spacing = 8.dp) {
+            UpdatesSection(
+                update = settings.update,
+                onCheck = { controller.checkForUpdate() },
+                onDownload = { controller.downloadUpdate() },
+                onInstall = { controller.installUpdate() },
+                onOpenPermission = { ApkInstaller.openUnknownSourcesSettings(context.applicationContext) },
+            )
+        }
+
+        // About
+        SectionEyebrow(stringResource(R.string.more_section_about))
+        SettingsCard(verticalPadding = 4.dp) {
+            Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.more_version_label),
+                    style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+                    color = colors.ink,
+                )
+                Text(text = BuildConfig.VERSION_NAME, style = TownTheme.typography.meta.tabular(), color = colors.inkMuted)
+            }
+            TownHairline()
+            Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.more_engine_label),
+                    style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+                    color = colors.ink,
+                )
+                TownBadge(
+                    label = stringResource(if (nativeCoreActive) R.string.status_online else R.string.connect_demo_badge),
+                    dotColor = if (nativeCoreActive) colors.successDot else colors.warn,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
+    }
+
+    MoreSheets(
+        sheet = sheet,
+        activeHostId = host?.id,
+        busy = busy,
+        controller = controller,
+        onChangeSheet = { sheet = it },
+    )
+}
+
+@Composable
+private fun MoreSheets(
+    sheet: MoreSheet?,
+    activeHostId: String?,
+    busy: SettingsBusy?,
+    controller: SettingsController,
+    onChangeSheet: (MoreSheet?) -> Unit,
+) {
+    val dismiss = { onChangeSheet(null) }
+    when (sheet) {
+        null -> Unit
+        is MoreSheet.HostActions -> {
+            val host = sheet.host
+            TownModalSheet(
+                onDismissRequest = dismiss,
+                title = host.name.ifBlank { stringResource(R.string.settings_host_actions_title) },
+                subtitle = host.primaryUrl.ifBlank { null },
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 6.dp),
+            ) {
+                if (host.id != activeHostId) {
+                    TownSheetActionRow(
+                        iconRes = R.drawable.ic_town_refresh,
+                        label = stringResource(R.string.settings_host_switch),
+                        enabled = busy == null,
+                        onClick = {
+                            dismiss()
+                            controller.switchHost(host)
+                        },
+                    )
+                }
+                if (host.routeOptions().isNotEmpty()) {
+                    TownSheetActionRow(
+                        iconRes = R.drawable.ic_town_globe,
+                        label = stringResource(R.string.settings_route_label),
+                        trailingText = routeLabel(host.effectivePreferredRoute()),
+                        onClick = { onChangeSheet(MoreSheet.RoutePicker(host)) },
+                    )
+                }
+                TownSheetActionRow(
+                    iconRes = R.drawable.ic_town_trash,
+                    label = stringResource(R.string.settings_unpair),
+                    destructive = true,
+                    showChevron = false,
+                    enabled = busy == null,
+                    onClick = { onChangeSheet(MoreSheet.ConfirmUnpair(host)) },
+                )
+            }
+        }
+
+        is MoreSheet.RoutePicker -> {
+            val host = sheet.host
+            val current = host.effectivePreferredRoute()
+            TownModalSheet(
+                onDismissRequest = dismiss,
+                title = stringResource(R.string.settings_route_label),
+                subtitle = stringResource(R.string.settings_route_hint),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 6.dp),
+            ) {
+                host.routeOptions().forEach { route ->
+                    TownSheetActionRow(
+                        iconRes = if (route == current) R.drawable.ic_town_check else R.drawable.ic_town_globe,
+                        label = routeLabel(route),
+                        showChevron = false,
+                        onClick = {
+                            dismiss()
+                            if (route != current) controller.setPreferredRoute(host, route)
+                        },
+                    )
+                }
+            }
+        }
+
+        is MoreSheet.ConfirmUnpair -> ConfirmSheet(
+            title = stringResource(R.string.settings_unpair_title, sheet.host.name.ifBlank { sheet.host.id }),
+            body = stringResource(R.string.settings_unpair_body),
+            confirmLabel = stringResource(R.string.settings_unpair),
+            destructive = true,
+            loading = busy == SettingsBusy.UNPAIR,
+            onDismiss = dismiss,
+            onConfirm = {
+                dismiss()
+                controller.unpair(sheet.host)
+            },
+        )
+
+        MoreSheet.ConfirmRotate -> ConfirmSheet(
+            title = stringResource(R.string.settings_rotate_title),
+            body = stringResource(R.string.settings_rotate_body),
+            confirmLabel = stringResource(R.string.settings_rotate_token),
+            destructive = false,
+            loading = busy == SettingsBusy.ROTATE_TOKEN,
+            onDismiss = dismiss,
+            onConfirm = {
+                dismiss()
+                controller.rotateToken()
+            },
+        )
+
+        MoreSheet.ConfirmClearCache -> ConfirmSheet(
+            title = stringResource(R.string.settings_cache_clear_title),
+            body = stringResource(R.string.settings_cache_clear_body),
+            confirmLabel = stringResource(R.string.settings_cache_clear),
+            destructive = true,
+            loading = busy == SettingsBusy.CLEAR_CACHE,
+            onDismiss = dismiss,
+            onConfirm = {
+                dismiss()
+                controller.clearCache()
+            },
+        )
+
+        is MoreSheet.ConfirmRevoke -> ConfirmSheet(
+            title = stringResource(
+                R.string.settings_device_revoke_title,
+                sheet.device.deviceName.ifBlank { sheet.device.deviceId },
+            ),
+            body = stringResource(R.string.settings_device_revoke_body),
+            confirmLabel = stringResource(R.string.settings_device_revoke),
+            destructive = true,
+            loading = busy == SettingsBusy.REVOKE_DEVICE,
+            onDismiss = dismiss,
+            onConfirm = {
+                dismiss()
+                controller.revokeDevice(sheet.device)
+            },
+        )
+    }
+}
+
+@Composable
+private fun UpdatesSection(
+    update: UpdaterSnapshotDto,
+    onCheck: () -> Unit,
+    onDownload: () -> Unit,
+    onInstall: () -> Unit,
+    onOpenPermission: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    val phase = update.phase()
+    val version = update.release?.version.orEmpty()
+    val status = when (phase) {
+        UpdatePhase.UNSUPPORTED -> stringResource(R.string.settings_update_unsupported)
+        UpdatePhase.IDLE -> null
+        UpdatePhase.CHECKING -> stringResource(R.string.settings_update_checking)
+        UpdatePhase.UP_TO_DATE -> stringResource(R.string.settings_update_up_to_date)
+        UpdatePhase.AVAILABLE -> stringResource(R.string.settings_update_available, version)
+        UpdatePhase.DOWNLOADING -> stringResource(
+            R.string.settings_update_downloading,
+            formatByteSize(update.progress.downloadedBytes) +
+                if (update.progress.totalBytes > 0L) " / " + formatByteSize(update.progress.totalBytes) else "",
+        )
+        UpdatePhase.VERIFYING -> stringResource(R.string.settings_update_verifying)
+        UpdatePhase.PERMISSION_NEEDED -> stringResource(R.string.settings_update_permission)
+        UpdatePhase.READY_TO_INSTALL, UpdatePhase.INSTALLING -> stringResource(R.string.settings_update_ready, version)
+        UpdatePhase.ERROR -> stringResource(updateErrorRes(update.errorCode))
+    }
+
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = stringResource(R.string.more_version_label),
+            style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+            color = colors.ink,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = update.currentVersion.ifBlank { BuildConfig.VERSION_NAME },
+            style = TownTheme.typography.meta.tabular(),
+            color = colors.inkMuted,
+        )
+    }
+    if (status != null) {
+        Text(
+            text = status,
+            style = TownTheme.typography.meta,
+            color = if (phase == UpdatePhase.ERROR) colors.danger else colors.inkMuted,
+        )
+    }
+    if (phase == UpdatePhase.DOWNLOADING) {
+        val fraction = update.progress.fraction()
+        if (fraction != null) {
+            LinearProgressIndicator(
+                progress = { fraction },
+                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                color = colors.ink,
+                trackColor = colors.muted,
+                drawStopIndicator = {},
+            )
+        } else {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                color = colors.ink,
+                trackColor = colors.muted,
+            )
+        }
+    }
+    when (phase) {
+        UpdatePhase.UNSUPPORTED, UpdatePhase.DOWNLOADING -> Unit
+        UpdatePhase.IDLE, UpdatePhase.UP_TO_DATE, UpdatePhase.ERROR, UpdatePhase.CHECKING -> TownSecondaryButton(
+            label = stringResource(R.string.settings_update_check),
+            loading = phase == UpdatePhase.CHECKING,
+            onClick = onCheck,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        UpdatePhase.AVAILABLE -> TownPrimaryButton(
+            label = stringResource(R.string.settings_update_download),
+            onClick = onDownload,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        UpdatePhase.VERIFYING -> TownPrimaryButton(
+            label = stringResource(R.string.settings_update_verifying),
+            loading = true,
+            onClick = {},
+            modifier = Modifier.fillMaxWidth(),
+        )
+        UpdatePhase.PERMISSION_NEEDED -> TownPrimaryButton(
+            label = stringResource(R.string.settings_update_open_settings),
+            onClick = onOpenPermission,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        UpdatePhase.READY_TO_INSTALL, UpdatePhase.INSTALLING -> TownPrimaryButton(
+            label = stringResource(R.string.settings_update_install),
+            loading = phase == UpdatePhase.INSTALLING,
+            onClick = onInstall,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+private fun HostRow(
+    host: HostProfileDto,
+    isActive: Boolean,
+    switching: Boolean,
+    enabled: Boolean,
+    onSwitch: () -> Unit,
+    onOpenActions: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clickable(role = Role.Button) {
+                haptics?.tick()
+                onOpenActions()
+            }
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = host.name.ifBlank { host.id },
+                    style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (isActive) {
+                    TownBadge(label = stringResource(R.string.settings_host_active), dotColor = colors.successDot)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = stringResource(hostModeRes(host.mode)),
+                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                    color = colors.inkMuted,
+                    maxLines = 1,
+                )
+                if (host.hasRelayConfig()) {
+                    TownBadge(label = stringResource(R.string.settings_host_relay_ready))
+                }
+                if (host.lastRttMs > 0) {
+                    Text(
+                        text = "${host.lastRttMs} ms",
+                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                        color = colors.inkSubtle,
+                    )
+                }
+            }
+        }
+        if (!isActive) {
+            SettingsInlineButton(
+                label = stringResource(R.string.settings_host_switch),
+                enabled = enabled && !switching,
+                fillWidth = false,
+                onClick = {
+                    haptics?.tick()
+                    onSwitch()
+                },
+            )
+        }
+        TownIcon(resId = R.drawable.ic_town_chevron_right, contentDescription = null, size = 15.dp, tint = colors.inkSubtle)
+    }
+}
+
+@Composable
+private fun DeviceRow(
+    device: CompanionDeviceDto,
+    enabled: Boolean,
+    onRevoke: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    Row(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = device.deviceName.ifBlank { device.deviceId },
+                    style = TownTheme.typography.rowTitle,
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (device.isCurrent) TownBadge(label = stringResource(R.string.settings_device_this))
+            }
+            Text(
+                text = stringResource(R.string.settings_device_meta, device.platform, device.activeConnections),
+                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                color = colors.inkMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (!device.isCurrent) {
+            SettingsInlineButton(
+                label = stringResource(R.string.settings_device_revoke),
+                destructive = true,
+                enabled = enabled,
+                fillWidth = false,
+                onClick = onRevoke,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConfirmSheet(
+    title: String,
+    body: String,
+    confirmLabel: String,
+    destructive: Boolean,
+    loading: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    TownModalSheet(onDismissRequest = onDismiss, title = title) {
+        Text(
+            text = body,
+            style = TownTheme.typography.meta,
+            color = TownTheme.colors.inkSecondary,
+            modifier = Modifier.padding(bottom = 14.dp),
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TownSecondaryButton(
+                label = stringResource(R.string.common_cancel),
+                onClick = onDismiss,
+                modifier = Modifier.weight(1f),
+            )
+            if (destructive) {
+                TownDestructiveButton(label = confirmLabel, onClick = onConfirm, loading = loading, modifier = Modifier.weight(1f))
+            } else {
+                TownPrimaryButton(label = confirmLabel, onClick = onConfirm, loading = loading, modifier = Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionEyebrow(text: String) {
+    Text(
+        text = text,
+        style = TownTheme.typography.eyebrow,
+        color = TownTheme.colors.inkMuted,
+        modifier = Modifier.padding(start = 2.dp, top = 6.dp),
+    )
+}
+
+@Composable
+private fun SettingsCard(
+    verticalPadding: androidx.compose.ui.unit.Dp,
+    spacing: androidx.compose.ui.unit.Dp = 0.dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val colors = TownTheme.colors
+    val shape = TownTheme.shapes.card
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(colors.surface)
+            .border(0.75.dp, colors.borderHairline, shape)
+            .padding(horizontal = 14.dp, vertical = verticalPadding),
+        verticalArrangement = Arrangement.spacedBy(spacing),
+        content = content,
+    )
+}
+
+@Composable
+private fun SettingsPillRow(
+    label: String,
+    options: List<Pair<String, String>>,
+    selectedKey: String,
+    onSelect: (String) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = label,
+            style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+            color = TownTheme.colors.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+        )
+        TownSegmentedPill(options = options, selectedKey = selectedKey, onSelect = onSelect, width = 176.dp)
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    subtitle: String? = null,
+    enabled: Boolean = true,
+) {
+    val colors = TownTheme.colors
+    Row(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+                color = if (enabled) colors.ink else colors.inkSubtle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(text = subtitle, style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal), color = colors.inkMuted)
+            }
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = colors.onPrimary,
+                checkedTrackColor = colors.ink,
+                uncheckedThumbColor = colors.inkMuted,
+                uncheckedTrackColor = colors.muted,
+                uncheckedBorderColor = colors.borderHairline,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun SettingsValueRow(
+    label: String,
+    value: String,
+    onClick: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .clickable(role = Role.Button) {
+                haptics?.tick()
+                onClick()
+            },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = label,
+            style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+            color = colors.ink,
+            modifier = Modifier.weight(1f),
+        )
+        Text(text = value, style = TownTheme.typography.meta, color = colors.inkMuted)
+        TownIcon(resId = R.drawable.ic_town_chevron_right, contentDescription = null, size = 15.dp, tint = colors.inkSubtle)
+    }
+}
+
+@Composable
+private fun SettingsInlineButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    destructive: Boolean = false,
+    enabled: Boolean = true,
+    fillWidth: Boolean = true,
+) {
+    val colors = TownTheme.colors
+    val shape = TownTheme.shapes.control
+    val content = when {
+        !enabled -> colors.inkSubtle
+        destructive -> colors.danger
+        else -> colors.ink
+    }
+    Box(
+        modifier = modifier
+            .height(TownTheme.spacing.touchTarget)
+            .clip(shape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
+                .height(34.dp)
+                .clip(shape)
+                .background(if (destructive) colors.dangerSoft else colors.muted)
+                .padding(horizontal = 12.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
+                color = content,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun routeLabel(route: String): String = stringResource(
+    when (route) {
+        RoutePreference.LAN -> R.string.settings_route_lan
+        RoutePreference.TAILSCALE -> R.string.settings_route_tailscale
+        RoutePreference.RELAY -> R.string.settings_route_relay
+        else -> R.string.settings_route_auto
+    },
+)
+
+private fun hostModeRes(mode: String): Int = when (mode) {
+    "relay" -> R.string.settings_host_mode_relay
+    "direct" -> R.string.settings_host_mode_direct
+    else -> R.string.settings_host_mode_companion
+}
+
+private fun updateErrorRes(code: String): Int = when (code) {
+    "network" -> R.string.settings_update_error_network
+    "rate_limited" -> R.string.settings_update_error_rate_limited
+    "checksum_mismatch", "checksum_fetch" -> R.string.settings_update_error_checksum
+    "signature_conflict" -> R.string.settings_update_error_signature
+    "no_compatible_apk" -> R.string.settings_update_error_no_apk
+    else -> R.string.settings_update_error_generic
+}
+
+private fun shareText(context: Context, text: String, title: String) {
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_TEXT, text)
+    }
+    context.startActivity(Intent.createChooser(send, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+}

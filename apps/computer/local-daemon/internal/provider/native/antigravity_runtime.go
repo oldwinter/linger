@@ -14,9 +14,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -446,19 +448,20 @@ type antigravityTurn struct {
 	// sawActivity records whether the prompted turn observed any reasoning,
 	// tool call, or plan. Antigravity surfaces some upstream refusals as a
 	// plain agent_message_chunk followed by end_turn with no usage or activity.
-	sawActivity     bool
-	stopHookBlocked bool
-	phase           string
-	ended           bool
-	wokenByUser     bool
-	steers          []*antigravitySteer
-	unregisterHook  func()
-	sessionID       string
-	preTokens       *int64
-	textID          string
-	output          strings.Builder
-	tools           map[string]BackgroundTool
-	transcript      acpTranscriptBuffer
+	sawActivity      bool
+	stopHookBlocked  bool
+	phase            string
+	ended            bool
+	wokenByUser      bool
+	steers           []*antigravitySteer
+	unregisterHook   func()
+	sessionID        string
+	preTokens        *int64
+	textID           string
+	output           strings.Builder
+	lastMessageChunk string
+	tools            map[string]BackgroundTool
+	transcript       acpTranscriptBuffer
 	// lastUpdate is when the prompted session last reported anything.
 	lastUpdate time.Time
 }
@@ -1037,10 +1040,10 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 		return session, nil
 	}
-	// Wait until session resolution (including stale-session fallback to
-	// session/new) completes before emitting run.started so scheduler yield and
-	// session checkpoints always record the active replacement session ID
-	// instead of a deleted ResumeID.
+	// Wait until session/resume, session/load, or stale-session fallback
+	// session/new settles the authoritative sessionID before emitting
+	// run.started so scheduler_yield and session checkpoints always record the
+	// active replacement session ID instead of a deleted ResumeID.
 	resumed := spec.ResumeID != ""
 
 	var sessionID string
@@ -1381,6 +1384,8 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	hasNonzeroUsage := false
 	appDataDir := antigravityAppDataDir(spec.RuntimeHome, t.profile.Env)
 	transcriptOffset := antigravityTranscriptOffset(appDataDir, sessionID)
+	acpLogPath := antigravityACPLogPath(t.proc.runtimeHome)
+	acpLogOffset := antigravityFileOffset(acpLogPath)
 	promptFailed := func(code, message string, diagnostics RuntimeFailureDiagnostics) Outcome {
 		outcome := failed(code, message)
 		outcome.Diagnostics = diagnostics
@@ -1416,9 +1421,13 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		select {
 		case res = <-results:
 		case <-t.wakeCh:
-			_, wakeErr := t.sendWakePrompt(sessionID, &activeGen, results)
+			nextLogOffset := antigravityFileOffset(acpLogPath)
+			sent, wakeErr := t.sendWakePrompt(sessionID, &activeGen, results)
 			if wakeErr != nil {
 				return promptErrOutcome(wakeErr)
+			}
+			if sent {
+				acpLogOffset = nextLogOffset
 			}
 			continue
 		case <-t.runCtx.Done():
@@ -1475,11 +1484,13 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			}
 			if hasSteers {
 				t.mu.Unlock()
+				nextLogOffset := antigravityFileOffset(acpLogPath)
 				sent, wakeErr := t.sendWakePrompt(sessionID, &activeGen, results)
 				if wakeErr != nil {
 					return promptErrOutcome(wakeErr)
 				}
 				if sent {
+					acpLogOffset = nextLogOffset
 					sentWakePrompt = true
 					break
 				}
@@ -1496,11 +1507,13 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			}
 			bgErr := t.awaitBackgroundOrWake()
 			if errors.Is(bgErr, errAntigravityWake) {
+				nextLogOffset := antigravityFileOffset(acpLogPath)
 				sent, wakeErr := t.sendWakePrompt(sessionID, &activeGen, results)
 				if wakeErr != nil {
 					return promptErrOutcome(wakeErr)
 				}
 				if sent {
+					acpLogOffset = nextLogOffset
 					sentWakePrompt = true
 					break
 				}
@@ -1535,6 +1548,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	t.mu.Lock()
 	// Untrimmed, as the reply Agent Service reads from the stream.
 	outcome.Output = t.output.String()
+	lastMessageChunk := t.lastMessageChunk
 	sawActivity := t.sawActivity
 	t.mu.Unlock()
 	if hasUsage {
@@ -1546,11 +1560,39 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		if !hasNonzeroUsage && !sawActivity {
 			outcome.Status = statusFailed
 			outcome.Error = strings.TrimSpace(outcome.Output)
+			if acpLogErr := readAntigravityACPLogExecutorError(acpLogPath, sessionID, acpLogOffset); acpLogErr != "" {
+				failureCode, diag, _ := parseAntigravityExecutorError(acpLogErr)
+				outcome.FailureCode = failureCode
+				outcome.Diagnostics = diag
+				if outcome.Error == "" {
+					outcome.Error = acpLogErr
+				}
+			}
 			if outcome.Error == "" {
 				outcome.Error = "Antigravity ended the turn without a model response"
 			}
 			outcome.PublicDetail = outcome.Error
 			outcome.Output = ""
+		} else if failure, ok := detectAntigravityMidTurnFailure(acpLogPath, sessionID, acpLogOffset, lastMessageChunk, outcome.Output); ok {
+			outcome.Status = statusFailed
+			outcome.FailureCode = failure.failureCode
+			outcome.Diagnostics = failure.diagnostics
+			outcome.Error = failure.message
+			outcome.PublicDetail = failure.message
+			outcome.Output = ""
+			if t.profile.Logger != nil {
+				statusCode := 0
+				if failure.diagnostics.StatusCode != nil {
+					statusCode = *failure.diagnostics.StatusCode
+				}
+				t.profile.Logger.Warn("antigravity.turn.inline_executor_error",
+					"session_id", sessionID,
+					"failure_code", failure.failureCode,
+					"diagnostic_code", failure.diagnostics.Code,
+					"status_code", statusCode,
+					"from_acp_log", failure.fromACPLog,
+				)
+			}
 		} else {
 			outcome.Status = statusCompleted
 		}
@@ -1593,6 +1635,7 @@ func (t *antigravityTurn) sendWakePrompt(sessionID string, activeGen *uint64, re
 	t.phase = "running"
 	t.wokenByUser = true
 	t.textID = ""
+	t.lastMessageChunk = ""
 	t.mu.Unlock()
 	if wasWaiting {
 		t.emit(Event{
@@ -1823,6 +1866,7 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		}
 		id := t.textID
 		t.output.WriteString(text)
+		t.lastMessageChunk = text
 		t.transcript.appendAssistantChunk(text)
 		t.mu.Unlock()
 		t.emit(Event{Kind: EventText, ObservedAt: observed, ID: id, ModelMessageID: update.MessageID, Body: text})
@@ -1830,6 +1874,7 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		if text := acpContentText(update.Content); text != "" {
 			t.mu.Lock()
 			t.sawActivity = true
+			t.lastMessageChunk = ""
 			t.mu.Unlock()
 			t.requests.item("", observed)
 			t.emit(Event{Kind: EventReasoning, ObservedAt: observed, ModelMessageID: update.MessageID, Body: text})
@@ -1841,6 +1886,7 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		t.mu.Lock()
 		t.sawActivity = true
 		t.textID = ""
+		t.lastMessageChunk = ""
 		t.tools[update.ToolCallID] = BackgroundTool{CallID: callID, ToolName: toolName, StartedAt: observed}
 		t.transcript.appendToolCall(toolName, update.RawInput)
 		t.mu.Unlock()
@@ -1863,6 +1909,7 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 	case "plan":
 		t.mu.Lock()
 		t.sawActivity = true
+		t.lastMessageChunk = ""
 		t.mu.Unlock()
 		steps := make([]any, 0, len(update.Entries))
 		for _, entry := range update.Entries {
@@ -2165,7 +2212,250 @@ func acpPairs(value any) []any {
 	return pairs
 }
 
-const antigravityTranscriptMaxScanBytes = 64 << 20
+const (
+	antigravityTranscriptMaxScanBytes = 64 << 20
+	antigravityACPLogMaxScanBytes     = 4 << 20
+	antigravityExecutorErrorMarker    = "] agent executor error: "
+)
+
+var (
+	antigravityHTTPStatusPattern = regexp.MustCompile(`(?:\bHTTP\s+|\(\s*code\s+|\bError\s+)([45][0-9]{2})\b`)
+	antigravityRPCStatusPattern  = regexp.MustCompile(`\b(RESOURCE_EXHAUSTED|ResourceExhausted|UNAVAILABLE|Unavailable|INTERNAL|Internal|DEADLINE_EXCEEDED|DeadlineExceeded|UNAUTHENTICATED|Unauthenticated|PERMISSION_DENIED|PermissionDenied|NOT_FOUND|NotFound|FAILED_PRECONDITION|FailedPrecondition|INVALID_ARGUMENT|InvalidArgument|API_KEY_INVALID)\b`)
+)
+
+type antigravityMidTurnFailure struct {
+	failureCode string
+	diagnostics RuntimeFailureDiagnostics
+	message     string
+	fromACPLog  bool
+}
+
+func antigravityACPLogPath(runtimeHome string) string {
+	clean := cleanAntigravityRuntimeHome(runtimeHome)
+	if clean == "" {
+		return ""
+	}
+	return localworkspace.AntigravityACPLogPath(clean)
+}
+
+func antigravityFileOffset(path string) int64 {
+	if path == "" {
+		return 0
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() < 0 {
+		return 0
+	}
+	return info.Size()
+}
+
+func antigravityInlineWarningChunk(chunk string) string {
+	normalized := strings.ReplaceAll(chunk, "\r\n", "\n")
+	if !strings.HasPrefix(normalized, "\n⚠ ") || !strings.HasSuffix(normalized, "\n") {
+		return ""
+	}
+	return strings.TrimSpace(normalized)
+}
+
+func detectAntigravityMidTurnFailure(
+	acpLogPath, sessionID string,
+	acpLogOffset int64,
+	lastMessageChunk, output string,
+) (antigravityMidTurnFailure, bool) {
+	inlineWarning := antigravityInlineWarningChunk(lastMessageChunk)
+	if acpLogErr := readAntigravityACPLogExecutorError(acpLogPath, sessionID, acpLogOffset); acpLogErr != "" {
+		// Corroborate with the turn's terminal inline warning chunk or empty
+		// output so a recovered error (for example from a subagent or retry
+		// before normal final text) does not fail a healthy reply.
+		if inlineWarning != "" || strings.TrimSpace(output) == "" {
+			failureCode, diag, _ := parseAntigravityExecutorError(acpLogErr)
+			message := inlineWarning
+			if message == "" {
+				message = acpLogErr
+			}
+			return antigravityMidTurnFailure{
+				failureCode: failureCode,
+				diagnostics: diag,
+				message:     message,
+				fromACPLog:  true,
+			}, true
+		}
+	}
+	if acpLogPath == "" && inlineWarning != "" {
+		if failureCode, diag, structured := parseAntigravityExecutorError(inlineWarning); structured {
+			return antigravityMidTurnFailure{
+				failureCode: failureCode,
+				diagnostics: diag,
+				message:     inlineWarning,
+			}, true
+		}
+	}
+	return antigravityMidTurnFailure{}, false
+}
+
+// readAntigravityACPLogExecutorError scans the acp.log delta written during the
+// active turn for glog error entries recording an `agent executor error:`.
+func readAntigravityACPLogExecutorError(logPath, sessionID string, startOffset int64) string {
+	if logPath == "" {
+		return ""
+	}
+	file, err := os.Open(logPath)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.Size() <= 0 {
+		return ""
+	}
+	size := info.Size()
+	if startOffset < 0 || size < startOffset {
+		startOffset = 0
+	}
+	remaining := size - startOffset
+	if remaining <= 0 {
+		return ""
+	}
+	skipFirstPartialLine := false
+	if remaining > antigravityACPLogMaxScanBytes {
+		startOffset = size - antigravityACPLogMaxScanBytes
+		remaining = antigravityACPLogMaxScanBytes
+		skipFirstPartialLine = true
+	}
+	if startOffset > 0 {
+		if _, err := file.Seek(startOffset, io.SeekStart); err != nil {
+			return ""
+		}
+	}
+	reader := bufio.NewReader(io.LimitReader(file, remaining))
+	if skipFirstPartialLine {
+		if _, err := reader.ReadBytes('\n'); err != nil {
+			return ""
+		}
+	}
+	toolConfirmMarker := ""
+	if sessionID != "" {
+		toolConfirmMarker = "Tool confirmation for conversation " + sessionID
+	}
+	var lastErr string
+	for {
+		lineBytes, readErr := reader.ReadBytes('\n')
+		if len(lineBytes) > 0 {
+			line := strings.TrimRight(string(lineBytes), "\r\n")
+			if len(line) >= 2 && line[0] == 'E' && line[1] >= '0' && line[1] <= '9' {
+				if idx := strings.Index(line, antigravityExecutorErrorMarker); idx >= 0 {
+					if detail := strings.TrimSpace(line[idx+len(antigravityExecutorErrorMarker):]); detail != "" {
+						lastErr = detail
+					}
+				}
+			} else if toolConfirmMarker != "" && strings.Contains(line, toolConfirmMarker) {
+				lastErr = ""
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	return lastErr
+}
+
+func normalizeAntigravityRPCStatus(token string) string {
+	switch token {
+	case "RESOURCE_EXHAUSTED", "ResourceExhausted":
+		return "RESOURCE_EXHAUSTED"
+	case "UNAVAILABLE", "Unavailable":
+		return "UNAVAILABLE"
+	case "INTERNAL", "Internal":
+		return "INTERNAL"
+	case "DEADLINE_EXCEEDED", "DeadlineExceeded":
+		return "DEADLINE_EXCEEDED"
+	case "UNAUTHENTICATED", "Unauthenticated":
+		return "UNAUTHENTICATED"
+	case "PERMISSION_DENIED", "PermissionDenied":
+		return "PERMISSION_DENIED"
+	case "NOT_FOUND", "NotFound":
+		return "NOT_FOUND"
+	case "FAILED_PRECONDITION", "FailedPrecondition":
+		return "FAILED_PRECONDITION"
+	case "INVALID_ARGUMENT", "InvalidArgument":
+		return "INVALID_ARGUMENT"
+	case "API_KEY_INVALID":
+		return "API_KEY_INVALID"
+	default:
+		return ""
+	}
+}
+
+func parseAntigravityExecutorError(raw string) (string, RuntimeFailureDiagnostics, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", RuntimeFailureDiagnostics{}, false
+	}
+	var (
+		failureCode string
+		diag        RuntimeFailureDiagnostics
+		structured  bool
+	)
+	if apiErr, ok := ParseStructuredAPIError(trimmed); ok {
+		structured = true
+		failureCode, diag = ClassifyStructuredAPIError(apiErr)
+		if diag.Code == "" && apiErr.Code != "" {
+			diag.Code = apiErr.Code
+		}
+	}
+	if diag.StatusCode == nil {
+		if match := antigravityHTTPStatusPattern.FindStringSubmatch(trimmed); len(match) == 2 {
+			if status, err := strconv.Atoi(match[1]); err == nil && isHTTPErrorStatus(int64(status)) {
+				diag.StatusCode = intPointer(status)
+				structured = true
+			}
+		}
+	}
+	rpcCode := ""
+	if match := antigravityRPCStatusPattern.FindStringSubmatch(trimmed); len(match) == 2 {
+		rpcCode = normalizeAntigravityRPCStatus(match[1])
+	}
+	if rpcCode != "" {
+		structured = true
+		if diag.Code == "" {
+			diag.Code = rpcCode
+		}
+		if failureCode == "" {
+			mappedCode, mappedDiag := ClassifyStructuredAPIError(StructuredAPIError{
+				Code:       rpcCode,
+				StatusCode: diag.StatusCode,
+			})
+			if mappedCode != "" {
+				failureCode = mappedCode
+			}
+			if mappedDiag.Code != "" {
+				diag.Code = mappedDiag.Code
+			}
+			if mappedDiag.StatusCode != nil && diag.StatusCode == nil {
+				diag.StatusCode = mappedDiag.StatusCode
+			}
+		}
+		if failureCode == "" {
+			switch rpcCode {
+			case "API_KEY_INVALID":
+				failureCode = "authentication_required"
+			case "DEADLINE_EXCEEDED":
+				failureCode = "model_service_error"
+			}
+		}
+	}
+	if failureCode == "" && diag.StatusCode != nil {
+		switch {
+		case *diag.StatusCode == 429:
+			failureCode = "rate_limited"
+		case *diag.StatusCode == 401:
+			failureCode = "authentication_required"
+		case *diag.StatusCode >= 500 && *diag.StatusCode <= 599:
+			failureCode = "model_service_error"
+		}
+	}
+	return failureCode, diag, structured
+}
 
 func antigravityAppDataDir(runtimeHome string, env map[string]string) string {
 	if clean := cleanAntigravityRuntimeHome(runtimeHome); clean != "" {

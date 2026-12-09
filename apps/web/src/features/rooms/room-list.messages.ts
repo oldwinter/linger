@@ -220,4 +220,19 @@ export const roomListMessages = defineMessages("roomList", {
   shadowActionTrack: "follow up later",
   shadowLineSummary:
     "{matter}: a shadow rule would {shadowAction}; Another Me chose to {takenAction}",
+  anotherMeActivityToggle: "Toggle Another Me threads and subtasks",
+  anotherMeActivityList: "Another Me active threads and subtasks",
+  anotherMeRunningSubtask: "Running subtask",
+  anotherMeWaitingApproval: "Needs approval",
+  anotherMeThreadFallback: "Untitled thread",
+  anotherMeSubItemsCount: {
+    one: "{count} active",
+    other: "{count} active",
+  },
+  newSideChat: "New Side Chat",
+  newSideChatFor: "New Side Chat with {name}",
+  sideChatArchiveAction: "Archive {title}",
+  sideChatsCollapse: "Collapse Side Chats for {name}",
+  sideChatsExpand: "Expand Side Chats for {name} ({count})",
+  sideChatsListAria: "Side Chats for {name}",
 });

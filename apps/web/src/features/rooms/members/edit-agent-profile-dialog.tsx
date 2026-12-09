@@ -143,6 +143,7 @@ export function EditAgentProfileDialog({
           <AgentAvatarEditor
             compact
             disabled={avatarDisabled}
+            fallbackSeed={actor.id}
             image={image}
             onChange={setDraftKey}
             onImageChange={setDraftImage}

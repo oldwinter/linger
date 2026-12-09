@@ -43,8 +43,10 @@ export function computerEnvironmentName(origin: string): string {
  * Each environment's Computer has its own command, so Computers of several
  * environments can share one machine.
  */
-export function computerCommand(): string {
-  return `linger-computer-${computerEnvironmentName(window.location.origin)}`;
+export function computerCommand(
+  origin: string = window.location.origin,
+): string {
+  return `linger-computer-${computerEnvironmentName(origin)}`;
 }
 
 export function computerInstallCommand(platform: ComputerPlatform): string {

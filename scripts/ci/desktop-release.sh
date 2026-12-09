@@ -65,7 +65,13 @@ set -euo pipefail
 #   RCODESIGN                    rcodesign executable for darwin-arm64 (PATH)
 #   MACOS_DEVELOPER_ID_P12, MACOS_DEVELOPER_ID_PASSWORD_FILE
 #                                Developer ID Application .p12 and a file with its
-#                                password; without them the app is signed ad hoc
+#                                password; without them the app falls back to
+#                                MACOS_SELF_SIGNED_P12 or an ad-hoc signature
+#   MACOS_SELF_SIGNED_P12, MACOS_SELF_SIGNED_PASSWORD_FILE
+#                                optional persistent self-signed Code Signing .p12
+#                                and password file for fork builds without an Apple
+#                                Developer ID (preserves macOS TCC permissions
+#                                across updates; ignored when Developer ID is set)
 #   MACOS_NOTARY_KEY             App Store Connect API key JSON; notarizes and staples
 #   DESKTOP_UPDATE_KEY           Ed25519 PEM file that signs the update manifest; without
 #                                it the release has no manifest and offers no update
@@ -381,8 +387,11 @@ package_darwin() {
   if [[ -n "${MACOS_DEVELOPER_ID_P12:-}" ]]; then
     args+=(--developer-id "$MACOS_DEVELOPER_ID_P12" --developer-id-password "${MACOS_DEVELOPER_ID_PASSWORD_FILE:?MACOS_DEVELOPER_ID_PASSWORD_FILE is required with MACOS_DEVELOPER_ID_P12}")
     [[ -n "${MACOS_NOTARY_KEY:-}" ]] && args+=(--notary-key "$MACOS_NOTARY_KEY")
+  elif [[ -n "${MACOS_SELF_SIGNED_P12:-}" ]]; then
+    echo "desktop-release: signing macOS app with persistent self-signed certificate" >&2
+    args+=(--self-signed-cert "$MACOS_SELF_SIGNED_P12" --self-signed-password "${MACOS_SELF_SIGNED_PASSWORD_FILE:?MACOS_SELF_SIGNED_PASSWORD_FILE is required with MACOS_SELF_SIGNED_P12}")
   else
-    echo "desktop-release: no Developer ID; the app gets an ad-hoc signature" >&2
+    echo "desktop-release: no Developer ID or self-signed certificate; the app gets an ad-hoc signature" >&2
   fi
   args+=(--update-archive)
   (cd "$desktop" && python3 packaging/mac/package.py "${args[@]}")

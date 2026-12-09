@@ -79,6 +79,7 @@ function createFakeChrome() {
   >();
   const onActivated = new FakeEvent<[{ tabId: number; windowId: number }]>();
   const onFocusChanged = new FakeEvent<[number]>();
+  const onWindowRemoved = new FakeEvent<[number]>();
   const onGroupRemoved = new FakeEvent<
     [{ id: number; color: ChromeTabGroupColor; windowId: number }]
   >();
@@ -222,6 +223,7 @@ function createFakeChrome() {
         };
       },
       onFocusChanged,
+      onRemoved: onWindowRemoved,
     },
     debugger: {
       attach: async (target) => {
@@ -292,6 +294,7 @@ function createFakeChrome() {
     onUpdated,
     onActivated,
     onFocusChanged,
+    onWindowRemoved,
     onDebuggerEvent,
     onDebuggerDetach,
     getTabsGetCalls: () => tabsGetCalls,
@@ -2030,5 +2033,274 @@ describe("ConnectionBroker", () => {
     ]);
 
     broker.disconnectAll("cleanup");
+  });
+
+  it("keeps connectFromTab reserved until claim, respects pendingUrl in waitForDebuggableTab, and preserves takeover locks across close", async () => {
+    const fake = createFakeChrome();
+    const listeners = new ChromeListeners();
+    const registry = new TabRegistry(fake.api, listeners);
+    const groups = new TabGroupManager(fake.api, registry, listeners);
+    await Promise.all([registry.ready, groups.ready]);
+
+    const channels: FakeChannel[] = [];
+    const broker = new ConnectionBroker(
+      fake.api,
+      registry,
+      groups,
+      listeners,
+      async () => {
+        const ch = new FakeChannel();
+        channels.push(ch);
+        return ch;
+      },
+    );
+
+    const connectTabId = 700;
+    fake.tabs.set(connectTabId, {
+      id: connectTabId,
+      windowId: 1,
+      url: fake.api.runtime.getURL("connect.html"),
+    });
+
+    let reservedDuringUpdate = false;
+    let resolveUpdate!: (tab: ChromeTab) => void;
+    const origUpdate = fake.api.tabs.update;
+    (
+      fake.api.tabs as {
+        update: typeof fake.api.tabs.update;
+      }
+    ).update = async (tabId, props) => {
+      if (tabId === connectTabId) {
+        reservedDuringUpdate = registry.isReserved(connectTabId);
+        return await new Promise<ChromeTab>((resolve) => {
+          resolveUpdate = resolve;
+        });
+      }
+      return await origUpdate(tabId, props);
+    };
+
+    const connectPromise = broker.connectFromTab(
+      connectTabId,
+      "ws://127.0.0.1:41090/extension/cft",
+      {
+        grantId: "grant-cft",
+        clientName: "Cold Agent",
+        background: true,
+      },
+    );
+
+    await vi.waitFor(() => {
+      expect(typeof resolveUpdate).toBe("function");
+    });
+    expect(reservedDuringUpdate).toBe(true);
+    expect(registry.isReserved(connectTabId)).toBe(true);
+
+    // A concurrent connectFromTab on the same tab must fail without clearing the reservation.
+    await expect(
+      broker.connectFromTab(
+        connectTabId,
+        "ws://127.0.0.1:41090/extension/cft2",
+        {
+          grantId: "grant-cft-2",
+          clientName: "Other Agent",
+          background: true,
+        },
+      ),
+    ).rejects.toThrow(/already has a connection in progress/u);
+    expect(registry.isReserved(connectTabId)).toBe(true);
+
+    // Return a tab whose url is about:blank but pendingUrl is chrome://settings:
+    // waitForDebuggableTab must keep waiting (and keep the tab reserved) instead
+    // of handing a restricted tab to registry.claim().
+    const pendingRestricted: ChromeTab = {
+      id: connectTabId,
+      windowId: 1,
+      url: "about:blank",
+      pendingUrl: "chrome://settings",
+    };
+    fake.tabs.set(connectTabId, pendingRestricted);
+    resolveUpdate(pendingRestricted);
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(registry.isReserved(connectTabId)).toBe(true);
+    expect(registry.ownerOf(connectTabId)).toBeUndefined();
+
+    // Once navigation commits to clean about:blank, connectFromTab claims atomically.
+    const cleanTab: ChromeTab = {
+      id: connectTabId,
+      windowId: 1,
+      url: "about:blank",
+    };
+    fake.tabs.set(connectTabId, cleanTab);
+    fake.onUpdated.emit(connectTabId, { url: "about:blank" }, cleanTab);
+
+    const sessionId = await connectPromise;
+    expect(registry.isReserved(connectTabId)).toBe(false);
+    expect(registry.ownerOf(connectTabId)).toBeDefined();
+
+    // ClientSession enforces CDP policy: arbitrary universal-access worlds and
+    // Target.sendMessageToTarget are rejected, while Playwright's own utility
+    // world request is downgraded to grantUniveralAccess: false.
+    await channels[0]!.onCommand!("chrome.debugger.attach", [
+      { tabId: connectTabId },
+      "1.3",
+    ]);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: connectTabId },
+        "Target.sendMessageToTarget",
+        { targetId: "other", message: "{}" },
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: connectTabId },
+        "Page.createIsolatedWorld",
+        { frameId: "f1", grantUniveralAccess: true, worldName: "evil" },
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+
+    const beforePwWorld = fake.sentCommands.length;
+    await channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+      { tabId: connectTabId },
+      "Page.createIsolatedWorld",
+      {
+        frameId: "f1",
+        grantUniveralAccess: true,
+        worldName: "__playwright_utility_world_page@0123456789abcdef",
+      },
+    ]);
+    const forwardedPwWorld = fake.sentCommands
+      .slice(beforePwWorld)
+      .find((c) => c.method === "Page.createIsolatedWorld");
+    expect(forwardedPwWorld?.params?.["grantUniveralAccess"]).toBe(false);
+
+    // Takeover lock remains intact across mid-await session close: a second
+    // takeover call must wait for the first in-flight pause to settle instead
+    // of interleaving.
+    let releaseDetach!: () => void;
+    const origDetach = fake.api.debugger.detach;
+    (fake.api.debugger as { detach: typeof fake.api.debugger.detach }).detach =
+      async (target) => {
+        await new Promise<void>((resolve) => {
+          releaseDetach = resolve;
+        });
+        return await origDetach(target);
+      };
+
+    const firstTakeover = broker
+      .startHumanTakeover(sessionId, { durationSec: 10, focusTab: false })
+      .catch((error: unknown) => error);
+    await vi.waitFor(() => {
+      expect(typeof releaseDetach).toBe("function");
+    });
+
+    // Close session while firstTakeover is suspended on debugger.detach().
+    broker.disconnectSession(sessionId, "Closed mid-takeover");
+
+    let secondResolved = false;
+    const secondTakeover = broker
+      .resumeHumanTakeover(sessionId)
+      .catch((error: unknown) => error)
+      .finally(() => {
+        secondResolved = true;
+      });
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(secondResolved).toBe(false);
+
+    releaseDetach();
+    await firstTakeover;
+    await secondTakeover;
+    expect(secondResolved).toBe(true);
+  });
+
+  it("ungroups only tabs belonging to shared groups in TabGroupManager.orphan and evicts closed windows from TabRegistry", async () => {
+    const fake = createFakeChrome();
+    const ungroupedCalls: number[][] = [];
+    const origUngroup = fake.api.tabs.ungroup;
+    (fake.api.tabs as { ungroup: typeof fake.api.tabs.ungroup }).ungroup =
+      async (tabIds) => {
+        ungroupedCalls.push(Array.isArray(tabIds) ? [...tabIds] : [tabIds]);
+        return await origUngroup(tabIds);
+      };
+
+    const listeners = new ChromeListeners();
+    listeners.setEnabled(true);
+    const registry = new TabRegistry(fake.api, listeners);
+    const groups = new TabGroupManager(fake.api, registry, listeners);
+    await Promise.all([registry.ready, groups.ready]);
+
+    const makeSession = () => ({
+      closed: false,
+      tabClaimed: () => {},
+      tabReleased: () => {},
+      tabClosed: () => {},
+      debuggerDetached: () => {},
+      cdpEvent: () => {},
+      userRequestedStop: () => {},
+    });
+
+    const sessionA = makeSession();
+    const sessionB = makeSession();
+    groups.register(sessionA, { color: "purple", title: "Linger" });
+    groups.register(sessionB, { color: "purple", title: "Linger" });
+
+    // Window 1: Session A (tab 1) and Session B (tab 3) share a group.
+    // Window 2: Session A (tab 2) exclusively owns its own group.
+    const tab1: ChromeTab = { id: 1, windowId: 1, url: "https://a.example" };
+    const tab2: ChromeTab = { id: 2, windowId: 2, url: "https://b.example" };
+    const tab3: ChromeTab = { id: 3, windowId: 1, url: "https://c.example" };
+    fake.tabs.set(1, tab1);
+    fake.tabs.set(2, tab2);
+    fake.tabs.set(3, tab3);
+
+    registry.claim(tab1, sessionA, { announce: false });
+    registry.claim(tab2, sessionA, { announce: false });
+    registry.claim(tab3, sessionB, { announce: false });
+
+    await vi.waitFor(() => {
+      expect(fake.tabs.get(1)?.groupId).toBeDefined();
+      expect(fake.tabs.get(2)?.groupId).toBeDefined();
+      expect(fake.tabs.get(3)?.groupId).toBeDefined();
+    });
+    const win1GroupId = fake.tabs.get(1)!.groupId!;
+    const win2GroupId = fake.tabs.get(2)!.groupId!;
+    expect(fake.tabs.get(3)!.groupId).toBe(win1GroupId);
+    expect(win2GroupId).not.toBe(win1GroupId);
+
+    // Stopping Session A must ONLY ungroup tab 1 (in shared Window 1 group),
+    // leaving tab 2 intact inside Window 2's dimmed grey orphan group.
+    await registry.releaseAll(sessionA);
+    await groups.orphan(sessionA, [1, 2]);
+
+    expect(ungroupedCalls).toEqual([[1]]);
+    expect(fake.tabs.get(1)?.groupId).toBe(-1);
+    expect(fake.tabs.get(2)?.groupId).toBe(win2GroupId);
+    expect(fake.groups.get(win2GroupId)?.color).toBe("grey");
+    expect(fake.groups.get(win1GroupId)?.color).toBe("purple");
+
+    // TabRegistry evicts closed windows on windows.onRemoved so re-activating
+    // that windowId queries chrome.windows.get again rather than hitting stale cache.
+    const getsBeforeRemove = fake.getWindowsGetCalls();
+    fake.onActivated.emit({ tabId: 3, windowId: 2 });
+    await Promise.resolve();
+    expect(fake.getWindowsGetCalls()).toBe(getsBeforeRemove);
+
+    fake.onWindowRemoved.emit(2);
+    fake.onActivated.emit({ tabId: 3, windowId: 2 });
+    await vi.waitFor(() => {
+      expect(fake.getWindowsGetCalls()).toBeGreaterThan(getsBeforeRemove);
+    });
+
+    // Also verify #refreshAllWindowVisibility prunes windows absent from windows.getAll().
+    const getsBeforeFocus = fake.getWindowsGetCalls();
+    fake.onFocusChanged.emit(1);
+    await vi.waitFor(() => {
+      fake.onActivated.emit({ tabId: 3, windowId: 2 });
+      expect(fake.getWindowsGetCalls()).toBeGreaterThan(getsBeforeFocus);
+    });
+
+    await registry.releaseAll(sessionB);
   });
 });

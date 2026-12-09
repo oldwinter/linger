@@ -12,7 +12,9 @@ import { useT } from "@/i18n/use-translation";
 import { roomActionsMessages as m } from "./room-actions.messages";
 import { requireRoomRouteParam } from "./room-route-params";
 import { roomRunStatusesQueryOptions } from "./room-queries";
+import { RuntimeFailureDiagnosticsDetails } from "./runtime-status/failure-diagnostics-card";
 import { RuntimeActivityPath } from "./runtime-status/runtime-activity-path-view";
+import { runtimeStatusMessages } from "./runtime-status/runtime-status.messages";
 import { roomRuntimePresentationEventsQueryOptions } from "./runtime-status/runtime-presentation-events-query";
 import { chooseRoomWorkRun } from "./room-work";
 
@@ -143,11 +145,40 @@ export function RoomWorkPage() {
               <p className="text-sm text-muted-foreground" role="status">
                 {t(m.roomWorkLoadingWork)}
               </p>
+            ) : (events.data?.items ?? []).length === 0 &&
+              run.status === "aborted" ? (
+              <div className="rounded-xl border border-border bg-app-surface-soft/50 p-4">
+                <p className="mb-2 text-xs text-app-muted">
+                  {t(runtimeStatusMessages.failureNoEventsDetail)}
+                </p>
+                <RuntimeFailureDiagnosticsDetails
+                  agentDisplayName={run.agent.display_name}
+                  attemptCount={run.attempt_count}
+                  failedAt={run.finished_at ?? run.updated_at}
+                  failure={run.failure}
+                  roomId={run.room_id}
+                  runId={run.run_id}
+                  stopReason={run.stop_reason}
+                  visibilityKind={run.visibility_kind}
+                  visibilityTitle={run.visibility_title}
+                />
+              </div>
             ) : (
               <div className="min-h-0 flex-1 overflow-y-auto">
                 <RuntimeActivityPath
                   lifecycle={working ? "active" : "ended"}
                   records={events.data?.items ?? []}
+                  runMetadata={{
+                    agentDisplayName: run.agent.display_name,
+                    attemptCount: run.attempt_count,
+                    failedAt: run.finished_at ?? run.updated_at,
+                    failure: run.failure,
+                    roomId: run.room_id,
+                    runId: run.run_id,
+                    stopReason: run.stop_reason,
+                    visibilityKind: run.visibility_kind,
+                    visibilityTitle: run.visibility_title,
+                  }}
                 />
               </div>
             )}

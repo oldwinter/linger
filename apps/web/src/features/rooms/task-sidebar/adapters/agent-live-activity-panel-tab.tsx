@@ -8,7 +8,9 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
 import { roomMessagesInfiniteQueryOptions } from "../../room-queries";
+import { RuntimeFailureDiagnosticsDetails } from "../../runtime-status/failure-diagnostics-card";
 import { RuntimeActivityPath } from "../../runtime-status/runtime-activity-path-view";
+import { runtimeStatusMessages } from "../../runtime-status/runtime-status.messages";
 import { useRuntimePresentationEventRecords } from "../../runtime-status/use-runtime-presentation-event-records";
 import { PanelLoading } from "../panel-loading";
 import { sidePanelMessages } from "../side-panel.messages";
@@ -68,6 +70,27 @@ export function AgentLiveActivityPanelTab({
   });
   const hasEvents = events.items.length > 0;
   const pending = events.pending;
+  const runStatus = events.runStatus;
+  const runMetadata = runStatus
+    ? {
+        agentDisplayName: runStatus.agent.display_name || actorName,
+        attemptCount: runStatus.attempt_count,
+        failedAt: runStatus.finished_at ?? runStatus.updated_at,
+        failure: runStatus.failure,
+        roomId: runStatus.room_id,
+        runId: runStatus.run_id,
+        stopReason: runStatus.stop_reason,
+        visibilityKind: runStatus.visibility_kind,
+        visibilityTitle: runStatus.visibility_title,
+      }
+    : runId
+      ? {
+          agentDisplayName: actorName,
+          roomId,
+          runId,
+        }
+      : undefined;
+  const hasTerminalFallback = !hasEvents && runStatus?.status === "aborted";
 
   return (
     <TaskConversationProvider roomId={roomId} tenantId={tenantId}>
@@ -117,7 +140,30 @@ export function AgentLiveActivityPanelTab({
             key={`${activationKey}:${hidden}:${runId ?? runStatusId}`}
             messages={activityMessages}
             records={events.items}
+            runMetadata={runMetadata}
           />
+        ) : hasTerminalFallback && runStatus ? (
+          <div
+            className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto px-4 py-4"
+            data-testid="agent-activity-terminal-fallback"
+          >
+            <div className="rounded-xl border border-border bg-app-surface-soft/50 p-3.5">
+              <p className="mb-2 text-xs text-app-muted">
+                {t(runtimeStatusMessages.failureNoEventsDetail)}
+              </p>
+              <RuntimeFailureDiagnosticsDetails
+                agentDisplayName={runStatus.agent.display_name || actorName}
+                attemptCount={runStatus.attempt_count}
+                failedAt={runStatus.finished_at ?? runStatus.updated_at}
+                failure={runStatus.failure}
+                roomId={runStatus.room_id}
+                runId={runStatus.run_id}
+                stopReason={runStatus.stop_reason}
+                visibilityKind={runStatus.visibility_kind}
+                visibilityTitle={runStatus.visibility_title}
+              />
+            </div>
+          </div>
         ) : (
           <LiveActivityState
             detail={t(m.noActivityDetail)}

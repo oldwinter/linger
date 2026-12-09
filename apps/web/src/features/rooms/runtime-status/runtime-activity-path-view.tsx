@@ -13,9 +13,10 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
   TeamHubMessage,
   TeamHubRuntimePresentationEventRecord,
+  TeamHubRunVisibilityKind,
 } from "@/features/teamhub/teamhub-types";
-import type { Translate } from "@/i18n/language";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale, type Translate } from "@/i18n/language";
+import { useT, useTranslation } from "@/i18n/use-translation";
 
 import { MessageMarkdown } from "../chat/message-markdown";
 import {
@@ -28,9 +29,14 @@ import {
 import type { RuntimeActivityEntry } from "./runtime-presentation-events";
 import { RuntimeActivityEntries } from "./runtime-activity-entries";
 import {
+  formatFailureTimestamp,
+  formatRuntimeFailureDiagnostics,
   runtimeFailureDiagnostic,
   runtimeFailureMessage,
+  runtimeRunTriggerLabel,
 } from "./runtime-failure-message";
+import { CopyDiagnosticsButton } from "./failure-diagnostics-card";
+import type { RuntimeExecutionFailure } from "./runtime-presentation-events";
 import { runtimeStatusMessages as m } from "./runtime-status.messages";
 import { TaskActivityBlock } from "./task-activity-block";
 import {
@@ -41,16 +47,30 @@ import {
 
 const EMPTY_MESSAGES: readonly TeamHubMessage[] = [];
 
+export interface RuntimeActivityRunMetadata {
+  agentDisplayName?: string;
+  attemptCount?: number;
+  failedAt?: string;
+  failure?: RuntimeExecutionFailure;
+  roomId?: string;
+  runId?: string;
+  stopReason?: string;
+  visibilityKind?: TeamHubRunVisibilityKind;
+  visibilityTitle?: string;
+}
+
 export function RuntimeActivityPath({
   messages = EMPTY_MESSAGES,
   records,
   lifecycle = "active",
   embedded = false,
+  runMetadata,
 }: {
   messages?: readonly TeamHubMessage[];
   lifecycle?: RuntimeActivityLifecycle;
   embedded?: boolean;
   records: readonly TeamHubRuntimePresentationEventRecord[];
+  runMetadata?: RuntimeActivityRunMetadata;
 }) {
   const t = useT();
   const items = useMemo(
@@ -138,7 +158,11 @@ export function RuntimeActivityPath({
         </li>
       ) : null}
       {visibleItems.map((item) => (
-        <RuntimeActivityPathRow item={item} key={item.key} />
+        <RuntimeActivityPathRow
+          item={item}
+          key={item.key}
+          runMetadata={runMetadata}
+        />
       ))}
     </ol>
   );
@@ -321,8 +345,14 @@ function activityItemLabel(
   return item.kind;
 }
 
-function RuntimeActivityPathRow({ item }: { item: RuntimeActivityPathItem }) {
-  const t = useT();
+function RuntimeActivityPathRow({
+  item,
+  runMetadata,
+}: {
+  item: RuntimeActivityPathItem;
+  runMetadata?: RuntimeActivityRunMetadata;
+}) {
+  const { language, t } = useTranslation();
   if (item.kind === "thinking") {
     return (
       <li className="runtime-activity-step flex min-h-8 items-start gap-2 py-1.5">
@@ -392,8 +422,50 @@ function RuntimeActivityPathRow({ item }: { item: RuntimeActivityPathItem }) {
   if (item.kind === "reply") {
     return <ReplyRow text={item.text} />;
   }
-  const detail = item.failure?.detail?.trim();
-  const diagnostic = runtimeFailureDiagnostic(item.failure);
+  const effectiveFailure = item.failure ?? runMetadata?.failure;
+  const detail = effectiveFailure?.detail?.trim();
+  const diagnostic = runtimeFailureDiagnostic(effectiveFailure);
+  const isFailureOutcome = item.tone === "failed" || Boolean(effectiveFailure);
+  const locale = formatLocale(language);
+  const formattedFailedAt = formatFailureTimestamp(
+    runMetadata?.failedAt,
+    locale,
+  );
+  const formattedQuotaReset = formatFailureTimestamp(
+    effectiveFailure?.quota_resets_at,
+    locale,
+  );
+  const triggerLabel = runtimeRunTriggerLabel(
+    t,
+    runMetadata?.visibilityKind,
+    runMetadata?.visibilityTitle,
+  );
+  const trimmedProfile = effectiveFailure?.profile_id?.trim();
+  const reasonText = isFailureOutcome
+    ? runtimeFailureMessage(t, effectiveFailure)
+    : t(m.runCanceled);
+  const diagnosticsText = isFailureOutcome
+    ? formatRuntimeFailureDiagnostics({
+        agentDisplayName: runMetadata?.agentDisplayName,
+        attemptCount: runMetadata?.attemptCount,
+        failedAt: runMetadata?.failedAt,
+        failure: effectiveFailure,
+        reason: reasonText,
+        roomId: runMetadata?.roomId,
+        runId: runMetadata?.runId,
+        stopReason: runMetadata?.stopReason,
+        visibilityKind: runMetadata?.visibilityKind,
+        visibilityTitle: runMetadata?.visibilityTitle,
+      })
+    : "";
+  const hasMetadata = Boolean(
+    formattedFailedAt ||
+    (runMetadata?.attemptCount !== undefined && runMetadata.attemptCount > 1) ||
+    formattedQuotaReset ||
+    trimmedProfile ||
+    triggerLabel ||
+    runMetadata?.runId,
+  );
   return (
     <li className="runtime-activity-step py-1.5">
       {/* A failed Run reads as a quiet note with an amber dot, never error
@@ -411,11 +483,7 @@ function RuntimeActivityPathRow({ item }: { item: RuntimeActivityPathItem }) {
             className="size-1.5 shrink-0 -translate-y-px rounded-full bg-app-warning"
           />
         ) : null}
-        <span>
-          {item.tone === "failed" || item.failure
-            ? runtimeFailureMessage(t, item.failure)
-            : t(m.runCanceled)}
-        </span>
+        <span>{reasonText}</span>
       </p>
       {diagnostic ? (
         <p
@@ -427,11 +495,73 @@ function RuntimeActivityPathRow({ item }: { item: RuntimeActivityPathItem }) {
       ) : null}
       {detail ? (
         <p
-          className="mt-1.5 break-words rounded-sm border border-app-border bg-app-surface-soft px-2 py-1.5 font-mono text-[12px] leading-4 text-app-muted"
+          className="mt-1.5 break-words rounded-sm border border-app-border bg-app-surface-soft px-2 py-1.5 font-mono text-[12px] leading-4 text-app-muted select-text"
           data-runtime-failure-detail=""
         >
           {detail}
         </p>
+      ) : null}
+      {isFailureOutcome && hasMetadata ? (
+        <dl
+          className="mt-2 space-y-0.5 rounded-sm border border-app-border/70 bg-app-surface-soft/50 px-2 py-1.5 text-[11px] leading-4 text-app-muted"
+          data-runtime-failure-metadata=""
+        >
+          {triggerLabel ? (
+            <div className="flex items-baseline justify-between gap-2">
+              <dt className="shrink-0 text-app-subtle">
+                {t(m.failureTriggerLabel)}
+              </dt>
+              <dd className="min-w-0 truncate text-right">{triggerLabel}</dd>
+            </div>
+          ) : null}
+          {formattedFailedAt ? (
+            <div className="flex items-baseline justify-between gap-2">
+              <dt className="shrink-0 text-app-subtle">
+                {t(m.failureFailedAt)}
+              </dt>
+              <dd className="min-w-0 truncate text-right tabular-nums">
+                {formattedFailedAt}
+                {runMetadata?.attemptCount !== undefined &&
+                runMetadata.attemptCount > 1
+                  ? ` · ${t(m.failureAttempts, { count: runMetadata.attemptCount })}`
+                  : null}
+              </dd>
+            </div>
+          ) : runMetadata?.attemptCount !== undefined &&
+            runMetadata.attemptCount > 1 ? (
+            <div className="tabular-nums">
+              {t(m.failureAttempts, { count: runMetadata.attemptCount })}
+            </div>
+          ) : null}
+          {formattedQuotaReset ? (
+            <div className="text-(--app-status-warning-text)">
+              {t(m.failureQuotaResetsAt, { time: formattedQuotaReset })}
+            </div>
+          ) : null}
+          {trimmedProfile ? (
+            <div className="flex items-baseline justify-between gap-2">
+              <dt className="shrink-0 text-app-subtle">
+                {t(m.failureProfileId)}
+              </dt>
+              <dd className="min-w-0 truncate text-right font-mono select-text">
+                {trimmedProfile}
+              </dd>
+            </div>
+          ) : null}
+          {runMetadata?.runId ? (
+            <div className="flex items-baseline justify-between gap-2">
+              <dt className="shrink-0 text-app-subtle">{t(m.failureRunId)}</dt>
+              <dd className="min-w-0 truncate text-right font-mono text-[10px] text-app-subtle select-text">
+                {runMetadata.runId}
+              </dd>
+            </div>
+          ) : null}
+        </dl>
+      ) : null}
+      {isFailureOutcome && diagnosticsText ? (
+        <div className="mt-2">
+          <CopyDiagnosticsButton compact diagnosticsText={diagnosticsText} />
+        </div>
       ) : null}
     </li>
   );

@@ -12,10 +12,12 @@
         --canvas: #ffffff;
         --surface: #ffffff;
         --surface-soft: #f5f5f3;
+        --surface-elevated: #fafaf8;
         --ink: #202020;
         --body: #404040;
         --muted: #595954;
         --border: #d4d4d4;
+        --border-soft: #e6e5e0;
         --focus: #202020;
         --focus-ring: rgba(32, 32, 32, 0.14);
         --action: #202020;
@@ -23,6 +25,7 @@
         --action-ink: #ffffff;
         --ok: #2f9e44;
         --error: #b5320a;
+        --code-bg: #f1f0ec;
         color-scheme: light dark;
       }
       @media (prefers-color-scheme: dark) {
@@ -30,10 +33,12 @@
           --canvas: #161614;
           --surface: #1f1f1c;
           --surface-soft: #262622;
+          --surface-elevated: #23231f;
           --ink: #f2f1ed;
           --body: #d4d3cd;
           --muted: #a3a197;
           --border: #35352f;
+          --border-soft: #2c2c27;
           --focus: #f2f1ed;
           --focus-ring: rgba(242, 241, 237, 0.22);
           --action: #f2f1ed;
@@ -41,6 +46,7 @@
           --action-ink: #161614;
           --ok: #6ee787;
           --error: #ff855f;
+          --code-bg: #181815;
         }
       }
       * {
@@ -55,7 +61,7 @@
         height: 100%;
       }
       body {
-        padding: 16px;
+        padding: 14px 16px;
         background: var(--canvas);
         color: var(--body);
         font:
@@ -75,12 +81,95 @@
         height: 100%;
         gap: 10px;
       }
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex: none;
+      }
+      .mode-tabs {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px;
+        border-radius: 8px;
+        background: var(--surface-soft);
+        border: 1px solid var(--border-soft);
+        gap: 2px;
+      }
+      .mode-tab {
+        padding: 3px 10px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--muted);
+        font: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        transition:
+          background-color 120ms ease,
+          color 120ms ease;
+      }
+      .mode-tab:hover:not(:disabled) {
+        background: transparent;
+        color: var(--ink);
+      }
+      .mode-tab[aria-selected="true"] {
+        background: var(--surface);
+        color: var(--ink);
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+      }
+      .topbar-right {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+      .effort-control {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .effort-control select {
+        padding: 2px 6px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--ink);
+        font: inherit;
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .effort-control select:focus {
+        outline: none;
+        border-color: var(--focus);
+        box-shadow: 0 0 0 2px var(--focus-ring);
+      }
+      .model-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: var(--surface-soft);
+        border: 1px solid var(--border-soft);
+        color: var(--muted);
+        font-size: 11px;
+        max-width: 220px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
       .header {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
         min-height: 20px;
+        flex: none;
       }
       label {
         color: var(--muted);
@@ -131,6 +220,196 @@
         color: var(--error);
         font-weight: 500;
       }
+      .recent-strip {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        padding-bottom: 2px;
+        flex: none;
+      }
+      .recent-label {
+        font-size: 11px;
+        color: var(--muted);
+        white-space: nowrap;
+        flex: none;
+      }
+      .recent-chip {
+        padding: 3px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--surface-soft);
+        color: var(--ink);
+        font-size: 11px;
+        font-weight: 400;
+        max-width: 170px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        cursor: pointer;
+      }
+      .recent-chip:hover:not(:disabled) {
+        background: var(--surface-elevated);
+        border-color: var(--focus);
+      }
+      .preview-pane {
+        display: flex;
+        flex-direction: column;
+        flex: 1;
+        min-height: 0;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: var(--surface-elevated);
+        overflow: hidden;
+      }
+      .preview-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 7px 10px;
+        border-bottom: 1px solid var(--border-soft);
+        background: var(--surface-soft);
+        flex: none;
+      }
+      .preview-status {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+        color: var(--muted);
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .status-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: var(--ok);
+        flex: none;
+      }
+      .status-dot[data-running="true"] {
+        animation: pulse 1.2s ease-in-out infinite;
+      }
+      .status-dot[data-error="true"] {
+        background: var(--error);
+        animation: none;
+      }
+      @keyframes pulse {
+        0%,
+        100% {
+          opacity: 0.35;
+        }
+        50% {
+          opacity: 1;
+        }
+      }
+      .preview-messages {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .msg {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+      .msg-author {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--muted);
+      }
+      .msg-human .msg-body {
+        padding: 7px 10px;
+        border-radius: 8px;
+        background: var(--surface-soft);
+        color: var(--ink);
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .msg-agent .msg-body {
+        color: var(--ink);
+        line-height: 1.55;
+        word-break: break-word;
+      }
+      .msg-agent .msg-body p {
+        margin: 0 0 6px;
+      }
+      .msg-agent .msg-body p:last-child {
+        margin-bottom: 0;
+      }
+      .msg-agent .msg-body h1,
+      .msg-agent .msg-body h2,
+      .msg-agent .msg-body h3 {
+        margin: 8px 0 4px;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--ink);
+      }
+      .msg-agent .msg-body ul {
+        margin: 4px 0 6px 18px;
+        padding: 0;
+      }
+      .msg-agent .msg-body li {
+        margin: 2px 0;
+      }
+      .msg-agent .msg-body blockquote {
+        margin: 4px 0;
+        padding: 2px 0 2px 10px;
+        border-left: 2px solid var(--border);
+        color: var(--muted);
+      }
+      .msg-agent .msg-body pre {
+        margin: 6px 0;
+        padding: 8px 10px;
+        border-radius: 7px;
+        background: var(--code-bg);
+        border: 1px solid var(--border-soft);
+        overflow-x: auto;
+        font:
+          12px/1.45 ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          Consolas,
+          monospace;
+      }
+      .msg-agent .msg-body code {
+        padding: 1px 4px;
+        border-radius: 4px;
+        background: var(--code-bg);
+        font:
+          12px/1.4 ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          Consolas,
+          monospace;
+      }
+      .msg-agent .msg-body pre code {
+        padding: 0;
+        background: transparent;
+      }
+      .preview-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex: none;
+      }
+      .composer-wrap {
+        display: flex;
+        flex-direction: column;
+        flex: 1;
+        min-height: 0;
+      }
+      .composer-wrap.compact {
+        flex: 0 0 auto;
+      }
       textarea {
         flex: 1;
         min-height: 0;
@@ -142,6 +421,10 @@
         background: var(--surface);
         color: var(--ink);
         font: inherit;
+      }
+      .composer-wrap.compact textarea {
+        min-height: 56px;
+        max-height: 92px;
       }
       textarea::placeholder {
         color: var(--muted);
@@ -156,6 +439,7 @@
         justify-content: space-between;
         gap: 10px;
         min-height: 30px;
+        flex: none;
       }
       .footer-info {
         display: flex;
@@ -211,11 +495,19 @@
         white-space: nowrap;
         cursor: pointer;
       }
+      button.small {
+        padding: 4px 9px;
+        font-size: 12px;
+        border-radius: 6px;
+      }
       button.ghost {
         padding: 6px 8px;
         border: 1px solid transparent;
         background: transparent;
         color: var(--muted);
+      }
+      button.ghost.small {
+        padding: 4px 7px;
       }
       button.ghost:hover:not(:disabled) {
         background: var(--surface-soft);
@@ -226,6 +518,9 @@
         border: 1px solid var(--border);
         background: transparent;
         color: var(--ink);
+      }
+      button.secondary.small {
+        padding: 4px 9px;
       }
       button.secondary:hover:not(:disabled) {
         background: var(--surface-soft);
@@ -245,8 +540,44 @@
   </head>
   <body>
     <main>
+      <div class="topbar">
+        <div class="mode-tabs" role="tablist">
+          <button
+            class="mode-tab"
+            id="tab-ask"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-t="modeAsk"
+          ></button>
+          <button
+            class="mode-tab"
+            id="tab-dispatch"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-t="modeDispatch"
+          ></button>
+          <button
+            class="mode-tab"
+            id="tab-note"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            data-t="modeNote"
+          ></button>
+        </div>
+        <div class="topbar-right">
+          <div class="effort-control" id="effort-wrap" hidden>
+            <span data-t="effortLabel"></span>
+            <select id="effort-select" aria-label="Thinking effort"></select>
+          </div>
+          <span class="model-badge" id="model-badge" hidden></span>
+        </div>
+      </div>
+
       <div class="header">
-        <label for="note" data-t="label"></label>
+        <label for="note" id="mode-label" data-t="label"></label>
         <div class="header-meta">
           <span class="draft-pill" id="draft-pill" hidden>
             <span data-t="draftRestored"></span>
@@ -265,18 +596,65 @@
           ></span>
         </div>
       </div>
-      <textarea
-        id="note"
-        autofocus
-        spellcheck="true"
-        data-t-placeholder="placeholder"
-      ></textarea>
+
+      <div class="recent-strip" id="recent-strip" hidden>
+        <span class="recent-label" data-t="recentHeading"></span>
+        <div id="recent-list" style="display: flex; gap: 6px"></div>
+      </div>
+
+      <section class="preview-pane" id="preview-pane" hidden>
+        <div class="preview-toolbar">
+          <div class="preview-status">
+            <span class="status-dot" id="preview-dot"></span>
+            <span id="preview-status-text"></span>
+          </div>
+          <div class="preview-actions">
+            <button
+              class="ghost small"
+              id="btn-new-ask"
+              type="button"
+              data-t="newAsk"
+            ></button>
+            <button
+              class="secondary small"
+              id="btn-copy-reply"
+              type="button"
+              data-t="copyReply"
+              hidden
+            ></button>
+            <button
+              class="small"
+              id="btn-open-side-chat"
+              type="button"
+              data-t="openInSideChat"
+            ></button>
+          </div>
+        </div>
+        <div class="preview-messages" id="preview-messages"></div>
+      </section>
+
+      <div class="composer-wrap" id="composer-wrap">
+        <textarea
+          id="note"
+          autofocus
+          spellcheck="true"
+          data-t-placeholder="placeholder"
+        ></textarea>
+      </div>
+
       <div class="footer">
         <div class="footer-info">
           <p id="status" role="status" aria-live="polite"></p>
           <span class="hint" id="shortcut-hint" data-t="shortcutHint"></span>
         </div>
         <div class="actions">
+          <button
+            class="secondary"
+            id="open-dispatched"
+            type="button"
+            data-t="openInSideChat"
+            hidden
+          ></button>
           <button
             class="ghost"
             id="clear"
@@ -297,9 +675,15 @@
     <script>
       const DRAFT_KEY = "linger.quick-note.draft:v1";
       const MAXIMUM_NOTE_LENGTH = 20_000;
+      const MAXIMUM_PROMPT_LENGTH = 50_000;
       const COUNTER_SHOW_THRESHOLD = 16_000;
+      const COMPACT_HEIGHT = 296;
+      const PREVIEW_HEIGHT = 536;
+      const FALLBACK_EFFORTS = ["none", "minimal", "low", "medium", "high"];
+
       const mainEl = document.querySelector("main");
       const note = document.getElementById("note");
+      const modeLabel = document.getElementById("mode-label");
       const status = document.getElementById("status");
       const hint = document.getElementById("shortcut-hint");
       const save = document.getElementById("save");
@@ -308,16 +692,81 @@
       const draftPill = document.getElementById("draft-pill");
       const clearDraftBtn = document.getElementById("clear-draft");
       const charCount = document.getElementById("char-count");
+      const openDispatchedBtn = document.getElementById("open-dispatched");
+
+      const tabAsk = document.getElementById("tab-ask");
+      const tabDispatch = document.getElementById("tab-dispatch");
+      const tabNote = document.getElementById("tab-note");
+      const effortWrap = document.getElementById("effort-wrap");
+      const effortSelect = document.getElementById("effort-select");
+      const modelBadge = document.getElementById("model-badge");
+      const recentStrip = document.getElementById("recent-strip");
+      const recentList = document.getElementById("recent-list");
+      const previewPane = document.getElementById("preview-pane");
+      const previewDot = document.getElementById("preview-dot");
+      const previewStatusText = document.getElementById("preview-status-text");
+      const previewMessages = document.getElementById("preview-messages");
+      const btnNewAsk = document.getElementById("btn-new-ask");
+      const btnCopyReply = document.getElementById("btn-copy-reply");
+      const btnOpenSideChat = document.getElementById("btn-open-side-chat");
+      const composerWrap = document.getElementById("composer-wrap");
+
+      let mode = "note";
       let busy = false;
       let savedRecently = false;
       let hoverPaused = false;
+      let panelContext = null;
+      let askSnapshot = null;
+      let dispatchedRoomId = null;
 
       const isMac = () =>
         window.lingerQuickNote?.platform === "darwin" ||
         /Mac/i.test(navigator.platform || navigator.userAgent);
 
+      const effortDisplayLabel = (token) => {
+        switch (token) {
+          case "default":
+            return t("effortDefault");
+          case "none":
+            return t("effortNone");
+          case "minimal":
+            return t("effortMinimal");
+          case "low":
+            return t("effortLow");
+          case "medium":
+            return t("effortMedium");
+          case "high":
+            return t("effortHigh");
+          case "xhigh":
+            return t("effortXhigh");
+          case "max":
+            return t("effortMax");
+          default:
+            return token;
+        }
+      };
+
+      const maxInputLength = () =>
+        mode === "note" ? MAXIMUM_NOTE_LENGTH : MAXIMUM_PROMPT_LENGTH;
+
       const updateShortcutHint = () => {
-        hint.textContent = t(isMac() ? "shortcutHintMac" : "shortcutHintOther");
+        if (mode === "note") {
+          hint.textContent = t(
+            isMac() ? "shortcutHintMac" : "shortcutHintOther",
+          );
+          return;
+        }
+        if (mode === "ask") {
+          if (askSnapshot) {
+            hint.textContent = t(
+              isMac() ? "askPreviewHintMac" : "askPreviewHintOther",
+            );
+          } else {
+            hint.textContent = t(isMac() ? "askHintMac" : "askHintOther");
+          }
+          return;
+        }
+        hint.textContent = t(isMac() ? "dispatchHintMac" : "dispatchHintOther");
       };
 
       const readDraft = () => {
@@ -337,19 +786,25 @@
         }
       };
 
+      const show = (text, tone) => {
+        status.textContent = text;
+        status.dataset.tone = tone;
+      };
+
       const updateCounter = () => {
         const len = note.value.length;
-        const tooLong = len > MAXIMUM_NOTE_LENGTH;
+        const limit = maxInputLength();
+        const tooLong = len > limit;
         save.disabled = busy || tooLong;
-        clearBtn.hidden = len === 0;
-        if (len < COUNTER_SHOW_THRESHOLD) {
+        clearBtn.hidden = mode !== "note" || len === 0;
+        if (mode !== "note" || len < COUNTER_SHOW_THRESHOLD) {
           charCount.hidden = true;
           charCount.textContent = "";
           delete charCount.dataset.tone;
           return;
         }
         charCount.hidden = false;
-        charCount.textContent = `${len.toLocaleString()} / ${MAXIMUM_NOTE_LENGTH.toLocaleString()}`;
+        charCount.textContent = `${len.toLocaleString()} / ${limit.toLocaleString()}`;
         if (tooLong) {
           charCount.dataset.tone = "error";
         } else {
@@ -357,16 +812,331 @@
         }
       };
 
-      const show = (text, tone) => {
-        status.textContent = text;
-        status.dataset.tone = tone;
-      };
-
       const setBusy = (value) => {
         busy = value;
-        save.disabled = value || note.value.length > MAXIMUM_NOTE_LENGTH;
+        save.disabled = value || note.value.length > maxInputLength();
         cancel.disabled = value;
         clearBtn.disabled = value;
+        btnOpenSideChat.disabled = value;
+        btnNewAsk.disabled = value;
+      };
+
+      const renderEffortOptions = () => {
+        const allowed =
+          panelContext &&
+          Array.isArray(panelContext.allowedReasoningEfforts) &&
+          panelContext.allowedReasoningEfforts.length > 0
+            ? panelContext.allowedReasoningEfforts
+            : FALLBACK_EFFORTS;
+        const selected = panelContext?.askReasoningEffort || "low";
+        const values = ["default"];
+        for (const item of allowed) {
+          if (!values.includes(item)) values.push(item);
+        }
+        if (selected && !values.includes(selected)) {
+          values.push(selected);
+        }
+        effortSelect.textContent = "";
+        for (const value of values) {
+          const opt = document.createElement("option");
+          opt.value = value;
+          opt.textContent = effortDisplayLabel(value);
+          effortSelect.appendChild(opt);
+        }
+        effortSelect.value = selected;
+      };
+
+      const renderRecentQuickAsks = () => {
+        const items = panelContext?.recentQuickAsks ?? [];
+        const shouldShow = mode === "ask" && !askSnapshot && items.length > 0;
+        recentStrip.hidden = !shouldShow;
+        recentList.textContent = "";
+        if (!shouldShow) return;
+        for (const item of items) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "recent-chip";
+          btn.textContent = item.title;
+          btn.title = item.preview || item.title;
+          btn.addEventListener("click", () => {
+            void openRecentQuickAsk(item.id);
+          });
+          recentList.appendChild(btn);
+        }
+      };
+
+      const appendInlineMarkdown = (parent, text) => {
+        const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/gu;
+        let lastIndex = 0;
+        for (const match of text.matchAll(pattern)) {
+          const idx = match.index ?? 0;
+          if (idx > lastIndex) {
+            parent.appendChild(
+              document.createTextNode(text.slice(lastIndex, idx)),
+            );
+          }
+          const token = match[0];
+          if (token.startsWith("`") && token.endsWith("`")) {
+            const code = document.createElement("code");
+            code.textContent = token.slice(1, -1);
+            parent.appendChild(code);
+          } else if (token.startsWith("**") && token.endsWith("**")) {
+            const strong = document.createElement("strong");
+            strong.textContent = token.slice(2, -2);
+            parent.appendChild(strong);
+          } else if (token.startsWith("*") && token.endsWith("*")) {
+            const em = document.createElement("em");
+            em.textContent = token.slice(1, -1);
+            parent.appendChild(em);
+          } else {
+            parent.appendChild(document.createTextNode(token));
+          }
+          lastIndex = idx + token.length;
+        }
+        if (lastIndex < text.length) {
+          parent.appendChild(document.createTextNode(text.slice(lastIndex)));
+        }
+      };
+
+      const renderMarkdownSafe = (container, markdown) => {
+        container.textContent = "";
+        const lines = String(markdown || "")
+          .replace(/\r\n/gu, "\n")
+          .split("\n");
+        let i = 0;
+        while (i < lines.length) {
+          const line = lines[i];
+          if (line.trim().startsWith("```")) {
+            const codeLines = [];
+            i += 1;
+            while (i < lines.length && !lines[i].trim().startsWith("```")) {
+              codeLines.push(lines[i]);
+              i += 1;
+            }
+            if (i < lines.length) i += 1;
+            const pre = document.createElement("pre");
+            const code = document.createElement("code");
+            code.textContent = codeLines.join("\n");
+            pre.appendChild(code);
+            container.appendChild(pre);
+            continue;
+          }
+          if (/^#{1,3}\s+/u.test(line)) {
+            const level = line.match(/^(#{1,3})/u)[1].length;
+            const heading = document.createElement(`h${level}`);
+            appendInlineMarkdown(heading, line.replace(/^#{1,3}\s+/u, ""));
+            container.appendChild(heading);
+            i += 1;
+            continue;
+          }
+          if (/^\s*[-*]\s+/u.test(line)) {
+            const ul = document.createElement("ul");
+            while (i < lines.length && /^\s*[-*]\s+/u.test(lines[i])) {
+              const li = document.createElement("li");
+              appendInlineMarkdown(li, lines[i].replace(/^\s*[-*]\s+/u, ""));
+              ul.appendChild(li);
+              i += 1;
+            }
+            container.appendChild(ul);
+            continue;
+          }
+          if (line.startsWith("> ")) {
+            const bq = document.createElement("blockquote");
+            const quoteLines = [];
+            while (i < lines.length && lines[i].startsWith("> ")) {
+              quoteLines.push(lines[i].slice(2));
+              i += 1;
+            }
+            appendInlineMarkdown(bq, quoteLines.join("\n"));
+            container.appendChild(bq);
+            continue;
+          }
+          if (line.trim() === "") {
+            i += 1;
+            continue;
+          }
+          const paraLines = [];
+          while (
+            i < lines.length &&
+            lines[i].trim() !== "" &&
+            !lines[i].trim().startsWith("```") &&
+            !/^#{1,3}\s+/u.test(lines[i]) &&
+            !/^\s*[-*]\s+/u.test(lines[i]) &&
+            !lines[i].startsWith("> ")
+          ) {
+            paraLines.push(lines[i]);
+            i += 1;
+          }
+          const p = document.createElement("p");
+          appendInlineMarkdown(p, paraLines.join("\n"));
+          container.appendChild(p);
+        }
+      };
+
+      const latestAgentReplyText = () => {
+        if (!askSnapshot) return "";
+        for (let i = askSnapshot.messages.length - 1; i >= 0; i -= 1) {
+          if (askSnapshot.messages[i].authorKind === "agent") {
+            return askSnapshot.messages[i].body;
+          }
+        }
+        return "";
+      };
+
+      const renderAskPreview = () => {
+        const showPreview = mode === "ask" && Boolean(askSnapshot);
+        previewPane.hidden = !showPreview;
+        composerWrap.classList.toggle("compact", showPreview);
+        if (!showPreview) {
+          window.lingerQuickNote?.resize?.(COMPACT_HEIGHT);
+          updateShortcutHint();
+          renderRecentQuickAsks();
+          return;
+        }
+        window.lingerQuickNote?.resize?.(PREVIEW_HEIGHT);
+        const snap = askSnapshot;
+        const isRunning =
+          snap.runStatus === "queued" ||
+          snap.runStatus === "thinking" ||
+          snap.runStatus === "working" ||
+          snap.runStatus === "waiting_background";
+        const isFailed = snap.runStatus === "failed";
+        previewDot.dataset.running = isRunning ? "true" : "false";
+        previewDot.dataset.error = isFailed ? "true" : "false";
+        if (isFailed) {
+          previewStatusText.textContent = snap.error || t("statusFailed");
+        } else if (snap.activityTitle) {
+          previewStatusText.textContent = snap.activityTitle;
+        } else if (snap.runStatus === "queued") {
+          previewStatusText.textContent = t("statusQueued");
+        } else if (snap.runStatus === "thinking") {
+          previewStatusText.textContent = t("statusThinking");
+        } else if (snap.runStatus === "working") {
+          previewStatusText.textContent = t("statusWorking");
+        } else if (snap.runStatus === "waiting_background") {
+          previewStatusText.textContent = t("statusWaitingBackground");
+        } else {
+          previewStatusText.textContent = snap.title;
+        }
+
+        const latestReply = latestAgentReplyText();
+        btnCopyReply.hidden = !latestReply;
+
+        previewMessages.textContent = "";
+        for (const msg of snap.messages) {
+          const item = document.createElement("div");
+          item.className =
+            msg.authorKind === "agent" ? "msg msg-agent" : "msg msg-human";
+          const author = document.createElement("div");
+          author.className = "msg-author";
+          author.textContent = msg.authorName;
+          const body = document.createElement("div");
+          body.className = "msg-body";
+          if (msg.authorKind === "agent") {
+            renderMarkdownSafe(body, msg.body);
+          } else {
+            body.textContent = msg.body;
+          }
+          item.appendChild(author);
+          item.appendChild(body);
+          previewMessages.appendChild(item);
+        }
+        previewMessages.scrollTop = previewMessages.scrollHeight;
+        updateShortcutHint();
+        renderRecentQuickAsks();
+      };
+
+      const applyModeUi = () => {
+        tabAsk.setAttribute("aria-selected", mode === "ask" ? "true" : "false");
+        tabDispatch.setAttribute(
+          "aria-selected",
+          mode === "dispatch" ? "true" : "false",
+        );
+        tabNote.setAttribute(
+          "aria-selected",
+          mode === "note" ? "true" : "false",
+        );
+
+        effortWrap.hidden = mode !== "ask";
+        if (mode === "dispatch") {
+          modelBadge.hidden = false;
+          modelBadge.textContent = panelContext?.model
+            ? t("primaryConfigBadge", { model: panelContext.model })
+            : t("primaryConfigDefault");
+        } else if (mode === "ask" && panelContext?.model) {
+          modelBadge.hidden = false;
+          modelBadge.textContent = panelContext.model;
+        } else {
+          modelBadge.hidden = true;
+        }
+
+        openDispatchedBtn.hidden = !(mode === "dispatch" && dispatchedRoomId);
+        if (mode === "note") {
+          document.title = t("pageTitle");
+          modeLabel.textContent = t("label");
+          note.placeholder = t("placeholder");
+          save.textContent = t("save");
+          cancel.textContent = t("cancel");
+        } else if (mode === "ask") {
+          document.title = t("panelTitleAsk");
+          modeLabel.textContent = t("askLabel");
+          note.placeholder = askSnapshot
+            ? t("askFollowUpPlaceholder")
+            : t("askPlaceholder");
+          save.textContent = t("askSubmit");
+          cancel.textContent = t("close");
+          draftPill.hidden = true;
+        } else {
+          document.title = t("panelTitleDispatch");
+          modeLabel.textContent = t("dispatchLabel");
+          note.placeholder = t("dispatchPlaceholder");
+          save.textContent = t("dispatchSubmit");
+          cancel.textContent = t("close");
+          draftPill.hidden = true;
+        }
+
+        renderEffortOptions();
+        renderAskPreview();
+        updateCounter();
+        updateShortcutHint();
+      };
+
+      const refreshContext = async () => {
+        if (!window.lingerQuickNote?.getContext) return;
+        try {
+          panelContext = await window.lingerQuickNote.getContext();
+          if (mode !== "note") {
+            applyModeUi();
+            if (panelContext.error && !askSnapshot) {
+              show(panelContext.error, "error");
+            }
+          }
+        } catch {
+          // Ignore transient context refresh errors; submit still reports cleanly.
+        }
+      };
+
+      const switchMode = (nextMode) => {
+        if (busy) return;
+        if (mode === "note" && nextMode !== "note") {
+          writeDraft(note.value);
+          note.value = "";
+        }
+        if (mode === "ask" && nextMode !== "ask") {
+          window.lingerQuickNote?.askStopPolling?.();
+        }
+        mode = nextMode;
+        dispatchedRoomId = null;
+        show("", "muted");
+        if (mode === "note") {
+          const restored = readDraft();
+          note.value = restored;
+          draftPill.hidden = !restored;
+        } else {
+          void refreshContext();
+        }
+        applyModeUi();
+        note.focus();
       };
 
       const clearNoteDraft = () => {
@@ -386,23 +1156,53 @@
       };
 
       const closeWindow = () => {
-        writeDraft(note.value);
+        if (mode === "note") {
+          writeDraft(note.value);
+        }
+        window.lingerQuickNote?.askStopPolling?.();
         window.lingerQuickNote.cancel();
       };
 
-      const submit = async () => {
-        if (busy) return;
-        const text = note.value.trim();
-        if (!text) {
-          show(t("empty"), "error");
+      const openRecentQuickAsk = async (sideChatId) => {
+        if (busy || !window.lingerQuickNote?.askOpenRecent) return;
+        setBusy(true);
+        show(t("asking"), "muted");
+        try {
+          const result = await window.lingerQuickNote.askOpenRecent(sideChatId);
+          if (result.ok) {
+            askSnapshot = result.snapshot;
+            show("", "muted");
+            applyModeUi();
+          } else {
+            show(result.message, "error");
+          }
+        } catch {
+          show(t("askFailed"), "error");
+        } finally {
+          setBusy(false);
           note.focus();
-          return;
         }
-        if (text.length > MAXIMUM_NOTE_LENGTH) {
-          show(t("tooLong"), "error");
-          note.focus();
-          return;
+      };
+
+      const promoteCurrentAsk = async () => {
+        if (busy || !askSnapshot || !window.lingerQuickNote?.askPromote) return;
+        setBusy(true);
+        show(t("openingInApp"), "muted");
+        try {
+          const result = await window.lingerQuickNote.askPromote(
+            askSnapshot.sideChatId,
+          );
+          if (!result.ok) {
+            show(result.message, "error");
+          }
+        } catch {
+          show(t("promoteFailed"), "error");
+        } finally {
+          setBusy(false);
         }
+      };
+
+      const submitNote = async (text) => {
         setBusy(true);
         savedRecently = false;
         hoverPaused = false;
@@ -427,78 +1227,273 @@
         }
       };
 
-      // Restore any unsaved draft left from an earlier close or Esc dismissal.
-      const restored = readDraft();
-      if (restored) {
-        note.value = restored;
-        draftPill.hidden = false;
-      }
-      updateShortcutHint();
-      updateCounter();
+      const submitAsk = async (text) => {
+        if (!window.lingerQuickNote?.askStart) return;
+        setBusy(true);
+        show(t("asking"), "muted");
+        try {
+          const result = askSnapshot
+            ? await window.lingerQuickNote.askFollowUp({
+                sideChatId: askSnapshot.sideChatId,
+                prompt: text,
+              })
+            : await window.lingerQuickNote.askStart({
+                prompt: text,
+                reasoningEffort: effortSelect.value || "low",
+              });
+          if (result.ok) {
+            note.value = "";
+            askSnapshot = result.snapshot;
+            show("", "muted");
+            applyModeUi();
+            return;
+          }
+          show(result.message, "error");
+        } catch {
+          show(t("askFailed"), "error");
+        } finally {
+          setBusy(false);
+          note.focus();
+        }
+      };
 
-      clearDraftBtn.addEventListener("click", clearNoteDraft);
-      clearBtn.addEventListener("click", clearNoteDraft);
+      const submitDispatch = async (text) => {
+        if (!window.lingerQuickNote?.dispatch) return;
+        setBusy(true);
+        savedRecently = false;
+        hoverPaused = false;
+        dispatchedRoomId = null;
+        show(t("dispatching"), "muted");
+        try {
+          const result = await window.lingerQuickNote.dispatch(text);
+          if (result.ok) {
+            note.value = "";
+            savedRecently = true;
+            dispatchedRoomId = result.sideChatId;
+            applyModeUi();
+            show(t("dispatched"), "ok");
+            return;
+          }
+          show(result.message, "error");
+        } catch {
+          show(t("dispatchFailed"), "error");
+        } finally {
+          setBusy(false);
+          note.focus();
+        }
+      };
 
-      if (mainEl) {
-        mainEl.addEventListener("mouseenter", () => {
-          if (savedRecently) setHoverPaused(true);
-        });
-        mainEl.addEventListener("mouseleave", () => {
-          if (hoverPaused) setHoverPaused(false);
-        });
-      }
-      status.addEventListener("mouseenter", () => {
-        if (savedRecently) setHoverPaused(true);
+      const submit = async (forceDispatch = false) => {
+        if (busy) return;
+        const text = note.value.trim();
+        if (!text) {
+          show(t("empty"), "error");
+          note.focus();
+          return;
+        }
+        if (text.length > maxInputLength()) {
+          show(t("tooLong"), "error");
+          note.focus();
+          return;
+        }
+        if (forceDispatch) {
+          mode = "dispatch";
+          applyModeUi();
+          await submitDispatch(text);
+          return;
+        }
+        if (mode === "note") {
+          await submitNote(text);
+        } else if (mode === "ask") {
+          await submitAsk(text);
+        } else {
+          await submitDispatch(text);
+        }
+      };
+
+      tabAsk.addEventListener("click", () => switchMode("ask"));
+      tabDispatch.addEventListener("click", () => switchMode("dispatch"));
+      tabNote.addEventListener("click", () => switchMode("note"));
+
+      effortSelect.addEventListener("change", async () => {
+        const nextEffort = effortSelect.value;
+        if (!nextEffort || !window.lingerQuickNote?.setAskEffort) return;
+        try {
+          const updated = await window.lingerQuickNote.setAskEffort(nextEffort);
+          if (panelContext) {
+            panelContext = {
+              ...panelContext,
+              askReasoningEffort: updated.askReasoningEffort,
+            };
+          }
+        } catch {
+          // Keep UI functional even if persistence fails.
+        }
       });
+
+      btnNewAsk.addEventListener("click", () => {
+        window.lingerQuickNote?.askStopPolling?.();
+        askSnapshot = null;
+        show("", "muted");
+        applyModeUi();
+        void refreshContext();
+        note.focus();
+      });
+
+      btnCopyReply.addEventListener("click", async () => {
+        const reply = latestAgentReplyText();
+        if (!reply) return;
+        try {
+          await navigator.clipboard?.writeText(reply);
+          show(t("copiedReply"), "ok");
+        } catch {
+          // Ignore clipboard write restrictions.
+        }
+      });
+
+      btnOpenSideChat.addEventListener("click", () => {
+        void promoteCurrentAsk();
+      });
+
+      openDispatchedBtn.addEventListener("click", () => {
+        if (!dispatchedRoomId) return;
+        window.lingerQuickNote?.openRoom?.(dispatchedRoomId);
+      });
+
+      save.addEventListener("click", () => {
+        void submit(false);
+      });
+      cancel.addEventListener("click", closeWindow);
+      clearBtn.addEventListener("click", clearNoteDraft);
+      clearDraftBtn.addEventListener("click", clearNoteDraft);
 
       note.addEventListener("input", () => {
         if (savedRecently) {
           savedRecently = false;
-          hoverPaused = false;
+          dispatchedRoomId = null;
+          openDispatchedBtn.hidden = true;
           window.lingerQuickNote?.cancelAutoClose?.();
+          show("", "muted");
         }
-        writeDraft(note.value);
-        if (!note.value) draftPill.hidden = true;
+        if (mode === "note") {
+          writeDraft(note.value);
+          if (!note.value) draftPill.hidden = true;
+        }
         updateCounter();
-        if (status.textContent) show("", "muted");
       });
 
-      window.addEventListener("beforeunload", () => {
-        writeDraft(note.value);
+      mainEl.addEventListener("mouseenter", () => setHoverPaused(true));
+      mainEl.addEventListener("mouseleave", () => setHoverPaused(false));
+
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          closeWindow();
+          return;
+        }
+        if (
+          event.key.toLowerCase() === "o" &&
+          (event.metaKey || event.ctrlKey) &&
+          mode === "ask" &&
+          askSnapshot
+        ) {
+          event.preventDefault();
+          void promoteCurrentAsk();
+          return;
+        }
+        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          if (mode === "ask" && !askSnapshot) {
+            void submit(true);
+          } else {
+            void submit(false);
+          }
+          return;
+        }
+        if (
+          event.key === "Enter" &&
+          !event.shiftKey &&
+          !event.isComposing &&
+          mode === "ask" &&
+          document.activeElement === note
+        ) {
+          event.preventDefault();
+          void submit(false);
+        }
+      });
+
+      window.lingerQuickNote?.onModeChanged?.((nextMode) => {
+        if (
+          nextMode !== "ask" &&
+          nextMode !== "dispatch" &&
+          nextMode !== "note"
+        )
+          return;
+        if (mode === "note" && nextMode !== "note") {
+          writeDraft(note.value);
+          note.value = "";
+        }
+        mode = nextMode;
+        dispatchedRoomId = null;
+        if (mode === "ask") {
+          askSnapshot = null;
+          window.lingerQuickNote?.askStopPolling?.();
+        }
+        if (mode === "note") {
+          const restored = readDraft();
+          note.value = restored;
+          draftPill.hidden = !restored;
+        } else {
+          void refreshContext();
+        }
+        show("", "muted");
+        applyModeUi();
+        note.focus();
+      });
+
+      window.lingerQuickNote?.onAskSnapshot?.((snapshot) => {
+        if (mode !== "ask") return;
+        if (askSnapshot && askSnapshot.sideChatId !== snapshot.sideChatId) {
+          return;
+        }
+        askSnapshot = snapshot;
+        renderAskPreview();
       });
 
       window.lingerQuickNote?.onLanguageChanged?.((payload) => {
-        if (!payload || !payload.messages) return;
-        MESSAGES.language = payload.language;
-        MESSAGES.messages = payload.messages;
-        document.documentElement.lang = payload.language;
-        for (const el of document.querySelectorAll("[data-t]"))
-          el.textContent = t(el.dataset.t);
-        for (const attribute of ["title", "aria-label", "placeholder", "alt"])
-          for (const el of document.querySelectorAll(`[data-t-${attribute}]`))
-            el.setAttribute(
-              attribute,
-              t(el.getAttribute(`data-t-${attribute}`)),
-            );
-        updateShortcutHint();
-        updateCounter();
+        if (payload && typeof payload === "object" && payload.messages) {
+          MESSAGES.language = payload.language || MESSAGES.language;
+          MESSAGES.messages = payload.messages;
+          document.documentElement.lang = MESSAGES.language;
+          for (const el of document.querySelectorAll("[data-t]")) {
+            el.textContent = t(el.dataset.t);
+          }
+          for (const attribute of [
+            "title",
+            "aria-label",
+            "placeholder",
+            "alt",
+          ]) {
+            for (const el of document.querySelectorAll(
+              `[data-t-${attribute}]`,
+            )) {
+              el.setAttribute(
+                attribute,
+                t(el.getAttribute(`data-t-${attribute}`)),
+              );
+            }
+          }
+        }
+        applyModeUi();
       });
 
-      save.addEventListener("click", () => void submit());
-      cancel.addEventListener("click", () => {
-        if (!busy) closeWindow();
-      });
-      document.addEventListener("keydown", (event) => {
-        if (event.isComposing || event.keyCode === 229) return;
-        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-          event.preventDefault();
-          void submit();
-        } else if (event.key === "Escape" && !busy) {
-          event.preventDefault();
-          closeWindow();
-        }
-      });
-      note.focus();
+      // Initialize in Note mode so direct/default opens preserve Quick Note draft behavior.
+      const restoredDraft = readDraft();
+      if (restoredDraft) {
+        note.value = restoredDraft;
+        draftPill.hidden = false;
+      }
+      applyModeUi();
     </script>
   </body>
 </html>

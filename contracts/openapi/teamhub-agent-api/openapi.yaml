@@ -1173,6 +1173,81 @@ paths:
           $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
         default:
           $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  /api/agent/v1/agents/avatars/query:
+    post:
+      tags: [Agent Business API]
+      operationId: listAgentAvatars
+      summary: List avatars and primary colors of all active Sponsor-owned Agents
+      description: >-
+        Returns all active Agents owned by the calling Agent's Sponsor (including Another Me and
+        all General Agents) along with their resolved avatar keys, primary colors, custom image
+        availability, and the curated mascot figure list.
+      security:
+        - agentBearer: []
+      x-deadline-ms: 5000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentListAgentAvatarsRequest"
+      responses:
+        "200":
+          description: Sponsor-owned Agent avatars and available built-in figures.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentListAgentAvatarsResponse"
+        "400":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+        "401":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+        "403":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+        "503":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+        default:
+          $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  /api/agent/v1/agents/avatar:
+    post:
+      tags: [Agent Business API]
+      operationId: updateAgentAvatar
+      summary: Replace the avatar or primary color of any active Sponsor-owned Agent
+      description: >-
+        Replaces the mascot figure, uploaded custom avatar image, or primary brand color of the
+        caller or any active Sponsor-owned Agent (Another Me or General). Updates apply immediately
+        without interrupting running tasks, emit a directory update to Web/Desktop/Mobile clients,
+        and preserve a deterministic mascot fallback when custom images cannot be rendered.
+      security:
+        - agentBearer: []
+      x-deadline-ms: 15000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentUpdateAgentAvatarRequest"
+      responses:
+        "200":
+          description: The Agent avatar was updated.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentUpdateAgentAvatarResponse"
+        "400":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+        "401":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+        "403":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+        "404":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+        "409":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+        "503":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+        default:
+          $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
   /api/agent/v1/room-members/add:
     post:
       tags: [Agent Business API]

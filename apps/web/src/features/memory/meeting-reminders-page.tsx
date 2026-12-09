@@ -114,10 +114,14 @@ export function MeetingRemindersPage() {
     }
   };
 
+  const backTo = listed
+    ? meetingPath(tenantId, entryId)
+    : `/t/${encodeURIComponent(tenantId)}/library?tab=meetings`;
+
   return (
     <LibrarySubpageShell
       backLabel={t(m.backToMeeting)}
-      backTo={meetingPath(tenantId, entryId)}
+      backTo={backTo}
       subtitle={t(m.remindersSubtitle)}
       title={t(m.remindersTitle)}
     >

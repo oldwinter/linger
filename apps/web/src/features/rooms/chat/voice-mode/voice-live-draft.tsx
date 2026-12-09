@@ -10,6 +10,10 @@ import { VoiceCapabilitiesContext } from "@/features/rooms/voice-control/voice-c
 import { VoiceLocalSpeechCtaButton } from "@/features/rooms/voice-control/voice-local-speech-cta";
 import { canOfferSwitchToLocalSpeech } from "@/features/rooms/voice-control/voice-speech-switch";
 import { ActorAvatar } from "../../members/actor-avatar";
+import {
+  resolveTargetBotForMessage,
+  useOwnBotBubblePresentation,
+} from "../bot-bubble-theme";
 import { useT } from "@/i18n/use-translation";
 import type { VoiceLiveLine } from "./live/voice-live-arbiter";
 import { voiceChatMessages as m } from "./voice-chat.messages";
@@ -172,15 +176,20 @@ export function VoiceLiveReplyRow({
 }
 
 export function VoiceLiveDraftRow({
+  directAgentPeer,
   draft,
   startsGroup = true,
   tenantId,
 }: {
+  directAgentPeer?: TeamHubActorRef;
   draft: VoiceLiveDraft;
   startsGroup?: boolean;
   tenantId?: string;
 }) {
   const t = useT();
+  const botBubble = useOwnBotBubblePresentation(
+    resolveTargetBotForMessage({ directAgentPeer }),
+  );
   const runtime = useOptionalTeamHubRuntime();
   const voiceSession = useOptionalVoiceModeSession();
   const policy = use(VoiceCapabilitiesContext)?.policy;
@@ -219,7 +228,12 @@ export function VoiceLiveDraftRow({
           // rows share the exact same max-width and line wrapping without jumping.
           <div className="room-message-body-line flex min-w-0 items-end">
             <div className="room-message-body-main min-w-0">
-              <div className="room-message-bubble voice-live-fade-in min-w-0">
+              <div
+                className="room-message-bubble voice-live-fade-in min-w-0"
+                data-bot-bubble={botBubble ? "true" : undefined}
+                data-bubble-tone={botBubble?.tone}
+                style={botBubble?.style}
+              >
                 <div className="message-row-body text-app-ink">
                   <div className="message-markdown min-w-0 max-w-full [overflow-wrap:anywhere]">
                     <p className="whitespace-pre-line">

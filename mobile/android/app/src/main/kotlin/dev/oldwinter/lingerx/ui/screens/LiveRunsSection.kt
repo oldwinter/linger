@@ -1,0 +1,456 @@
+package dev.oldwinter.lingerx.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.BlockedTerminalDto
+import dev.oldwinter.lingerx.core.DecisionKind
+import dev.oldwinter.lingerx.core.PendingDecisionDto
+import dev.oldwinter.lingerx.core.ResolvedAvatarDto
+import dev.oldwinter.lingerx.core.RoomRunStatusDto
+import dev.oldwinter.lingerx.core.SnoozePreset
+import dev.oldwinter.lingerx.core.TenantRunningTaskDto
+import dev.oldwinter.lingerx.core.decodeTyped
+import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
+import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
+import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownHairline
+import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
+import dev.oldwinter.lingerx.ui.components.decisionCardDisplayTitle
+import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
+import dev.oldwinter.lingerx.ui.theme.TownTheme
+
+/** Live tab "Runs" filter: agent runs and background tasks across rooms. */
+@Composable
+fun LiveRunsList(
+    runs: List<RoomRunStatusDto>,
+    tasks: List<TenantRunningTaskDto>,
+    roomNames: Map<String, String>,
+    actorAvatars: Map<String, ResolvedAvatarDto>,
+    onWatchRun: (roomId: String, runId: String) -> Unit,
+    onOpenRoom: (String) -> Unit,
+    onStopRun: (RoomRunStatusDto) -> Unit,
+    onStopTask: (TenantRunningTaskDto) -> Unit,
+) {
+    val colors = TownTheme.colors
+    if (runs.isEmpty() && tasks.isEmpty()) {
+        LazyColumn(modifier = Modifier.fillMaxSize()) {
+            item(key = "runs_empty") {
+                Box(
+                    modifier = Modifier
+                        .fillParentMaxSize()
+                        .padding(horizontal = 32.dp, vertical = 48.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(CircleShape)
+                                .background(colors.muted),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            TownIcon(
+                                resId = R.drawable.ic_town_live,
+                                contentDescription = null,
+                                size = 24.dp,
+                                tint = colors.inkMuted,
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.runwatch_live_runs_empty_title),
+                            style = TownTheme.typography.cardTitle,
+                            color = colors.ink,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = stringResource(R.string.runwatch_live_runs_empty_body),
+                            style = TownTheme.typography.meta,
+                            color = colors.inkMuted,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 8.dp),
+    ) {
+        if (runs.isNotEmpty()) {
+            item(key = "runs_header") { LiveEyebrow(stringResource(R.string.runwatch_live_runs_section)) }
+            itemsIndexed(items = runs, key = { _, run -> "run_${run.runId}" }) { idx, run ->
+                LiveRunRow(
+                    run = run,
+                    roomName = roomNames[run.roomId].orEmpty().ifBlank { run.roomId },
+                    avatar = actorAvatars[run.agent.id],
+                    onWatch = { onWatchRun(run.roomId, run.runId) },
+                    onStop = { onStopRun(run) },
+                )
+                if (idx < runs.lastIndex) TownHairline(startInset = 16.dp, endInset = 16.dp)
+            }
+        }
+        if (tasks.isNotEmpty()) {
+            item(key = "tasks_header") { LiveEyebrow(stringResource(R.string.runwatch_live_tasks_section)) }
+            itemsIndexed(items = tasks, key = { _, task -> "task_${task.taskId}" }) { idx, task ->
+                val targetRoom = task.originRoomId.ifBlank { task.assigneeRoomId }
+                LiveTaskRow(
+                    task = task,
+                    roomName = roomNames[task.originRoomId].orEmpty().ifBlank { task.originRoomId },
+                    avatar = actorAvatars[task.assigneeAgentId],
+                    onOpenRoom = targetRoom.takeIf { it.isNotBlank() }?.let { id -> { onOpenRoom(id) } },
+                    onStop = if (task.originRoomId.isNotBlank() && task.taskId.isNotBlank()) {
+                        { onStopTask(task) }
+                    } else {
+                        null
+                    },
+                )
+                if (idx < tasks.lastIndex) TownHairline(startInset = 16.dp, endInset = 16.dp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveEyebrow(text: String) {
+    Text(
+        text = text.uppercase(),
+        style = TownTheme.typography.eyebrow,
+        color = TownTheme.colors.inkMuted,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+    )
+}
+
+@Composable
+private fun LiveRunRow(
+    run: RoomRunStatusDto,
+    roomName: String,
+    avatar: ResolvedAvatarDto?,
+    onWatch: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val name = run.agent.displayName.ifBlank { stringResource(R.string.common_default_agent) }
+    val dot = when {
+        run.isActive -> colors.infoDot
+        run.status == "completed" -> colors.successDot
+        else -> colors.dangerDot
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clickable(role = Role.Button) {
+                haptics?.tick()
+                onWatch()
+            }
+            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        TownAgentAvatar(
+            resolved = avatar,
+            fallbackSeed = run.agent.id.ifBlank { name },
+            contentDescription = name,
+            size = 36.dp,
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = name,
+                style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = listOfNotNull(roomName.takeIf { it.isNotBlank() }, elapsedLabel(run.createdAt))
+                    .joinToString(" \u00B7 "),
+                style = TownTheme.typography.meta,
+                color = colors.inkMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        TownBadge(label = runStatusLabel(run.status), dotColor = dot)
+        if (run.isActive) {
+            LiveTextAction(label = stringResource(R.string.runwatch_live_stop), danger = true, onClick = onStop)
+        } else {
+            LiveTextAction(label = stringResource(R.string.runwatch_live_watch), onClick = onWatch)
+        }
+    }
+}
+
+@Composable
+private fun LiveTaskRow(
+    task: TenantRunningTaskDto,
+    roomName: String,
+    avatar: ResolvedAvatarDto?,
+    onOpenRoom: (() -> Unit)?,
+    onStop: (() -> Unit)?,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val agent = task.assigneeName.ifBlank { task.assigneeAgentId }.ifBlank { stringResource(R.string.common_default_agent) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = onOpenRoom != null, role = Role.Button) {
+                haptics?.tick()
+                onOpenRoom?.invoke()
+            }
+            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            TownAgentAvatar(
+                resolved = avatar,
+                fallbackSeed = task.assigneeAgentId.ifBlank { agent },
+                contentDescription = agent,
+                size = 36.dp,
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = task.title.ifBlank { task.taskId },
+                    style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.ink,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = listOfNotNull(agent, roomName.takeIf { it.isNotBlank() }, elapsedLabel(task.startedAt))
+                        .joinToString(" \u00B7 "),
+                    style = TownTheme.typography.meta,
+                    color = colors.inkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (task.isWaitingForApproval) {
+                TownBadge(label = stringResource(R.string.runwatch_live_task_waiting), dotColor = colors.warn)
+            } else {
+                TownBadge(label = stringResource(R.string.runwatch_live_task_running), dotColor = colors.successDot)
+            }
+            if (onStop != null) {
+                LiveTextAction(label = stringResource(R.string.runwatch_live_stop), danger = true, onClick = onStop)
+            }
+        }
+        if (task.latestSummary.isNotBlank()) {
+            Text(
+                text = task.latestSummary,
+                style = TownTheme.typography.meta,
+                color = colors.inkSecondary,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 46.dp, end = 8.dp),
+            )
+        }
+    }
+}
+
+/** Quiet text action with a 44dp touch target (Watch, Stop, Snooze, Unsnooze). */
+@Composable
+fun LiveTextAction(
+    label: String,
+    onClick: () -> Unit,
+    danger: Boolean = false,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    Box(
+        modifier = Modifier
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(role = Role.Button) {
+                haptics?.tick()
+                onClick()
+            }
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+            color = if (danger) colors.danger else colors.ink,
+            maxLines = 1,
+        )
+    }
+}
+
+/** Bottom sheet with the three cross-device snooze presets. */
+@Composable
+fun SnoozePresetSheet(
+    onDismiss: () -> Unit,
+    onPick: (SnoozePreset) -> Unit,
+) {
+    TownModalSheet(
+        onDismissRequest = onDismiss,
+        title = stringResource(R.string.runwatch_snooze_title),
+        subtitle = stringResource(R.string.runwatch_snooze_subtitle),
+        contentPadding = PaddingValues(vertical = 6.dp),
+    ) {
+        listOf(
+            SnoozePreset.ONE_HOUR to R.string.runwatch_snooze_1h,
+            SnoozePreset.LATER_TODAY to R.string.runwatch_snooze_later,
+            SnoozePreset.TOMORROW to R.string.runwatch_snooze_tomorrow,
+        ).forEach { (preset, label) ->
+            TownSheetActionRow(
+                iconRes = R.drawable.ic_town_pause,
+                label = stringResource(label),
+                onClick = { onPick(preset) },
+                showChevron = false,
+            )
+        }
+    }
+}
+
+/** Collapsed "Snoozed" section appended to the Live inbox list. */
+fun LazyListScope.snoozedSection(
+    decisions: List<PendingDecisionDto>,
+    terminals: List<BlockedTerminalDto>,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onUnsnoozeDecision: (PendingDecisionDto) -> Unit,
+    onUnsnoozeTerminal: (BlockedTerminalDto) -> Unit,
+) {
+    val total = decisions.size + terminals.size
+    if (total == 0) return
+    item(key = "snoozed_header") {
+        val colors = TownTheme.colors
+        val haptics = TownTheme.haptics
+        TownHairline(startInset = 16.dp, endInset = 16.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = TownTheme.spacing.touchTarget)
+                .clickable(role = Role.Button) {
+                    haptics?.tick()
+                    onToggle()
+                }
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            TownIcon(
+                resId = if (expanded) R.drawable.ic_town_chevron_down else R.drawable.ic_town_chevron_right,
+                contentDescription = null,
+                size = 13.dp,
+                tint = colors.inkMuted,
+            )
+            Text(
+                text = stringResource(R.string.runwatch_snoozed_section).uppercase(),
+                style = TownTheme.typography.eyebrow,
+                color = colors.inkMuted,
+                modifier = Modifier.weight(1f),
+            )
+            TownBadge(label = total.toString())
+        }
+    }
+    if (!expanded) return
+    decisions.forEach { item ->
+        item(key = "snoozed_dec_${item.card.decisionId}") {
+            val decoded = remember(item.card) { item.card.decodeTyped() }
+            val title = decoded.safeNonCliSummary(preferCommand = false) ?: decisionCardDisplayTitle(decoded)
+            val requester = decoded.safeRequesterDisplayName()
+            val roomLabel = if (decoded.kind == DecisionKind.CLI_ACTION_CONFIRMATION) {
+                sanitizeCliActionSingleLine(item.roomName, 80)
+            } else {
+                item.roomName
+            }
+            SnoozedRow(
+                title = title,
+                subtitle = listOf(requester, roomLabel).filter { it.isNotBlank() }
+                    .joinToString(" \u00B7 "),
+                snoozedUntil = item.snoozedUntil,
+                onUnsnooze = { onUnsnoozeDecision(item) },
+            )
+        }
+    }
+    terminals.forEach { term ->
+        item(key = "snoozed_term_${term.id}") {
+            SnoozedRow(
+                title = term.name?.takeIf { it.isNotBlank() } ?: term.address,
+                subtitle = listOfNotNull(term.computerName.takeIf { it.isNotBlank() }, term.cwd).joinToString(" \u00B7 "),
+                snoozedUntil = term.snoozedUntil,
+                onUnsnooze = { onUnsnoozeTerminal(term) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SnoozedRow(
+    title: String,
+    subtitle: String,
+    snoozedUntil: String?,
+    onUnsnooze: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 35.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                style = TownTheme.typography.rowTitle,
+                color = colors.inkSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val until = formatCompactTimestamp(snoozedUntil)
+            Text(
+                text = listOfNotNull(
+                    subtitle.takeIf { it.isNotBlank() },
+                    until.takeIf { it.isNotBlank() }?.let { stringResource(R.string.runwatch_snoozed_until, it) },
+                ).joinToString(" \u00B7 "),
+                style = TownTheme.typography.meta,
+                color = colors.inkMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        LiveTextAction(label = stringResource(R.string.runwatch_unsnooze), onClick = onUnsnooze)
+    }
+}

@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Live Voice real WebRTC states -->
+    <string name="voice_live_status_connecting">Connecting...</string>
+    <string name="voice_live_status_reconnecting">Reconnecting...</string>
+    <string name="voice_live_status_permission">Mic access needed</string>
+    <string name="voice_live_status_policy_blocked">Unavailable</string>
+    <string name="voice_live_status_error">Disconnected</string>
+    <string name="voice_live_status_you_speaking">You are speaking</string>
+    <string name="voice_live_captions_waiting">Start speaking and live captions will appear here.</string>
+    <string name="voice_live_captions_connecting">Connecting microphone and voice room...</string>
+    <string name="voice_live_captions_reconnecting">Reconnecting to voice room...</string>
+
+    <!-- Runtime microphone permission recovery -->
+    <string name="voice_live_perm_title">Microphone access needed</string>
+    <string name="voice_live_perm_body">Allow LingerX to use your microphone for live voice conversations.</string>
+    <string name="voice_live_perm_allow">Allow microphone</string>
+    <string name="voice_live_perm_denied_title">Microphone permission denied</string>
+    <string name="voice_live_perm_denied_body">Microphone access is turned off. Allow it in system settings or try again.</string>
+    <string name="voice_live_perm_open_settings">Open settings</string>
+
+    <!-- Voice Media Policy blocked states -->
+    <string name="voice_live_policy_title">Live voice unavailable</string>
+    <string name="voice_live_policy_unavailable">Voice media is not enabled on this host.</string>
+    <string name="voice_live_policy_live_disabled">Live voice is disabled in this workspace\'s Voice Media Policy.</string>
+    <string name="voice_live_policy_xai_missing">Live voice requires an xAI API key configured in Integrations.</string>
+    <string name="voice_live_policy_soniox_missing">Voice dictation requires a Soniox API key configured in Integrations.</string>
+    <string name="voice_live_policy_no_room_agent">Add an active agent to this room before starting live voice.</string>
+    <string name="voice_live_policy_blocked_generic">This workspace\'s voice policy blocked live voice.</string>
+
+    <!-- Voice connection errors -->
+    <string name="voice_live_err_title">Voice connection interrupted</string>
+    <string name="voice_live_err_not_connected">Connect to a host before starting live voice.</string>
+    <string name="voice_live_err_loopback">Host returned a localhost LiveKit URL unreachable from this device. Configure LIVEKIT_PUBLIC_URL on your host.</string>
+    <string name="voice_live_err_invalid_endpoint">Voice server returned an invalid LiveKit endpoint.</string>
+    <string name="voice_live_err_missing_credentials">Voice session is missing room endpoint or access token.</string>
+    <string name="voice_live_err_connect_failed">Could not connect to the voice room.</string>
+    <string name="voice_live_err_connection_lost">Voice connection was lost.</string>
+    <string name="voice_live_err_runtime_disconnected">Voice runtime disconnected from the room.</string>
+    <string name="voice_live_err_generic">Something went wrong with the voice session.</string>
+    <string name="voice_live_switch_to_chat">Back to chat</string>
+    <string name="voice_live_interrupted_suffix">(interrupted)</string>
+
+    <!-- Global in-app update banner -->
+    <string name="update_banner_available">LingerX v%1$s is available</string>
+    <string name="update_banner_downloading">Downloading v%1$s</string>
+    <string name="update_banner_downloading_pct">Downloading v%1$s - %2$d%%</string>
+    <string name="update_banner_verifying">Verifying v%1$s...</string>
+    <string name="update_banner_permission">Allow install to finish v%1$s</string>
+    <string name="update_banner_ready">LingerX v%1$s is ready to install</string>
+    <string name="update_banner_action_update">Update</string>
+    <string name="update_banner_action_install">Install</string>
+    <string name="update_banner_action_view">View</string>
+    <string name="update_banner_later">Later</string>
+    <string name="update_banner_dismiss_a11y">Dismiss update banner</string>
+</resources>

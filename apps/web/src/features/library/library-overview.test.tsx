@@ -76,22 +76,23 @@ describe("Library Home", () => {
     expect(screen.queryByRole("link", { name: "Documents" })).toBeNull();
   });
 
-  it("shows no sidebar on the Workspace home and keeps the tab in the URL", async () => {
+  it("shows the persistent Library sidebar on the Workspace home and keeps the tab in the URL", async () => {
     const runtime = createDocumentTestRuntime();
 
     const { router } = renderHome(runtime);
     expect(
       await screen.findByRole("tab", { name: "My pages" }),
     ).toHaveAttribute("aria-selected", "true");
+    const sidebar = screen.getByRole("complementary", {
+      name: "Library sidebar",
+    });
+    expect(sidebar).toBeVisible();
     expect(
-      screen.queryByRole("complementary", { name: "Library sidebar" }),
-    ).toBeNull();
+      screen.getByRole("separator", { name: "Resize Library sidebar" }),
+    ).toBeVisible();
     expect(
-      screen.queryByRole("separator", { name: "Resize Library sidebar" }),
-    ).toBeNull();
-    expect(
-      screen.queryByRole("region", { name: "Owned by Me tree" }),
-    ).toBeNull();
+      within(sidebar).getByRole("region", { name: "Owned by Me tree" }),
+    ).toBeVisible();
     expect(
       screen.queryByRole("button", { name: "Search documents" }),
     ).not.toBeInTheDocument();

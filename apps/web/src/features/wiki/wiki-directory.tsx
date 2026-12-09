@@ -8,6 +8,7 @@ import {
   Cancel01Icon,
   ChartRelationshipIcon,
   Search01Icon,
+  SidebarLeft01Icon,
   Tag01Icon,
   UserGroupIcon,
   UserIcon,
@@ -37,6 +38,11 @@ import {
 } from "@/features/library/workspace-sidebar-styles";
 import { useLibraryTreeState } from "@/features/library/use-library-tree-state";
 import { documentQueryOptions } from "@/features/rooms/room-queries";
+import {
+  scrollAndHighlightRevealedElement,
+  subscribeRevealCurrent,
+  useHasUnifiedSidebarToggle,
+} from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { HighlightedText } from "@/features/search/search-highlight";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
@@ -60,6 +66,7 @@ import {
   WikiHiddenPagesDisclosure,
   type HiddenWikiPageItem,
 } from "./wiki-hidden-pages";
+import { libraryMessages } from "@/features/library/library.messages";
 import { wikiMessages as m } from "./wiki.messages";
 
 const entries = [
@@ -92,10 +99,12 @@ function pageRowTitle(page: { title: string }) {
 
 export function WikiDirectory({
   tenantId,
+  onCollapse,
   onFileOpen,
   onNavigate,
 }: {
   tenantId: string;
+  onCollapse?: () => void;
   onFileOpen?: () => void;
   /** Survives sidebar unmount when hiding the open page navigates away. */
   onNavigate?: (to: string) => void;
@@ -217,6 +226,8 @@ export function WikiDirectory({
   // Slash opens the filter field without reaching for the pointer, unless the
   // keystroke belongs to a field, a dialog, or an IME composition.
   const filterRef = useRef<HTMLInputElement>(null);
+  const navRef = useRef<HTMLElement>(null);
+  const hasUnifiedToggle = useHasUnifiedSidebarToggle();
   useEffect(() => {
     function onShortcut(event: KeyboardEvent) {
       if (event.key !== "/" || !isShortcutKeyEvent(event)) return;
@@ -229,6 +240,20 @@ export function WikiDirectory({
     window.addEventListener("keydown", onShortcut);
     return () => window.removeEventListener("keydown", onShortcut);
   }, []);
+  const [revealSeq, setRevealSeq] = useState(0);
+  useEffect(() => {
+    return subscribeRevealCurrent("wiki", (event) => {
+      setFilter({ collection, text: "" });
+      setRevealSeq(event.seq);
+    });
+  }, [collection]);
+  useEffect(() => {
+    if (revealSeq === 0) return;
+    const target =
+      navRef.current?.querySelector<HTMLElement>('[aria-current="page"]') ??
+      null;
+    scrollAndHighlightRevealedElement(target);
+  }, [revealSeq]);
   const visiblePages = filterWikiEntries(pages, filterText, pageRowTitle);
   const visibleNewPages = filterWikiEntries(
     newPages,
@@ -262,6 +287,18 @@ export function WikiDirectory({
             {t(collection ? wikiCollections[collection].label : m.title)}
           </h2>
         </div>
+        {onCollapse && !hasUnifiedToggle ? (
+          <button
+            aria-label={t(libraryMessages.hideWikiSidebar)}
+            className="hidden size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus sm:inline-flex"
+            data-voice-close
+            onClick={onCollapse}
+            title={t(libraryMessages.hideWikiSidebar)}
+            type="button"
+          >
+            <Icon icon={SidebarLeft01Icon} size={15} />
+          </button>
+        ) : null}
       </header>
       <nav
         key={collection ?? "root"}
@@ -269,6 +306,7 @@ export function WikiDirectory({
           collection ? wikiCollections[collection].files : m.directory,
         )}
         className={`space-y-0.5 pt-2 ${animateNavigation ? (collection ? "wiki-directory-forward" : "wiki-directory-back") : ""}`}
+        ref={navRef}
       >
         {!collection ? (
           <>

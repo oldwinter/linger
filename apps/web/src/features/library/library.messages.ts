@@ -111,9 +111,15 @@ export const libraryMessages = defineMessages("library", {
       "{count} files could not be uploaded ({names} and {more} more). {message}",
   },
 
-  // The sidebar beside an open Document.
+  // The sidebar beside Library, Wiki, and open Documents.
   librarySidebar: "Library sidebar",
   wikiSidebar: "Wiki sidebar",
+  librarySidebarViews: "Library sections",
+  librarySidebarFiles: "Files",
+  hideLibrarySidebar: "Hide Library sidebar",
+  showLibrarySidebar: "Show Library sidebar",
+  hideWikiSidebar: "Hide Wiki sidebar",
+  showWikiSidebar: "Show Wiki sidebar",
   resizeLibrarySidebar: "Resize Library sidebar",
   resizeWikiSidebar: "Resize Wiki sidebar",
   backToLibrary: "Back to Library",

@@ -1,5 +1,5 @@
 import { ArrowLeft01Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons";
-import { useEffect, useId, useMemo, useState } from "react";
+import { Suspense, lazy, useEffect, useId, useMemo, useState } from "react";
 import { useParams } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
@@ -23,6 +23,10 @@ import {
 import { SlowFlashbackBanner } from "./slow-flashback-banner";
 import { TicketStubCard } from "./ticket-stub-card";
 import { UndercurrentCard } from "./undercurrent-card";
+
+const LazySundayZineSection = lazy(async () => ({
+  default: (await import("./sunday-zine-section")).SundayZineSection,
+}));
 
 const SELECTABLE_MONTH_COUNT = 36;
 
@@ -440,6 +444,20 @@ export function LifeAlchemyPage() {
             ) : null}
           </>
         ) : null}
+
+        <Suspense
+          fallback={
+            <p className="life-alchemy-meta-note py-4" role="status">
+              {t(m.sundayZineLoading)}
+            </p>
+          }
+        >
+          <LazySundayZineSection
+            referenceDay={data?.reference_day}
+            tenantId={tenantId}
+            tickets={Array.isArray(data?.tickets) ? data.tickets : []}
+          />
+        </Suspense>
       </div>
     </LibrarySubpageShell>
   );

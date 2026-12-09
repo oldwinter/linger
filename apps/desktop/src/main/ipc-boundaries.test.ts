@@ -111,4 +111,15 @@ describe("desktop main-process IPC and Electron import boundaries", () => {
     expect(match).not.toBeNull();
     expect(match![1]).not.toContain("serverUrl");
   });
+
+  it("registers update guard report and rollback IPC strictly through vetted origin-checked handlers and rejects rollback arguments", () => {
+    const content = readFileSync(path.join(mainDir, "desktop-ipc.ts"), "utf8");
+    expect(content).toContain("handle(IPC.updateGetGuardReport,");
+    expect(content).toContain("handle(IPC.updateRollbackToVersion,");
+    const rollbackBlock =
+      /handle\(IPC\.updateRollbackToVersion,[\s\S]*?Rollback arguments are not allowed/.exec(
+        content,
+      );
+    expect(rollbackBlock).not.toBeNull();
+  });
 });

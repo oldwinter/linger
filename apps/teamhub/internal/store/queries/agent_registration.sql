@@ -409,6 +409,11 @@ UPDATE agent_registrations
 SET avatar_image=NULL,avatar_updated_at=NULL
 WHERE actor_id=sqlc.arg(actor_id)::text AND tenant_id=sqlc.arg(tenant_id)::text;
 
+-- name: ResetAgentRegistrationAvatar :exec
+UPDATE agent_registrations
+SET avatar_key=NULL,avatar_image=NULL,avatar_updated_at=NULL
+WHERE actor_id=sqlc.arg(actor_id)::text AND tenant_id=sqlc.arg(tenant_id)::text;
+
 -- Agent directories carry only each image's version; the bytes are fetched by
 -- URL, once per version.
 -- name: ListAgentAvatarImageVersions :many

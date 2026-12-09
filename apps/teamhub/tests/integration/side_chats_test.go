@@ -235,6 +235,26 @@ func TestDirectRoomSideChatLifecycleAndConcurrency(t *testing.T) {
 		t.Fatalf("expected only sc2 when include_archived=false, got %+v", listResp.Items)
 	}
 
+	// Verify tenant-wide Side Chat index returns active Side Chats by default
+	// and includes archived items when include_archived=true.
+	status, _, body = env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/side-chats", nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("list tenant active Side Chats status=%d body=%s", status, body)
+	}
+	decode(t, body, &listResp)
+	if len(listResp.Items) != 1 || listResp.Items[0].ID != sc2.ID {
+		t.Fatalf("expected only active sc2 from tenant Side Chats index, got %+v", listResp.Items)
+	}
+
+	status, _, body = env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/side-chats?include_archived=true", nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("list tenant all Side Chats status=%d body=%s", status, body)
+	}
+	decode(t, body, &listResp)
+	if len(listResp.Items) != 2 {
+		t.Fatalf("expected 2 Side Chats from tenant index with include_archived=true, got %d", len(listResp.Items))
+	}
+
 	status, _, body = env.request(alice, http.MethodGet, "/v0/rooms/"+directRoomID+"/side-chats?include_archived=true", nil, "")
 	if status != http.StatusOK {
 		t.Fatalf("list all Side Chats status=%d body=%s", status, body)

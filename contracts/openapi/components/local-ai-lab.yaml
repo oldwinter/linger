@@ -455,6 +455,397 @@ components:
         enabled:
           type: boolean
 
+    PrivacyClassifierEngine:
+      type: string
+      enum: [l1_only, hot_llm, dedicated_ner, cascade]
+
+    PrivacyClassifierStatus:
+      type: object
+      additionalProperties: true
+      required: [active_engine, hot_llm_available, ner_available]
+      properties:
+        active_engine:
+          $ref: "#/components/schemas/PrivacyClassifierEngine"
+        hot_llm_available:
+          type: boolean
+        hot_llm_model:
+          type: string
+        ner_available:
+          type: boolean
+        ner_model:
+          type: string
+        ner_backend:
+          type: string
+        ner_rss_mb:
+          type: number
+        ner_endpoint:
+          type: string
+        ner_detail:
+          type: string
+
+    PrivacyClassifierCompareSpan:
+      type: object
+      additionalProperties: true
+      required:
+        [
+          start_utf16,
+          end_utf16,
+          category,
+          label,
+          placeholder,
+          risk,
+          confidence,
+          source,
+        ]
+      properties:
+        start_utf16:
+          type: integer
+          minimum: 0
+        end_utf16:
+          type: integer
+          minimum: 0
+        category:
+          type: string
+        label:
+          type: string
+        placeholder:
+          type: string
+        risk:
+          type: string
+        confidence:
+          type: number
+        source:
+          type: string
+
+    PrivacyClassifierCompareTrack:
+      type: object
+      additionalProperties: true
+      required:
+        [
+          engine,
+          available,
+          degraded,
+          latency_ms,
+          finding_count,
+          entity_counts,
+          spans,
+          masked_text,
+        ]
+      properties:
+        engine:
+          $ref: "#/components/schemas/PrivacyClassifierEngine"
+        available:
+          type: boolean
+        degraded:
+          type: boolean
+        model_id:
+          type: string
+        detail:
+          type: string
+        latency_ms:
+          type: number
+        finding_count:
+          type: integer
+        entity_counts:
+          type: object
+          additionalProperties:
+            type: integer
+        spans:
+          type: array
+          items:
+            $ref: "#/components/schemas/PrivacyClassifierCompareSpan"
+        masked_text:
+          type: string
+
+    PrivacyClassifierCompareDiff:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          agreed_count,
+          only_hot_llm_count,
+          only_dedicated_ner_count,
+          l1_baseline_count,
+        ]
+      properties:
+        agreed_count:
+          type: integer
+        only_hot_llm_count:
+          type: integer
+        only_dedicated_ner_count:
+          type: integer
+        l1_baseline_count:
+          type: integer
+
+    PrivacyClassifierCompareRequest:
+      type: object
+      additionalProperties: false
+      required: [text]
+      properties:
+        text:
+          type: string
+          minLength: 1
+          maxLength: 16384
+
+    PrivacyClassifierCompareResponse:
+      type: object
+      additionalProperties: true
+      required: [input_chars, tracks, diff, classifier_status]
+      properties:
+        input_chars:
+          type: integer
+        tracks:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/PrivacyClassifierCompareTrack"
+        diff:
+          $ref: "#/components/schemas/PrivacyClassifierCompareDiff"
+        classifier_status:
+          $ref: "#/components/schemas/PrivacyClassifierStatus"
+
+    PrivacyHybridEscalationPolicy:
+      type: object
+      additionalProperties: false
+      required: [enabled, auto_escalate_complex, silent_level1]
+      properties:
+        enabled:
+          type: boolean
+        cloud_partner_runtime:
+          type: string
+          maxLength: 64
+        cloud_partner_model:
+          type: string
+          maxLength: 128
+        auto_escalate_complex:
+          type: boolean
+        silent_level1:
+          type: boolean
+
+    PrivacyEscalationFindingItem:
+      type: object
+      additionalProperties: true
+      required:
+        [
+          index,
+          category,
+          label,
+          placeholder,
+          risk,
+          source,
+          confidence,
+          redacted_preview,
+          masked_by_default,
+          snippet_index,
+        ]
+      properties:
+        index:
+          type: integer
+          minimum: 0
+        category:
+          type: string
+        label:
+          type: string
+        placeholder:
+          type: string
+        risk:
+          type: string
+        source:
+          type: string
+        confidence:
+          type: number
+        redacted_preview:
+          type: string
+        masked_by_default:
+          type: boolean
+        snippet_index:
+          type: integer
+
+    PrivacyEscalationPrepareRequest:
+      type: object
+      additionalProperties: false
+      required: [brief]
+      properties:
+        session_id:
+          type: string
+          maxLength: 128
+        brief:
+          type: string
+          minLength: 1
+          maxLength: 65536
+        context_snippets:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            maxLength: 32768
+        target_runtime:
+          type: string
+          maxLength: 64
+        target_model:
+          type: string
+          maxLength: 128
+        reason:
+          type: string
+          maxLength: 128
+        allow_workspace_access:
+          type: boolean
+        silent_level1:
+          type: boolean
+
+    PrivacyEscalationPrepareResponse:
+      type: object
+      additionalProperties: true
+      required:
+        [
+          status,
+          risk_tier,
+          route_from,
+          route_to,
+          channel_kind,
+          workspace_risk_warning,
+          engine_used,
+          vault_session_id,
+          scrubbed_brief,
+          total_masked,
+          entity_counts,
+          items,
+        ]
+      properties:
+        status:
+          type: string
+          enum: [ready, confirm_required, fallback_local]
+        escalation_id:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        risk_tier:
+          type: integer
+          minimum: 0
+          maximum: 2
+        route_from:
+          type: string
+        route_to:
+          type: string
+        target_model:
+          type: string
+        reason:
+          type: string
+        channel_kind:
+          type: string
+          enum: [protected, direct]
+        workspace_risk_warning:
+          type: boolean
+        engine_used:
+          $ref: "#/components/schemas/PrivacyClassifierEngine"
+        classifier_degraded:
+          type: boolean
+        vault_session_id:
+          type: string
+        scrubbed_brief:
+          type: string
+        scrubbed_snippets:
+          type: array
+          items:
+            type: string
+        total_masked:
+          type: integer
+        entity_counts:
+          type: object
+          additionalProperties:
+            type: integer
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/PrivacyEscalationFindingItem"
+        block_reason:
+          type: string
+
+    PrivacyEscalationResolveRequest:
+      type: object
+      additionalProperties: false
+      required: [choice]
+      properties:
+        choice:
+          type: string
+          enum: [mask_and_escalate, fallback_local, send_original_once]
+        unmasked_indices:
+          type: array
+          maxItems: 256
+          items:
+            type: integer
+            minimum: 0
+
+    PrivacyEscalationResolveResponse:
+      type: object
+      additionalProperties: true
+      required:
+        [
+          status,
+          escalation_id,
+          choice,
+          route_from,
+          route_to,
+          vault_session_id,
+          total_masked,
+          entity_counts,
+        ]
+      properties:
+        status:
+          type: string
+          enum: [ready, fallback_local]
+        escalation_id:
+          type: string
+        choice:
+          type: string
+          enum: [mask_and_escalate, fallback_local, send_original_once]
+        route_from:
+          type: string
+        route_to:
+          type: string
+        target_model:
+          type: string
+        engine_used:
+          $ref: "#/components/schemas/PrivacyClassifierEngine"
+        vault_session_id:
+          type: string
+        scrubbed_brief:
+          type: string
+        scrubbed_snippets:
+          type: array
+          items:
+            type: string
+        total_masked:
+          type: integer
+        entity_counts:
+          type: object
+          additionalProperties:
+            type: integer
+
+    PrivacyEscalationRehydrateRequest:
+      type: object
+      additionalProperties: false
+      required: [text]
+      properties:
+        session_id:
+          type: string
+          maxLength: 128
+        text:
+          type: string
+          maxLength: 131072
+
+    PrivacyEscalationRehydrateResponse:
+      type: object
+      additionalProperties: true
+      required: [vault_session_id, rehydrated_text, rehydrated_count]
+      properties:
+        vault_session_id:
+          type: string
+        rehydrated_text:
+          type: string
+        rehydrated_count:
+          type: integer
+
     PrivacyPolicyState:
       type: object
       additionalProperties: true
@@ -477,6 +868,12 @@ components:
           type: integer
         local_classifier_enabled:
           type: boolean
+        classifier_engine:
+          $ref: "#/components/schemas/PrivacyClassifierEngine"
+        ner_endpoint:
+          type: string
+        hybrid_escalation:
+          $ref: "#/components/schemas/PrivacyHybridEscalationPolicy"
 
     PrivacyPolicyPatch:
       type: object
@@ -493,6 +890,12 @@ components:
           type: integer
         local_classifier_enabled:
           type: boolean
+        classifier_engine:
+          $ref: "#/components/schemas/PrivacyClassifierEngine"
+        ner_endpoint:
+          type: string
+        hybrid_escalation:
+          $ref: "#/components/schemas/PrivacyHybridEscalationPolicy"
 
     PrivacyGlossaryEntry:
       type: object
@@ -666,6 +1069,8 @@ components:
           items:
             type: object
             additionalProperties: true
+        classifier_status:
+          $ref: "#/components/schemas/PrivacyClassifierStatus"
 
     LocalAiControlRequest:
       type: object
@@ -682,6 +1087,10 @@ components:
             - update_glossary
             - purge_vault
             - submit_decision
+            - privacy_compare
+            - escalation_prepare
+            - escalation_resolve
+            - escalation_rehydrate
             - local_gateway_status
             - local_gateway_models
             - local_gateway_takeover

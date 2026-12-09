@@ -9,11 +9,22 @@ import type {
   DecisionChoice,
   GlossaryEntry,
   HybridTaskKind,
+  PrivacyClassifierCompareResponse,
+  PrivacyEscalationPrepareRequest,
+  PrivacyEscalationPrepareResponse,
+  PrivacyEscalationRehydrateRequest,
+  PrivacyEscalationRehydrateResponse,
+  PrivacyEscalationResolveRequest,
+  PrivacyEscalationResolveResponse,
   PrivacyPolicyState,
   PrivacyRouterClient,
   PrivacyRouterOverview,
   TaskRoutingPolicyPatch,
 } from "./api";
+
+export function privacyRouterTenantQueryKey(tenantId: string) {
+  return ["privacy-router", tenantId] as const;
+}
 
 export function privacyRouterOverviewQueryKey(
   tenantId: string,
@@ -40,10 +51,14 @@ export function usePrivacyRouterOverview(
   tenantId: string,
   computerId: string,
   enabled = true,
+  options?: { readonly refetchInterval?: number | false },
 ) {
   return useQuery({
     ...privacyRouterOverviewQueryOptions(client, tenantId, computerId),
     enabled,
+    ...(options?.refetchInterval !== undefined
+      ? { refetchInterval: options.refetchInterval }
+      : {}),
   });
 }
 
@@ -177,6 +192,101 @@ export function useSetReferenceModelMutation(
         current ? { ...current, savings: updatedSavings } : current,
       );
       void queryClient.invalidateQueries({ queryKey: key });
+    },
+  });
+}
+
+export function useComparePrivacyClassifiersMutation(
+  client: PrivacyRouterClient,
+  tenantId: string,
+  computerId: string,
+) {
+  const queryClient = useQueryClient();
+  const key = privacyRouterOverviewQueryKey(tenantId, computerId);
+  return useMutation({
+    mutationFn: (text: string): Promise<PrivacyClassifierCompareResponse> => {
+      if (!client.compareClassifiers) {
+        return Promise.reject(
+          new Error("Privacy classifier comparison is unavailable."),
+        );
+      }
+      return client.compareClassifiers(text);
+    },
+    onSuccess(report) {
+      queryClient.setQueryData<PrivacyRouterOverview>(key, (current) =>
+        current
+          ? { ...current, classifier_status: report.classifier_status }
+          : current,
+      );
+    },
+  });
+}
+
+export function usePreparePrivacyEscalationMutation(
+  client: PrivacyRouterClient,
+  tenantId: string,
+  computerId: string,
+) {
+  const queryClient = useQueryClient();
+  const key = privacyRouterOverviewQueryKey(tenantId, computerId);
+  return useMutation({
+    mutationFn: (
+      request: PrivacyEscalationPrepareRequest,
+    ): Promise<PrivacyEscalationPrepareResponse> => {
+      if (!client.prepareEscalation) {
+        return Promise.reject(
+          new Error("Cloud escalation privacy preparation is unavailable."),
+        );
+      }
+      return client.prepareEscalation(request);
+    },
+    onSuccess() {
+      void queryClient.invalidateQueries({ queryKey: key });
+    },
+  });
+}
+
+export function useResolvePrivacyEscalationMutation(
+  client: PrivacyRouterClient,
+  tenantId: string,
+  computerId: string,
+) {
+  const queryClient = useQueryClient();
+  const key = privacyRouterOverviewQueryKey(tenantId, computerId);
+  return useMutation({
+    mutationFn: ({
+      escalationId,
+      request,
+    }: {
+      readonly escalationId: string;
+      readonly request: PrivacyEscalationResolveRequest;
+    }): Promise<PrivacyEscalationResolveResponse> => {
+      if (!client.resolveEscalation) {
+        return Promise.reject(
+          new Error("Cloud escalation privacy resolution is unavailable."),
+        );
+      }
+      return client.resolveEscalation(escalationId, request);
+    },
+    onSuccess() {
+      void queryClient.invalidateQueries({ queryKey: key });
+    },
+  });
+}
+
+export function useRehydratePrivacyEscalationMutation(
+  client: PrivacyRouterClient,
+) {
+  return useMutation({
+    mutationFn: (
+      request: PrivacyEscalationRehydrateRequest,
+    ): Promise<PrivacyEscalationRehydrateResponse> => {
+      if (!client.rehydrateEscalation) {
+        return Promise.reject(
+          new Error("Cloud escalation rehydration is unavailable."),
+        );
+      }
+      return client.rehydrateEscalation(request);
     },
   });
 }

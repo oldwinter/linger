@@ -21,6 +21,7 @@ export const trayMessages = defineMessages("tray", {
     other: "{count} unread mentions",
   },
   open: "Open LingerX",
+  quickAsk: "Quick Ask Another Me",
   newNote: "New Note",
   actionCenter: "Action Center…",
   viewRunningTasks: {

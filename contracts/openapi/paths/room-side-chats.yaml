@@ -1,3 +1,39 @@
+tenantCollection:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Rooms]
+    operationId: listTenantSideChats
+    summary: List parallel Side Chats across all Direct Rooms of the calling Human in a Tenant.
+    parameters:
+      - name: include_archived
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+      - name: ephemeral
+        in: query
+        required: false
+        schema:
+          $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatEphemeralFilter"
+    responses:
+      "200":
+        description: Side Chats belonging to the calling Human in this Tenant.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatList"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
 collection:
   parameters:
     - name: roomId
@@ -16,6 +52,11 @@ collection:
         schema:
           type: boolean
           default: false
+      - name: ephemeral
+        in: query
+        required: false
+        schema:
+          $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatEphemeralFilter"
     responses:
       "200":
         description: Side Chats attached to the Direct Room.

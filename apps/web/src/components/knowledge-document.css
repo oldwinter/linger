@@ -152,3 +152,55 @@
 .knowledge-section-toggle button:hover {
   color: var(--app-ink);
 }
+
+/* Inline provenance chips (`[R1]`, `^[page.md:L18-27]`) in knowledge views. */
+[data-knowledge-presentation] .bn-editor a[data-provenance-chip="true"],
+[data-knowledge-presentation] .bn-editor a[href^="#L"],
+[data-knowledge-presentation] .bn-editor a[href*="/chat?message="] {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-inline: 2px;
+  padding: 1px 7px;
+  border: 1px solid hsl(var(--town-border));
+  border-radius: 999px;
+  background: var(--app-surface-soft);
+  color: var(--app-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+  text-decoration-line: none;
+  vertical-align: baseline;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+[data-knowledge-presentation] .bn-editor a[data-provenance-chip="true"]:hover,
+[data-knowledge-presentation] .bn-editor a[href^="#L"]:hover,
+[data-knowledge-presentation] .bn-editor a[href*="/chat?message="]:hover {
+  border-color: hsl(var(--town-border-hover));
+  background: var(--app-hover);
+  color: var(--app-ink);
+  text-decoration-line: none;
+}
+
+[data-knowledge-presentation]
+  .bn-editor
+  a[data-provenance-chip="true"]:focus-visible,
+[data-knowledge-presentation] .bn-editor a[href^="#L"]:focus-visible,
+[data-knowledge-presentation]
+  .bn-editor
+  a[href*="/chat?message="]:focus-visible {
+  outline: 2px solid var(--app-focus);
+  outline-offset: 2px;
+}
+
+.read-only-blocknote-document
+  .bn-block-outer.read-only-provenance-target-highlight {
+  border-radius: 6px;
+  background: var(--app-status-warning-surface);
+  box-shadow: inset 3px 0 0 var(--app-comment-highlight);
+  transition: background-color 240ms ease;
+}

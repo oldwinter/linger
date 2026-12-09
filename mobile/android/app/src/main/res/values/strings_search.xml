@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="search_title">Search</string>
+    <string name="search_open_a11y">Search everything</string>
+    <string name="search_placeholder">Search messages, rooms, documents</string>
+    <string name="search_everywhere">Search all messages</string>
+    <string name="search_hint_title">Search across your workspace</string>
+    <string name="search_hint_body">Find messages, rooms, documents, and work. Cached results still appear when you are offline.</string>
+    <string name="search_unavailable">Search needs the LingerX core and a connected host.</string>
+    <string name="search_section_messages">Messages</string>
+    <string name="search_section_rooms">Rooms</string>
+    <string name="search_section_documents">Documents</string>
+    <string name="search_section_work">Work</string>
+    <string name="search_section_other">Other</string>
+    <string name="search_source_cached">Cached</string>
+    <string name="search_offline_banner">Offline. Showing cached results only.</string>
+    <string name="search_live_error">Live search failed (%1$s). Showing cached results.</string>
+    <string name="search_error_title">Search failed</string>
+    <string name="search_empty">No results for \"%1$s\"</string>
+    <string name="search_empty_body">Try a different word or check the spelling.</string>
+    <string name="search_clear">Clear search</string>
+</resources>

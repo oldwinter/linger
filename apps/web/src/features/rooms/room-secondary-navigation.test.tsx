@@ -18,6 +18,7 @@ import { resetThemeForTest, setThemePreference } from "@/app/theme";
 import { translate } from "@/i18n/language";
 import { roomListMessages } from "./room-list.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
+import { readPanelTabState } from "./task-sidebar/panel-tab-store";
 import type { TenantRunningTask } from "./use-room-activity";
 import { RoomRunningTasksBadge } from "./working-now-strip";
 
@@ -1510,6 +1511,7 @@ describe("Room navigation pins", () => {
         .getAllByRole("menuitem")
         .map((item) => item.textContent),
     ).toEqual([
+      translate(roomListMessages.newSideChat),
       translate(roomListMessages.pin),
       translate(roomListMessages.rename),
       translate(roomSurfaceMessages.copyRoomLink),
@@ -1659,6 +1661,7 @@ describe("Room navigation pins", () => {
     }));
     const server = new TeamHubTestServer()
       .on("GET", "/v0/me", () => ({ actors: [jenny] }))
+      .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({ items: [] }))
       .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
         items: [
           {
@@ -1704,6 +1707,7 @@ describe("Room navigation pins", () => {
     };
     const server = new TeamHubTestServer()
       .on("GET", "/v0/me", () => ({ actors: [jenny] }))
+      .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({ items: [] }))
       .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
         items: [
           {
@@ -1878,6 +1882,7 @@ describe("Room navigation pins", () => {
     };
     const server = new TeamHubTestServer()
       .on("GET", "/v0/me", () => ({ actors: [jenny] }))
+      .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({ items: [] }))
       .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
         items: [
           {
@@ -4292,5 +4297,473 @@ describe("Sidebar manual ordering, sort modes, and collapsible sections", () => 
     expect(
       screen.getByRole("navigation", { name: "Room navigation" }),
     ).toBeVisible();
+  });
+
+  it("opens an interactive failure diagnostic popover from the sidebar red badge with copy and View logs actions", async () => {
+    const evolverRoom = room("room-evolver", 0, 0);
+    const failedRun = {
+      agent_actor_id: "actor-evolver",
+      agent_display_name: "Linger Evolver",
+      attempt_count: 2,
+      event_ordinal: 5,
+      failed_at: "2026-12-09T11:20:00Z",
+      failure: {
+        code: "rate_limited" as const,
+        detail: "HTTP 429 quota exceeded",
+        profile_id: "sub_work",
+        quota_resets_at: "2026-12-09T11:43:00Z",
+        runtime_type: "codex" as const,
+        runtime_version: "0.170.0",
+      },
+      latest_activity: "Auditing PR #731",
+      room_id: evolverRoom.id,
+      run_id: "run-sidebar-fail-1",
+      status_room_id: "thread-731",
+      status_room_name: "PR #731 review",
+      visibility_kind: "background_proactive" as const,
+    };
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const onCloseMobile = vi.fn();
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    try {
+      renderInDocument(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <RoomSecondaryNavigation
+                accountId="acc-sidebar-fail"
+                activeRoomId="room-other"
+                failedRoomIds={[evolverRoom.id]}
+                failedRoomsByRoomId={new Map([[evolverRoom.id, failedRun]])}
+                onCloseMobile={onCloseMobile}
+                onCreateRoom={() => undefined}
+                rooms={[evolverRoom]}
+                runningRoomIds={[]}
+                tenant={{
+                  id: "tenant-a",
+                  name: "Northstar",
+                  created_at: "2026-07-24T09:00:00Z",
+                }}
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const badge = screen.getByTestId("room-failure-badge");
+      fireEvent.click(badge);
+
+      const popover = screen.getByTestId("room-failure-popover");
+      expect(popover).toBeVisible();
+      expect(popover).toHaveTextContent("Last run failed");
+      expect(popover).toHaveTextContent("codex 0.170.0 · rate_limited");
+      expect(popover).toHaveTextContent("HTTP 429 quota exceeded");
+      expect(popover).toHaveTextContent("Thread: PR #731 review");
+      expect(popover).toHaveTextContent("Auditing PR #731");
+      expect(popover).toHaveTextContent("run-sidebar-fail-1");
+
+      fireEvent.click(within(popover).getByTestId("copy-failure-diagnostics"));
+      await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+      expect(writeText.mock.calls[0]?.[0]).toContain(
+        "Run ID: run-sidebar-fail-1",
+      );
+      expect(writeText.mock.calls[0]?.[0]).toContain(
+        "Thread: PR #731 review (thread-731)",
+      );
+
+      fireEvent.click(within(popover).getByTestId("view-failure-logs"));
+      expect(onCloseMobile).toHaveBeenCalledTimes(1);
+      expect(
+        screen.queryByTestId("room-failure-popover"),
+      ).not.toBeInTheDocument();
+      const tabs = readPanelTabState({
+        accountId: "acc-sidebar-fail",
+        roomId: evolverRoom.id,
+        tenantId: "tenant-a",
+      });
+      const activeTab = tabs.activeTabId
+        ? tabs.tabs[tabs.activeTabId]
+        : undefined;
+      expect(activeTab).toMatchObject({
+        activityRoomId: "thread-731",
+        activityRunId: "run-sidebar-fail-1",
+        actorId: "actor-evolver",
+        kind: "agentActivity",
+      });
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
+});
+
+describe("Sidebar Side Chat tree and relative activity timestamps", () => {
+  afterEach(() => {
+    window.sessionStorage.clear();
+    window.localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  function makeDirectAgent(
+    id: string,
+    name: string,
+    latestMessageAt?: string,
+  ): TeamHubRoomListItem {
+    const base = room(id, 0, 0);
+    return {
+      ...base,
+      direct_peer: {
+        display_name: name,
+        id: `actor-${id}`,
+        kind: "agent",
+        tenant_id: base.tenant_id,
+      },
+      direct_peer_active: true,
+      kind: "direct",
+      latest_message: latestMessageAt
+        ? {
+            author: {
+              display_name: name,
+              id: `actor-${id}`,
+              kind: "agent",
+              tenant_id: base.tenant_id,
+            },
+            created_at: latestMessageAt,
+            id: `msg-${id}`,
+            raw_message: `Latest reply from ${name}`,
+            room_seq: 2,
+          }
+        : undefined,
+      name,
+    };
+  }
+
+  it("omits expand controls when an Agent only has its Home Chat and renders relative reply ages", async () => {
+    const fixedNow = Date.parse("2026-12-09T12:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({
+      items: [],
+    }));
+    const agentTwoHours = makeDirectAgent(
+      "dm-ops",
+      "Control Center",
+      "2026-12-09T10:00:00Z",
+    );
+    const groupThreeHours: TeamHubRoomListItem = {
+      ...room("room-release", 0, 0),
+      latest_message: {
+        author: {
+          display_name: "Jenny",
+          id: "actor-jenny",
+          kind: "human",
+          tenant_id: "tenant-a",
+        },
+        created_at: "2026-12-09T09:00:00Z",
+        id: "msg-release",
+        raw_message: "Ship check ready",
+        room_seq: 4,
+      },
+      name: "Release Room",
+    };
+    const emptyAgent = makeDirectAgent("dm-empty", "Quiet Agent");
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    renderInDocument(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={["/t/tenant-northstar/rooms/dm-ops/chat"]}
+          >
+            <RoomSecondaryNavigation
+              accountId="account-side-chat-ui"
+              activeRoomId="dm-ops"
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={[agentTwoHours, groupThreeHours, emptyAgent]}
+              tenant={runtime.seed.tenant}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(
+        runtime.server.requestsTo("GET", "/v0/tenants/{tenantId}/side-chats"),
+      ).toHaveLength(1),
+    );
+
+    expect(
+      screen.queryByTestId("agent-side-chats-toggle-dm-ops"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("agent-side-chats-dm-ops"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("room-activity-time-dm-ops")).toHaveTextContent(
+      "2h",
+    );
+    expect(
+      screen.getByTestId("room-activity-time-room-release"),
+    ).toHaveTextContent("3h");
+    expect(
+      screen.queryByTestId("room-activity-time-dm-empty"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("expands active Side Chats under their parent Agent, collapses with fresher rollup time, and filters by unread/running", async () => {
+    const fixedNow = Date.parse("2026-12-09T12:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({
+      items: [
+        {
+          created_at: "2026-12-09T11:30:00Z",
+          id: "sc-pr-audit",
+          latest_message: {
+            author: {
+              display_name: "Control Center",
+              id: "actor-dm-ops",
+              kind: "agent",
+              tenant_id: runtime.seed.tenant.id,
+            },
+            created_at: "2026-12-09T11:48:00Z",
+            id: "msg-sc-1",
+            raw_message: "Checking rebase conflicts",
+            room_seq: 2,
+          },
+          run_state: "running" as const,
+          side_chat_of_room_id: "dm-ops",
+          tenant_id: runtime.seed.tenant.id,
+          title: "PR conflict audit",
+          unread_message_count: 2,
+          updated_at: "2026-12-09T11:48:00Z",
+        },
+        {
+          created_at: "2026-12-09T09:00:00Z",
+          id: "sc-release-notes",
+          run_state: "idle" as const,
+          side_chat_of_room_id: "dm-ops",
+          tenant_id: runtime.seed.tenant.id,
+          title: "v0.4.0 release checklist",
+          unread_message_count: 0,
+          updated_at: "2026-12-09T10:00:00Z",
+        },
+      ],
+    }));
+
+    const agentWithSideChats = makeDirectAgent(
+      "dm-ops",
+      "Control Center",
+      "2026-12-09T09:00:00Z",
+    );
+    const agentWithoutSideChats = makeDirectAgent(
+      "dm-qa",
+      "Chaos QA",
+      "2026-12-09T11:00:00Z",
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    renderInDocument(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={[
+              `/t/${runtime.seed.tenant.id}/rooms/sc-pr-audit/chat`,
+            ]}
+          >
+            <RoomSecondaryNavigation
+              accountId="account-side-chat-tree"
+              activeRoomId="sc-pr-audit"
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={[agentWithSideChats, agentWithoutSideChats]}
+              tenant={runtime.seed.tenant}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const list = await screen.findByTestId("agent-side-chats-dm-ops");
+    expect(list).toBeVisible();
+    // Only Side Chats appear in the nested list; Home Chat stays on the parent row.
+    expect(
+      within(list)
+        .getAllByRole("link")
+        .map((el) => el.textContent),
+    ).toEqual([
+      expect.stringContaining("PR conflict audit"),
+      expect.stringContaining("v0.4.0 release checklist"),
+    ]);
+    expect(
+      screen.getByTestId("side-chat-activity-time-sc-pr-audit"),
+    ).toHaveTextContent("12m");
+    expect(
+      screen.getByTestId("side-chat-activity-time-sc-release-notes"),
+    ).toHaveTextContent("2h");
+    expect(screen.getByTestId("room-activity-time-dm-ops")).toHaveTextContent(
+      "3h",
+    );
+    expect(document.querySelector('[data-room-row="dm-ops"]')).toHaveAttribute(
+      "data-parent-active",
+      "true",
+    );
+    expect(
+      screen.queryByTestId("agent-side-chats-toggle-dm-qa"),
+    ).not.toBeInTheDocument();
+
+    // Collapsing hides child rows and rolls freshest child activity (12m) onto the parent row.
+    const toggle = screen.getByTestId("agent-side-chats-toggle-dm-ops");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent("2");
+    expect(
+      screen.queryByTestId("agent-side-chats-dm-ops"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("room-activity-time-dm-ops")).toHaveTextContent(
+      "12m",
+    );
+
+    // Switching to Running filter keeps the parent visible and reveals the running Side Chat.
+    fireEvent.click(screen.getByRole("button", { name: /^Running/ }));
+    const runningList = await screen.findByTestId("agent-side-chats-dm-ops");
+    expect(
+      within(runningList).getByRole("link", { name: /PR conflict audit/ }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("link", { name: "Chaos QA" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("supports creating and archiving Side Chats directly from sidebar row actions", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let activeItems = [
+      {
+        created_at: "2026-12-09T11:00:00Z",
+        id: "sc-branch-1",
+        run_state: "idle" as const,
+        side_chat_of_room_id: "dm-ops",
+        tenant_id: runtime.seed.tenant.id,
+        title: "Branch One",
+        unread_message_count: 0,
+        updated_at: "2026-12-09T11:30:00Z",
+      },
+    ];
+    const archivedCalls: string[] = [];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({
+        items: activeItems,
+      }))
+      .on("POST", "/v0/rooms/{roomId}/side-chats", ({ params }) => {
+        const created = {
+          created_at: "2026-12-09T12:00:00Z",
+          id: "sc-branch-new",
+          run_state: "idle" as const,
+          side_chat_of_room_id: params.roomId ?? "dm-ops",
+          tenant_id: runtime.seed.tenant.id,
+          title: "Side Chat",
+          unread_message_count: 0,
+          updated_at: "2026-12-09T12:00:00Z",
+        };
+        activeItems = [created, ...activeItems];
+        return created;
+      })
+      .on(
+        "PATCH",
+        "/v0/rooms/{roomId}/side-chats/{sideChatId}",
+        ({ params }) => {
+          const sideChatId = params.sideChatId ?? "";
+          archivedCalls.push(sideChatId);
+          activeItems = activeItems.filter((item) => item.id !== sideChatId);
+          return {
+            archived_at: "2026-12-09T12:01:00Z",
+            created_at: "2026-12-09T11:00:00Z",
+            id: sideChatId,
+            run_state: "idle" as const,
+            side_chat_of_room_id: params.roomId ?? "dm-ops",
+            tenant_id: runtime.seed.tenant.id,
+            title: "Branch One",
+            unread_message_count: 0,
+            updated_at: "2026-12-09T12:01:00Z",
+          };
+        },
+      );
+
+    const agent = makeDirectAgent(
+      "dm-ops",
+      "Control Center",
+      "2026-12-09T10:00:00Z",
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    function PathReadout() {
+      const location = useLocation();
+      return <output aria-label="Side chat route">{location.pathname}</output>;
+    }
+
+    renderInDocument(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={[
+              `/t/${runtime.seed.tenant.id}/rooms/sc-branch-1/chat`,
+            ]}
+          >
+            <PathReadout />
+            <RoomSecondaryNavigation
+              accountId="account-side-chat-actions"
+              activeRoomId="sc-branch-1"
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={[agent]}
+              tenant={runtime.seed.tenant}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const archiveBtn = await screen.findByTestId(
+      "sidebar-side-chat-archive-sc-branch-1",
+    );
+    expect(archiveBtn).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(archiveBtn);
+
+    await waitFor(() => expect(archivedCalls).toEqual(["sc-branch-1"]));
+    await waitFor(() =>
+      expect(screen.getByLabelText("Side chat route")).toHaveTextContent(
+        `/t/${runtime.seed.tenant.id}/rooms/dm-ops/chat`,
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("agent-new-side-chat-dm-ops"));
+    await waitFor(() =>
+      expect(screen.getByLabelText("Side chat route")).toHaveTextContent(
+        `/t/${runtime.seed.tenant.id}/rooms/sc-branch-new/chat`,
+      ),
+    );
   });
 });

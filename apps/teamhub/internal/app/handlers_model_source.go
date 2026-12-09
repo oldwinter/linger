@@ -135,6 +135,10 @@ func (a *App) getLocalComputerModelSource(c *gin.Context) {
 	if view.Online && a.agents != nil {
 		if agents, err := a.listPublicComputerModelAgents(c.Request.Context(), computer.Owner.TenantID, viewerID, computer.ComputerID); err == nil {
 			view.Agents = &agents
+			if view.Status != nil {
+				hydrated := hydrateSubscriptionStatusFromAgents(*view.Status, agents)
+				view.Status = &hydrated
+			}
 		}
 	}
 	c.Header("Cache-Control", "no-store")
@@ -922,6 +926,63 @@ func resolveDefaultSubscriptionRuntime(status httpapi.ModelSourceStatus, compute
 			status.Runtime = candidate
 			return status
 		}
+	}
+	return status
+}
+
+// hydrateSubscriptionStatusFromAgents reflects the persisted subscription model
+// and reasoning effort stored on Postgres Agents back onto GET /model-source,
+// because the daemon's local model-source status only carries the runtime default.
+func hydrateSubscriptionStatusFromAgents(status httpapi.ModelSourceStatus, agents []httpapi.ModelSourceComputerAgent) httpapi.ModelSourceStatus {
+	if status.Mode != httpapi.ModelSourceModeSubscription || len(agents) == 0 {
+		return status
+	}
+	var matching []httpapi.ModelSourceComputerAgent
+	for _, agent := range agents {
+		if agent.Runtime == status.Runtime && strings.TrimSpace(agent.Model) != "" {
+			matching = append(matching, agent)
+		}
+	}
+	if len(matching) == 0 {
+		return status
+	}
+	var anchor *httpapi.ModelSourceComputerAgent
+	for i := range matching {
+		if matching[i].AgentType == httpapi.ModelSourceComputerAgentTypeAnotherme {
+			anchor = &matching[i]
+			break
+		}
+	}
+	if anchor == nil {
+		firstModel := strings.TrimSpace(matching[0].Model)
+		firstEffort := strings.TrimSpace(derefString(matching[0].ReasoningEffort))
+		sameModel := true
+		sameEffort := true
+		for _, agent := range matching[1:] {
+			if strings.TrimSpace(agent.Model) != firstModel {
+				sameModel = false
+				break
+			}
+			if strings.TrimSpace(derefString(agent.ReasoningEffort)) != firstEffort {
+				sameEffort = false
+			}
+		}
+		if sameModel {
+			candidate := matching[0]
+			if !sameEffort {
+				candidate.ReasoningEffort = nil
+			}
+			anchor = &candidate
+		}
+	}
+	if anchor == nil {
+		return status
+	}
+	status.RuntimeModel = strings.TrimSpace(anchor.Model)
+	if effort := strings.TrimSpace(derefString(anchor.ReasoningEffort)); effort != "" {
+		status.ReasoningEffort = &effort
+	} else {
+		status.ReasoningEffort = nil
 	}
 	return status
 }

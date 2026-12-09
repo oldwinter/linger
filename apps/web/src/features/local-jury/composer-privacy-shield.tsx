@@ -1,14 +1,16 @@
 import {
   Cancel01Icon,
-  CoinsDollarIcon,
-  CpuIcon,
-  JudgeIcon,
   LinkSquare02Icon,
+  LockIcon,
+  PlusSignIcon,
+  Shield01Icon,
   ShieldAlertIcon,
   ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
+import { useQuery } from "@tanstack/react-query";
 import {
   type CSSProperties,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -19,23 +21,35 @@ import {
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
-import {
-  SegmentedTabs,
-  type SegmentedTab,
-} from "@/components/ui/segmented-tabs";
+import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
 import {
+  fetchLocalGatewayStatus,
+  localGatewayQueryKey,
+} from "@/features/local-models/local-gateway-queries";
+import { modelSourceQueryKey } from "@/features/local-models/model-source-queries";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import {
   createPrivacyRouterClient,
-  type DecisionChoice,
+  ENTITY_CATEGORIES,
+  type EntityCategory,
   type GlossaryEntry,
+  type PrivacyHybridEscalationPolicy,
   type PrivacyPolicyMode,
   type PrivacyRouterClient,
   type PrivacyRouterOverview,
 } from "@/features/privacy-router/api";
-import { workloadLabelMessage } from "@/features/privacy-router/hybrid-routing-matrix";
-import { PrivacyAirlockControls } from "@/features/privacy-router/privacy-shield-popover";
-import { privacyRouterStrings } from "@/features/privacy-router/privacy-router.messages";
+import {
+  categoryMessage,
+  GLOSSARY_CATEGORIES,
+  isEntityCategory,
+  isPolicyDowngrade,
+  policyModeBadgeMessage,
+} from "@/features/privacy-router/privacy-shield-popover";
+import { privacyRouterStrings as pr } from "@/features/privacy-router/privacy-router.messages";
 import {
   usePrivacyRouterOverview,
   usePurgePrivacySessionMutation,
@@ -43,16 +57,22 @@ import {
   useUpdateGlossaryMutation,
   useUpdatePrivacyPolicyMutation,
 } from "@/features/privacy-router/queries";
-import {
-  formatTokenVolume,
-  formatUsdAmount,
-} from "@/features/privacy-router/savings-cockpit-card";
+import { formatUsdAmount } from "@/features/privacy-router/savings-cockpit-card";
 import { useActiveComputer } from "@/features/settings/use-active-computer";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { BackendAirlockEventsList } from "./airlock-room-feedback";
 import { localJuryMessages as m } from "./local-jury.messages";
+import {
+  needsGatewayStatusForChannel,
+  needsModelSourceForChannel,
+  resolvePrivacyChannelStatus,
+  type PrivacyChannelStatus,
+} from "./privacy-channel";
 import {
   previewAirlockRedaction,
   type AirlockRedactionPreview,
@@ -65,19 +85,39 @@ import {
   type VolatileAirlockMessageRecord,
 } from "./volatile-airlock-store";
 
-type ShieldPopoverTab = "airlock" | "savings" | "jury";
-
 export interface ComposerPrivacyShieldProps {
   readonly tenantId: string;
   readonly roomId: string;
   readonly draftBody: string;
-  readonly onOpenJury: (seedTopic?: string) => void;
+  readonly agentWorking?: boolean;
+  readonly directAgentRuntime?: TeamHubTenantAgent["runtime"];
+  readonly teamHubClient?: TeamHubClient;
+  readonly onReplaceDraftBody?: (nextBody: string) => void;
+  readonly onOpenJury?: (seedTopic?: string) => void;
   readonly onOverviewSync?: (
     overview: PrivacyRouterOverview | undefined,
   ) => void;
-  /** Optional injected client + computer ID for unit tests or embedded hosts. */
+  readonly onChannelSync?: (channel: PrivacyChannelStatus) => void;
+  readonly onDraftCheckerSync?: (
+    checker: ((body: string) => AirlockRedactionPreview) | null,
+  ) => void;
+  /** Optional injected client, computer ID, or channel override for tests. */
   readonly client?: PrivacyRouterClient;
   readonly computerId?: string;
+  readonly channelOverride?: PrivacyChannelStatus;
+}
+
+function policyDescriptionMessage(mode: PrivacyPolicyMode) {
+  switch (mode) {
+    case "standard":
+      return pr.policyDescStandard;
+    case "strict":
+      return pr.policyDescStrict;
+    case "permissive":
+      return pr.policyDescPermissive;
+    case "off":
+      return pr.policyDescOff;
+  }
 }
 
 function RenderedDualViewText({
@@ -115,27 +155,38 @@ function RenderedDualViewText({
 
 /**
  * Compact dual-view draft banner mounted above the Room composer whenever the
- * unsent draft matches at least one Airlock rule or glossary term. Supports
- * both pointer hover peek and keyboard/click toggle between cloud-masked view
- * and original view.
+ * unsent draft matches at least one Airlock rule or glossary term. On direct
+ * channels (such as Antigravity), shows an honest amber pre-send reminder with
+ * one-click in-place masking instead of pretending cloud proxy redaction exists.
  */
 export function ComposerAirlockDraftBar({
-  preview,
+  channel = { kind: "protected", via: "byok" },
+  onMaskInDraft,
   onOpenShield,
+  preview,
 }: {
   readonly preview: AirlockRedactionPreview;
+  readonly channel?: PrivacyChannelStatus;
+  readonly onMaskInDraft?: (maskedText: string) => void;
   readonly onOpenShield?: () => void;
 }) {
   const t = useT();
   const [pinnedOriginal, setPinnedOriginal] = useState(false);
   const [hovered, setHovered] = useState(false);
 
-  if (preview.policyMode === "off" || preview.totalMasked <= 0) {
+  if (channel.kind === "local" || preview.totalMasked <= 0) {
+    return null;
+  }
+  const isDirect = channel.kind === "direct";
+  if (!isDirect && preview.policyMode === "off") {
     return null;
   }
 
   const showOriginal = pinnedOriginal || hovered;
-  const hasBlocked = preview.blockedCount > 0;
+  const hasBlocked = !isDirect && preview.blockedCount > 0;
+  const matchedCategories = ENTITY_CATEGORIES.filter(
+    (cat) => (preview.entityCounts[cat] ?? 0) > 0,
+  );
 
   return (
     <div
@@ -143,19 +194,26 @@ export function ComposerAirlockDraftBar({
         "mb-1.5 flex flex-col gap-1.5 rounded-xl border px-3 py-2 text-xs transition-colors",
         hasBlocked
           ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface)"
-          : "border-(--app-status-success-border) bg-(--app-status-success-surface)",
+          : isDirect
+            ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface)"
+            : "border-(--app-status-success-border) bg-(--app-status-success-surface)",
       )}
       data-airlock-draft-bar="true"
+      data-airlock-draft-mode={
+        hasBlocked ? "blocked" : isDirect ? "direct-guard" : "protected"
+      }
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5 font-medium">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-medium">
           <Icon
             className={
               hasBlocked
                 ? "shrink-0 text-(--app-status-danger-text)"
-                : "shrink-0 text-(--app-status-success-text)"
+                : isDirect
+                  ? "shrink-0 text-(--app-status-warning-text)"
+                  : "shrink-0 text-(--app-status-success-text)"
             }
-            icon={hasBlocked ? ShieldAlertIcon : ShieldCheckIcon}
+            icon={hasBlocked || isDirect ? ShieldAlertIcon : ShieldCheckIcon}
             size={14}
           />
           <span
@@ -163,16 +221,46 @@ export function ComposerAirlockDraftBar({
               "tabular-nums",
               hasBlocked
                 ? "text-(--app-status-danger-text)"
-                : "text-(--app-status-success-text)",
+                : isDirect
+                  ? "text-(--app-status-warning-text)"
+                  : "text-(--app-status-success-text)",
             )}
           >
-            {t(m.shieldDraftCount, { count: preview.totalMasked })}
+            {isDirect
+              ? t(m.shieldDraftDirectWarning, {
+                  count: preview.totalMasked,
+                  runtime: channel.runtimeLabel,
+                })
+              : t(m.shieldDraftCount, { count: preview.totalMasked })}
             {hasBlocked
               ? ` · ${t(m.shieldDraftBlocked, { count: preview.blockedCount })}`
               : ""}
           </span>
+          {matchedCategories.length > 0 ? (
+            <span className="flex flex-wrap items-center gap-1">
+              {matchedCategories.slice(0, 3).map((cat) => (
+                <span
+                  className="rounded-full bg-background/80 px-1.5 py-px text-[10px] font-medium text-app-ink tabular-nums"
+                  key={cat}
+                >
+                  {t(categoryMessage(cat))} ×
+                  {String(preview.entityCounts[cat] ?? 0)}
+                </span>
+              ))}
+            </span>
+          ) : null}
         </div>
         <div className="flex items-center gap-1.5">
+          {isDirect && onMaskInDraft ? (
+            <button
+              className="rounded-full bg-foreground px-2.5 py-0.5 text-[11px] font-medium text-background transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-airlock-mask-draft="true"
+              onClick={() => onMaskInDraft(preview.redactedText)}
+              type="button"
+            >
+              {t(m.shieldDraftMaskInPlace)}
+            </button>
+          ) : null}
           <button
             aria-label={t(m.shieldBubbleToggleAria)}
             aria-pressed={pinnedOriginal}
@@ -193,7 +281,7 @@ export function ComposerAirlockDraftBar({
               onClick={onOpenShield}
               type="button"
             >
-              {t(m.shieldTriggerLabel)}
+              {t(m.shieldDraftSettingsLink)}
             </button>
           ) : null}
         </div>
@@ -257,7 +345,7 @@ function SentRecordDualRow({
 }
 
 /**
- * Tiny hover/click badge attached to a human user's own sent bubble when the
+ * Subtle hover/click badge attached to a human user's own sent bubble when the
  * volatile in-RAM store holds an Airlock redaction snapshot for that message.
  */
 export function MessageAirlockDualViewBadge({
@@ -317,37 +405,52 @@ export function MessageAirlockDualViewBadge({
  * room composer chunk does not eagerly bundle detector regexes.
  */
 export function ComposerLiveAirlockBar({
+  channel = { kind: "mixed" },
   draftBody,
+  onMaskInDraft,
   overview,
 }: {
   readonly draftBody: string;
   readonly overview: PrivacyRouterOverview;
+  readonly channel?: PrivacyChannelStatus;
+  readonly onMaskInDraft?: (maskedText: string) => void;
 }) {
   const policyMode = overview?.policy?.mode ?? "off";
   const blockCategories = overview?.policy?.block_categories;
   const glossary = overview?.glossary;
+  const forceScan = channel.kind === "direct";
   const preview = useMemo(
     () =>
       previewAirlockRedaction(draftBody, {
         policyMode,
         glossary,
         blockCategories,
+        forceScan,
       }),
-    [blockCategories, draftBody, glossary, policyMode],
+    [blockCategories, draftBody, forceScan, glossary, policyMode],
   );
-  return <ComposerAirlockDraftBar preview={preview} />;
+  return (
+    <ComposerAirlockDraftBar
+      channel={channel}
+      onMaskInDraft={onMaskInDraft}
+      preview={preview}
+    />
+  );
 }
 
 /**
  * Records a volatile in-RAM redaction snapshot for a committed outgoing human
- * message if the active Airlock policy matches any entity or glossary term.
+ * message only when the active channel actually routes through Privacy Airlock.
  */
 export function recordSentAirlockPreview(input: {
   readonly messageId: string;
   readonly roomId: string;
   readonly originalText: string;
   readonly overview: PrivacyRouterOverview;
+  readonly channel?: PrivacyChannelStatus;
 }): void {
+  const channelKind = input.channel?.kind ?? "protected";
+  if (channelKind === "local" || channelKind === "direct") return;
   const policyMode = input.overview?.policy?.mode ?? "off";
   if (policyMode === "off" || !input.originalText) return;
   const preview = previewAirlockRedaction(input.originalText, {
@@ -363,19 +466,118 @@ export function recordSentAirlockPreview(input: {
   });
 }
 
+function useResolvedPrivacyChannel({
+  channelOverride,
+  computerId,
+  directAgentRuntime,
+  teamHubClient,
+  tenantId,
+}: {
+  readonly channelOverride?: PrivacyChannelStatus;
+  readonly computerId?: string;
+  readonly directAgentRuntime?: TeamHubTenantAgent["runtime"];
+  readonly teamHubClient?: TeamHubClient;
+  readonly tenantId: string;
+}): PrivacyChannelStatus {
+  const effectiveComputerId =
+    directAgentRuntime?.placement?.type === "local"
+      ? (directAgentRuntime.placement.computer_id ?? computerId ?? "")
+      : (computerId ?? "");
+
+  const queryGateway = Boolean(
+    !channelOverride &&
+    teamHubClient &&
+    effectiveComputerId &&
+    needsGatewayStatusForChannel(directAgentRuntime),
+  );
+  const queryModelSource = Boolean(
+    !channelOverride &&
+    teamHubClient &&
+    effectiveComputerId &&
+    needsModelSourceForChannel(directAgentRuntime),
+  );
+
+  const gatewayQuery = useQuery({
+    enabled: queryGateway,
+    queryFn: ({ signal }) =>
+      teamHubClient
+        ? fetchLocalGatewayStatus(
+            teamHubClient,
+            tenantId,
+            effectiveComputerId,
+            {
+              signal,
+            },
+          )
+        : Promise.resolve(undefined),
+    queryKey: localGatewayQueryKey(tenantId, effectiveComputerId),
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 30_000,
+  });
+
+  const modelSourceQuery = useQuery({
+    enabled: queryModelSource,
+    queryFn: ({ signal }) =>
+      teamHubClient
+        ? teamHubData(
+            teamHubClient.api.GET(
+              "/v0/tenants/{tenantId}/local-computers/{computerId}/model-source",
+              {
+                params: {
+                  path: { computerId: effectiveComputerId, tenantId },
+                },
+                signal,
+              },
+            ),
+          )
+        : Promise.resolve(undefined),
+    queryKey: modelSourceQueryKey(tenantId, effectiveComputerId),
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 60_000,
+  });
+
+  return useMemo(() => {
+    if (channelOverride) return channelOverride;
+    const gatewayStatus =
+      gatewayQuery.data?.supported !== false
+        ? gatewayQuery.data?.status
+        : undefined;
+    const modelSourceMode = modelSourceQuery.data?.status?.mode;
+    return resolvePrivacyChannelStatus({
+      directAgentRuntime,
+      gatewayStatus,
+      modelSourceMode,
+    });
+  }, [
+    channelOverride,
+    directAgentRuntime,
+    gatewayQuery.data?.status,
+    gatewayQuery.data?.supported,
+    modelSourceQuery.data?.status?.mode,
+  ]);
+}
+
 /**
- * Light composer-toolbar Privacy Shield badge with upward-anchored popover for
- * Airlock policy + raw/redacted dual view, compact Monthly Savings Ledger, and
- * quick `/jury` launch. Silently hides when no local computer is bound or when
- * the caller lacks host-owner permission.
+ * Quiet, ambient composer Privacy Shield trigger and focused single-card
+ * Privacy Protection popover. Stays a calm borderless icon when idle and
+ * expands cleanly only when the draft contains sensitive entities, a high-risk
+ * request needs review, or protection is paused on a protected channel.
  */
 export function ComposerPrivacyShield({
+  agentWorking = false,
+  channelOverride,
   client: clientOverride,
   computerId: computerIdProp,
+  directAgentRuntime,
   draftBody,
-  onOpenJury,
+  onChannelSync,
+  onDraftCheckerSync,
   onOverviewSync,
+  onReplaceDraftBody,
   roomId,
+  teamHubClient,
   tenantId,
 }: ComposerPrivacyShieldProps) {
   const t = useT();
@@ -388,9 +590,16 @@ export function ComposerPrivacyShield({
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties | undefined>(
     undefined,
   );
-  const [activeTab, setActiveTab] = useState<ShieldPopoverTab>("airlock");
   const [draftShowOriginal, setDraftShowOriginal] = useState(false);
   const [draftHovered, setDraftHovered] = useState(false);
+  const [newTerm, setNewTerm] = useState("");
+  const [newCategory, setNewCategory] = useState<EntityCategory>("COMPANY");
+  const [confirmPurgeOpen, setConfirmPurgeOpen] = useState(false);
+  const [pendingDowngradeMode, setPendingDowngradeMode] = useState<
+    "permissive" | "off" | null
+  >(null);
+  const [lastRemovedGlossaryEntry, setLastRemovedGlossaryEntry] =
+    useState<GlossaryEntry | null>(null);
 
   const activeComputer = useActiveComputer({
     tenantIdOverride: tenantId,
@@ -412,11 +621,22 @@ export function ComposerPrivacyShield({
     [clientOverride, queryComputerScope, tenantId],
   );
 
+  const channel = useResolvedPrivacyChannel({
+    channelOverride,
+    computerId,
+    directAgentRuntime,
+    teamHubClient,
+    tenantId,
+  });
+
   const overviewQuery = usePrivacyRouterOverview(
     client,
     tenantId,
     queryComputerScope,
     Boolean(computerId),
+    {
+      refetchInterval: agentWorking && channel.kind !== "local" ? 2_500 : false,
+    },
   );
   const updatePolicy = useUpdatePrivacyPolicyMutation(
     client,
@@ -444,18 +664,45 @@ export function ComposerPrivacyShield({
     onOverviewSync?.(overview);
   }, [onOverviewSync, overview]);
 
+  useEffect(() => {
+    onChannelSync?.(channel);
+  }, [channel, onChannelSync]);
+
   const recentSent = useRoomVolatileAirlockMessages(roomId);
 
   const draftPolicyMode = overview?.policy?.mode ?? "off";
   const draftBlockCategories = overview?.policy?.block_categories;
+  const checkDraft = useCallback(
+    (body: string): AirlockRedactionPreview =>
+      channel.kind === "local"
+        ? {
+            policyMode: draftPolicyMode,
+            segments: [],
+            redactedText: body,
+            totalMasked: 0,
+            blockedCount: 0,
+            entityCounts: {},
+            truncatedScan: false,
+          }
+        : previewAirlockRedaction(body, {
+            policyMode: draftPolicyMode,
+            glossary: overview?.glossary,
+            blockCategories: draftBlockCategories,
+            forceScan: channel.kind === "direct",
+          }),
+    [channel.kind, draftBlockCategories, draftPolicyMode, overview?.glossary],
+  );
+
+  useEffect(() => {
+    onDraftCheckerSync?.(checkDraft);
+    return () => {
+      onDraftCheckerSync?.(null);
+    };
+  }, [checkDraft, onDraftCheckerSync]);
+
   const draftPreview = useMemo(
-    () =>
-      previewAirlockRedaction(draftBody, {
-        policyMode: draftPolicyMode,
-        glossary: overview?.glossary,
-        blockCategories: draftBlockCategories,
-      }),
-    [draftBlockCategories, draftBody, draftPolicyMode, overview?.glossary],
+    () => checkDraft(draftBody),
+    [checkDraft, draftBody],
   );
 
   useEffect(() => {
@@ -524,7 +771,7 @@ export function ComposerPrivacyShield({
         ? Math.min(window.innerWidth - viewportMargin, activeBoundary.right)
         : window.innerWidth - viewportMargin;
       const availableWidth = Math.max(240, maxRight - minLeft);
-      const targetWidth = Math.min(400, availableWidth);
+      const targetWidth = Math.min(368, availableWidth);
       const clampedLeft = Math.max(
         minLeft,
         Math.min(containerRect.left, maxRight - targetWidth),
@@ -552,59 +799,182 @@ export function ComposerPrivacyShield({
     ? overview.pending_decisions
     : [];
   const glossary = Array.isArray(overview.glossary) ? overview.glossary : [];
-  const policy = overview.policy ?? { mode: "standard" };
+  const policy = overview.policy ?? {
+    mode: "standard" as const,
+    block_categories: [],
+    max_high_risk_before_block: 0,
+    local_classifier_enabled: false,
+  };
   const sessionAudit = overview.session_audit ?? {
     entity_counts: {},
     session_id: "",
     total_masked: 0,
     total_rehydrated: 0,
+    total_requests: 0,
+    pseudonymized_count: 0,
+    blocked_count: 0,
+    allowed_count: 0,
+    last_activity: "",
   };
   const pendingCount = pendingDecisions.length;
   const isOff = policy.mode === "off";
-  const maskedCount =
-    draftPreview.totalMasked > 0
-      ? draftPreview.totalMasked
-      : (sessionAudit.total_masked ?? 0);
-  const hasDanger = pendingCount > 0 || draftPreview.blockedCount > 0;
+  const isDirect = channel.kind === "direct";
+  const isLocal = channel.kind === "local";
+  const hasDanger =
+    pendingCount > 0 ||
+    (!isLocal && !isDirect && !isOff && draftPreview.blockedCount > 0);
+  const hasDirectDraftWarning = isDirect && draftPreview.totalMasked > 0;
+  const hasProtectedDraftMatch =
+    !isLocal && !isDirect && !isOff && draftPreview.totalMasked > 0;
+  const isPausedOnProtected = !isLocal && !isDirect && isOff;
+  const isExpanded =
+    hasDanger ||
+    hasDirectDraftWarning ||
+    hasProtectedDraftMatch ||
+    isPausedOnProtected;
+
   const effectiveDraftOriginal = draftShowOriginal || draftHovered;
-
-  const tabs: readonly SegmentedTab<ShieldPopoverTab>[] = [
-    { id: "airlock", label: t(m.shieldTabAirlock) },
-    { id: "savings", label: t(m.shieldTabSavings) },
-    { id: "jury", label: t(m.shieldTabJury) },
-  ];
-
-  const rawSavings = overview.savings;
-  const savingsLocalCalls = rawSavings?.total_local_calls ?? 0;
-  const savingsCloudCalls = rawSavings?.total_cloud_calls ?? 0;
-  const savingsEscalatedCalls = rawSavings?.total_escalated_calls ?? 0;
-  const savingsMonthSavedUsd = rawSavings?.month_saved_usd ?? 0;
-  const savingsMonthCloudSpentUsd = rawSavings?.month_cloud_spent_usd ?? 0;
-  const savingsTotalSavedTokens = rawSavings?.total_saved_tokens ?? 0;
-  const savingsMonthKey = rawSavings?.monthKey ?? "";
-  const savingsPerTask = Array.isArray(rawSavings?.per_task)
-    ? rawSavings.per_task
+  const recentBackendEvents = Array.isArray(overview.recent_events)
+    ? overview.recent_events
     : [];
-  const hasTrackedUsage =
-    savingsLocalCalls + savingsCloudCalls + savingsEscalatedCalls > 0 ||
-    savingsMonthSavedUsd > 0 ||
-    savingsMonthCloudSpentUsd > 0;
-  const rawOffloadRatio = rawSavings?.local_offload_ratio_pct;
-  const localPct = Math.min(
-    100,
-    Math.max(
-      0,
-      typeof rawOffloadRatio === "number" && Number.isFinite(rawOffloadRatio)
-        ? Math.round(rawOffloadRatio * 10) / 10
-        : 0,
-    ),
+  const activeSessionCategories = ENTITY_CATEGORIES.filter(
+    (category) => (sessionAudit.entity_counts?.[category] ?? 0) > 0,
   );
-  const topWorkloads = [...savingsPerTask]
-    .filter((row) => row && (row.localCalls > 0 || row.cloudCalls > 0))
-    .sort((a, b) => b.savedUsd - a.savedUsd)
-    .slice(0, 4);
-  const runtimeAvail = overview.runtime_availability;
-  const tokenUnit = t(privacyRouterStrings.tokenUnit);
+  const hasSessionHistory =
+    sessionAudit.total_masked > 0 ||
+    sessionAudit.total_rehydrated > 0 ||
+    recentBackendEvents.length > 0 ||
+    recentSent.length > 0;
+  const monthSavedUsd = overview.savings?.month_saved_usd ?? 0;
+
+  const triggerTooltip = isPausedOnProtected
+    ? t(m.shieldTriggerTooltipOff)
+    : isLocal
+      ? t(m.shieldTriggerTooltipLocal)
+      : isDirect
+        ? t(m.shieldTriggerTooltipDirect, { runtime: channel.runtimeLabel })
+        : channel.kind === "protected"
+          ? t(m.shieldTriggerTooltipProtected)
+          : t(m.shieldTriggerTooltipMixed);
+
+  const triggerLabelText = hasDanger
+    ? pendingCount > 0
+      ? t(m.shieldTriggerPending, { count: pendingCount })
+      : t(m.shieldDraftBlocked, { count: draftPreview.blockedCount })
+    : hasDirectDraftWarning
+      ? t(m.shieldTriggerDirectWarn, { count: draftPreview.totalMasked })
+      : hasProtectedDraftMatch
+        ? t(m.shieldTriggerMasked, { count: draftPreview.totalMasked })
+        : isPausedOnProtected
+          ? t(m.shieldTriggerOff)
+          : null;
+
+  const triggerIcon =
+    hasDanger || hasDirectDraftWarning || isPausedOnProtected
+      ? ShieldAlertIcon
+      : isDirect
+        ? Shield01Icon
+        : ShieldCheckIcon;
+
+  const channelBanner = isPausedOnProtected
+    ? {
+        tone: "danger" as const,
+        icon: ShieldAlertIcon,
+        title: t(m.shieldChannelOffTitle),
+        body: t(m.shieldChannelOffBody),
+      }
+    : isLocal
+      ? {
+          tone: "success" as const,
+          icon: ShieldCheckIcon,
+          title: t(m.shieldChannelLocalTitle),
+          body: t(m.shieldChannelLocalBody),
+        }
+      : isDirect
+        ? {
+            tone: "warning" as const,
+            icon: ShieldAlertIcon,
+            title: t(m.shieldChannelDirectTitle, {
+              runtime: channel.runtimeLabel,
+            }),
+            body: t(m.shieldChannelDirectBody, {
+              runtime: channel.runtimeLabel,
+            }),
+          }
+        : channel.kind === "protected"
+          ? {
+              tone: "success" as const,
+              icon: ShieldCheckIcon,
+              title: t(m.shieldChannelProtectedTitle),
+              body: t(m.shieldChannelProtectedBody),
+            }
+          : {
+              tone: "success" as const,
+              icon: ShieldCheckIcon,
+              title: t(m.shieldChannelMixedTitle),
+              body: t(m.shieldChannelMixedBody),
+            };
+
+  function handleSelectPolicyMode(next: PrivacyPolicyMode) {
+    if (next === policy.mode) return;
+    if (isPolicyDowngrade(policy.mode, next)) {
+      setPendingDowngradeMode(next);
+      return;
+    }
+    updatePolicy.mutate({ mode: next });
+  }
+
+  function handleConfirmPolicyDowngrade() {
+    if (!pendingDowngradeMode) return;
+    const targetMode = pendingDowngradeMode;
+    setPendingDowngradeMode(null);
+    updatePolicy.mutate({ mode: targetMode });
+  }
+
+  function handleAddGlossaryTerm() {
+    const trimmed = newTerm.trim();
+    if (trimmed.length < 2) return;
+    const exists = glossary.some(
+      (entry) => entry.term.toLowerCase() === trimmed.toLowerCase(),
+    );
+    if (exists) {
+      setNewTerm("");
+      return;
+    }
+    if (
+      lastRemovedGlossaryEntry?.term.toLowerCase() === trimmed.toLowerCase()
+    ) {
+      setLastRemovedGlossaryEntry(null);
+    }
+    updateGlossary.mutate([
+      ...glossary,
+      { term: trimmed, category: newCategory, whole_word: true },
+    ]);
+    setNewTerm("");
+  }
+
+  function handleRemoveGlossaryTerm(entry: GlossaryEntry) {
+    setLastRemovedGlossaryEntry(entry);
+    updateGlossary.mutate(
+      glossary.filter((current) => current.term !== entry.term),
+    );
+  }
+
+  function handleUndoRemoveGlossaryTerm() {
+    if (!lastRemovedGlossaryEntry) return;
+    const restored = lastRemovedGlossaryEntry;
+    setLastRemovedGlossaryEntry(null);
+    const alreadyPresent = glossary.some(
+      (entry) => entry.term.toLowerCase() === restored.term.toLowerCase(),
+    );
+    if (alreadyPresent) return;
+    updateGlossary.mutate([...glossary, restored]);
+  }
+
+  const quickPolicyModes: readonly PrivacyPolicyMode[] =
+    policy.mode === "permissive"
+      ? ["standard", "strict", "permissive", "off"]
+      : ["standard", "strict", "off"];
 
   return (
     <div
@@ -617,55 +987,65 @@ export function ComposerPrivacyShield({
         aria-haspopup="dialog"
         aria-label={t(m.shieldTriggerAria)}
         className={cn(
-          "inline-flex h-7 max-w-full items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          hasDanger
-            ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
-            : isOff
-              ? "border-border bg-muted/60 text-app-muted hover:text-app-ink"
-              : "border-(--app-status-success-border) bg-(--app-status-success-surface) text-(--app-status-success-text)",
+          "inline-flex h-7 max-w-full items-center justify-center rounded-full text-[11px] font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          isExpanded
+            ? cn(
+                "gap-1.5 border px-2",
+                hasDanger
+                  ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
+                  : hasDirectDraftWarning
+                    ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
+                    : isPausedOnProtected
+                      ? "border-border bg-muted/60 text-app-muted hover:text-app-ink"
+                      : "border-(--app-status-success-border) bg-(--app-status-success-surface) text-(--app-status-success-text)",
+              )
+            : cn(
+                "w-7 border-0 bg-transparent hover:bg-muted/70",
+                open && "bg-muted/80",
+                isDirect
+                  ? "text-app-muted/75 hover:text-app-ink"
+                  : isLocal
+                    ? "text-app-muted/85 hover:text-app-ink"
+                    : "text-(--app-status-success-text)/80 hover:text-(--app-status-success-text)",
+              ),
         )}
+        data-composer-privacy-shield-state={
+          isExpanded ? "active" : isDirect ? "ambient-direct" : "ambient"
+        }
         data-composer-privacy-shield-trigger="true"
         onClick={() => setOpen((current) => !current)}
         ref={triggerRef}
+        title={triggerTooltip}
         type="button"
       >
-        <Icon
-          className="shrink-0"
-          icon={hasDanger ? ShieldAlertIcon : ShieldCheckIcon}
-          size={13}
-        />
-        <span className="truncate tabular-nums">
-          {pendingCount > 0
-            ? t(m.shieldTriggerPending, { count: pendingCount })
-            : isOff
-              ? `${t(m.shieldTriggerLabel)} · ${t(m.shieldTriggerOff)}`
-              : maskedCount > 0
-                ? t(m.shieldTriggerMasked, { count: maskedCount })
-                : t(m.shieldTriggerLabel)}
-        </span>
+        <Icon className="shrink-0" icon={triggerIcon} size={14} />
+        {triggerLabelText ? (
+          <span className="truncate tabular-nums">{triggerLabelText}</span>
+        ) : null}
       </button>
 
       {open ? (
         <div
           aria-label={t(m.shieldPopoverTitle)}
-          className="fixed inset-x-3 bottom-20 z-40 flex max-h-[min(34rem,calc(100dvh-7rem))] flex-col gap-3 overflow-y-auto rounded-2xl border border-border bg-popover p-4 text-app-ink shadow-xl sm:absolute sm:inset-x-auto sm:bottom-[calc(100%+8px)] sm:left-0 sm:w-[min(25rem,calc(100vw-2rem))] sm:max-w-[min(25rem,calc(100vw-2rem))]"
+          className="fixed inset-x-3 bottom-20 z-40 flex max-h-[min(34rem,calc(100dvh-7rem))] flex-col gap-3 overflow-y-auto rounded-2xl border border-border bg-popover p-4 text-app-ink shadow-xl sm:absolute sm:inset-x-auto sm:bottom-[calc(100%+8px)] sm:left-0 sm:w-[min(23rem,calc(100vw-2rem))] sm:max-w-[min(23rem,calc(100vw-2rem))]"
           data-composer-privacy-shield-popover="true"
           id={dialogId}
           ref={popoverRef}
           role="dialog"
           style={popoverStyle}
         >
+          {/* Header */}
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <Icon
                 className={
-                  hasDanger
+                  channelBanner.tone === "danger"
                     ? "shrink-0 text-(--app-status-danger-text)"
-                    : isOff
-                      ? "shrink-0 text-app-muted"
+                    : channelBanner.tone === "warning"
+                      ? "shrink-0 text-(--app-status-warning-text)"
                       : "shrink-0 text-(--app-status-success-text)"
                 }
-                icon={hasDanger ? ShieldAlertIcon : ShieldCheckIcon}
+                icon={channelBanner.icon}
                 size={16}
               />
               <h2 className="truncate text-sm font-semibold text-app-ink">
@@ -686,260 +1066,561 @@ export function ComposerPrivacyShield({
             </Button>
           </div>
 
-          <SegmentedTabs
-            items={tabs}
-            label={t(m.shieldPopoverTitle)}
-            onChange={setActiveTab}
-            value={activeTab}
-          />
-
-          {activeTab === "airlock" ? (
-            <div className="flex flex-col gap-3">
-              <p className="rounded-lg border border-border/70 bg-muted/40 px-2.5 py-1.5 text-[11px] leading-relaxed text-app-muted">
-                {t(m.shieldScopeNotice)}
+          {/* Honest Channel Status Banner */}
+          <div
+            className={cn(
+              "flex items-start gap-2.5 rounded-xl border px-3 py-2.5 text-xs",
+              channelBanner.tone === "danger"
+                ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface)"
+                : channelBanner.tone === "warning"
+                  ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface)"
+                  : "border-(--app-status-success-border) bg-(--app-status-success-surface)",
+            )}
+            data-privacy-channel-banner={channel.kind}
+          >
+            <Icon
+              className={cn(
+                "mt-0.5 shrink-0",
+                channelBanner.tone === "danger"
+                  ? "text-(--app-status-danger-text)"
+                  : channelBanner.tone === "warning"
+                    ? "text-(--app-status-warning-text)"
+                    : "text-(--app-status-success-text)",
+              )}
+              icon={channelBanner.icon}
+              size={15}
+            />
+            <div className="min-w-0 flex-1">
+              <p className="font-semibold text-app-ink">
+                {channelBanner.title}
               </p>
+              <p className="mt-0.5 text-[11px] leading-relaxed text-app-muted">
+                {channelBanner.body}
+              </p>
+            </div>
+          </div>
 
-              {/* Draft dual-view raw vs redacted toggle */}
-              <section className="flex flex-col gap-1.5 rounded-xl border border-border/80 bg-muted/20 p-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-app-ink">
-                    {t(m.shieldDraftPreviewTitle)}
-                  </span>
-                  {draftPreview.totalMasked > 0 ? (
-                    <button
-                      aria-pressed={draftShowOriginal}
-                      className="rounded-full border border-border bg-background px-2 py-0.5 text-[10px] font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      data-airlock-popover-draft-toggle="true"
-                      onClick={() => {
-                        setDraftShowOriginal((prev) => !prev);
-                        setDraftHovered(false);
-                      }}
-                      title={t(m.shieldHoverHint)}
-                      type="button"
-                    >
-                      {effectiveDraftOriginal
-                        ? t(m.shieldViewOriginal)
-                        : t(m.shieldViewCloud)}
-                    </button>
-                  ) : null}
-                </div>
-                {draftPreview.totalMasked > 0 ? (
-                  <div
-                    className="max-h-24 overflow-y-auto rounded-lg bg-background px-2 py-1.5"
-                    data-airlock-popover-draft-preview="true"
-                    onMouseEnter={() => setDraftHovered(true)}
-                    onMouseLeave={() => setDraftHovered(false)}
-                  >
-                    <RenderedDualViewText
-                      preview={draftPreview}
-                      showOriginal={effectiveDraftOriginal}
-                    />
-                  </div>
-                ) : (
-                  <p className="text-[11px] text-app-muted">
-                    {t(m.shieldDraftClean)}
+          {/* Pending High-Risk Decisions */}
+          {pendingDecisions.length > 0 ? (
+            <section
+              aria-label={t(pr.shieldPendingTitle)}
+              className="flex flex-col gap-2 rounded-xl border border-destructive/30 bg-(--app-status-danger-surface) p-3"
+              data-privacy-decision-card="true"
+            >
+              <div className="flex items-center gap-2">
+                <Icon
+                  className="shrink-0 text-destructive"
+                  icon={ShieldAlertIcon}
+                  size={15}
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-semibold text-app-ink">
+                    {t(pr.shieldPendingTitle)}
                   </p>
-                )}
-              </section>
-
-              {recentSent.length > 0 ? (
-                <section className="flex flex-col gap-1.5">
-                  <span className="text-[11px] font-medium text-app-muted">
-                    {t(m.shieldRecentSentTitle)}
-                  </span>
-                  <div className="flex flex-col gap-1.5">
-                    {recentSent.slice(0, 3).map((record) => (
-                      <SentRecordDualRow
-                        key={record.messageId}
-                        record={record}
-                      />
+                  <p className="text-[11px] text-app-muted">
+                    {t(pr.shieldPendingDescription)}
+                  </p>
+                </div>
+              </div>
+              {pendingDecisions.map((decision) => (
+                <div
+                  className="flex flex-col gap-2 rounded-lg bg-app-surface p-2.5 shadow-outline"
+                  key={decision.decision_id}
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {ENTITY_CATEGORIES.filter(
+                      (cat) => (decision.entity_counts?.[cat] ?? 0) > 0,
+                    ).map((cat) => (
+                      <StatusPill key={cat} tone="danger">
+                        {t(categoryMessage(cat))} ×
+                        {String(decision.entity_counts?.[cat] ?? 0)}
+                      </StatusPill>
                     ))}
                   </div>
-                </section>
-              ) : null}
-
-              <PrivacyAirlockControls
-                compact
-                glossary={glossary}
-                isPurging={purgeSession.isPending}
-                isSubmittingDecision={submitDecision.isPending}
-                isUpdatingGlossary={updateGlossary.isPending}
-                isUpdatingPolicy={updatePolicy.isPending}
-                onPolicyModeChange={(mode: PrivacyPolicyMode) =>
-                  updatePolicy.mutate({ mode })
-                }
-                onPurgeSession={(sessionId: string) => {
-                  purgeVolatileAirlockMessages();
-                  purgeSession.mutate(sessionId);
-                }}
-                onSubmitDecision={(
-                  decisionId: string,
-                  choice: DecisionChoice,
-                ) => submitDecision.mutate({ decisionId, choice })}
-                onUpdateGlossary={(entries: readonly GlossaryEntry[]) =>
-                  updateGlossary.mutate(entries)
-                }
-                pendingDecisions={pendingDecisions}
-                policy={policy}
-                sessionAudit={sessionAudit}
-              />
-            </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      data-voice-risk="never"
+                      disabled={submitDecision.isPending}
+                      onClick={() =>
+                        submitDecision.mutate({
+                          decisionId: decision.decision_id,
+                          choice: "pseudonymize_and_send",
+                        })
+                      }
+                      size="compact"
+                      tone="primary"
+                    >
+                      {t(pr.decisionPseudonymizeAndSend)}
+                    </Button>
+                    <Button
+                      disabled={submitDecision.isPending}
+                      onClick={() =>
+                        submitDecision.mutate({
+                          decisionId: decision.decision_id,
+                          choice: "fallback_local",
+                        })
+                      }
+                      size="compact"
+                      tone="secondary"
+                    >
+                      {t(pr.decisionFallbackLocal)}
+                    </Button>
+                    <Button
+                      data-voice-risk="never"
+                      disabled={submitDecision.isPending}
+                      onClick={() =>
+                        submitDecision.mutate({
+                          decisionId: decision.decision_id,
+                          choice: "abort",
+                        })
+                      }
+                      size="compact"
+                      tone="danger"
+                    >
+                      {t(pr.decisionAbort)}
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </section>
           ) : null}
 
-          {activeTab === "savings" ? (
+          {/* Protection Level Segmented Control */}
+          <section className="flex flex-col gap-1.5">
+            <span className="text-xs font-medium text-app-ink">
+              {t(pr.policyLevelLabel)}
+            </span>
             <div
-              className="flex flex-col gap-3"
-              data-composer-savings-ledger="true"
+              aria-label={t(pr.shieldPolicyModeAria)}
+              className="grid gap-1 rounded-xl bg-muted/70 p-1"
+              role="group"
+              style={{
+                gridTemplateColumns: `repeat(${String(quickPolicyModes.length)}, minmax(0, 1fr))`,
+              }}
             >
-              <div className="flex flex-col gap-1 rounded-xl border border-border/80 bg-muted/25 p-3">
-                <div className="flex items-center justify-between gap-2 text-xs text-app-muted">
-                  <span className="inline-flex items-center gap-1.5 font-medium">
-                    <Icon
-                      className="text-(--app-status-success-text)"
-                      icon={CoinsDollarIcon}
-                      size={14}
-                    />
-                    {t(m.savingsCompactSaved)}
-                  </span>
-                  <span className="font-mono text-[11px] tabular-nums">
-                    {savingsMonthKey}
-                  </span>
-                </div>
-                {hasTrackedUsage ? (
-                  <>
-                    <div className="flex flex-wrap items-baseline gap-2">
-                      <span className="text-2xl font-bold tracking-tight text-app-ink tabular-nums">
-                        {formatUsdAmount(savingsMonthSavedUsd)}
-                      </span>
-                      <span className="rounded-full bg-(--app-status-success-surface) px-2 py-0.5 text-[11px] font-medium text-(--app-status-success-text) tabular-nums">
-                        {formatTokenVolume(savingsTotalSavedTokens, tokenUnit)}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex items-center justify-between text-[11px] text-app-muted tabular-nums">
-                      <span>
-                        {t(m.savingsCompactLocalRatio, { pct: localPct })}
-                      </span>
-                      <span>
-                        {t(m.savingsCompactSpent, {
-                          amount: formatUsdAmount(savingsMonthCloudSpentUsd),
-                        })}
-                      </span>
-                    </div>
-                    <div
-                      aria-label={t(m.savingsCompactTitle)}
-                      aria-valuemax={100}
-                      aria-valuemin={0}
-                      aria-valuenow={Math.round(localPct)}
-                      className="mt-1 h-2 w-full overflow-hidden rounded-full bg-muted"
-                      role="progressbar"
-                    >
-                      <div
-                        className="h-full rounded-full bg-telemetry-weights transition-[width] duration-300 motion-reduce:transition-none"
-                        style={{ width: `${String(localPct)}%` }}
-                      />
-                    </div>
-                    <p className="mt-1.5 text-[11px] text-app-muted tabular-nums">
-                      {t(m.savingsCompactCalls, {
-                        local: savingsLocalCalls,
-                        cloud: savingsCloudCalls,
-                        escalated: savingsEscalatedCalls,
-                      })}
-                    </p>
-                  </>
-                ) : (
-                  <p
-                    className="mt-1 text-xs leading-relaxed text-app-muted"
-                    data-savings-zero-usage="true"
+              {quickPolicyModes.map((modeOption) => {
+                const selected = policy.mode === modeOption;
+                const voiceRisk =
+                  modeOption === "off"
+                    ? "never"
+                    : modeOption === "permissive"
+                      ? "confirm"
+                      : undefined;
+                return (
+                  <button
+                    aria-pressed={selected}
+                    className={cn(
+                      "rounded-lg px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      selected
+                        ? "bg-background text-app-ink shadow-xs"
+                        : "text-app-muted hover:text-app-ink",
+                    )}
+                    data-policy-mode-option={modeOption}
+                    data-voice-risk={voiceRisk}
+                    disabled={updatePolicy.isPending}
+                    key={modeOption}
+                    onClick={() => handleSelectPolicyMode(modeOption)}
+                    type="button"
                   >
-                    {t(m.savingsCompactEmpty)}
-                  </p>
+                    {t(policyModeBadgeMessage(modeOption))}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[11px] leading-relaxed text-app-muted">
+              {t(policyDescriptionMessage(policy.mode))}
+            </p>
+            {pendingDowngradeMode ? (
+              <ConfirmDialog
+                confirmLabel={t(
+                  pendingDowngradeMode === "off"
+                    ? pr.policyDowngradeOffAction
+                    : pr.policyDowngradePermissiveAction,
                 )}
-              </div>
+                confirmTone="danger"
+                description={t(
+                  pendingDowngradeMode === "off"
+                    ? pr.policyDowngradeOffDescription
+                    : pr.policyDowngradePermissiveDescription,
+                )}
+                onCancel={() => setPendingDowngradeMode(null)}
+                onConfirm={handleConfirmPolicyDowngrade}
+                pending={updatePolicy.isPending}
+                title={t(
+                  pendingDowngradeMode === "off"
+                    ? pr.policyDowngradeOffTitle
+                    : pr.policyDowngradePermissiveTitle,
+                )}
+                voiceRisk={pendingDowngradeMode === "off" ? "never" : "confirm"}
+              />
+            ) : null}
+          </section>
 
-              {runtimeAvail ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/20 px-3 py-2 text-[11px]">
-                  <StatusPill
-                    tone={
-                      runtimeAvail.effectiveLocalAvailable
-                        ? "success"
-                        : runtimeAvail.memoryArbiterYielded
-                          ? "warning"
-                          : "neutral"
-                    }
-                  >
-                    <Icon
-                      className="mr-1 inline-block"
-                      icon={CpuIcon}
-                      size={11}
-                    />
-                    {runtimeAvail.effectiveLocalAvailable
-                      ? t(m.savingsRuntimeLocalReady)
-                      : runtimeAvail.memoryArbiterYielded
-                        ? t(m.savingsRuntimeYielded)
-                        : t(m.savingsRuntimeCloudOnly)}
-                  </StatusPill>
-                  {runtimeAvail.activeLocalModelId ? (
-                    <span className="truncate font-mono text-[10px] text-app-muted">
-                      {t(m.savingsRuntimeModel, {
-                        model: runtimeAvail.activeLocalModelId,
-                      })}
-                    </span>
-                  ) : null}
+          {/* Smart Hybrid (Local-First) Escalation Controls */}
+          {isLocal || policy.hybrid_escalation?.enabled ? (
+            <section
+              className="flex flex-col gap-2 rounded-xl border border-border/80 bg-muted/20 p-2.5"
+              data-smart-hybrid-controls="true"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-app-ink">
+                  {t(m.smartHybridSectionTitle)}
+                </span>
+                <Button
+                  aria-pressed={Boolean(policy.hybrid_escalation?.enabled)}
+                  data-smart-hybrid-toggle="true"
+                  data-voice-risk="never"
+                  disabled={updatePolicy.isPending}
+                  onClick={() => {
+                    const current = policy.hybrid_escalation;
+                    const next: PrivacyHybridEscalationPolicy = {
+                      enabled: !current?.enabled,
+                      cloud_partner_runtime:
+                        current?.cloud_partner_runtime || "claude",
+                      cloud_partner_model: current?.cloud_partner_model ?? "",
+                      auto_escalate_complex:
+                        current?.auto_escalate_complex ?? true,
+                      silent_level1: current?.silent_level1 ?? true,
+                    };
+                    updatePolicy.mutate({ hybrid_escalation: next });
+                  }}
+                  size="compact"
+                  tone={
+                    policy.hybrid_escalation?.enabled ? "primary" : "secondary"
+                  }
+                >
+                  {policy.hybrid_escalation?.enabled
+                    ? t(m.smartHybridToggleOn)
+                    : t(m.smartHybridToggleOff)}
+                </Button>
+              </div>
+              <p className="text-[11px] leading-relaxed text-app-muted">
+                {t(m.smartHybridSectionDesc)}
+              </p>
+              {policy.hybrid_escalation?.enabled ? (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-app-muted">
+                    {t(m.smartHybridPartnerLabel)}
+                  </span>
+                  <div className="w-36">
+                    <Select
+                      aria-label={t(m.smartHybridPartnerAria)}
+                      disabled={updatePolicy.isPending}
+                      onValueChange={(nextPartner) => {
+                        const current = policy.hybrid_escalation;
+                        updatePolicy.mutate({
+                          hybrid_escalation: {
+                            enabled: true,
+                            cloud_partner_runtime: nextPartner,
+                            cloud_partner_model:
+                              current?.cloud_partner_model ?? "",
+                            auto_escalate_complex:
+                              current?.auto_escalate_complex ?? true,
+                            silent_level1: current?.silent_level1 ?? true,
+                          },
+                        });
+                      }}
+                      value={
+                        policy.hybrid_escalation.cloud_partner_runtime ||
+                        "claude"
+                      }
+                    >
+                      <SelectItem value="claude">Claude Code</SelectItem>
+                      <SelectItem value="codex">Codex</SelectItem>
+                      <SelectItem value="opencode">OpenCode</SelectItem>
+                      <SelectItem value="antigravity">Antigravity</SelectItem>
+                    </Select>
+                  </div>
                 </div>
               ) : null}
+            </section>
+          ) : null}
 
-              {topWorkloads.length > 0 ? (
-                <ul className="divide-y divide-border/60 rounded-xl border border-border/80 text-xs">
-                  {topWorkloads.map((row) => (
-                    <li
-                      className="flex items-center justify-between gap-2 px-3 py-2"
-                      key={row.taskKind}
+          {/* Live Draft Preview (only when draft actually contains sensitive matches) */}
+          {!isLocal && draftPreview.totalMasked > 0 ? (
+            <section className="flex flex-col gap-1.5 rounded-xl border border-border/80 bg-muted/20 p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-app-ink">
+                  {t(m.shieldDraftPreviewTitle)}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {isDirect && onReplaceDraftBody ? (
+                    <button
+                      className="rounded-full bg-foreground px-2 py-0.5 text-[10px] font-medium text-background transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={() =>
+                        onReplaceDraftBody(draftPreview.redactedText)
+                      }
+                      type="button"
                     >
-                      <span className="truncate text-app-ink">
-                        {t(workloadLabelMessage(row.taskKind))}
-                      </span>
-                      <span className="shrink-0 font-mono text-[11px] text-(--app-status-success-text) tabular-nums">
-                        {formatUsdAmount(row.savedUsd)}
+                      {t(m.shieldDraftMaskInPlace)}
+                    </button>
+                  ) : null}
+                  <button
+                    aria-pressed={draftShowOriginal}
+                    className="rounded-full border border-border bg-background px-2 py-0.5 text-[10px] font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    data-airlock-popover-draft-toggle="true"
+                    onClick={() => {
+                      setDraftShowOriginal((prev) => !prev);
+                      setDraftHovered(false);
+                    }}
+                    title={t(m.shieldHoverHint)}
+                    type="button"
+                  >
+                    {effectiveDraftOriginal
+                      ? t(m.shieldViewOriginal)
+                      : t(m.shieldViewCloud)}
+                  </button>
+                </div>
+              </div>
+              <div
+                className="max-h-24 overflow-y-auto rounded-lg bg-background px-2 py-1.5"
+                data-airlock-popover-draft-preview="true"
+                onMouseEnter={() => setDraftHovered(true)}
+                onMouseLeave={() => setDraftHovered(false)}
+              >
+                <RenderedDualViewText
+                  preview={draftPreview}
+                  showOriginal={effectiveDraftOriginal}
+                />
+              </div>
+            </section>
+          ) : null}
+
+          {/* Session Protection Summary (only when items were actually protected) */}
+          {hasSessionHistory ? (
+            <section className="flex flex-col gap-2 rounded-xl border border-border/80 bg-muted/20 p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-app-ink">
+                  {t(pr.shieldSessionProtectedHeading)}
+                </span>
+                {sessionAudit.total_rehydrated > 0 ? (
+                  <span className="rounded-full bg-(--app-status-success-surface) px-2 py-0.5 text-[10px] font-medium text-(--app-status-success-text) tabular-nums">
+                    {t(pr.shieldRestoredBadge, {
+                      count: sessionAudit.total_rehydrated,
+                    })}
+                  </span>
+                ) : null}
+              </div>
+              {activeSessionCategories.length > 0 ? (
+                <ul
+                  className="flex flex-wrap gap-1.5"
+                  data-privacy-category-list="true"
+                >
+                  {activeSessionCategories.map((category) => (
+                    <li
+                      className="inline-flex items-center gap-1 rounded-full bg-background px-2 py-0.5 text-[11px] text-app-ink shadow-xs"
+                      key={category}
+                    >
+                      <span>{t(categoryMessage(category))}</span>
+                      <span className="font-mono font-semibold tabular-nums">
+                        {String(sessionAudit.entity_counts[category] ?? 0)}
                       </span>
                     </li>
                   ))}
                 </ul>
-              ) : hasTrackedUsage ? (
-                <p className="text-xs text-app-muted">
-                  {t(m.savingsCompactEmpty)}
-                </p>
               ) : null}
+              {recentBackendEvents.length > 0 ? (
+                <BackendAirlockEventsList events={recentBackendEvents} />
+              ) : null}
+              {recentSent.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-[11px] text-app-muted">
+                    {t(m.shieldRecentSentTitle)}
+                  </span>
+                  {recentSent.slice(0, 3).map((record) => (
+                    <SentRecordDualRow key={record.messageId} record={record} />
+                  ))}
+                </div>
+              ) : null}
+            </section>
+          ) : null}
 
+          {/* Protected Custom Terms */}
+          <section className="flex flex-col gap-2">
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-xs font-medium text-app-ink">
+                {t(pr.glossaryHeading)}
+              </span>
+              <span className="text-[11px] text-app-muted">
+                {t(pr.glossaryHint)}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                aria-label={t(pr.glossaryTermLabel)}
+                className="h-8 min-w-0 flex-1 rounded-lg border border-border bg-background px-2.5 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                onChange={(event) => setNewTerm(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                    return;
+                  }
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    handleAddGlossaryTerm();
+                  }
+                }}
+                placeholder={t(pr.glossaryTermPlaceholder)}
+                type="text"
+                value={newTerm}
+              />
+              <div className="w-24 shrink-0">
+                <Select
+                  aria-label={t(pr.glossaryCategoryAria)}
+                  onValueChange={(value) => {
+                    if (isEntityCategory(value)) {
+                      setNewCategory(value);
+                    }
+                  }}
+                  value={newCategory}
+                >
+                  {GLOSSARY_CATEGORIES.map((cat) => (
+                    <SelectItem key={cat} value={cat}>
+                      {t(categoryMessage(cat))}
+                    </SelectItem>
+                  ))}
+                </Select>
+              </div>
+              <Button
+                aria-label={t(pr.glossaryAddAction)}
+                disabled={newTerm.trim().length < 2 || updateGlossary.isPending}
+                loading={updateGlossary.isPending}
+                onClick={handleAddGlossaryTerm}
+                size="compactIcon"
+                tone="primary"
+              >
+                {updateGlossary.isPending ? null : (
+                  <Icon icon={PlusSignIcon} size={14} />
+                )}
+              </Button>
+            </div>
+            {glossary.length > 0 ? (
+              <ul
+                className="flex flex-wrap gap-1.5"
+                data-privacy-glossary-list="true"
+              >
+                {glossary.map((entry) => (
+                  <li
+                    className="inline-flex max-w-full items-center gap-1 rounded-full bg-muted py-0.5 pl-2.5 pr-1 text-[11px] text-app-ink"
+                    key={`${entry.category}:${entry.term}`}
+                  >
+                    <span className="truncate font-medium">{entry.term}</span>
+                    <button
+                      aria-label={t(pr.glossaryRemoveAria, {
+                        term: entry.term,
+                      })}
+                      className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      data-voice-risk="never"
+                      disabled={updateGlossary.isPending}
+                      onClick={() => handleRemoveGlossaryTerm(entry)}
+                      type="button"
+                    >
+                      <Icon icon={Cancel01Icon} size={11} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            {lastRemovedGlossaryEntry ? (
+              <div
+                className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-2.5 py-1 text-[11px] text-app-ink"
+                data-privacy-glossary-undo="true"
+                role="status"
+              >
+                <span className="truncate">
+                  {t(pr.glossaryRemovedNotice, {
+                    term: lastRemovedGlossaryEntry.term,
+                  })}
+                </span>
+                <Button
+                  disabled={updateGlossary.isPending}
+                  onClick={handleUndoRemoveGlossaryTerm}
+                  size="compact"
+                  tone="ghost"
+                >
+                  {t(pr.glossaryUndoRemove)}
+                </Button>
+              </div>
+            ) : null}
+          </section>
+
+          {/* Quiet Footer */}
+          <div className="flex flex-col gap-2 border-t border-border/70 pt-2.5 text-[11px] text-app-muted">
+            <div className="flex items-start gap-1.5">
+              <Icon
+                className="mt-0.5 shrink-0 text-(--app-status-success-text)"
+                icon={LockIcon}
+                size={12}
+              />
+              <span>{t(pr.shieldMemoryFooterNote)}</span>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <Link
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-border bg-background px-3 py-2 text-xs font-medium text-app-ink transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex items-center gap-1 font-medium text-app-ink transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onClick={() => setOpen(false)}
                 to={`/t/${encodeURIComponent(tenantId)}/settings/privacy-router?computer=${encodeURIComponent(computerId)}`}
               >
                 <span>{t(m.shieldOpenFullSettings)}</span>
-                <Icon icon={LinkSquare02Icon} size={13} />
+                {monthSavedUsd > 0 ? (
+                  <span className="rounded-full bg-(--app-status-success-surface) px-1.5 py-px text-[10px] font-medium text-(--app-status-success-text) tabular-nums">
+                    {t(m.shieldSavingsBadge, {
+                      amount: formatUsdAmount(monthSavedUsd),
+                    })}
+                  </span>
+                ) : null}
+                <Icon icon={LinkSquare02Icon} size={12} />
               </Link>
+              {hasSessionHistory ? (
+                <button
+                  className="text-[11px] text-app-muted underline-offset-2 hover:text-destructive hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  data-privacy-purge-vault="true"
+                  data-voice-risk="never"
+                  disabled={purgeSession.isPending}
+                  onClick={() => setConfirmPurgeOpen(true)}
+                  type="button"
+                >
+                  {purgeSession.isPending
+                    ? t(pr.shieldPurgingVault)
+                    : t(pr.shieldClearSessionLink)}
+                </button>
+              ) : null}
             </div>
-          ) : null}
+          </div>
 
-          {activeTab === "jury" ? (
-            <div className="flex flex-col gap-3 rounded-xl border border-border/80 bg-muted/20 p-3">
-              <p className="text-xs leading-relaxed text-app-muted">
-                {t(m.juryQuickIntro)}
-              </p>
-              <Button
-                onClick={() => {
-                  setOpen(false);
-                  onOpenJury(draftBody.trim() || undefined);
-                }}
-                size="compact"
-                tone="primary"
-              >
-                <Icon icon={JudgeIcon} size={14} />
-                {draftBody.trim()
-                  ? t(m.juryQuickLaunchWithDraft)
-                  : t(m.juryQuickLaunch)}
-              </Button>
-            </div>
+          {confirmPurgeOpen ? (
+            <ModalDialog
+              closeOnBackdrop={!purgeSession.isPending}
+              description={t(pr.shieldPurgeConfirmDescription)}
+              footer={
+                <>
+                  <Button
+                    disabled={purgeSession.isPending}
+                    onClick={() => setConfirmPurgeOpen(false)}
+                    tone="secondary"
+                  >
+                    {t(commonMessages.cancel)}
+                  </Button>
+                  <Button
+                    data-voice-risk="never"
+                    loading={purgeSession.isPending}
+                    onClick={() => {
+                      setConfirmPurgeOpen(false);
+                      purgeVolatileAirlockMessages();
+                      purgeSession.mutate(sessionAudit.session_id);
+                    }}
+                    tone="danger"
+                  >
+                    {t(pr.shieldPurgeConfirmAction)}
+                  </Button>
+                </>
+              }
+              onClose={() => {
+                if (!purgeSession.isPending) setConfirmPurgeOpen(false);
+              }}
+              size="sm"
+              title={t(pr.shieldPurgeConfirmTitle)}
+            >
+              {null}
+            </ModalDialog>
           ) : null}
         </div>
       ) : null}

@@ -454,8 +454,11 @@ export class TrayModule implements Module, DesktopTrayHost {
       case "open-action-center-running":
         this.#openActionCenter(ACTION_CENTER_RUNNING_NAVIGATE_PATH);
         break;
+      case "quick-panel":
+        ctx.get<QuickNoteModule>("QuickNote").show("ask");
+        break;
       case "quick-note":
-        ctx.get<QuickNoteModule>("QuickNote").show();
+        ctx.get<QuickNoteModule>("QuickNote").show("note");
         break;
       case "mobile-companion":
         this.#optional<MobileCompanionModule>("MobileCompanion")?.show();

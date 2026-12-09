@@ -1,0 +1,175 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { describe, expect, it, vi } from "vitest";
+
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import { AmbientStatusBar } from "./ambient-status-bar";
+
+describe("AmbientStatusBar", () => {
+  it("displays online local computer, subscription quota summary, and live running activity", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          computer_id: "comp-mac-1",
+          display_name: "MacBook Pro",
+          enrolled_at: "2026-08-01T00:00:00Z",
+          last_seen_at: "2026-12-09T09:00:00Z",
+          platform: "darwin",
+          runtimes: [{ status: "ready", type: "claude" }],
+          status: "online",
+        },
+      ],
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts",
+      () => ({
+        accounts: [],
+        computer_id: "comp-mac-1",
+        summary: {
+          auth_expired_profiles: 0,
+          disabled_profiles: 0,
+          rate_limited_profiles: 1,
+          ready_profiles: 2,
+          total_cache_read_tokens: 0,
+          total_input_tokens: 8_400,
+          total_output_tokens: 4_000,
+          total_profiles: 3,
+          total_requests: 19,
+        },
+        viewer_is_owner: true,
+      }),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
+      failed_room_ids: [],
+      running_room_ids: ["room-all"],
+      running_tasks: [
+        {
+          assignee_agent_id: "agent-1",
+          origin_room_id: "room-all",
+          started_at: "2026-12-09T08:59:00Z",
+          status: "running",
+          task_id: "task-1",
+          title: "Summarize release notes",
+          work_item_id: "wi-1",
+        },
+      ],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      counts: {
+        approval_requests: 1,
+        blocked_work_items: 0,
+        failed_tasks: 0,
+        total: 1,
+        unread_mentions: 0,
+      },
+      items: [],
+    }));
+
+    const onOpenActionCenter = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <AmbientStatusBar
+              onOpenActionCenter={onOpenActionCenter}
+              rooms={runtime.seed.rooms}
+              tenantId="tenant-northstar"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const computerLink = await screen.findByTestId("status-bar-computer");
+    expect(computerLink).toHaveTextContent("MacBook Pro online");
+    expect(computerLink).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/computers",
+    );
+
+    const quotaLink = await screen.findByTestId("status-bar-quota");
+    expect(quotaLink).toHaveTextContent("Quota 2/3 (1 cooling)");
+    expect(quotaLink).toHaveTextContent("12.4K tokens");
+    expect(quotaLink).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/models",
+    );
+
+    const activityButton = screen.getByTestId("status-bar-activity");
+    await waitFor(() => {
+      expect(activityButton).toHaveTextContent("1 running");
+      expect(activityButton).toHaveTextContent("1 needs you");
+    });
+    fireEvent.click(activityButton);
+    expect(onOpenActionCenter).toHaveBeenCalledWith("running");
+  });
+
+  it("falls back gracefully when computers are offline and workspace is idle", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          computer_id: "comp-1",
+          display_name: "Studio Mac",
+          enrolled_at: "2026-08-01T00:00:00Z",
+          last_seen_at: "2026-12-09T09:00:00Z",
+          platform: "darwin",
+          runtimes: [],
+          status: "offline",
+        },
+      ],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
+      failed_room_ids: [],
+      running_room_ids: [],
+      running_tasks: [],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      counts: {
+        approval_requests: 0,
+        blocked_work_items: 0,
+        failed_tasks: 0,
+        total: 0,
+        unread_mentions: 0,
+      },
+      items: [],
+    }));
+
+    const onOpenActionCenter = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <AmbientStatusBar
+              onOpenActionCenter={onOpenActionCenter}
+              rooms={runtime.seed.rooms}
+              tenantId="tenant-northstar"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByTestId("status-bar-computer")).toHaveTextContent(
+      "Computer offline",
+    );
+    expect(screen.queryByTestId("status-bar-quota")).toBeNull();
+    const activityButton = screen.getByTestId("status-bar-activity");
+    expect(activityButton).toHaveTextContent("Idle");
+    fireEvent.click(activityButton);
+    expect(onOpenActionCenter).toHaveBeenCalledWith("needs-you");
+  });
+});

@@ -360,23 +360,79 @@ func AntigravityCredentialRevision(environment map[string]string) string {
 		cancel()
 		switch status {
 		case AntigravityKeychainFound:
-			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\x00gen\x00%d\n",
-				AntigravityStorageKeychain, meta.Fingerprint(), currentAntigravitySwitchGeneration())
+			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\n",
+				AntigravityStorageKeychain, meta.Fingerprint())
 		case AntigravityKeychainNotFound:
-			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00not_found\x00gen\x00%d\n",
-				AntigravityStorageFileStore, currentAntigravitySwitchGeneration())
+			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00not_found\n",
+				AntigravityStorageFileStore)
 		default:
-			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00unavailable\x00gen\x00%d\n",
-				AntigravityStorageFileStore, currentAntigravitySwitchGeneration())
+			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00unavailable\n",
+				AntigravityStorageFileStore)
 		}
 	} else {
-		_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00skipped\x00gen\x00%d\n",
-			baseline, currentAntigravitySwitchGeneration())
+		_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00skipped\n", baseline)
 	}
 
 	writeAntigravitySeedFileHash(sum, sourceDir, filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile), antigravityKeyringMarkerRel)
 	writeAntigravitySeedFileHash(sum, sourceDir, antigravityOAuthTokenFile, antigravityOAuthTokenFile)
 	return hex.EncodeToString(sum.Sum(nil))
+}
+
+// AntigravityAccountIdentityFingerprint returns a zero-prompt SHA-256
+// fingerprint of the active Antigravity account identity that remains stable
+// across routine OAuth access-token refreshes. Unlike
+// AntigravityCredentialRevision (which tracks Keychain `mdat` and raw token
+// bytes for CAS conflict detection), this fingerprint ignores Keychain `mdat`
+// and file-store `access_token`/`expiry` rewrites for the same account while
+// still changing on account switches, Keychain logout/relogin (`cdat` or
+// absence), and storage mode changes.
+func AntigravityAccountIdentityFingerprint(environment map[string]string) string {
+	sourceDir := AntigravityUserAppDataDir(environment)
+	if sourceDir == "" {
+		return ""
+	}
+	sum := sha256.New()
+	eligible, baseline := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, sourceDir)
+	if eligible {
+		ctx, cancel := context.WithTimeout(context.Background(), antigravityKeychainTimeout)
+		meta, status, _ := probeAntigravityKeychainMetadata(ctx)
+		cancel()
+		switch status {
+		case AntigravityKeychainFound:
+			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\n",
+				AntigravityStorageKeychain, meta.StableIdentityFingerprint())
+		case AntigravityKeychainNotFound:
+			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00not_found\n",
+				AntigravityStorageFileStore)
+		default:
+			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00unavailable\n",
+				AntigravityStorageFileStore)
+		}
+	} else {
+		_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00skipped\n", baseline)
+	}
+
+	writeAntigravitySeedFileHash(sum, sourceDir, filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile), antigravityKeyringMarkerRel)
+	writeAntigravityStableTokenIdentityHash(sum, sourceDir)
+	return hex.EncodeToString(sum.Sum(nil))
+}
+
+func writeAntigravityStableTokenIdentityHash(sum io.Writer, sourceDir string) {
+	data, err := readAntigravitySeedFile(sourceDir, antigravityOAuthTokenFile)
+	switch {
+	case err != nil:
+		_, _ = fmt.Fprintf(sum, "%s\x00error\n", antigravityOAuthTokenFile)
+	case data == nil:
+		_, _ = fmt.Fprintf(sum, "%s\x00absent\n", antigravityOAuthTokenFile)
+	default:
+		if summary, parseErr := ParseAntigravityNativeCredential(data); parseErr == nil && summary.AccountKeyHash != "" {
+			_, _ = fmt.Fprintf(sum, "%s\x00account\x00%s\n", antigravityOAuthTokenFile, summary.AccountKeyHash)
+			return
+		}
+		_, _ = fmt.Fprintf(sum, "%s\x00raw\x00%d:", antigravityOAuthTokenFile, len(data))
+		_, _ = sum.Write(data)
+		_, _ = sum.Write([]byte{'\n'})
+	}
 }
 
 // AntigravityAuthFingerprint hashes the active Antigravity credential revision

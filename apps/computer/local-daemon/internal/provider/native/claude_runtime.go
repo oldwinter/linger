@@ -154,15 +154,12 @@ func (r *claudeRuntime) Start(ctx context.Context, prompt string, spec RunSpec) 
 	if err := claudeResidents.stopKey(root, logger, spec.Readiness); err != nil {
 		return nil, err
 	}
+	var run *Run
 	if spec.ResumeID != "" && !spec.PrepareOnly {
-		run, err := r.spawnWithResumeRecovery(ctx, runCtx, runCancel, prompt, spec, launch, logger)
-		if err != nil {
-			return nil, err
-		}
-		started = true
-		return run, nil
+		run, err = r.spawnWithResumeRecovery(ctx, runCtx, runCancel, prompt, spec, launch, logger)
+	} else {
+		run, err = r.spawn(ctx, runCtx, runCancel, prompt, spec, launch, logger)
 	}
-	run, err := r.spawn(ctx, runCtx, runCancel, prompt, spec, launch, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -301,13 +298,17 @@ func (r *claudeRuntime) spawnWithResumeRecovery(
 			}
 			sendEvent(event)
 		}
-		out1 := <-turn1.outcome
+		out1, ok := <-turn1.outcome
 		attempt1Cancel()
+		if !ok {
+			return
+		}
 
 		canRecover := !committed &&
 			turn1.resumeMissingConversation &&
 			out1.Status == statusFailed &&
 			out1.ExitConfirmed &&
+			out1.SessionID == "" &&
 			callerCtx.Err() == nil &&
 			runCtx.Err() == nil
 		if !canRecover {
@@ -367,10 +368,19 @@ func (r *claudeRuntime) spawnWithResumeRecovery(
 		activeMu.Unlock()
 
 		for event := range turn2.events {
+			if event.Kind == EventStatus && event.TurnID != "" && event.SessionID == "" {
+				event.SessionID = newSessionID
+			}
 			sendEvent(event)
 		}
-		out2 := <-turn2.outcome
+		out2, ok := <-turn2.outcome
 		attempt2Cancel()
+		if !ok {
+			return
+		}
+		if out2.Status == statusCompleted && out2.SessionID == "" {
+			out2.SessionID = newSessionID
+		}
 		outOutcome <- out2
 	}()
 
@@ -381,6 +391,9 @@ func (r *claudeRuntime) spawnWithResumeRecovery(
 			activeMu.Lock()
 			current := activeRun
 			activeMu.Unlock()
+			if current == nil || current.Steer == nil {
+				return SteerAck{}, claudeNotApplied(req.ExpectedTurnID, req.ExpectedTurnID)
+			}
 			return current.Steer(ctx, req)
 		},
 	}, nil

@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import {
   desktopPlatform,
   desktopShortcuts,
+  type DesktopGlobalShortcutBindingState,
   type DesktopQuickNoteShortcutPatch,
   type DesktopQuickNoteShortcutState,
   type DesktopShortcutsApi,
@@ -22,7 +23,24 @@ import { SettingsPageHeading } from "./settings-page-heading";
 import { playedShortcuts, type PlayedShortcut } from "./shortcut-rehearsal";
 import { shortcutsSettingsMessages as m } from "./shortcuts-settings.messages";
 
+const QUICK_PANEL_ACTION = "Open Quick Ask Another Me panel from any app";
 const QUICK_NOTE_ACTION = "Open Quick Note from any app";
+
+const QUICK_ASK_EFFORT_OPTIONS: readonly {
+  readonly value: string;
+  readonly label: Message<string>;
+}[] = [
+  { value: "default", label: m.effortDefault },
+  { value: "none", label: m.effortNone },
+  { value: "minimal", label: m.effortMinimal },
+  { value: "low", label: m.effortLow },
+  { value: "medium", label: m.effortMedium },
+  { value: "high", label: m.effortHigh },
+  { value: "xhigh", label: m.effortXhigh },
+  { value: "max", label: m.effortMax },
+];
+
+type ShortcutRecordTarget = "quickPanel" | "quickNote";
 
 const shortcutTextMessages: Readonly<Record<string, Message<string>>> = {
   Global: m.groupGlobalTitle,
@@ -46,6 +64,7 @@ const shortcutTextMessages: Readonly<Record<string, Message<string>>> = {
   "Search in current room": m.actionSearchInRoom,
   "Toggle Action Center": m.actionToggleActionCenter,
   "Open a new Side Chat in the current direct chat": m.actionOpenSideChat,
+  [QUICK_PANEL_ACTION]: m.actionOpenQuickPanel,
   [QUICK_NOTE_ACTION]: m.actionOpenQuickNote,
   "Close the active sidebar tab, or collapse the sidebar": m.actionCloseSidebar,
   "Reopen the last closed sidebar tab": m.actionReopenSidebar,
@@ -242,7 +261,8 @@ export function ShortcutsSettingsPage() {
   const desktopBridge = desktopShortcuts();
   const [desktopShortcutState, setDesktopShortcutState] =
     useState<DesktopQuickNoteShortcutState | null>(null);
-  const [recordingQuickNote, setRecordingQuickNote] = useState(false);
+  const [recordingTarget, setRecordingTarget] =
+    useState<ShortcutRecordTarget | null>(null);
 
   useEffect(() => {
     if (!desktopBridge) return;
@@ -266,6 +286,9 @@ export function ShortcutsSettingsPage() {
     const message = shortcutTextMessages[text];
     return message ? t(message) : text;
   };
+  const liveQuickPanelKeys = desktopShortcutState?.quickPanel
+    ? formatAcceleratorKeys(desktopShortcutState.quickPanel.accelerator)
+    : undefined;
   const liveQuickNoteKeys = desktopShortcutState
     ? formatAcceleratorKeys(desktopShortcutState.accelerator)
     : undefined;
@@ -276,9 +299,11 @@ export function ShortcutsSettingsPage() {
         ...shortcut,
         action: translateShortcutText(shortcut.action),
         keys:
-          shortcut.action === QUICK_NOTE_ACTION && liveQuickNoteKeys
-            ? liveQuickNoteKeys
-            : shortcut.keys,
+          shortcut.action === QUICK_PANEL_ACTION && liveQuickPanelKeys
+            ? liveQuickPanelKeys
+            : shortcut.action === QUICK_NOTE_ACTION && liveQuickNoteKeys
+              ? liveQuickNoteKeys
+              : shortcut.keys,
         note: shortcut.note ? translateShortcutText(shortcut.note) : undefined,
       })),
       title: translateShortcutText(group.title),
@@ -288,7 +313,7 @@ export function ShortcutsSettingsPage() {
   const groups = filterKeyboardShortcutGroups(query, localizedGroups);
 
   useEffect(() => {
-    if (recordingQuickNote) return;
+    if (recordingTarget !== null) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.repeat || event.isComposing || event.keyCode === 229) return;
       if (
@@ -317,7 +342,7 @@ export function ShortcutsSettingsPage() {
     }
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [recordingQuickNote]);
+  }, [recordingTarget]);
 
   return (
     <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-8 pb-4">
@@ -359,9 +384,9 @@ export function ShortcutsSettingsPage() {
       {desktopBridge && desktopShortcutState ? (
         <DesktopGlobalShortcutsSection
           bridge={desktopBridge}
-          onRecordingChange={setRecordingQuickNote}
+          onRecordingTargetChange={setRecordingTarget}
           onStateChange={setDesktopShortcutState}
-          recording={recordingQuickNote}
+          recordingTarget={recordingTarget}
           state={desktopShortcutState}
         />
       ) : null}
@@ -431,25 +456,21 @@ export function ShortcutsSettingsPage() {
 
 function DesktopGlobalShortcutsSection({
   bridge,
-  onRecordingChange,
+  onRecordingTargetChange,
   onStateChange,
-  recording,
+  recordingTarget,
   state,
 }: {
   bridge: DesktopShortcutsApi;
-  onRecordingChange: (recording: boolean) => void;
+  onRecordingTargetChange: (target: ShortcutRecordTarget | null) => void;
   onStateChange: (state: DesktopQuickNoteShortcutState) => void;
-  recording: boolean;
+  recordingTarget: ShortcutRecordTarget | null;
   state: DesktopQuickNoteShortcutState;
 }) {
   const t = useT();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const platform = desktopPlatform();
-  const formatted = formatAcceleratorKeys(state.accelerator);
-  const currentCap = platform === "darwin" ? formatted.mac : formatted.other;
-  const isCustom =
-    !state.enabled || state.accelerator !== state.defaultAccelerator;
 
   async function applyPatch(patch: DesktopQuickNoteShortcutPatch) {
     setSaving(true);
@@ -465,14 +486,14 @@ function DesktopGlobalShortcutsSection({
   }
 
   useEffect(() => {
-    if (!recording) return;
+    if (!recordingTarget) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.repeat || event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
         setError(null);
-        onRecordingChange(false);
+        onRecordingTargetChange(null);
         return;
       }
       if (BARE_MODIFIER_KEYS.has(event.key)) return;
@@ -483,11 +504,16 @@ function DesktopGlobalShortcutsSection({
         setError(t(m.desktopShortcutRequiresModifier));
         return;
       }
-      onRecordingChange(false);
+      const target = recordingTarget;
+      onRecordingTargetChange(null);
       setSaving(true);
       setError(null);
+      const patch: DesktopQuickNoteShortcutPatch =
+        target === "quickPanel"
+          ? { quickPanel: { accelerator, enabled: true } }
+          : { accelerator, enabled: true };
       void bridge
-        .set({ accelerator, enabled: true })
+        .set(patch)
         .then((next) => {
           onStateChange(next);
         })
@@ -500,7 +526,115 @@ function DesktopGlobalShortcutsSection({
     }
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [bridge, onRecordingChange, onStateChange, recording, t]);
+  }, [bridge, onRecordingTargetChange, onStateChange, recordingTarget, t]);
+
+  const renderBindingRow = ({
+    binding,
+    label,
+    onReset,
+    onToggle,
+    target,
+    toggleAriaLabel,
+  }: {
+    binding: DesktopGlobalShortcutBindingState;
+    label: string;
+    onReset: () => void;
+    onToggle: () => void;
+    target: ShortcutRecordTarget;
+    toggleAriaLabel: string;
+  }) => {
+    const formatted = formatAcceleratorKeys(binding.accelerator);
+    const currentCap = platform === "darwin" ? formatted.mac : formatted.other;
+    const isCustom =
+      !binding.enabled || binding.accelerator !== binding.defaultAccelerator;
+    const isRecording = recordingTarget === target;
+    return (
+      <div className="mt-4 border-t border-border pt-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              aria-checked={binding.enabled}
+              aria-label={toggleAriaLabel}
+              className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
+                binding.enabled
+                  ? "border-primary bg-primary"
+                  : "border-border bg-muted"
+              }`}
+              disabled={saving}
+              onClick={() => {
+                onRecordingTargetChange(null);
+                onToggle();
+              }}
+              role="switch"
+              type="button"
+            >
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none block size-3.5 rounded-full bg-background shadow-xs transition-transform ${
+                  binding.enabled ? "translate-x-4" : "translate-x-0.5"
+                }`}
+              />
+            </button>
+            <span className="text-sm text-foreground">{label}</span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {binding.enabled ? (
+              <KeyCap>{currentCap}</KeyCap>
+            ) : (
+              <span className="text-xs text-muted-foreground">
+                {t(m.desktopShortcutDisabled)}
+              </span>
+            )}
+            <Button
+              disabled={saving}
+              onClick={() => {
+                setError(null);
+                onRecordingTargetChange(isRecording ? null : target);
+              }}
+              size="compact"
+              tone="secondary"
+            >
+              {isRecording
+                ? t(m.desktopShortcutCancel)
+                : t(m.desktopShortcutChange)}
+            </Button>
+            {isCustom ? (
+              <Button
+                data-voice-risk="confirm"
+                disabled={saving}
+                onClick={() => {
+                  onRecordingTargetChange(null);
+                  onReset();
+                }}
+                size="compact"
+                tone="ghost"
+              >
+                {t(m.desktopShortcutReset)}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+
+        {isRecording ? (
+          <p className="mt-3 text-xs text-muted-foreground" role="status">
+            {t(m.desktopShortcutRecordPrompt)}
+          </p>
+        ) : null}
+
+        {binding.enabled && binding.conflict ? (
+          <p
+            className="mt-3 rounded-lg border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-foreground"
+            role="alert"
+          >
+            {t(m.desktopShortcutConflict)}
+          </p>
+        ) : null}
+      </div>
+    );
+  };
+
+  const currentEffort = state.quickAskReasoningEffort ?? "low";
 
   return (
     <section
@@ -517,88 +651,66 @@ function DesktopGlobalShortcutsSection({
         {t(m.desktopGlobalDescription)}
       </p>
 
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
-        <div className="flex min-w-0 items-center gap-3">
-          <button
-            aria-checked={state.enabled}
-            aria-label={t(m.desktopQuickNoteToggle)}
-            className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
-              state.enabled
-                ? "border-primary bg-primary"
-                : "border-border bg-muted"
-            }`}
-            disabled={saving}
-            onClick={() => {
-              onRecordingChange(false);
-              void applyPatch({ enabled: !state.enabled });
-            }}
-            role="switch"
-            type="button"
-          >
-            <span
-              aria-hidden="true"
-              className={`pointer-events-none block size-3.5 rounded-full bg-background shadow-xs transition-transform ${
-                state.enabled ? "translate-x-4" : "translate-x-0.5"
-              }`}
-            />
-          </button>
-          <span className="text-sm text-foreground">
-            {t(m.desktopQuickNoteLabel)}
-          </span>
-        </div>
+      {state.quickPanel ? (
+        <>
+          {renderBindingRow({
+            binding: state.quickPanel,
+            label: t(m.desktopQuickPanelLabel),
+            onReset: () =>
+              void applyPatch({
+                quickPanel: { accelerator: null, enabled: true },
+              }),
+            onToggle: () =>
+              void applyPatch({
+                quickPanel: { enabled: !state.quickPanel!.enabled },
+              }),
+            target: "quickPanel",
+            toggleAriaLabel: t(m.desktopQuickPanelToggle),
+          })}
 
-        <div className="flex flex-wrap items-center gap-2">
-          {state.enabled ? (
-            <KeyCap>{currentCap}</KeyCap>
-          ) : (
-            <span className="text-xs text-muted-foreground">
-              {t(m.desktopShortcutDisabled)}
-            </span>
-          )}
-          <Button
-            disabled={saving}
-            onClick={() => {
-              setError(null);
-              onRecordingChange(!recording);
-            }}
-            size="compact"
-            tone="secondary"
-          >
-            {recording
-              ? t(m.desktopShortcutCancel)
-              : t(m.desktopShortcutChange)}
-          </Button>
-          {isCustom ? (
-            <Button
-              data-voice-risk="confirm"
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+            <div className="min-w-0 flex-1">
+              <label
+                className="text-sm text-foreground"
+                htmlFor="quick-ask-reasoning-effort"
+              >
+                {t(m.desktopQuickAskEffortLabel)}
+              </label>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {t(m.desktopQuickAskEffortDescription)}
+              </p>
+            </div>
+            <select
+              aria-label={t(m.desktopQuickAskEffortLabel)}
+              className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
               disabled={saving}
-              onClick={() => {
-                onRecordingChange(false);
-                void applyPatch({ accelerator: null, enabled: true });
+              id="quick-ask-reasoning-effort"
+              onChange={(event) => {
+                onRecordingTargetChange(null);
+                void applyPatch({
+                  quickAskReasoningEffort: event.target.value,
+                });
               }}
-              size="compact"
-              tone="ghost"
+              value={currentEffort}
             >
-              {t(m.desktopShortcutReset)}
-            </Button>
-          ) : null}
-        </div>
-      </div>
-
-      {recording ? (
-        <p className="mt-3 text-xs text-muted-foreground" role="status">
-          {t(m.desktopShortcutRecordPrompt)}
-        </p>
+              {QUICK_ASK_EFFORT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {t(opt.label)}
+                </option>
+              ))}
+            </select>
+          </div>
+        </>
       ) : null}
 
-      {state.enabled && state.conflict ? (
-        <p
-          className="mt-3 rounded-lg border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-foreground"
-          role="alert"
-        >
-          {t(m.desktopShortcutConflict)}
-        </p>
-      ) : null}
+      {renderBindingRow({
+        binding: state,
+        label: t(m.desktopQuickNoteLabel),
+        onReset: () => void applyPatch({ accelerator: null, enabled: true }),
+        onToggle: () => void applyPatch({ enabled: !state.enabled }),
+        target: "quickNote",
+        toggleAriaLabel: t(m.desktopQuickNoteToggle),
+      })}
 
       {error ? (
         <p

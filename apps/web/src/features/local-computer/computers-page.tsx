@@ -27,9 +27,16 @@ import { useT } from "@/i18n/use-translation";
 import { projectAgentAvailabilitySnapshots } from "./agent-availability";
 import { ComputerBrowserConnection } from "./browser-connection/computer-browser-connection";
 import { ComputerAppGrants } from "./computer-app-grants";
-import { computerCanDoPath } from "./computer-can-do";
+import {
+  computerCanDoPath,
+  summarizeComputerPermissions,
+} from "./computer-can-do";
 import { ComputerDetail } from "./computer-detail";
 import { ComputerDirectory } from "./computer-directory";
+import {
+  computerPermissionsQueryKey,
+  computerPermissionsQueryOptions,
+} from "./computer-permissions-api";
 import { computerTheDesktopOpens } from "./this-computer";
 import {
   ConnectComputerDialog,
@@ -38,6 +45,7 @@ import {
 } from "./computer-empty-states";
 import { computerSetupMessages } from "./computer-setup.messages";
 import { computersMessages } from "./computers.messages";
+import { DesktopConnectComputerDialog } from "./desktop-connect-computer-dialog";
 import { desktopTailscaleMesh } from "./desktop-tailscale-mesh";
 import { DesktopTailscaleMeshSection } from "./desktop-tailscale-mesh-section";
 import { useCliInstallAvailable, useDesktopComputer } from "./desktop-computer";
@@ -90,6 +98,8 @@ export function ComputersPage() {
   const showingDirectoryRef = useRef(false);
   const desktop = useDesktopComputer();
   const tailscaleMeshBridge = desktopTailscaleMesh();
+  const canConnectComputer =
+    cliInstallAvailable || Boolean(tailscaleMeshBridge);
   const { data: inventory } = useSuspenseQuery(
     localComputersQueryOptions(client, tenantId),
   );
@@ -140,6 +150,23 @@ export function ComputersPage() {
     ),
     enabled: Boolean(selectedComputer && selectedComputer.status === "online"),
   });
+  const macPermissions = useQuery({
+    ...computerPermissionsQueryOptions(
+      client,
+      tenantId,
+      selectedComputer?.computer_id ?? "",
+      false,
+    ),
+    enabled: Boolean(
+      selectedComputer &&
+      selectedComputer.platform === "darwin" &&
+      selectedComputer.status === "online",
+    ),
+  });
+  const permissionSummary =
+    selectedComputer?.platform === "darwin"
+      ? summarizeComputerPermissions(macPermissions.data)
+      : undefined;
   const removeAgents = removeComputer
     ? agents.items.filter(
         (agent) =>
@@ -217,6 +244,13 @@ export function ComputersPage() {
     setKnownComputerIds(() => new Set());
   }
 
+  function resetSetupConnected() {
+    setExpectedComputerId(null);
+    setKnownComputerIds(
+      () => new Set(inventory.items.map(({ computer_id }) => computer_id)),
+    );
+  }
+
   function showDirectory() {
     showingDirectoryRef.current = true;
     setShowingDirectory(true);
@@ -265,7 +299,7 @@ export function ComputersPage() {
             <h1 className="text-2xl text-foreground">
               {t(computersMessages.pageTitle)}
             </h1>
-            {cliInstallAvailable && inventory.items.length ? (
+            {canConnectComputer && inventory.items.length ? (
               <Button
                 aria-label={t(computerSetupMessages.label)}
                 onClick={openSetup}
@@ -289,7 +323,7 @@ export function ComputersPage() {
           ) : null}
           {inventory.items.length === 0 ? (
             <NoComputers
-              onConnect={cliInstallAvailable ? openSetup : undefined}
+              onConnect={canConnectComputer ? openSetup : undefined}
             />
           ) : selectedComputer ? (
             <ComputerDetail
@@ -320,10 +354,21 @@ export function ComputersPage() {
               computer={selectedComputer}
               key={selectedComputer.computer_id}
               localModelsHref={`/t/${tenantId}/settings/models?computer=${encodeURIComponent(selectedComputer.computer_id)}`}
-              onConnect={cliInstallAvailable ? openSetup : undefined}
+              onConnect={canConnectComputer ? openSetup : undefined}
               onOpenAgent={(actorId) => {
                 if (!openAgent.isPending) openAgent.mutate(actorId);
               }}
+              onOpenCanDo={
+                selectedComputer.platform === "darwin"
+                  ? () =>
+                      void navigate(
+                        computerCanDoPath(
+                          tenantId,
+                          selectedComputer.computer_id,
+                        ),
+                      )
+                  : undefined
+              }
               onRefreshStatus={async () => {
                 await Promise.all([
                   queryClient.invalidateQueries({
@@ -335,17 +380,28 @@ export function ComputersPage() {
                       selectedComputer.computer_id,
                     ),
                   }),
+                  ...(selectedComputer.platform === "darwin"
+                    ? [
+                        queryClient.invalidateQueries({
+                          queryKey: computerPermissionsQueryKey(
+                            tenantId,
+                            selectedComputer.computer_id,
+                          ),
+                        }),
+                      ]
+                    : []),
                 ]);
               }}
               onRemove={() => {
                 removeMutation.reset();
                 setRemoveComputerId(selectedComputer.computer_id);
               }}
+              permissionSummary={permissionSummary}
             />
           ) : requestedComputerId ? (
             <UnavailableComputer
               onBack={showDirectory}
-              onConnect={cliInstallAvailable ? openSetup : undefined}
+              onConnect={canConnectComputer ? openSetup : undefined}
             />
           ) : (
             <ComputerDirectory
@@ -360,7 +416,15 @@ export function ComputersPage() {
         </div>
       </div>
 
-      {cliInstallAvailable && setupOpen ? (
+      {setupOpen && tailscaleMeshBridge ? (
+        <DesktopConnectComputerDialog
+          bridge={tailscaleMeshBridge}
+          connected={setupConnected}
+          onClose={closeSetup}
+          onResetConnected={resetSetupConnected}
+          tenantId={tenantId}
+        />
+      ) : cliInstallAvailable && setupOpen ? (
         <ConnectComputerDialog
           tenantId={tenantId}
           connected={setupConnected}
@@ -377,7 +441,7 @@ export function ComputersPage() {
           onClose={() => setRemoveComputerId(null)}
           onConfirm={() => removeMutation.mutate(removeComputer.computer_id)}
           onConnect={
-            cliInstallAvailable
+            canConnectComputer
               ? () => {
                   setRemoveComputerId(null);
                   openSetup();
