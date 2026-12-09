@@ -2920,6 +2920,90 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human Personal Profile UI workflow endpoint.
   - method: GET
+    path: /v0/tenants/{tenantId}/personal-pulse/goals
+    operation_id: listPersonalGoals
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Goals command deck UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-pulse/goals
+    operation_id: createPersonalGoal
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Host-owned Goal Brief creation is human-only so agents cannot author or weaken acceptance contracts.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/personal-pulse/goals/{goalId}
+    operation_id: updatePersonalGoal
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Host-owned Goal Contract locks and checkpoint verifications are strictly human-only.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/personal-pulse/goals/{goalId}
+    operation_id: deletePersonalGoal
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Deleting a host-owned Goal is strictly human-only.
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-pulse/ideas
+    operation_id: listPersonalIdeas
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Ideas index desk UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-pulse/ideas
+    operation_id: createPersonalIdea
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Ideas spark capture UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-pulse/ideas/distill
+    operation_id: distillPersonalIdeas
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-triggered local signal distillation UI workflow endpoint.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}
+    operation_id: updatePersonalIdea
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Idea triage (incubate/dismiss/restore) UI workflow endpoint.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}
+    operation_id: deletePersonalIdea
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Idea deletion UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}/promote
+    operation_id: promotePersonalIdeaToGoal
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Promoting an Idea into a Host-Locked Goal Contract is strictly human-only.
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-pulse/moments
+    operation_id: getPersonalMomentsEdition
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Moments editorial edition UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-pulse/moments/feedback
+    operation_id: recordPersonalMomentFeedback
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Tuning Proactive Dreaming rules from Moments feedback is strictly human-only.
+  - method: GET
     path: /v0/tenants/{tenantId}/personal-profile
     operation_id: getPersonalProfile
     domain: personal-profile
