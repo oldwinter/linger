@@ -37,6 +37,9 @@ func readProcessTable(ctx context.Context) ([]processRecord, error) {
 	if runtime.GOOS == "linux" {
 		return readLinuxProcessTable(ctx)
 	}
+	if runtime.GOOS == "darwin" {
+		return readDarwinProcessTable(ctx)
+	}
 	command := exec.CommandContext(ctx, "/bin/ps", "-axo", "pid=,ppid=,pgid=,state=,lstart=")
 	command.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C"}
 	output, err := command.Output()
