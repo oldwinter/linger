@@ -15,7 +15,7 @@ import { useMeetings } from "./memory-queries";
 import { memorySubpagesMessages as m } from "./memory-subpages.messages";
 import { meetingPath } from "./meeting-routes";
 import { formatMeetingWhen, meetingWhen } from "./meetings-calendar";
-import { meetingStoryBeats, storySentence } from "./meeting-story";
+import { formatStorySentence, meetingStoryBeats } from "./meeting-story";
 import { useMeetingToldPart } from "./meeting-told-part";
 
 /** One meeting retold as the lines you would actually say to someone. */
@@ -51,7 +51,7 @@ export function MeetingStoryPage() {
     () => (selected.data ? meetingStoryBeats(selected.data.content) : []),
     [selected.data],
   );
-  const sentences = beats.map(storySentence);
+  const sentences = beats.map((beat) => formatStorySentence(beat, t));
   const matched = toldPart.sentence ? sentences.indexOf(toldPart.sentence) : -1;
   useEffect(() => {
     if (matched >= 0) setTold(matched);

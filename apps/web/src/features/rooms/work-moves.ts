@@ -12,23 +12,6 @@ export interface WorkMove {
   role?: string;
 }
 
-/** What the pattern means for the people in the room, beyond the graph's title. */
-export const patternAccounts: Record<
-  TeamHubTeamMdDocument["collaborate_pattern"],
-  string
-> = {
-  "classify-and-act":
-    "Work is sorted first, then the person who owns that kind of work does it.",
-  "fan-out-and-synthesize":
-    "The same question goes out to several people, and one person gathers what comes back.",
-  "adversarial-verification":
-    "One person prepares the work. Another checks it and sends the findings back.",
-  tournament:
-    "Several people try the same task, and the strongest result is the one that remains.",
-  "loop-until-done":
-    "The work goes around again until the goal is actually met.",
-};
-
 const patternAccountMessages: Record<
   TeamHubTeamMdDocument["collaborate_pattern"],
   Message<string>

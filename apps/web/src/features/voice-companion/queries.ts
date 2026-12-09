@@ -259,3 +259,30 @@ export function usePinCoachCardMutation(
     },
   });
 }
+
+export function useResetMeetingCoachMutation(
+  client: VoiceCompanionClient,
+  scope = "local",
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => client.resetMeetingCoach(),
+    onSuccess: (snapshot) => {
+      queryClient.setQueryData<MeetingCoachStateSnapshot>(
+        voiceCompanionCoachKey(scope),
+        (previous) => {
+          if (snapshot && Array.isArray(snapshot.cards)) {
+            return snapshot;
+          }
+          if (!previous) return previous;
+          return {
+            ...previous,
+            cards: [],
+            pinnedCardIds: [],
+            windowChunkCount: 0,
+          };
+        },
+      );
+    },
+  });
+}

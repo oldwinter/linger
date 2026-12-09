@@ -1,0 +1,180 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
+
+import { ComputeMeshSection } from "./compute-mesh-section";
+
+function renderSection(
+  computerId: string,
+  runtime = createTestTeamHubRuntime(),
+  online = true,
+) {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <ComputeMeshSection
+        computerId={computerId}
+        online={online}
+        teamHubApi={runtime.client.api}
+      />
+    </QueryClientProvider>,
+  );
+}
+
+afterEach(() => {
+  cleanup();
+  resetLanguageForTest();
+  vi.restoreAllMocks();
+});
+
+describe("ComputeMeshSection", () => {
+  it("loads live mesh peers, displays game mode yield details, and toggles game mode via PUT", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const putGameMode = vi.fn(({ body }: { body: unknown }) => {
+      const enabled = Boolean((body as { enabled?: unknown })?.enabled);
+      return {
+        enabled,
+        state: enabled ? "normal" : "disabled",
+        active_action: "none",
+      };
+    });
+
+    runtime.server
+      .on("GET", "/v0/local-computers/{computerId}/compute-mesh", () => ({
+        computer_id: "comp-1",
+        peers: [
+          {
+            id: "peer-local",
+            display_name: "Mac Studio",
+            endpoint_url: "http://127.0.0.1:8000",
+            transport: "loopback",
+            healthy: true,
+            latency_ms: 4,
+            free_vram_gb: 14.5,
+            total_vram_gb: 24,
+            active_slots: 1,
+            max_slots: 2,
+            thermal_throttled: false,
+            loaded_models: ["qwen3-8b-q4"],
+            is_local: true,
+          },
+          {
+            id: "peer-remote",
+            display_name: "Workstation RTX",
+            endpoint_url: "http://100.64.0.2:8000",
+            transport: "tailscale",
+            healthy: true,
+            latency_ms: 18,
+            free_vram_gb: 22,
+            total_vram_gb: 24,
+            active_slots: 0,
+            max_slots: 4,
+            thermal_throttled: true,
+            loaded_models: ["qwen3-14b-q4"],
+            is_local: false,
+          },
+        ],
+        game_mode: {
+          enabled: true,
+          state: "yielding",
+          active_action: "rerouted_to_peer",
+          trigger_process: "Cyberpunk2077",
+          rerouted_peer_id: "peer-remote",
+          cooldown_remaining_s: 45,
+          gpu_utilization_pct: 92,
+        },
+        failover_target_id: "peer-remote",
+        is_local_fallback: false,
+        online: true,
+        supported: true,
+      }))
+      .on(
+        "PUT",
+        "/v0/local-computers/{computerId}/compute-mesh/game-mode",
+        putGameMode,
+      );
+
+    renderSection("comp-1", runtime, true);
+
+    expect(await screen.findByText("Mac Studio")).toBeVisible();
+    expect(screen.getByText("Workstation RTX")).toBeVisible();
+    expect(screen.getByText("Mesh live")).toBeVisible();
+    expect(screen.getByText("Yielding GPU")).toBeVisible();
+    expect(screen.getByText("Rerouted to peer")).toBeVisible();
+    expect(
+      screen.getByText("Detected foreground app: Cyberpunk2077"),
+    ).toBeVisible();
+    expect(screen.getByText("Cooldown remaining: 45s")).toBeVisible();
+    expect(screen.getByText("Failover target")).toBeVisible();
+    expect(screen.getByText("Thermal throttled")).toBeVisible();
+    expect(screen.getByText("qwen3-8b-q4")).toBeVisible();
+
+    const toggle = screen.getByRole("switch", {
+      name: "Toggle Game Mode Auto-Yield",
+    });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(toggle);
+
+    await waitFor(() => {
+      expect(putGameMode).toHaveBeenCalledTimes(1);
+      expect(toggle).toHaveAttribute("aria-checked", "false");
+    });
+    expect(screen.getByText("Off")).toBeVisible();
+  });
+
+  it("shows error with Retry on load failure and renders Chinese copy when zh-CN is active", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+    let failed = true;
+    runtime.server.on(
+      "GET",
+      "/v0/local-computers/{computerId}/compute-mesh",
+      () => {
+        if (failed) {
+          return teamHubErrorResponse(503, "UNAVAILABLE", "Mesh unavailable");
+        }
+        return {
+          computer_id: "comp-zh",
+          peers: [],
+          game_mode: {
+            enabled: true,
+            state: "normal",
+            active_action: "none",
+          },
+          is_local_fallback: true,
+          online: false,
+          supported: true,
+        };
+      },
+    );
+
+    renderSection("comp-zh", runtime, false);
+
+    expect(await screen.findByText("Mesh unavailable")).toBeVisible();
+    failed = false;
+    fireEvent.click(
+      screen.getByRole("button", { name: zhCN.computeMesh.retry }),
+    );
+    expect(
+      await screen.findByText(zhCN.computeMesh.statusOffline),
+    ).toBeVisible();
+    expect(screen.getByText(zhCN.computeMesh.gameModeTitle)).toBeVisible();
+    expect(screen.getByText(zhCN.computeMesh.peersEmpty)).toBeVisible();
+  });
+});

@@ -141,6 +141,7 @@ export class AmbientSentinelModule implements Module {
       pausedUntil: this.#store.pausedUntilIso(nowMs),
       running: this.#started && config.enabled && !paused,
       activeSources: [...this.#activeCollectors.keys()],
+      supportedSources: [...this.#collectors.keys()],
       rules: this.#store.rules(),
       stats: this.#store.stats(),
       recentTriggers: this.#store.triggers(),

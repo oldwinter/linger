@@ -8,7 +8,8 @@ import {
   type TestTeamHubRuntime,
 } from "@/test/teamhub-test-runtime";
 import { SharedRoomHistoryPage } from "./shared-room-history-page";
-import { translate } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { sharedConversationMessages } from "./shared-conversation.messages";
 let runtime: TestTeamHubRuntime;
 // The fixtures carry only the fields the page reads.
@@ -95,7 +96,7 @@ describe("shared Room history", () => {
       "noopener noreferrer",
     );
     expect(screen.getByText("Private file.pdf")).toBeVisible();
-    expect(screen.getByText("pending")).toBeVisible();
+    expect(screen.getByText("Pending")).toBeVisible();
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(
       screen.queryByRole("button", { name: /approve|send|discuss/i }),
@@ -152,5 +153,39 @@ describe("shared Room history", () => {
       }),
     );
     expect(screen.queryByRole("article", { current: "step" })).toBeNull();
+  });
+
+  it("localizes card status and end-of-conversation notice in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    try {
+      read.mockResolvedValueOnce({
+        share: {
+          room_name: "Snapshot Room",
+          message_count: 1,
+          created_at: message.created_at,
+        },
+        items: [message],
+        next_after: 0,
+      });
+      open();
+      expect(
+        await screen.findByText(zhCN.sharedConversation.cardStatusPending),
+      ).toBeVisible();
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: zhCN.sharedConversation.watchItHappen,
+        }),
+      );
+      await waitFor(
+        () => {
+          expect(screen.getByRole("status")).toHaveTextContent(
+            zhCN.sharedConversation.watchFinished,
+          );
+        },
+        { timeout: 3000 },
+      );
+    } finally {
+      resetLanguageForTest();
+    }
   });
 });

@@ -61,6 +61,11 @@ export interface AmbientSentinelPanelProps {
   ) => void | Promise<void>;
 }
 
+const DEFAULT_SUPPORTED_SENTINEL_SOURCES: readonly SentinelSourceKind[] = [
+  "clipboard",
+  "downloads",
+];
+
 function safeArray<T>(value: readonly T[] | undefined | null): readonly T[] {
   return Array.isArray(value) ? value : [];
 }
@@ -164,9 +169,17 @@ export function AmbientSentinelPanel({
     snapshot.stats?.cloudCallsAvoided,
   );
 
-  const activeSourceCount = (
+  const supportedSources = new Set<SentinelSourceKind>(
+    Array.isArray(snapshot.supportedSources)
+      ? snapshot.supportedSources
+      : DEFAULT_SUPPORTED_SENTINEL_SOURCES,
+  );
+  const supportedSourceKeys = (
     ["clipboard", "downloads", "terminal", "browser"] as const
-  ).filter((source) => Boolean(config?.sources?.[source])).length;
+  ).filter((source) => supportedSources.has(source));
+  const activeSourceCount = supportedSourceKeys.filter((source) =>
+    Boolean(config?.sources?.[source]),
+  ).length;
 
   const dropPct =
     eventsSeen > 0 ? Math.round((silentlyDropped / eventsSeen) * 100) : 100;
@@ -254,10 +267,6 @@ export function AmbientSentinelPanel({
 
   return (
     <div className="space-y-5" data-ambient-sentinel-panel>
-      <div data-sentinel-preview-notice="true">
-        <FormFeedback tone="info">{t(m.sentinelPreviewNotice)}</FormFeedback>
-      </div>
-
       {mutationError ? (
         <FormFeedback tone="danger">{mutationError}</FormFeedback>
       ) : null}
@@ -393,29 +402,48 @@ export function AmbientSentinelPanel({
       {/* Per-Source Opt-In Toggles */}
       <SettingsGroup
         label={t(m.sentinelSourcesHeading)}
-        meta={t(m.sentinelSourcesMeta, { active: String(activeSourceCount) })}
+        meta={t(m.sentinelSourcesMeta, {
+          active: String(activeSourceCount),
+          total: String(supportedSourceKeys.length),
+        })}
       >
-        {sourceRows.map((row) => (
-          <SettingsRow
-            className="border-t border-border/60"
-            icon={<Icon icon={sourceIcon(row.key)} size={16} />}
-            key={row.key}
-          >
-            <SettingsRowText description={row.description} title={row.title} />
-            <AmbientToggleSwitch
-              checked={Boolean(config?.sources?.[row.key])}
-              disabled={!config.enabled || updateConfig.isPending}
-              label={row.title}
-              onCheckedChange={(checked) => {
-                setMutationError(null);
-                updateConfig.mutate(
-                  { sources: { [row.key]: checked } },
-                  { onError: reportMutationError },
-                );
-              }}
-            />
-          </SettingsRow>
-        ))}
+        {sourceRows.map((row) => {
+          const supported = supportedSources.has(row.key);
+          return (
+            <SettingsRow
+              className="border-t border-border/60"
+              icon={<Icon icon={sourceIcon(row.key)} size={16} />}
+              key={row.key}
+            >
+              <SettingsRowText
+                description={row.description}
+                title={row.title}
+              />
+              <div className="flex shrink-0 items-center gap-2">
+                {!supported ? (
+                  <StatusPill tone="neutral">
+                    {t(m.sourceUnavailableBadge)}
+                  </StatusPill>
+                ) : null}
+                <AmbientToggleSwitch
+                  checked={supported && Boolean(config?.sources?.[row.key])}
+                  disabled={
+                    !supported || !config.enabled || updateConfig.isPending
+                  }
+                  label={row.title}
+                  onCheckedChange={(checked) => {
+                    if (!supported) return;
+                    setMutationError(null);
+                    updateConfig.mutate(
+                      { sources: { [row.key]: checked } },
+                      { onError: reportMutationError },
+                    );
+                  }}
+                />
+              </div>
+            </SettingsRow>
+          );
+        })}
       </SettingsGroup>
 
       {/* Compiled Rules List + Add Rule Form */}

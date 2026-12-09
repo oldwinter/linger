@@ -14,7 +14,8 @@ import {
 import { searchShortcutLabel } from "@/features/search/search-shortcut";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 
 import { buildJumpPlaces, filterJumpPlaces } from "./jump-places";
 import { jumpMessages as m } from "./jump.messages";
@@ -30,7 +31,8 @@ export function JumpPage() {
   const { client } = useTeamHubRuntime();
   const location = useLocation();
   const navigate = useNavigate();
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const anotherMe = useQuery(anotherMeQueryOptions(client, tenantId));
@@ -46,6 +48,7 @@ export function JumpPage() {
   const places = filterJumpPlaces(
     buildJumpPlaces({
       anotherMeRoomId: anotherMe.data?.room_id,
+      locale,
       meetings: meetings.data ?? [],
       rooms: rooms.data?.items ?? [],
       t,

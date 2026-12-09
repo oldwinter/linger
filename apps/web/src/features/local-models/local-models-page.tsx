@@ -31,6 +31,7 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { ComputeMeshSection } from "@/features/local-computer/compute-mesh-section";
 import { relativeTime } from "@/features/local-computer/computer-relative-time";
 import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
@@ -2133,6 +2134,13 @@ function Library({
             liveStatus={multimodalStatusQuery.data}
             view={view}
           />
+          <div className="mt-6">
+            <ComputeMeshSection
+              computerId={computerId}
+              online={!offline}
+              teamHubApi={client.api}
+            />
+          </div>
           {failure ? (
             <div className="mt-6">
               <FormFeedback tone="danger">

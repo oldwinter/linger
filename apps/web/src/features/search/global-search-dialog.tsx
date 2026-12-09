@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { jumpPath } from "@/features/jump/jump-path";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
@@ -283,6 +284,8 @@ export function GlobalSearchDialog({
         targetContext={targetContext}
       />
       <GlobalSearchFooter
+        jumpHref={jumpPath(tenantId)}
+        onOpenJumpPage={onClose}
         openError={openError}
         recentSelected={effectiveRows[activeRow.activeIndex]?.kind === "query"}
       />

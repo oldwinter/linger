@@ -30,6 +30,12 @@ export const wikiSubpagesMessages = defineMessages("wikiSubpages", {
 
   // Introduction page.
   introTitle: "How Another Me would introduce you",
+  introNoteHeading: "How Another Me would introduce you:",
+  introLinePerson: "This is {name}.",
+  introLineTalkNamed: "Talk to {name} like this: {talk}",
+  introLineTalkAnon: "Talk to them like this: {talk}",
+  introLineWorkNamed: "{name} works like this: {work}",
+  introLineWorkAnon: "They work like this: {work}",
   introSubtitle:
     "A few lines from what Another Me remembers, in an order you would actually show someone.",
   loadingIntro: "Loading your introduction.",

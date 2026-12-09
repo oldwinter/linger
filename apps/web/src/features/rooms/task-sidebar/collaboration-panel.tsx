@@ -17,6 +17,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { Link, useInRouterContext } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
@@ -35,6 +36,7 @@ import { ActorAvatar } from "../members/actor-avatar";
 import { LiveTopologyView } from "../collaboration/live-topology-view";
 import { liveTopologyMessages as tm } from "../collaboration/live-topology.messages";
 import { useRoomOutletContext } from "../room-connectivity";
+import { workMovesPath } from "../work-moves";
 import { collaborationMessages as m } from "./collaboration.messages";
 import { PanelLoading } from "./panel-loading";
 import { sidePanelMessages } from "./side-panel.messages";
@@ -78,6 +80,7 @@ export function CollaborationPanel({
   tenantId: string;
 }) {
   const t = useT();
+  const inRouter = useInRouterContext();
   const { client } = useTeamHubRuntime();
   const { insertComposerDraft, openProfile } = useRoomOutletContext();
   const [viewMode, setViewMode] = useState<"protocol" | "topology">("protocol");
@@ -220,39 +223,49 @@ export function CollaborationPanel({
         </div>
       ) : query.data ? (
         <>
-          <div
-            aria-label={t(tm.viewSwitcherLabel)}
-            className="mx-3 mt-2.5 mb-2 inline-flex w-fit items-center gap-1 rounded-lg bg-app-sidebar p-0.5 text-xs"
-            role="tablist"
-          >
-            {VIEW_TABS.map(([mode, label], index) => {
-              const selected = viewMode === mode;
-              const tabId = `${tabBaseId}-tab-${mode}`;
-              const panelId = `${tabBaseId}-panel-${mode}`;
-              return (
-                <button
-                  aria-controls={panelId}
-                  aria-selected={selected}
-                  className={`inline-flex min-h-7 items-center rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-app-focus [@media(pointer:coarse)]:min-h-10 ${
-                    selected
-                      ? "bg-app-surface text-app-ink shadow-xs"
-                      : "text-app-muted hover:text-app-ink"
-                  }`}
-                  id={tabId}
-                  key={mode}
-                  onClick={() => setViewMode(mode)}
-                  onKeyDown={(event) => handleTabKeyDown(event, index)}
-                  ref={(el) => {
-                    tabRefs.current[mode] = el;
-                  }}
-                  role="tab"
-                  tabIndex={selected ? 0 : -1}
-                  type="button"
-                >
-                  {t(label)}
-                </button>
-              );
-            })}
+          <div className="mx-3 mt-2.5 mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div
+              aria-label={t(tm.viewSwitcherLabel)}
+              className="inline-flex w-fit items-center gap-1 rounded-lg bg-app-sidebar p-0.5 text-xs"
+              role="tablist"
+            >
+              {VIEW_TABS.map(([mode, label], index) => {
+                const selected = viewMode === mode;
+                const tabId = `${tabBaseId}-tab-${mode}`;
+                const panelId = `${tabBaseId}-panel-${mode}`;
+                return (
+                  <button
+                    aria-controls={panelId}
+                    aria-selected={selected}
+                    className={`inline-flex min-h-7 items-center rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-app-focus [@media(pointer:coarse)]:min-h-10 ${
+                      selected
+                        ? "bg-app-surface text-app-ink shadow-xs"
+                        : "text-app-muted hover:text-app-ink"
+                    }`}
+                    id={tabId}
+                    key={mode}
+                    onClick={() => setViewMode(mode)}
+                    onKeyDown={(event) => handleTabKeyDown(event, index)}
+                    ref={(el) => {
+                      tabRefs.current[mode] = el;
+                    }}
+                    role="tab"
+                    tabIndex={selected ? 0 : -1}
+                    type="button"
+                  >
+                    {t(label)}
+                  </button>
+                );
+              })}
+            </div>
+            {inRouter ? (
+              <Link
+                className="text-xs font-medium text-app-muted underline-offset-2 hover:text-app-ink hover:underline focus-visible:outline-2 focus-visible:outline-app-focus"
+                to={workMovesPath(tenantId, roomId)}
+              >
+                {t(m.openReadingView)}
+              </Link>
+            ) : null}
           </div>
           <div
             aria-labelledby={activeTabId}

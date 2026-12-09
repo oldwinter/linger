@@ -3,6 +3,7 @@ import { Link, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { recordingMessages as m } from "./recording.messages";
@@ -90,14 +91,15 @@ function VoiceNameForm({
     >
       {voices.map((voice) => {
         const typed = (draft[voice.id] ?? "").trim();
-        const shown = typed || voice.fallback;
+        const fallbackLabel = formatVoiceFallback(voice.fallback, t);
+        const shown = typed || fallbackLabel;
         return (
           <section className="flex flex-col gap-3" key={voice.id}>
             <label
               className="text-sm text-foreground"
               htmlFor={`voice-${voice.id}`}
             >
-              {voice.fallback}
+              {fallbackLabel}
             </label>
             <input
               className="rounded-2xl border border-border bg-background px-4 py-3 text-sm text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -137,6 +139,11 @@ function VoiceNameForm({
       ) : null}
     </form>
   );
+}
+
+function formatVoiceFallback(fallback: string, t: Translate) {
+  const numbered = /^Speaker (\d+)$/u.exec(fallback);
+  return numbered ? t(m.speaker, { number: numbered[1]! }) : fallback;
 }
 
 function captureIdOf(state: VoiceCaptureState | undefined) {
