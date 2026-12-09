@@ -782,15 +782,16 @@ describe("PocketNoteLauncher", () => {
       const note = await screen.findByRole("dialog", { name: "Pocket notes" });
       fireEvent.click(await screen.findByRole("button", { name: "Dictate" }));
       const dialog = await screen.findByRole("dialog", { name: "Soniox key" });
-      const apiKey = screen.getByLabelText("Soniox API key");
+      const voiceSettingsLink = screen.getByRole("link", {
+        name: "Voice settings",
+      });
 
-      fireEvent.pointerDown(apiKey);
+      fireEvent.pointerDown(dialog);
       expect(dialog).toBeInTheDocument();
       expect(note).toBeInTheDocument();
-      fireEvent.change(apiKey, { target: { value: "test-soniox-key" } });
-      fireEvent.pointerDown(screen.getByRole("button", { name: "Save key" }));
-      expect(apiKey).toHaveValue("test-soniox-key");
+      fireEvent.pointerDown(voiceSettingsLink);
       expect(dialog).toBeInTheDocument();
+      expect(note).toBeInTheDocument();
 
       const close = screen.getByRole("button", { name: "Close" });
       fireEvent.pointerDown(close);
@@ -1105,7 +1106,7 @@ describe("PocketNoteLauncher", () => {
         screen.getByRole("button", { name: "Switch to Local Speech Model" }),
       );
       expect(
-        await screen.findByRole("radio", { name: /On this computer/ }),
+        await screen.findByRole("radio", { name: "Local" }),
       ).toHaveAttribute("aria-checked", "true");
     });
 

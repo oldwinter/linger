@@ -203,7 +203,6 @@ export const localModelsMessages = defineMessages("localModels", {
   modeByok: "BYOK",
   modeLocal: "Local model",
   modeSubscription: "Subscription",
-  modeVoice: "Voice",
   activeSourceSummary: "Active: {source}",
   subscriptionNotice:
     "This computer currently uses Subscription ({runtime}). You can switch back anytime from the Subscription tab.",
@@ -429,7 +428,6 @@ export const localModelsMessages = defineMessages("localModels", {
   terminateConfirm: "Terminate tasks & Switch",
   modelSource: "Model source",
   inUse: "In use",
-  voiceFailedToLoad: "Speech-to-text model failed to load",
   byokUrl: "API URL",
   byokUrlInvalid: "Enter a full http(s) URL without query parameters.",
   byokOriginKeyHint:

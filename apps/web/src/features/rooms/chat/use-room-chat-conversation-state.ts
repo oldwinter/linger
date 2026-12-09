@@ -174,29 +174,6 @@ export function useRoomChatConversationState({
   });
   const t = useT();
   const { agentStreaming, delivery } = conversation;
-  const [dockRuntimeViewCache] = useState<RuntimeTimelineViewCache>(
-    () => new Map(),
-  );
-  // Paced setup is local to this Direct Room's one Agent; the Dock shows it
-  // only while that Agent has no Run status.
-  const dock = useMemo(
-    () => ({
-      ...conversation.dock,
-      cache: dockRuntimeViewCache,
-      ...(onboarding.typingAgent
-        ? { typingAgent: onboarding.typingAgent }
-        : {}),
-    }),
-    [conversation.dock, dockRuntimeViewCache, onboarding.typingAgent],
-  );
-  const {
-    agentRuntimeUpdatedAtByActorId: dockAgentRuntimeUpdatedAtByActorId,
-    runStatuses: dockRunStatuses,
-    runtimePresentationEventsByRunStatusId:
-      dockRuntimePresentationEventsByRunStatusId,
-    typingAgent: dockTypingAgent,
-    waitingDecisionSince: dockWaitingDecisionSince,
-  } = dock;
   const roomActivity = useRoomActivity(tenantId, room.participation !== "left");
   const backgroundTasks =
     roomActivity.runningTasksByRoom.get(roomId) ?? EMPTY_BACKGROUND_TASKS;
@@ -216,30 +193,6 @@ export function useRoomChatConversationState({
       ]),
     );
   }, [cachedRoomItems]);
-  const dockVisible = useMemo(
-    () =>
-      hasAgentStreamingStatusDockEntries({
-        agentRuntimeUpdatedAtByActorId: dockAgentRuntimeUpdatedAtByActorId,
-        backgroundTasks,
-        cache: dockRuntimeViewCache,
-        runStatuses: dockRunStatuses,
-        runtimePresentationEventsByRunStatusId:
-          dockRuntimePresentationEventsByRunStatusId,
-        t,
-        typingAgent: dockTypingAgent,
-        waitingDecisionSince: dockWaitingDecisionSince,
-      }),
-    [
-      backgroundTasks,
-      dockAgentRuntimeUpdatedAtByActorId,
-      dockRunStatuses,
-      dockRuntimePresentationEventsByRunStatusId,
-      dockRuntimeViewCache,
-      dockTypingAgent,
-      dockWaitingDecisionSince,
-      t,
-    ],
-  );
   // Only poll direct Room Work Items while the empty state can render;
   // non-empty chats read live background tasks from useRoomActivity instead.
   const directRoomWorkItems = useRoomWorkItems({
@@ -272,7 +225,6 @@ export function useRoomChatConversationState({
     (voiceSession.entered || voiceSession.closing)
       ? voiceSession
       : undefined;
-  const reserveDockSlot = Boolean(roomVoiceSession && !roomVoiceSession.live);
   const groupAnotherMeQuery = useQuery({
     ...anotherMeQueryOptions(client, tenantId),
     enabled: Boolean(activeRoomLiveSession && room.kind !== "direct"),
@@ -289,6 +241,60 @@ export function useRoomChatConversationState({
     (room.direct_peer?.kind === "agent"
       ? room.direct_peer
       : groupLiveReplyActor);
+  const liveTypingAgent =
+    roomLiveSession?.live?.thinking && liveReplyActor
+      ? {
+          display_name: liveReplyActor.display_name,
+          id: liveReplyActor.id,
+        }
+      : undefined;
+  // Paced setup or a live voice turn waiting for its first spoken words shows
+  // the Agent's thinking dots in the Dock while no Room Run exists.
+  const typingAgent = onboarding.typingAgent ?? liveTypingAgent;
+  const [dockRuntimeViewCache] = useState<RuntimeTimelineViewCache>(
+    () => new Map(),
+  );
+  const dock = useMemo(
+    () => ({
+      ...conversation.dock,
+      cache: dockRuntimeViewCache,
+      ...(typingAgent ? { typingAgent } : {}),
+    }),
+    [conversation.dock, dockRuntimeViewCache, typingAgent],
+  );
+  const {
+    agentRuntimeUpdatedAtByActorId: dockAgentRuntimeUpdatedAtByActorId,
+    runStatuses: dockRunStatuses,
+    runtimePresentationEventsByRunStatusId:
+      dockRuntimePresentationEventsByRunStatusId,
+    typingAgent: dockTypingAgent,
+    waitingDecisionSince: dockWaitingDecisionSince,
+  } = dock;
+  const dockVisible = useMemo(
+    () =>
+      hasAgentStreamingStatusDockEntries({
+        agentRuntimeUpdatedAtByActorId: dockAgentRuntimeUpdatedAtByActorId,
+        backgroundTasks,
+        cache: dockRuntimeViewCache,
+        runStatuses: dockRunStatuses,
+        runtimePresentationEventsByRunStatusId:
+          dockRuntimePresentationEventsByRunStatusId,
+        t,
+        typingAgent: dockTypingAgent,
+        waitingDecisionSince: dockWaitingDecisionSince,
+      }),
+    [
+      backgroundTasks,
+      dockAgentRuntimeUpdatedAtByActorId,
+      dockRunStatuses,
+      dockRuntimePresentationEventsByRunStatusId,
+      dockRuntimeViewCache,
+      dockTypingAgent,
+      dockWaitingDecisionSince,
+      t,
+    ],
+  );
+  const reserveDockSlot = Boolean(roomVoiceSession);
   const liveSessionKey = activeRoomLiveSession
     ? `${roomId}:${activeRoomLiveSession.startedAt}`
     : "";

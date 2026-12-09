@@ -62,6 +62,8 @@ export interface VoiceModeRoomBinding {
 export interface VoiceModeLivePresentation {
   /** The reply's speaker is silenced; the microphone is unaffected. */
   soundOff: boolean;
+  /** True while the live model is preparing a reply to the latest user turn. */
+  thinking?: boolean;
   /** This call's exchanges in the order they were said. */
   transcript: readonly VoiceLiveLine[];
   /**

@@ -1,8 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { resetLanguageForTest, setLanguage } from "@/i18n/language";
-import zhCN from "@/i18n/locales/zh-CN.json";
+import { resetLanguageForTest } from "@/i18n/language";
 
 import { ModelBrandIcon, SpeechModelBrandIcon } from "./local-model-brand-icon";
 import { localModel } from "./local-models-test-support";
@@ -77,22 +76,6 @@ describe("ModelBrandIcon dark-mode monochrome markers", () => {
     for (const img of images) {
       expect(img).not.toHaveAttribute("data-brand-monochrome");
     }
-  });
-
-  it("translates the fallback Voice tab label in ModelSourceTabs", async () => {
-    await setLanguage("zh-CN");
-    render(
-      <ModelSourceTabs
-        active="local"
-        onChange={vi.fn()}
-        showVoiceTab
-        value="local"
-      />,
-    );
-
-    expect(
-      screen.getByRole("tab", { name: zhCN.localModels.modeVoice }),
-    ).toBeVisible();
   });
 
   it("renders the BYOK hint tooltip with fixed positioning so it escapes SegmentedTabs overflow containment", () => {

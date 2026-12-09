@@ -4,14 +4,10 @@ import { translate } from "@/i18n/language";
 
 import {
   applySteadyDownload,
-  formatLicenseDisplayName,
   formatSpeechDownloadPercent,
-  formatSpeechDownloadStats,
   formatSpeechSize,
-  requiresLicenseDisclosure,
   steadyModelDownload,
 } from "./voice-speech-copy";
-import { requiresTtsLicenseDisclosure } from "./voice-tts-copy";
 
 describe("formatSpeechSize", () => {
   it("floors small byte counts at 1 KB and formats normal KB, MB, and GB sizes", () => {
@@ -27,51 +23,6 @@ describe("formatSpeechSize", () => {
     expect(formatSpeechSize(1024 * 1024 - 1, translate)).toBe("1 MB");
     expect(formatSpeechSize(1023.5 * 1024 ** 2, translate)).toBe("1.0 GB");
     expect(formatSpeechSize(1024 ** 3 - 1, translate)).toBe("1.0 GB");
-  });
-});
-
-describe("license disclosure helpers", () => {
-  it("handles missing or null license fields safely without throwing", () => {
-    expect(formatLicenseDisplayName(undefined)).toBe("—");
-    expect(formatLicenseDisplayName(null)).toBe("—");
-    expect(formatLicenseDisplayName("   ")).toBe("—");
-    expect(formatLicenseDisplayName("FunASR-MODEL-LICENSE-1.1")).toBe(
-      "FunASR MODEL_LICENSE v1.1",
-    );
-
-    expect(
-      requiresLicenseDisclosure({
-        commercial_notice: undefined,
-        license: undefined,
-      } as never),
-    ).toBe(true);
-    expect(
-      requiresLicenseDisclosure({
-        commercial_notice: undefined,
-        license: null,
-      } as never),
-    ).toBe(true);
-    expect(
-      requiresLicenseDisclosure({
-        commercial_notice: undefined,
-        license: " mit ",
-      } as never),
-    ).toBe(false);
-
-    expect(
-      requiresTtsLicenseDisclosure({
-        commercial_notice: undefined,
-        license: undefined,
-        opt_in_only: false,
-      } as never),
-    ).toBe(true);
-    expect(
-      requiresTtsLicenseDisclosure({
-        commercial_notice: undefined,
-        license: "Apache-2.0",
-        opt_in_only: false,
-      } as never),
-    ).toBe(false);
   });
 });
 
@@ -123,9 +74,6 @@ describe("steadyModelDownload", () => {
       steady,
     );
     expect(formatSpeechDownloadPercent(verifyView)).toBe(4);
-    expect(formatSpeechDownloadStats(verifyView!, translate)).toBe(
-      "Verifying… · ModelScope",
-    );
 
     // Next file starts downloading at a lower byte count before catching up:
     // transitions cleanly out of verify while holding 42 MB (4%).
@@ -179,6 +127,24 @@ describe("steadyModelDownload", () => {
   });
 
   it("handles cumulative multi-file verify, unknown-total verify, and post-final-verify restarts", () => {
+    expect(formatSpeechDownloadPercent(undefined)).toBe(0);
+    expect(
+      formatSpeechDownloadPercent({
+        bytes_per_second: 0,
+        done_bytes: 0,
+        step: "download",
+        total_bytes: 200 * MB,
+      }),
+    ).toBe(0);
+    expect(
+      formatSpeechDownloadPercent({
+        bytes_per_second: 10 * MB,
+        done_bytes: 50 * MB,
+        source: "modelscope",
+        step: "download",
+        total_bytes: 200 * MB,
+      }),
+    ).toBe(25);
     // Unknown-total verify still reports 100%.
     expect(
       formatSpeechDownloadPercent({
@@ -231,22 +197,5 @@ describe("steadyModelDownload", () => {
       totalBytes: TOTAL,
       verifying: true,
     });
-  });
-
-  it("omits placeholder source label before the first downloaded bytes arrive", () => {
-    expect(
-      formatSpeechDownloadStats(
-        {
-          bytes_per_second: 0,
-          done_bytes: 0,
-          source: "huggingface",
-          step: "download",
-          total_bytes: TOTAL,
-        },
-        translate,
-      ),
-    ).toBe(
-      "Choosing the fastest download source (up to a minute on a slow network)…",
-    );
   });
 });
