@@ -5,7 +5,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router";
+import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -182,9 +182,11 @@ export function PrivacyRouterPage({
     },
   ];
 
-  const computersHref = activeComputer.tenantId
-    ? `/t/${activeComputer.tenantId}/settings/computers`
-    : "/settings/computers";
+  const routeTenantId = useParams().tenantId;
+  const resolvedTenantId = activeComputer.tenantId || routeTenantId;
+  const computersHref = resolvedTenantId
+    ? `/t/${encodeURIComponent(resolvedTenantId)}/settings/computers`
+    : "/";
 
   function reportMutationError(error: unknown) {
     setMutationError(errorMessage(error));

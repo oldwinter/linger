@@ -540,3 +540,49 @@ func TestValidModelSourceSwitchBulkModelEffortScopeAndBusyPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestHydrateSubscriptionStatusFromAgentsPreservesNonDefaultModelAndEffort(t *testing.T) {
+	highEffort := "high"
+	status := httpapi.ModelSourceStatus{
+		Mode:         httpapi.ModelSourceModeSubscription,
+		Runtime:      httpapi.ModelSourceRuntimeClaude,
+		RuntimeModel: "claude-sonnet-4-6",
+	}
+	agents := []httpapi.ModelSourceComputerAgent{
+		{
+			ActorId:         "actor_1",
+			AgentId:         "agent_1",
+			Name:            "Another Me",
+			AgentType:       httpapi.ModelSourceComputerAgentTypeAnotherme,
+			Runtime:         httpapi.ModelSourceRuntimeClaude,
+			Model:           "claude-opus-4-6",
+			ReasoningEffort: &highEffort,
+		},
+		{
+			ActorId:   "actor_2",
+			AgentId:   "agent_2",
+			Name:      "Specialist",
+			AgentType: httpapi.ModelSourceComputerAgentTypeGeneral,
+			Runtime:   httpapi.ModelSourceRuntimeCodex,
+			Model:     "gpt-5.3-codex",
+		},
+	}
+
+	got := hydrateSubscriptionStatusFromAgents(status, agents)
+	if got.RuntimeModel != "claude-opus-4-6" {
+		t.Fatalf("RuntimeModel = %q, want %q", got.RuntimeModel, "claude-opus-4-6")
+	}
+	if got.ReasoningEffort == nil || *got.ReasoningEffort != "high" {
+		t.Fatalf("ReasoningEffort = %v, want %q", got.ReasoningEffort, "high")
+	}
+
+	// Non-subscription modes must not be rewritten from agents.
+	byok := httpapi.ModelSourceStatus{
+		Mode:         httpapi.ModelSourceModeByok,
+		Runtime:      httpapi.ModelSourceRuntimePi,
+		RuntimeModel: "localmodels-byok",
+	}
+	if unchanged := hydrateSubscriptionStatusFromAgents(byok, agents); unchanged.RuntimeModel != "localmodels-byok" {
+		t.Fatalf("byok RuntimeModel = %q, want unchanged", unchanged.RuntimeModel)
+	}
+}

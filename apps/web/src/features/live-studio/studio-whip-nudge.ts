@@ -557,6 +557,7 @@ export function useStudioWhip({
               },
             };
           });
+          scheduleCleanup(actorId, nextCrackSeq, true, nextOverdriveUntil);
           return;
         }
 
@@ -620,6 +621,7 @@ export function useStudioWhip({
             },
           };
         });
+        scheduleCleanup(actorId, nextCrackSeq, true, nextOverdriveUntil);
       });
     },
     [

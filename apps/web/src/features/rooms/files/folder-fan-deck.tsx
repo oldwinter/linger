@@ -691,7 +691,7 @@ export function FolderFanDeck({
           size="md"
           title={t(m.browseFolderTitle, { name: segment.root_path })}
         >
-          <div className="space-y-3">
+          <div className="space-y-3 px-5 py-4">
             {hasLoadError ? (
               <div
                 className="flex items-center justify-between gap-3 rounded-xl border border-foreground/[0.08] bg-background/70 px-3 py-2 text-xs text-muted-foreground"

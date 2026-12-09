@@ -19,7 +19,8 @@ export function LifePage() {
   const t = useT();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const profile = useQuery(personalProfileQueryOptions(client, tenantId));
-  const entries = profile.data?.current?.profile.background.timeline ?? [];
+  const timeline = profile.data?.current?.profile?.background?.timeline;
+  const entries = Array.isArray(timeline) ? timeline : [];
   const chapters = lifeChapters(entries);
 
   return (

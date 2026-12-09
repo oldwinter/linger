@@ -4,6 +4,8 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
@@ -182,5 +184,45 @@ describe("Who is awake", () => {
     const row = talkLink.closest("li");
     expect(row?.className).toContain("flex-col");
     expect(row?.className).toContain("sm:flex-row");
+  });
+
+  it("localizes Online and Offline availability labels in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    try {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/agent-availability",
+        () => ({
+          items: [
+            availability("actor-codex", "online", "Online"),
+            availability("actor-lev8", "offline", "Offline"),
+          ],
+          page: { has_more: false },
+        }),
+      );
+      const router = createMemoryRouter(
+        [{ element: <WhoIsAwakePage />, path: "/t/:tenantId/awake" }],
+        { initialEntries: ["/t/tenant-northstar/awake"] },
+      );
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText(zhCN.agentInfo.online)).toBeVisible();
+      expect(screen.getByText(zhCN.agentAvailability.offline)).toBeVisible();
+      expect(screen.queryByText("Online")).not.toBeInTheDocument();
+      expect(screen.queryByText("Offline")).not.toBeInTheDocument();
+    } finally {
+      resetLanguageForTest();
+    }
   });
 });

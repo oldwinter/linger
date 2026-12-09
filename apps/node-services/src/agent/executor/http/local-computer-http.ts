@@ -1156,7 +1156,14 @@ const parseByokEndpointInput = (value: unknown): ByokConfigInput => {
 const isModelSourceRuntime = (
   value: unknown,
 ): value is NonNullable<LocalModelSourceCommand["runtime"]> =>
-  value === "claude" || value === "codex" || value === "pi";
+  value === "claude" ||
+  value === "codex" ||
+  value === "pi" ||
+  value === "antigravity" ||
+  value === "gemini" ||
+  value === "cursor" ||
+  value === "opencode" ||
+  value === "hermes";
 
 const parseByokTestRequest = (value: unknown): ByokConfigInput => {
   if (!isRecord(value) || Object.keys(value).some((key) => key !== "byok")) {

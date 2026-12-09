@@ -349,4 +349,37 @@ describe("SubscriptionPanel batch refactor", () => {
     expect(text).not.toContain("\u667a\u80fd\u4f53");
     expect(text).not.toMatch(/[!！]/u);
   });
+
+  it("omits on_busy (server reject probe) instead of blind terminate when cached targeted Agents show none busy", () => {
+    const { request } = renderPanel({
+      agents: [
+        {
+          actor_id: "actor_idle",
+          agent_id: "agent_idle",
+          agent_type: "anotherme",
+          busy: false,
+          follows_another_me_runtime: false,
+          model: "claude-sonnet-4-6",
+          name: "Another Me",
+          runtime: "claude",
+        },
+      ],
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Select Antigravity" }));
+    fireEvent.click(
+      screen.getByRole("radio", {
+        name: /Stop running tasks and switch all immediately/u,
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Apply to 1 Agent" }));
+
+    expect(request).toHaveBeenCalledTimes(1);
+    const payload = request.mock.calls[0]?.[0];
+    expect(payload).toMatchObject({
+      mode: "subscription",
+      runtime: "antigravity",
+    });
+    expect(payload).not.toHaveProperty("on_busy");
+  });
 });

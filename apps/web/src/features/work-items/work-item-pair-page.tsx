@@ -201,7 +201,9 @@ function WorkItemColumn({
         {item.title}
       </h2>
       <p className="whitespace-pre-wrap text-sm text-foreground [overflow-wrap:anywhere]">
-        {item.description.trim() ? item.description : t(m.noDescriptionYet)}
+        {typeof item.description === "string" && item.description.trim()
+          ? item.description
+          : t(m.noDescriptionYet)}
       </p>
       {story.length > 0 ? (
         <ol

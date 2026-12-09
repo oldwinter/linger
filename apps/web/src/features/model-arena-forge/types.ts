@@ -217,13 +217,13 @@ export interface DatasetScrubSummaryView {
     readonly blind_battle: number;
   };
   readonly totalRedactions: number;
-  readonly byCategory: {
-    readonly private_key: number;
-    readonly jwt: number;
-    readonly api_key: number;
-    readonly credential: number;
-    readonly email: number;
-    readonly phone: number;
+  readonly byCategory?: {
+    readonly private_key?: number;
+    readonly jwt?: number;
+    readonly api_key?: number;
+    readonly credential?: number;
+    readonly email?: number;
+    readonly phone?: number;
   };
   readonly createdAt: string;
 }
@@ -256,10 +256,17 @@ export interface LoraAdapterVersionView {
   readonly backend: LoraBackendKind;
   readonly baseModelId: string;
   readonly weightsPath: string;
-  readonly datasetId: string;
-  readonly datasetFormat: DatasetFormat;
-  readonly trainCount: number;
-  readonly finalTrainLoss: number;
+  readonly datasetId?: string;
+  readonly datasetFormat?: DatasetFormat;
+  readonly trainCount?: number;
+  readonly datasetProvenance?: {
+    readonly datasetId?: string;
+    readonly format?: DatasetFormat;
+    readonly trainCount?: number;
+    readonly evalCount?: number;
+    readonly totalRedactions?: number;
+  };
+  readonly finalTrainLoss?: number;
   readonly finalEvalLoss?: number;
   readonly totalSteps: number;
   readonly createdAt: string;

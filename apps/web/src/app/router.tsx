@@ -864,6 +864,7 @@ function createLibraryRoute(): RouteObject {
       {
         ErrorBoundary: PanelRouteErrorSurface,
         lazy: lazyLibraryRoute("carry-decision"),
+        loader: requireMeetingEntry,
         path: "carry-decision",
       },
       {
@@ -904,6 +905,7 @@ function createLibraryRoute(): RouteObject {
       {
         ErrorBoundary: PanelRouteErrorSurface,
         lazy: lazyLibraryRoute("meeting-story"),
+        loader: requireMeetingEntry,
         path: "meeting-story",
       },
       {

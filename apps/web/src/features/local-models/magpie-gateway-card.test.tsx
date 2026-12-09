@@ -1203,4 +1203,15 @@ describe("ModelsPage Magpie placement without adding a 5th top-level tab", () =>
       document.querySelector('[data-gateway-placement="banner"]'),
     ).toBeNull();
   });
+
+  it("keeps MagpieGatewayCard mounted in its offline state when GET /local-gateway returns online:false without status", async () => {
+    renderModelsPage({
+      computer_id: macView().computer.computer_id,
+      online: false,
+      viewer_is_owner: true,
+    });
+
+    fireEvent.click(await screen.findByRole("tab", { name: "BYOK" }));
+    expect(await screen.findByText("Computer is offline")).toBeInTheDocument();
+  });
 });

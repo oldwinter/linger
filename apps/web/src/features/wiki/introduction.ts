@@ -15,19 +15,27 @@ export function introductionPath(tenantId: string) {
   return `/t/${encodeURIComponent(tenantId)}/library/introduction`;
 }
 
+function safeTrim(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
 /** The lines a friend could actually hear, taken from the profile Another Me keeps. */
 export function introductionLines(
   profile: TeamHubPersonalProfileDocument,
 ): IntroductionLines {
-  const point = profile.working_style.points[0];
+  const points = Array.isArray(profile?.working_style?.points)
+    ? profile.working_style.points
+    : [];
+  const point = points[0];
+  const pointItems = Array.isArray(point?.items) ? point.items : [];
   return {
-    background: profile.background.overview.trim(),
-    name: profile.name.trim(),
-    talk: profile.communication_style.overview.trim(),
+    background: safeTrim(profile?.background?.overview),
+    name: safeTrim(profile?.name),
+    talk: safeTrim(profile?.communication_style?.overview),
     work:
-      profile.working_style.overview.trim() ||
-      point?.text.trim() ||
-      point?.items[0]?.trim() ||
+      safeTrim(profile?.working_style?.overview) ||
+      safeTrim(point?.text) ||
+      safeTrim(pointItems[0]) ||
       "",
   };
 }

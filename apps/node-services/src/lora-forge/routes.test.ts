@@ -328,4 +328,87 @@ describe("createLoraForgeApp HTTP routes", () => {
     );
     expect(badPrompts.status).toBe(400);
   });
+
+  it("honors body.sources checkboxes when building a personal dataset", async () => {
+    const rootDir = await makeTempDir();
+    const idleGateMonitor = new IdleGateMonitor({
+      telemetryProvider: () => ({
+        powerSource: "ac",
+        activeInferenceSlots: 0,
+        activeUserSessions: 0,
+        userIdleSeconds: 600,
+        thermalState: "nominal",
+        gpuTempCelsius: 50,
+        freeMemoryBytes: 12 * GIB,
+        totalMemoryBytes: 32 * GIB,
+        observedAt: "2026-12-02T03:00:00Z",
+      }),
+      logger: silentLogger(),
+    });
+    const adapterRegistry = new LoraAdapterRegistry({
+      registryPath: path.join(rootDir, "registry.json"),
+      allowedRootDir: rootDir,
+      logger: silentLogger(),
+    });
+    const trainer = new LoraTrainer({
+      idleGateMonitor,
+      adapterRegistry,
+      processRunner: {
+        async run() {
+          return { exitCode: 0, signal: null };
+        },
+      },
+      logger: silentLogger(),
+    });
+    const sandbox = new BaseVsLoraSandbox({
+      adapterRegistry,
+      modelCaller: async () => ({ content: "ok", latencyMs: 5 }),
+      logger: silentLogger(),
+    });
+
+    const app = createLoraForgeApp({
+      idleGateMonitor,
+      adapterRegistry,
+      trainer,
+      sandbox,
+      forgeRootDir: rootDir,
+      loadPersonalSources: async () => ({
+        wikiExcerpts: [
+          {
+            id: "wiki-alpha-1",
+            title: "Project Alpha",
+            content: "Alpha ships weekly milestones with strict telemetry.",
+          },
+        ],
+        pocketNotes: [
+          {
+            id: "p1",
+            date: "2026-12-01",
+            content: "Prefer concise status updates.",
+          },
+        ],
+      }),
+    });
+
+    const res = await app.request("/internal/v1/lora-forge/datasets/build", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        format: "sft",
+        outputDir: path.join(rootDir, "datasets", "ds-filtered"),
+        sources: {
+          wiki: true,
+          pocketNotes: false,
+          myRules: false,
+          blindBattles: false,
+        },
+      }),
+    });
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as {
+      sourceCounts: { wiki: number; pocket_note: number };
+    };
+    expect(body.sourceCounts.wiki).toBe(1);
+    expect(body.sourceCounts.pocket_note).toBe(0);
+  });
 });

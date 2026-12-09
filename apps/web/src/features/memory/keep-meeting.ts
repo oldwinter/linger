@@ -16,7 +16,7 @@ export function keepMeetingWords(entry: TeamHubMemoryEntry) {
 
 export function keepMeetingFileName(title: string) {
   const cleaned = title
-    .replace(/[^\w .,-]+/gu, " ")
+    .replace(/[^\p{L}\p{N}_ .,-]+/gu, " ")
     .replace(/\s+/gu, " ")
     .trim()
     .slice(0, 80);
