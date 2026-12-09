@@ -99,7 +99,7 @@
     <string name="sdepth_integ_checked_prefix">上次检查：%1$s</string>
     <string name="sdepth_integ_auto_reminders">自动提醒</string>
     <string name="sdepth_integ_check_status">检查状态</string>
-    <string name="sdepth_integ_checking">检查中...</string>
+    <string name="sdepth_integ_checking">检查中…</string>
     <string name="sdepth_integ_agent_grants">智能体授权</string>
     <string name="sdepth_integ_disconnect">断开连接</string>
     <string name="sdepth_integ_disconnect_title">断开 %1$s？</string>
@@ -134,7 +134,7 @@
     <string name="sdepth_integ_key_source">密钥：%1$s</string>
     <string name="sdepth_integ_env_managed">由服务端环境变量托管。</string>
     <string name="sdepth_integ_save_validate">保存并校验 %1$s</string>
-    <string name="sdepth_integ_validating">校验中...</string>
+    <string name="sdepth_integ_validating">校验中…</string>
     <string name="sdepth_integ_status_connected">已连接</string>
     <string name="sdepth_integ_status_disconnected">已断开</string>
     <string name="sdepth_integ_status_error">异常</string>
@@ -173,7 +173,7 @@
     <string name="sdepth_edge_bridge_url_label">回环桥接地址</string>
     <string name="sdepth_edge_bridge_loopback_warn">桥接地址仅允许本机回环（127.0.0.1 或 localhost）。</string>
     <string name="sdepth_edge_probe_btn">探测桥接</string>
-    <string name="sdepth_edge_probing">探测中...</string>
+    <string name="sdepth_edge_probing">探测中…</string>
     <string name="sdepth_edge_probe_fallback_hint">桥接不可达（%1$s），已保持内置引擎回退。</string>
     <string name="sdepth_edge_models_title">端侧模型目录（%1$d）</string>
     <string name="sdepth_edge_models_sub">在内存护栏范围内按需加载或卸载端侧小模型。</string>
@@ -212,7 +212,7 @@
     <string name="sdepth_edge_vectors_title">本地向量索引</string>
     <string name="sdepth_edge_vectors_summary">%1$d 条向量 · %2$d 条记忆 · %3$d 个知识节点</string>
     <string name="sdepth_edge_reindex_btn">重建缓存向量索引</string>
-    <string name="sdepth_edge_reindexing">重建中...</string>
+    <string name="sdepth_edge_reindexing">重建中…</string>
     <string name="sdepth_edge_toast_bridge_ready">桥接已连接（%1$s）</string>
     <string name="sdepth_edge_toast_bridge_fallback">桥接不可达，继续使用内置引擎</string>
     <string name="sdepth_edge_toast_reindexed">已重建 %1$d 条缓存向量</string>

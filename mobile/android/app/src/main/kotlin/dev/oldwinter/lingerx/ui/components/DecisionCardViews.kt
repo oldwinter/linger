@@ -8,6 +8,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -40,6 +41,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -76,6 +78,47 @@ private data class ArmedTwoStepAction(
     val title: String,
 )
 
+internal const val CLI_ACTION_STACK_FONT_SCALE_THRESHOLD = 1.3f
+internal const val CLI_ACTION_STACK_MIN_SIDE_BY_SIDE_WIDTH_DP = 220f
+
+internal fun shouldStackCliActionButtons(
+    availableWidthDp: Float,
+    fontScale: Float,
+): Boolean = fontScale >= CLI_ACTION_STACK_FONT_SCALE_THRESHOLD ||
+    availableWidthDp < CLI_ACTION_STACK_MIN_SIDE_BY_SIDE_WIDTH_DP
+
+@StringRes
+internal fun cliExpiredNoticeRes(decoded: DecodedDecisionCard): Int =
+    if (decoded.hasMalformedExpiresAt) {
+        R.string.decisions_cli_malformed_expires_notice
+    } else {
+        R.string.decisions_cli_expired_notice
+    }
+
+/**
+ * Tracks lifecycle ON_RESUME transitions while ignoring the synchronous initial replay
+ * emitted by [Lifecycle.addObserver] when attaching to an already-RESUMED host.
+ */
+internal class ResumeRefreshTracker(initiallyResumed: Boolean) {
+    private var ignoreInitialResume: Boolean = initiallyResumed
+
+    fun onEvent(event: Lifecycle.Event): Boolean = when (event) {
+        Lifecycle.Event.ON_RESUME -> {
+            if (ignoreInitialResume) {
+                ignoreInitialResume = false
+                false
+            } else {
+                true
+            }
+        }
+        Lifecycle.Event.ON_PAUSE -> {
+            ignoreInitialResume = false
+            false
+        }
+        else -> false
+    }
+}
+
 /**
  * Full Hybrid v2 Decision Card renderer covering all 14 TeamHub decision card kinds,
  * fail-closed Tier C payload & owner gates, live expiry countdowns, zoomable
@@ -99,8 +142,11 @@ fun DecisionCardView(
     var resumeTick by remember(card.decisionId, card.version, card.status, card.expiresAt) { mutableIntStateOf(0) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, card.decisionId, card.version, card.status, card.expiresAt) {
+        val tracker = ResumeRefreshTracker(
+            initiallyResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
+        )
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
+            if (tracker.onEvent(event)) {
                 now = Instant.now()
                 resumeTick += 1
             }
@@ -125,9 +171,13 @@ fun DecisionCardView(
 
     val effectiveStatus = decoded.effectiveStatus(now)
     val pending = decoded.isPending(now)
+    val canApprove = decoded.canApprove(currentActorId, now)
     val expiredByClock = decoded.isExpiredByClock(now)
-    if ((!pending || !decoded.canApprove(currentActorId, now)) && armedTwoStep != null) {
-        armedTwoStep = null
+    val effectiveArmed = armedTwoStep?.takeIf { pending && canApprove }
+    LaunchedEffect(pending, canApprove) {
+        if ((!pending || !canApprove) && armedTwoStep != null) {
+            armedTwoStep = null
+        }
     }
     val busy = busyAction != null
 
@@ -136,8 +186,10 @@ fun DecisionCardView(
 
     fun dispatchSubmission(actionKey: String, rawSubmission: DecisionSubmission) {
         if (busy) return
-        val sanitized = rawSubmission.sanitizedFor(decoded, currentActorId, Instant.now())
+        val submitNow = Instant.now()
+        val sanitized = rawSubmission.sanitizedFor(decoded, currentActorId, submitNow)
         if (sanitized == null) {
+            now = submitNow
             armedTwoStep = null
             return
         }
@@ -223,7 +275,7 @@ fun DecisionCardView(
                     pending = pending,
                     busy = busy,
                     busyAction = busyAction,
-                    armedTwoStep = armedTwoStep,
+                    armedTwoStep = effectiveArmed,
                     onArmTwoStep = { armedTwoStep = it },
                     onCancelTwoStep = { armedTwoStep = null },
                     onDispatch = ::dispatchSubmission,
@@ -1638,7 +1690,7 @@ private fun CliActionConfirmationBody(
         if (!pending) {
             if (decoded.isExpired(now)) {
                 DecisionAlertBanner(
-                    text = stringResource(R.string.decisions_cli_expired_notice),
+                    text = stringResource(cliExpiredNoticeRes(decoded)),
                     isDanger = true,
                 )
             }
@@ -1682,7 +1734,7 @@ private fun CliActionConfirmationBody(
             Text(
                 text = stringResource(R.string.decisions_cli_verified_details),
                 style = TownTheme.typography.eyebrow.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.inkSubtle,
+                color = colors.inkMuted,
             )
             if (payload.targetSummary.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1792,13 +1844,13 @@ private fun CliActionConfirmationBody(
                             if (rationaleExpanded) R.string.decisions_cli_rationale_hide else R.string.decisions_cli_rationale_show,
                         ),
                         style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.inkSubtle,
+                        color = colors.inkMuted,
                     )
                     TownIcon(
                         resId = R.drawable.ic_town_chevron_down,
                         contentDescription = null,
                         size = 12.dp,
-                        tint = colors.inkSubtle,
+                        tint = colors.inkMuted,
                         modifier = Modifier.rotate(if (rationaleExpanded) 180f else 0f),
                     )
                 }
@@ -1817,7 +1869,7 @@ private fun CliActionConfirmationBody(
     if (!pending) {
         if (decoded.isExpired(now)) {
             DecisionAlertBanner(
-                text = stringResource(R.string.decisions_cli_expired_notice),
+                text = stringResource(cliExpiredNoticeRes(decoded)),
                 isDanger = true,
             )
         }
@@ -1832,8 +1884,10 @@ private fun CliActionConfirmationBody(
     Text(
         text = stringResource(R.string.decisions_cli_no_remember_note),
         style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-        color = colors.inkSubtle,
+        color = colors.inkMuted,
     )
+
+    val fontScale = LocalDensity.current.fontScale
 
     if (armedTwoStep != null) {
         Column(
@@ -1850,78 +1904,161 @@ private fun CliActionConfirmationBody(
                 style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
                 color = colors.ink,
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                TownSecondaryButton(
-                    label = stringResource(R.string.decisions_cancel),
-                    enabled = !busy,
-                    onClick = onCancelTwoStep,
-                )
-                TownDestructiveButton(
-                    label = stringResource(R.string.decisions_cli_arm_confirm_btn),
-                    enabled = !busy,
-                    loading = busyAction == armedTwoStep.actionKey,
-                    onClick = { onDispatch(armedTwoStep.actionKey, armedTwoStep.submission) },
-                    modifier = Modifier.weight(1f),
-                )
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val stackButtons = shouldStackCliActionButtons(maxWidth.value, fontScale)
+                if (stackButtons) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TownSecondaryButton(
+                            label = stringResource(R.string.decisions_cancel),
+                            enabled = !busy,
+                            onClick = onCancelTwoStep,
+                            horizontalPadding = 10.dp,
+                            maxLines = 2,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        TownSolidDestructiveButton(
+                            label = stringResource(R.string.decisions_cli_arm_confirm_btn),
+                            enabled = !busy,
+                            loading = busyAction == armedTwoStep.actionKey,
+                            onClick = { onDispatch(armedTwoStep.actionKey, armedTwoStep.submission) },
+                            horizontalPadding = 10.dp,
+                            maxLines = 2,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TownSecondaryButton(
+                            label = stringResource(R.string.decisions_cancel),
+                            enabled = !busy,
+                            onClick = onCancelTwoStep,
+                            horizontalPadding = 10.dp,
+                            maxLines = 2,
+                        )
+                        TownSolidDestructiveButton(
+                            label = stringResource(R.string.decisions_cli_arm_confirm_btn),
+                            enabled = !busy,
+                            loading = busyAction == armedTwoStep.actionKey,
+                            onClick = { onDispatch(armedTwoStep.actionKey, armedTwoStep.submission) },
+                            horizontalPadding = 10.dp,
+                            maxLines = 2,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
         }
         return
     }
 
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        TownSecondaryButton(
-            label = if (busyAction == DecisionVerb.DENY) stringResource(R.string.decisions_denying) else denyLabel,
-            enabled = !busy,
-            loading = busyAction == DecisionVerb.DENY,
-            onClick = {
-                onDispatch(
-                    DecisionVerb.DENY,
-                    DecisionSubmission(
-                        decision = DecisionVerb.DENY,
-                        expectedVersion = card.version,
-                        remember = false,
-                        approvalScope = null,
-                    ),
-                )
-            },
-            modifier = Modifier.weight(1f),
+    val denyButtonLabel = if (busyAction == DecisionVerb.DENY) stringResource(R.string.decisions_denying) else denyLabel
+    val onDenyClick: () -> Unit = {
+        onDispatch(
+            DecisionVerb.DENY,
+            DecisionSubmission(
+                decision = DecisionVerb.DENY,
+                expectedVersion = card.version,
+                remember = false,
+                approvalScope = null,
+            ),
         )
-        val approveSubmission = DecisionSubmission(
-            decision = DecisionVerb.APPROVE,
-            expectedVersion = card.version,
-            remember = false,
-            approvalScope = null,
-        )
-        val onApproveClick: () -> Unit = {
-            if (payload.requiresTwoStep) {
-                haptics?.confirm()
-                onArmTwoStep(ArmedTwoStepAction(DecisionVerb.APPROVE, approveSubmission, displayTitle))
-            } else {
-                onDispatch(DecisionVerb.APPROVE, approveSubmission)
-            }
-        }
+    }
+    val approveButtonLabel = if (busyAction == DecisionVerb.APPROVE) stringResource(R.string.decisions_approving) else approveLabel
+    val approveSubmission = DecisionSubmission(
+        decision = DecisionVerb.APPROVE,
+        expectedVersion = card.version,
+        remember = false,
+        approvalScope = null,
+    )
+    val onApproveClick: () -> Unit = {
         if (payload.requiresTwoStep) {
-            TownDestructiveButton(
-                label = if (busyAction == DecisionVerb.APPROVE) stringResource(R.string.decisions_approving) else approveLabel,
-                enabled = !busy,
-                loading = busyAction == DecisionVerb.APPROVE,
-                onClick = onApproveClick,
-                modifier = Modifier.weight(1f),
-            )
+            haptics?.confirm()
+            onArmTwoStep(ArmedTwoStepAction(DecisionVerb.APPROVE, approveSubmission, displayTitle))
         } else {
-            TownPrimaryButton(
-                label = if (busyAction == DecisionVerb.APPROVE) stringResource(R.string.decisions_approving) else approveLabel,
-                enabled = !busy,
-                loading = busyAction == DecisionVerb.APPROVE,
-                onClick = onApproveClick,
-                modifier = Modifier.weight(1f),
-            )
+            onDispatch(DecisionVerb.APPROVE, approveSubmission)
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val stackButtons = shouldStackCliActionButtons(maxWidth.value, fontScale)
+        if (stackButtons) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TownSecondaryButton(
+                    label = denyButtonLabel,
+                    enabled = !busy,
+                    loading = busyAction == DecisionVerb.DENY,
+                    onClick = onDenyClick,
+                    horizontalPadding = 10.dp,
+                    maxLines = 2,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (payload.requiresTwoStep) {
+                    TownDestructiveButton(
+                        label = approveButtonLabel,
+                        enabled = !busy,
+                        loading = busyAction == DecisionVerb.APPROVE,
+                        onClick = onApproveClick,
+                        horizontalPadding = 10.dp,
+                        maxLines = 2,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    TownPrimaryButton(
+                        label = approveButtonLabel,
+                        enabled = !busy,
+                        loading = busyAction == DecisionVerb.APPROVE,
+                        onClick = onApproveClick,
+                        horizontalPadding = 10.dp,
+                        maxLines = 2,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TownSecondaryButton(
+                    label = denyButtonLabel,
+                    enabled = !busy,
+                    loading = busyAction == DecisionVerb.DENY,
+                    onClick = onDenyClick,
+                    horizontalPadding = 10.dp,
+                    maxLines = 2,
+                    modifier = Modifier.weight(1f),
+                )
+                if (payload.requiresTwoStep) {
+                    TownDestructiveButton(
+                        label = approveButtonLabel,
+                        enabled = !busy,
+                        loading = busyAction == DecisionVerb.APPROVE,
+                        onClick = onApproveClick,
+                        horizontalPadding = 10.dp,
+                        maxLines = 2,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    TownPrimaryButton(
+                        label = approveButtonLabel,
+                        enabled = !busy,
+                        loading = busyAction == DecisionVerb.APPROVE,
+                        onClick = onApproveClick,
+                        horizontalPadding = 10.dp,
+                        maxLines = 2,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
         }
     }
 }

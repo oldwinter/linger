@@ -66,6 +66,9 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.DecisionCardPayload
+import dev.oldwinter.lingerx.core.DecisionKind
+import dev.oldwinter.lingerx.core.DecodedDecisionCard
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.PendingDecisionDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
@@ -1188,7 +1191,7 @@ private fun FlushRoomRow(
                     modifier = Modifier.weight(1f),
                 )
                 if (hasUnread) {
-                    val urgent = presence == AvatarPresence.WARNING
+                    val urgent = presence == AvatarPresence.WARNING || presence == AvatarPresence.DANGER
                     Box(
                         modifier = Modifier
                             .clip(CircleShape)
@@ -1211,6 +1214,30 @@ private fun FlushRoomRow(
     }
 }
 
+internal data class WhisperBarPresentation(
+    val primarySummary: String,
+    val requesterName: String,
+    val isDanger: Boolean,
+)
+
+internal fun resolveWhisperBarPresentation(
+    decoded: DecodedDecisionCard,
+    roomName: String,
+    resolvedTitle: String,
+): WhisperBarPresentation {
+    val requesterName = decoded.safeRequesterDisplayName(fallback = roomName)
+    val summary = decoded.safeNonCliSummary(preferCommand = true) ?: resolvedTitle
+    val cliPayload = decoded.payload as? DecisionCardPayload.CliActionConfirmation
+    val isDanger = decoded.kind == DecisionKind.CLI_ACTION_CONFIRMATION &&
+        cliPayload != null &&
+        (cliPayload.critical || cliPayload.securityDowngrade || cliPayload.irreversible)
+    return WhisperBarPresentation(
+        primarySummary = summary,
+        requesterName = requesterName,
+        isDanger = isDanger,
+    )
+}
+
 @Composable
 private fun AmbientApprovalWhisperBar(
     decision: PendingDecisionDto,
@@ -1221,9 +1248,22 @@ private fun AmbientApprovalWhisperBar(
 ) {
     val colors = TownTheme.colors
     val decoded = remember(decision.card) { decision.card.decodeTyped() }
-    val requesterName = decoded.safeRequesterDisplayName(fallback = decision.roomName)
-    val summary = decoded.safeNonCliSummary(preferCommand = true) ?: decisionCardDisplayTitle(decoded)
+    val resolvedTitle = decisionCardDisplayTitle(decoded)
+    val presentation = remember(decoded, decision.roomName, resolvedTitle) {
+        resolveWhisperBarPresentation(
+            decoded = decoded,
+            roomName = decision.roomName,
+            resolvedTitle = resolvedTitle,
+        )
+    }
     val shape = RoundedCornerShape(14.dp)
+    val borderColor = if (presentation.isDanger) {
+        colors.danger.copy(alpha = 0.35f)
+    } else {
+        colors.borderHairline
+    }
+    val badgeBg = if (presentation.isDanger) colors.dangerSoft else colors.warnSoft
+    val badgeInk = if (presentation.isDanger) colors.danger else colors.warnText
 
     Row(
         modifier = modifier
@@ -1237,40 +1277,58 @@ private fun AmbientApprovalWhisperBar(
             )
             .clip(shape)
             .background(colors.surface)
-            .border(0.5.dp, colors.borderHairline, shape)
+            .border(0.75.dp, borderColor, shape)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(start = 8.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+            .padding(start = 8.dp, end = 10.dp, top = 7.dp, bottom = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
         TownAgentAvatar(
             resolved = actorAvatars[decision.card.requester.id],
-            fallbackSeed = decision.card.requester.id.ifBlank { requesterName },
-            contentDescription = requesterName,
+            fallbackSeed = decision.card.requester.id.ifBlank {
+                presentation.requesterName.ifBlank { decision.roomId }
+            },
+            contentDescription = presentation.requesterName.ifBlank { presentation.primarySummary },
             size = 26.dp,
             cornerRadius = 7.dp,
-            presence = AvatarPresence.WARNING,
+            presence = if (presentation.isDanger) AvatarPresence.DANGER else AvatarPresence.WARNING,
             cutoutColor = colors.surface,
         )
-        Text(
-            text = stringResource(R.string.rooms_approval_waiting, requesterName, summary),
-            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
-            color = colors.ink,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+        Column(
             modifier = Modifier.weight(1f),
-        )
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = presentation.primarySummary,
+                style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val secondaryText = if (presentation.requesterName.isNotBlank()) {
+                stringResource(R.string.rooms_approval_requester_waiting, presentation.requesterName)
+            } else {
+                stringResource(R.string.rooms_approval_waiting_generic)
+            }
+            Text(
+                text = secondaryText,
+                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                color = colors.inkMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         if (pendingCount > 0) {
             Box(
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(colors.warnSoft)
+                    .background(badgeBg)
                     .padding(horizontal = 7.dp, vertical = 2.dp),
             ) {
                 Text(
                     text = pendingCount.toString(),
                     style = TownTheme.typography.badge.tabular(),
-                    color = colors.warnText,
+                    color = badgeInk,
                 )
             }
         }
@@ -1278,7 +1336,7 @@ private fun AmbientApprovalWhisperBar(
             resId = R.drawable.ic_town_chevron_right,
             contentDescription = null,
             size = 15.dp,
-            tint = colors.inkSubtle,
+            tint = colors.inkMuted,
         )
     }
 }

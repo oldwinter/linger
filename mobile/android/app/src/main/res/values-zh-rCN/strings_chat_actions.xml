@@ -30,7 +30,7 @@
     <string name="chat_actions_thread_open_a11y">打开话题</string>
 
     <!-- Composer photo & file uploads -->
-    <string name="chat_actions_uploading">上传中...</string>
+    <string name="chat_actions_uploading">上传中…</string>
     <string name="chat_actions_upload_failed">上传失败</string>
     <string name="chat_actions_upload_too_large">文件超过 25 MB 限制</string>
     <string name="chat_actions_upload_read_failed">无法读取所选文件</string>

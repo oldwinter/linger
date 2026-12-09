@@ -47,8 +47,10 @@ import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ActionResponseDto
 import dev.oldwinter.lingerx.core.BlockedTerminalDto
+import dev.oldwinter.lingerx.core.DecisionKind
 import dev.oldwinter.lingerx.core.DecisionSubmission
 import dev.oldwinter.lingerx.core.DecisionVerb
+import dev.oldwinter.lingerx.core.DecodedDecisionCard
 import dev.oldwinter.lingerx.core.LiveOpsController
 import dev.oldwinter.lingerx.core.LiveRunsOrdering
 import dev.oldwinter.lingerx.core.LiveScopeDto
@@ -56,8 +58,10 @@ import dev.oldwinter.lingerx.core.NeedsYouItemKind
 import dev.oldwinter.lingerx.core.OpsController
 import dev.oldwinter.lingerx.core.RoomRunStatusDto
 import dev.oldwinter.lingerx.core.TenantRunningTaskDto
+import dev.oldwinter.lingerx.core.decodeTyped
 import dev.oldwinter.lingerx.core.opsCoreGateway
 import dev.oldwinter.lingerx.core.runCoreGateway
+import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
 import kotlinx.coroutines.flow.SharedFlow
 import dev.oldwinter.lingerx.ui.components.DecisionCardView
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
@@ -70,6 +74,32 @@ import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+
+internal data class ApprovalHeaderLabels(
+    val requesterName: String,
+    val roomLabel: String,
+    val combinedText: String,
+)
+
+internal fun resolveApprovalHeaderLabels(
+    decoded: DecodedDecisionCard,
+    roomName: String,
+): ApprovalHeaderLabels {
+    val requester = decoded.safeRequesterDisplayName()
+    val roomLabel = if (decoded.kind == DecisionKind.CLI_ACTION_CONFIRMATION) {
+        sanitizeCliActionSingleLine(roomName, 80)
+    } else {
+        roomName.trim()
+    }
+    val combined = listOf(requester, roomLabel)
+        .filter { it.isNotBlank() }
+        .joinToString(" \u00B7 ")
+    return ApprovalHeaderLabels(
+        requesterName = requester,
+        roomLabel = roomLabel,
+        combinedText = combined,
+    )
+}
 
 /**
  * Locked Hybrid v2 Screen 05: Live Approvals & Blocked Terminals.
@@ -340,6 +370,10 @@ fun LiveApprovalsScreen(
                         items = visibleDecisions,
                         key = { _, item -> "dec_${item.card.decisionId}" },
                     ) { index, item ->
+                        val decoded = remember(item.card) { item.card.decodeTyped() }
+                        val headerLabels = remember(decoded, item.roomName) {
+                            resolveApprovalHeaderLabels(decoded, item.roomName)
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -361,14 +395,16 @@ fun LiveApprovalsScreen(
                             ) {
                                 TownAgentAvatar(
                                     resolved = scope.actorAvatars[item.card.requester.id],
-                                    fallbackSeed = item.card.requester.id.ifBlank { item.roomName },
-                                    contentDescription = item.card.requester.displayName,
+                                    fallbackSeed = item.card.requester.id.ifBlank {
+                                        headerLabels.roomLabel.ifBlank { item.roomId }
+                                    },
+                                    contentDescription = headerLabels.requesterName.ifBlank { headerLabels.roomLabel },
                                     size = 24.dp,
                                     cornerRadius = 6.dp,
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "${item.card.requester.displayName} · ${item.roomName}",
+                                        text = headerLabels.combinedText,
                                         style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
                                         color = colors.inkSecondary,
                                         maxLines = 1,

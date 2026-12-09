@@ -47,6 +47,27 @@ function unescapeAndroidXmlString(raw: string): string {
     .replaceAll('\\"', '"');
 }
 
+function parseAndroidStringsXml(
+  xml: string,
+  fileLabel: string,
+): {
+  entries: [string, string][];
+  byKey: Record<string, string>;
+} {
+  const entries: [string, string][] = [];
+  const byKey: Record<string, string> = {};
+  const stripped = xml.replace(/<!--[\s\S]*?-->/gu, "");
+  const tagPattern =
+    /<string\b[^>]*\bname="([^"]+)"[^>]*>([\s\S]*?)<\/string>/gu;
+  for (const match of stripped.matchAll(tagPattern)) {
+    const key = match[1];
+    const text = unescapeAndroidXmlString(match[2]);
+    entries.push([`${fileLabel}:${key}`, text]);
+    byKey[key] = text;
+  }
+  return { entries, byKey };
+}
+
 function readAndroidStringsDir(relativeDir: string): {
   files: string[];
   entries: [string, string][];
@@ -58,15 +79,11 @@ function readAndroidStringsDir(relativeDir: string): {
     .sort();
   const entries: [string, string][] = [];
   const byKey: Record<string, string> = {};
-  const tagPattern = /<string\s+name="([^"]+)">([\s\S]*?)<\/string>/gu;
   for (const file of files) {
     const xml = readFileSync(path.join(dir, file), "utf8");
-    for (const match of xml.matchAll(tagPattern)) {
-      const key = match[1];
-      const text = unescapeAndroidXmlString(match[2]);
-      entries.push([`${file}:${key}`, text]);
-      byKey[key] = text;
-    }
+    const parsed = parseAndroidStringsXml(xml, file);
+    entries.push(...parsed.entries);
+    Object.assign(byKey, parsed.byKey);
   }
   return { files, entries, byKey };
 }
@@ -97,6 +114,8 @@ const UNIVERSAL_ZH_DISALLOWED: readonly [string, RegExp][] = [
   ["non-standard Open Pairing label", /\u6253\u5f00\u914d\u5bf9/u],
   ["raw TLS pinning badge", /TLS\s*\u5df2\u56fa\u5b9a/u],
   ["non-standard Computer Use label", /\u684c\u9762\u64cd\u4f5c/u],
+  ["non-standard Another Me translation", /\u53e6\u4e00\u4e2a\u6211/u],
+  ["ASCII ellipsis in Simplified Chinese copy", /(?<![/:\-[=])\.{3}/u],
 ];
 
 const WEB_DESKTOP_ZH_DOMAIN_DISALLOWED: readonly [string, RegExp][] = [
@@ -277,5 +296,25 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     expect(androidZh.byKey.decisions_cli_act_widgets_desktop_pin_deny).toBe(
       "\u6682\u4e0d\u7f6e\u9876",
     );
+  });
+
+  it("parses Android string tags with arbitrary attributes while ignoring XML comments", () => {
+    const sampleXml = `
+      <resources>
+        <!-- <string name="commented_out">\u53e6\u4e00\u4e2a\u6211</string> -->
+        <string formatted="false" name="attr_before">\u52a0\u8f7d\u4e2d...</string>
+        <string name="attr_after" translatable="false">Another Me</string>
+      </resources>
+    `;
+    const parsed = parseAndroidStringsXml(sampleXml, "sample.xml");
+    expect(Object.keys(parsed.byKey)).toEqual(["attr_before", "attr_after"]);
+    expect(parsed.byKey.commented_out).toBeUndefined();
+    const offenders = collectViolations(
+      parsed.entries,
+      UNIVERSAL_ZH_DISALLOWED,
+    );
+    expect(offenders).toEqual([
+      "sample.xml:attr_before (ASCII ellipsis in Simplified Chinese copy): \u52a0\u8f7d\u4e2d...",
+    ]);
   });
 });

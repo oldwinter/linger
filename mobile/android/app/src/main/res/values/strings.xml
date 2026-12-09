@@ -45,6 +45,8 @@
     <string name="rooms_swipe_unread">Unread</string>
     <string name="rooms_status_working">Working…</string>
     <string name="rooms_approval_waiting">%1$s waiting · %2$s</string>
+    <string name="rooms_approval_requester_waiting">%1$s waiting</string>
+    <string name="rooms_approval_waiting_generic">Waiting for confirmation</string>
     <string name="rooms_empty">No rooms yet</string>
     <string name="rooms_search_placeholder">Search rooms or messages</string>
     <string name="rooms_search_empty">No matching rooms</string>

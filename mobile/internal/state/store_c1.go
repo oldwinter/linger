@@ -533,7 +533,7 @@ func (s *AppStore) OpenDirectRoom(ctx context.Context, peerActorID string) (api.
 // and updates both Room Chat and Tab 2's Pending Approvals Inbox immediately.
 func (s *AppStore) DecideCard(ctx context.Context, roomID, decisionID string, req api.DecisionRequest) (api.Message, error) {
 	s.mu.RLock()
-	cachedCard := s.lookupDecisionCardLocked(decisionID)
+	cachedCard := s.lookupDecisionCardLocked(roomID, decisionID)
 	curActorID := s.currentActorIDForTenantLocked()
 	s.mu.RUnlock()
 
@@ -612,38 +612,96 @@ func (s *AppStore) DecideCard(ctx context.Context, roomID, decisionID string, re
 	return updated, nil
 }
 
-func (s *AppStore) lookupDecisionCardLocked(decisionID string) *api.DecisionRequestedMessageCard {
+type decisionCardCandidate struct {
+	card           api.DecisionRequestedMessageCard
+	roomID         string
+	inTargetRoom   bool
+	sourcePriority int
+}
+
+func isBetterDecisionCardCandidate(cand, best decisionCardCandidate) bool {
+	if cand.card.Version != best.card.Version {
+		return cand.card.Version > best.card.Version
+	}
+	candTerminal := !IsDecisionPending(cand.card.Status)
+	bestTerminal := !IsDecisionPending(best.card.Status)
+	if candTerminal != bestTerminal {
+		return candTerminal
+	}
+	if cand.inTargetRoom != best.inTargetRoom {
+		return cand.inTargetRoom
+	}
+	if cand.sourcePriority != best.sourcePriority {
+		return cand.sourcePriority > best.sourcePriority
+	}
+	if cand.roomID != best.roomID {
+		return cand.roomID < best.roomID
+	}
+	return false
+}
+
+// lookupDecisionCardLocked reconciles all cached sources for decisionID and
+// returns the freshest card (highest Version, preferring non-pending terminal
+// states on equal versions, then target-room messages over inbox snapshots).
+func (s *AppStore) lookupDecisionCardLocked(roomID, decisionID string) *api.DecisionRequestedMessageCard {
 	id := strings.TrimSpace(decisionID)
 	if id == "" {
 		return nil
 	}
-	for i := range s.needsYouDecisions {
-		if s.needsYouDecisions[i].Card.DecisionID == id {
-			c := s.needsYouDecisions[i].Card
-			return &c
+	targetRoom := strings.TrimSpace(roomID)
+	var best decisionCardCandidate
+	found := false
+	consider := func(card api.DecisionRequestedMessageCard, candRoomID string, sourcePriority int) {
+		cand := decisionCardCandidate{
+			card:           card,
+			roomID:         candRoomID,
+			inTargetRoom:   targetRoom != "" && candRoomID == targetRoom,
+			sourcePriority: sourcePriority,
+		}
+		if !found || isBetterDecisionCardCandidate(cand, best) {
+			best = cand
+			found = true
 		}
 	}
-	for i := range s.snoozedDecisions {
-		if s.snoozedDecisions[i].Card.DecisionID == id {
-			c := s.snoozedDecisions[i].Card
-			return &c
+
+	if targetRoom != "" {
+		msgs := s.roomMessages[targetRoom]
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if c := msgs[i].Card; c != nil && c.DecisionID == id {
+				consider(*c, targetRoom, 3)
+			}
+		}
+	}
+	for rid, msgs := range s.roomMessages {
+		if targetRoom != "" && rid == targetRoom {
+			continue
+		}
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if c := msgs[i].Card; c != nil && c.DecisionID == id {
+				consider(*c, rid, 2)
+			}
 		}
 	}
 	for i := range s.pendingDecisions {
 		if s.pendingDecisions[i].Card.DecisionID == id {
-			c := s.pendingDecisions[i].Card
-			return &c
+			consider(s.pendingDecisions[i].Card, s.pendingDecisions[i].RoomID, 1)
 		}
 	}
-	for _, msgs := range s.roomMessages {
-		for i := range msgs {
-			if msgs[i].Card != nil && msgs[i].Card.DecisionID == id {
-				c := *msgs[i].Card
-				return &c
-			}
+	for i := range s.needsYouDecisions {
+		if s.needsYouDecisions[i].Card.DecisionID == id {
+			consider(s.needsYouDecisions[i].Card, s.needsYouDecisions[i].RoomID, 0)
 		}
 	}
-	return nil
+	for i := range s.snoozedDecisions {
+		if s.snoozedDecisions[i].Card.DecisionID == id {
+			consider(s.snoozedDecisions[i].Card, s.snoozedDecisions[i].RoomID, 0)
+		}
+	}
+	if !found {
+		return nil
+	}
+	card := best.card
+	return &card
 }
 
 // currentActorIDForTenantLocked returns the active human actor ID for the current
@@ -664,6 +722,32 @@ func (s *AppStore) currentActorIDForTenantLocked() string {
 	return strings.TrimSpace(s.identity.Actors[0].ID)
 }
 
+type cliActionGateReason string
+
+const (
+	cliActionGateUnsupportedVerb cliActionGateReason = "unsupported_verb"
+	cliActionGateOwnerOnly       cliActionGateReason = "owner_only"
+	cliActionGateNotPending      cliActionGateReason = "not_pending"
+	cliActionGateExpired         cliActionGateReason = "expired"
+	cliActionGateInvalidPayload  cliActionGateReason = "invalid_payload"
+)
+
+type cliActionGateError struct {
+	reason  cliActionGateReason
+	message string
+}
+
+func (e *cliActionGateError) Error() string {
+	return e.message
+}
+
+func newCliActionGateError(reason cliActionGateReason, i18nKey string) error {
+	return &cliActionGateError{
+		reason:  reason,
+		message: i18n.T(i18nKey),
+	}
+}
+
 // enforceCliActionDecisionGate provides defense-in-depth enforcement for Tier C
 // cli_action_confirmation decisions inside the Go core layer regardless of UI caller.
 func enforceCliActionDecisionGate(
@@ -677,18 +761,18 @@ func enforceCliActionDecisionGate(
 	}
 	verb := strings.ToLower(strings.TrimSpace(req.Decision))
 	if verb != "approve" && verb != "deny" {
-		return api.DecisionRequest{}, fmt.Errorf("cli_action_confirmation: unsupported decision verb %q", req.Decision)
+		return api.DecisionRequest{}, newCliActionGateError(cliActionGateUnsupportedVerb, "state.err.cli_action_unsupported_verb")
 	}
 	ownerID := strings.TrimSpace(card.DecisionOwner.ID)
 	actorID := strings.TrimSpace(currentActorID)
 	if actorID == "" || ownerID == "" || actorID != ownerID {
-		return api.DecisionRequest{}, errors.New("cli_action_confirmation: only the decision owner can act on this confirmation")
+		return api.DecisionRequest{}, newCliActionGateError(cliActionGateOwnerOnly, "state.err.cli_action_owner_only")
 	}
 	if !IsDecisionPending(card.Status) {
-		return api.DecisionRequest{}, errors.New("cli_action_confirmation: confirmation is no longer pending")
+		return api.DecisionRequest{}, newCliActionGateError(cliActionGateNotPending, "state.err.cli_action_not_pending")
 	}
 	if card.ExpiresAt != nil && !now.Before(*card.ExpiresAt) {
-		return api.DecisionRequest{}, errors.New("cli_action_confirmation: confirmation expired")
+		return api.DecisionRequest{}, newCliActionGateError(cliActionGateExpired, "state.err.cli_action_expired")
 	}
 	if verb == "approve" {
 		var view api.CliActionConfirmationDecisionView
@@ -697,7 +781,7 @@ func enforceCliActionDecisionGate(
 			strings.TrimSpace(view.ActionCode) == "" ||
 			strings.TrimSpace(view.Domain) == "" ||
 			strings.TrimSpace(view.ActionDigest) == "" {
-			return api.DecisionRequest{}, errors.New("cli_action_confirmation: server-frozen details unavailable")
+			return api.DecisionRequest{}, newCliActionGateError(cliActionGateInvalidPayload, "state.err.cli_action_invalid_payload")
 		}
 	}
 	// Never allow persistent remember/approval_scope on Tier C confirmations.

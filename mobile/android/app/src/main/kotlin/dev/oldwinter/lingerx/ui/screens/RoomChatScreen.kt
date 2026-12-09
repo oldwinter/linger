@@ -71,6 +71,7 @@ import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ChatActionsController
 import dev.oldwinter.lingerx.core.ChatActionsUiState
 import dev.oldwinter.lingerx.core.DecisionCardDto
+import dev.oldwinter.lingerx.core.DecisionKind
 import dev.oldwinter.lingerx.core.DecisionSubmission
 import dev.oldwinter.lingerx.core.DecisionVerb
 import dev.oldwinter.lingerx.core.JuryRunnerController
@@ -89,6 +90,7 @@ import dev.oldwinter.lingerx.core.SkillPickerLogic
 import dev.oldwinter.lingerx.core.isComposerSendEnabled
 import dev.oldwinter.lingerx.core.parseJurySlashTopic
 import dev.oldwinter.lingerx.core.runCoreGateway
+import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
 import dev.oldwinter.lingerx.ui.components.ComposerUploadChipRow
 import dev.oldwinter.lingerx.ui.components.DecisionCardView
 import dev.oldwinter.lingerx.ui.components.HtmlFragmentPreviewSheet
@@ -1426,6 +1428,15 @@ private fun MessageBody(
     }
 }
 
+internal fun resolveInlineApprovalAuthorLabel(
+    card: DecisionCardDto,
+    authorDisplayName: String,
+): String = if (DecisionKind.fromWire(card.kind) == DecisionKind.CLI_ACTION_CONFIRMATION) {
+    sanitizeCliActionSingleLine(authorDisplayName, 80)
+} else {
+    authorDisplayName.trim()
+}
+
 /**
  * Quiet single-hairline inline decision card row backed by [DecisionCardView].
  */
@@ -1440,13 +1451,23 @@ fun InlineApprovalMessageRow(
     onOpenConfigureHint: ((String) -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
+    val authorLabel = remember(card.kind, message.author.displayName) {
+        resolveInlineApprovalAuthorLabel(card, message.author.displayName)
+    }
+    val safeAvatarActor = remember(message.author, authorLabel) {
+        if (authorLabel == message.author.displayName) {
+            message.author
+        } else {
+            message.author.copy(displayName = authorLabel)
+        }
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         TownActorAvatar(
-            actor = message.author,
+            actor = safeAvatarActor,
             actorAvatars = actorAvatars,
             size = 32.dp,
             cutoutColor = colors.canvasChat,
@@ -1459,11 +1480,16 @@ fun InlineApprovalMessageRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = message.author.displayName,
-                    style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
-                    color = colors.inkSecondary,
-                )
+                if (authorLabel.isNotEmpty()) {
+                    Text(
+                        text = authorLabel,
+                        style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
+                        color = colors.inkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
                 Text(
                     text = formatCompactTimestamp(message.createdAt, justNowLabel = justNowLabel),
                     style = TownTheme.typography.badge.tabular().copy(
