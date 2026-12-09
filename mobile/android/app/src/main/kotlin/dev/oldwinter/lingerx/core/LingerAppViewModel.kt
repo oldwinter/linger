@@ -3,11 +3,13 @@ package dev.oldwinter.lingerx.core
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.oldwinter.lingerx.BuildConfig
+import dev.oldwinter.lingerx.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -20,6 +22,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
@@ -29,6 +32,7 @@ import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class RootTab(val index: Int) {
     ROOMS(0),
@@ -83,6 +87,8 @@ data class LingerUiState(
     val isRefreshing: Boolean = false,
     val bannerError: String? = null,
     val busy: Boolean = false,
+    val pinProbe: PairProbeDto? = null,
+    val pinProbeBusy: Boolean = false,
 ) {
     fun resolveDarkTheme(osIsDark: Boolean): Boolean = when (core.prefs.theme) {
         "light" -> false
@@ -98,10 +104,13 @@ data class LingerUiState(
  */
 class LingerAppViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val _uiState = MutableStateFlow(seedPreviewState(osDark = false))
+    private val _uiState = MutableStateFlow(LingerUiState(route = AppRoute.Connect))
     val uiState: StateFlow<LingerUiState> = _uiState.asStateFlow()
 
-    val voiceController: VoiceMediaController = PreviewVoiceMediaController(scope = viewModelScope)
+    val voiceController: VoiceMediaController = PreviewVoiceMediaController(
+        scope = viewModelScope,
+        demoTurnsProvider = { localizedDemoVoiceTurns() },
+    )
 
     private var bootStarted = false
     private var localMsgSeq = 20L
@@ -111,15 +120,17 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private var toastDismissJob: Job? = null
     private var refreshJob: Job? = null
 
+    // Cold-start deep links arrive before the native core finishes booting, so
+    // they are parked here and replayed once CoreBridge.start() succeeds (#620).
+    @Volatile
+    private var pendingDeepLink: String? = null
+    private val deepLinkDispatching = AtomicBoolean(false)
+
     private val localMessages = ConcurrentHashMap<String, List<MessageDto>>()
     private val localDemoRooms = ConcurrentHashMap<String, RoomListItemDto>()
     private val roomDetailsCache = ConcurrentHashMap<String, RoomDetailScopeDto>()
     private val demoUnreadOverrides = ConcurrentHashMap<String, Long>()
     private val previousWorkStatuses = ConcurrentHashMap<String, String>()
-
-    init {
-        seedLocalDemoCaches(_uiState.value)
-    }
 
     private fun seedLocalDemoCaches(seed: LingerUiState) {
         val msgsByRoom = defaultPreviewMessages()
@@ -178,8 +189,36 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             ?: room?.memberPreview?.firstOrNull { it.id == agentId }?.displayName
             ?: state.libraryScope.agents.firstOrNull { it.actor.id == agentId }?.actor?.displayName
             ?: room?.directPeer?.displayName
-            ?: "Scout"
+            ?: defaultAgentLabel()
     }
+
+    private fun localizedAppContext(): Context {
+        val app = getApplication<Application>()
+        val langPref = _uiState.value.core.prefs.language
+        val activeTag = _uiState.value.core.activeLocale
+        val targetLocale = when {
+            langPref == "zh-Hans" || activeTag.startsWith("zh", ignoreCase = true) -> Locale.SIMPLIFIED_CHINESE
+            langPref == "en" -> Locale.ENGLISH
+            else -> return app
+        }
+        val config = Configuration(app.resources.configuration).apply {
+            setLocale(targetLocale)
+        }
+        return app.createConfigurationContext(config)
+    }
+
+    private fun appString(resId: Int): String = localizedAppContext().getString(resId)
+
+    private fun localizedDemoVoiceTurns(): List<Pair<String, String>> {
+        val ctx = localizedAppContext()
+        return listOf(
+            ctx.getString(R.string.voice_demo_user_caption) to ctx.getString(R.string.voice_demo_agent_caption),
+            ctx.getString(R.string.voice_demo_user_caption_2) to ctx.getString(R.string.voice_demo_agent_caption_2),
+            ctx.getString(R.string.voice_demo_user_caption_3) to ctx.getString(R.string.voice_demo_agent_caption_3),
+        )
+    }
+
+    private fun defaultAgentLabel(): String = appString(R.string.common_default_agent)
 
     fun ensureStarted(osIsDark: Boolean, startInDemo: Boolean = true) {
         if (bootStarted) {
@@ -225,14 +264,50 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
                 refreshScopes(initialScopes)
-            } else {
-                // Keep interactive offline demo preview active when native .so is absent.
+                // Route cleanly based on whether a saved host / demo session exists (#620).
+                val booted = _uiState.value
+                val hasSavedOrActiveHost = booted.core.demoMode ||
+                    booted.core.isConnected ||
+                    booted.core.activeHost != null ||
+                    booted.settingsScope.hosts.isNotEmpty()
+                val targetRoute = if (hasSavedOrActiveHost) {
+                    AppRoute.Main(RootTab.fromIndex(booted.core.activeTab))
+                } else {
+                    AppRoute.Connect
+                }
+                _uiState.update { st ->
+                    if (st.route is AppRoute.Connect || st.route is AppRoute.Main) {
+                        st.copy(route = targetRoute)
+                    } else {
+                        st
+                    }
+                }
+                val queued = pendingDeepLink
+                pendingDeepLink = null
+                if (!queued.isNullOrBlank()) {
+                    offerDeepLink(queued)
+                } else if (booted.core.pendingDeepLink.isNotBlank()) {
+                    consumeCorePendingDeepLink()
+                }
+            } else if (startInDemo) {
+                // Keep interactive offline demo preview active when demo mode was explicitly requested.
                 val seed = seedPreviewState(osDark = osIsDark).copy(
                     nativeCoreActive = false,
-                    route = if (startInDemo) AppRoute.Main(RootTab.ROOMS) else AppRoute.Connect,
+                    route = AppRoute.Main(RootTab.ROOMS),
                 )
                 seedLocalDemoCaches(seed)
                 _uiState.value = seed
+            } else {
+                // Native core failed to start on a real cold boot: stay on Connect
+                // without faking demo rooms so pairing failures surface honestly (#620).
+                _uiState.update {
+                    it.copy(
+                        nativeCoreActive = false,
+                        core = it.core.copy(systemDark = osIsDark, demoMode = false, phase = "disconnected"),
+                        route = AppRoute.Connect,
+                        bannerError = appString(R.string.connect_core_unavailable),
+                    )
+                }
             }
         }
     }
@@ -263,6 +338,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
             "nav.replace" -> {
                 val obj = event.data as? JsonObject ?: return
+                val path = (obj["path"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                if (path == "/more/connect") {
+                    _uiState.update { it.copy(route = AppRoute.Connect) }
+                    return
+                }
                 val tab = (obj["tab"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
                 _uiState.update { it.copy(route = AppRoute.Main(RootTab.fromIndex(tab))) }
             }
@@ -289,6 +369,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         _uiState.update { prev ->
+            // Concurrent snapshot.changed fan-outs can complete out of order; a
+            // stale revision must never overwrite a newer one (#620 item 4).
+            if (resp.rev < prev.lastRev) return@update prev
             var next = prev.copy(lastRev = resp.rev)
             resp.data["core"]?.let { el ->
                 runCatching { CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(el) }
@@ -394,6 +477,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             next
         }
+        val corePendingLink = _uiState.value.core.pendingDeepLink
+        if (corePendingLink.isNotBlank() && !deepLinkDispatching.get()) {
+            consumeCorePendingDeepLink()
+        }
     }
 
     // --- Navigation ---
@@ -471,7 +558,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         val room = state.roomsScope.rooms.firstOrNull { it.id == roomId }
-        val roomName = room?.name ?: "Acme Launch"
+        val roomName = room?.name ?: appString(R.string.common_default_room)
         val agentId = room?.directPeer?.id
             ?: room?.memberPreview?.firstOrNull { it.kind == "agent" }?.id
             ?: "act_scout"
@@ -1003,39 +1090,87 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     // --- Interactive Work & Library Flows ---
 
     fun toggleWorkItemDone(id: String) {
+        val state = _uiState.value
+        val current = state.workItems.firstOrNull { it.id == id } ?: return
+        val isRoutine = current.category == "routine"
+        val isNote = current.category == "note"
+        val nextStatus = if (current.isDone) {
+            previousWorkStatuses.remove(id) ?: if (isRoutine) "in_progress" else "open"
+        } else {
+            "done"
+        }
+        val previousStatus = current.status
+        if (!current.isDone) previousWorkStatuses[id] = current.status
         val timestamp = currentLocalHHmm()
         _uiState.update { st ->
             val updated = st.workItems.map { item ->
-                if (item.id != id) {
-                    item
-                } else if (item.isDone) {
-                    val restored = previousWorkStatuses.remove(id) ?: "open"
-                    item.copy(status = restored, updatedAt = timestamp)
-                } else {
-                    previousWorkStatuses[id] = item.status
-                    item.copy(status = "done", updatedAt = timestamp)
-                }
+                if (item.id != id) item else item.copy(status = nextStatus, updatedAt = timestamp)
             }
             st.copy(workItems = updated)
+        }
+        if (!state.nativeCoreActive || state.core.demoMode || isNote) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val resp = if (isRoutine) {
+                CoreBridge.dispatch("work.toggleRoutine", buildJsonObject {
+                    put("routine_id", id)
+                    put("enabled", nextStatus != "done")
+                })
+            } else {
+                CoreBridge.dispatch("work.transitionItem", buildJsonObject {
+                    put("work_item_id", id)
+                    put("state", nextStatus)
+                })
+            }
+            if (!resp.ok) {
+                previousWorkStatuses[id] = previousStatus
+                _uiState.update { st ->
+                    st.copy(
+                        workItems = st.workItems.map { item ->
+                            if (item.id == id) item.copy(status = previousStatus) else item
+                        },
+                        bannerError = resp.message ?: appString(R.string.work_sync_failed),
+                    )
+                }
+                return@launch
+            }
+            refreshScopes(listOf("work"))
         }
     }
 
     fun addPocketNote(title: String) {
         val trimmed = title.trim()
         if (trimmed.isEmpty()) return
+        val state = _uiState.value
         localWorkSeq += 1
+        val localId = "note_local_$localWorkSeq"
         val note = WorkItemDto(
-            id = "note_local_$localWorkSeq",
+            id = localId,
             title = trimmed,
             status = "open",
-            assigneeId = "act_alex",
-            assigneeName = "Alex",
+            assigneeId = null,
+            assigneeName = null,
             roomId = null,
             updatedAt = currentLocalHHmm(),
             category = "note",
         )
         _uiState.update { st ->
             st.copy(workItems = listOf(note) + st.workItems)
+        }
+        if (!state.nativeCoreActive || state.core.demoMode) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val resp = CoreBridge.dispatch("work.addPocketNote", buildJsonObject {
+                put("text", trimmed)
+            })
+            if (!resp.ok) {
+                _uiState.update { st ->
+                    st.copy(
+                        workItems = st.workItems.filterNot { it.id == localId },
+                        bannerError = resp.message ?: appString(R.string.work_sync_failed),
+                    )
+                }
+                return@launch
+            }
+            refreshScopes(listOf("work"))
         }
     }
 
@@ -1067,7 +1202,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 roomSeq = localMsgSeq,
                 author = peer,
                 messageKind = "conversation",
-                rawMessage = "Ready whenever you are. Share a task or question and we will pick it up right away.",
+                rawMessage = appString(R.string.chat_demo_direct_intro),
                 createdAt = timestamp,
             )
             val newRoom = RoomListItemDto(
@@ -1118,7 +1253,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             })
             refreshScopes(listOf("rooms"))
             if (!resp.ok) {
-                val msg = resp.message ?: "Unable to open direct chat"
+                val msg = resp.message ?: appString(R.string.chat_direct_open_failed)
                 _uiState.update { it.copy(bannerError = msg) }
                 return@launch
             }
@@ -1137,14 +1272,20 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun enableDemoAndEnter() {
         if (!_uiState.value.nativeCoreActive) {
-            _uiState.update {
-                it.copy(
-                    core = it.core.copy(demoMode = true, phase = "connected", online = true),
-                    workItems = it.workItems.ifEmpty { defaultWorkItems() },
-                    libraryDocs = it.libraryDocs.ifEmpty { defaultLibraryDocs() },
-                    route = AppRoute.Main(RootTab.ROOMS),
-                )
-            }
+            val cur = _uiState.value
+            val seed = seedPreviewState(osDark = cur.core.systemDark).copy(
+                nativeCoreActive = false,
+                core = seedPreviewState(osDark = cur.core.systemDark).core.copy(
+                    prefs = cur.core.prefs,
+                    activeLocale = cur.core.activeLocale,
+                    demoMode = true,
+                    phase = "connected",
+                    online = true,
+                ),
+                route = AppRoute.Main(RootTab.ROOMS),
+            )
+            seedLocalDemoCaches(seed)
+            _uiState.value = seed
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -1189,7 +1330,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val trimmed = uri.trim()
         if (trimmed.isEmpty()) return
         if (!_uiState.value.nativeCoreActive) {
-            enableDemoAndEnter()
+            // Never fake a successful pairing by dropping into demo mode (#620).
+            _uiState.update { it.copy(bannerError = appString(R.string.connect_core_unavailable)) }
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -1217,7 +1359,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val cleanPin = pin.trim()
         if (cleanUrl.isEmpty() || cleanPin.isEmpty()) return
         if (!_uiState.value.nativeCoreActive) {
-            enableDemoAndEnter()
+            _uiState.update { it.copy(bannerError = appString(R.string.connect_core_unavailable)) }
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -1235,6 +1377,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update {
                 it.copy(
                     busy = false,
+                    pinProbe = if (resp.ok) null else it.pinProbe,
                     bannerError = if (resp.ok) null else resp.message,
                     route = if (resp.ok) AppRoute.Main(RootTab.ROOMS) else it.route,
                 )
@@ -1242,9 +1385,47 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    /**
+     * Trust-on-first-use probe so the PIN sheet can show the desktop's TLS
+     * fingerprint before the user confirms pairing (#620).
+     */
+    fun probePin(baseUrl: String, allowPlainHttp: Boolean) {
+        val cleanUrl = baseUrl.trim()
+        if (cleanUrl.isEmpty()) return
+        if (!_uiState.value.nativeCoreActive) {
+            _uiState.update { it.copy(bannerError = appString(R.string.connect_core_unavailable)) }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(pinProbeBusy = true, bannerError = null) }
+            val resp = CoreBridge.dispatch("pair.probePin", buildJsonObject {
+                put("base_url", cleanUrl)
+                put("allow_plain_http", allowPlainHttp)
+            })
+            val probe = if (resp.ok) {
+                resp.data?.let { el ->
+                    runCatching { CoreBridgeJson.decodeFromJsonElement<PairProbeDto>(el) }.getOrNull()
+                }
+            } else {
+                null
+            }
+            _uiState.update {
+                it.copy(
+                    pinProbeBusy = false,
+                    pinProbe = probe,
+                    bannerError = if (resp.ok) null else resp.message,
+                )
+            }
+        }
+    }
+
+    fun clearPinProbe() {
+        _uiState.update { it.copy(pinProbe = null) }
+    }
+
     fun loginDirect(url: String, email: String, password: String, allowPlainHttp: Boolean = false) {
         if (!_uiState.value.nativeCoreActive) {
-            enableDemoAndEnter()
+            _uiState.update { it.copy(bannerError = appString(R.string.connect_core_unavailable)) }
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -1272,12 +1453,21 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     fun disconnectHost() {
         voiceController.disconnect()
         clearDemoRuntimeCaches()
+        localMessages.clear()
+        previousWorkStatuses.clear()
         if (!_uiState.value.nativeCoreActive) {
             _uiState.update {
                 it.copy(
                     core = it.core.copy(phase = "disconnected", demoMode = false),
                     activeVoiceSession = null,
                     minimizedVoice = null,
+                    activeRoomDetail = null,
+                    roomsScope = RoomsScopeDto(),
+                    liveScope = LiveScopeDto(),
+                    libraryScope = LibraryScopeDto(),
+                    workItems = emptyList(),
+                    libraryDocs = emptyList(),
+                    pinProbe = null,
                     route = AppRoute.Connect,
                 )
             }
@@ -1286,14 +1476,26 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch(Dispatchers.IO) {
             CoreBridge.dispatch("demo.disable")
             CoreBridge.dispatch("host.disconnect")
-            refreshScopes(listOf("core", "discovered", "settings"))
+            // Drop per-host private UI state immediately so the next host never
+            // sees the previous host's rooms, approvals, work or library (#620).
             _uiState.update {
                 it.copy(
+                    core = it.core.copy(phase = "disconnected", demoMode = false),
                     activeVoiceSession = null,
                     minimizedVoice = null,
+                    activeRoomDetail = null,
+                    roomsScope = RoomsScopeDto(),
+                    liveScope = LiveScopeDto(),
+                    libraryScope = LibraryScopeDto(),
+                    workItems = emptyList(),
+                    libraryDocs = emptyList(),
+                    pinProbe = null,
                     route = AppRoute.Connect,
                 )
             }
+            refreshScopes(
+                listOf("core", "discovered", "rooms", "live", "work", "library", "settings"),
+            )
         }
     }
 
@@ -1381,11 +1583,80 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         dispatchAsync("lifecycle.setSuspended", buildJsonObject { put("suspended", suspended) })
     }
 
+    /**
+     * Entry point for both cold-start and warm intents.
+     *
+     * On a cold start the Go core is still booting, so the URI is stashed and
+     * replayed from [ensureStarted] once the runtime is live. Dropping straight
+     * into demo mode here silently swallowed real pairing links (#620 item 2).
+     */
     fun handleDeepLink(rawUri: String) {
-        if (rawUri.isBlank()) return
-        dispatchAsync("lifecycle.openUrl", buildJsonObject { put("url", rawUri) }, listOf("core"))
-        if (rawUri.startsWith("linger://pair") || rawUri.startsWith("lingerx://pair")) {
-            pairWithUri(rawUri)
+        val link = rawUri.trim()
+        if (link.isEmpty()) return
+        if (!_uiState.value.nativeCoreActive) {
+            pendingDeepLink = link
+            return
+        }
+        offerDeepLink(link)
+    }
+
+    private fun offerDeepLink(link: String) {
+        if (!_uiState.value.nativeCoreActive) {
+            pendingDeepLink = link
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            deepLinkDispatching.set(true)
+            try {
+                val opened = CoreBridge.dispatch("lifecycle.openUrl", buildJsonObject { put("url", link) })
+                if (!opened.ok) {
+                    refreshScopes(listOf("core"))
+                    _uiState.update { it.copy(bannerError = opened.message ?: appString(R.string.connect_core_unavailable)) }
+                    return@launch
+                }
+                val kind = (opened.data as? JsonObject)?.get("kind")?.let { (it as? JsonPrimitive)?.contentOrNull }
+                if (kind == "pair") {
+                    CoreBridge.dispatch("lifecycle.consumePendingPairUri")
+                    withContext(Dispatchers.Main) { pairWithUri(link) }
+                    return@launch
+                }
+                // Let the core own parsing/validation: it hands back the canonical
+                // URI (or an empty string when a previous handler already consumed it).
+                val consumed = CoreBridge.dispatch("lifecycle.consumePendingDeepLink")
+                refreshScopes(listOf("core", "rooms", "live"))
+                val uri = (consumed.data as? JsonObject)?.get("uri")?.let { (it as? JsonPrimitive)?.contentOrNull }
+                if (uri.isNullOrBlank()) return@launch
+                withContext(Dispatchers.Main) { routeDeepLink(uri) }
+            } finally {
+                deepLinkDispatching.set(false)
+            }
+        }
+    }
+
+    private fun consumeCorePendingDeepLink() {
+        if (!_uiState.value.nativeCoreActive || !deepLinkDispatching.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val consumed = CoreBridge.dispatch("lifecycle.consumePendingDeepLink")
+                val uri = (consumed.data as? JsonObject)?.get("uri")?.let { (it as? JsonPrimitive)?.contentOrNull }
+                if (!uri.isNullOrBlank()) {
+                    refreshScopes(listOf("core", "rooms", "live"))
+                    withContext(Dispatchers.Main) { routeDeepLink(uri) }
+                }
+            } finally {
+                deepLinkDispatching.set(false)
+            }
+        }
+    }
+
+    private fun routeDeepLink(uri: String) {
+        when (val dest = DeepLinkRoutes.resolve(uri)) {
+            is DeepLinkDestination.Pair -> pairWithUri(uri)
+            is DeepLinkDestination.Room -> openRoom(dest.roomId)
+            is DeepLinkDestination.Approvals -> _uiState.update {
+                it.copy(route = AppRoute.Main(RootTab.LIVE))
+            }
+            DeepLinkDestination.None -> Unit
         }
     }
 

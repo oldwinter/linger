@@ -20,6 +20,43 @@ val CoreBridgeJson: Json = Json {
 
 const val CORE_SCHEMA_VERSION: Int = 1
 
+/** Client-side destination of a validated `linger(x)://` deep link. */
+sealed interface DeepLinkDestination {
+    data object None : DeepLinkDestination
+    data object Pair : DeepLinkDestination
+    data object Approvals : DeepLinkDestination
+    data class Room(val roomId: String) : DeepLinkDestination
+}
+
+/**
+ * Cheap route extraction so a warm intent can navigate without waiting for the
+ * snapshot round-trip. The core still owns full validation (`lifecycle.openUrl`).
+ */
+object DeepLinkRoutes {
+    fun resolve(uri: String): DeepLinkDestination {
+        val trimmed = uri.trim()
+        val lower = trimmed.lowercase(java.util.Locale.ROOT)
+        val scheme = when {
+            lower.startsWith("lingerx://") -> "lingerx://"
+            lower.startsWith("linger://") -> "linger://"
+            else -> return DeepLinkDestination.None
+        }
+        val rest = trimmed.substring(scheme.length)
+        val path = rest.substringBefore('?').substringBefore('#').trimEnd('/')
+        val segments = path.split('/').filter { it.isNotBlank() }
+        if (segments.isEmpty()) return DeepLinkDestination.None
+        return when (segments[0].lowercase(java.util.Locale.ROOT)) {
+            "pair" -> DeepLinkDestination.Pair
+            "room" -> segments.getOrNull(1)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { DeepLinkDestination.Room(it) }
+                ?: DeepLinkDestination.None
+            "approval", "approvals" -> DeepLinkDestination.Approvals
+            else -> DeepLinkDestination.None
+        }
+    }
+}
+
 @Serializable
 data class StartConfigDto(
     val v: Int = CORE_SCHEMA_VERSION,
@@ -187,6 +224,8 @@ data class CoreScopeDto(
     @SerialName("offline_viewing_cache") val offlineViewingCache: Boolean = false,
     @SerialName("status_message") val statusMessage: String? = null,
     @SerialName("transient_error") val transientError: String? = null,
+    @SerialName("pending_pair_uri") val pendingPairUri: String = "",
+    @SerialName("pending_deep_link") val pendingDeepLink: String = "",
     @SerialName("composer_return_sends") val composerReturnSends: Boolean = false,
 ) {
     val isConnected: Boolean
@@ -289,23 +328,66 @@ data class DecisionCardDto(
 ) {
     val isPending: Boolean get() = status == "pending"
 
-    fun extractedCommand(): String? {
-        val obj = (runtimePermission ?: computerPermission ?: connectorWrite) as? JsonObject ?: return null
-        return (obj["command"] as? JsonPrimitive)?.contentOrNull
-            ?: (obj["cmd"] as? JsonPrimitive)?.contentOrNull
-            ?: (obj["action"] as? JsonPrimitive)?.contentOrNull
-    }
+    fun extractedCommand(): String? = approvalDetails().command
 
-    fun extractedCwd(): String? {
-        val obj = (runtimePermission ?: computerPermission) as? JsonObject ?: return null
-        return (obj["cwd"] as? JsonPrimitive)?.contentOrNull
-    }
+    fun extractedCwd(): String? = approvalDetails().cwd
 
-    fun extractedDiff(): String? {
-        val obj = (runtimePermission ?: computerPermission ?: connectorWrite) as? JsonObject ?: return null
-        return (obj["diff"] as? JsonPrimitive)?.contentOrNull
-            ?: (obj["preview"] as? JsonPrimitive)?.contentOrNull
+    fun extractedDiff(): String? = approvalDetails().diff
+
+    /**
+     * Decodes the approval payload shared with the TeamHub backend.
+     * runtime_permission cards carry `tool`, `input`, `patch`, a `script`
+     * object and `rationale`; the demo seed only shipped `command`/`cmd`, so
+     * real hosts hid the command, script and patch from reviewers (#620).
+     */
+    fun approvalDetails(): ApprovalDetailsDto {
+        val obj = (runtimePermission ?: computerPermission ?: connectorWrite) as? JsonObject
+            ?: return ApprovalDetailsDto()
+        val script = obj["script"] as? JsonObject
+        fun field(vararg keys: String): String? = keys.firstNotNullOfOrNull { key ->
+            (obj[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        }
+        fun scriptField(key: String): String? =
+            (script?.get(key) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        return ApprovalDetailsDto(
+            tool = field("tool", "app"),
+            command = field("input", "command", "cmd", "action"),
+            cwd = field("cwd"),
+            diff = field("patch", "diff", "preview"),
+            scriptPath = scriptField("path"),
+            scriptBody = scriptField("body"),
+            rationale = field("rationale"),
+        )
     }
+}
+
+/**
+ * TeamHub accepts only the verbs "approve"/"deny" on POST /v0/decisions/:id;
+ * "approved"/"denied" are server-side outcomes. Sending an outcome as the
+ * decision made every real-host approval fail with ErrInvalid (#620).
+ */
+object DecisionCommand {
+    const val APPROVE: String = "approve"
+    const val DENY: String = "deny"
+}
+
+data class ApprovalDetailsDto(
+    val tool: String? = null,
+    val command: String? = null,
+    val cwd: String? = null,
+    val diff: String? = null,
+    val scriptPath: String? = null,
+    val scriptBody: String? = null,
+    val rationale: String? = null,
+) {
+    val hasExpandableDetails: Boolean
+        get() = !diff.isNullOrBlank() ||
+            !scriptBody.isNullOrBlank() ||
+            !rationale.isNullOrBlank() ||
+            (!command.isNullOrBlank() && (command.contains('\n') || command.length > 48))
+
+    val hasDetails: Boolean
+        get() = !command.isNullOrBlank() || hasExpandableDetails
 }
 
 @Serializable
@@ -517,8 +599,29 @@ data class RemoteDocumentDto(
         title = title,
         kind = format.ifBlank { representationFormat }.ifBlank { "doc" },
         updatedAt = updatedAt,
-        summary = status.ifBlank { "Workspace document" },
+        // Empty summary lets the UI fall back to a localized placeholder.
+        summary = status,
     )
+}
+
+/**
+ * Result of `pair.probePin`: the trust-on-first-use probe the PIN sheet shows
+ * so users can compare the desktop fingerprint before confirming (#620).
+ */
+@Serializable
+data class PairProbeDto(
+    @SerialName("protocol_version") val protocolVersion: Int = 0,
+    @SerialName("host_id") val hostId: String = "",
+    @SerialName("host_name") val hostName: String = "",
+    @SerialName("desktop_version") val desktopVersion: String = "",
+    @SerialName("pairing_open") val pairingOpen: Boolean = false,
+    val tls: Boolean = false,
+    @SerialName("tls_fingerprint") val tlsFingerprint: String = "",
+    @SerialName("observed_fingerprint") val observedFingerprint: String = "",
+    @SerialName("short_code") val shortCode: String = "",
+    @SerialName("rtt_ms") val rttMs: Long = 0L,
+) {
+    val displayCode: String get() = shortCode.ifBlank { observedFingerprint }
 }
 
 @Serializable

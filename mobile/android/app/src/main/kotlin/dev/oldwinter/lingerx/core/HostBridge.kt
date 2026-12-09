@@ -135,7 +135,7 @@ class HostBridge(
                         put("primary_abi", abis.firstOrNull() ?: "arm64-v8a")
                         put("supported_abis", buildJsonArray { abis.forEach { add(JsonPrimitive(it)) } })
                         put("can_install_packages", canInstall)
-                        put("can_self_install", true)
+                        put("can_self_install", false)
                         put("cache_dir", appContext.cacheDir.absolutePath)
                     },
                 )

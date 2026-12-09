@@ -18,8 +18,8 @@ data class VoiceLiveState(
     val speakerOn: Boolean = true,
     val captionsVisible: Boolean = true,
     val agentSpeaking: Boolean = true,
-    val previousUserUtterance: String = DEFAULT_DEMO_CAPTION_TURNS[0].first,
-    val activeAgentCaption: String = DEFAULT_DEMO_CAPTION_TURNS[0].second,
+    val previousUserUtterance: String = "",
+    val activeAgentCaption: String = "",
     val elapsedSeconds: Int = 0,
     val isDemo: Boolean = false,
     val demoCaptionStep: Int = 0,
@@ -29,13 +29,22 @@ data class VoiceLiveState(
         const val DEMO_CAPTION_COUNT: Int = 3
 
         val DEFAULT_DEMO_CAPTION_TURNS: List<Pair<String, String>> = listOf(
-            "Did the corebridge race tests pass? Are we clear to ship today?" to
-                "Audio pipeline and race checks are green. Once the final go test is allowed, we can tag the build.",
-            "How is the arm64-v8a binary size looking after the NDK r27c bump?" to
-                "Stripped liblingercore.so holds at 8.3 MB with 16 KB page alignment verified on Pixel 9 Pro.",
+            "Walk me through the latest release checks." to
+                "Checks are green. Ready to merge whenever you say.",
+            "How is the arm64-v8a binary size looking after the NDK bump?" to
+                "Stripped liblingercore.so holds at 8.3 MB with 16 KB page alignment verified.",
             "Keep watching Studio Mac while I review the Rooms inbox." to
-                "Copy that. Minimize anytime and I will keep the session warm while monitoring the keystore prompt.",
+                "Copy that. Minimize anytime and I will keep the session warm.",
         )
+
+        fun captionTurnForStep(
+            turns: List<Pair<String, String>>,
+            step: Int,
+        ): Pair<String, String> {
+            val source = turns.ifEmpty { DEFAULT_DEMO_CAPTION_TURNS }
+            val index = ((step % source.size) + source.size) % source.size
+            return source[index]
+        }
     }
 }
 
@@ -60,6 +69,7 @@ interface VoiceMediaController {
  */
 class PreviewVoiceMediaController(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val demoTurnsProvider: () -> List<Pair<String, String>> = { VoiceLiveState.DEFAULT_DEMO_CAPTION_TURNS },
 ) : VoiceMediaController {
     private val _state = MutableStateFlow(VoiceLiveState(connected = false))
     override val state: StateFlow<VoiceLiveState> = _state.asStateFlow()
@@ -91,7 +101,7 @@ class PreviewVoiceMediaController(
 
         activeSessionKey = key
         val initialCaptions = if (session.demo) {
-            VoiceLiveState.DEFAULT_DEMO_CAPTION_TURNS[0]
+            VoiceLiveState.captionTurnForStep(demoTurnsProvider(), 0)
         } else {
             "" to ""
         }
@@ -124,7 +134,7 @@ class PreviewVoiceMediaController(
                         }
                         val speaking = if (st.muted) false else (nextElapsed % 7) !in 5..6
                         val captions = if (st.isDemo) {
-                            VoiceLiveState.DEFAULT_DEMO_CAPTION_TURNS[nextStep]
+                            VoiceLiveState.captionTurnForStep(demoTurnsProvider(), nextStep)
                         } else {
                             st.previousUserUtterance to st.activeAgentCaption
                         }

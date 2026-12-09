@@ -180,6 +180,7 @@ echo "==> [2/5] Running -tags corebridge Go vet & race tests..."
     ./internal/qrscan/... \
     ./internal/relaytransport/... \
     ./internal/updater/... \
+    ./internal/voice/... \
     ./internal/state/... \
     ./corebridge/...
 )

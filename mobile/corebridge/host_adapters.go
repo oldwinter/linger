@@ -30,7 +30,7 @@ func invokeHostOp(host HostBridge, op string, args map[string]any, out any) (cod
 		return "HOST_ERROR", callErr
 	}
 	if len(respBytes) == 0 {
-		return "", nil
+		return "EMPTY_HOST_RESPONSE", fmt.Errorf("corebridge: empty host response for %s", op)
 	}
 	var resp HostCallResponse
 	if err := json.Unmarshal(respBytes, &resp); err != nil {

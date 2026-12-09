@@ -643,9 +643,12 @@ func (d *demoState) togglePin(roomID string, pinned bool) {
 func (d *demoState) decideCard(roomID, decisionID, decision string) (api.Message, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	outcome := strings.TrimSpace(decision)
-	if outcome == "" {
+	outcome := strings.TrimSpace(strings.ToLower(decision))
+	switch outcome {
+	case "", "approve", "approved":
 		outcome = "approved"
+	case "deny", "denied":
+		outcome = "denied"
 	}
 	now := time.Now().UTC()
 	var updated api.Message

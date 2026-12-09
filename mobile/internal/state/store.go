@@ -1519,6 +1519,35 @@ func (s *AppStore) Disconnect() {
 	s.cacheStore = nil
 	s.phase = PhaseDisconnected
 	s.sseState = realtime.StateDisconnected
+	s.activeVia = ""
+	s.activeRouteTier = ""
+	s.activeEndpoint = ""
+	s.companionStatus = nil
+	s.identity = nil
+	s.tenants = nil
+	s.tenantID = ""
+	s.rooms = nil
+	s.activeRuns = nil
+	s.workItems = nil
+	s.routines = nil
+	s.pocketNotes = nil
+	s.documents = nil
+	s.computers = nil
+	s.localModels = nil
+	s.offlineViewingCache = false
+	s.actors = nil
+	s.agents = nil
+	s.agentAvailability = map[string]api.TenantAgentAvailabilitySnapshot{}
+	s.skillManifests = nil
+	s.modelSource = nil
+	s.roomMessages = map[string][]api.Message{}
+	s.roomHasMore = map[string]bool{}
+	s.roomNextCursor = map[string]string{}
+	s.roomDrafts = map[string]string{}
+	s.roomDraftSeq = map[string]uint64{}
+	s.runPresEvents = map[string][]api.RuntimePresentationEvent{}
+	s.pendingDecisions = nil
+	s.workingRoomIDs = map[string]bool{}
 	s.companionHealth = nil
 	s.companionDevices = nil
 	s.relayEncrypted = false
@@ -1551,6 +1580,7 @@ func (s *AppStore) Disconnect() {
 	if cs != nil {
 		_ = cs.Close()
 	}
+	s.notifyHTTPClientReady(nil)
 	s.notify()
 }
 

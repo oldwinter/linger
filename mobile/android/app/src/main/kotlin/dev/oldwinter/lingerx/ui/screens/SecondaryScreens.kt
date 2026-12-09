@@ -622,15 +622,15 @@ fun LibraryScreen(
                                         )
                                     }
                                 }
-                                if (doc.summary.isNotBlank()) {
-                                    Text(
-                                        text = doc.summary,
-                                        style = TownTheme.typography.meta,
-                                        color = colors.inkMuted,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                                Text(
+                                    text = doc.summary.ifBlank {
+                                        stringResource(R.string.library_doc_default_summary)
+                                    },
+                                    style = TownTheme.typography.meta,
+                                    color = colors.inkMuted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                                 TownBadge(label = doc.kind)
                             }
                         }

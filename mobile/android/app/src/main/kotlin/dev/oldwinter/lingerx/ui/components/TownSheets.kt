@@ -263,7 +263,7 @@ fun TownTextField(
             if (showClear) {
                 Box(
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(TownTheme.spacing.touchTarget)
                         .clip(CircleShape)
                         .clickable(role = Role.Button) {
                             haptics?.tick()

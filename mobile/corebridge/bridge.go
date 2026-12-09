@@ -542,12 +542,12 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		r.disableDemoIfActive()
 		if _, rErr := discovery.ParseRelayPairingURI(p.URI); rErr == nil {
 			host, err := r.store.PairWithRelayURI(ctx, p.URI)
 			if err != nil {
 				return nil, "", err
 			}
+			r.disableDemoIfActive()
 			r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "settings")
 			return map[string]any{"host": host, "mode": "relay"}, "", nil
 		}
@@ -555,6 +555,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err != nil {
 			return nil, "", err
 		}
+		r.disableDemoIfActive()
 		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "settings")
 		return map[string]any{"host": host, "mode": "companion"}, "", nil
 
@@ -565,11 +566,11 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		r.disableDemoIfActive()
 		host, err := r.store.PairWithRelayURI(ctx, p.URI)
 		if err != nil {
 			return nil, "", err
 		}
+		r.disableDemoIfActive()
 		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "settings")
 		return map[string]any{"host": host}, "", nil
 
@@ -585,7 +586,18 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err != nil {
 			return nil, "", err
 		}
-		return res, "", nil
+		return PairProbeDTO{
+			ProtocolVersion:     res.Info.ProtocolVersion,
+			HostID:              res.Info.HostID,
+			HostName:            res.Info.HostName,
+			DesktopVersion:      res.Info.DesktopVersion,
+			PairingOpen:         res.Info.PairingOpen,
+			TLS:                 res.Info.TLS,
+			TLSFingerprint:      res.Info.TLSFingerprint,
+			ObservedFingerprint: res.ObservedFingerprint,
+			ShortCode:           res.ShortCode,
+			RTTMs:               res.RTT.Milliseconds(),
+		}, "", nil
 
 	case "pair.withPin":
 		var p struct {
@@ -597,11 +609,11 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		r.disableDemoIfActive()
 		host, err := r.store.PairWithPIN(ctx, p.BaseURL, p.PIN, p.ConfirmedFP, p.AllowPlainHTTP)
 		if err != nil {
 			return nil, "", err
 		}
+		r.disableDemoIfActive()
 		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "settings")
 		return map[string]any{"host": host}, "", nil
 
@@ -615,11 +627,11 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		r.disableDemoIfActive()
 		host, err := r.store.LoginDirect(ctx, p.URL, p.Email, p.Password, p.AllowPlainHTTP)
 		if err != nil {
 			return nil, "", err
 		}
+		r.disableDemoIfActive()
 		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "settings")
 		return map[string]any{"host": host}, "", nil
 
@@ -635,10 +647,10 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			r.coalescer.MarkDirty("core", "hosts", "rooms")
 			return map[string]any{"connected": true, "demo": true}, "", nil
 		}
-		r.disableDemoIfActive()
 		if err := r.store.ConnectHost(ctx, p.HostID); err != nil {
 			return nil, "", err
 		}
+		r.disableDemoIfActive()
 		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "work", "library", "settings")
 		return map[string]any{"connected": true}, "", nil
 
@@ -654,7 +666,10 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 
 	case "host.disconnect":
 		r.store.Disconnect()
-		r.coalescer.MarkDirty("core")
+		r.mu.Lock()
+		r.httpClient = nil
+		r.mu.Unlock()
+		r.coalescer.MarkDirty("core", "rooms", "live", "work", "library", "settings")
 		return map[string]any{"disconnected": true}, "", nil
 
 	case "host.refresh":
@@ -749,7 +764,15 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := r.store.UnpairHost(ctx, p.HostID); err != nil {
 			return nil, "", err
 		}
-		r.coalescer.MarkDirty("core", "hosts", "rooms", "settings")
+		if r.store.Client() == nil {
+			r.mu.Lock()
+			r.httpClient = nil
+			r.mu.Unlock()
+		}
+		if r.media != nil {
+			_ = r.media.clear()
+		}
+		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "work", "library", "settings")
 		return map[string]any{"unpaired": true}, "", nil
 
 	// --- Rooms & Chat ---
@@ -1030,6 +1053,52 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		r.coalescer.MarkDirty("live", "room:"+p.RoomID)
 		return map[string]any{"canceled": true}, "", nil
 
+	// --- Work items, Routines & Pocket Notes ---
+	case "work.transitionItem":
+		var p struct {
+			WorkItemID      string `json:"work_item_id"`
+			State           string `json:"state"`
+			ExpectedVersion int64  `json:"expected_version"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		updated, err := r.store.TransitionWorkItemState(ctx, p.WorkItemID, p.State, p.ExpectedVersion)
+		if err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("work", "live")
+		return map[string]any{"work_item": updated}, "", nil
+
+	case "work.toggleRoutine":
+		var p struct {
+			RoutineID string `json:"routine_id"`
+			Enabled   bool   `json:"enabled"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		updated, err := r.store.ToggleRoutineEnabled(ctx, p.RoutineID, p.Enabled)
+		if err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("work")
+		return map[string]any{"routine": updated}, "", nil
+
+	case "work.addPocketNote":
+		var p struct {
+			Text string `json:"text"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		saved, err := r.store.AppendTodayPocketNote(ctx, p.Text)
+		if err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("work")
+		return map[string]any{"pocket_note": saved}, "", nil
+
 	// --- Local search & authenticated media ---
 	case "search.query":
 		var p struct {
@@ -1145,12 +1214,16 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			return nil, "INVALID_PAYLOAD", err
 		}
 		client := r.store.Client()
+		snap := r.store.Snapshot()
 		if client == nil {
 			return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 		}
 		cred, err := client.CreateVoiceSessionCredential(ctx, p.SessionID)
 		if err != nil {
 			return nil, "", err
+		}
+		if err := voice.ValidateLiveKitEndpoint(cred.Endpoint, snap.ActiveEndpoint); err != nil {
+			return nil, "INVALID_LIVEKIT_ENDPOINT", err
 		}
 		return cred, "", nil
 
@@ -1254,6 +1327,11 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 	case "cache.clear":
 		if err := r.store.ClearCache(ctx); err != nil {
 			return nil, "", err
+		}
+		if r.media != nil {
+			if err := r.media.clear(); err != nil {
+				return nil, "", err
+			}
 		}
 		r.coalescer.MarkDirty("core", "settings", "diagnostics")
 		return map[string]any{"cleared": true}, "", nil

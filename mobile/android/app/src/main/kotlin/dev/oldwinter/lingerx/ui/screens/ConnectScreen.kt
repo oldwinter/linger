@@ -86,6 +86,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.DiscoveredHostDto
 import dev.oldwinter.lingerx.core.LingerAppViewModel
+import dev.oldwinter.lingerx.core.PairProbeDto
 import dev.oldwinter.lingerx.core.QrDecodeResultDto
 import dev.oldwinter.lingerx.core.QrFrameSampler
 import dev.oldwinter.lingerx.core.QrScanCooldown
@@ -131,9 +132,13 @@ fun ConnectScreen(
     isDark: Boolean,
     busy: Boolean,
     errorMessage: String?,
+    pinProbe: PairProbeDto? = null,
+    pinProbeBusy: Boolean = false,
     cameraPermissionGranted: Boolean = false,
     onPairHost: (DiscoveredHostDto) -> Unit,
-    onPairWithPin: (baseUrl: String, pin: String, allowPlainHttp: Boolean) -> Unit,
+    onPairWithPin: (baseUrl: String, pin: String, confirmedFp: String, allowPlainHttp: Boolean) -> Unit,
+    onProbePin: (baseUrl: String, allowPlainHttp: Boolean) -> Unit = { _, _ -> },
+    onClearPinProbe: () -> Unit = {},
     onPairWithUri: (uri: String, allowPlainHttp: Boolean) -> Unit,
     onDirectLogin: (url: String, email: String, password: String, allowPlainHttp: Boolean) -> Unit,
     onSelectTheme: (String) -> Unit,
@@ -420,7 +425,10 @@ fun ConnectScreen(
                                 )
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = stringResource(R.string.connect_lan_tls),
+                                    // Never claim TLS for a plain-HTTP host (#622).
+                                    text = stringResource(
+                                        if (primaryHost.tls) R.string.connect_lan_tls else R.string.connect_lan_http,
+                                    ),
                                     style = TownTheme.typography.meta,
                                     color = colors.inkMuted,
                                     maxLines = 1,
@@ -610,12 +618,18 @@ fun ConnectScreen(
             PinPairSheet(
                 defaultUrl = selectedPinHost?.baseUrl.orEmpty().ifBlank { "https://192.168.1.42:48210" },
                 busy = busy,
+                probe = pinProbe,
+                probeBusy = pinProbeBusy,
                 errorMessage = errorMessage,
+                onProbe = { url, allowHttp -> onProbePin(url, allowHttp) },
                 onDismiss = {
-                    if (!busy) activeSheet = ConnectSheetMode.NONE
+                    if (!busy) {
+                        activeSheet = ConnectSheetMode.NONE
+                        onClearPinProbe()
+                    }
                 },
-                onConfirm = { url, pin, allowHttp ->
-                    onPairWithPin(url, pin, allowHttp)
+                onConfirm = { url, pin, confirmedFp, allowHttp ->
+                    onPairWithPin(url, pin, confirmedFp, allowHttp)
                 },
             )
         }
@@ -1031,15 +1045,25 @@ private fun AllowHttpToggleRow(
 private fun PinPairSheet(
     defaultUrl: String,
     busy: Boolean,
+    probe: PairProbeDto?,
+    probeBusy: Boolean,
     errorMessage: String?,
+    onProbe: (url: String, allowPlainHttp: Boolean) -> Unit,
     onDismiss: () -> Unit,
-    onConfirm: (url: String, pin: String, allowPlainHttp: Boolean) -> Unit,
+    onConfirm: (url: String, pin: String, confirmedFp: String, allowPlainHttp: Boolean) -> Unit,
 ) {
     val colors = TownTheme.colors
     var url by remember { mutableStateOf(defaultUrl) }
     var pin by remember { mutableStateOf("") }
     var allowHttp by remember { mutableStateOf(false) }
-    val canSubmit = url.isNotBlank() && pin.length == 6 && !busy
+    var probedUrl by remember { mutableStateOf<String?>(null) }
+    // Fingerprint verification is a trust-on-first-use step: only the probe for
+    // the address currently in the field may be confirmed (#620 item 3).
+    val verified = probe?.takeIf { probedUrl != null && probedUrl == url.trim() }
+    val isPlainHttp = url.trim().lowercase().startsWith("http://")
+    val needsProbe = !isPlainHttp && verified == null
+    val plainHttpAllowed = !isPlainHttp || allowHttp
+    val canSubmit = url.isNotBlank() && pin.length == 6 && !busy && !needsProbe && plainHttpAllowed
 
     TownModalSheet(
         onDismissRequest = onDismiss,
@@ -1051,7 +1075,10 @@ private fun PinPairSheet(
         ) {
             TownTextField(
                 value = url,
-                onValueChange = { url = it },
+                onValueChange = {
+                    url = it
+                    probedUrl = null
+                },
                 label = stringResource(R.string.connect_pin_url_label),
                 placeholder = "https://192.168.1.42:48210",
                 enabled = !busy,
@@ -1060,6 +1087,65 @@ private fun PinPairSheet(
                     imeAction = ImeAction.Next,
                 ),
             )
+
+            // Verify-before-pair: the desktop shows the same short code.
+            Box(
+                modifier = Modifier
+                    .heightIn(min = TownTheme.spacing.touchTarget)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(
+                        enabled = !busy && !probeBusy && url.isNotBlank(),
+                        role = Role.Button,
+                    ) {
+                        probedUrl = url.trim()
+                        onProbe(url.trim(), allowHttp)
+                    },
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(
+                    text = if (probeBusy) {
+                        stringResource(R.string.connect_pin_verifying)
+                    } else {
+                        stringResource(R.string.connect_pin_verify_action)
+                    },
+                    style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.ink,
+                )
+            }
+
+            if (verified != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.muted)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.connect_pin_fingerprint_label),
+                        style = TownTheme.typography.badge,
+                        color = colors.inkMuted,
+                    )
+                    Text(
+                        text = verified.displayCode,
+                        style = TownTheme.typography.code,
+                        color = colors.ink,
+                    )
+                    Text(
+                        text = stringResource(R.string.connect_pin_fingerprint_hint),
+                        style = TownTheme.typography.badge,
+                        color = colors.inkMuted,
+                    )
+                }
+            } else if (!isPlainHttp) {
+                Text(
+                    text = stringResource(R.string.connect_pin_verify_required),
+                    style = TownTheme.typography.badge,
+                    color = colors.inkMuted,
+                )
+            }
+
             TownTextField(
                 value = pin,
                 onValueChange = { pin = it.filter { ch -> ch.isDigit() }.take(6) },
@@ -1072,14 +1158,17 @@ private fun PinPairSheet(
                 ),
                 keyboardActions = KeyboardActions(
                     onDone = {
-                        if (canSubmit) onConfirm(url, pin, allowHttp)
+                        if (canSubmit) onConfirm(url, pin, verified?.observedFingerprint.orEmpty(), allowHttp)
                     },
                 ),
             )
             AllowHttpToggleRow(
                 checked = allowHttp,
                 enabled = !busy,
-                onCheckedChange = { allowHttp = it },
+                onCheckedChange = {
+                    allowHttp = it
+                    probedUrl = null
+                },
             )
             if (!errorMessage.isNullOrBlank()) {
                 Text(
@@ -1103,8 +1192,8 @@ private fun PinPairSheet(
                     modifier = Modifier.weight(1f),
                 )
                 TownPrimaryButton(
-                    label = stringResource(R.string.connect_pair_action),
-                    onClick = { onConfirm(url, pin, allowHttp) },
+                    label = stringResource(R.string.connect_pin_confirm_action),
+                    onClick = { onConfirm(url, pin, verified?.observedFingerprint.orEmpty(), allowHttp) },
                     enabled = canSubmit,
                     loading = busy,
                     modifier = Modifier.weight(1f),
@@ -1134,7 +1223,7 @@ private fun ManualUriSheet(
         trailingHeader = {
             Box(
                 modifier = Modifier
-                    .heightIn(min = 34.dp)
+                    .heightIn(min = TownTheme.spacing.touchTarget)
                     .clip(RoundedCornerShape(8.dp))
                     .background(colors.muted)
                     .clickable(enabled = !busy, role = Role.Button) {
@@ -1331,7 +1420,7 @@ private fun ConnectScreenPreview() {
             busy = false,
             errorMessage = null,
             onPairHost = {},
-            onPairWithPin = { _, _, _ -> },
+            onPairWithPin = { _, _, _, _ -> },
             onPairWithUri = { _, _ -> },
             onDirectLogin = { _, _, _, _ -> },
             onSelectTheme = {},

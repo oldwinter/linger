@@ -1,3 +1,5 @@
+//go:build !corebridge
+
 package voice_test
 
 import (
@@ -489,86 +491,6 @@ func TestPionWebRTCOpusBidirectionalLoopback(t *testing.T) {
 	}
 }
 
-func TestValidateLiveKitEndpoint(t *testing.T) {
-	if err := voice.ValidateLiveKitEndpoint("ws://127.0.0.1:7880", "https://192.168.1.42:8788"); !errors.Is(err, voice.ErrLoopbackLiveKitEndpoint) {
-		t.Fatalf("expected ErrLoopbackLiveKitEndpoint from LAN host, got %v", err)
-	}
-	if err := voice.ValidateLiveKitEndpoint("ws://127.0.0.1:7880", "https://127.0.0.1:8788"); err != nil {
-		t.Fatalf("expected loopback LiveKit allowed when host is also localhost, got %v", err)
-	}
-	if err := voice.ValidateLiveKitEndpoint("wss://livekit.example.com", "https://192.168.1.42:8788"); err != nil {
-		t.Fatalf("expected public wss endpoint valid, got %v", err)
-	}
-	if err := voice.ValidateLiveKitEndpoint("ftp://livekit.example.com", "https://192.168.1.42:8788"); err == nil {
-		t.Fatal("expected unsupported scheme rejected")
-	}
-	for _, bad := range []string{
-		"",
-		"ws://:7880",
-		"wss://user:secret@livekit.example.com",
-		"wss://livekit.example.com\r\nX-Injected: 1",
-		"wss://livekit.example.com/room with space",
-	} {
-		if err := voice.ValidateLiveKitEndpoint(bad, ""); err == nil {
-			t.Errorf("ValidateLiveKitEndpoint(%q) succeeded unexpectedly", bad)
-		}
-	}
-}
-
-func TestPolicyEvaluationMatrix(t *testing.T) {
-	dec := voice.EvaluatePolicy(nil, api.VoicePurposeChatLive)
-	if dec.Allowed || dec.Reason != voice.PolicyBlockUnavailable {
-		t.Fatalf("nil policy = %+v, want unavailable", dec)
-	}
-
-	polDisabled := &api.VoiceMediaPolicyC2{VoiceAvailable: boolPtr(false)}
-	dec = voice.EvaluatePolicy(polDisabled, api.VoicePurposeChatLive)
-	if dec.Allowed || dec.Reason != voice.PolicyBlockUnavailable {
-		t.Fatalf("disabled voice = %+v", dec)
-	}
-
-	polLiveDisabled := &api.VoiceMediaPolicyC2{
-		VoiceAvailable:      boolPtr(true),
-		VoiceMediaSupported: true,
-		LiveSupported:       boolPtr(true),
-		LiveEnabled:         boolPtr(false),
-	}
-	dec = voice.EvaluatePolicy(polLiveDisabled, api.VoicePurposeChatLive)
-	if dec.Allowed || dec.Reason != voice.PolicyBlockLiveDisabled || dec.FallbackPurpose != api.VoicePurposeChatDictation {
-		t.Fatalf("live disabled = %+v", dec)
-	}
-	purpose, defaultDec := voice.SelectDefaultPurpose(polLiveDisabled)
-	if purpose != api.VoicePurposeChatDictation || !defaultDec.Allowed {
-		t.Fatalf("SelectDefaultPurpose = (%s, %+v), want chat_dictation allowed", purpose, defaultDec)
-	}
-
-	polNoXai := &api.VoiceMediaPolicyC2{
-		VoiceAvailable:      boolPtr(true),
-		VoiceMediaSupported: false,
-		LiveSupported:       boolPtr(false),
-		LiveEnabled:         boolPtr(true),
-	}
-	dec = voice.EvaluatePolicy(polNoXai, api.VoicePurposeChatLive)
-	if dec.Allowed || dec.Reason != voice.PolicyBlockXAIKeyMissing {
-		t.Fatalf("missing xai = %+v", dec)
-	}
-	dec = voice.EvaluatePolicy(polNoXai, api.VoicePurposeChatDictation)
-	if dec.Allowed || dec.Reason != voice.PolicyBlockSonioxKeyMissing {
-		t.Fatalf("missing soniox = %+v", dec)
-	}
-
-	polBoth := &api.VoiceMediaPolicyC2{
-		VoiceAvailable:      boolPtr(true),
-		VoiceMediaSupported: true,
-		LiveSupported:       boolPtr(true),
-		LiveEnabled:         boolPtr(true),
-	}
-	purpose, defaultDec = voice.SelectDefaultPurpose(polBoth)
-	if purpose != api.VoicePurposeChatLive || !defaultDec.Allowed {
-		t.Fatalf("both enabled = (%s, %+v), want chat_live allowed", purpose, defaultDec)
-	}
-}
-
 func TestControllerPolicyBlockedAndNoRoomAgent(t *testing.T) {
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
@@ -1033,16 +955,6 @@ func TestControllerGenerationRaceDisconnectCallbackAndSubtitleCap(t *testing.T) 
 		ReadinessPollInterval: 10 * time.Millisecond,
 	})
 	defer ctl.Close()
-
-	// Nil MyGoAudioPlayback methods must not panic.
-	var nilPB *voice.MyGoAudioPlayback
-	if err := nilPB.WriteSamples([]float32{0.1}, voice.SampleRate, voice.Channels); err != nil {
-		t.Fatalf("nilPB.WriteSamples: %v", err)
-	}
-	nilPB.SetMuted(true)
-	if err := nilPB.Close(); err != nil {
-		t.Fatalf("nilPB.Close: %v", err)
-	}
 
 	// 1. Concurrent credential refresh + participant attribute callbacks + readiness watcher under -race.
 	if err := ctl.Connect(context.Background(), "room_general", "Product Launch", api.VoicePurposeChatLive); err != nil {

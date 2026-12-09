@@ -128,6 +128,25 @@ func findMatchingBrace(s string, openIdx int) (int, error) {
 	depth := 0
 	for i := openIdx; i < len(s); i++ {
 		switch s[i] {
+		case '\'':
+			if i+1 < len(s) && s[i+1] == '\'' {
+				i++
+				continue
+			}
+			// ICU single-quote escaping applies when immediately preceding '{', '}', or '#'.
+			if i+1 < len(s) && (s[i+1] == '{' || s[i+1] == '}' || s[i+1] == '#') {
+				i++
+				for i < len(s) {
+					if s[i] == '\'' {
+						if i+1 < len(s) && s[i+1] == '\'' {
+							i += 2
+							continue
+						}
+						break
+					}
+					i++
+				}
+			}
 		case '{':
 			depth++
 		case '}':
@@ -267,12 +286,12 @@ func toPluralNumber(v any) (float64, string) {
 		return float64(x), strconv.FormatUint(x, 10)
 	case float32:
 		f := float64(x)
-		if f == math.Trunc(f) {
+		if isExactInt64Float(f) {
 			return f, strconv.FormatInt(int64(f), 10)
 		}
 		return f, strconv.FormatFloat(f, 'f', -1, 32)
 	case float64:
-		if x == math.Trunc(x) {
+		if isExactInt64Float(x) {
 			return x, strconv.FormatInt(int64(x), 10)
 		}
 		return x, strconv.FormatFloat(x, 'f', -1, 64)
@@ -287,6 +306,14 @@ func toPluralNumber(v any) (float64, string) {
 	default:
 		return 0, "0"
 	}
+}
+
+func isExactInt64Float(f float64) bool {
+	const (
+		minInt64Float          = -9223372036854775808.0 // -2^63
+		maxInt64FloatExclusive = 9223372036854775808.0  //  2^63
+	)
+	return !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f) && f >= minInt64Float && f < maxInt64FloatExclusive
 }
 
 func formatArgValue(v any) string {

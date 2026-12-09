@@ -573,24 +573,32 @@ fun TownToastBar(
             modifier = Modifier.weight(1f),
         )
         if (!actionLabel.isNullOrBlank() && onAction != null) {
+            // 44dp touch target (#622): the pill keeps its compact visual but
+            // the tap area meets the platform minimum.
             Box(
                 modifier = Modifier
-                    .heightIn(min = 32.dp)
+                    .heightIn(min = TownTheme.spacing.touchTarget)
                     .clip(RoundedCornerShape(7.dp))
-                    .background(contentColor.copy(alpha = 0.15f))
                     .clickable(role = Role.Button) {
                         haptics?.tick()
                         onAction()
-                    }
-                    .padding(horizontal = 11.dp, vertical = 5.dp),
+                    },
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = actionLabel,
-                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-                    color = contentColor,
-                    maxLines = 1,
-                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(contentColor.copy(alpha = 0.15f))
+                        .padding(horizontal = 11.dp, vertical = 5.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = actionLabel,
+                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                        color = contentColor,
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }
@@ -693,7 +701,7 @@ fun MinimizedVoiceBar(
 
         Box(
             modifier = Modifier
-                .size(34.dp)
+                .size(TownTheme.spacing.touchTarget)
                 .clip(CircleShape)
                 .clickable(role = Role.Button) {
                     haptics?.confirm()

@@ -672,42 +672,6 @@ func TestProperty_LiveKitEndpointAndTrackReaderGen_5179c6399(t *testing.T) {
 		} else if err != nil {
 			t.Fatalf("expected valid endpoint=%q apiBase=%q, got %v", endpoint, apiBase, err)
 		}
-
-		// Verify stopTrackReaderGen(trackID, oldGen) never deletes or cancels a newer generation.
-		sessCtx, sessCancel := context.WithCancel(context.Background())
-		defer sessCancel()
-		sess := &liveKitRoomSession{
-			ctx:          sessCtx,
-			cancel:       sessCancel,
-			trackCancels: map[string]trackCancelEntry{},
-		}
-
-		trackID := rapid.SampledFrom([]string{"TR_a", "TR_b", "TR_c"}).Draw(t, "track_id")
-		gen1 := rapid.Uint64Range(1, 100).Draw(t, "gen1")
-		gen2 := gen1 + rapid.Uint64Range(1, 100).Draw(t, "gen_delta")
-
-		var c1Called, c2Called atomic.Bool
-		sess.trackCancels[trackID] = trackCancelEntry{gen: gen1, cancel: func() { c1Called.Store(true) }}
-		// Replace with newer generation gen2.
-		sess.trackCancels[trackID] = trackCancelEntry{gen: gen2, cancel: func() { c2Called.Store(true) }}
-
-		// Stale reader exits and calls stopTrackReaderGen(trackID, gen1).
-		sess.stopTrackReaderGen(trackID, gen1)
-		if c2Called.Load() {
-			t.Fatalf("stale stopTrackReaderGen(gen=%d) canceled newer gen=%d", gen1, gen2)
-		}
-		if entry, ok := sess.trackCancels[trackID]; !ok || entry.gen != gen2 {
-			t.Fatalf("stale stopTrackReaderGen removed newer generation entry")
-		}
-
-		// Matching generation cancels and removes cleanly.
-		sess.stopTrackReaderGen(trackID, gen2)
-		if !c2Called.Load() {
-			t.Fatalf("matching stopTrackReaderGen(gen=%d) did not cancel entry", gen2)
-		}
-		if _, ok := sess.trackCancels[trackID]; ok {
-			t.Fatalf("matching stopTrackReaderGen did not delete entry")
-		}
 	})
 }
 

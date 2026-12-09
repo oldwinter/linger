@@ -6,12 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -189,6 +191,70 @@ func (m *memoryDB) Execute(ctx context.Context, rawSQL string, args ...any) erro
 	return m.execLocked(rawSQL, args)
 }
 
+type memoryDBSnapshot struct {
+	maxVersion  int64
+	nextOutbox  int64
+	rooms       map[string]memPayloadRow
+	messages    map[string]memMessageRow
+	actors      map[string]memPayloadRow
+	workItems   map[string]memPayloadRow
+	routines    map[string]memPayloadRow
+	pocketNotes map[string]memPocketNoteRow
+	documents   map[string]memPayloadRow
+	localModels map[string]string
+	searchFTS   []memFTSRow
+	outbox      []memOutboxRow
+	outboxKeys  map[string]struct{}
+	embeddings  map[string]memEmbeddingRow
+	memories    map[string]memPayloadRow
+	wikiNodes   map[string]memPayloadRow
+}
+
+func (m *memoryDB) snapshotLocked() memoryDBSnapshot {
+	embeddings := make(map[string]memEmbeddingRow, len(m.embeddings))
+	for k, v := range m.embeddings {
+		v.vecBlob = slices.Clone(v.vecBlob)
+		embeddings[k] = v
+	}
+	return memoryDBSnapshot{
+		maxVersion:  m.maxVersion,
+		nextOutbox:  m.nextOutbox,
+		rooms:       maps.Clone(m.rooms),
+		messages:    maps.Clone(m.messages),
+		actors:      maps.Clone(m.actors),
+		workItems:   maps.Clone(m.workItems),
+		routines:    maps.Clone(m.routines),
+		pocketNotes: maps.Clone(m.pocketNotes),
+		documents:   maps.Clone(m.documents),
+		localModels: maps.Clone(m.localModels),
+		searchFTS:   slices.Clone(m.searchFTS),
+		outbox:      slices.Clone(m.outbox),
+		outboxKeys:  maps.Clone(m.outboxKeys),
+		embeddings:  embeddings,
+		memories:    maps.Clone(m.memories),
+		wikiNodes:   maps.Clone(m.wikiNodes),
+	}
+}
+
+func (m *memoryDB) restoreLocked(s memoryDBSnapshot) {
+	m.maxVersion = s.maxVersion
+	m.nextOutbox = s.nextOutbox
+	m.rooms = s.rooms
+	m.messages = s.messages
+	m.actors = s.actors
+	m.workItems = s.workItems
+	m.routines = s.routines
+	m.pocketNotes = s.pocketNotes
+	m.documents = s.documents
+	m.localModels = s.localModels
+	m.searchFTS = s.searchFTS
+	m.outbox = s.outbox
+	m.outboxKeys = s.outboxKeys
+	m.embeddings = s.embeddings
+	m.memories = s.memories
+	m.wikiNodes = s.wikiNodes
+}
+
 func (m *memoryDB) Transaction(ctx context.Context, stmts []Statement) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -198,11 +264,14 @@ func (m *memoryDB) Transaction(ctx context.Context, stmts []Statement) error {
 	if m.closed {
 		return errors.New("cache: database is closed")
 	}
+	snap := m.snapshotLocked()
 	for _, st := range stmts {
 		if err := ctx.Err(); err != nil {
+			m.restoreLocked(snap)
 			return err
 		}
 		if err := m.execLocked(st.SQL, st.Args); err != nil {
+			m.restoreLocked(snap)
 			return err
 		}
 	}
@@ -541,6 +610,9 @@ func (m *memoryDB) clearTableLocked(table string) {
 		clear(m.localModels)
 	case "search_fts":
 		m.searchFTS = nil
+	case "outbox_queue":
+		m.outbox = nil
+		clear(m.outboxKeys)
 	case "entity_embeddings":
 		clear(m.embeddings)
 	case "memory_entries":
@@ -644,19 +716,45 @@ func parseSanitizedFTSTokens(q string) []string {
 
 func buildFTSSnippet(body, firstToken string) string {
 	trimmed := strings.TrimSpace(body)
-	if trimmed == "" {
-		return ""
-	}
-	lower := strings.ToLower(trimmed)
-	idx := strings.Index(lower, firstToken)
-	if idx < 0 {
+	if trimmed == "" || firstToken == "" {
 		return truncateSnippet(trimmed, 120)
 	}
-	matchEnd := idx + len(firstToken)
-	if matchEnd > len(trimmed) {
-		matchEnd = len(trimmed)
+	// Map each byte of strings.ToLower(trimmed) back to the original UTF-8 rune's
+	// byte span in trimmed so Unicode case expansions/contractions (e.g. U+023A 'Ⱥ'
+	// 2B -> U+2C65 'ⱥ' 3B, U+0130 'İ' 2B -> 'i' 1B) never panic or split runes.
+	var lowerBuf strings.Builder
+	lowerBuf.Grow(len(trimmed))
+	origStart := make([]int, 0, len(trimmed))
+	origEnd := make([]int, 0, len(trimmed))
+	for i := 0; i < len(trimmed); {
+		_, size := utf8.DecodeRuneInString(trimmed[i:])
+		if size <= 0 {
+			size = 1
+		}
+		next := i + size
+		lowered := strings.ToLower(trimmed[i:next])
+		lowerBuf.WriteString(lowered)
+		for range len(lowered) {
+			origStart = append(origStart, i)
+			origEnd = append(origEnd, next)
+		}
+		i = next
 	}
-	highlighted := trimmed[:idx] + "[" + trimmed[idx:matchEnd] + "]" + trimmed[matchEnd:]
+	lower := lowerBuf.String()
+	idx := strings.Index(lower, firstToken)
+	if idx < 0 || idx >= len(origStart) {
+		return truncateSnippet(trimmed, 120)
+	}
+	lastLower := idx + len(firstToken) - 1
+	if lastLower >= len(origEnd) {
+		lastLower = len(origEnd) - 1
+	}
+	matchStart := origStart[idx]
+	matchEnd := origEnd[lastLower]
+	if matchStart < 0 || matchEnd > len(trimmed) || matchStart > matchEnd {
+		return truncateSnippet(trimmed, 120)
+	}
+	highlighted := trimmed[:matchStart] + "[" + trimmed[matchStart:matchEnd] + "]" + trimmed[matchEnd:]
 	return truncateSnippet(highlighted, 140)
 }
 

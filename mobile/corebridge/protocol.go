@@ -289,6 +289,21 @@ type HostProbeDTO struct {
 	CheckedAt time.Time `json:"checked_at"`
 }
 
+// PairProbeDTO mirrors api.TOFUProbeResult with stable snake_case JSON tags so
+// native shells can show the observed TLS fingerprint before PIN pairing.
+type PairProbeDTO struct {
+	ProtocolVersion     int    `json:"protocol_version"`
+	HostID              string `json:"host_id"`
+	HostName            string `json:"host_name"`
+	DesktopVersion      string `json:"desktop_version"`
+	PairingOpen         bool   `json:"pairing_open"`
+	TLS                 bool   `json:"tls"`
+	TLSFingerprint      string `json:"tls_fingerprint,omitempty"`
+	ObservedFingerprint string `json:"observed_fingerprint,omitempty"`
+	ShortCode           string `json:"short_code,omitempty"`
+	RTTMs               int64  `json:"rtt_ms"`
+}
+
 // VoicePreparedSessionDTO is returned by voice.prepareSession for native
 // livekit-android / livekit-client-swift media dial.
 type VoicePreparedSessionDTO struct {
