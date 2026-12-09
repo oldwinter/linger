@@ -38,6 +38,8 @@ if e_phnum == 0 or e_phentsize < 56:
 
 pt_load_count = 0
 min_align = None
+loads = []
+dynamic = None
 with open(path, "rb") as f:
     for i in range(e_phnum):
         f.seek(e_phoff + i * e_phentsize)
@@ -45,7 +47,10 @@ with open(path, "rb") as f:
         p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack(
             endian + "IIQQQQQQ", ph
         )
+        if p_type == 2:  # PT_DYNAMIC
+            dynamic = (p_offset, p_filesz)
         if p_type == 1:  # PT_LOAD
+            loads.append((p_vaddr, p_offset, p_filesz))
             pt_load_count += 1
             if min_align is None or p_align < min_align:
                 min_align = p_align
@@ -55,7 +60,45 @@ with open(path, "rb") as f:
                 )
 if pt_load_count == 0:
     sys.exit(f"ERROR: {path} has zero PT_LOAD segments")
-print(f"OK: {path} ({pt_load_count} PT_LOAD segments, min p_align={min_align} bytes)")
+
+# Android resolves DT_NEEDED by name inside the APK, so a host path recorded by
+# the linker (when a dependency has no DT_SONAME) makes dlopen fail on device.
+def vaddr_to_offset(vaddr):
+    for seg_vaddr, seg_offset, seg_filesz in loads:
+        if seg_vaddr <= vaddr < seg_vaddr + seg_filesz:
+            return vaddr - seg_vaddr + seg_offset
+    sys.exit(f"ERROR: {path} dynamic string table address {hex(vaddr)} is outside PT_LOAD segments")
+
+needed_offsets, soname_offset, strtab = [], None, None
+if dynamic is not None:
+    with open(path, "rb") as f:
+        f.seek(dynamic[0])
+        raw = f.read(dynamic[1])
+    for off in range(0, len(raw) - 15, 16):
+        tag, val = struct.unpack_from(endian + "qQ", raw, off)
+        if tag == 0:
+            break
+        if tag == 1:
+            needed_offsets.append(val)
+        elif tag == 5:
+            strtab = val
+        elif tag == 14:
+            soname_offset = val
+
+def read_dyn_str(rel):
+    with open(path, "rb") as f:
+        f.seek(vaddr_to_offset(strtab) + rel)
+        return f.read(256).split(b"\0", 1)[0].decode("utf-8", "replace")
+
+needed = [read_dyn_str(o) for o in needed_offsets] if strtab is not None else []
+soname = read_dyn_str(soname_offset) if strtab is not None and soname_offset is not None else None
+for dep in needed:
+    if "/" in dep:
+        sys.exit(f"ERROR: {path} has DT_NEEDED with a path ({dep!r}); give that library a DT_SONAME")
+basename = path.rsplit("/", 1)[-1]
+if basename == "liblingercore.so" and soname != "liblingercore.so":
+    sys.exit(f"ERROR: {path} must have DT_SONAME liblingercore.so (got {soname!r})")
+print(f"OK: {path} ({pt_load_count} PT_LOAD segments, min p_align={min_align} bytes, soname={soname}, needed={needed})")
 PY
 }
 
