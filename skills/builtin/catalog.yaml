@@ -334,3 +334,11 @@ skills:
       - manifest_id: skill_manifest_simplexai_sunday_folding_zine_1_0_0
         version: 1.0.0
         package_path: builtin/sunday-folding-zine/1.0.0
+  - skill_id: simplexai_magi_reading_club
+    bootstrap_manifest_id: skill_manifest_simplexai_magi_reading_club_1_0_0
+    default_agent_types:
+      - anotherme
+    manifests:
+      - manifest_id: skill_manifest_simplexai_magi_reading_club_1_0_0
+        version: 1.0.0
+        package_path: builtin/magi-reading-club/1.0.0

@@ -1,0 +1,284 @@
+components:
+  schemas:
+    AgentLocalArenaPresetPack:
+      type: string
+      enum:
+        - magi_reading_club
+      x-enum-varnames:
+        - AgentLocalArenaPresetPackMagiReadingClub
+      description: >-
+        Named built-in juror preset bundle. magi_reading_club expands to the 3
+        Overnight MAGI Reading Sages (MELCHIOR, BALTHASAR, CASPER) sharing one
+        local model for oMLX prefix KV caching.
+
+    AgentLocalArenaPersonaInput:
+      type: object
+      additionalProperties: false
+      required:
+        - model_id
+      properties:
+        preset_id:
+          type: string
+          enum:
+            - sharp_pm
+            - paranoid_security
+            - pragmatic_architect
+            - cost_controller
+            - magi_melchior
+            - magi_balthasar
+            - magi_casper
+          x-enum-varnames:
+            - AgentLocalArenaPresetSharpPm
+            - AgentLocalArenaPresetParanoidSecurity
+            - AgentLocalArenaPresetPragmaticArchitect
+            - AgentLocalArenaPresetCostController
+            - AgentLocalArenaPresetMagiMelchior
+            - AgentLocalArenaPresetMagiBalthasar
+            - AgentLocalArenaPresetMagiCasper
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        role_label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        system_prompt:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 200
+        provider:
+          $ref: "./jury-verdict.yaml#/components/schemas/JuryPersonaProvider"
+        focus_tags:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+
+    AgentLocalArenaDebateRequest:
+      type: object
+      additionalProperties: false
+      description: >-
+        Bounded, read-only local multi-persona jury deliberation request
+        executed under the 24 GB unified-memory guard.
+      required:
+        - topic
+      properties:
+        topic:
+          type: string
+          minLength: 1
+          maxLength: 500
+        context:
+          type: string
+          maxLength: 16000
+          description: >-
+            Optional reading excerpt and personal Wiki/Obsidian context. All
+            untrusted excerpts are XML-fenced on the server.
+        preset_pack:
+          $ref: "#/components/schemas/AgentLocalArenaPresetPack"
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: >-
+            Local model identifier used when preset_pack is specified or as the
+            default moderator model.
+        personas:
+          type: array
+          minItems: 2
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/AgentLocalArenaPersonaInput"
+        rounds:
+          type: integer
+          minimum: 1
+          maximum: 3
+          description: Bounded number of debate rounds (1 to 3).
+        moderator_model_id:
+          type: string
+          minLength: 1
+          maxLength: 200
+        moderator_provider:
+          $ref: "./jury-verdict.yaml#/components/schemas/JuryPersonaProvider"
+        include_transcript:
+          type: boolean
+          description: >-
+            When false or omitted, returns only the compact verdict_card
+            (<700 tokens) without full turn transcripts.
+
+    AgentLocalArenaDebateTurn:
+      type: object
+      additionalProperties: false
+      required:
+        - turn_id
+        - round
+        - persona_id
+        - persona_name
+        - role_label
+        - model_id
+        - content
+        - prompt_tokens
+        - completion_tokens
+        - latency_ms
+        - created_at
+      properties:
+        turn_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        round:
+          type: integer
+          minimum: 1
+        persona_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        persona_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        role_label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 200
+        content:
+          type: string
+        prompt_tokens:
+          type: integer
+          minimum: 0
+        completion_tokens:
+          type: integer
+          minimum: 0
+        latency_ms:
+          type: integer
+          minimum: 0
+        created_at:
+          type: string
+          format: date-time
+
+    AgentLocalArenaDebateRound:
+      type: object
+      additionalProperties: false
+      required:
+        - round_number
+        - turns
+      properties:
+        round_number:
+          type: integer
+          minimum: 1
+        turns:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentLocalArenaDebateTurn"
+
+    AgentLocalArenaDebateResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - debate_id
+        - topic
+        - moderator_model_id
+        - requested_rounds
+        - completed_rounds
+        - total_tokens
+        - budget_exhausted
+        - verdict_card
+      properties:
+        debate_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        topic:
+          type: string
+          minLength: 1
+          maxLength: 500
+        moderator_model_id:
+          type: string
+          minLength: 1
+          maxLength: 200
+        requested_rounds:
+          type: integer
+          minimum: 1
+          maximum: 3
+        completed_rounds:
+          type: integer
+          minimum: 0
+          maximum: 3
+        total_tokens:
+          type: integer
+          minimum: 0
+        budget_exhausted:
+          type: boolean
+        verdict_card:
+          $ref: "./jury-verdict.yaml#/components/schemas/JuryVerdictCard"
+        rounds:
+          type: array
+          description: Included only when include_transcript=true was requested.
+          items:
+            $ref: "#/components/schemas/AgentLocalArenaDebateRound"
+
+    AgentPostRoomJuryVerdictRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - verdict_card
+      properties:
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional target Room ID; defaults to the Agent's active Room
+            context and is strictly verified for Room membership and scope.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: >-
+            Optional idempotency key when not supplied via
+            X-TeamHub-Operation-Id or Idempotency-Key headers.
+        verdict_card:
+          $ref: "./jury-verdict.yaml#/components/schemas/JuryVerdictCard"
+        format:
+          $ref: "./jury-verdict.yaml#/components/schemas/RoomJuryVerdictFormat"
+
+    AgentPostRoomJuryVerdictResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - accepted
+        - room_id
+        - inbox_id
+        - message_id
+        - format
+        - verdict_card
+        - duplicate_request
+      properties:
+        accepted:
+          type: boolean
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        inbox_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        format:
+          $ref: "./jury-verdict.yaml#/components/schemas/RoomJuryVerdictFormat"
+        verdict_card:
+          $ref: "./jury-verdict.yaml#/components/schemas/JuryVerdictCard"
+        duplicate_request:
+          type: boolean

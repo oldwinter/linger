@@ -150,6 +150,9 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/models/magpie/takeover", nil, a.takeoverAgentMagpieGateway),
 		route(http.MethodPost, "/api/agent/v1/models/magpie/restore", nil, a.restoreAgentMagpieGateway),
 		route(http.MethodGet, "/api/agent/v1/system/status", nil, a.getAgentSystemStatus),
+		route(http.MethodGet, "/api/agent/v1/local-arena/guard", nil, a.getAgentLocalArenaGuard),
+		route(http.MethodPost, "/api/agent/v1/local-arena/debates", nil, a.runAgentLocalArenaDebate),
+		route(http.MethodPost, "/api/agent/v1/rooms/jury-verdicts", nil, a.postAgentRoomJuryVerdict),
 	}
 }
 

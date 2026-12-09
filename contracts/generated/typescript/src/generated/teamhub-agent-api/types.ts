@@ -2592,6 +2592,63 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/local-arena/guard": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the live 24 GB unified-memory guard status before running a local jury or MAGI reading debate. */
+    get: operations["getAgentLocalArenaGuard"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/local-arena/debates": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Run a bounded, read-only local multi-persona jury or MAGI reading deliberation.
+     * @description Proxies a validated debate request to the host-owner-scoped local-arena engine under the 24 GB unified-memory guard. Returns the compact verdict_card by default and omits raw turn transcripts unless include_transcript is explicitly set to true.
+     */
+    post: operations["runAgentLocalArenaDebate"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/rooms/jury-verdicts": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Commit one validated jury or MAGI reading verdict as a single collapsed card Message in an authorized Room.
+     * @description Validates the JuryVerdictCard (schema_version 1), rejects potential credentials with HTTP 422 sensitive_verdict_blocked (zero plaintext echo), renders a server-escaped collapsed HTML card (or plain-text summary), and commits one idempotent conversation Message into the authorized Room.
+     */
+    post: operations["postAgentRoomJuryVerdict"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -3046,6 +3103,9 @@ export interface components {
       | "tool_execution_failed"
       | "incomplete_response"
       | "dependency_unavailable"
+      | "sensitive_verdict_blocked"
+      | "jury_busy"
+      | "multi_local_model_blocked"
       | "internal_error";
     /** @description One model-safe validation issue. */
     AgentApiErrorIssue: {
@@ -5966,6 +6026,208 @@ export interface components {
         | "unknown";
       active_models_count: number;
     };
+    /** @description Live 24 GB unified-memory guard status reported by local-arena. */
+    JuryMemoryGuardStatus: {
+      /** Format: int64 */
+      host_total_memory_bytes: number;
+      constrained_16gb: boolean;
+      constrained_24gb: boolean;
+      max_active_debates: number;
+      active_debates: number;
+      max_concurrency: number;
+      max_distinct_local_models: number | null;
+      /** Format: int64 */
+      active_local_model_bytes: number;
+      heavy_model_single_concurrency: boolean;
+      default_max_tokens_per_turn: number;
+      hard_max_tokens_per_turn: number;
+      default_max_total_tokens: number;
+      hard_max_total_tokens: number;
+      estimated_kv_budget_ceiling_mib: number;
+    };
+    /**
+     * @description Named built-in juror preset bundle. magi_reading_club expands to the 3 Overnight MAGI Reading Sages (MELCHIOR, BALTHASAR, CASPER) sharing one local model for oMLX prefix KV caching.
+     * @enum {string}
+     */
+    AgentLocalArenaPresetPack: "magi_reading_club";
+    /**
+     * @description Execution provider backing an individual juror persona.
+     * @enum {string}
+     */
+    JuryPersonaProvider: "local" | "cloud";
+    AgentLocalArenaPersonaInput: {
+      /** @enum {string} */
+      preset_id?:
+        | "sharp_pm"
+        | "paranoid_security"
+        | "pragmatic_architect"
+        | "cost_controller"
+        | "magi_melchior"
+        | "magi_balthasar"
+        | "magi_casper";
+      id?: string;
+      name?: string;
+      role_label?: string;
+      system_prompt?: string;
+      model_id: string;
+      provider?: components["schemas"]["JuryPersonaProvider"];
+      focus_tags?: string[];
+    };
+    /** @description Bounded, read-only local multi-persona jury deliberation request executed under the 24 GB unified-memory guard. */
+    AgentLocalArenaDebateRequest: {
+      topic: string;
+      /** @description Optional reading excerpt and personal Wiki/Obsidian context. All untrusted excerpts are XML-fenced on the server. */
+      context?: string;
+      preset_pack?: components["schemas"]["AgentLocalArenaPresetPack"];
+      /** @description Local model identifier used when preset_pack is specified or as the default moderator model. */
+      model_id?: string;
+      personas?: components["schemas"]["AgentLocalArenaPersonaInput"][];
+      /** @description Bounded number of debate rounds (1 to 3). */
+      rounds?: number;
+      moderator_model_id?: string;
+      moderator_provider?: components["schemas"]["JuryPersonaProvider"];
+      /** @description When false or omitted, returns only the compact verdict_card (<700 tokens) without full turn transcripts. */
+      include_transcript?: boolean;
+    };
+    /**
+     * @description Execution topology enforced by the 24 GB local memory guard.
+     * @enum {string}
+     */
+    JuryMode:
+      | "single_local_multi_persona"
+      | "hybrid_local_plus_cloud"
+      | "multi_local";
+    /**
+     * @description Overall verdict lamp synthesized across jurors.
+     * @enum {string}
+     */
+    JuryVerdictLabel: "consensus" | "split" | "caution";
+    JuryVerdictTallies: {
+      support: number;
+      caution: number;
+      oppose: number;
+      abstain: number;
+    };
+    /**
+     * @description Structured stance cast by one juror during synthesis.
+     * @enum {string}
+     */
+    JuryVoteStance: "support" | "caution" | "oppose" | "abstain";
+    /**
+     * @description Lamp color derived from stance for compact card rendering.
+     * @enum {string}
+     */
+    JuryVoteLight: "green" | "amber" | "red" | "neutral";
+    JuryJurorVerdict: {
+      persona_id: string;
+      name: string;
+      role_label: string;
+      model_id: string;
+      provider: components["schemas"]["JuryPersonaProvider"];
+      stance: components["schemas"]["JuryVoteStance"];
+      light: components["schemas"]["JuryVoteLight"];
+      headline: string;
+      latency_ms: number;
+    };
+    JuryDivergencePosition: {
+      personaId: string;
+      stance: string;
+    };
+    JuryDivergence: {
+      topic: string;
+      positions: components["schemas"]["JuryDivergencePosition"][];
+    };
+    /**
+     * @description Whether moderator synthesis parsed structured JSON cleanly or fell back.
+     * @enum {string}
+     */
+    JuryParseMode: "structured" | "fallback";
+    JuryVerdictMemoryGuard: {
+      constrained_24gb: boolean;
+      max_active_debates: number;
+      effective_concurrency: number;
+      active_local_model_id: string | null;
+      multi_local_blocked: boolean;
+      shared_prefix_cache_enabled: boolean;
+      estimated_kv_delta_mib: number;
+    };
+    /** @description Structured /jury single-card verdict payload (schema_version = 1), aligned byte-for-byte with node-services local-arena CyberDebate output. */
+    JuryVerdictCard: {
+      /** @enum {integer} */
+      schema_version: 1;
+      debate_id: string;
+      topic: string;
+      jury_mode: components["schemas"]["JuryMode"];
+      summary: string;
+      verdict_label: components["schemas"]["JuryVerdictLabel"];
+      tallies: components["schemas"]["JuryVerdictTallies"];
+      jurors: components["schemas"]["JuryJurorVerdict"][];
+      consensus: string[];
+      divergences: components["schemas"]["JuryDivergence"][];
+      recommended_next_steps: string[];
+      rounds_completed: number;
+      total_tokens: number;
+      budget_exhausted: boolean;
+      parse_mode: components["schemas"]["JuryParseMode"];
+      memory_guard: components["schemas"]["JuryVerdictMemoryGuard"];
+      details_collapsed_by_default: boolean;
+      /** Format: date-time */
+      created_at: string;
+      /** @description Optional count of entities redacted by the Privacy Airlock during hybrid jury calls. */
+      airlock_redacted_count?: number;
+    };
+    AgentLocalArenaDebateTurn: {
+      turn_id: string;
+      round: number;
+      persona_id: string;
+      persona_name: string;
+      role_label: string;
+      model_id: string;
+      content: string;
+      prompt_tokens: number;
+      completion_tokens: number;
+      latency_ms: number;
+      /** Format: date-time */
+      created_at: string;
+    };
+    AgentLocalArenaDebateRound: {
+      round_number: number;
+      turns: components["schemas"]["AgentLocalArenaDebateTurn"][];
+    };
+    AgentLocalArenaDebateResponse: {
+      debate_id: string;
+      topic: string;
+      moderator_model_id: string;
+      requested_rounds: number;
+      completed_rounds: number;
+      total_tokens: number;
+      budget_exhausted: boolean;
+      verdict_card: components["schemas"]["JuryVerdictCard"];
+      /** @description Included only when include_transcript=true was requested. */
+      rounds?: components["schemas"]["AgentLocalArenaDebateRound"][];
+    };
+    /**
+     * @description Single-message rendering format posted into the Room. html_card renders a server-escaped collapsible HTML verdict card alongside a plain-text summary; text_summary writes only the compact plain-text verdict.
+     * @enum {string}
+     */
+    RoomJuryVerdictFormat: "html_card" | "text_summary";
+    AgentPostRoomJuryVerdictRequest: {
+      /** @description Optional target Room ID; defaults to the Agent's active Room context and is strictly verified for Room membership and scope. */
+      room_id?: components["schemas"]["Id"];
+      /** @description Optional idempotency key when not supplied via X-TeamHub-Operation-Id or Idempotency-Key headers. */
+      operation_id?: string;
+      verdict_card: components["schemas"]["JuryVerdictCard"];
+      format?: components["schemas"]["RoomJuryVerdictFormat"];
+    };
+    AgentPostRoomJuryVerdictResponse: {
+      accepted: boolean;
+      room_id: components["schemas"]["Id"];
+      inbox_id: string;
+      message_id: components["schemas"]["Id"];
+      format: components["schemas"]["RoomJuryVerdictFormat"];
+      verdict_card: components["schemas"]["JuryVerdictCard"];
+      duplicate_request: boolean;
+    };
   };
   responses: {
     /** @description The TeamHub Agent API operation could not be completed. */
@@ -6072,6 +6334,15 @@ export interface components {
             };
           };
         };
+      };
+    };
+    /** @description The request payload was semantically blocked by server policy or secret scanning. */
+    UnprocessableEntity: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        "application/json": components["schemas"]["AgentApiErrorEnvelope"];
       };
     };
   };
@@ -10893,6 +11164,106 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentLocalArenaGuard: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Live local-arena 24 GB unified-memory guard limits and active usage. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JuryMemoryGuardStatus"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  runAgentLocalArenaDebate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentLocalArenaDebateRequest"];
+      };
+    };
+    responses: {
+      /** @description Completed debate verdict card and optional transcript. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLocalArenaDebateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      429: components["responses"]["TooManyRequests"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  postAgentRoomJuryVerdict: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentPostRoomJuryVerdictRequest"];
+      };
+    };
+    responses: {
+      /** @description Replayed idempotent receipt for an already committed verdict Message. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPostRoomJuryVerdictResponse"];
+        };
+      };
+      /** @description Single collapsed jury verdict Message committed to the Room. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPostRoomJuryVerdictResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      422: components["responses"]["UnprocessableEntity"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };
