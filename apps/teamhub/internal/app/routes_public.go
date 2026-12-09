@@ -464,5 +464,18 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPatch, "/v0/tenants/:tenantId/life-alchemy/tickets/:ticketId", nil, session, a.updateLifeAlchemyTicket),
 		route(http.MethodPost, "/v0/tenants/:tenantId/life-alchemy/flashback/action", nil, session, a.recordLifeAlchemyFlashbackAction),
 		route(http.MethodPost, "/v0/tenants/:tenantId/life-alchemy/undercurrents/:experimentId/action", nil, session, a.applyLifeAlchemyUndercurrentAction),
+		// Personal Pulse: Moments editorial edition, Ideas desk, and Host-Verified Goals.
+		route(http.MethodGet, "/v0/tenants/:tenantId/personal-pulse/moments", httpapi.GetPersonalMomentsEditionParams{}, session, a.getPersonalMomentsEdition),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/moments/feedback", nil, session, a.recordPersonalMomentFeedback),
+		route(http.MethodGet, "/v0/tenants/:tenantId/personal-pulse/ideas", httpapi.ListPersonalIdeasParams{}, session, a.listPersonalIdeas),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/ideas", nil, session, a.createPersonalIdea),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/ideas/distill", nil, session, a.distillPersonalIdeas),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/personal-pulse/ideas/:ideaId", nil, session, a.updatePersonalIdea),
+		route(http.MethodDelete, "/v0/tenants/:tenantId/personal-pulse/ideas/:ideaId", nil, session, a.deletePersonalIdea),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/ideas/:ideaId/promote", nil, session, a.promotePersonalIdeaToGoal),
+		route(http.MethodGet, "/v0/tenants/:tenantId/personal-pulse/goals", httpapi.ListPersonalGoalsParams{}, session, a.listPersonalGoals),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/goals", nil, session, a.createPersonalGoal),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/personal-pulse/goals/:goalId", nil, session, a.updatePersonalGoal),
+		route(http.MethodDelete, "/v0/tenants/:tenantId/personal-pulse/goals/:goalId", nil, session, a.deletePersonalGoal),
 	}
 }

@@ -1,0 +1,342 @@
+// Package personalpulse owns personal Ideas, Host-Verified Goals, and the
+// Moments editorial edition backed by TeamHub Postgres, Proactive Rules,
+// Pocket Notes, and Personal Memory.
+package personalpulse
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/memoryclient"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
+)
+
+// Bounded retention and per-edition limits for Personal Pulse records.
+const (
+	MaxIdeasPerOwner       = 80
+	MaxGoalsPerOwner       = 40
+	MaxCheckpointsPerGoal  = 24
+	MaxLinkedWorkItems     = 32
+	MaxTagsPerIdea         = 8
+	MaxEvidencePerIdea     = 12
+	MaxMomentsPerEdition   = 40
+	MaxDreamingRulesInFeed = 6
+)
+
+// Domain sentinel errors mapped cleanly to HTTP envelopes in internal/app.
+var (
+	ErrInvalidInput             = errors.New("invalid personal pulse input")
+	ErrNotFound                 = errors.New("personal pulse record not found")
+	ErrContractLocked           = errors.New("goal contract is host-locked; unlock before modifying acceptance criteria")
+	ErrContractRevisionConflict = errors.New("goal contract revision is stale; reload and retry")
+	ErrIdeaAlreadyPromoted      = errors.New("idea was already promoted to a goal")
+	ErrLimitReached             = errors.New("personal pulse item limit reached")
+)
+
+// ProactiveBridge reads and writes the owner's real Proactive Rules book so
+// Moments feedback closes the loop with Another Me's Dreaming rules.
+type ProactiveBridge interface {
+	Rules(ctx context.Context, owner proactive.Owner) (proactive.RuleBook, error)
+	AddHumanRule(ctx context.Context, owner proactive.Owner, text string, changeNote string) (proactive.Rule, error)
+}
+
+// MemoryReader optionally supplies personal Memory / Wiki summaries for idea
+// distillation and editorial reflections.
+type MemoryReader interface {
+	ListPersonalMemoryEntries(
+		ctx context.Context,
+		tenantID string,
+		ownerActorID string,
+		kind, cursor *string,
+		limit *int,
+	) (memoryclient.MemoryEntryPage, error)
+}
+
+// EvidenceItem records one scrubbed local source citation backing an Idea.
+type EvidenceItem struct {
+	Label string `json:"label"`
+	Kind  string `json:"kind"`
+	Ref   string `json:"ref,omitempty"`
+	Date  string `json:"date,omitempty"`
+}
+
+// Idea is a local-context spark awaiting fermentation, execution, or promotion.
+type Idea struct {
+	ID                 string
+	TenantID           string
+	OwnerActorID       string
+	SourceKey          string
+	OriginKind         string
+	Status             string
+	Title              string
+	Summary            string
+	WhyNow             string
+	SuggestedFirstStep string
+	Evidence           []EvidenceItem
+	Tags               []string
+	Confidence         int
+	PromotedGoalID     string
+	LastRunRoomID      string
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+}
+
+// IdeaCounts tracks how many Ideas sit in each lifecycle bucket.
+type IdeaCounts struct {
+	Fresh      int
+	Incubating int
+	Promoted   int
+	Dismissed  int
+}
+
+// IdeaListResult bundles filtered Ideas with aggregate lifecycle counts.
+type IdeaListResult struct {
+	Items           []Idea
+	Counts          IdeaCounts
+	LastDistilledAt *time.Time
+}
+
+// DistillIdeasResult reports newly distilled sparks and scanned local sources.
+type DistillIdeasResult struct {
+	CreatedCount    int
+	Items           []Idea
+	Counts          IdeaCounts
+	ScannedSources  []string
+	LastDistilledAt *time.Time
+}
+
+// CreateIdeaInput carries validated fields for capturing a manual spark.
+type CreateIdeaInput struct {
+	Title              string
+	Summary            string
+	WhyNow             string
+	SuggestedFirstStep string
+	OriginKind         string
+	Tags               []string
+	Evidence           []EvidenceItem
+}
+
+// UpdateIdeaInput carries optional partial updates to an existing Idea.
+type UpdateIdeaInput struct {
+	Status             *string
+	Title              *string
+	Summary            *string
+	WhyNow             *string
+	SuggestedFirstStep *string
+	Tags               *[]string
+	LastRunRoomID      *string
+}
+
+// GoalCheckpoint is one verifiable acceptance milestone inside a Goal contract.
+type GoalCheckpoint struct {
+	ID             string     `json:"id"`
+	Title          string     `json:"title"`
+	Kind           string     `json:"kind"`
+	Verified       bool       `json:"verified"`
+	VerifiedAt     *time.Time `json:"verified_at,omitempty"`
+	EvidenceNote   string     `json:"evidence_note,omitempty"`
+	EvidenceDigest string     `json:"evidence_digest,omitempty"`
+	WorkItemID     string     `json:"work_item_id,omitempty"`
+}
+
+// GoalCheckpointInput defines a checkpoint when creating or editing an unlocked Goal.
+type GoalCheckpointInput struct {
+	ID           string
+	Title        string
+	Kind         string
+	Verified     bool
+	EvidenceNote string
+	WorkItemID   string
+}
+
+// GoalCheckpointVerificationInput records host-side proof for one checkpoint.
+type GoalCheckpointVerificationInput struct {
+	CheckpointID string
+	Verified     bool
+	EvidenceNote string
+	WorkItemID   string
+}
+
+// GoalBoundaries encodes explicit guardrails governing autonomous Goal work.
+type GoalBoundaries struct {
+	WritePolicy string `json:"write_policy,omitempty"`
+	BudgetCap   string `json:"budget_cap,omitempty"`
+	QuietHours  string `json:"quiet_hours,omitempty"`
+	Notes       string `json:"notes,omitempty"`
+}
+
+// Goal is a long-running brief with a host-owned acceptance contract.
+type Goal struct {
+	ID                string
+	TenantID          string
+	OwnerActorID      string
+	SourceIdeaID      string
+	Title             string
+	Outcome           string
+	Status            string
+	Health            string
+	Cadence           string
+	TargetDate        string
+	ContractLocked    bool
+	ContractRevision  int
+	ContractLockedAt  *time.Time
+	Checkpoints       []GoalCheckpoint
+	Boundaries        GoalBoundaries
+	LinkedWorkItemIDs []string
+	ProgressPercent   int
+	LastCheckinAt     *time.Time
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+}
+
+// GoalSummary aggregates high-level Goal progress metrics for the owner.
+type GoalSummary struct {
+	Active              int
+	Achieved            int
+	LockedContracts     int
+	TotalCheckpoints    int
+	VerifiedCheckpoints int
+}
+
+// GoalListResult bundles filtered Goals with aggregate summary counters.
+type GoalListResult struct {
+	Items   []Goal
+	Summary GoalSummary
+}
+
+// CreateGoalInput carries fields for creating a structured Goal brief.
+type CreateGoalInput struct {
+	Title          string
+	Outcome        string
+	Cadence        string
+	TargetDate     string
+	ContractLocked bool
+	Checkpoints    []GoalCheckpointInput
+	Boundaries     GoalBoundaries
+}
+
+// UpdateGoalInput carries partial updates, contract lock toggles, or proof verifications.
+type UpdateGoalInput struct {
+	Title                    *string
+	Outcome                  *string
+	Status                   *string
+	Health                   *string
+	Cadence                  *string
+	TargetDate               *string
+	ContractLocked           *bool
+	ExpectedContractRevision *int
+	Checkpoints              *[]GoalCheckpointInput
+	CheckpointVerification   *GoalCheckpointVerificationInput
+	Boundaries               *GoalBoundaries
+	LinkWorkItemID           *string
+	UnlinkWorkItemID         *string
+	RecordCheckin            bool
+}
+
+// PromoteIdeaInput carries optional Goal overrides when promoting an Idea.
+type PromoteIdeaInput struct {
+	Title          *string
+	Outcome        *string
+	Cadence        *string
+	TargetDate     *string
+	ContractLocked *bool
+	Checkpoints    *[]GoalCheckpointInput
+	Boundaries     *GoalBoundaries
+}
+
+// PromoteIdeaResult returns both the promoted Idea and its newly created Goal.
+type PromoteIdeaResult struct {
+	Idea Idea
+	Goal Goal
+}
+
+// MomentProof attaches auditable status and digest evidence to a Moment card.
+type MomentProof struct {
+	Label  string
+	Status string
+	Digest string
+	Detail string
+}
+
+// MomentItem is one editorial entry in the private Moments feed.
+type MomentItem struct {
+	Key            string
+	Category       string
+	Kind           string
+	Title          string
+	Summary        string
+	Timestamp      time.Time
+	SourceLabel    string
+	SourceRef      string
+	RoutePath      string
+	Proof          *MomentProof
+	FeedbackAction string
+	FeedbackRuleID string
+}
+
+// FocusPriority is one of the top three daily anchors shown on the Moments masthead.
+type FocusPriority struct {
+	Rank        int
+	Kind        string
+	Title       string
+	Subtitle    string
+	StatusLabel string
+	RoutePath   string
+}
+
+// DreamingRuleView summarizes one active or shadow Proactive Rule in Moments.
+type DreamingRuleView struct {
+	ID        string
+	Text      string
+	Status    string
+	Source    string
+	CreatedAt *time.Time
+}
+
+// MomentsMetrics summarizes live owner telemetry across Goals, Ideas, and rules.
+type MomentsMetrics struct {
+	ActiveGoals         int
+	LockedContracts     int
+	VerifiedCheckpoints int
+	FreshIdeas          int
+	CompletedWorkItems  int
+	ActiveProactiveRule int
+}
+
+// MomentsEditionInput filters a Moments edition request by category and day.
+type MomentsEditionInput struct {
+	Category string
+	Day      string
+}
+
+// MomentsEditionResult is the assembled private editorial edition for one Human.
+type MomentsEditionResult struct {
+	EditionSlot      string
+	ReferenceDay     string
+	GeneratedAt      time.Time
+	Headline         string
+	SummaryNarration string
+	Metrics          MomentsMetrics
+	FocusPriorities  []FocusPriority
+	Moments          []MomentItem
+	DreamingRules    []DreamingRuleView
+}
+
+// RecordMomentFeedbackInput carries one preference action taken on a Moment card.
+type RecordMomentFeedbackInput struct {
+	MomentKey    string
+	Action       string
+	SubjectTitle string
+	Note         string
+}
+
+// RecordMomentFeedbackResult reports persisted feedback and any rule or Pocket Note write.
+type RecordMomentFeedbackResult struct {
+	MomentKey         string
+	Action            string
+	AppliedRuleID     string
+	AppliedRuleText   string
+	SavedToPocketNote bool
+	UpdatedAt         time.Time
+}
