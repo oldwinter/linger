@@ -557,6 +557,7 @@ export function RoomFailureBadge({
                 <button
                   aria-label={t(commonMessages.close)}
                   className="flex size-5 shrink-0 items-center justify-center rounded-sm text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  data-voice-close
                   onClick={closeAll}
                   type="button"
                 >
