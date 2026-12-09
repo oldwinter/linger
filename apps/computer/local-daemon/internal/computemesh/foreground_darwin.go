@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 const foregroundProbeTimeout = 400 * time.Millisecond
@@ -43,7 +45,9 @@ func ProbeForegroundContext(ctx context.Context) ForegroundContext {
 func runForegroundCmd(parent context.Context, name string, args ...string) (string, bool) {
 	ctx, cancel := context.WithTimeout(parent, foregroundProbeTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, name, args...).Output()
+	cmd := exec.CommandContext(ctx, name, args...)
+	process.Prepare(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return "", false
 	}
