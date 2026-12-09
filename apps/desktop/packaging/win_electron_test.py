@@ -20,11 +20,12 @@ class WindowsElectronPackagingTest(unittest.TestCase):
         self.archive = Path(directory.name) / "Linger.zip"
 
     def write_archive(self, manifest=b'{"main":"dist/main/index.mjs"}', main=b"export {};"):
+        app_prefix = self.win.ELECTRON_ARCHIVE_APP
         with zipfile.ZipFile(self.archive, "w") as archive:
             if manifest is not None:
-                archive.writestr("Linger/resources/app/package.json", manifest)
+                archive.writestr(f"{app_prefix}package.json", manifest)
             if main is not None:
-                archive.writestr("Linger/resources/app/dist/main/index.mjs", main)
+                archive.writestr(f"{app_prefix}{self.win.ELECTRON_MAIN}", main)
 
     def test_rejects_invalid_source_entry_before_packaging(self):
         desktop = self.archive.parent

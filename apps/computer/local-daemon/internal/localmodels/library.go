@@ -189,11 +189,11 @@ type Library struct {
 	// status read (catalogKey); nil before the first one.
 	catalog *string
 	// unreadable is whether the last status read failed.
-	unreadable       bool
-	jobs             map[string]*job
-	probes           map[string]*activeProbe
-	probeUnknown     map[string]probeFingerprint
-	polySlots        map[string]polySlotResult
+	unreadable   bool
+	jobs         map[string]*job
+	probes       map[string]*activeProbe
+	probeUnknown map[string]probeFingerprint
+	polySlots    map[string]polySlotResult
 	// polySlotGenerations fences in-flight slot lookups against lifecycle changes.
 	polySlotGenerations map[string]uint64
 	prober              *concurrencyProber
@@ -349,9 +349,9 @@ func New(options Options) *Library {
 		managedPiRoots:           options.ManagedPiRoots,
 		withPiSettingsSync:       options.WithPiSettingsSync,
 		now:                      nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeFingerprint),
-		polySlots:                make(map[string]polySlotResult),
-		polySlotGenerations:      make(map[string]uint64),
-		prefixWarmups:            make(map[string]*activePrefixWarmup), prefixWarmed: make(map[string]prefixWarmupFingerprint),
+		polySlots:           make(map[string]polySlotResult),
+		polySlotGenerations: make(map[string]uint64),
+		prefixWarmups:       make(map[string]*activePrefixWarmup), prefixWarmed: make(map[string]prefixWarmupFingerprint),
 		causes:            make(map[string]*wire.LocalModelError),
 		installerLockWait: defaultInstallerLockWait, installerLockRetry: defaultInstallerLockRetry, settledCh: make(chan struct{}),
 		changed: make(chan struct{}), jobEnded: make(map[string]uint64), ensures: make(map[string]*ensureLoad),
