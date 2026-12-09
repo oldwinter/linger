@@ -407,6 +407,7 @@ describe("Canonical Base64 decoding & runner metadata cache invariants (5962bceb
           // Advance past startup window so reconnect waits come strictly from #lastDisconnectedAtMs.
           nowMs += 10_000;
 
+          let lastObservedEpoch = 0;
           const connectWin = async (runnerId: string) => {
             const peer = new RecordingPeer();
             const conn = await gateway.acceptConnection(
@@ -414,6 +415,13 @@ describe("Canonical Base64 decoding & runner metadata cache invariants (5962bceb
               { ...hello(), runner_id: runnerId, platform: "win32" },
               peer,
             );
+            const welcome = peer.sent.find(
+              (frame) => frame.type === "runner.welcome",
+            );
+            expect(welcome?.connection_epoch).toBeGreaterThan(
+              lastObservedEpoch,
+            );
+            lastObservedEpoch = welcome!.connection_epoch;
             return { conn, peer };
           };
 
@@ -477,7 +485,8 @@ describe("Canonical Base64 decoding & runner metadata cache invariants (5962bceb
             false,
           );
 
-          // close() clears all live connections, metadata caches, and resets epochs back to 1.
+          // close() clears all live connections and metadata caches without resetting connection_epoch.
+          const epochBeforeClose = lastObservedEpoch;
           await expiredReconnect.conn.receive({
             type: "runner.runtime_diagnostics",
             protocol_version: "2",
@@ -501,7 +510,8 @@ describe("Canonical Base64 decoding & runner metadata cache invariants (5962bceb
           const welcome = postClose.peer.sent.find(
             (frame) => frame.type === "runner.welcome",
           );
-          expect(welcome?.connection_epoch).toBe(1);
+          expect(welcome?.connection_epoch).toBeGreaterThan(epochBeforeClose);
+          expect(welcome?.connection_epoch).toBeGreaterThan(1);
           postClose.conn.disconnect();
         },
       ),

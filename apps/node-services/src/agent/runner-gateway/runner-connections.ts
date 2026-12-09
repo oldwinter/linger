@@ -98,13 +98,11 @@ export class RunnerConnections {
 
   readonly #connections = new Map<string, ConnectedRunner>();
 
-  readonly #connectionEpochs = new Map<
-    string,
-    {
-      readonly epoch: number;
-      readonly updatedAtMs: number;
-    }
-  >();
+  // Strictly monotonic across the lifetime of this RunnerConnections instance
+  // (O(1) memory, never evicted or reset on TTL/LRU/remove/close) so a
+  // reconnecting or restarted Daemon can never receive a previously issued
+  // connection_epoch and re-execute an already-accepted Operation.
+  #lastConnectionEpoch = 0;
 
   readonly #lastWindowsGitBash = new Map<
     string,
@@ -169,7 +167,6 @@ export class RunnerConnections {
     this.#localComputerReadyListeners.clear();
     this.#lastWindowsGitBash.clear();
     this.#lastDisconnectedAtMs.clear();
-    this.#connectionEpochs.clear();
   }
 
   #requireOpen(): void {
@@ -305,10 +302,7 @@ export class RunnerConnections {
         daemonVersion: hello.daemonVersion,
         recommendedVersion: release.version,
       });
-      const connectionEpoch = this.#nextConnectionEpochFor(
-        claims.runnerId,
-        this.context.now(),
-      );
+      const connectionEpoch = this.#nextConnectionEpoch();
       return {
         type: "runner.welcome",
         protocol_version: hello.protocolVersion,
@@ -470,10 +464,7 @@ export class RunnerConnections {
   ): ConnectedRunner {
     const previous = this.#connections.get(hello.runner_id);
     const nowMs = this.context.now();
-    const connectionEpoch = this.#nextConnectionEpochFor(
-      hello.runner_id,
-      nowMs,
-    );
+    const connectionEpoch = this.#nextConnectionEpoch();
     const agentRunnerReconciliation = this.owners
       .lifecycle()
       .createReconciliation({
@@ -1349,7 +1340,6 @@ export class RunnerConnections {
     this.owners.lifecycle().forgetComputer(command.computerId);
     this.#lastWindowsGitBash.delete(command.computerId);
     this.#lastDisconnectedAtMs.delete(command.computerId);
-    this.#connectionEpochs.delete(command.computerId);
   }
 
   /** Checks a placement against the connected Computer before it runs work. */
@@ -1516,21 +1506,9 @@ export class RunnerConnections {
     return this.#connections.values();
   }
 
-  #nextConnectionEpochFor(runnerId: string, nowMs: number): number {
-    const existing = this.#connectionEpochs.get(runnerId);
-    const baseEpoch =
-      existing !== undefined &&
-      (this.#connections.has(runnerId) ||
-        nowMs - existing.updatedAtMs <= this.context.runnerMetadataTtlMs)
-        ? existing.epoch
-        : 0;
-    const connectionEpoch = nextConnectionEpoch(baseEpoch);
-    this.#connectionEpochs.delete(runnerId);
-    this.#connectionEpochs.set(runnerId, {
-      epoch: connectionEpoch,
-      updatedAtMs: nowMs,
-    });
-    this.#pruneTimestampedRunnerMap(this.#connectionEpochs, nowMs);
+  #nextConnectionEpoch(): number {
+    const connectionEpoch = nextConnectionEpoch(this.#lastConnectionEpoch);
+    this.#lastConnectionEpoch = connectionEpoch;
     return connectionEpoch;
   }
 
@@ -1587,15 +1565,6 @@ export class RunnerConnections {
         updatedAtMs: nowMs,
       });
       this.#pruneTimestampedRunnerMap(this.#lastWindowsGitBash, nowMs);
-    }
-    const cachedEpoch = this.#connectionEpochs.get(runnerId);
-    if (cachedEpoch !== undefined) {
-      this.#connectionEpochs.delete(runnerId);
-      this.#connectionEpochs.set(runnerId, {
-        ...cachedEpoch,
-        updatedAtMs: nowMs,
-      });
-      this.#pruneTimestampedRunnerMap(this.#connectionEpochs, nowMs);
     }
     this.#lastDisconnectedAtMs.delete(runnerId);
     this.#lastDisconnectedAtMs.set(runnerId, nowMs);

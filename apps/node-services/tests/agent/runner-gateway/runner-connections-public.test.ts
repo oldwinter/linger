@@ -1601,7 +1601,12 @@ describe("RunnerGateway local Computer reconnect wait", () => {
     const r3ExpiredReconnect = await connectWinRunner("runner-3");
     expect(gateway.localComputerHasWindowsGitBash("runner-3")).toBe(false);
 
-    // 4. close() disconnects active runners and clears all cached per-runner metadata.
+    // 4. close() disconnects active runners and clears cached per-runner metadata
+    // without resetting monotonic connection_epoch values.
+    const welcomeBeforeClose = r3ExpiredReconnect.peer.sent.find(
+      (frame) => frame.type === "runner.welcome",
+    );
+    expect(welcomeBeforeClose?.connection_epoch).toBeGreaterThan(1);
     await reportGitBash(r3ExpiredReconnect.connection, "runner-3", true);
     expect(gateway.localComputerHasWindowsGitBash("runner-3")).toBe(true);
     gateway.close();
@@ -1614,7 +1619,401 @@ describe("RunnerGateway local Computer reconnect wait", () => {
     const welcomeAfterClose = r3AfterClose.peer.sent.find(
       (frame) => frame.type === "runner.welcome",
     );
-    expect(welcomeAfterClose?.connection_epoch).toBe(1);
+    expect(welcomeAfterClose?.connection_epoch).toBeGreaterThan(
+      welcomeBeforeClose!.connection_epoch,
+    );
     r3AfterClose.connection.disconnect();
+  });
+
+  it("never resets connection_epoch after offline TTL expiry while an accepted Operation is retained (#698)", async () => {
+    for (const runnerMetadataTtlMs of [60_000, 0]) {
+      let nowMs = 1_700_000_000_000;
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 60_000,
+        now: () => nowMs,
+        createId: sequenceIds(),
+        runnerMetadataTtlMs,
+        maxCachedRunnerMetadata: 10,
+      });
+      try {
+        const peer1 = new RecordingPeer();
+        const conn1 = await acceptReadyConnection(gateway, peer1);
+        const welcome1 = peer1.sent.find(
+          (frame) => frame.type === "runner.welcome",
+        );
+        expect(welcome1?.connection_epoch).toBe(1);
+
+        const operation = await gateway.startOperation(sessionTarget());
+        void operation.result.catch(() => undefined);
+        const start1 = peer1.sent.find(
+          (frame): frame is OperationStart => frame.type === "operation.start",
+        );
+        expect(start1?.connection_epoch).toBe(1);
+
+        await conn1.receive(
+          event(start1!, 1, {
+            type: "operation.accepted",
+            command_id: start1!.command_id,
+            runner_pid: 100,
+          }),
+        );
+        conn1.disconnect();
+
+        // Expire per-runner metadata TTL while the accepted Operation remains retained.
+        nowMs += runnerMetadataTtlMs + 1;
+
+        // Simulate a crashed and restarted Daemon reconnecting with an empty active_operations inventory.
+        const peer2 = new RecordingPeer();
+        const conn2 = await acceptReadyConnection(gateway, peer2, {
+          ...hello(),
+          active_operations: [],
+        });
+        const welcome2 = peer2.sent.find(
+          (frame) => frame.type === "runner.welcome",
+        );
+        const start2 = peer2.sent.find(
+          (frame): frame is OperationStart => frame.type === "operation.start",
+        );
+        expect(welcome2?.connection_epoch).toBeGreaterThan(
+          start1!.connection_epoch,
+        );
+        expect(start2).toMatchObject({
+          operation_id: start1!.operation_id,
+          command_id: start1!.command_id,
+          connection_epoch: start1!.connection_epoch,
+        });
+        expect(welcome2!.connection_epoch).not.toBe(start2!.connection_epoch);
+        conn2.disconnect();
+      } finally {
+        gateway.close();
+      }
+    }
+  });
+
+  it("never resets connection_epoch after offline LRU eviction at 0ms elapsed (#698)", async () => {
+    const fixedNowMs = 1_700_000_000_000;
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 60_000,
+      now: () => fixedNowMs,
+      createId: sequenceIds(),
+      runnerMetadataTtlMs: 60_000,
+      maxCachedRunnerMetadata: 1,
+    });
+    try {
+      const peer1 = new RecordingPeer();
+      const conn1 = await acceptReadyConnection(gateway, peer1, {
+        ...hello(),
+        platform: "win32",
+      });
+      await conn1.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-07-29T00:00:15.000Z",
+        revision: 1,
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["codex", "pi"] }),
+        windows_git_bash: true,
+      });
+
+      const operation = await gateway.startOperation(sessionTarget());
+      void operation.result.catch(() => undefined);
+      const start1 = peer1.sent.find(
+        (frame): frame is OperationStart => frame.type === "operation.start",
+      );
+      expect(start1?.connection_epoch).toBe(1);
+
+      await conn1.receive(
+        event(start1!, 1, {
+          type: "operation.accepted",
+          command_id: start1!.command_id,
+          runner_pid: 100,
+        }),
+      );
+      conn1.disconnect();
+
+      // At 0ms elapsed, churn other runners to evict runner-local from every LRU-bounded metadata cache.
+      for (const otherId of ["runner-2", "runner-3"]) {
+        const otherPeer = new RecordingPeer();
+        const otherConn = await gateway.acceptConnection(
+          { ...authenticatedPrincipal(), runnerId: otherId },
+          { ...hello(), runner_id: otherId, platform: "win32" },
+          otherPeer,
+        );
+        await otherConn.receive({
+          type: "runner.runtime_diagnostics",
+          protocol_version: "2",
+          runner_id: otherId,
+          sent_at: "2026-07-29T00:00:15.000Z",
+          revision: 1,
+          runtime_diagnostics: runtimeDiagnostics({ ready: ["codex", "pi"] }),
+          windows_git_bash: true,
+        });
+        otherConn.disconnect();
+      }
+
+      // Reconnect runner-local at 0ms elapsed with active_operations: [] (restarted Daemon).
+      const peer2 = new RecordingPeer();
+      const conn2 = await acceptReadyConnection(gateway, peer2, {
+        ...hello(),
+        platform: "win32",
+        active_operations: [],
+      });
+      // Metadata cache was indeed evicted by LRU cap 1, while connection_epoch stays strictly monotonic.
+      expect(gateway.localComputerHasWindowsGitBash("runner-local")).toBe(
+        false,
+      );
+      const welcome2 = peer2.sent.find(
+        (frame) => frame.type === "runner.welcome",
+      );
+      const start2 = peer2.sent.find(
+        (frame): frame is OperationStart => frame.type === "operation.start",
+      );
+      expect(welcome2?.connection_epoch).toBeGreaterThan(
+        start1!.connection_epoch,
+      );
+      expect(start2).toMatchObject({
+        operation_id: start1!.operation_id,
+        command_id: start1!.command_id,
+        connection_epoch: start1!.connection_epoch,
+      });
+      expect(welcome2!.connection_epoch).not.toBe(start2!.connection_epoch);
+      conn2.disconnect();
+    } finally {
+      gateway.close();
+    }
+  });
+
+  it("never resets connection_epoch on connected ReplaceConnection under maxCachedRunnerMetadata = 1 (#698)", async () => {
+    const fixedNowMs = 1_700_000_000_000;
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 60_000,
+      now: () => fixedNowMs,
+      createId: sequenceIds(),
+      runnerMetadataTtlMs: 60_000,
+      maxCachedRunnerMetadata: 1,
+    });
+    try {
+      const peer1 = new RecordingPeer();
+      const conn1 = await acceptReadyConnection(gateway, peer1);
+      const welcome1 = peer1.sent.find(
+        (frame) => frame.type === "runner.welcome",
+      );
+      expect(welcome1?.connection_epoch).toBe(1);
+
+      const operation = await gateway.startOperation(sessionTarget());
+      void operation.result.catch(() => undefined);
+      const start1 = peer1.sent.find(
+        (frame): frame is OperationStart => frame.type === "operation.start",
+      );
+      expect(start1?.connection_epoch).toBe(1);
+      await conn1.receive(
+        event(start1!, 1, {
+          type: "operation.accepted",
+          command_id: start1!.command_id,
+          runner_pid: 100,
+        }),
+      );
+
+      // Connect a second runner while runner-local stays connected (over capacity 2 > 1).
+      const otherPeer1 = new RecordingPeer();
+      const otherConn1 = await gateway.acceptConnection(
+        { ...authenticatedPrincipal(), runnerId: "runner-2" },
+        { ...hello(), runner_id: "runner-2" },
+        otherPeer1,
+      );
+      const otherWelcome1 = otherPeer1.sent.find(
+        (frame) => frame.type === "runner.welcome",
+      );
+      expect(otherWelcome1?.connection_epoch).toBeGreaterThan(
+        welcome1!.connection_epoch,
+      );
+
+      // ReplaceConnection on runner-local while conn1 is still live (simulating crashed Daemon reconnecting).
+      const peer2 = new RecordingPeer();
+      const conn2 = await acceptReadyConnection(gateway, peer2, {
+        ...hello(),
+        active_operations: [],
+      });
+      expect(peer1.closed).toContainEqual({
+        code: 1012,
+        reason: "Runner connection replaced",
+      });
+      const welcome2 = peer2.sent.find(
+        (frame) => frame.type === "runner.welcome",
+      );
+      const start2 = peer2.sent.find(
+        (frame): frame is OperationStart => frame.type === "operation.start",
+      );
+      expect(welcome2?.connection_epoch).toBeGreaterThan(
+        otherWelcome1!.connection_epoch,
+      );
+      expect(start2).toMatchObject({
+        operation_id: start1!.operation_id,
+        command_id: start1!.command_id,
+        connection_epoch: start1!.connection_epoch,
+      });
+      expect(welcome2!.connection_epoch).not.toBe(start2!.connection_epoch);
+
+      // ReplaceConnection on runner-2 must also strictly advance its epoch.
+      const otherPeer2 = new RecordingPeer();
+      const otherConn2 = await gateway.acceptConnection(
+        { ...authenticatedPrincipal(), runnerId: "runner-2" },
+        { ...hello(), runner_id: "runner-2" },
+        otherPeer2,
+      );
+      const otherWelcome2 = otherPeer2.sent.find(
+        (frame) => frame.type === "runner.welcome",
+      );
+      expect(otherWelcome2?.connection_epoch).toBeGreaterThan(
+        welcome2!.connection_epoch,
+      );
+
+      conn1.disconnect();
+      conn2.disconnect();
+      otherConn1.disconnect();
+      otherConn2.disconnect();
+    } finally {
+      gateway.close();
+    }
+  });
+
+  it("keeps connection_epoch strictly monotonic across high runner churn, outdated welcomes, removeLocalComputer, and close() while bounding metadata caches (#698)", async () => {
+    let nowMs = 1_700_000_000_000;
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 60_000,
+      now: () => nowMs,
+      createId: sequenceIds(),
+      localComputerReconnectWaitMs: 30_000,
+      runnerMetadataTtlMs: 0,
+      maxCachedRunnerMetadata: 2,
+    });
+    try {
+      // Advance past startup reconnect wait window.
+      nowMs += 40_000;
+
+      let previousEpoch = 0;
+
+      // 1. acceptOutdatedComputer consumes a monotonic epoch before normal admission.
+      const outdatedWelcome = await gateway.acceptOutdatedComputer(
+        { ...authenticatedPrincipal(), runnerId: "churn-0" },
+        { protocolVersion: "1.2", daemonVersion: "0.42.0" },
+      );
+      expect(outdatedWelcome.connection_epoch).toBeGreaterThan(previousEpoch);
+      previousEpoch = outdatedWelcome.connection_epoch;
+
+      // 2. High churn of 50 distinct disconnected runners: epochs strictly increase while metadata stays bounded.
+      for (let idx = 0; idx < 50; idx += 1) {
+        const runnerId = `churn-${idx}`;
+        const peer = new RecordingPeer();
+        const conn = await gateway.acceptConnection(
+          { ...authenticatedPrincipal(), runnerId },
+          { ...hello(), runner_id: runnerId, platform: "win32" },
+          peer,
+        );
+        const welcome = peer.sent.find(
+          (frame) => frame.type === "runner.welcome",
+        );
+        expect(welcome?.connection_epoch).toBe(previousEpoch + 1);
+        previousEpoch = welcome!.connection_epoch;
+        await conn.receive({
+          type: "runner.runtime_diagnostics",
+          protocol_version: "2",
+          runner_id: runnerId,
+          sent_at: "2026-07-29T00:00:15.000Z",
+          revision: 1,
+          runtime_diagnostics: runtimeDiagnostics({ ready: ["pi"] }),
+          windows_git_bash: true,
+        });
+        conn.disconnect();
+      }
+
+      // Early churned runner metadata was evicted by maxCachedRunnerMetadata = 2.
+      await expect(
+        gateway.awaitLocalComputerReconnect(
+          "churn-0",
+          new AbortController().signal,
+        ),
+      ).resolves.toBeUndefined();
+      const churn0Peer = new RecordingPeer();
+      const churn0Conn = await gateway.acceptConnection(
+        { ...authenticatedPrincipal(), runnerId: "churn-0" },
+        { ...hello(), runner_id: "churn-0", platform: "win32" },
+        churn0Peer,
+      );
+      expect(gateway.localComputerHasWindowsGitBash("churn-0")).toBe(false);
+      const churn0Welcome = churn0Peer.sent.find(
+        (frame) => frame.type === "runner.welcome",
+      );
+      expect(churn0Welcome?.connection_epoch).toBe(previousEpoch + 1);
+      previousEpoch = churn0Welcome!.connection_epoch;
+      churn0Conn.disconnect();
+
+      // 3. removeLocalComputer + re-connecting the same computerId never resets connection_epoch.
+      await gateway.removeLocalComputer({
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+        computerId: "churn-0",
+      });
+      const postRemovePeer = new RecordingPeer();
+      const postRemoveConn = await gateway.acceptConnection(
+        { ...authenticatedPrincipal(), runnerId: "churn-0" },
+        { ...hello(), runner_id: "churn-0", platform: "win32" },
+        postRemovePeer,
+      );
+      const postRemoveWelcome = postRemovePeer.sent.find(
+        (frame) => frame.type === "runner.welcome",
+      );
+      expect(postRemoveWelcome?.connection_epoch).toBe(previousEpoch + 1);
+      previousEpoch = postRemoveWelcome!.connection_epoch;
+      postRemoveConn.disconnect();
+
+      // 4. close() + openConnections() with a retained accepted Operation never collides epochs.
+      const opPeer1 = new RecordingPeer();
+      const opConn1 = await acceptReadyConnection(gateway, opPeer1);
+      const opWelcome1 = opPeer1.sent.find(
+        (frame) => frame.type === "runner.welcome",
+      );
+      expect(opWelcome1?.connection_epoch).toBe(previousEpoch + 1);
+      previousEpoch = opWelcome1!.connection_epoch;
+
+      const operation = await gateway.startOperation(sessionTarget());
+      void operation.result.catch(() => undefined);
+      const start1 = opPeer1.sent.find(
+        (frame): frame is OperationStart => frame.type === "operation.start",
+      );
+      expect(start1?.connection_epoch).toBe(previousEpoch);
+      await opConn1.receive(
+        event(start1!, 1, {
+          type: "operation.accepted",
+          command_id: start1!.command_id,
+          runner_pid: 100,
+        }),
+      );
+
+      gateway.close();
+      gateway.openConnections();
+
+      const opPeer2 = new RecordingPeer();
+      const opConn2 = await acceptReadyConnection(gateway, opPeer2, {
+        ...hello(),
+        active_operations: [],
+      });
+      const opWelcome2 = opPeer2.sent.find(
+        (frame) => frame.type === "runner.welcome",
+      );
+      const start2 = opPeer2.sent.find(
+        (frame): frame is OperationStart => frame.type === "operation.start",
+      );
+      expect(opWelcome2?.connection_epoch).toBe(previousEpoch + 1);
+      expect(start2).toMatchObject({
+        operation_id: start1!.operation_id,
+        command_id: start1!.command_id,
+        connection_epoch: start1!.connection_epoch,
+      });
+      expect(opWelcome2!.connection_epoch).not.toBe(start2!.connection_epoch);
+      opConn2.disconnect();
+    } finally {
+      gateway.close();
+    }
   });
 });
