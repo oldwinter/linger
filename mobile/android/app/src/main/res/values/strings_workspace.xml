@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- More screen entry -->
+    <string name="workspace_more_section">Desktop Tools</string>
+    <string name="workspace_more_entry_title">Workspaces</string>
+    <string name="workspace_more_entry_subtitle">Browse desktop files and Git diffs</string>
+
+    <!-- Workspace explorer header & tabs -->
+    <string name="workspace_title">Workspaces</string>
+    <string name="workspace_back_a11y">Back</string>
+    <string name="workspace_refresh_a11y">Refresh workspaces</string>
+    <string name="workspace_count_subtitle">%1$d workspaces</string>
+    <string name="workspace_demo_badge">Demo</string>
+    <string name="workspace_tab_files">Files</string>
+    <string name="workspace_tab_git">Git</string>
+    <string name="workspace_loading">Loading workspaces...</string>
+
+    <!-- Empty & access states -->
+    <string name="workspace_empty_connect_title">Pair a Desktop First</string>
+    <string name="workspace_empty_connect_body">Connect to your LingerX Desktop Companion host to browse workspace files and Git diffs read-only.</string>
+    <string name="workspace_empty_connect_cta">Open Connect</string>
+    <string name="workspace_unavailable_companion_title">Companion Mode Required</string>
+    <string name="workspace_unavailable_companion_body">Workspace browsing and Git diffs are available when paired directly to a LingerX Desktop Companion host.</string>
+    <string name="workspace_unavailable_title">Workspaces Unavailable</string>
+    <string name="workspace_unavailable_body">This host does not expose the Companion Workspace endpoint yet. Update LingerX Desktop or refresh to retry.</string>
+    <string name="workspace_empty_none_title">No Workspaces Exposed</string>
+    <string name="workspace_empty_none_body">Open a local terminal session on your desktop or pass --workspace to expose repositories read-only.</string>
+
+    <!-- Files browser -->
+    <string name="workspace_files_search_placeholder">Filter files by name...</string>
+    <string name="workspace_files_up_dir">Up one folder</string>
+    <string name="workspace_files_folder_kind">Folder</string>
+    <string name="workspace_files_restricted_badge">Protected</string>
+    <string name="workspace_files_restricted_notice">%1$s is blocked by Companion Gateway secret protection.</string>
+    <string name="workspace_files_truncated_banner">Showing the first %1$d entries (safety limit active).</string>
+    <string name="workspace_files_empty_title">No Files Found</string>
+    <string name="workspace_files_empty_body">This folder is empty, or no files match your filter.</string>
+    <string name="workspace_files_loading">Loading files...</string>
+
+    <!-- File reader -->
+    <string name="workspace_file_loading">Loading file...</string>
+    <string name="workspace_file_readonly_badge">Read-only</string>
+    <string name="workspace_file_lines_count">%1$d lines</string>
+    <string name="workspace_file_copy_content">Copy file</string>
+    <string name="workspace_file_copy_path">Copy path</string>
+    <string name="workspace_file_copied_content_toast">File content copied</string>
+    <string name="workspace_file_copied_path_toast">File path copied</string>
+    <string name="workspace_file_md_preview">Preview</string>
+    <string name="workspace_file_md_source">Source</string>
+    <string name="workspace_file_wrap_on">Wrap on</string>
+    <string name="workspace_file_wrap_off">Wrap off</string>
+    <string name="workspace_file_truncated_banner">File content was truncated at the 256 KB safety limit.</string>
+    <string name="workspace_file_binary_title">Binary File</string>
+    <string name="workspace_file_binary_body">Inline text preview is not available for binary files in the read-only viewer.</string>
+    <string name="workspace_file_filter_placeholder">Filter lines in file...</string>
+    <string name="workspace_file_filter_matches">%1$d matching lines</string>
+    <string name="workspace_file_filter_no_matches">No lines match your filter.</string>
+    <string name="workspace_file_empty_body">This file is empty.</string>
+    <string name="workspace_file_sensitive_error">This file is blocked by Companion Gateway secret protection.</string>
+
+    <!-- Git overview & changes -->
+    <string name="workspace_git_loading">Loading Git status...</string>
+    <string name="workspace_git_not_repo_title">Not a Git Repository</string>
+    <string name="workspace_git_not_repo_body">This directory has no Git metadata. Switch to Files to browse its read-only contents.</string>
+    <string name="workspace_git_browse_files_cta">Browse Files</string>
+    <string name="workspace_git_detached">Detached HEAD</string>
+    <string name="workspace_git_clean">Clean</string>
+    <string name="workspace_git_dirty_count">%1$d changed</string>
+    <string name="workspace_git_ahead">Ahead %1$d</string>
+    <string name="workspace_git_behind">Behind %1$d</string>
+    <string name="workspace_git_subtab_changes">Changes</string>
+    <string name="workspace_git_subtab_commits">Commits</string>
+    <string name="workspace_git_mode_unstaged">Unstaged</string>
+    <string name="workspace_git_mode_staged">Staged</string>
+    <string name="workspace_git_mode_unstaged_count">Unstaged (%1$d)</string>
+    <string name="workspace_git_mode_staged_count">Staged (%1$d)</string>
+    <string name="workspace_git_view_full_diff">View Full Unified Diff</string>
+    <string name="workspace_git_clean_title">Working Tree Clean</string>
+    <string name="workspace_git_clean_body">No uncommitted changes detected in this workspace.</string>
+    <string name="workspace_git_no_unstaged_title">No Unstaged Changes</string>
+    <string name="workspace_git_no_unstaged_body">All current changes are staged. Switch to Staged to inspect them.</string>
+    <string name="workspace_git_no_staged_title">No Staged Changes</string>
+    <string name="workspace_git_no_staged_body">No files are staged yet. Switch to Unstaged to inspect working tree changes.</string>
+    <string name="workspace_git_switch_staged_cta">Show Staged</string>
+    <string name="workspace_git_switch_unstaged_cta">Show Unstaged</string>
+    <string name="workspace_git_changed_files_header">Changed Files (%1$d)</string>
+    <string name="workspace_git_renamed_from">Renamed from %1$s</string>
+    <string name="workspace_git_open_diff_a11y">Inspect diff for %1$s</string>
+
+    <!-- Unified diff viewer -->
+    <string name="workspace_diff_full_title">Unified Diff</string>
+    <string name="workspace_diff_plate_label">Unified Diff</string>
+    <string name="workspace_diff_loading">Loading diff...</string>
+    <string name="workspace_diff_truncated_banner">Diff output was truncated at the 256 KB safety limit.</string>
+    <string name="workspace_diff_empty">No diff hunks for this selection.</string>
+    <string name="workspace_diff_copy">Copy diff</string>
+    <string name="workspace_diff_copied_toast">Diff copied</string>
+
+    <!-- Commits -->
+    <string name="workspace_commits_header">Recent Commits (%1$d)</string>
+    <string name="workspace_commits_empty_title">No Commits Found</string>
+    <string name="workspace_commits_empty_body">This workspace has no recorded Git commit history yet.</string>
+    <string name="workspace_rel_just_now">Just now</string>
+    <string name="workspace_rel_minutes">%1$dm ago</string>
+    <string name="workspace_rel_hours">%1$dh ago</string>
+    <string name="workspace_rel_days">%1$dd ago</string>
+
+    <!-- Errors & notices -->
+    <string name="workspace_err_generic">Request failed. Tap refresh to retry.</string>
+    <string name="workspace_dismiss_a11y">Dismiss notice</string>
+</resources>

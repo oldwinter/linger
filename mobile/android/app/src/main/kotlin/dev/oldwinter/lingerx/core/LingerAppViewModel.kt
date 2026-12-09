@@ -69,6 +69,10 @@ sealed interface AppRoute {
         val initialTitle: String = "",
         val returnRoute: AppRoute? = null,
     ) : AppRoute
+    data class Workspace(
+        val initialCwd: String? = null,
+        val returnRoute: AppRoute? = null,
+    ) : AppRoute
 }
 
 data class MinimizedVoiceCall(
@@ -773,8 +777,26 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun openWorkspace(initialCwd: String? = null) {
+        val current = _uiState.value.route
+        val backRoute = if (current is AppRoute.Workspace) current.returnRoute else current
+        _uiState.update {
+            it.copy(
+                route = AppRoute.Workspace(
+                    initialCwd = initialCwd?.trim()?.takeIf { cwd -> cwd.isNotEmpty() },
+                    returnRoute = backRoute,
+                ),
+            )
+        }
+    }
+
     fun navigateBack(): Boolean {
         return when (val route = _uiState.value.route) {
+            is AppRoute.Workspace -> {
+                val dest = route.returnRoute ?: AppRoute.Main(RootTab.MORE)
+                _uiState.update { it.copy(route = dest) }
+                true
+            }
             is AppRoute.DocumentReader -> {
                 val dest = route.returnRoute ?: AppRoute.Main(RootTab.LIBRARY)
                 _uiState.update { it.copy(route = dest) }

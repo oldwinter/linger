@@ -101,6 +101,7 @@ fun MoreScreen(
     onToggleHaptics: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onOpenConnect: () -> Unit,
+    onOpenWorkspace: () -> Unit = {},
     onDisconnect: () -> Unit,
     onShowToast: (String) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -227,6 +228,52 @@ fun MoreScreen(
                         controller.exportDiagnostics { text -> shareText(context, text, shareTitle) }
                     },
                     modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        // Desktop Tools
+        SectionEyebrow(stringResource(R.string.workspace_more_section))
+        SettingsCard(verticalPadding = 4.dp) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 54.dp)
+                    .clickable(role = Role.Button) {
+                        haptics?.tick()
+                        onOpenWorkspace()
+                    }
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TownIcon(
+                    resId = R.drawable.ic_town_folder,
+                    contentDescription = null,
+                    size = 18.dp,
+                    tint = colors.ink,
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = stringResource(R.string.workspace_more_entry_title),
+                        style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = stringResource(R.string.workspace_more_entry_subtitle),
+                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                        color = colors.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                TownIcon(
+                    resId = R.drawable.ic_town_chevron_right,
+                    contentDescription = null,
+                    size = 15.dp,
+                    tint = colors.inkSubtle,
                 )
             }
         }

@@ -83,6 +83,7 @@ import dev.oldwinter.lingerx.ui.screens.RunWatchScreen
 import dev.oldwinter.lingerx.ui.screens.SearchScreen
 import dev.oldwinter.lingerx.ui.screens.VoiceScreen
 import dev.oldwinter.lingerx.ui.screens.WorkScreen
+import dev.oldwinter.lingerx.ui.screens.WorkspaceScreen
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import java.util.Locale
 
@@ -100,6 +101,7 @@ private sealed interface TopLevelDestination {
     data class RunWatch(val roomId: String, val runId: String) : TopLevelDestination
     data class Search(val initialQuery: String) : TopLevelDestination
     data class DocumentReader(val docId: String, val initialTitle: String) : TopLevelDestination
+    data class Workspace(val initialCwd: String? = null) : TopLevelDestination
 }
 
 private data class ActiveToastPayload(
@@ -186,7 +188,7 @@ class MainActivity : FragmentActivity() {
                         targetValue = when (state.route) {
                             is AppRoute.Main -> 70.dp
                             is AppRoute.RoomChat -> 106.dp
-                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader -> 20.dp
+                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace -> 20.dp
                         },
                         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
                         label = "toast_bottom_padding",
@@ -215,7 +217,7 @@ class MainActivity : FragmentActivity() {
                                         } else {
                                             colors.canvasFlush
                                         }
-                                        is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader -> colors.canvasFlush
+                                        is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace -> colors.canvasFlush
                                     }
                                     Box(
                                         modifier = Modifier
@@ -444,6 +446,7 @@ private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) 
     is AppRoute.RunWatch -> TopLevelDestination.RunWatch(roomId = roomId, runId = runId)
     is AppRoute.Search -> TopLevelDestination.Search(initialQuery = initialQuery)
     is AppRoute.DocumentReader -> TopLevelDestination.DocumentReader(docId = docId, initialTitle = initialTitle)
+    is AppRoute.Workspace -> TopLevelDestination.Workspace(initialCwd = initialCwd)
 }
 
 private fun TopLevelDestination.layerZIndex(): Float = when (this) {
@@ -453,6 +456,7 @@ private fun TopLevelDestination.layerZIndex(): Float = when (this) {
     is TopLevelDestination.RunWatch -> 1.5f
     is TopLevelDestination.Search -> 1f
     is TopLevelDestination.DocumentReader -> 1.6f
+    is TopLevelDestination.Workspace -> 1.5f
     is TopLevelDestination.Voice -> 2f
     is TopLevelDestination.Connect -> 2f
 }
@@ -504,16 +508,19 @@ private fun LingerRootRouter(
                     )
                 }
 
-                // Horizontal push / pop for Run Watch, Room Inspector, and Document Reader
+                // Horizontal push / pop for Run Watch, Room Inspector, Document Reader, and Workspace
                 to is TopLevelDestination.RunWatch ||
                     from is TopLevelDestination.RunWatch ||
                     to is TopLevelDestination.RoomInspector ||
                     from is TopLevelDestination.RoomInspector ||
                     to is TopLevelDestination.DocumentReader ||
-                    from is TopLevelDestination.DocumentReader -> {
+                    from is TopLevelDestination.DocumentReader ||
+                    to is TopLevelDestination.Workspace ||
+                    from is TopLevelDestination.Workspace -> {
                     val forward = to is TopLevelDestination.RunWatch ||
                         to is TopLevelDestination.RoomInspector ||
-                        to is TopLevelDestination.DocumentReader
+                        to is TopLevelDestination.DocumentReader ||
+                        to is TopLevelDestination.Workspace
                     ContentTransform(
                         targetContentEnter = slideInHorizontally(
                             animationSpec = tween(durationMillis = 230, easing = FastOutSlowInEasing),
@@ -590,6 +597,7 @@ private fun LingerRootRouter(
                 is TopLevelDestination.RunWatch -> "run:${dest.runId}"
                 is TopLevelDestination.Search -> "search"
                 is TopLevelDestination.DocumentReader -> "doc:${dest.docId}"
+                is TopLevelDestination.Workspace -> "workspace"
             }
         },
         label = "root_route_transition",
@@ -743,6 +751,17 @@ private fun LingerRootRouter(
                 )
             }
 
+            is TopLevelDestination.Workspace -> {
+                WorkspaceScreen(
+                    initialCwd = dest.initialCwd,
+                    hostKey = "${state.core.activeHost?.id.orEmpty()}:${state.core.demoMode}:${state.core.phase}",
+                    nativeCoreActive = state.nativeCoreActive,
+                    onBack = { viewModel.navigateBack() },
+                    onOpenConnect = { viewModel.openConnect() },
+                    onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
+                )
+            }
+
             is TopLevelDestination.Voice -> {
                 val room = state.roomsScope.rooms.firstOrNull { it.id == dest.roomId }
                 val agentDisplay = room?.directPeer?.takeIf { it.id == dest.agentId || dest.agentId.isBlank() }?.displayName
@@ -870,6 +889,7 @@ private fun LingerRootRouter(
                                     onToggleHaptics = { viewModel.setHapticsEnabled(it) },
                                     onRefresh = { viewModel.refreshAll() },
                                     onOpenConnect = { viewModel.openConnect() },
+                                    onOpenWorkspace = { viewModel.openWorkspace() },
                                     onDisconnect = { viewModel.disconnectHost() },
                                     onShowToast = { viewModel.showToast(it) },
                                 )
