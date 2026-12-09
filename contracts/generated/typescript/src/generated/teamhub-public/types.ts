@@ -1679,6 +1679,25 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/side-chats": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List parallel Side Chats across all Direct Rooms of the calling Human in a Tenant. */
+    get: operations["listTenantSideChats"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/messages/search": {
     parameters: {
       query?: never;
@@ -10898,6 +10917,29 @@ export interface components {
       forked_from_message_id?: components["schemas"]["Id"];
     };
     /**
+     * @description Current Meta Agent execution state for this Side Chat.
+     * @enum {string}
+     */
+    SideChatRunState: "running" | "idle";
+    /** @description Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat owns an independent Meta Execution Context so it runs concurrently with the main Direct Room. */
+    SideChatSummary: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      side_chat_of_room_id: components["schemas"]["Id"];
+      title: string;
+      run_state: components["schemas"]["SideChatRunState"];
+      /** Format: int64 */
+      unread_message_count: number;
+      forked_from_message_id?: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      archived_at?: components["schemas"]["Timestamp"];
+      latest_message?: components["schemas"]["LatestMessageSummary"];
+    };
+    SideChatList: {
+      items: components["schemas"]["SideChatSummary"][];
+    };
+    /**
      * @description Product-level Message rendering and behavior category. conversation is Human-visible and Agent-inbox material. agent_runtime is Agent Inbox material and must not appear in the Human timeline, unread, latest_message, or room summary. room_notice is a Human-only timeline line about an Agent creation, a new member, or an Agent identity change; it never reaches an Agent and is not counted as unread or shown as latest_message.
      * @enum {string}
      */
@@ -14187,29 +14229,6 @@ export interface components {
     };
     CreateRoomHistoryShare: {
       web_version?: string;
-    };
-    /**
-     * @description Current Meta Agent execution state for this Side Chat.
-     * @enum {string}
-     */
-    SideChatRunState: "running" | "idle";
-    /** @description Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat owns an independent Meta Execution Context so it runs concurrently with the main Direct Room. */
-    SideChatSummary: {
-      id: components["schemas"]["Id"];
-      tenant_id: components["schemas"]["Id"];
-      side_chat_of_room_id: components["schemas"]["Id"];
-      title: string;
-      run_state: components["schemas"]["SideChatRunState"];
-      /** Format: int64 */
-      unread_message_count: number;
-      forked_from_message_id?: components["schemas"]["Id"];
-      created_at: components["schemas"]["Timestamp"];
-      updated_at: components["schemas"]["Timestamp"];
-      archived_at?: components["schemas"]["Timestamp"];
-      latest_message?: components["schemas"]["LatestMessageSummary"];
-    };
-    SideChatList: {
-      items: components["schemas"]["SideChatSummary"][];
     };
     SideChatCreateRequest: {
       /** @description Optional custom title. When omitted, a title is derived or auto-filled from the first prompt. */
@@ -20473,6 +20492,33 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  listTenantSideChats: {
+    parameters: {
+      query?: {
+        include_archived?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Side Chats belonging to the calling Human in this Tenant. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SideChatList"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   searchTenantMessages: {

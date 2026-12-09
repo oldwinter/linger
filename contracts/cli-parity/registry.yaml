@@ -3236,6 +3236,13 @@ operations:
       - create
     server_action: create_room
   - method: GET
+    path: /v0/tenants/{tenantId}/side-chats
+    operation_id: listTenantSideChats
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room sidebar navigation listing parallel side chats across Direct Rooms.
+  - method: GET
     path: /v0/tenants/{tenantId}/sidebar-organization
     operation_id: getRoomSidebarOrganization
     domain: room

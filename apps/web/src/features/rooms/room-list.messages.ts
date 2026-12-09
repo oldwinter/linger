@@ -229,4 +229,10 @@ export const roomListMessages = defineMessages("roomList", {
     one: "{count} active",
     other: "{count} active",
   },
+  newSideChat: "New Side Chat",
+  newSideChatFor: "New Side Chat with {name}",
+  sideChatArchiveAction: "Archive {title}",
+  sideChatsCollapse: "Collapse Side Chats for {name}",
+  sideChatsExpand: "Expand Side Chats for {name} ({count})",
+  sideChatsListAria: "Side Chats for {name}",
 });

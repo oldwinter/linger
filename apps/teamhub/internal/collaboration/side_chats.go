@@ -129,6 +129,29 @@ func sideChatSummaryFromListRow(row store.ListSideChatsForDirectRoomRow) httpapi
 	})
 }
 
+func sideChatSummaryFromTenantListRow(row store.ListSideChatsForTenantAccountRow) httpapi.SideChatSummary {
+	return sideChatSummaryModel(sideChatSummaryRow{
+		ID:                       row.ID,
+		TenantID:                 row.TenantID,
+		SideChatOfRoomID:         row.SideChatOfRoomID,
+		Title:                    row.Title,
+		ForkedFromMessageID:      row.ForkedFromMessageID,
+		CreatedAt:                row.CreatedAt,
+		UpdatedAt:                row.UpdatedAt,
+		ArchivedAt:               row.ArchivedAt,
+		IsRunning:                row.IsRunning,
+		UnreadMessageCount:       row.UnreadMessageCount,
+		LatestMessagePresent:     row.LatestMessagePresent,
+		LatestMessageID:          row.LatestMessageID,
+		LatestMessageRoomSeq:     row.LatestMessageRoomSeq,
+		LatestMessageRawMessage:  row.LatestMessageRawMessage,
+		LatestMessageCreatedAt:   row.LatestMessageCreatedAt,
+		LatestMessageAuthorID:    row.LatestMessageAuthorID,
+		LatestMessageAuthorKind:  row.LatestMessageAuthorKind,
+		LatestMessageAuthorTitle: row.LatestMessageAuthorDisplayName,
+	})
+}
+
 func sideChatSummaryFromGetRow(row store.GetSideChatSummaryForAccountRow) httpapi.SideChatSummary {
 	return sideChatSummaryModel(sideChatSummaryRow{
 		ID:                       row.ID,
@@ -287,6 +310,24 @@ func (s *Service) ListSideChats(ctx context.Context, accountID, roomID string, i
 	items := make([]httpapi.SideChatSummary, 0, len(rows))
 	for _, row := range rows {
 		items = append(items, sideChatSummaryFromListRow(row))
+	}
+	return httpapi.SideChatList{Items: items}, nil
+}
+
+// ListTenantSideChats lists the calling Human's Side Chats across all Direct
+// Rooms in a Tenant.
+func (s *Service) ListTenantSideChats(ctx context.Context, accountID, tenantID string, includeArchived bool) (httpapi.SideChatList, error) {
+	rows, err := s.queries.ListSideChatsForTenantAccount(ctx, store.ListSideChatsForTenantAccountParams{
+		TenantID:        tenantID,
+		AccountID:       accountID,
+		IncludeArchived: includeArchived,
+	})
+	if err != nil {
+		return httpapi.SideChatList{}, internal("list tenant Side Chats", err)
+	}
+	items := make([]httpapi.SideChatSummary, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, sideChatSummaryFromTenantListRow(row))
 	}
 	return httpapi.SideChatList{Items: items}, nil
 }

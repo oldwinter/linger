@@ -841,9 +841,11 @@ export function AgentRowMenu({
   agentId,
   anchorPoint,
   anotherMeRoomId,
+  creatingSideChat = false,
   markReadThrough,
   name,
   onArchive,
+  onCreateSideChat,
   onOpenChange,
   onStartRename,
   onTogglePin,
@@ -857,9 +859,11 @@ export function AgentRowMenu({
   agentId: string | undefined;
   anchorPoint?: ContextMenuPoint | null;
   anotherMeRoomId?: string;
+  creatingSideChat?: boolean;
   markReadThrough?: number;
   name: string;
   onArchive?: () => void;
+  onCreateSideChat?: () => void;
   onOpenChange?: (open: boolean) => void;
   onStartRename?: (registration: TeamHubTenantAgent) => void;
   onTogglePin: () => void;
@@ -900,6 +904,16 @@ export function AgentRowMenu({
         buttonClassName={roomNavActionClass}
         itemClassName={frostedMenuItemClass}
         items={[
+          ...(onCreateSideChat
+            ? [
+                {
+                  disabled: creatingSideChat,
+                  icon: <Icon icon={Add01Icon} size={14} />,
+                  label: t(roomListMessages.newSideChat),
+                  onSelect: onCreateSideChat,
+                },
+              ]
+            : []),
           {
             icon: pinned ? (
               <Icon icon={PinOffIcon} size={14} />
@@ -908,6 +922,7 @@ export function AgentRowMenu({
             ),
             label: t(pinned ? roomListMessages.unpin : roomListMessages.pin),
             onSelect: onTogglePin,
+            separatorBefore: Boolean(onCreateSideChat),
           },
           {
             disabled: !canRename,

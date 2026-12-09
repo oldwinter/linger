@@ -21702,6 +21702,11 @@ type ListRoomsParams struct {
 	Limit  *Limit  `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// ListTenantSideChatsParams defines parameters for ListTenantSideChats.
+type ListTenantSideChatsParams struct {
+	IncludeArchived *bool `form:"include_archived,omitempty" json:"include_archived,omitempty"`
+}
+
 // ListSkillManifestsParams defines parameters for ListSkillManifests.
 type ListSkillManifestsParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
