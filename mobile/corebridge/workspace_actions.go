@@ -299,8 +299,6 @@ type demoWorkspaceFixture struct {
 	gitByWS    map[string]demoWorkspaceGitFixture
 }
 
-func intPtr(v int) *int { return &v }
-
 func newDemoWorkspaceFixture(now time.Time) *demoWorkspaceFixture {
 	ts := now.Truncate(time.Minute).Format(time.RFC3339)
 

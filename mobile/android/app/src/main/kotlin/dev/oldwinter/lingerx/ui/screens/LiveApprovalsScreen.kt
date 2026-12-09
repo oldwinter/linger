@@ -26,6 +26,8 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,9 +53,12 @@ import dev.oldwinter.lingerx.core.LiveOpsController
 import dev.oldwinter.lingerx.core.LiveRunsOrdering
 import dev.oldwinter.lingerx.core.LiveScopeDto
 import dev.oldwinter.lingerx.core.NeedsYouItemKind
+import dev.oldwinter.lingerx.core.OpsController
 import dev.oldwinter.lingerx.core.RoomRunStatusDto
 import dev.oldwinter.lingerx.core.TenantRunningTaskDto
+import dev.oldwinter.lingerx.core.opsCoreGateway
 import dev.oldwinter.lingerx.core.runCoreGateway
+import kotlinx.coroutines.flow.SharedFlow
 import dev.oldwinter.lingerx.ui.components.DecisionCardView
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
@@ -90,12 +95,28 @@ fun LiveApprovalsScreen(
     currentActorId: String = "",
     onOpenTerminals: () -> Unit = {},
     onOpenTerminalDetail: (address: String, computerId: String) -> Unit = { _, _ -> },
+    onOpenDirectAgent: (agentId: String, agentName: String) -> Unit = { _, _ -> },
+    dirtyScopes: SharedFlow<List<String>>? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     var activeFilter by rememberSaveable { mutableStateOf("all") }
     val coroutineScope = rememberCoroutineScope()
     val ops = remember(nativeCoreActive) { LiveOpsController(coroutineScope, runCoreGateway(nativeCoreActive)) }
+    val opsController = remember(nativeCoreActive) {
+        OpsController(coroutineScope, opsCoreGateway(nativeCoreActive), onToast = onShowToast)
+    }
+    val opsUi by opsController.state.collectAsState()
+    LaunchedEffect(activeFilter, opsController) {
+        if (activeFilter == "agents" && !opsUi.agentsLoaded) {
+            opsController.refreshAgents()
+        } else if (activeFilter == "compute" && !opsUi.computeLoaded) {
+            opsController.refreshCompute()
+        }
+    }
+    LaunchedEffect(opsController, dirtyScopes, activeFilter) {
+        dirtyScopes?.collect { dirty -> opsController.onDirty(dirty, activeFilter) }
+    }
     var snoozeTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var stopRunTarget by remember { mutableStateOf<RoomRunStatusDto?>(null) }
     var stopTaskTarget by remember { mutableStateOf<TenantRunningTaskDto?>(null) }
@@ -143,6 +164,16 @@ fun LiveApprovalsScreen(
             key = "runs",
             label = stringResource(R.string.runwatch_live_tab_runs),
             count = LiveRunsOrdering.runningCount(scope),
+        ),
+        TownTabItem(
+            key = "agents",
+            label = stringResource(R.string.ops_tab_agents),
+            count = opsUi.agents.size.takeIf { it > 0 },
+        ),
+        TownTabItem(
+            key = "compute",
+            label = stringResource(R.string.ops_tab_compute),
+            count = opsUi.computers.size.takeIf { it > 0 },
         ),
     )
 
@@ -197,14 +228,23 @@ fun LiveApprovalsScreen(
             onSelect = { activeFilter = it },
         )
 
+        val effectiveRefreshing = isRefreshing ||
+            (activeFilter == "agents" && opsUi.agentsLoading) ||
+            (activeFilter == "compute" && opsUi.computeLoading)
         PullToRefreshBox(
-            isRefreshing = isRefreshing,
-            onRefresh = onRefresh,
+            isRefreshing = effectiveRefreshing,
+            onRefresh = {
+                when (activeFilter) {
+                    "agents" -> opsController.refreshAgents()
+                    "compute" -> opsController.refreshCompute()
+                }
+                onRefresh()
+            },
             state = pullState,
             indicator = {
                 PullToRefreshDefaults.Indicator(
                     state = pullState,
-                    isRefreshing = isRefreshing,
+                    isRefreshing = effectiveRefreshing,
                     modifier = Modifier.align(Alignment.TopCenter),
                     containerColor = colors.surface,
                     color = colors.ink,
@@ -224,6 +264,17 @@ fun LiveApprovalsScreen(
                     onOpenRoom = onOpenRoom,
                     onStopRun = { stopRunTarget = it },
                     onStopTask = { stopTaskTarget = it },
+                )
+            } else if (activeFilter == "agents") {
+                LiveAgentsSection(
+                    ui = opsUi,
+                    controller = opsController,
+                    onOpenDirectAgent = onOpenDirectAgent,
+                )
+            } else if (activeFilter == "compute") {
+                LiveComputeSection(
+                    ui = opsUi,
+                    controller = opsController,
                 )
             } else if (isEmpty) {
                 LazyColumn(

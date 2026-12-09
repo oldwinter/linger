@@ -878,6 +878,10 @@ private fun LingerRootRouter(
                                 nativeCoreActive = state.nativeCoreActive,
                                 onRefresh = { viewModel.refreshAll() },
                                 onShowToast = { viewModel.showToast(it) },
+                                onOpenDirectAgent = { agentId, agentName ->
+                                    viewModel.openDirectRoomWithAgent(agentId, agentName)
+                                },
+                                dirtyScopes = viewModel.dirtyScopes,
                             )
 
                             RootTab.WORK -> {
