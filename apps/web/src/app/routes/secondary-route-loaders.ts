@@ -30,7 +30,10 @@ export type SecondaryRouteKey =
   | "agent-can-do"
   | "connected-apps"
   | "briefing"
-  | "studio";
+  | "studio"
+  | "moments"
+  | "ideas"
+  | "goals";
 
 export async function loadSecondaryRoute(
   key: SecondaryRouteKey,
@@ -150,6 +153,21 @@ export async function loadSecondaryRoute(
       return {
         Component: (await import("@/features/live-studio/live-studio-page"))
           .LiveStudioPage,
+      };
+    case "moments":
+      return {
+        Component: (await import("@/features/personal-pulse/moments-page"))
+          .MomentsPage,
+      };
+    case "ideas":
+      return {
+        Component: (await import("@/features/personal-pulse/ideas-page"))
+          .IdeasPage,
+      };
+    case "goals":
+      return {
+        Component: (await import("@/features/personal-pulse/goals-page"))
+          .GoalsPage,
       };
   }
 }

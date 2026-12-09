@@ -3,10 +3,13 @@ import {
   BookOpen01Icon,
   Building02Icon,
   CheckListIcon,
+  Flag01Icon,
   HeadphonesIcon,
+  Idea01Icon,
   LibrariesIcon,
   Message01Icon,
   Plug01Icon,
+  Sun03Icon,
 } from "@hugeicons/core-free-icons";
 
 import type { IconSvgElement } from "@/components/ui/icon";
@@ -30,6 +33,18 @@ export const PRIMARY_NAV_PRESENTATION: Readonly<
   library: {
     icon: LibrariesIcon,
     label: navigationMessages.library,
+  },
+  moments: {
+    icon: Sun03Icon,
+    label: navigationMessages.moments,
+  },
+  ideas: {
+    icon: Idea01Icon,
+    label: navigationMessages.ideas,
+  },
+  goals: {
+    icon: Flag01Icon,
+    label: navigationMessages.goals,
   },
   wiki: {
     icon: BookOpen01Icon,

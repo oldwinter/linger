@@ -471,6 +471,21 @@ export function createAppRoutes(
           path: "studio",
         },
         {
+          ErrorBoundary: PanelRouteErrorSurface,
+          lazy: lazySecondaryRoute("moments"),
+          path: "moments",
+        },
+        {
+          ErrorBoundary: PanelRouteErrorSurface,
+          lazy: lazySecondaryRoute("ideas"),
+          path: "ideas",
+        },
+        {
+          ErrorBoundary: PanelRouteErrorSurface,
+          lazy: lazySecondaryRoute("goals"),
+          path: "goals",
+        },
+        {
           path: "apps/webhooks",
           loader: ({ params }) =>
             redirect(`/t/${params.tenantId}/apps?tab=webhooks`),

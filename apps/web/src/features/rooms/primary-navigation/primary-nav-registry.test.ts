@@ -21,6 +21,9 @@ describe("primary navigation registry", () => {
     expect(resolved.primaryItems).toEqual([
       "messages",
       "library",
+      "moments",
+      "ideas",
+      "goals",
       "wiki",
       "dashboard",
     ]);
@@ -82,6 +85,9 @@ describe("primary navigation registry", () => {
       "messages",
       "dashboard",
       "library",
+      "moments",
+      "ideas",
+      "goals",
       "wiki",
     ]);
 
@@ -95,6 +101,9 @@ describe("primary navigation registry", () => {
       "messages",
       "dashboard",
       "library",
+      "moments",
+      "ideas",
+      "goals",
     ]);
     expect(resolvePrimaryNavZones(movedToUtility, null).utilityItems).toEqual([
       "wiki",
@@ -111,6 +120,9 @@ describe("primary navigation registry", () => {
     expect(resolvePrimaryNavZones(movedUp, null).primaryItems).toEqual([
       "messages",
       "library",
+      "moments",
+      "ideas",
+      "goals",
       "dashboard",
       "wiki",
     ]);
