@@ -117,6 +117,7 @@
         "LINGER_COMPUTER_DATA_DIR",
         "LINGER_COMPUTER_LAUNCHER",
         "LINGER_COMPUTER_SERVICE_COMMAND",
+        "LINGER_COMPUTER_STATE_DIR",
         "LINGER_COMPUTER_TOOLS_DIR",
         "LINGER_DAEMON_LAUNCH_NONCE",
         "LINGER_GO_LOCAL_DAEMON_PATH",
@@ -305,11 +306,13 @@
     },
     "local-inference": {
       "owner": "code-default",
-      "description": "Optional loopback-only local oMLX OpenAI-compatible inference endpoint overrides read by node-services (Local AI Lab), voice-runtime (Voice Companion), and desktop (Screen Recall and Ambient Sentinel). Code defaults target http://127.0.0.1:8000/v1/chat/completions.",
+      "description": "Optional loopback-only local oMLX OpenAI-compatible inference endpoint and omlx-runtime.json descriptor overrides read by node-services (Local AI Lab and Voice Companion), voice-runtime (Voice Companion), teamhub (agent package preview chat), local-daemon (Privacy Airlock classifier), and desktop (Screen Recall and Ambient Sentinel). Code defaults target http://127.0.0.1:8000/v1/chat/completions.",
       "names": [
         "LINGER_LOCAL_INFERENCE_URL",
+        "LINGER_OMLX_DESCRIPTOR_FILE",
         "LOCAL_AI_LAB_LLM_URL",
-        "OMLX_BASE_URL"
+        "OMLX_BASE_URL",
+        "OMLX_RUNTIME_DESCRIPTOR_FILE"
       ]
     }
   }

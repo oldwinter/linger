@@ -2733,6 +2733,31 @@ type WikiDocumentVerdict struct {
 	Reason     string             `json:"reason"`
 }
 
+type WikiGardenSnapshot struct {
+	ID             string             `json:"id"`
+	TenantID       string             `json:"tenant_id"`
+	OwnerActorID   string             `json:"owner_actor_id"`
+	TokenHash      []byte             `json:"token_hash"`
+	Title          string             `json:"title"`
+	Description    string             `json:"description"`
+	WikiRevisionID string             `json:"wiki_revision_id"`
+	PageCount      int32              `json:"page_count"`
+	GuideEnabled   bool               `json:"guide_enabled"`
+	RevokedAt      pgtype.Timestamptz `json:"revoked_at"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
+type WikiGardenSnapshotPage struct {
+	SnapshotID        string `json:"snapshot_id"`
+	PageKey           string `json:"page_key"`
+	Slug              string `json:"slug"`
+	Title             string `json:"title"`
+	Collection        string `json:"collection"`
+	SanitizedMarkdown string `json:"sanitized_markdown"`
+	RedactionSummary  []byte `json:"redaction_summary"`
+	Sha256            string `json:"sha256"`
+}
+
 type WikiPageAnnotation struct {
 	ID               string             `json:"id"`
 	TenantID         string             `json:"tenant_id"`
@@ -2747,11 +2772,12 @@ type WikiPageAnnotation struct {
 }
 
 type WikiPageDisplayState struct {
-	TenantID     string             `json:"tenant_id"`
-	OwnerActorID string             `json:"owner_actor_id"`
-	PageKey      string             `json:"page_key"`
-	State        string             `json:"state"`
-	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+	TenantID        string             `json:"tenant_id"`
+	OwnerActorID    string             `json:"owner_actor_id"`
+	PageKey         string             `json:"page_key"`
+	State           string             `json:"state"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	PublishApproved bool               `json:"publish_approved"`
 }
 
 type WikiSessionSource struct {

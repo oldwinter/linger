@@ -796,6 +796,134 @@ func TestLocalAiController24GBHotOMLXClassifierGuard(t *testing.T) {
 	}
 }
 
+func TestLocalAiControllerHotOMLXClassifierBearerAuthAndServedID(t *testing.T) {
+	t.Parallel()
+
+	const servedModel = "mlx-community/Qwen3-4B-4bit"
+	const wireModel = "mlx-community--Qwen3-4B-4bit"
+
+	var currentKey atomic.Value
+	currentKey.Store("omlx-daemon-key-v1")
+	var lastAuth atomic.Value
+	var lastModel atomic.Value
+
+	omlxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		lastAuth.Store(auth)
+		wantAuth := "Bearer " + currentKey.Load().(string)
+		if auth != wantAuth {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"invalid api key"}}`))
+			return
+		}
+		var payload struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		lastModel.Store(payload.Model)
+		if payload.Model != servedModel {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"unknown model"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{
+					"message": map[string]any{
+						"content": `{"entities":[{"text":"Dr. Maya Lin","category":"PERSON","risk":"medium","confidence":0.95}]}`,
+					},
+				},
+			},
+		})
+	}))
+	defer omlxSrv.Close()
+
+	stateDir := t.TempDir()
+	descriptorPath := filepath.Join(stateDir, "local-models", "omlx-runtime.json")
+	if err := os.MkdirAll(filepath.Dir(descriptorPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeDescriptor := func(apiKey string) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{
+			"version":    1,
+			"base_url":   omlxSrv.URL,
+			"api_key":    apiKey,
+			"chat_model": servedModel,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(descriptorPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeDescriptor("omlx-daemon-key-v1")
+
+	ctrl := NewLocalAiController("comp-omlx-auth")
+	ctrl.classifierTimeout = time.Second
+	ctrl.SetOMLXDescriptorPath(descriptorPath)
+	ctrl.SetLocalModelsSnapshotter(func() *wire.LocalModelsSnapshot {
+		return &wire.LocalModelsSnapshot{
+			Available: true,
+			Models: []wire.LocalModel{
+				{
+					ID:       wireModel,
+					Name:     servedModel,
+					PiModel:  "localmodels-lib-qwen3/" + servedModel,
+					Engine:   localmodels.EngineOMLX,
+					State:    "loaded",
+					Endpoint: &wire.LocalModelEndpoint{BaseURL: omlxSrv.URL},
+				},
+			},
+		}
+	})
+	if _, err := ctrl.Execute("update_policy", mustJSON(map[string]any{
+		"local_classifier_enabled": true,
+	})); err != nil {
+		t.Fatalf("enable L2 classifier: %v", err)
+	}
+
+	res1 := ctrl.AirlockConfig().Detector.Detect(t.Context(), "Send brief to Dr. Maya Lin (ops@corp.example)")
+	if !res1.ClassifierUsed || res1.ClassifierDegraded {
+		t.Fatalf("expected authenticated L2 oMLX hit without degradation, got %+v", res1)
+	}
+	if gotAuth, _ := lastAuth.Load().(string); gotAuth != "Bearer omlx-daemon-key-v1" {
+		t.Fatalf("Authorization = %q, want Bearer omlx-daemon-key-v1", gotAuth)
+	}
+	if gotModel, _ := lastModel.Load().(string); gotModel != servedModel {
+		t.Fatalf("model = %q, want servedID %q (not wireID)", gotModel, servedModel)
+	}
+
+	// Rotate API key in omlx-runtime.json -> cached classifier client refreshes cleanly.
+	currentKey.Store("omlx-daemon-key-v2")
+	writeDescriptor("omlx-daemon-key-v2")
+	res2 := ctrl.AirlockConfig().Detector.Detect(t.Context(), "Send brief to Dr. Maya Lin (ops@corp.example)")
+	if !res2.ClassifierUsed || res2.ClassifierDegraded {
+		t.Fatalf("expected rotated-key L2 oMLX hit without degradation, got %+v", res2)
+	}
+	if gotAuth, _ := lastAuth.Load().(string); gotAuth != "Bearer omlx-daemon-key-v2" {
+		t.Fatalf("rotated Authorization = %q, want Bearer omlx-daemon-key-v2", gotAuth)
+	}
+
+	// Auth resolver override takes precedence when configured.
+	currentKey.Store("omlx-resolver-key-v3")
+	ctrl.SetLocalModelAuthResolver(func(_ wire.LocalModel, baseURL string) (string, string, bool) {
+		if baseURL == omlxSrv.URL {
+			return servedModel, "omlx-resolver-key-v3", true
+		}
+		return "", "", false
+	})
+	res3 := ctrl.AirlockConfig().Detector.Detect(t.Context(), "Send brief to Dr. Maya Lin (ops@corp.example)")
+	if !res3.ClassifierUsed || res3.ClassifierDegraded {
+		t.Fatalf("expected auth-resolver L2 oMLX hit without degradation, got %+v", res3)
+	}
+	if gotAuth, _ := lastAuth.Load().(string); gotAuth != "Bearer omlx-resolver-key-v3" {
+		t.Fatalf("resolver Authorization = %q, want Bearer omlx-resolver-key-v3", gotAuth)
+	}
+}
+
 func TestDaemonAirlockPolicyToggleReconcilesModelSourceWithoutDeadlockOrLeak(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

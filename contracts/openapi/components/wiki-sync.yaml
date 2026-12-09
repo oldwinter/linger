@@ -201,6 +201,13 @@ components:
         anonymize_contacts:
           type: boolean
           default: true
+        only_published:
+          type: boolean
+          default: true
+          description: >-
+            When true (default), strictly exports only pages approved via
+            wiki_page_display_states.publish_approved or strict YAML boolean
+            publish: true. Permanently private collections are always blocked.
     WikiGardenExportPage:
       type: object
       additionalProperties: false
@@ -243,6 +250,15 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/WikiGardenRedaction"
+        publish_approved:
+          type: boolean
+          description: Whether the owner explicitly approved this page in wiki_page_display_states.publish_approved.
+        frontmatter_publish:
+          type: boolean
+          description: "Whether this page's YAML frontmatter declares strict boolean publish: true."
+        allowlisted:
+          type: boolean
+          description: Whether this page currently passes the fail-closed Public Garden allowlist.
     WikiGardenExportResponse:
       type: object
       additionalProperties: false
@@ -276,3 +292,388 @@ components:
           maxItems: 200
           items:
             $ref: "./agent-package.yaml#/components/schemas/AgentPackageSecretFinding"
+    WikiGardenPublishBlockedReason:
+      type: string
+      enum: [private_collection]
+    WikiGardenPublishApprovalItem:
+      type: object
+      additionalProperties: false
+      required:
+        - page_key
+        - document_id
+        - slug
+        - title
+        - collection
+        - eligible
+        - publish_approved
+        - frontmatter_publish
+        - allowlisted
+        - updated_at
+      properties:
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 160
+        title:
+          type: string
+          minLength: 1
+          maxLength: 255
+        collection:
+          type: string
+          minLength: 1
+          maxLength: 64
+        eligible:
+          type: boolean
+          description: False for permanently private collections (contacts, clients, sessions, timeline, daily, private) and index files.
+        blocked_reason:
+          $ref: "#/components/schemas/WikiGardenPublishBlockedReason"
+        publish_approved:
+          type: boolean
+        frontmatter_publish:
+          type: boolean
+        allowlisted:
+          type: boolean
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    WikiGardenPublishApprovalsResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/WikiGardenPublishApprovalItem"
+    WikiGardenPublishApprovalUpdate:
+      type: object
+      additionalProperties: false
+      required: [page_key, publish_approved]
+      properties:
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        publish_approved:
+          type: boolean
+    PutWikiGardenPublishApprovalsRequest:
+      type: object
+      additionalProperties: false
+      required: [updates]
+      properties:
+        updates:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/WikiGardenPublishApprovalUpdate"
+    CreateWikiGardenSnapshotRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 1000
+        guide_enabled:
+          type: boolean
+          default: false
+        link_format:
+          $ref: "#/components/schemas/WikiSyncLinkFormat"
+          default: markdown
+        anonymize_contacts:
+          type: boolean
+          default: true
+    WikiGardenSnapshotSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - title
+        - description
+        - wiki_revision_id
+        - page_count
+        - guide_enabled
+        - revoked
+        - created_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 1000
+        wiki_revision_id:
+          type: string
+          maxLength: 128
+        page_count:
+          type: integer
+          minimum: 0
+        guide_enabled:
+          type: boolean
+        revoked:
+          type: boolean
+        revoked_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        token:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: One-time opaque share token returned only when the snapshot is created.
+        share_path:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Relative browser route for the one-time share token returned only on creation.
+    WikiGardenSnapshotListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/WikiGardenSnapshotSummary"
+    ReadSharedWikiGardenRequest:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token:
+          type: string
+          minLength: 1
+          maxLength: 256
+        page_slug:
+          type: string
+          minLength: 1
+          maxLength: 160
+    SharedWikiGardenSnapshotMeta:
+      type: object
+      additionalProperties: false
+      required: [id, title, description, page_count, guide_enabled, created_at]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 1000
+        page_count:
+          type: integer
+          minimum: 0
+        guide_enabled:
+          type: boolean
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    SharedWikiGardenPageSummary:
+      type: object
+      additionalProperties: false
+      required: [slug, title, collection, sha256]
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 160
+        title:
+          type: string
+          minLength: 1
+          maxLength: 255
+        collection:
+          type: string
+          minLength: 1
+          maxLength: 64
+        sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        excerpt:
+          type: string
+          maxLength: 500
+    SharedWikiGardenBacklink:
+      type: object
+      additionalProperties: false
+      required: [slug, title, collection]
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 160
+        title:
+          type: string
+          minLength: 1
+          maxLength: 255
+        collection:
+          type: string
+          minLength: 1
+          maxLength: 64
+    SharedWikiGardenActivePage:
+      type: object
+      additionalProperties: false
+      required: [slug, title, collection, sanitized_markdown, sha256, backlinks]
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 160
+        title:
+          type: string
+          minLength: 1
+          maxLength: 255
+        collection:
+          type: string
+          minLength: 1
+          maxLength: 64
+        sanitized_markdown:
+          type: string
+        sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        backlinks:
+          type: array
+          items:
+            $ref: "#/components/schemas/SharedWikiGardenBacklink"
+    SharedWikiGardenGraphNode:
+      type: object
+      additionalProperties: false
+      required: [slug, title, collection]
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 160
+        title:
+          type: string
+          minLength: 1
+          maxLength: 255
+        collection:
+          type: string
+          minLength: 1
+          maxLength: 64
+    SharedWikiGardenGraphEdge:
+      type: object
+      additionalProperties: false
+      required: [source_slug, target_slug]
+      properties:
+        source_slug:
+          type: string
+          minLength: 1
+          maxLength: 160
+        target_slug:
+          type: string
+          minLength: 1
+          maxLength: 160
+    SharedWikiGardenGraph:
+      type: object
+      additionalProperties: false
+      required: [nodes, edges]
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/SharedWikiGardenGraphNode"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/SharedWikiGardenGraphEdge"
+    ReadSharedWikiGardenResponse:
+      type: object
+      additionalProperties: false
+      required: [snapshot, pages, graph]
+      properties:
+        snapshot:
+          $ref: "#/components/schemas/SharedWikiGardenSnapshotMeta"
+        pages:
+          type: array
+          items:
+            $ref: "#/components/schemas/SharedWikiGardenPageSummary"
+        active_page:
+          $ref: "#/components/schemas/SharedWikiGardenActivePage"
+        graph:
+          $ref: "#/components/schemas/SharedWikiGardenGraph"
+    SharedWikiGardenAskHistoryRole:
+      type: string
+      enum: [user, assistant]
+    SharedWikiGardenAskHistoryMessage:
+      type: object
+      additionalProperties: false
+      required: [role, content]
+      properties:
+        role:
+          $ref: "#/components/schemas/SharedWikiGardenAskHistoryRole"
+        content:
+          type: string
+          minLength: 1
+          maxLength: 1000
+    AskSharedWikiGardenRequest:
+      type: object
+      additionalProperties: false
+      required: [token, question]
+      properties:
+        token:
+          type: string
+          minLength: 1
+          maxLength: 256
+        question:
+          type: string
+          minLength: 1
+          maxLength: 600
+        history:
+          type: array
+          maxItems: 6
+          items:
+            $ref: "#/components/schemas/SharedWikiGardenAskHistoryMessage"
+    SharedWikiGardenCitation:
+      type: object
+      additionalProperties: false
+      required: [page_slug, title, excerpt]
+      properties:
+        page_slug:
+          type: string
+          minLength: 1
+          maxLength: 160
+        title:
+          type: string
+          minLength: 1
+          maxLength: 255
+        excerpt:
+          type: string
+          maxLength: 400
+    SharedWikiGardenGuideMode:
+      type: string
+      enum: [model, extractive_fallback, out_of_scope]
+    SharedWikiGardenSandboxGuarantee:
+      type: string
+      enum: [snapshot_only, zero_tools, zero_personal_data, zero_persistence]
+    AskSharedWikiGardenResponse:
+      type: object
+      additionalProperties: false
+      required: [answer, grounded, mode, citations, sandbox_guarantees]
+      properties:
+        answer:
+          type: string
+        grounded:
+          type: boolean
+        mode:
+          $ref: "#/components/schemas/SharedWikiGardenGuideMode"
+        citations:
+          type: array
+          items:
+            $ref: "#/components/schemas/SharedWikiGardenCitation"
+        sandbox_guarantees:
+          type: array
+          items:
+            $ref: "#/components/schemas/SharedWikiGardenSandboxGuarantee"

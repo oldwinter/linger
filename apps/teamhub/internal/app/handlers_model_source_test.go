@@ -586,3 +586,101 @@ func TestHydrateSubscriptionStatusFromAgentsPreservesNonDefaultModelAndEffort(t 
 		t.Fatalf("byok RuntimeModel = %q, want unchanged", unchanged.RuntimeModel)
 	}
 }
+
+func TestValidModelSourceSwitchEnforcesReasoningEffortCharsetAcrossAllModes(t *testing.T) {
+	claude := httpapi.ModelSourceRuntimeClaude
+	pi := httpapi.ModelSourceRuntimePi
+	localModel := "qwen3-4b:Q4_K_M"
+	byok := &httpapi.ByokInput{
+		BaseUrl: "https://api.example.com", Path: "/v1", Endpoint: "/chat/completions",
+		Protocol: httpapi.ByokProtocolOpenaiChat, ModelId: "gpt-4.1-mini",
+	}
+
+	validEffort := "high"
+	for _, tc := range []struct {
+		name string
+		req  httpapi.ModelSourceSwitchRequest
+	}{
+		{"byok valid effort", httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeByok, Runtime: &pi, Byok: byok, ReasoningEffort: &validEffort}},
+		{"local valid effort", httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeLocal, LocalModelId: &localModel, ReasoningEffort: &validEffort}},
+		{"subscription valid effort", httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeSubscription, Runtime: &claude, ReasoningEffort: &validEffort}},
+	} {
+		if !validModelSourceSwitch(tc.req) {
+			t.Errorf("%s: expected valid=true", tc.name)
+		}
+	}
+
+	for _, bad := range []string{"high\n", "low\r\ninjected", "-leading-dash", "bad!@#$", "more_than_twenty_chars_long"} {
+		badCopy := bad
+		for _, tc := range []struct {
+			name string
+			req  httpapi.ModelSourceSwitchRequest
+		}{
+			{"byok " + bad, httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeByok, Runtime: &pi, Byok: byok, ReasoningEffort: &badCopy}},
+			{"local " + bad, httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeLocal, LocalModelId: &localModel, ReasoningEffort: &badCopy}},
+			{"subscription " + bad, httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeSubscription, Runtime: &claude, ReasoningEffort: &badCopy}},
+		} {
+			if validModelSourceSwitch(tc.req) {
+				t.Errorf("%s: expected valid=false for invalid reasoning_effort %q", tc.name, bad)
+			}
+		}
+	}
+}
+
+func TestResolvePostApplySubscriptionTargetPreservesPreValidatedModel(t *testing.T) {
+	diagnostics := json.RawMessage(`[
+		{
+			"type":"antigravity","status":"ready","protocol":"acp","checked_at":"2026-12-08T00:00:00Z",
+			"models":[
+				{"id":"gemini-4-neon","label":"Gemini 4 Neon","allowed_reasoning_effort":["low","medium","high","xhigh"],"default_reasoning_effort":"medium","is_default":true},
+				{"id":"gemini-flash-plain","label":"Gemini Flash Plain","allowed_reasoning_effort":[]}
+			]
+		}
+	]`)
+	xhigh := "xhigh"
+
+	// When requestedModel is omitted, pre-apply validated "gemini-4-neon" (which supports xhigh),
+	// and host Apply returned fallback "gemini-flash-plain" (no xhigh), preserve "gemini-4-neon".
+	model, effort, err := resolvePostApplySubscriptionTarget(
+		diagnostics, diagnostics, "antigravity", "", "gemini-flash-plain", "gemini-4-neon", &xhigh,
+	)
+	if err != nil {
+		t.Fatalf("resolvePostApplySubscriptionTarget unexpected error: %v", err)
+	}
+	if model != "gemini-4-neon" || effort != "xhigh" {
+		t.Fatalf("got (%q, %q), want (gemini-4-neon, xhigh)", model, effort)
+	}
+
+	// Explicit incompatible model must still be rejected.
+	if _, _, err := resolvePostApplySubscriptionTarget(
+		diagnostics, diagnostics, "antigravity", "gemini-flash-plain", "gemini-flash-plain", "gemini-4-neon", &xhigh,
+	); err == nil {
+		t.Fatal("expected error when caller explicitly requested model without reasoning_effort support")
+	}
+}
+
+func TestSubscriptionRuntimeReadyOnComputer(t *testing.T) {
+	diag := json.RawMessage(`[
+		{"type":"codex","status":"ready"},
+		{"type":"claude","status":"not_installed"}
+	]`)
+	if ready, known := subscriptionRuntimeReadyOnComputer(diag, nil, "codex"); !known || !ready {
+		t.Fatalf("codex = (%v, %v), want (true, true)", ready, known)
+	}
+	if ready, known := subscriptionRuntimeReadyOnComputer(diag, nil, "claude"); !known || ready {
+		t.Fatalf("claude = (%v, %v), want (false, true)", ready, known)
+	}
+	if ready, known := subscriptionRuntimeReadyOnComputer(diag, nil, "gemini"); !known || ready {
+		t.Fatalf("missing gemini = (%v, %v), want (false, true)", ready, known)
+	}
+	inv := json.RawMessage(`["antigravity","pi"]`)
+	if ready, known := subscriptionRuntimeReadyOnComputer(nil, inv, "antigravity"); !known || !ready {
+		t.Fatalf("inventory antigravity = (%v, %v), want (true, true)", ready, known)
+	}
+	if ready, known := subscriptionRuntimeReadyOnComputer(nil, inv, "claude"); !known || ready {
+		t.Fatalf("inventory claude = (%v, %v), want (false, true)", ready, known)
+	}
+	if ready, known := subscriptionRuntimeReadyOnComputer(nil, nil, "claude"); known || ready {
+		t.Fatalf("empty inventory = (%v, %v), want (false, false)", ready, known)
+	}
+}

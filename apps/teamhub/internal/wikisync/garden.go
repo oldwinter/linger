@@ -32,9 +32,12 @@ const (
 // GardenExportOptions controls how a Wiki page is sanitized for public digital
 // garden publishing.
 type GardenExportOptions struct {
-	LinkFormat         GardenLinkFormat
-	IncludeFrontmatter bool
-	AnonymizeContacts  bool
+	LinkFormat          GardenLinkFormat
+	IncludeFrontmatter  bool
+	AnonymizeContacts   bool
+	EnforceAllowedLinks bool
+	AllowedPageSlugs    map[string]string
+	SlugOverride        string
 }
 
 // DefaultGardenExportOptions returns safe defaults for public Knowledge Garden
@@ -142,12 +145,12 @@ var (
 	mdContactLinkPattern       = regexp.MustCompile(`(?i)\[([^\]]*)\]\([ \t]*<?(?:\.\./|\./|/)*(?:contacts|clients)/[^)>\r\n]+>?\)`)
 	obsidianContactLinkPattern = regexp.MustCompile(`(?i)\[\[[ \t]*(?:\.\./|\./|/)*(?:contacts|clients)/([^\]|#\r\n]+)(?:#[^|\]\r\n]+)?(?:\|([^\]\r\n]+))?\]\]`)
 
-	// Private session/chat transcript links (Markdown and Obsidian WikiLink forms).
-	mdSessionLinkPattern       = regexp.MustCompile(`(?i)\[([^\]]*)\]\([ \t]*<?(?:\.\./|\./|/)*sessions/[^)>\r\n]+>?\)`)
-	obsidianSessionLinkPattern = regexp.MustCompile(`(?i)\[\[[ \t]*(?:\.\./|\./|/)*sessions/([^\]|#\r\n]+)(?:#[^|\]\r\n]+)?(?:\|([^\]\r\n]+))?\]\]`)
+	// Private session/chat/timeline/daily/private transcript links (Markdown and Obsidian WikiLink forms).
+	mdSessionLinkPattern       = regexp.MustCompile(`(?i)\[([^\]]*)\]\([ \t]*<?(?:\.\./|\./|/)*(?:sessions|timeline|daily|private)/[^)>\r\n]+>?\)`)
+	obsidianSessionLinkPattern = regexp.MustCompile(`(?i)\[\[[ \t]*(?:\.\./|\./|/)*(?:sessions|timeline|daily|private)/([^\]|#\r\n]+)(?:#[^|\]\r\n]+)?(?:\|([^\]\r\n]+))?\]\]`)
 
-	// Internal non-contact relative Wiki links.
-	mdRelativeWikiLinkPattern = regexp.MustCompile(`\[([^\]]+)\]\(((?:\.\./|\./)?(?:[a-z0-9._-]+/)*[a-z0-9._-]+\.md(?:#[^)\s]+)?)\)`)
+	// Internal non-contact relative Wiki links (supports ASCII, uppercase, CJK, and percent-encoded paths).
+	mdRelativeWikiLinkPattern = regexp.MustCompile(`(?i)(!?)\[([^\]]+)\]\([ \t]*<?((?:\.\./|\./)?[^():\s<>]+\.md(?:#[^)>\s]+)?)>?\)`)
 
 	// Heading detector for private citation sections (H2-H6).
 	markdownHeadingPattern = regexp.MustCompile(`^(#{2,6})\s+(.+?)\s*$`)
@@ -214,15 +217,18 @@ func SanitizeForGarden(input GardenExportInput) GardenExportResult {
 	if fileLabel == "" {
 		fileLabel = "wiki-page.md"
 	}
-	slug := GardenSlug(input.PageKey, input.Title)
-
-	// 1. Hard-block gate on raw input (body and metadata) before any transformation.
-	rawFindings := ScanSecretsForGarden(fileLabel, input.Markdown)
-	if len(rawFindings) == 0 && strings.TrimSpace(input.Title) != "" {
-		rawFindings = ScanSecretsForGarden(fileLabel, input.Title)
+	slug := strings.TrimSpace(input.Options.SlugOverride)
+	if slug == "" {
+		slug = GardenSlug(input.PageKey, input.Title)
 	}
-	if len(rawFindings) == 0 && strings.TrimSpace(input.Collection) != "" {
-		rawFindings = ScanSecretsForGarden(fileLabel, input.Collection)
+
+	// 1. Hard-block gate on raw input (body, frontmatter, title, and collection) before any transformation.
+	rawFindings := ScanSecretsForGarden(fileLabel, input.Markdown)
+	if strings.TrimSpace(input.Title) != "" {
+		rawFindings = mergeUniqueFindings(rawFindings, ScanSecretsForGarden(fileLabel, input.Title))
+	}
+	if strings.TrimSpace(input.Collection) != "" {
+		rawFindings = mergeUniqueFindings(rawFindings, ScanSecretsForGarden(fileLabel, input.Collection))
 	}
 	if len(rawFindings) > 0 {
 		return GardenExportResult{
@@ -241,41 +247,22 @@ func SanitizeForGarden(input GardenExportInput) GardenExportResult {
 	counts := map[string]int{}
 	body := strings.ReplaceAll(input.Markdown, "\r\n", "\n")
 
-	// Strip any existing sync frontmatter so internal IDs never leak into public output.
-	if _, strippedBody, hadFM := ParseVaultMarkdown(body); hadFM {
+	// Strip any existing frontmatter (including internal sync fields and lint_warnings)
+	// so internal IDs and nightly lint warnings never leak into public output.
+	if header, strippedBody, hadFM := ExtractFrontmatterHeader(body); hadFM {
 		body = strippedBody
-		counts["internal_frontmatter"]++
+		counts["internal_frontmatter"] += countInternalFrontmatterKeys(header)
 	}
 
 	// 2-4. Strip teamhub:// links, internal routes (any host), PII, internal IDs,
-	// intranet addresses, and private contact/client/session references everywhere,
-	// including inside fenced code blocks.
+	// intranet addresses, and private contact/client/session/timeline/daily/private
+	// references everywhere, including inside fenced code blocks.
 	body = sanitizeGardenPrivateContent(body, opts, counts)
 
-	// 5. Rewrite remaining internal Wiki links into clean public garden links
-	// outside fenced code blocks.
-	body = replaceOutsideCodeFences(body, func(segment string) string {
-		return mdRelativeWikiLinkPattern.ReplaceAllStringFunc(segment, func(match string) string {
-			sub := mdRelativeWikiLinkPattern.FindStringSubmatch(match)
-			if len(sub) < 3 {
-				return match
-			}
-			label := sub[1]
-			rawHref := sub[2]
-			resolved, anchor := resolveRelativePageKey(input.PageKey, rawHref)
-			if resolved == "" {
-				return match
-			}
-			targetSlug := GardenSlug(resolved, "")
-			if opts.LinkFormat == GardenLinkFormatObsidian {
-				if anchor != "" {
-					return fmt.Sprintf("[[%s%s|%s]]", targetSlug, anchor, label)
-				}
-				return fmt.Sprintf("[[%s|%s]]", targetSlug, label)
-			}
-			return fmt.Sprintf("[%s](./%s.md%s)", label, targetSlug, anchor)
-		})
-	})
+	// 5. Rewrite remaining internal Wiki links (Markdown and Obsidian WikiLinks)
+	// into clean public garden links outside fenced code blocks, pruning any link
+	// targeting an unpublished or private page when EnforceAllowedLinks is enabled.
+	body = rewriteGardenInternalLinks(body, input.PageKey, opts, counts)
 
 	// 6. Prune private-only Sources / References bullets that became empty or redacted.
 	body, prunedSources := prunePrivateSourceBullets(body)
@@ -325,6 +312,176 @@ func SanitizeForGarden(input GardenExportInput) GardenExportResult {
 		Redactions:        buildRedactionSummary(counts),
 		SanitizedMarkdown: finalMarkdown,
 	}
+}
+
+func mergeUniqueFindings(base, extra []SecretFinding) []SecretFinding {
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[string]struct{}, len(base)+len(extra))
+	out := make([]SecretFinding, 0, len(base)+len(extra))
+	for _, f := range base {
+		key := fmt.Sprintf("%s:%d:%d:%s", f.File, f.Line, f.Column, f.Rule)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, f)
+	}
+	for _, f := range extra {
+		key := fmt.Sprintf("%s:%d:%d:%s", f.File, f.Line, f.Column, f.Rule)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, f)
+	}
+	slices.SortFunc(out, func(a, b SecretFinding) int {
+		if a.File != b.File {
+			return strings.Compare(a.File, b.File)
+		}
+		if a.Line != b.Line {
+			return a.Line - b.Line
+		}
+		if a.Column != b.Column {
+			return a.Column - b.Column
+		}
+		return strings.Compare(a.Rule, b.Rule)
+	})
+	return out
+}
+
+func lookupAllowedGardenSlug(currentPageKey, resolvedKey string, allowed map[string]string) (string, bool) {
+	if len(allowed) == 0 {
+		return "", false
+	}
+	lowerKey := strings.ToLower(strings.Trim(strings.TrimSpace(resolvedKey), "/"))
+	if slug, ok := allowed[lowerKey]; ok {
+		return slug, true
+	}
+	norm := NormalizeGardenPageLookupKey(lowerKey)
+	if slug, ok := allowed[norm]; ok {
+		return slug, true
+	}
+	// Try sibling path in currentPageKey's directory if resolvedKey had no folder.
+	if !strings.Contains(lowerKey, "/") && currentPageKey != "" {
+		dir := path.Dir(strings.ToLower(strings.Trim(strings.TrimSpace(currentPageKey), "/")))
+		if dir != "" && dir != "." {
+			if slug, ok := allowed[dir+"/"+lowerKey]; ok {
+				return slug, true
+			}
+			if slug, ok := allowed[dir+"/"+norm]; ok {
+				return slug, true
+			}
+		}
+	}
+	// If resolvedKey is a bare stem/slug, allow unambiguous match against approved slugs.
+	if !strings.Contains(norm, "/") && norm != "" {
+		matchedSlug := ""
+		for _, slug := range allowed {
+			if slug == norm {
+				if matchedSlug != "" && matchedSlug != slug {
+					return "", false
+				}
+				matchedSlug = slug
+			}
+		}
+		if matchedSlug != "" {
+			return matchedSlug, true
+		}
+	}
+	return "", false
+}
+
+func formatGardenPublicLink(opts GardenExportOptions, targetSlug, anchor, label string) string {
+	if opts.LinkFormat == GardenLinkFormatObsidian {
+		if anchor != "" {
+			return fmt.Sprintf("[[%s%s|%s]]", targetSlug, anchor, label)
+		}
+		return fmt.Sprintf("[[%s|%s]]", targetSlug, label)
+	}
+	return fmt.Sprintf("[%s](./%s.md%s)", label, targetSlug, anchor)
+}
+
+func rewriteGardenInternalLinks(body, currentPageKey string, opts GardenExportOptions, counts map[string]int) string {
+	// Pass 1: resolve existing Obsidian [[target#anchor|alias]] wikilinks outside
+	// code fences and inline code into normalized relative Markdown links (or
+	// redact unpublished/private targets) so Pass 2 handles final formatting once
+	// without double-processing emitted [[slug|label]] links.
+	body = replaceOutsideCodeFences(body, func(segment string) string {
+		return replaceOutsideInlineCode(segment, func(chunk string) string {
+			return obsidianLinkPattern.ReplaceAllStringFunc(chunk, func(match string) string {
+				sub := obsidianLinkPattern.FindStringSubmatch(match)
+				if len(sub) < 4 {
+					return match
+				}
+				rawTarget := strings.TrimSpace(sub[1])
+				anchor := sub[2]
+				alias := strings.TrimSpace(sub[3])
+				if rawTarget == "" || strings.Contains(rawTarget, "://") {
+					return match
+				}
+				targetKey := strings.TrimPrefix(rawTarget, "/")
+				if !strings.HasSuffix(strings.ToLower(targetKey), ".md") {
+					targetKey += ".md"
+				}
+				if IsPermanentlyPrivateGardenPage(targetKey, CollectionFromPageKey(targetKey)) {
+					counts["internal_citations"]++
+					return "[redacted-internal-link]"
+				}
+				if opts.EnforceAllowedLinks {
+					slug, ok := lookupAllowedGardenSlug(currentPageKey, targetKey, opts.AllowedPageSlugs)
+					if !ok {
+						counts["unpublished_links"]++
+						return "[redacted-internal-link]"
+					}
+					label := alias
+					if label == "" {
+						label = strings.TrimSuffix(path.Base(targetKey), ".md")
+					}
+					return fmt.Sprintf("[%s](./%s.md%s)", label, slug, anchor)
+				}
+				return match
+			})
+		})
+	})
+
+	// Pass 2: rewrite relative Markdown .md links outside code fences and inline code.
+	return replaceOutsideCodeFences(body, func(segment string) string {
+		return replaceOutsideInlineCode(segment, func(chunk string) string {
+			return mdRelativeWikiLinkPattern.ReplaceAllStringFunc(chunk, func(match string) string {
+				sub := mdRelativeWikiLinkPattern.FindStringSubmatch(match)
+				if len(sub) < 4 || sub[1] == "!" {
+					return match
+				}
+				label := sub[2]
+				rawHref := sub[3]
+				resolved, anchor := resolveRelativePageKey(currentPageKey, rawHref)
+				if resolved == "" {
+					return match
+				}
+				if IsPermanentlyPrivateGardenPage(resolved, CollectionFromPageKey(resolved)) {
+					counts["internal_citations"]++
+					return "[redacted-internal-link]"
+				}
+				if opts.EnforceAllowedLinks {
+					slug, ok := lookupAllowedGardenSlug(currentPageKey, resolved, opts.AllowedPageSlugs)
+					if !ok {
+						// Also check if Pass 1 already emitted ./<approved-slug>.md.
+						baseSlug := strings.TrimSuffix(path.Base(resolved), ".md")
+						slug, ok = lookupAllowedGardenSlug(currentPageKey, baseSlug, opts.AllowedPageSlugs)
+					}
+					if !ok {
+						counts["unpublished_links"]++
+						return "[redacted-internal-link]"
+					}
+					return formatGardenPublicLink(opts, slug, anchor, label)
+				}
+				targetSlug := GardenSlug(resolved, "")
+				return formatGardenPublicLink(opts, targetSlug, anchor, label)
+			})
+		})
+	})
 }
 
 func sanitizeGardenPrivateContent(text string, opts GardenExportOptions, counts map[string]int) string {
@@ -622,9 +779,10 @@ func buildRedactionSummary(counts map[string]int) []GardenRedaction {
 		kind string
 		desc string
 	}{
-		{"internal_frontmatter", "Stripped internal LingerX sync frontmatter metadata"},
+		{"internal_frontmatter", "Stripped internal LingerX sync and lint frontmatter metadata"},
 		{"teamhub_links", "Stripped internal teamhub:// private links"},
 		{"internal_citations", "Stripped internal workspace room and document citation links"},
+		{"unpublished_links", "Pruned links pointing to unpublished Wiki pages"},
 		{"personal_emails", "Redacted personal email addresses"},
 		{"phone_numbers", "Redacted phone numbers"},
 		{"internal_ids", "Redacted internal room, actor, document, and work-item IDs"},

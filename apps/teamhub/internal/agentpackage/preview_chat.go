@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -51,6 +53,12 @@ const (
 	maxPreviewResponseHeaderBytes = 64 << 10
 	// PreviewCacheStoreHeader disables oMLX KV prefix storage for throwaway trials.
 	PreviewCacheStoreHeader = "X-oMLX-Cache-Store"
+
+	maxOMLXDescriptorBytes     = 64 << 10
+	maxOMLXAPIKeyFileBytes     = 4 << 10
+	omlxDescriptorRefreshTTL   = 5 * time.Second
+	previewModelDiscoveryTTL   = 30 * time.Second
+	previewModelDiscoveryLimit = 256 * 1024
 )
 
 // SandboxGuarantees enumerates the code-enforced isolation properties returned
@@ -310,12 +318,59 @@ func ResolveLocalInferenceURL(raw string) (string, error) {
 	return parsed.String(), nil
 }
 
+// OMLXRuntimeDescriptor matches the v1 omlx-runtime.json written by local-daemon.
+type OMLXRuntimeDescriptor struct {
+	Version       int    `json:"version"`
+	BaseURL       string `json:"base_url"`
+	APIKey        string `json:"api_key"`
+	APIKeyFile    string `json:"api_key_file"`
+	ChatModel     string `json:"chat_model"`
+	DecisionModel string `json:"decision_model"`
+	UpdatedAt     string `json:"updated_at"`
+}
+
+// LoopbackCompleterOptions configures a loopback-only preview completer with
+// optional managed oMLX runtime descriptor discovery and bearer auth.
+type LoopbackCompleterOptions struct {
+	Endpoint       string
+	APIKey         string
+	DefaultModel   string
+	DescriptorFile string
+	Timeout        time.Duration
+	EnvLookup      func(string) string
+	Now            func() time.Time
+}
+
+type cachedPreviewModels struct {
+	models    []string
+	expiresAt time.Time
+}
+
 // LoopbackCompleter sends tool-free chat completion requests to a strictly
 // validated loopback OpenAI-compatible endpoint (such as local oMLX) with
-// redirects disabled and X-oMLX-Cache-Store: off.
+// redirects disabled, Bearer auth from managed oMLX when configured, servedID
+// model resolution, and X-oMLX-Cache-Store: off.
 type LoopbackCompleter struct {
-	endpoint string
-	client   *http.Client
+	endpoint         string
+	explicitEndpoint bool
+	apiKey           string
+	defaultModel     string
+	descriptorFile   string
+	envLookup        func(string) string
+	useDefaultPaths  bool
+	now              func() time.Time
+	client           *http.Client
+
+	mu                 sync.Mutex
+	lastDescPath       string
+	lastDescCheck      time.Time
+	lastDescMtime      time.Time
+	lastDescSize       int64
+	lastKeyFile        string
+	lastKeyMtime       time.Time
+	lastKeySize        int64
+	cachedDescriptor   *OMLXRuntimeDescriptor
+	discoveredModelsBy map[string]cachedPreviewModels
 }
 
 // netIPResolver abstracts DNS resolution for loopback dial pinning tests.
@@ -366,23 +421,61 @@ func dialLoopbackOnly(base *net.Dialer, resolver netIPResolver) func(ctx context
 }
 
 // NewLoopbackCompleter constructs a LoopbackCompleter targeting endpoint (or
-// DefaultLocalInferenceURL when empty). It explicitly disables HTTP proxies
-// (Proxy: nil) and pins every resolved dial address to a zone-free loopback IP.
+// DefaultLocalInferenceURL / managed omlx-runtime.json when empty). It
+// explicitly disables HTTP proxies (Proxy: nil) and pins every resolved dial
+// address to a zone-free loopback IP.
 func NewLoopbackCompleter(endpoint string, timeout time.Duration) (*LoopbackCompleter, error) {
-	return newLoopbackCompleterWithResolver(endpoint, timeout, nil)
+	return NewLoopbackCompleterWithOptions(LoopbackCompleterOptions{
+		Endpoint: endpoint,
+		Timeout:  timeout,
+	})
+}
+
+// NewLoopbackCompleterWithOptions constructs a LoopbackCompleter with explicit
+// managed oMLX descriptor, bearer key, or default model overrides.
+func NewLoopbackCompleterWithOptions(opts LoopbackCompleterOptions) (*LoopbackCompleter, error) {
+	return newLoopbackCompleterWithOptionsAndResolver(opts, nil)
 }
 
 func newLoopbackCompleterWithResolver(endpoint string, timeout time.Duration, resolver netIPResolver) (*LoopbackCompleter, error) {
-	resolved, err := ResolveLocalInferenceURL(endpoint)
+	return newLoopbackCompleterWithOptionsAndResolver(LoopbackCompleterOptions{
+		Endpoint: endpoint,
+		Timeout:  timeout,
+	}, resolver)
+}
+
+func newLoopbackCompleterWithOptionsAndResolver(opts LoopbackCompleterOptions, resolver netIPResolver) (*LoopbackCompleter, error) {
+	explicitEndpoint := strings.TrimSpace(opts.Endpoint) != ""
+	resolved, err := ResolveLocalInferenceURL(opts.Endpoint)
 	if err != nil {
 		return nil, err
 	}
+	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = DefaultPreviewTimeout
 	}
+	apiKey := sanitizeOptionalToken(opts.APIKey)
+	defaultModel := sanitizeOptionalToken(opts.DefaultModel)
+	descriptorFile := strings.TrimSpace(opts.DescriptorFile)
+	useDefaultPaths := !explicitEndpoint && opts.EnvLookup == nil
+	envLookup := opts.EnvLookup
+	if envLookup == nil {
+		envLookup = os.Getenv
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	return &LoopbackCompleter{
-		endpoint: resolved,
+		endpoint:         resolved,
+		explicitEndpoint: explicitEndpoint,
+		apiKey:           apiKey,
+		defaultModel:     defaultModel,
+		descriptorFile:   descriptorFile,
+		envLookup:        envLookup,
+		useDefaultPaths:  useDefaultPaths,
+		now:              nowFn,
 		client: &http.Client{
 			Timeout: timeout,
 			Transport: &http.Transport{
@@ -397,16 +490,28 @@ func newLoopbackCompleterWithResolver(endpoint string, timeout time.Duration, re
 				return http.ErrUseLastResponse
 			},
 		},
+		discoveredModelsBy: make(map[string]cachedPreviewModels),
 	}, nil
 }
 
 // Complete invokes the configured loopback OpenAI-compatible endpoint without
-// any tools or KV-cache storage.
+// any tools or KV-cache storage, injecting managed oMLX Bearer auth and a
+// resolved served model ID so strict OpenAI-compatible runtimes never reject
+// with 401 or missing-model 400/422.
 func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionRequest) (string, error) {
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 || maxTokens > MaxPreviewTokens {
 		maxTokens = MaxPreviewTokens
 	}
+	endpoint, apiKey, descriptor := c.resolveRuntimeTarget()
+	model, discoveredFromModels, err := c.resolveModelID(ctx, endpoint, apiKey, descriptor, req.Model)
+	if err != nil {
+		return "", err
+	}
+	if model == "" {
+		return "", fmt.Errorf("%w: no local loopback chat model is available", ErrPreviewModelUnavailable)
+	}
+
 	wireMessages := make([]PreviewMessage, 0, len(req.Messages)+1)
 	wireMessages = append(wireMessages, PreviewMessage{
 		Role:    "system",
@@ -414,34 +519,58 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 	})
 	wireMessages = append(wireMessages, req.Messages...)
 
-	payload := struct {
-		Model       string           `json:"model,omitempty"`
-		Messages    []PreviewMessage `json:"messages"`
-		MaxTokens   int              `json:"max_tokens"`
-		Temperature float64          `json:"temperature"`
-		Stream      bool             `json:"stream"`
-	}{
-		Model:       req.Model,
-		Messages:    wireMessages,
-		MaxTokens:   maxTokens,
-		Temperature: 0.4,
-		Stream:      false,
+	sendCompletion := func(targetModel string) (*http.Response, error) {
+		payload := struct {
+			Model       string           `json:"model"`
+			Messages    []PreviewMessage `json:"messages"`
+			MaxTokens   int              `json:"max_tokens"`
+			Temperature float64          `json:"temperature"`
+			Stream      bool             `json:"stream"`
+		}{
+			Model:       targetModel,
+			Messages:    wireMessages,
+			MaxTokens:   maxTokens,
+			Temperature: 0.4,
+			Stream:      false,
+		}
+		body, marshalErr := json.Marshal(payload)
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "application/json")
+		httpReq.Header.Set(PreviewCacheStoreHeader, "off")
+		if apiKey != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		resp, doErr := c.client.Do(httpReq)
+		if doErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrPreviewModelUnavailable, doErr)
+		}
+		return resp, nil
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return "", err
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json")
-	httpReq.Header.Set(PreviewCacheStoreHeader, "off")
 
-	resp, err := c.client.Do(httpReq)
+	resp, err := sendCompletion(model)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrPreviewModelUnavailable, err)
+		return "", err
+	}
+	if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound) && discoveredFromModels {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		c.invalidateDiscoveredModels(endpoint)
+		if refreshed, _, refreshErr := c.resolveModelID(ctx, endpoint, apiKey, descriptor, req.Model); refreshErr == nil && refreshed != "" && refreshed != model {
+			model = refreshed
+			resp, err = sendCompletion(model)
+			if err != nil {
+				return "", err
+			}
+		} else {
+			return "", fmt.Errorf("%w: upstream status %d", ErrPreviewModelUnavailable, resp.StatusCode)
+		}
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -474,6 +603,445 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 		return "", fmt.Errorf("%w: completion response had no choices", ErrPreviewModelUnavailable)
 	}
 	return decoded.Choices[0].Message.Content, nil
+}
+
+func (c *LoopbackCompleter) resolveRuntimeTarget() (endpoint, apiKey string, descriptor *OMLXRuntimeDescriptor) {
+	endpoint = c.endpoint
+	descriptor = c.loadDescriptor()
+	if !c.explicitEndpoint && descriptor != nil && descriptor.BaseURL != "" {
+		if resolved, err := ResolveLocalInferenceURL(descriptor.BaseURL); err == nil {
+			endpoint = resolved
+		}
+	}
+	originMatches := descriptor != nil && sameLoopbackOriginURL(endpoint, descriptor.BaseURL)
+	if !originMatches {
+		descriptor = nil
+	}
+	apiKey = c.apiKey
+	if apiKey == "" {
+		apiKey = resolveEnvOMLXAPIKey(c.envLookup)
+	}
+	if apiKey == "" && descriptor != nil {
+		apiKey = descriptor.APIKey
+	}
+	return endpoint, apiKey, descriptor
+}
+
+func (c *LoopbackCompleter) resolveDescriptorPath() string {
+	if p := strings.TrimSpace(c.descriptorFile); p != "" && !containsControlRune(p) {
+		return p
+	}
+	if c.envLookup != nil {
+		for _, key := range []string{
+			"LINGER_OMLX_DESCRIPTOR_FILE",
+			"MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE",
+			"OMLX_RUNTIME_DESCRIPTOR_FILE",
+		} {
+			if p := strings.TrimSpace(c.envLookup(key)); p != "" && !containsControlRune(p) {
+				return p
+			}
+		}
+		if gw := strings.TrimSpace(c.envLookup("TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE")); gw != "" && !containsControlRune(gw) {
+			stateDir := filepath.Dir(filepath.Dir(filepath.Clean(gw)))
+			if stateDir != "" && stateDir != "." && stateDir != string(filepath.Separator) {
+				return filepath.Join(stateDir, "local-models", "omlx-runtime.json")
+			}
+		}
+		if stateDir := strings.TrimSpace(c.envLookup("LINGER_COMPUTER_STATE_DIR")); stateDir != "" && !containsControlRune(stateDir) {
+			return filepath.Join(filepath.Clean(stateDir), "local-models", "omlx-runtime.json")
+		}
+	}
+	if c.useDefaultPaths {
+		if configDir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(configDir) != "" {
+			for _, appName := range []string{"LingerX", "Linger"} {
+				candidate := filepath.Join(configDir, appName, "computer", "state", "local-models", "omlx-runtime.json")
+				if info, statErr := os.Lstat(candidate); statErr == nil && info.Mode().IsRegular() {
+					return candidate
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (c *LoopbackCompleter) loadDescriptor() *OMLXRuntimeDescriptor {
+	descPath := c.resolveDescriptorPath()
+	if descPath == "" {
+		return nil
+	}
+	now := c.now()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if descPath == c.lastDescPath && !c.lastDescCheck.IsZero() && now.Sub(c.lastDescCheck) < omlxDescriptorRefreshTTL {
+		if c.cachedDescriptor == nil {
+			return nil
+		}
+		copied := *c.cachedDescriptor
+		return &copied
+	}
+	if descPath != c.lastDescPath {
+		c.lastDescPath = descPath
+		c.cachedDescriptor = nil
+		c.lastDescMtime = time.Time{}
+		c.lastDescSize = -1
+		c.lastKeyFile = ""
+		c.lastKeyMtime = time.Time{}
+		c.lastKeySize = -1
+	}
+	c.lastDescCheck = now
+
+	info, err := os.Lstat(descPath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxOMLXDescriptorBytes {
+		c.cachedDescriptor = nil
+		c.lastDescMtime = time.Time{}
+		c.lastDescSize = -1
+		return nil
+	}
+	if c.cachedDescriptor != nil && info.ModTime().Equal(c.lastDescMtime) && info.Size() == c.lastDescSize {
+		if c.lastKeyFile == "" {
+			copied := *c.cachedDescriptor
+			return &copied
+		}
+		if keyInfo, keyErr := os.Lstat(c.lastKeyFile); keyErr == nil &&
+			keyInfo.Mode()&os.ModeSymlink == 0 && keyInfo.Mode().IsRegular() &&
+			keyInfo.ModTime().Equal(c.lastKeyMtime) && keyInfo.Size() == c.lastKeySize {
+			copied := *c.cachedDescriptor
+			return &copied
+		}
+	}
+
+	raw, err := os.ReadFile(descPath)
+	if err != nil || len(raw) == 0 || len(raw) > maxOMLXDescriptorBytes {
+		c.cachedDescriptor = nil
+		return nil
+	}
+	parsed, keyFile, keyMtime, keySize := parseOMLXRuntimeDescriptor(raw)
+	c.cachedDescriptor = parsed
+	c.lastDescMtime = info.ModTime()
+	c.lastDescSize = info.Size()
+	c.lastKeyFile = keyFile
+	c.lastKeyMtime = keyMtime
+	c.lastKeySize = keySize
+	if parsed == nil {
+		return nil
+	}
+	copied := *parsed
+	return &copied
+}
+
+func (c *LoopbackCompleter) resolveModelID(
+	ctx context.Context,
+	endpoint, apiKey string,
+	descriptor *OMLXRuntimeDescriptor,
+	requestedModel string,
+) (string, bool, error) {
+	candidate := stripOMLXPiProviderPrefix(sanitizeOptionalToken(requestedModel))
+	if candidate == "" {
+		candidate = stripOMLXPiProviderPrefix(c.defaultModel)
+	}
+	if candidate == "" && c.envLookup != nil {
+		for _, key := range []string{"LINGER_LOCAL_INFERENCE_MODEL", "OMLX_CHAT_MODEL"} {
+			if val := sanitizeOptionalToken(c.envLookup(key)); val != "" {
+				candidate = stripOMLXPiProviderPrefix(val)
+				break
+			}
+		}
+	}
+	descChat := ""
+	if descriptor != nil {
+		descChat = sanitizeOptionalToken(descriptor.ChatModel)
+		if descChat == "" {
+			descChat = sanitizeOptionalToken(descriptor.DecisionModel)
+		}
+	}
+	if candidate == "" && descChat != "" {
+		return descChat, false, nil
+	}
+	if candidate != "" && descChat != "" &&
+		(candidate == descChat || normalizeOMLXWireModelID(descChat) == candidate) {
+		return descChat, false, nil
+	}
+
+	needsProbe := candidate == "" ||
+		strings.EqualFold(candidate, "auto") ||
+		strings.EqualFold(candidate, "default") ||
+		strings.Contains(candidate, "--")
+	if !needsProbe {
+		return candidate, false, nil
+	}
+
+	models, err := c.fetchLoopbackModels(ctx, endpoint, apiKey)
+	if err != nil {
+		if candidate != "" && !strings.EqualFold(candidate, "auto") && !strings.EqualFold(candidate, "default") {
+			return candidate, false, nil
+		}
+		return "", false, err
+	}
+	if len(models) == 0 {
+		if candidate != "" && !strings.EqualFold(candidate, "auto") && !strings.EqualFold(candidate, "default") {
+			return candidate, false, nil
+		}
+		return "", false, fmt.Errorf("%w: no local loopback chat model is loaded", ErrPreviewModelUnavailable)
+	}
+	if candidate == "" || strings.EqualFold(candidate, "auto") || strings.EqualFold(candidate, "default") {
+		return selectPreferredLoopbackChatModel(models), true, nil
+	}
+	for _, served := range models {
+		if served == candidate {
+			return served, true, nil
+		}
+	}
+	for _, served := range models {
+		if normalizeOMLXWireModelID(served) == candidate {
+			return served, true, nil
+		}
+	}
+	return candidate, false, nil
+}
+
+func (c *LoopbackCompleter) invalidateDiscoveredModels(endpoint string) {
+	modelsURL := buildLoopbackModelsURL(endpoint)
+	c.mu.Lock()
+	delete(c.discoveredModelsBy, modelsURL)
+	c.mu.Unlock()
+}
+
+func (c *LoopbackCompleter) fetchLoopbackModels(ctx context.Context, endpoint, apiKey string) ([]string, error) {
+	modelsURL := buildLoopbackModelsURL(endpoint)
+	now := c.now()
+
+	c.mu.Lock()
+	if cached, ok := c.discoveredModelsBy[modelsURL]; ok && cached.expiresAt.After(now) {
+		modelsCopy := append([]string(nil), cached.models...)
+		c.mu.Unlock()
+		return modelsCopy, nil
+	}
+	c.mu.Unlock()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrPreviewModelUnavailable, err)
+	}
+	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set(PreviewCacheStoreHeader, "off")
+	if apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := c.client.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrPreviewModelUnavailable, err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, fmt.Errorf("%w: redirects are forbidden", ErrPreviewModelUnavailable)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: local models endpoint returned HTTP %d", ErrPreviewModelUnavailable, resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, previewModelDiscoveryLimit+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrPreviewModelUnavailable, err)
+	}
+	if len(raw) > previewModelDiscoveryLimit {
+		return nil, fmt.Errorf("%w: models response exceeded size limit", ErrPreviewModelUnavailable)
+	}
+	var decoded struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return nil, fmt.Errorf("%w: malformed models response", ErrPreviewModelUnavailable)
+	}
+	models := make([]string, 0, len(decoded.Data))
+	for _, entry := range decoded.Data {
+		if id := sanitizeOptionalToken(entry.ID); id != "" {
+			models = append(models, id)
+		}
+	}
+	if len(models) > 0 {
+		c.mu.Lock()
+		c.discoveredModelsBy[modelsURL] = cachedPreviewModels{
+			models:    append([]string(nil), models...),
+			expiresAt: now.Add(previewModelDiscoveryTTL),
+		}
+		c.mu.Unlock()
+	}
+	return models, nil
+}
+
+var (
+	omlxNonChatModelPattern  = regexp.MustCompile(`(?i)(?:embed|embedding|rerank|bge-|whisper|sensevoice|kokoro|tts|asr|transcrib)`)
+	omlxWireSanitizerPattern = regexp.MustCompile(`[^A-Za-z0-9._:-]+`)
+)
+
+func selectPreferredLoopbackChatModel(models []string) string {
+	for _, id := range models {
+		if !omlxNonChatModelPattern.MatchString(id) {
+			return id
+		}
+	}
+	if len(models) > 0 {
+		return models[0]
+	}
+	return ""
+}
+
+func normalizeOMLXWireModelID(servedID string) string {
+	trimmed := strings.TrimSpace(servedID)
+	if trimmed == "" {
+		return ""
+	}
+	replaced := strings.ReplaceAll(trimmed, "/", "--")
+	cleaned := omlxWireSanitizerPattern.ReplaceAllString(replaced, "-")
+	cleaned = strings.TrimLeft(cleaned, "._:-")
+	if len(cleaned) > 160 {
+		cleaned = cleaned[:160]
+	}
+	return cleaned
+}
+
+func stripOMLXPiProviderPrefix(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	prefix, rest, hasSlash := strings.Cut(trimmed, "/")
+	if !hasSlash || strings.TrimSpace(rest) == "" {
+		return trimmed
+	}
+	lowerPrefix := strings.ToLower(prefix)
+	if strings.HasPrefix(lowerPrefix, "omlx-") || strings.HasPrefix(lowerPrefix, "localmodels-lib-") {
+		return strings.TrimSpace(rest)
+	}
+	return trimmed
+}
+
+func buildLoopbackModelsURL(chatEndpoint string) string {
+	parsed, err := url.Parse(chatEndpoint)
+	if err != nil {
+		return "http://127.0.0.1:8000/v1/models"
+	}
+	cleanPath := strings.TrimRight(parsed.Path, "/")
+	switch {
+	case strings.HasSuffix(cleanPath, "/chat/completions"):
+		parsed.Path = strings.TrimSuffix(cleanPath, "/chat/completions") + "/models"
+	case strings.HasSuffix(cleanPath, "/v1"):
+		parsed.Path = cleanPath + "/models"
+	default:
+		parsed.Path = "/v1/models"
+	}
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String()
+}
+
+func parseOMLXRuntimeDescriptor(raw []byte) (desc *OMLXRuntimeDescriptor, keyFile string, keyMtime time.Time, keySize int64) {
+	var parsed OMLXRuntimeDescriptor
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Version != 1 {
+		return nil, "", time.Time{}, -1
+	}
+	baseURL := sanitizeOptionalToken(parsed.BaseURL)
+	if baseURL == "" {
+		return nil, "", time.Time{}, -1
+	}
+	if _, err := ResolveLocalInferenceURL(baseURL); err != nil {
+		return nil, "", time.Time{}, -1
+	}
+	apiKey := sanitizeOptionalToken(parsed.APIKey)
+	apiKeyFile := strings.TrimSpace(parsed.APIKeyFile)
+	keySize = -1
+	if apiKey == "" && apiKeyFile != "" && !containsControlRune(apiKeyFile) {
+		apiKey, keyMtime, keySize = readPrivateOMLXKeyFile(apiKeyFile)
+		keyFile = apiKeyFile
+	}
+	return &OMLXRuntimeDescriptor{
+		Version:       1,
+		BaseURL:       strings.TrimRight(baseURL, "/"),
+		APIKey:        apiKey,
+		APIKeyFile:    apiKeyFile,
+		ChatModel:     sanitizeOptionalToken(parsed.ChatModel),
+		DecisionModel: sanitizeOptionalToken(parsed.DecisionModel),
+		UpdatedAt:     sanitizeOptionalToken(parsed.UpdatedAt),
+	}, keyFile, keyMtime, keySize
+}
+
+func readPrivateOMLXKeyFile(filePath string) (string, time.Time, int64) {
+	info, err := os.Lstat(filePath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxOMLXAPIKeyFileBytes {
+		return "", time.Time{}, -1
+	}
+	raw, err := os.ReadFile(filePath)
+	if err != nil || len(raw) == 0 || len(raw) > maxOMLXAPIKeyFileBytes {
+		return "", time.Time{}, -1
+	}
+	return sanitizeOptionalToken(string(raw)), info.ModTime(), info.Size()
+}
+
+func resolveEnvOMLXAPIKey(envLookup func(string) string) string {
+	if envLookup == nil {
+		return ""
+	}
+	for _, key := range []string{"LINGER_LOCAL_INFERENCE_API_KEY", "LINGER_OMLX_API_KEY", "OMLX_API_KEY"} {
+		if val := sanitizeOptionalToken(envLookup(key)); val != "" {
+			return val
+		}
+	}
+	for _, key := range []string{"LINGER_OMLX_API_KEY_FILE", "OMLX_API_KEY_FILE"} {
+		if p := strings.TrimSpace(envLookup(key)); p != "" && !containsControlRune(p) {
+			if val, _, _ := readPrivateOMLXKeyFile(p); val != "" {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+func sanitizeOptionalToken(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !utf8.ValidString(trimmed) || containsControlRune(trimmed) {
+		return ""
+	}
+	return trimmed
+}
+
+func sameLoopbackOriginURL(leftRaw, rightRaw string) bool {
+	left, errL := url.Parse(strings.TrimSpace(leftRaw))
+	right, errR := url.Parse(strings.TrimSpace(rightRaw))
+	if errL != nil || errR != nil || !left.IsAbs() || !right.IsAbs() {
+		return false
+	}
+	if !strings.EqualFold(left.Scheme, right.Scheme) {
+		return false
+	}
+	effectivePort := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return "443"
+		}
+		return "80"
+	}
+	if effectivePort(left) != effectivePort(right) {
+		return false
+	}
+	normHost := func(host string) string {
+		h := strings.ToLower(strings.TrimSpace(host))
+		h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+		return h
+	}
+	lh := normHost(left.Hostname())
+	rh := normHost(right.Hostname())
+	if lh == rh {
+		return true
+	}
+	isV4Loopback := func(h string) bool {
+		return h == "127.0.0.1" || h == "localhost"
+	}
+	return isV4Loopback(lh) && isV4Loopback(rh)
 }
 
 func validateTagline(raw string) (string, error) {

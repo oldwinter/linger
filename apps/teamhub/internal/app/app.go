@@ -77,6 +77,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicequicknotes"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/websearch"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/wikisync"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 )
 
@@ -236,6 +237,11 @@ type App struct {
 	personalPulse              personalPulseService
 	wikiSyncStoreOverride      wikiSyncStore
 	wikiCorrectionSinkOverride WikiCorrectionSink
+	wikiGardenSnapshots        wikisync.SnapshotStore
+	wikiGardenStoreOverride    wikiGardenSnapshotStore
+	wikiGardenGuideOverride    wikiGardenGuideRunner
+	wikiGardenGuideOnce        sync.Once
+	wikiGardenGuide            wikiGardenGuideRunner
 	agentMessages              *agentmessages.Service
 	canvas                     *agentconnectedapps.Canvas
 	mailCanvas                 *mailcanvas.Service
@@ -591,6 +597,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 		documentRuntime:        core.documentRuntime,
 		documentTextNormalizer: core.documentTextNormalizer,
 		wikiDispatch:           core.wikiDispatch,
+		wikiGardenSnapshots:    wikisync.NewPostgresSnapshotStore(pool),
 		localSessionNonces:     localidentity.NewNonceCache(),
 		benchmarkHandler:       benchmark.NewHandler(benchmark.NewService(benchmark.NewPostgresRepository(queries))),
 		localAiLab:             localailab.NewService(queries),

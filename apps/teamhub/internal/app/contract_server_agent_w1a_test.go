@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,14 +30,17 @@ import (
 
 type fakeW1AComputers struct {
 	roomagent.LocalComputerManagement
-	modelActions      []roomagent.LocalModelActionCommand
-	downloadPref      nodeservicesinternal.DownloadSourcePreference
-	modelSourceStatus nodeservicesinternal.ModelSourceStatus
-	byokListCalls     []nodeservicesinternal.ByokEndpointInput
-	byokTestCalls     []nodeservicesinternal.ByokTestRequest
-	byokModels        []nodeservicesinternal.ByokModel
-	kitCalls          []roomagent.LocalModelsKitActionCommand
-	telemetrySnap     nodeservicesinternal.SystemTelemetrySnapshot
+	mu                 sync.Mutex
+	modelActions       []roomagent.LocalModelActionCommand
+	downloadPref       nodeservicesinternal.DownloadSourcePreference
+	modelSourceStatus  nodeservicesinternal.ModelSourceStatus
+	applyCalls         atomic.Int32
+	onApplyModelSource func(cmd nodeservicesinternal.ModelSourceApplyCommand) (nodeservicesinternal.ModelSourceStatus, error)
+	byokListCalls      []nodeservicesinternal.ByokEndpointInput
+	byokTestCalls      []nodeservicesinternal.ByokTestRequest
+	byokModels         []nodeservicesinternal.ByokModel
+	kitCalls           []roomagent.LocalModelsKitActionCommand
+	telemetrySnap      nodeservicesinternal.SystemTelemetrySnapshot
 }
 
 func (f *fakeW1AComputers) ActOnLocalModels(_ context.Context, cmd roomagent.LocalModelActionCommand) (*roomagent.LocalModelActionRefusal, error) {
@@ -68,10 +73,21 @@ func (f *fakeW1AComputers) RedetectLocalComputerDownloadSource(_ context.Context
 }
 
 func (f *fakeW1AComputers) LocalComputerModelSource(_ context.Context, _ roomagent.ModelSourceTarget) (nodeservicesinternal.ModelSourceStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.modelSourceStatus, nil
 }
 
 func (f *fakeW1AComputers) ApplyLocalComputerModelSource(_ context.Context, _ roomagent.ModelSourceTarget, cmd nodeservicesinternal.ModelSourceApplyCommand) (nodeservicesinternal.ModelSourceStatus, error) {
+	f.applyCalls.Add(1)
+	f.mu.Lock()
+	hook := f.onApplyModelSource
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(cmd)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.modelSourceStatus.Mode = cmd.Mode
 	if cmd.Runtime != nil {
 		f.modelSourceStatus.Runtime = *cmd.Runtime
@@ -1008,5 +1024,208 @@ func TestW1AModelsSwitchBulkModelEffortAndOnBusyPolicies(t *testing.T) {
 	dataMap, ok := execRes.Data.(map[string]any)
 	if !ok || dataMap["deferred_agent_count"] != 1 || dataMap["updated_agent_count"] != 3 || dataMap["reasoning_effort"] != "xhigh" {
 		t.Fatalf("unexpected executor result data: %+v", execRes.Data)
+	}
+}
+
+func TestW1AModelsSourceSwitchHardening717(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	diagnostics := json.RawMessage(`[
+		{
+			"type":"antigravity","status":"ready","protocol":"acp","checked_at":"2026-12-08T00:00:00Z",
+			"models":[
+				{"id":"gemini-4-neon","label":"Gemini 4 Neon","allowed_reasoning_effort":["low","medium","high","xhigh"],"default_reasoning_effort":"medium","is_default":true},
+				{"id":"gemini-flash-plain","label":"Gemini Flash Plain","allowed_reasoning_effort":[]}
+			]
+		},
+		{
+			"type":"claude","status":"not_installed","protocol":"stream-json","checked_at":"2026-12-08T00:00:00Z"
+		}
+	]`)
+
+	byokBase := "https://api.example.com"
+	byokProto := nodeservicesinternal.ByokProtocolOpenaiChat
+	byokModel := "gpt-4.1-mini"
+	computers := &fakeW1AComputers{
+		modelSourceStatus: nodeservicesinternal.ModelSourceStatus{
+			Mode:         nodeservicesinternal.ModelSourceModeByok,
+			Runtime:      nodeservicesinternal.ModelSourceRuntimePi,
+			RuntimeModel: "localmodels-byok/" + byokModel,
+			Byok: nodeservicesinternal.ByokSummary{
+				Configured: true,
+				KeySaved:   true,
+				BaseUrl:    &byokBase,
+				Protocol:   &byokProto,
+				ModelId:    &byokModel,
+			},
+		},
+	}
+	app, _ := newW1ATestApp(t, computers, nil)
+	onlineComp := agentruntimestate.LocalComputer{
+		ComputerID:         "lc_test_1",
+		DisplayName:        "Mac Studio",
+		Status:             "online",
+		LastSeenAt:         &now,
+		RuntimeDiagnostics: diagnostics,
+		Owner: agentruntimestate.LocalComputerOwner{
+			TenantID:     "tenant_1",
+			OwnerActorID: "actor_sponsor_1",
+		},
+	}
+	app.localComputerGetter = func(context.Context, string) (agentruntimestate.LocalComputer, error) {
+		return onlineComp, nil
+	}
+
+	// 1. Bug #4: byok and local reject invalid reasoning_effort in both HTTP request & CLI executor.
+	for _, payload := range []map[string]any{
+		{"mode": "byok", "runtime": "pi", "reasoning_effort": "bad\n!@#$"},
+		{"mode": "local", "local_model_id": "qwen3-4b:Q4_K_M", "reasoning_effort": "high\r\n"},
+	} {
+		rec := invokeAgentJSON(app.switchAgentModelSource, http.MethodPost, "/api/agent/v1/models/switch", payload)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid reasoning_effort %+v, got %d body=%s", payload, rec.Code, rec.Body.String())
+		}
+	}
+	badExecParams, _ := json.Marshal(modelsSourceSwitchParams{
+		Mode:            "local",
+		LocalModelID:    "qwen3-4b:Q4_K_M",
+		ReasoningEffort: "bad\n!@#$",
+	})
+	badExecRes, err := app.modelsSourceSwitchExecutor().Execute(context.Background(), typedcard.ClaimedDecision{}, typedcard.CliActionConfirmationRequest{
+		ComputerID:     "lc_test_1",
+		SponsorActorID: "actor_sponsor_1",
+		Params:         badExecParams,
+	})
+	if err != nil || badExecRes.Status != "failed" || computers.applyCalls.Load() != 0 {
+		t.Fatalf("executor must reject invalid effort before host apply: res=%+v err=%v applyCalls=%d", badExecRes, err, computers.applyCalls.Load())
+	}
+
+	// 2. Bug #2: Partial/scoped subscription switches ("selected" & "follow_default")
+	// do NOT overwrite global host model-source.json (applyCalls stays 0) and fail closed when runtime is not ready.
+	var captured agentregistry.ComputerRuntimeSwitch
+	app.cliComputerRuntimeSwitcher = func(_ context.Context, input agentregistry.ComputerRuntimeSwitch) (agentregistry.ComputerRuntimeSwitchResult, error) {
+		captured = input
+		return agentregistry.ComputerRuntimeSwitchResult{UpdatedAgents: 1}, nil
+	}
+	selectedParams, _ := json.Marshal(modelsSourceSwitchParams{
+		Mode:            "subscription",
+		Runtime:         "antigravity",
+		Model:           "gemini-4-neon",
+		ReasoningEffort: "xhigh",
+		AgentScope:      "selected",
+		AgentIDs:        []string{"actor_selected_1"},
+		OnBusy:          "defer",
+	})
+	selRes, err := app.modelsSourceSwitchExecutor().Execute(context.Background(), typedcard.ClaimedDecision{}, typedcard.CliActionConfirmationRequest{
+		ComputerID:     "lc_test_1",
+		SponsorActorID: "actor_sponsor_1",
+		Params:         selectedParams,
+	})
+	if err != nil || selRes.Status != "succeeded" {
+		t.Fatalf("selected subscription switch failed: res=%+v err=%v", selRes, err)
+	}
+	if computers.applyCalls.Load() != 0 {
+		t.Fatalf("selected subscription switch must not call ApplyLocalComputerModelSource, got %d calls", computers.applyCalls.Load())
+	}
+	if captured.Scope != agentregistry.ComputerAgentScopeSelected || captured.Model != "gemini-4-neon" || captured.ReasoningEffort != "xhigh" {
+		t.Fatalf("unexpected selected switch input: %+v", captured)
+	}
+
+	unreadyParams, _ := json.Marshal(modelsSourceSwitchParams{
+		Mode:       "subscription",
+		Runtime:    "claude",
+		AgentScope: "follow_default",
+	})
+	unreadyRes, err := app.modelsSourceSwitchExecutor().Execute(context.Background(), typedcard.ClaimedDecision{}, typedcard.CliActionConfirmationRequest{
+		ComputerID:     "lc_test_1",
+		SponsorActorID: "actor_sponsor_1",
+		Params:         unreadyParams,
+	})
+	if err != nil || unreadyRes.Status != "failed" || computers.applyCalls.Load() != 0 {
+		t.Fatalf("unready scoped runtime must fail closed without host apply: res=%+v err=%v applyCalls=%d", unreadyRes, err, computers.applyCalls.Load())
+	}
+
+	// 3. Bug #3: Omitted model + reasoning_effort="xhigh" preserves pre-validated "gemini-4-neon"
+	// even when ApplyLocalComputerModelSource returns fallback "gemini-flash-plain" (no effort support).
+	computers.onApplyModelSource = func(_ nodeservicesinternal.ModelSourceApplyCommand) (nodeservicesinternal.ModelSourceStatus, error) {
+		return nodeservicesinternal.ModelSourceStatus{
+			Mode:         nodeservicesinternal.ModelSourceModeSubscription,
+			Runtime:      nodeservicesinternal.ModelSourceRuntimeAntigravity,
+			RuntimeModel: "gemini-flash-plain",
+		}, nil
+	}
+	omittedModelParams, _ := json.Marshal(modelsSourceSwitchParams{
+		Mode:            "subscription",
+		Runtime:         "antigravity",
+		ReasoningEffort: "xhigh",
+		OnBusy:          "defer",
+	})
+	omittedRes, err := app.modelsSourceSwitchExecutor().Execute(context.Background(), typedcard.ClaimedDecision{}, typedcard.CliActionConfirmationRequest{
+		ComputerID:     "lc_test_1",
+		SponsorActorID: "actor_sponsor_1",
+		Params:         omittedModelParams,
+	})
+	if err != nil || omittedRes.Status != "succeeded" {
+		t.Fatalf("omitted model + xhigh must preserve preModel instead of failing post-apply: res=%+v err=%v", omittedRes, err)
+	}
+	if captured.Model != "gemini-4-neon" || captured.ReasoningEffort != "xhigh" {
+		t.Fatalf("expected preserved preModel gemini-4-neon/xhigh, got %+v", captured)
+	}
+
+	// 4. Bug #1: CLI modelsSourceSwitchExecutor serializes with Web via acquireModelSourceSwitchLock.
+	var activeApplies atomic.Int32
+	var maxConcurrent atomic.Int32
+	applyEntered := make(chan struct{}, 2)
+	computers.onApplyModelSource = func(_ nodeservicesinternal.ModelSourceApplyCommand) (nodeservicesinternal.ModelSourceStatus, error) {
+		cur := activeApplies.Add(1)
+		for {
+			prev := maxConcurrent.Load()
+			if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		select {
+		case applyEntered <- struct{}{}:
+		default:
+		}
+		time.Sleep(40 * time.Millisecond)
+		activeApplies.Add(-1)
+		return nodeservicesinternal.ModelSourceStatus{
+			Mode:         nodeservicesinternal.ModelSourceModeSubscription,
+			Runtime:      nodeservicesinternal.ModelSourceRuntimeAntigravity,
+			RuntimeModel: "gemini-4-neon",
+		}, nil
+	}
+	// Hold the computer lock as if a Web POST /model-source is in flight.
+	releaseWebLock, err := app.acquireModelSourceSwitchLock(context.Background(), "lc_test_1")
+	if err != nil {
+		t.Fatalf("acquireModelSourceSwitchLock: %v", err)
+	}
+	cliDone := make(chan typedcard.DecisionResult, 1)
+	go func() {
+		res, _ := app.modelsSourceSwitchExecutor().Execute(context.Background(), typedcard.ClaimedDecision{}, typedcard.CliActionConfirmationRequest{
+			ComputerID:     "lc_test_1",
+			SponsorActorID: "actor_sponsor_1",
+			Params:         omittedModelParams,
+		})
+		cliDone <- res
+	}()
+	select {
+	case <-applyEntered:
+		t.Fatal("CLI executor bypassed acquireModelSourceSwitchLock while Web lock was held")
+	case <-time.After(50 * time.Millisecond):
+	}
+	releaseWebLock()
+	select {
+	case res := <-cliDone:
+		if res.Status != "succeeded" {
+			t.Fatalf("CLI switch after lock release failed: %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for CLI switch after lock release")
+	}
+	if maxConcurrent.Load() != 1 {
+		t.Fatalf("maxConcurrent applies = %d, want 1", maxConcurrent.Load())
 	}
 }

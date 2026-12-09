@@ -6,6 +6,7 @@ import {
   ChartRelationshipIcon,
   RefreshIcon,
   Search01Icon,
+  Shield01Icon,
   ShuffleIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
@@ -93,6 +94,7 @@ import {
   usePeriodReports,
 } from "@/features/memory/wiki-period-reports";
 import { formatEntryShortDate } from "@/features/memory/wiki-report-stream-model";
+import { wikiLivingMessages as livingM } from "./wiki-living.messages";
 import { wikiMessages as m } from "./wiki.messages";
 import "./wiki-home-page.css";
 
@@ -200,6 +202,12 @@ const ProfilePage = lazy(async () => {
   return { default: WikiProfilePage };
 });
 
+const LazyWikiGardenExportDialog = lazy(async () => {
+  const { WikiGardenExportDialog } =
+    await import("./wiki-garden-export-dialog");
+  return { default: WikiGardenExportDialog };
+});
+
 /**
  * Wiki opens directly on generated pages once a Wiki exists (or while one is
  * being written), and opens on Profile beforehand so new readers can configure
@@ -270,6 +278,7 @@ export function WikiHomePage() {
                 tenantId={tenantId}
               />
               <WikiGraphQuickLink tenantId={tenantId} />
+              <WikiPublicGardenButton tenantId={tenantId} />
               <WikiSurpriseButton tenantId={tenantId} />
             </div>
           ) : (
@@ -325,6 +334,36 @@ function WikiGraphQuickLink({ tenantId }: { tenantId: string }) {
       />
       <span>{t(m.knowledgeGraph)}</span>
     </Link>
+  );
+}
+
+/** Lazy-loaded trigger for Public Garden allowlist and immutable snapshot management. */
+function WikiPublicGardenButton({ tenantId }: { tenantId: string }) {
+  const t = useT();
+  const collection = useWikiCollectionPages(tenantId);
+  const [open, setOpen] = useState(false);
+  if (collection.pages.length === 0) return null;
+  return (
+    <>
+      <Button
+        onClick={() => setOpen(true)}
+        size="compact"
+        title={t(livingM.gardenHomeActionHint)}
+        tone="ghost"
+      >
+        <Icon icon={Shield01Icon} className="shrink-0" size={14} />
+        {t(livingM.gardenHomeAction)}
+      </Button>
+      {open ? (
+        <Suspense fallback={null}>
+          <LazyWikiGardenExportDialog
+            initialSection="allowlist"
+            onClose={() => setOpen(false)}
+            tenantId={tenantId}
+          />
+        </Suspense>
+      ) : null}
+    </>
   );
 }
 

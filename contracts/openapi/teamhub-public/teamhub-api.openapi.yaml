@@ -3428,6 +3428,12 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
   /v0/tenants/{tenantId}/personal-wiki/garden-export:
     $ref: '../paths/teamhub-public-wiki-garden.yaml#/exportGarden'
+  /v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals:
+    $ref: '../paths/teamhub-public-wiki-garden.yaml#/publishApprovals'
+  /v0/tenants/{tenantId}/personal-wiki/garden-snapshots:
+    $ref: '../paths/teamhub-public-wiki-garden.yaml#/snapshots'
+  /v0/tenants/{tenantId}/personal-wiki/garden-snapshots/{snapshotId}:
+    $ref: '../paths/teamhub-public-wiki-garden.yaml#/snapshotItem'
   /v0/tenants/{tenantId}/personal-wiki/graph:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -4884,6 +4890,10 @@ paths:
     $ref: '../paths/room-history-shares.yaml#/read'
   /v0/shared-room-history/asset:
     $ref: '../paths/room-history-shares.yaml#/asset'
+  /v0/shared-wiki-garden/read:
+    $ref: '../paths/teamhub-public-wiki-garden.yaml#/sharedRead'
+  /v0/shared-wiki-garden/ask:
+    $ref: '../paths/teamhub-public-wiki-garden.yaml#/sharedAsk'
   /v0/documents/{documentId}/agent-mention-candidates:
     parameters:
       - $ref: '#/components/parameters/DocumentId'

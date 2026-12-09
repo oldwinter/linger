@@ -7436,12 +7436,20 @@ type WikiGardenBlockedResponse struct {
 
 // WikiGardenExportPage defines model for WikiGardenExportPage.
 type WikiGardenExportPage struct {
-	Collection string `json:"collection"`
+	// Allowlisted Whether this page currently passes the fail-closed Public Garden allowlist.
+	Allowlisted *bool  `json:"allowlisted,omitempty"`
+	Collection  string `json:"collection"`
 
 	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	DocumentId        Id                    `json:"document_id"`
-	OriginalMarkdown  string                `json:"original_markdown"`
-	PageKey           string                `json:"page_key"`
+	DocumentId Id `json:"document_id"`
+
+	// FrontmatterPublish Whether this page's YAML frontmatter declares strict boolean publish: true.
+	FrontmatterPublish *bool  `json:"frontmatter_publish,omitempty"`
+	OriginalMarkdown   string `json:"original_markdown"`
+	PageKey            string `json:"page_key"`
+
+	// PublishApproved Whether the owner explicitly approved this page in wiki_page_display_states.publish_approved.
+	PublishApproved   *bool                 `json:"publish_approved,omitempty"`
 	Redactions        []WikiGardenRedaction `json:"redactions"`
 	SanitizedMarkdown string                `json:"sanitized_markdown"`
 	Slug              string                `json:"slug"`
@@ -7464,6 +7472,9 @@ type WikiGardenExportRequest struct {
 
 	// LinkFormat Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
 	LinkFormat *WikiSyncLinkFormat `json:"link_format,omitempty"`
+
+	// OnlyPublished When true (default), strictly exports only pages approved via wiki_page_display_states.publish_approved or strict YAML boolean publish: true. Permanently private collections are always blocked.
+	OnlyPublished *bool `json:"only_published,omitempty"`
 
 	// PageKey Optional Wiki page key (for example topics/architecture.md) to sanitize and export.
 	PageKey *string `json:"page_key,omitempty"`

@@ -22,6 +22,8 @@ const unauthenticatedPaths = new Set<TeamHubApiPath>([
   "/v0/session",
   "/v0/shared-room-history/asset",
   "/v0/shared-room-history/read",
+  "/v0/shared-wiki-garden/ask",
+  "/v0/shared-wiki-garden/read",
 ]);
 
 let silentAuthenticationDepth = 0;

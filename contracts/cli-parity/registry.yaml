@@ -1574,6 +1574,20 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: POST
+    path: /v0/shared-wiki-garden/ask
+    operation_id: askSharedWikiGarden
+    domain: wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Unauthenticated visitor read-only Public Garden snapshot guide consumption endpoint.
+  - method: POST
+    path: /v0/shared-wiki-garden/read
+    operation_id: readSharedWikiGarden
+    domain: wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Unauthenticated visitor read-only Public Garden snapshot consumption endpoint.
   - method: GET
     path: /v0/tasks/{taskId}/conversation
     operation_id: getTaskConversation
@@ -3175,6 +3189,41 @@ operations:
       - wiki
       - export-garden
     server_action: wiki_garden_export
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals
+    operation_id: listPersonalWikiGardenPublishApprovals
+    domain: wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Owner Public Garden allowlist review UI query.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals
+    operation_id: putPersonalWikiGardenPublishApprovals
+    domain: wiki
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Explicit Human Owner publish_approved toggle; autonomous Agents cannot self-approve private Wiki pages for public release.
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-wiki/garden-snapshots
+    operation_id: listPersonalWikiGardenSnapshots
+    domain: wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Owner Public Garden snapshot history UI listing, matching Room history-share controls.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-wiki/garden-snapshots
+    operation_id: createPersonalWikiGardenSnapshot
+    domain: wiki
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Explicit Human Owner confirmation required to freeze and publish an immutable Public Garden snapshot link.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/personal-wiki/garden-snapshots/{snapshotId}
+    operation_id: revokePersonalWikiGardenSnapshot
+    domain: wiki
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Explicit Human Owner revocation of an active Public Garden snapshot link.
   - method: GET
     path: /v0/tenants/{tenantId}/personal-wiki/graph
     operation_id: getPersonalKnowledgeGraphVisualization

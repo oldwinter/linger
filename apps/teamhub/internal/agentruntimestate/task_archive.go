@@ -30,7 +30,11 @@ func ReconcileAlterEgoContextsForTaskArchive(ctx context.Context, queries *store
 		if err != nil {
 			return err
 		}
-		if _, err := TerminateLocalRuns(ctx, queries, runIDs, json.RawMessage(`{"type":"canceled","reason":"task_archived"}`)); err != nil {
+		terminated, err := TerminateLocalRuns(ctx, queries, runIDs, json.RawMessage(`{"type":"canceled","reason":"task_archived"}`))
+		if err != nil {
+			return err
+		}
+		if err := scheduleAgentLocalWorkSettledAfterTx(ctx, queries, contextKey, terminated); err != nil {
 			return err
 		}
 	}

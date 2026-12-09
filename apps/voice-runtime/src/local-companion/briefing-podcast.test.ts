@@ -1,4 +1,6 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -22,6 +24,7 @@ import {
 } from "./voice-clone.js";
 
 const tempDirs: string[] = [];
+const openServers: http.Server[] = [];
 
 async function makeTempDir(): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "linger-briefing-"));
@@ -89,6 +92,14 @@ const sampleBriefingInput: BriefingInput = {
 };
 
 afterEach(async () => {
+  await Promise.all(
+    openServers.splice(0).map(
+      (server) =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        }),
+    ),
+  );
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
@@ -540,6 +551,164 @@ describe("BriefingPodcastProducer", () => {
       client.completeJson({ systemPrompt: "sys", userPrompt: "usr" }),
     ).resolves.toBe('{"ok":true}');
     expect(seenModels).toEqual(["default"]);
+  });
+
+  it("authenticates managed oMLX with Bearer token from omlx-runtime.json and aligns wireID to servedID (#711)", async () => {
+    const expectedKey = "omlx-voice-companion-secret-711";
+    const servedModel = "mlx-community/Qwen3-8B-4bit";
+    const seenRequests: Array<{
+      path: string;
+      auth: string | undefined;
+      cacheStore: string | undefined;
+      model?: string;
+    }> = [];
+
+    const server = http.createServer((req, res) => {
+      const auth = req.headers.authorization;
+      const cacheStore = req.headers["x-omlx-cache-store"] as
+        | string
+        | undefined;
+      if (auth !== `Bearer ${expectedKey}`) {
+        seenRequests.push({ path: req.url ?? "", auth, cacheStore });
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Unauthorized" } }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/v1/models") {
+        seenRequests.push({ path: "/v1/models", auth, cacheStore });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [{ id: "bge-m3-embeddings" }, { id: servedModel }],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const payload = JSON.parse(
+            Buffer.concat(chunks).toString("utf8") || "{}",
+          ) as { model?: string };
+          seenRequests.push({
+            path: "/v1/chat/completions",
+            auth,
+            cacheStore,
+            model: payload.model,
+          });
+          if (payload.model !== servedModel) {
+            res.writeHead(404, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { message: "model not found" } }));
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      title: "Morning Brief",
+                      chapters: [
+                        {
+                          title: "Top Changes",
+                          speakerRole: "podcast_host",
+                          text: "Core Platform approved the migration plan overnight.",
+                        },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    openServers.push(server);
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const dir = await makeTempDir();
+    const descriptorPath = path.join(dir, "omlx-runtime.json");
+    await writeFile(
+      descriptorPath,
+      JSON.stringify({
+        version: 1,
+        base_url: baseUrl,
+        api_key: expectedKey,
+        chat_model: servedModel,
+      }),
+      { mode: 0o600 },
+    );
+
+    // 1. Default :8000 + model:"default" routes to descriptor base_url and authenticates with Bearer key.
+    const defaultClient = new HttpLoopbackLlmClient({
+      endpointUrl: "http://127.0.0.1:8000",
+      model: "default",
+      env: { LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath },
+    });
+    const producer = new BriefingPodcastProducer({ llmClient: defaultClient });
+    const manifest = await producer.produce({
+      input: sampleBriefingInput,
+      style: "solo",
+      synthesizeAudio: false,
+    });
+    expect(manifest.generatedBy).toBe("local_llm");
+
+    // 2. Wire ID with "--" is aligned to servedID via authenticated /v1/models discovery.
+    const wireClient = new HttpLoopbackLlmClient({
+      endpointUrl: baseUrl,
+      model: "mlx-community--Qwen3-8B-4bit",
+      descriptorFile: descriptorPath,
+      env: {},
+    });
+    await expect(
+      wireClient.completeJson({ systemPrompt: "sys", userPrompt: "usr" }),
+    ).resolves.toContain("Morning Brief");
+
+    expect(seenRequests.length).toBeGreaterThanOrEqual(2);
+    for (const req of seenRequests) {
+      expect(req.auth).toBe(`Bearer ${expectedKey}`);
+      expect(req.cacheStore).toBe("off");
+      if (req.path === "/v1/chat/completions") {
+        expect(req.model).toBe(servedModel);
+      }
+    }
+
+    // 3. Never leaks descriptor API key to a different loopback server on another port.
+    let otherAuth: string | undefined;
+    const otherServer = http.createServer((req, res) => {
+      otherAuth = req.headers.authorization;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: '{"ok":true}' } }],
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => {
+      otherServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    openServers.push(otherServer);
+    const otherPort = (otherServer.address() as AddressInfo).port;
+    const otherClient = new HttpLoopbackLlmClient({
+      endpointUrl: `http://127.0.0.1:${otherPort}`,
+      model: "local-custom",
+      descriptorFile: descriptorPath,
+      env: {},
+    });
+    await expect(
+      otherClient.completeJson({ systemPrompt: "sys", userPrompt: "usr" }),
+    ).resolves.toBe('{"ok":true}');
+    expect(otherAuth).toBeUndefined();
   });
 });
 

@@ -19,9 +19,12 @@ func closeContextInputsForMembershipRevocation(ctx context.Context, queries *sto
 	if err != nil {
 		return err
 	}
-	if _, err := TerminateLocalRuns(ctx, queries, runIDs, json.RawMessage(`{"type":"canceled","reason":"room_membership_revoked"}`)); err != nil {
+	terminated, err := TerminateLocalRuns(ctx, queries, runIDs, json.RawMessage(`{"type":"canceled","reason":"room_membership_revoked"}`))
+	if err != nil {
 		return err
 	}
-	_, err = queries.SettleAgentContextInputsForMembershipRevocation(ctx, contextKey)
-	return err
+	if _, err := queries.SettleAgentContextInputsForMembershipRevocation(ctx, contextKey); err != nil {
+		return err
+	}
+	return scheduleAgentLocalWorkSettledAfterTx(ctx, queries, contextKey, terminated)
 }

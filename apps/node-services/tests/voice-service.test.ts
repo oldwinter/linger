@@ -1,8 +1,12 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { serviceCredential, type JsonLogger } from "@linger/service-kit/node";
 import {
+  resolveCompanionLocalLlmEnv,
   startVoiceService,
   VOICE_READY_WAIT_MS,
   VOICE_RECONCILE_POLL_MS,
@@ -955,5 +959,54 @@ describe("voice worker reconcile", () => {
     expect(installModels).toHaveBeenCalledTimes(3);
     expect(spawned).toHaveLength(0);
     await shutdown();
+  });
+
+  it("injects loopback VOICE_LOCAL_LLM_URL and LINGER_OMLX_DESCRIPTOR_FILE without leaking plaintext API keys (#711)", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "linger-voice-omlx-"));
+    try {
+      const descriptorPath = path.join(dir, "omlx-runtime.json");
+      const secretKey = "omlx-voice-secret-do-not-leak";
+      writeFileSync(
+        descriptorPath,
+        JSON.stringify({
+          version: 1,
+          base_url: "http://127.0.0.1:8123",
+          api_key: secretKey,
+          chat_model: "mlx-community/Qwen3-8B-4bit",
+        }),
+        { mode: 0o600 },
+      );
+
+      // Resolves loopback URL from MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE and forwards descriptor path.
+      const resolved = resolveCompanionLocalLlmEnv({
+        MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE: descriptorPath,
+      });
+      expect(resolved).toEqual({
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8123/v1/chat/completions",
+      });
+      expect(JSON.stringify(resolved)).not.toContain(secretKey);
+
+      // Rejects non-loopback VOICE_LOCAL_LLM_URL and falls back to descriptor base_url.
+      const safe = resolveCompanionLocalLlmEnv({
+        VOICE_LOCAL_LLM_URL: "https://remote.example.com/v1",
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+      });
+      expect(safe.VOICE_LOCAL_LLM_URL).toBe(
+        "http://127.0.0.1:8123/v1/chat/completions",
+      );
+
+      // Preserves explicit loopback VOICE_LOCAL_LLM_URL override.
+      const explicit = resolveCompanionLocalLlmEnv({
+        VOICE_LOCAL_LLM_URL: "http://localhost:11434",
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+      });
+      expect(explicit.VOICE_LOCAL_LLM_URL).toBe(
+        "http://localhost:11434/v1/chat/completions",
+      );
+      expect(explicit.LINGER_OMLX_DESCRIPTOR_FILE).toBe(descriptorPath);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

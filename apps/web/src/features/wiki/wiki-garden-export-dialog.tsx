@@ -2,13 +2,18 @@ import {
   Alert02Icon,
   CheckmarkCircle02Icon,
   Copy01Icon,
+  Delete02Icon,
   Download04Icon,
+  LinkSquare02Icon,
+  PencilEdit01Icon,
   RefreshIcon,
+  Shield01Icon,
+  SparklesIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -20,19 +25,31 @@ import {
 } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
+import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { formatDateTime } from "@/lib/date-format";
 
 import { WikiMarkdownDiffView, type WikiDiffViewMode } from "./wiki-diff-view";
 import { wikiLivingMessages as m } from "./wiki-living.messages";
+import { wikiDocumentPath } from "./wiki-routes";
 
 export type WikiGardenLinkFormat = components["schemas"]["WikiSyncLinkFormat"];
 export type WikiGardenExportPage =
   components["schemas"]["WikiGardenExportPage"];
 export type WikiGardenBlockedResponse =
   components["schemas"]["WikiGardenBlockedResponse"];
+export type WikiGardenPublishApprovalItem =
+  components["schemas"]["WikiGardenPublishApprovalItem"];
+export type WikiGardenSnapshotSummary =
+  components["schemas"]["WikiGardenSnapshotSummary"];
 export type WikiGardenExportOutcome =
   | { readonly blocked: false; readonly page: WikiGardenExportPage }
   | { readonly blocked: true; readonly response: WikiGardenBlockedResponse };
+export type WikiGardenCreateSnapshotOutcome =
+  | { readonly blocked: false; readonly snapshot: WikiGardenSnapshotSummary }
+  | { readonly blocked: true; readonly response: WikiGardenBlockedResponse };
+
+export type WikiGardenDialogSection = "preview" | "allowlist" | "snapshots";
 
 type PreviewTab = "diff" | "markdown";
 type CopyState = "idle" | "copied" | "failed";
@@ -47,6 +64,8 @@ function redactionKindMessage(kind: string) {
       return m.gardenRedactionTeamhubLinks;
     case "internal_citations":
       return m.gardenRedactionInternalCitations;
+    case "unpublished_links":
+      return m.gardenRedactionUnpublishedLinks;
     case "personal_emails":
       return m.gardenRedactionPersonalEmails;
     case "phone_numbers":
@@ -131,21 +150,40 @@ function formatMaskedLocation(raw: string, t: ReturnType<typeof useT>): string {
   );
 }
 
+function normalizeFindingFileKey(raw: string | undefined): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .trim()
+    .replace(/\\/gu, "/")
+    .replace(/^\/+/u, "")
+    .replace(/\.md$/iu, "")
+    .toLowerCase();
+}
+
 function GardenOptionCheckbox({
   checked,
+  disabled = false,
   label,
   onChange,
 }: {
   checked: boolean;
+  disabled?: boolean;
   label: string;
   onChange: (next: boolean) => void;
 }) {
   return (
-    <label className="inline-flex min-h-9 cursor-pointer select-none items-center gap-2 text-app-ink sm:min-h-8">
+    <label
+      className={
+        disabled
+          ? "inline-flex min-h-9 cursor-not-allowed select-none items-center gap-2 text-app-muted opacity-70 sm:min-h-8"
+          : "inline-flex min-h-9 cursor-pointer select-none items-center gap-2 text-app-ink sm:min-h-8"
+      }
+    >
       <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
         <input
           checked={checked}
           className="peer sr-only"
+          disabled={disabled}
           onChange={(event) => onChange(event.target.checked)}
           type="checkbox"
         />
@@ -179,7 +217,7 @@ function extractBlockedGardenPayload(
 }
 
 /**
- * Calls TeamHub's authoritative Knowledge Garden secret-scanner and sanitizer.
+ * Calls TeamHub's authoritative Public Garden secret-scanner and sanitizer.
  * Returns `{ blocked: true }` cleanly on HTTP 422 so the UI hard-blocks export
  * and shows redacted finding locations without throwing a generic error.
  */
@@ -205,7 +243,7 @@ export async function requestWikiGardenExport(
     }
     const page = result.data?.pages?.[0];
     if (!page) {
-      throw new Error("Knowledge Garden export returned no matching page.");
+      throw new Error("Public Garden export returned no matching page.");
     }
     return { blocked: false, page };
   } catch (error) {
@@ -215,6 +253,93 @@ export async function requestWikiGardenExport(
     }
     throw error;
   }
+}
+
+export async function fetchWikiGardenPublishApprovals(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+): Promise<readonly WikiGardenPublishApprovalItem[]> {
+  const result = await client.api.GET(
+    "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+    {
+      params: { path: { tenantId } },
+    },
+  );
+  return Array.isArray(result.data?.items) ? result.data.items : [];
+}
+
+export async function updateWikiGardenPublishApprovals(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+  updates: components["schemas"]["PutWikiGardenPublishApprovalsRequest"]["updates"],
+): Promise<readonly WikiGardenPublishApprovalItem[]> {
+  const result = await client.api.PUT(
+    "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+    {
+      params: { path: { tenantId } },
+      body: { updates },
+    },
+  );
+  return Array.isArray(result.data?.items) ? result.data.items : [];
+}
+
+export async function fetchWikiGardenSnapshots(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+): Promise<readonly WikiGardenSnapshotSummary[]> {
+  const result = await client.api.GET(
+    "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+    {
+      params: { path: { tenantId } },
+    },
+  );
+  return Array.isArray(result.data?.items) ? result.data.items : [];
+}
+
+export async function createWikiGardenSnapshot(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+  body: components["schemas"]["CreateWikiGardenSnapshotRequest"],
+): Promise<WikiGardenCreateSnapshotOutcome> {
+  try {
+    const result = await client.api.POST(
+      "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+      {
+        params: { path: { tenantId } },
+        body,
+      },
+    );
+    if (result.response.status === 422) {
+      const blocked = extractBlockedGardenPayload(
+        result.error,
+        "Snapshot blocked: potential secrets were detected.",
+      );
+      if (blocked) return { blocked: true, response: blocked };
+    }
+    if (!result.data) {
+      throw new Error("Public Garden snapshot creation returned no payload.");
+    }
+    return { blocked: false, snapshot: result.data };
+  } catch (error) {
+    if (error instanceof TeamHubError && error.status === 422) {
+      const blocked = extractBlockedGardenPayload(error.details, error.message);
+      if (blocked) return { blocked: true, response: blocked };
+    }
+    throw error;
+  }
+}
+
+export async function revokeWikiGardenSnapshot(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+  snapshotId: string,
+): Promise<void> {
+  await client.api.DELETE(
+    "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots/{snapshotId}",
+    {
+      params: { path: { tenantId, snapshotId } },
+    },
+  );
 }
 
 function triggerMarkdownDownload(
@@ -239,23 +364,125 @@ function triggerMarkdownDownload(
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function buildAbsoluteShareUrl(sharePath: string | undefined): string {
+  if (!sharePath) return "";
+  if (typeof window === "undefined" || !window.location?.origin) {
+    return sharePath;
+  }
+  return `${window.location.origin}${sharePath}`;
+}
+
+function GardenBlockedAlertCard({
+  blockedResponse,
+  fallbackDocumentId,
+  fileToDocumentId,
+  tenantId,
+}: {
+  blockedResponse: WikiGardenBlockedResponse;
+  fallbackDocumentId?: string;
+  fileToDocumentId: ReadonlyMap<string, string>;
+  tenantId: string;
+}) {
+  const t = useT();
+  const findings = Array.isArray(blockedResponse.findings)
+    ? blockedResponse.findings
+    : [];
+
+  return (
+    <div
+      className="flex flex-1 flex-col gap-3 overflow-y-auto rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-4 text-[var(--app-status-danger-text)]"
+      role="alert"
+    >
+      <div className="flex items-start gap-2.5">
+        <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={18} />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-sm font-semibold">{t(m.gardenBlockedTitle)}</p>
+            <span className="rounded-full border border-current/30 px-2 py-0.5 text-[11px] font-medium">
+              {t(m.gardenFindingCount, {
+                count: findings.length,
+              })}
+            </span>
+          </div>
+          <p className="mt-1 text-xs opacity-90">{t(m.gardenBlockedSummary)}</p>
+        </div>
+      </div>
+      <ul className="space-y-1.5 text-xs">
+        {findings.map((finding) => {
+          const sevMsg = severityMessage(finding.severity ?? "");
+          const ruleMsg = secretRuleMessage(finding.rule ?? "");
+          const sevLabel = sevMsg ? t(sevMsg) : finding.severity;
+          const ruleLabel = ruleMsg ? t(ruleMsg) : finding.rule;
+          const matchedDocId =
+            fileToDocumentId.get(normalizeFindingFileKey(finding.file)) ??
+            fallbackDocumentId;
+          return (
+            <li
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-current/20 bg-app-surface/70 px-3 py-2 text-app-ink"
+              data-rule={finding.rule}
+              key={`${finding.file}:${finding.line}:${finding.column}:${finding.rule}`}
+            >
+              <span className="font-mono font-medium [overflow-wrap:anywhere]">
+                {formatMaskedLocation(finding.masked_location ?? "", t)}
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className="rounded bg-[var(--app-status-danger-border)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--app-status-danger-text)]"
+                  title={finding.rule}
+                >
+                  {sevLabel} &middot; {ruleLabel}
+                </span>
+                {matchedDocId ? (
+                  <a
+                    className="inline-flex min-h-7 items-center gap-1 rounded border border-app-border bg-app-surface px-2 py-0.5 text-[11px] font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    href={wikiDocumentPath(tenantId, matchedDocId)}
+                  >
+                    <Icon icon={PencilEdit01Icon} size={11} />
+                    <span>{t(m.gardenBlockedEditPage)}</span>
+                  </a>
+                ) : null}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 /**
- * Secret-scanned & sanitized public Knowledge Garden export dialog with live
- * before/after Markdown diff preview and fail-closed hard block on findings.
+ * Secret-scanned & sanitized Public Garden dialog covering single-page
+ * before/after diff export, explicit fail-closed publish allowlist management,
+ * and immutable Public Garden snapshot creation and revocation.
  */
 export function WikiGardenExportDialog({
   documentId,
+  initialSection,
   tenantId,
   title,
   onClose,
 }: {
-  documentId: string;
+  documentId?: string;
+  initialSection?: WikiGardenDialogSection;
   tenantId: string;
-  title: string;
+  title?: string;
   onClose: () => void;
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+
+  const hasDocumentPreview = Boolean(documentId);
+  const resolvedInitialSection: WikiGardenDialogSection =
+    initialSection && (initialSection !== "preview" || hasDocumentPreview)
+      ? initialSection
+      : hasDocumentPreview
+        ? "preview"
+        : "allowlist";
+
+  const [section, setSection] = useState<WikiGardenDialogSection>(
+    resolvedInitialSection,
+  );
   const [linkFormat, setLinkFormat] =
     useState<WikiGardenLinkFormat>("markdown");
   const [includeFrontmatter, setIncludeFrontmatter] = useState(true);
@@ -263,28 +490,56 @@ export function WikiGardenExportDialog({
   const [previewTab, setPreviewTab] = useState<PreviewTab>("diff");
   const [diffMode, setDiffMode] = useState<WikiDiffViewMode>("inline");
   const [copyState, setCopyState] = useState<CopyState>("idle");
+
+  // Snapshot creation state (guide is strictly opt-in / false by default).
+  const [snapshotTitle, setSnapshotTitle] = useState("");
+  const [snapshotDescription, setSnapshotDescription] = useState("");
+  const [snapshotGuideEnabled, setSnapshotGuideEnabled] = useState(false);
+  const [createdSnapshot, setCreatedSnapshot] =
+    useState<WikiGardenSnapshotSummary | null>(null);
+  const [snapshotBlocked, setSnapshotBlocked] =
+    useState<WikiGardenBlockedResponse | null>(null);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const [snapshotCopyState, setSnapshotCopyState] = useState<CopyState>("idle");
+  const [allowlistError, setAllowlistError] = useState<string | null>(null);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+
   const copyTimerRef = useRef<number | undefined>(undefined);
+  const snapshotCopyTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(
     () => () => {
       window.clearTimeout(copyTimerRef.current);
+      window.clearTimeout(snapshotCopyTimerRef.current);
     },
     [],
   );
 
+  const approvalsQueryKey = useMemo(
+    () => ["teamhub", tenantId, "wiki-garden-publish-approvals"] as const,
+    [tenantId],
+  );
+  const snapshotsQueryKey = useMemo(
+    () => ["teamhub", tenantId, "wiki-garden-snapshots"] as const,
+    [tenantId],
+  );
+
   const exportQuery = useQuery({
+    enabled: Boolean(documentId) && section === "preview",
     queryFn: () =>
       requestWikiGardenExport(client, tenantId, {
         document_id: documentId,
         link_format: linkFormat,
         include_frontmatter: includeFrontmatter,
         anonymize_contacts: anonymizeContacts,
+        only_published: false,
       }),
     queryKey: [
       "teamhub",
       tenantId,
       "wiki-garden-export",
-      documentId,
+      documentId ?? "",
       linkFormat,
       includeFrontmatter,
       anonymizeContacts,
@@ -293,14 +548,100 @@ export function WikiGardenExportDialog({
     staleTime: 0,
   });
 
+  const approvalsQuery = useQuery({
+    enabled: section === "allowlist" || section === "snapshots",
+    queryFn: () => fetchWikiGardenPublishApprovals(client, tenantId),
+    queryKey: approvalsQueryKey,
+    retry: false,
+    staleTime: 0,
+  });
+
+  const snapshotsQuery = useQuery({
+    enabled: section === "snapshots",
+    queryFn: () => fetchWikiGardenSnapshots(client, tenantId),
+    queryKey: snapshotsQueryKey,
+    retry: false,
+    staleTime: 0,
+  });
+
+  const approvalMutation = useMutation({
+    mutationFn: ({
+      pageKey,
+      publishApproved,
+    }: {
+      pageKey: string;
+      publishApproved: boolean;
+    }) =>
+      updateWikiGardenPublishApprovals(client, tenantId, [
+        { page_key: pageKey, publish_approved: publishApproved },
+      ]),
+    onError: () => {
+      setAllowlistError(t(m.gardenAllowlistSaveFailed));
+    },
+    onSuccess: (updatedItems) => {
+      setAllowlistError(null);
+      queryClient.setQueryData(approvalsQueryKey, updatedItems);
+      void queryClient.invalidateQueries({
+        queryKey: ["teamhub", tenantId, "wiki-garden-export"],
+      });
+    },
+  });
+
+  const createSnapshotMutation = useMutation({
+    mutationFn: () =>
+      createWikiGardenSnapshot(client, tenantId, {
+        title: snapshotTitle.trim() || undefined,
+        description: snapshotDescription.trim() || undefined,
+        guide_enabled: snapshotGuideEnabled,
+        link_format: linkFormat,
+        anonymize_contacts: anonymizeContacts,
+      }),
+    onError: () => {
+      setSnapshotBlocked(null);
+      setSnapshotError(t(m.gardenSnapshotPublishFailed));
+    },
+    onSuccess: (outcome) => {
+      setSnapshotError(null);
+      if (outcome.blocked) {
+        setCreatedSnapshot(null);
+        setSnapshotBlocked(outcome.response);
+        return;
+      }
+      setSnapshotBlocked(null);
+      setCreatedSnapshot(outcome.snapshot);
+      setSnapshotTitle("");
+      setSnapshotDescription("");
+      void queryClient.invalidateQueries({ queryKey: snapshotsQueryKey });
+    },
+  });
+
+  const revokeSnapshotMutation = useMutation({
+    mutationFn: (snapshotId: string) =>
+      revokeWikiGardenSnapshot(client, tenantId, snapshotId),
+    onMutate: (snapshotId) => {
+      setRevokeError(null);
+      setRevokingId(snapshotId);
+    },
+    onError: () => {
+      setRevokeError(t(m.gardenSnapshotRevokeFailed));
+    },
+    onSettled: () => {
+      setRevokingId(null);
+    },
+    onSuccess: (_data, snapshotId) => {
+      setRevokeError(null);
+      if (createdSnapshot?.id === snapshotId) {
+        setCreatedSnapshot(null);
+      }
+      void queryClient.invalidateQueries({ queryKey: snapshotsQueryKey });
+    },
+  });
+
   const outcome = exportQuery.data;
   const safePage = outcome && !outcome.blocked ? outcome.page : null;
   const blockedResponse = outcome && outcome.blocked ? outcome.response : null;
   const redactions = Array.isArray(safePage?.redactions)
     ? safePage.redactions
-    : [];
-  const findings = Array.isArray(blockedResponse?.findings)
-    ? blockedResponse.findings
     : [];
   const totalRedactions = redactions.reduce(
     (sum, item) => sum + (Number.isFinite(item?.count) ? item.count : 0),
@@ -315,6 +656,44 @@ export function WikiGardenExportDialog({
     typeof safePage?.original_markdown === "string"
       ? safePage.original_markdown
       : "";
+
+  const approvals = useMemo(
+    () => (Array.isArray(approvalsQuery.data) ? approvalsQuery.data : []),
+    [approvalsQuery.data],
+  );
+  const eligibleApprovals = useMemo(
+    () => approvals.filter((item) => item?.eligible === true),
+    [approvals],
+  );
+  const privateApprovals = useMemo(
+    () => approvals.filter((item) => item?.eligible === false),
+    [approvals],
+  );
+  const allowlistedItems = useMemo(
+    () =>
+      eligibleApprovals.filter(
+        (item) =>
+          item.allowlisted === true ||
+          item.publish_approved === true ||
+          item.frontmatter_publish === true,
+      ),
+    [eligibleApprovals],
+  );
+
+  const fileToDocumentId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of approvals) {
+      if (item?.page_key && item?.document_id) {
+        map.set(normalizeFindingFileKey(item.page_key), item.document_id);
+      }
+    }
+    return map;
+  }, [approvals]);
+
+  const snapshots = useMemo(
+    () => (Array.isArray(snapshotsQuery.data) ? snapshotsQuery.data : []),
+    [snapshotsQuery.data],
+  );
 
   const handleCopy = async () => {
     if (!safePage) return;
@@ -331,23 +710,59 @@ export function WikiGardenExportDialog({
     );
   };
 
+  const handleCopySnapshotLink = async (sharePath: string | undefined) => {
+    const url = buildAbsoluteShareUrl(sharePath);
+    if (!url) return;
+    window.clearTimeout(snapshotCopyTimerRef.current);
+    try {
+      await navigator.clipboard.writeText(url);
+      setSnapshotCopyState("copied");
+    } catch {
+      setSnapshotCopyState("failed");
+    }
+    snapshotCopyTimerRef.current = window.setTimeout(
+      () => setSnapshotCopyState("idle"),
+      COPY_FEEDBACK_MS,
+    );
+  };
+
   const handleDownload = () => {
     if (!safePage) return;
     triggerMarkdownDownload(safePage.slug, sanitizedMarkdown);
   };
+
+  const sectionTabs: readonly {
+    readonly id: WikiGardenDialogSection;
+    readonly label: string;
+  }[] = hasDocumentPreview
+    ? [
+        { id: "preview", label: t(m.gardenSectionPreview) },
+        { id: "allowlist", label: t(m.gardenSectionAllowlist) },
+        { id: "snapshots", label: t(m.gardenSectionSnapshots) },
+      ]
+    : [
+        { id: "allowlist", label: t(m.gardenSectionAllowlist) },
+        { id: "snapshots", label: t(m.gardenSectionSnapshots) },
+      ];
 
   return (
     <ModalDialog
       closeOnBackdrop
       description={
         <span>
-          {title} &middot; {t(m.gardenExportDescription)}
+          {title ? (
+            <>
+              {title} &middot; {t(m.gardenExportDescription)}
+            </>
+          ) : (
+            t(m.gardenExportDescription)
+          )}
         </span>
       }
       footer={
         <div
           className={
-            safePage
+            section === "preview" && safePage
               ? "grid w-full grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:justify-between"
               : "flex w-full flex-wrap items-center justify-between gap-2"
           }
@@ -361,57 +776,69 @@ export function WikiGardenExportDialog({
           >
             {t(commonMessages.close)}
           </Button>
-          <div className="contents sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+
+          {section === "preview" ? (
+            <div className="contents sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+              <Button
+                className="w-full sm:w-auto"
+                disabled={exportQuery.isFetching}
+                onClick={() => void exportQuery.refetch()}
+                size="compact"
+                tone="ghost"
+              >
+                <Icon icon={RefreshIcon} size={14} />
+                <span>{t(m.gardenRetryScan)}</span>
+              </Button>
+              {safePage ? (
+                <>
+                  <Button
+                    className="w-full sm:w-auto"
+                    data-voice-risk="never"
+                    onClick={() => void handleCopy()}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    <Icon
+                      icon={
+                        copyState === "copied"
+                          ? CheckmarkCircle02Icon
+                          : Copy01Icon
+                      }
+                      size={14}
+                    />
+                    <span className="truncate">
+                      {copyState === "copied"
+                        ? t(m.gardenCopied)
+                        : copyState === "failed"
+                          ? t(m.gardenCopyFailed)
+                          : t(m.gardenCopySanitized)}
+                    </span>
+                  </Button>
+                  <Button
+                    className="w-full sm:w-auto"
+                    data-voice-risk="never"
+                    onClick={handleDownload}
+                    size="compact"
+                    tone="primary"
+                  >
+                    <Icon icon={Download04Icon} size={14} />
+                    <span className="truncate">
+                      {t(m.gardenDownloadSanitized)}
+                    </span>
+                  </Button>
+                </>
+              ) : null}
+            </div>
+          ) : section === "allowlist" && allowlistedItems.length > 0 ? (
             <Button
-              className="w-full sm:w-auto"
-              disabled={exportQuery.isFetching}
-              onClick={() => void exportQuery.refetch()}
+              onClick={() => setSection("snapshots")}
               size="compact"
-              tone="ghost"
+              tone="primary"
             >
-              <Icon icon={RefreshIcon} size={14} />
-              <span>{t(m.gardenRetryScan)}</span>
+              <Icon icon={Shield01Icon} size={14} />
+              <span>{t(m.gardenAllowlistNextSnapshots)}</span>
             </Button>
-            {safePage ? (
-              <>
-                <Button
-                  className="w-full sm:w-auto"
-                  data-voice-risk="never"
-                  onClick={() => void handleCopy()}
-                  size="compact"
-                  tone="secondary"
-                >
-                  <Icon
-                    icon={
-                      copyState === "copied"
-                        ? CheckmarkCircle02Icon
-                        : Copy01Icon
-                    }
-                    size={14}
-                  />
-                  <span className="truncate">
-                    {copyState === "copied"
-                      ? t(m.gardenCopied)
-                      : copyState === "failed"
-                        ? t(m.gardenCopyFailed)
-                        : t(m.gardenCopySanitized)}
-                  </span>
-                </Button>
-                <Button
-                  className="w-full sm:w-auto"
-                  data-voice-risk="never"
-                  onClick={handleDownload}
-                  size="compact"
-                  tone="primary"
-                >
-                  <Icon icon={Download04Icon} size={14} />
-                  <span className="truncate">
-                    {t(m.gardenDownloadSanitized)}
-                  </span>
-                </Button>
-              </>
-            ) : null}
-          </div>
+          ) : null}
         </div>
       }
       onClose={onClose}
@@ -419,199 +846,608 @@ export function WikiGardenExportDialog({
       title={t(m.gardenExportTitle)}
     >
       <div className="flex max-h-[76vh] min-h-[20rem] flex-col gap-3 overflow-y-auto sm:max-h-[72vh] sm:overflow-hidden">
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2 text-xs">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="font-medium text-app-muted">
-              {t(m.gardenLinkFormatLabel)}
-            </span>
-            <div className="inline-flex rounded-lg border border-app-border bg-app-surface p-0.5">
+        <div
+          aria-label={t(m.gardenExportTitle)}
+          className="inline-flex w-fit max-w-full flex-wrap rounded-lg border border-app-border bg-app-surface-soft p-0.5 text-xs"
+          role="tablist"
+        >
+          {sectionTabs.map((tab) => {
+            const active = section === tab.id;
+            return (
               <button
-                aria-pressed={linkFormat === "markdown"}
+                aria-selected={active}
                 className={
-                  linkFormat === "markdown"
-                    ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-2.5 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                    : "inline-flex min-h-9 items-center rounded-md px-2.5 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                  active
+                    ? "inline-flex min-h-9 items-center rounded-md bg-app-surface px-3 py-1 font-medium text-app-ink shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                    : "inline-flex min-h-9 items-center rounded-md px-3 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                 }
-                onClick={() => setLinkFormat("markdown")}
+                key={tab.id}
+                onClick={() => setSection(tab.id)}
+                role="tab"
                 type="button"
               >
-                {t(m.gardenLinkFormatMarkdown)}
+                {tab.label}
               </button>
-              <button
-                aria-pressed={linkFormat === "obsidian"}
-                className={
-                  linkFormat === "obsidian"
-                    ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-2.5 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                    : "inline-flex min-h-9 items-center rounded-md px-2.5 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                }
-                onClick={() => setLinkFormat("obsidian")}
-                type="button"
-              >
-                {t(m.gardenLinkFormatObsidian)}
-              </button>
-            </div>
-          </div>
-
-          <GardenOptionCheckbox
-            checked={includeFrontmatter}
-            label={t(m.gardenIncludeFrontmatter)}
-            onChange={setIncludeFrontmatter}
-          />
-
-          <GardenOptionCheckbox
-            checked={anonymizeContacts}
-            label={t(m.gardenAnonymizeContacts)}
-            onChange={setAnonymizeContacts}
-          />
+            );
+          })}
         </div>
 
-        {exportQuery.isPending ? (
-          <div className="flex flex-1 items-center justify-center gap-2 py-12 text-sm text-app-muted">
-            <Spinner />
-            <span>{t(m.gardenScanning)}</span>
-          </div>
-        ) : exportQuery.isError ? (
-          <div
-            className="rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-4 text-sm text-[var(--app-status-danger-text)]"
-            role="alert"
-          >
-            {t(m.gardenScanFailed)}
-          </div>
-        ) : blockedResponse ? (
-          <div
-            className="flex flex-1 flex-col gap-3 overflow-y-auto rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-4 text-[var(--app-status-danger-text)]"
-            role="alert"
-          >
-            <div className="flex items-start gap-2.5">
-              <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={18} />
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <p className="text-sm font-semibold">
-                    {t(m.gardenBlockedTitle)}
-                  </p>
-                  <span className="rounded-full border border-current/30 px-2 py-0.5 text-[11px] font-medium">
-                    {t(m.gardenFindingCount, {
-                      count: findings.length,
-                    })}
-                  </span>
-                </div>
-                <p className="mt-1 text-xs opacity-90">
-                  {t(m.gardenBlockedSummary)}
-                </p>
-              </div>
-            </div>
-            <ul className="space-y-1.5 text-xs">
-              {findings.map((finding) => {
-                const sevMsg = severityMessage(finding.severity ?? "");
-                const ruleMsg = secretRuleMessage(finding.rule ?? "");
-                const sevLabel = sevMsg ? t(sevMsg) : finding.severity;
-                const ruleLabel = ruleMsg ? t(ruleMsg) : finding.rule;
-                return (
-                  <li
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-current/20 bg-app-surface/70 px-3 py-2 text-app-ink"
-                    data-rule={finding.rule}
-                    key={`${finding.file}:${finding.line}:${finding.column}:${finding.rule}`}
-                  >
-                    <span className="font-mono font-medium [overflow-wrap:anywhere]">
-                      {formatMaskedLocation(finding.masked_location ?? "", t)}
-                    </span>
-                    <span
-                      className="rounded bg-[var(--app-status-danger-border)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--app-status-danger-text)]"
-                      title={finding.rule}
-                    >
-                      {sevLabel} &middot; {ruleLabel}
-                    </span>
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
-        ) : safePage ? (
+        {section === "preview" ? (
           <>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="inline-flex items-center gap-1 rounded-full border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-2.5 py-0.5 font-medium text-[var(--app-status-success-text)]">
-                  <Icon icon={CheckmarkCircle02Icon} size={13} />
-                  <span>{t(m.gardenSafeBadge)}</span>
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-medium text-app-muted">
+                  {t(m.gardenLinkFormatLabel)}
                 </span>
-                <span className="text-app-muted">
-                  {totalRedactions > 0
-                    ? t(m.gardenRedactionCount, { count: totalRedactions })
-                    : t(m.gardenNoRedactions)}
-                </span>
+                <div className="inline-flex rounded-lg border border-app-border bg-app-surface p-0.5">
+                  <button
+                    aria-pressed={linkFormat === "markdown"}
+                    className={
+                      linkFormat === "markdown"
+                        ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-2.5 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                        : "inline-flex min-h-9 items-center rounded-md px-2.5 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                    }
+                    onClick={() => setLinkFormat("markdown")}
+                    type="button"
+                  >
+                    {t(m.gardenLinkFormatMarkdown)}
+                  </button>
+                  <button
+                    aria-pressed={linkFormat === "obsidian"}
+                    className={
+                      linkFormat === "obsidian"
+                        ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-2.5 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                        : "inline-flex min-h-9 items-center rounded-md px-2.5 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                    }
+                    onClick={() => setLinkFormat("obsidian")}
+                    type="button"
+                  >
+                    {t(m.gardenLinkFormatObsidian)}
+                  </button>
+                </div>
               </div>
 
-              <div className="inline-flex rounded-lg border border-app-border bg-app-surface p-0.5 text-xs">
-                <button
-                  aria-pressed={previewTab === "diff"}
-                  className={
-                    previewTab === "diff"
-                      ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-3 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                      : "inline-flex min-h-9 items-center rounded-md px-3 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                  }
-                  onClick={() => setPreviewTab("diff")}
-                  type="button"
-                >
-                  {t(m.gardenTabDiff)}
-                </button>
-                <button
-                  aria-pressed={previewTab === "markdown"}
-                  className={
-                    previewTab === "markdown"
-                      ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-3 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                      : "inline-flex min-h-9 items-center rounded-md px-3 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                  }
-                  onClick={() => setPreviewTab("markdown")}
-                  type="button"
-                >
-                  {t(m.gardenTabMarkdown)}
-                </button>
-              </div>
+              <GardenOptionCheckbox
+                checked={includeFrontmatter}
+                label={t(m.gardenIncludeFrontmatter)}
+                onChange={setIncludeFrontmatter}
+              />
+
+              <GardenOptionCheckbox
+                checked={anonymizeContacts}
+                label={t(m.gardenAnonymizeContacts)}
+                onChange={setAnonymizeContacts}
+              />
             </div>
 
-            {redactions.length > 0 ? (
+            {exportQuery.isPending ? (
+              <div className="flex flex-1 items-center justify-center gap-2 py-12 text-sm text-app-muted">
+                <Spinner />
+                <span>{t(m.gardenScanning)}</span>
+              </div>
+            ) : exportQuery.isError ? (
               <div
-                className="flex flex-nowrap gap-1.5 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible sm:pb-0"
-                data-testid="garden-redaction-pills"
+                className="rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-4 text-sm text-[var(--app-status-danger-text)]"
+                role="alert"
               >
-                {redactions.map((item) => {
-                  const kindMsg = redactionKindMessage(item.kind);
-                  const label = kindMsg ? t(kindMsg) : item.description;
-                  return (
-                    <span
-                      className="shrink-0 whitespace-nowrap rounded-md border border-app-border bg-app-surface-soft px-2 py-1 text-[11px] text-app-muted"
-                      key={item.kind}
-                      title={label}
-                    >
-                      {label} ({item.count})
+                {t(m.gardenScanFailed)}
+              </div>
+            ) : blockedResponse ? (
+              <GardenBlockedAlertCard
+                blockedResponse={blockedResponse}
+                fallbackDocumentId={documentId}
+                fileToDocumentId={fileToDocumentId}
+                tenantId={tenantId}
+              />
+            ) : safePage ? (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1 rounded-full border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-2.5 py-0.5 font-medium text-[var(--app-status-success-text)]">
+                      <Icon icon={CheckmarkCircle02Icon} size={13} />
+                      <span>{t(m.gardenSafeBadge)}</span>
                     </span>
-                  );
-                })}
+                    {safePage.allowlisted === true ? (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-app-border bg-app-surface-soft px-2.5 py-0.5 font-medium text-app-ink">
+                        <Icon icon={Shield01Icon} size={12} />
+                        <span>{t(m.gardenPageAllowlistedBadge)}</span>
+                      </span>
+                    ) : null}
+                    <span className="text-app-muted">
+                      {totalRedactions > 0
+                        ? t(m.gardenRedactionCount, { count: totalRedactions })
+                        : t(m.gardenNoRedactions)}
+                    </span>
+                  </div>
+
+                  <div className="inline-flex rounded-lg border border-app-border bg-app-surface p-0.5 text-xs">
+                    <button
+                      aria-pressed={previewTab === "diff"}
+                      className={
+                        previewTab === "diff"
+                          ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-3 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                          : "inline-flex min-h-9 items-center rounded-md px-3 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                      }
+                      onClick={() => setPreviewTab("diff")}
+                      type="button"
+                    >
+                      {t(m.gardenTabDiff)}
+                    </button>
+                    <button
+                      aria-pressed={previewTab === "markdown"}
+                      className={
+                        previewTab === "markdown"
+                          ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-3 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                          : "inline-flex min-h-9 items-center rounded-md px-3 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                      }
+                      onClick={() => setPreviewTab("markdown")}
+                      type="button"
+                    >
+                      {t(m.gardenTabMarkdown)}
+                    </button>
+                  </div>
+                </div>
+
+                {safePage.allowlisted === false ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2 text-xs text-app-muted">
+                    <span>{t(m.gardenPageNotAllowlistedHint)}</span>
+                    <button
+                      className="font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={() => setSection("allowlist")}
+                      type="button"
+                    >
+                      {t(m.gardenSectionAllowlist)}
+                    </button>
+                  </div>
+                ) : null}
+
+                {redactions.length > 0 ? (
+                  <div
+                    className="flex flex-nowrap gap-1.5 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible sm:pb-0"
+                    data-testid="garden-redaction-pills"
+                  >
+                    {redactions.map((item) => {
+                      const kindMsg = redactionKindMessage(item.kind);
+                      const label = kindMsg ? t(kindMsg) : item.description;
+                      return (
+                        <span
+                          className="shrink-0 whitespace-nowrap rounded-md border border-app-border bg-app-surface-soft px-2 py-1 text-[11px] text-app-muted"
+                          key={item.kind}
+                          title={label}
+                        >
+                          {label} ({item.count})
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                <div className="min-h-[16rem] flex-1 overflow-y-auto sm:min-h-0">
+                  {previewTab === "diff" ? (
+                    <WikiMarkdownDiffView
+                      after={sanitizedMarkdown}
+                      baseLabel={t(m.gardenBeforeLabel)}
+                      before={originalMarkdown}
+                      mode={diffMode}
+                      onModeChange={setDiffMode}
+                      targetLabel={t(m.gardenAfterLabel)}
+                    />
+                  ) : (
+                    <pre className="max-h-[45vh] overflow-auto rounded-lg border border-app-border bg-app-surface-soft p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-app-ink">
+                      {sanitizedMarkdown}
+                    </pre>
+                  )}
+                </div>
+
+                <p className="text-[11px] text-app-muted">
+                  {t(m.gardenConfirmHint)}
+                </p>
+              </>
+            ) : null}
+          </>
+        ) : section === "allowlist" ? (
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2.5 text-xs">
+              <p className="text-app-body">{t(m.gardenAllowlistSummary)}</p>
+              {!approvalsQuery.isPending && !approvalsQuery.isError ? (
+                <span className="shrink-0 rounded-full border border-app-border bg-app-surface px-2.5 py-0.5 font-medium text-app-ink">
+                  {t(m.gardenAllowlistCount, {
+                    approved: allowlistedItems.length,
+                    eligible: eligibleApprovals.length,
+                  })}
+                </span>
+              ) : null}
+            </div>
+
+            {allowlistError ? (
+              <p
+                className="rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2 text-xs text-[var(--app-status-danger-text)]"
+                role="alert"
+              >
+                {allowlistError}
+              </p>
+            ) : null}
+
+            {approvalsQuery.isPending ? (
+              <div className="flex flex-1 items-center justify-center gap-2 py-12 text-sm text-app-muted">
+                <Spinner />
+                <span>{t(m.gardenAllowlistLoading)}</span>
+              </div>
+            ) : approvalsQuery.isError ? (
+              <div
+                className="rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-4 text-sm text-[var(--app-status-danger-text)]"
+                role="alert"
+              >
+                {t(m.gardenAllowlistLoadFailed)}
+              </div>
+            ) : (
+              <>
+                <section aria-label={t(m.gardenAllowlistEligibleHeading)}>
+                  <h3 className="mb-2 text-xs font-semibold text-app-ink">
+                    {t(m.gardenAllowlistEligibleHeading)}
+                  </h3>
+                  {eligibleApprovals.length === 0 ? (
+                    <p className="rounded-lg border border-app-border bg-app-surface-soft px-3 py-4 text-xs text-app-muted">
+                      {t(m.gardenAllowlistNoEligible)}
+                    </p>
+                  ) : (
+                    <ul className="space-y-1.5 text-xs">
+                      {eligibleApprovals.map((item) => {
+                        const checked = item.publish_approved === true;
+                        const isAllowlisted =
+                          item.allowlisted === true ||
+                          checked ||
+                          item.frontmatter_publish === true;
+                        return (
+                          <li
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-app-border bg-app-surface px-3 py-2"
+                            key={item.page_key}
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <GardenOptionCheckbox
+                                checked={checked}
+                                disabled={approvalMutation.isPending}
+                                label={item.title || item.page_key}
+                                onChange={(next) =>
+                                  approvalMutation.mutate({
+                                    pageKey: item.page_key,
+                                    publishApproved: next,
+                                  })
+                                }
+                              />
+                              <span className="truncate rounded border border-app-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] text-app-muted">
+                                {item.collection}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {item.frontmatter_publish === true ? (
+                                <span className="rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-muted">
+                                  {t(m.gardenAllowlistFrontmatterBadge)}
+                                </span>
+                              ) : null}
+                              {isAllowlisted ? (
+                                <span className="rounded-full border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--app-status-success-text)]">
+                                  {t(m.gardenAllowlistApprovedBadge)}
+                                </span>
+                              ) : null}
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </section>
+
+                {privateApprovals.length > 0 ? (
+                  <section
+                    aria-label={t(m.gardenAllowlistPrivateHeading, {
+                      count: privateApprovals.length,
+                    })}
+                    className="rounded-lg border border-app-border bg-app-surface-soft p-3"
+                  >
+                    <h3 className="text-xs font-semibold text-app-muted">
+                      {t(m.gardenAllowlistPrivateHeading, {
+                        count: privateApprovals.length,
+                      })}
+                    </h3>
+                    <p className="mt-0.5 text-[11px] text-app-muted">
+                      {t(m.gardenAllowlistPrivateHint)}
+                    </p>
+                    <ul className="mt-2 space-y-1 text-xs">
+                      {privateApprovals.map((item) => (
+                        <li
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-app-border/70 bg-app-surface/70 px-2.5 py-1.5 text-app-muted"
+                          key={item.page_key}
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className="truncate font-medium">
+                              {item.title || item.page_key}
+                            </span>
+                            <span className="rounded border border-app-border px-1.5 py-0.5 text-[10px]">
+                              {item.collection}
+                            </span>
+                          </div>
+                          <span className="text-[11px]">
+                            {t(m.gardenAllowlistPrivateLocked)}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                ) : null}
+              </>
+            )}
+          </div>
+        ) : (
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
+            {createdSnapshot ? (
+              <div
+                className="rounded-lg border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] p-3 text-xs text-[var(--app-status-success-text)]"
+                role="status"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-semibold">
+                    {t(m.gardenSnapshotCreatedTitle)}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      onClick={() =>
+                        void handleCopySnapshotLink(createdSnapshot.share_path)
+                      }
+                      size="compact"
+                      tone="secondary"
+                    >
+                      <Icon
+                        icon={
+                          snapshotCopyState === "copied"
+                            ? CheckmarkCircle02Icon
+                            : Copy01Icon
+                        }
+                        size={13}
+                      />
+                      <span>
+                        {snapshotCopyState === "copied"
+                          ? t(m.gardenSnapshotCopiedLink)
+                          : snapshotCopyState === "failed"
+                            ? t(m.gardenCopyFailed)
+                            : t(m.gardenSnapshotCopyLink)}
+                      </span>
+                    </Button>
+                    {createdSnapshot.share_path ? (
+                      <a
+                        className="inline-flex min-h-8 items-center gap-1 rounded-md border border-app-border bg-app-surface px-2.5 py-1 font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        href={createdSnapshot.share_path}
+                        rel="noopener noreferrer"
+                        target="_blank"
+                      >
+                        <Icon icon={LinkSquare02Icon} size={13} />
+                        <span>{t(m.gardenSnapshotOpenLink)}</span>
+                      </a>
+                    ) : null}
+                  </div>
+                </div>
+                <p className="mt-1 opacity-90">
+                  {t(m.gardenSnapshotCreatedHint)}
+                </p>
+                {createdSnapshot.share_path ? (
+                  <code className="mt-2 block overflow-x-auto rounded border border-current/20 bg-app-surface px-2.5 py-1.5 font-mono text-[11px] text-app-ink">
+                    {buildAbsoluteShareUrl(createdSnapshot.share_path)}
+                  </code>
+                ) : null}
               </div>
             ) : null}
 
-            <div className="min-h-[16rem] flex-1 overflow-y-auto sm:min-h-0">
-              {previewTab === "diff" ? (
-                <WikiMarkdownDiffView
-                  after={sanitizedMarkdown}
-                  baseLabel={t(m.gardenBeforeLabel)}
-                  before={originalMarkdown}
-                  mode={diffMode}
-                  onModeChange={setDiffMode}
-                  targetLabel={t(m.gardenAfterLabel)}
-                />
-              ) : (
-                <pre className="max-h-[45vh] overflow-auto rounded-lg border border-app-border bg-app-surface-soft p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-app-ink">
-                  {sanitizedMarkdown}
-                </pre>
-              )}
-            </div>
+            {snapshotBlocked ? (
+              <GardenBlockedAlertCard
+                blockedResponse={snapshotBlocked}
+                fileToDocumentId={fileToDocumentId}
+                tenantId={tenantId}
+              />
+            ) : null}
 
-            <p className="text-[11px] text-app-muted">
-              {t(m.gardenConfirmHint)}
-            </p>
-          </>
-        ) : null}
+            {snapshotError ? (
+              <p
+                className="rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2 text-xs text-[var(--app-status-danger-text)]"
+                role="alert"
+              >
+                {snapshotError}
+              </p>
+            ) : null}
+
+            <section className="rounded-lg border border-app-border bg-app-surface-soft p-3 text-xs">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-semibold text-app-ink">
+                  {t(m.gardenSnapshotsPreviewHeading, {
+                    count: allowlistedItems.length,
+                  })}
+                </h3>
+                <button
+                  className="font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={() => setSection("allowlist")}
+                  type="button"
+                >
+                  {t(m.gardenSectionAllowlist)}
+                </button>
+              </div>
+              {approvalsQuery.isPending ? (
+                <div className="flex items-center gap-2 py-2 text-app-muted">
+                  <Spinner size={14} />
+                  <span>{t(m.gardenAllowlistLoading)}</span>
+                </div>
+              ) : allowlistedItems.length === 0 ? (
+                <p className="text-app-muted">
+                  {t(m.gardenSnapshotsPreviewEmpty)}
+                </p>
+              ) : (
+                <ul className="flex flex-wrap gap-1.5">
+                  {allowlistedItems.map((item) => (
+                    <li
+                      className="inline-flex items-center gap-1.5 rounded-md border border-app-border bg-app-surface px-2 py-1 text-[11px] text-app-ink"
+                      key={item.page_key}
+                    >
+                      <span className="font-medium">
+                        {item.title || item.page_key}
+                      </span>
+                      <span className="text-app-muted">
+                        ({item.collection})
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <label className="flex flex-col gap-1">
+                  <span className="font-medium text-app-muted">
+                    {t(m.gardenSnapshotTitleLabel)}
+                  </span>
+                  <input
+                    className="h-9 rounded-lg border border-app-border bg-app-surface px-2.5 text-xs text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
+                    maxLength={200}
+                    onChange={(event) => setSnapshotTitle(event.target.value)}
+                    placeholder={t(m.gardenSnapshotTitlePlaceholder)}
+                    type="text"
+                    value={snapshotTitle}
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="font-medium text-app-muted">
+                    {t(m.gardenSnapshotDescriptionLabel)}
+                  </span>
+                  <input
+                    className="h-9 rounded-lg border border-app-border bg-app-surface px-2.5 text-xs text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
+                    maxLength={1000}
+                    onChange={(event) =>
+                      setSnapshotDescription(event.target.value)
+                    }
+                    placeholder={t(m.gardenSnapshotDescriptionPlaceholder)}
+                    type="text"
+                    value={snapshotDescription}
+                  />
+                </label>
+              </div>
+
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                <GardenOptionCheckbox
+                  checked={snapshotGuideEnabled}
+                  label={t(m.gardenSnapshotGuideToggle)}
+                  onChange={setSnapshotGuideEnabled}
+                />
+                <Button
+                  disabled={
+                    allowlistedItems.length === 0 ||
+                    createSnapshotMutation.isPending
+                  }
+                  onClick={() => createSnapshotMutation.mutate()}
+                  size="compact"
+                  tone="primary"
+                >
+                  <Icon icon={Shield01Icon} size={14} />
+                  <span>
+                    {createSnapshotMutation.isPending
+                      ? t(m.gardenSnapshotPublishing)
+                      : t(m.gardenSnapshotPublishAction)}
+                  </span>
+                </Button>
+              </div>
+            </section>
+
+            <section aria-label={t(m.gardenSnapshotsListHeading)}>
+              <h3 className="mb-2 text-xs font-semibold text-app-ink">
+                {t(m.gardenSnapshotsListHeading)}
+              </h3>
+              {revokeError ? (
+                <p
+                  className="mb-2 rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2 text-xs text-[var(--app-status-danger-text)]"
+                  role="alert"
+                >
+                  {revokeError}
+                </p>
+              ) : null}
+              {snapshotsQuery.isPending ? (
+                <div className="flex items-center gap-2 py-6 text-xs text-app-muted">
+                  <Spinner size={14} />
+                  <span>{t(m.gardenSnapshotsLoading)}</span>
+                </div>
+              ) : snapshotsQuery.isError ? (
+                <p
+                  className="rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-3 text-xs text-[var(--app-status-danger-text)]"
+                  role="alert"
+                >
+                  {t(m.gardenSnapshotsLoadFailed)}
+                </p>
+              ) : snapshots.length === 0 ? (
+                <p className="rounded-lg border border-app-border bg-app-surface-soft px-3 py-4 text-xs text-app-muted">
+                  {t(m.gardenSnapshotsListEmpty)}
+                </p>
+              ) : (
+                <ul className="space-y-1.5 text-xs">
+                  {snapshots.map((snap) => (
+                    <li
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-app-border bg-app-surface px-3 py-2.5"
+                      key={snap.id}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate font-medium text-app-ink">
+                            {snap.title}
+                          </span>
+                          <span className="rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-muted">
+                            {t(m.gardenSnapshotPageCount, {
+                              count: Number.isFinite(snap.page_count)
+                                ? snap.page_count
+                                : 0,
+                            })}
+                          </span>
+                          {snap.guide_enabled ? (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-ink">
+                              <Icon icon={SparklesIcon} size={11} />
+                              <span>{t(m.gardenSnapshotGuideBadge)}</span>
+                            </span>
+                          ) : null}
+                          <span
+                            className={
+                              snap.revoked
+                                ? "rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-muted"
+                                : "rounded-full border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--app-status-success-text)]"
+                            }
+                          >
+                            {snap.revoked
+                              ? t(m.gardenSnapshotRevokedBadge)
+                              : t(m.gardenSnapshotActiveBadge)}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-[11px] text-app-muted">
+                          {formatDateTime(
+                            snap.created_at,
+                            undefined,
+                            formatLocale(),
+                          )}
+                        </p>
+                      </div>
+                      {!snap.revoked ? (
+                        <Button
+                          data-voice-risk="confirm"
+                          disabled={revokingId === snap.id}
+                          onClick={() => revokeSnapshotMutation.mutate(snap.id)}
+                          size="compact"
+                          tone="ghost"
+                        >
+                          <Icon icon={Delete02Icon} size={13} />
+                          <span>
+                            {revokingId === snap.id
+                              ? t(m.gardenSnapshotRevoking)
+                              : t(m.gardenSnapshotRevokeAction)}
+                          </span>
+                        </Button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
+        )}
       </div>
     </ModalDialog>
   );

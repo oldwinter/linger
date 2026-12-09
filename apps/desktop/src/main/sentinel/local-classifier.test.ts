@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -22,6 +25,7 @@ import {
 } from "./types.js";
 
 const openServers: http.Server[] = [];
+const tempDirs: string[] = [];
 
 afterEach(async () => {
   await Promise.all(
@@ -32,6 +36,12 @@ afterEach(async () => {
         }),
     ),
   );
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 async function startLoopbackClassifierServer(
@@ -472,5 +482,151 @@ describe("local-classifier", () => {
     });
     expect(res.decision).toBe("ignore");
     expect(canceled).toBe(true);
+  });
+
+  it("authenticates managed oMLX with Bearer token from omlx-runtime.json and aligns wireID to servedID (#711)", async () => {
+    const expectedKey = "omlx-sentinel-secret-711";
+    const servedModel = "mlx-community/Qwen3-8B-4bit";
+    const seenAuths: Array<{
+      path: string;
+      auth: string | undefined;
+      model?: string;
+    }> = [];
+
+    const server = http.createServer((req, res) => {
+      const auth = req.headers.authorization;
+      if (auth !== `Bearer ${expectedKey}`) {
+        seenAuths.push({ path: req.url ?? "", auth });
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Unauthorized" } }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/v1/models") {
+        seenAuths.push({ path: "/v1/models", auth });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [{ id: "bge-m3-embeddings" }, { id: servedModel }],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const payload = JSON.parse(
+            Buffer.concat(chunks).toString("utf8") || "{}",
+          ) as { model?: string };
+          seenAuths.push({
+            path: "/v1/chat/completions",
+            auth,
+            model: payload.model,
+          });
+          if (payload.model !== servedModel) {
+            res.writeHead(404, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { message: "model not found" } }));
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      decision: "quick_note_prompt",
+                      confidence: 0.94,
+                      suggestedAction: "Archive PDF invoice",
+                      reason: "Authenticated oMLX match",
+                    }),
+                  },
+                },
+              ],
+            }),
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    openServers.push(server);
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const dir = mkdtempSync(path.join(os.tmpdir(), "linger-sentinel-omlx-"));
+    tempDirs.push(dir);
+    const descriptorPath = path.join(dir, "omlx-runtime.json");
+    writeFileSync(
+      descriptorPath,
+      JSON.stringify({
+        version: 1,
+        base_url: baseUrl,
+        api_key: expectedKey,
+        chat_model: servedModel,
+      }),
+      { mode: 0o600 },
+    );
+
+    const rule = compileRule(
+      {
+        id: "r-omlx-auth",
+        name: "Invoices",
+        naturalCondition: "When I download a PDF invoice",
+        preferredAction: "quick_note_prompt",
+        enabled: true,
+        sources: ["downloads"],
+      },
+      60_000,
+    );
+
+    const client = createLoopbackModelClassifier({
+      descriptorFile: descriptorPath,
+      env: {},
+    });
+
+    // Wire ID with "--" is aligned to servedID and default :8000 routes to descriptor base_url.
+    const outWire = await client({
+      endpointUrl: DEFAULT_SENTINEL_CONFIG.localModelUrl,
+      modelId: "mlx-community--Qwen3-8B-4bit",
+      timeoutMs: 5_000,
+      systemPrompt: "classify",
+      userPrompt: "invoice",
+      event: makeInvoiceDownload(5_000),
+      match: {
+        rule,
+        matchedSignals: ["extension:.pdf"],
+        recentOccurrences: 1,
+      },
+    });
+    expect(outWire.decision).toBe("quick_note_prompt");
+    expect(outWire.confidence).toBe(0.94);
+
+    // "auto" also discovers servedID with Bearer auth on /v1/models.
+    const outAuto = await client({
+      endpointUrl: `${baseUrl}/v1/chat/completions`,
+      modelId: "auto",
+      timeoutMs: 5_000,
+      systemPrompt: "classify",
+      userPrompt: "invoice",
+      event: makeInvoiceDownload(6_000),
+      match: {
+        rule,
+        matchedSignals: ["extension:.pdf"],
+        recentOccurrences: 1,
+      },
+    });
+    expect(outAuto.decision).toBe("quick_note_prompt");
+    expect(seenAuths.length).toBeGreaterThanOrEqual(2);
+    for (const entry of seenAuths) {
+      expect(entry.auth).toBe(`Bearer ${expectedKey}`);
+      if (entry.path === "/v1/chat/completions") {
+        expect(entry.model).toBe(servedModel);
+      }
+    }
   });
 });

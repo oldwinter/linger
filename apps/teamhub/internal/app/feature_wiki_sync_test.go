@@ -25,13 +25,25 @@ import (
 )
 
 type stubWikiSyncStore struct {
-	wiki        document.PersonalWiki
-	wikiErr     error
-	revision    document.WikiDocumentRevision
-	revisionErr error
-	bodies      map[string]string
-	accountID   string
-	accountErr  error
+	wiki            document.PersonalWiki
+	wikiErr         error
+	revision        document.WikiDocumentRevision
+	revisionErr     error
+	bodies          map[string]string
+	accountID       string
+	accountErr      error
+	publishApproved map[string]bool
+}
+
+func (s *stubWikiSyncStore) ListPublishApprovedPageKeys(_ context.Context, _, _ string) (map[string]bool, error) {
+	if s.publishApproved == nil {
+		return map[string]bool{}, nil
+	}
+	out := make(map[string]bool, len(s.publishApproved))
+	for k, v := range s.publishApproved {
+		out[k] = v
+	}
+	return out, nil
 }
 
 func (s *stubWikiSyncStore) GetPersonalWiki(_ context.Context, _, _ string) (document.PersonalWiki, error) {
@@ -409,6 +421,10 @@ func TestWikiGardenExportSanitizesAndHardBlocksSecrets(t *testing.T) {
 
 	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
 	cleanMD := strings.Join([]string{
+		"---",
+		"publish: true",
+		"---",
+		"",
 		"# Hybrid Search ADR",
 		"",
 		"Reviewed with [Alice](../contacts/alice.md) via [chat](teamhub://room/room_0123456789abcdef).",
@@ -420,8 +436,9 @@ func TestWikiGardenExportSanitizesAndHardBlocksSecrets(t *testing.T) {
 		"- Private thread room_0123456789abcdef",
 		"- Public RFC https://example.org/rfc",
 	}, "\n")
+	archMD := "---\npublish: true\n---\n\n# Architecture\n\nPublic architecture overview.\n"
 	syntheticSecret := "sk" + "-proj-" + strings.Repeat("Ab3d9Z", 5)
-	secretMD := "# Leaky Note\n\nOPENAI_API_KEY=" + syntheticSecret + "\n"
+	secretMD := "---\npublish: true\n---\n\n# Leaky Note\n\nOPENAI_API_KEY=" + syntheticSecret + "\n"
 
 	wikiStore := &stubWikiSyncStore{
 		wiki: document.PersonalWiki{
@@ -440,6 +457,13 @@ func TestWikiGardenExportSanitizesAndHardBlocksSecrets(t *testing.T) {
 					SizeBytes:         int64(len(cleanMD)),
 				},
 				{
+					PageKey:           "topics/architecture.md",
+					DocumentID:        "document_arch3333333",
+					DocumentVersionID: "version_arch3333333",
+					SHA256:            shaHex(archMD),
+					SizeBytes:         int64(len(archMD)),
+				},
+				{
 					PageKey:           "topics/leaky.md",
 					DocumentID:        "document_leaky2222222",
 					DocumentVersionID: "version_leaky2222222",
@@ -450,6 +474,7 @@ func TestWikiGardenExportSanitizesAndHardBlocksSecrets(t *testing.T) {
 		},
 		bodies: map[string]string{
 			"document_clean1111111:version_clean1111111": cleanMD,
+			"document_arch3333333:version_arch3333333":   archMD,
 			"document_leaky2222222:version_leaky2222222": secretMD,
 		},
 	}
@@ -557,11 +582,13 @@ func TestWikiGardenExportSanitizesAndHardBlocksSecrets(t *testing.T) {
 		}
 	})
 
-	t.Run("unfiltered batch export defaults to public collections and excludes private collections and index", func(t *testing.T) {
-		publicTopic := "# Public Topic\n\nSafe engineering note.\n"
-		privateContact := "# Alice\n\nPersonal dossier.\n"
-		privateSession := "# 1:1 Chat\n\nPrivate transcript.\n"
-		rootIndex := "# Index\n\nLists private contacts.\n"
+	t.Run("unfiltered batch export defaults to fail-closed allowlist and blocks private collections even with publish: true", func(t *testing.T) {
+		publicTopic := "---\npublish: true\n---\n\n# Public Topic\n\nSafe engineering note.\n"
+		unpublishedTopic := "# Draft Topic\n\nNot approved yet.\n"
+		nonBoolPublish := "---\npublish: \"true\"\n---\n\n# String Publish\n\nMust be rejected.\n"
+		privateContact := "---\npublish: true\n---\n\n# Alice\n\nPersonal dossier.\n"
+		privateSession := "---\npublish: true\n---\n\n# 1:1 Chat\n\nPrivate transcript.\n"
+		rootIndex := "---\npublish: true\n---\n\n# Index\n\nLists private contacts.\n"
 		filteredApp := &App{
 			agentAuth:           stubConnectorAuthorizer{auth: wikiSyncTestAuth()},
 			externalAttribution: stubExternalAttribution{},
@@ -572,15 +599,23 @@ func TestWikiGardenExportSanitizesAndHardBlocksSecrets(t *testing.T) {
 					Pages: []document.WikiDocumentPage{
 						{PageKey: "index.md", DocumentID: "doc_idx", DocumentVersionID: "v_idx", SHA256: shaHex(rootIndex)},
 						{PageKey: "topics/public.md", DocumentID: "doc_pub", DocumentVersionID: "v_pub", SHA256: shaHex(publicTopic)},
+						{PageKey: "topics/draft.md", DocumentID: "doc_draft", DocumentVersionID: "v_draft", SHA256: shaHex(unpublishedTopic)},
+						{PageKey: "topics/non-bool.md", DocumentID: "doc_str", DocumentVersionID: "v_str", SHA256: shaHex(nonBoolPublish)},
 						{PageKey: "contacts/alice.md", DocumentID: "doc_cnt", DocumentVersionID: "v_cnt", SHA256: shaHex(privateContact)},
 						{PageKey: "sessions/chat-1.md", DocumentID: "doc_ses", DocumentVersionID: "v_ses", SHA256: shaHex(privateSession)},
 					},
 				},
 				bodies: map[string]string{
-					"doc_idx:v_idx": rootIndex,
-					"doc_pub:v_pub": publicTopic,
-					"doc_cnt:v_cnt": privateContact,
-					"doc_ses:v_ses": privateSession,
+					"doc_idx:v_idx":     rootIndex,
+					"doc_pub:v_pub":     publicTopic,
+					"doc_draft:v_draft": unpublishedTopic,
+					"doc_str:v_str":     nonBoolPublish,
+					"doc_cnt:v_cnt":     privateContact,
+					"doc_ses:v_ses":     privateSession,
+				},
+				publishApproved: map[string]bool{
+					"contacts/alice":  true,
+					"sessions/chat-1": true,
 				},
 			},
 		}
@@ -600,7 +635,18 @@ func TestWikiGardenExportSanitizesAndHardBlocksSecrets(t *testing.T) {
 			t.Fatalf("unmarshal: %v", err)
 		}
 		if len(resp.Pages) != 1 || resp.Pages[0].PageKey != "topics/public.md" {
-			t.Fatalf("expected only topics/public.md in unfiltered batch export, got %+v", resp.Pages)
+			t.Fatalf("expected only topics/public.md in strict allowlist export, got %+v", resp.Pages)
+		}
+
+		// Agent cannot disable only_published.
+		bypassRec := httptest.NewRecorder()
+		bypassCtx, _ := gin.CreateTestContext(bypassRec)
+		bypassReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/wiki/garden/export", strings.NewReader(`{"only_published":false}`))
+		bypassReq.Header.Set("Authorization", "Bearer th_agent_test")
+		bypassCtx.Request = bypassReq
+		filteredApp.exportAgentWikiGarden(bypassCtx)
+		if bypassRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 when agent disables only_published, got %d body=%s", bypassRec.Code, bypassRec.Body.String())
 		}
 	})
 }
@@ -638,7 +684,7 @@ func TestDeriveWikiPageTitleHandlesUTF8BasenamesAndGardenSanitizesTitle(t *testi
 	}
 
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	leakyTitleMD := "# \u548c alice@corp.com (+86 138-1234-5678) \u5728 room_0123456789abcdef \u7684\u590d\u76d8\n\n\u5e72\u51c0\u6b63\u6587\u3002\n"
+	leakyTitleMD := "---\npublish: true\n---\n\n# \u548c alice@corp.com (+86 138-1234-5678) \u5728 room_0123456789abcdef \u7684\u590d\u76d8\n\n\u5e72\u51c0\u6b63\u6587\u3002\n"
 	app := &App{
 		agentAuth:           stubConnectorAuthorizer{auth: wikiSyncTestAuth()},
 		externalAttribution: stubExternalAttribution{},
