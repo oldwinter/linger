@@ -135,3 +135,54 @@ class QrScanCooldown(
         lastPayloadAtMs = Long.MIN_VALUE
     }
 }
+
+/**
+ * Tracks only the CameraX use cases bound by one preview composable instance so
+ * disposing an exiting preview never unbinds a newly created preview's use cases.
+ */
+class CameraUseCaseOwnership<U> {
+    private var owned: List<U> = emptyList()
+
+    @Synchronized
+    fun recordBound(useCases: List<U>) {
+        owned = useCases.toList()
+    }
+
+    @Synchronized
+    fun takeOwned(): List<U> {
+        val current = owned
+        owned = emptyList()
+        return current
+    }
+}
+
+/**
+ * Executes a camera QR analysis step while ensuring non-VM failures never crash
+ * the dedicated analyzer thread and the underlying image handle is always closed.
+ */
+inline fun runQrAnalyzerFrameSafely(
+    onError: (Throwable) -> Unit = {},
+    closeImage: () -> Unit,
+    analyze: () -> Unit,
+) {
+    try {
+        analyze()
+    } catch (err: Throwable) {
+        if (err is VirtualMachineError) {
+            throw err
+        }
+        onError(err)
+    } finally {
+        runCatching { closeImage() }
+    }
+}
+
+/**
+ * Resolves effective camera permission state given a host-provided flag, live OS
+ * permission check, and whether an ON_RESUME check observed OS revocation.
+ */
+fun resolveEffectiveCameraPermission(
+    hostGranted: Boolean,
+    osGranted: Boolean,
+    revokedOnResume: Boolean,
+): Boolean = (hostGranted && !revokedOnResume) || osGranted

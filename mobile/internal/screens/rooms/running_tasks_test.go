@@ -10,6 +10,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
+	"github.com/oldwinter/linger/mobile/internal/screens/rooms"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 	"github.com/oldwinter/linger/mobile/internal/theme"
@@ -178,5 +179,123 @@ func TestRoomsBackgroundTaskBadgesAndRunningFilterBilingual(t *testing.T) {
 		if !strings.Contains(strings.Join(tt.Texts(), " | "), tc.want) {
 			t.Fatalf("expected waiting badge %q, texts=%v", tc.want, tt.Texts())
 		}
+	}
+}
+
+func TestIssue667ChatBackgroundTaskBannerDoesNotMislinkWaitingToRunning(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+
+	srv, store, _ := setupRoomsHarness(t)
+	now := time.Now().UTC()
+
+	var openedWorkItemID string
+	ctl := rooms.NewController(store, rooms.NavigationHooks{
+		OnOpenWorkItem: func(workItemID string) {
+			openedWorkItemID = workItemID
+		},
+	})
+
+	// Case 1: waiting_for_approval task WITHOUT WorkItemID alongside a running task WITH WorkItemID.
+	// The chat warning banner must show the waiting task's title and MUST NOT render a Review CTA
+	// pointing to the unrelated running task's WorkItemID.
+	srv.SetRunningTasks([]api.TenantRunningTask{
+		{
+			TaskID:          "task_wait_no_wi",
+			Title:           "Approve production release",
+			OriginRoomID:    "room_ops",
+			AssigneeAgentID: "act_agent_1",
+			AssigneeName:    "Scout",
+			StartedAt:       now.Add(-2 * time.Minute),
+			WorkItemID:      "",
+			Status:          api.TenantRunningTaskStatusWaitingForApproval,
+		},
+		{
+			TaskID:          "task_run_with_wi",
+			Title:           "Background index build",
+			OriginRoomID:    "room_ops",
+			AssigneeAgentID: "act_agent_2",
+			AssigneeName:    "Builder",
+			StartedAt:       now.Add(-1 * time.Minute),
+			WorkItemID:      "wi_running_only",
+			Status:          api.TenantRunningTaskStatusRunning,
+		},
+	})
+	if err := store.RefreshActiveHost(context.Background()); err != nil {
+		t.Fatalf("RefreshActiveHost: %v", err)
+	}
+	store.Routers[state.TabRooms].Replace("/rooms/room_ops")
+
+	renderChat := func() *ui.Tester {
+		tt := testutil.NewPhoneTester(func(c *ui.Context) {
+			c.SetTheme(theme.TownLight())
+			ui.Column(c).Fill().Background(c.Theme().Background).Children(func() {
+				store.Routers[state.TabRooms].View(c, func(r *ui.Route) {
+					ctl.Route(c, r, store.Snapshot())
+				})
+			})
+		}, testutil.StandardMobileViewports[1])
+		tt.Frame()
+		return tt
+	}
+
+	tt := renderChat()
+	joined := strings.Join(tt.Texts(), " | ")
+	if !strings.Contains(joined, "Approve production release") {
+		t.Fatalf("expected chat banner to display waiting task title, texts=%v", tt.Texts())
+	}
+	if strings.Contains(joined, "Background index build") {
+		t.Fatalf("chat waiting banner must not display unrelated running task title, texts=%v", tt.Texts())
+	}
+	if tt.HasText(i18n.T("chat.bg_task_review")) {
+		t.Fatalf("chat waiting banner must not render Review CTA when waiting task has no WorkItemID, texts=%v", tt.Texts())
+	}
+	if openedWorkItemID != "" {
+		t.Fatalf("unexpected OnOpenWorkItem call: %q", openedWorkItemID)
+	}
+
+	// Case 2: waiting_for_approval task WITH WorkItemID alongside a running task.
+	// Banner displays the waiting task title and clicking Review opens that waiting task's WorkItemID.
+	srv.SetRunningTasks([]api.TenantRunningTask{
+		{
+			TaskID:          "task_run_first",
+			Title:           "Background index build",
+			OriginRoomID:    "room_ops",
+			AssigneeAgentID: "act_agent_2",
+			AssigneeName:    "Builder",
+			StartedAt:       now.Add(-3 * time.Minute),
+			WorkItemID:      "wi_running_first",
+			Status:          api.TenantRunningTaskStatusRunning,
+		},
+		{
+			TaskID:          "task_wait_linked",
+			Title:           "Approve schema migration",
+			OriginRoomID:    "room_ops",
+			AssigneeAgentID: "act_agent_1",
+			AssigneeName:    "Scout",
+			StartedAt:       now.Add(-1 * time.Minute),
+			WorkItemID:      "wi_waiting_target",
+			Status:          api.TenantRunningTaskStatusWaitingForApproval,
+		},
+	})
+	if err := store.RefreshActiveHost(context.Background()); err != nil {
+		t.Fatalf("RefreshActiveHost case 2: %v", err)
+	}
+
+	tt2 := renderChat()
+	joined2 := strings.Join(tt2.Texts(), " | ")
+	if !strings.Contains(joined2, "Approve schema migration") {
+		t.Fatalf("expected linked waiting task title in banner, texts=%v", tt2.Texts())
+	}
+	reviewLbl := i18n.T("chat.bg_task_review")
+	if !tt2.HasText(reviewLbl) {
+		t.Fatalf("expected Review CTA %q for linked waiting task, texts=%v", reviewLbl, tt2.Texts())
+	}
+	if err := tt2.Click(reviewLbl); err != nil {
+		t.Fatalf("Click(%q): %v", reviewLbl, err)
+	}
+	tt2.Frame()
+	if openedWorkItemID != "wi_waiting_target" {
+		t.Fatalf("Review CTA opened %q, want wi_waiting_target", openedWorkItemID)
 	}
 }

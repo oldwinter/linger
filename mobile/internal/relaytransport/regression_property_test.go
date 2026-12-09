@@ -44,13 +44,9 @@ func TestProperty_TLSSPKIPinVerificationAndNormalization_d696855a7(t *testing.T)
 		stdB64 := base64.StdEncoding.EncodeToString(wantSum[:])
 		encodings := []string{
 			pin,
+			stdB64,
 			hex.EncodeToString(wantSum[:]),
 			strings.ToUpper(hex.EncodeToString(wantSum[:])),
-		}
-		// Standard base64 starting with '/' combined with single-slash "sha256/" collides
-		// with "sha256//" prefix stripping (tracked in TestProperty_ParseSPKIPin_KnownSingleSlashCollision).
-		if !(prefix == "sha256/" && strings.HasPrefix(stdB64, "/")) {
-			encodings = append(encodings, stdB64)
 		}
 		for _, enc := range encodings {
 			got, err := ParseSPKIPin(" " + prefix + enc + " ")
@@ -166,15 +162,43 @@ func TestProperty_TLSSPKIPinVerificationAndNormalization_d696855a7(t *testing.T)
 		}
 	})
 
-	// Reproduces confirmed live bug discovered by rapid shrinking on commit d696855a7.
-	t.Run("KnownBug_Sha256SingleSlashPrefixCollision", func(t *testing.T) {
-		t.Skip("known live bug in tls_pin.go:ParseSPKIPin: TrimPrefix(\"sha256//\") strips leading '/' of std-base64 digests prefixed with \"sha256/\" (e.g. spkiDER=[]byte{0x72, 0xe5})")
+	// Verifies fix for Bug #12 (commit d696855a7): single-slash "sha256/" with
+	// slash-leading standard base64 digests (digest[0] >= 0xfc) and rejection of
+	// stacked sha256 prefixes.
+	t.Run("Sha256SingleSlashPrefixAndStackedPrefixRejection", func(t *testing.T) {
 		spkiDER := []byte{0x72, 0xe5}
 		sum := sha256.Sum256(spkiDER)
 		pin := "sha256/" + base64.StdEncoding.EncodeToString(sum[:])
-		if _, err := ParseSPKIPin(pin); err != nil {
-			t.Fatalf("ParseSPKIPin(%q) failed: %v", pin, err)
+		got, err := ParseSPKIPin(pin)
+		if err != nil || !bytes.Equal(got, sum[:]) {
+			t.Fatalf("ParseSPKIPin(%q) = (%x, %v), want %x", pin, got, err, sum[:])
 		}
+		rapid.Check(t, func(rt *rapid.T) {
+			digest := rapid.SliceOfN(rapid.Byte(), sha256.Size, sha256.Size).Draw(rt, "digest")
+			digest[0] = byte(rapid.IntRange(0xfc, 0xff).Draw(rt, "highByte"))
+			stdB64 := base64.StdEncoding.EncodeToString(digest)
+			if !strings.HasPrefix(stdB64, "/") {
+				rt.Fatalf("expected leading '/' for digest[0]=0x%02x, got %q", digest[0], stdB64)
+			}
+			for _, pfx := range []string{"sha256/", "sha256//", "sha256:", ""} {
+				parsed, pErr := ParseSPKIPin(pfx + stdB64)
+				if pErr != nil || !bytes.Equal(parsed, digest) {
+					rt.Fatalf("ParseSPKIPin(%q) = (%x, %v), want %x", pfx+stdB64, parsed, pErr, digest)
+				}
+			}
+			canonical := base64.RawURLEncoding.EncodeToString(digest)
+			stacked := rapid.SampledFrom([]string{
+				"sha256//sha256/" + canonical,
+				"sha256//sha256:" + canonical,
+				"sha256/sha256:" + canonical,
+				"sha256//sha256/sha256:" + canonical,
+				"sha256//sha256/" + stdB64,
+				"sha256/sha256/" + canonical,
+			}).Draw(rt, "stacked")
+			if parsed, pErr := ParseSPKIPin(stacked); pErr == nil {
+				rt.Fatalf("ParseSPKIPin accepted stacked prefix %q -> %x", stacked, parsed)
+			}
+		})
 	})
 }
 
