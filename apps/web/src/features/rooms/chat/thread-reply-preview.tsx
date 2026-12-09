@@ -39,7 +39,8 @@ export function ThreadReplyPreview({
           },
         }),
       );
-      return page.items
+      const items = Array.isArray(page?.items) ? page.items : [];
+      return items
         .filter((item) => item.message_kind !== "agent_runtime")
         .slice(-MAX_THREAD_PREVIEW_REPLIES);
     },
@@ -57,7 +58,7 @@ export function ThreadReplyPreview({
   return (
     <button
       aria-label={t(chatMessages.openThread, { replies: repliesLabel })}
-      className="mt-2 inline-flex h-6 items-center justify-center rounded-full bg-muted px-1.5 font-(family-name:--app-room-font) text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus"
+      className="mt-2 inline-flex min-h-7 items-center justify-center gap-1 rounded-full bg-muted px-2.5 font-(family-name:--app-room-font) text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus max-md:min-h-9 max-md:px-3 [@media(pointer:coarse)]:min-h-9"
       onClick={onOpen}
       type="button"
     >

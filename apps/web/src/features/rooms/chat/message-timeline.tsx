@@ -7,6 +7,7 @@ import {
 } from "./message-grouping";
 import { sameMomentStarts } from "./same-moment";
 import { pairedAgentAnswers } from "./paired-agent-answers";
+import { ParallelRepliesGroup } from "./parallel-replies-group";
 import { Icon } from "@/components/ui/icon";
 import { runtimeStatusMessages as m } from "../runtime-status/runtime-status.messages";
 import {
@@ -250,8 +251,11 @@ export function MessageTimeline({
   const { candidateMessages, openedAtNewest, startsOwnGroup } =
     useTimelineMessageGroups(messages, currentActorId);
   const answerPairs = useMemo(
-    () => pairedAgentAnswers(candidateMessages),
-    [candidateMessages],
+    () =>
+      pairedAgentAnswers(candidateMessages, {
+        breakBeforeIndex: unreadDividerIndex,
+      }),
+    [candidateMessages, unreadDividerIndex],
   );
   const answerPairAt = useMemo(() => {
     const claimed = new Set<number>();
@@ -273,8 +277,15 @@ export function MessageTimeline({
   // Paired agent answers take precedence over same-moment grouping so neither
   // group can skip an index that the other expects to render.
   const momentStarts = useMemo(
-    () => new Set(sameMomentStarts(candidateMessages, answerPairAt.claimed)),
-    [answerPairAt.claimed, candidateMessages],
+    () =>
+      new Set(
+        sameMomentStarts(
+          candidateMessages,
+          answerPairAt.claimed,
+          unreadDividerIndex,
+        ),
+      ),
+    [answerPairAt.claimed, candidateMessages, unreadDividerIndex],
   );
   const runtimeViewCache = useRef<RuntimeTimelineViewCache>(new Map());
   const runtimeStatusViews = useMemo(
@@ -375,7 +386,7 @@ export function MessageTimeline({
     }),
     [avatarStatusStore, onOpenActivityLog, onOpenProfile],
   );
-  const renderMessage = (
+  const renderMessageDividers = (
     message: TeamHubMessage,
     index: number,
     hideTime = false,
@@ -383,8 +394,10 @@ export function MessageTimeline({
     const previous = candidateMessages[index - 1];
     const startsConversation =
       !hideTime && messageStartsConversation(message, previous);
+    const hasUnreadDivider = index === unreadDividerIndex;
+    if (!startsConversation && !hasUnreadDivider) return null;
     return (
-      <Fragment key={message.id}>
+      <>
         {startsConversation ? (
           <div className="room-conversation-time text-center text-xs text-app-subtle">
             <time dateTime={message.created_at}>
@@ -392,7 +405,7 @@ export function MessageTimeline({
             </time>
           </div>
         ) : null}
-        {index === unreadDividerIndex ? (
+        {hasUnreadDivider ? (
           <div
             aria-label={t(chatMessages.newMessages)}
             className="flex items-center gap-2.5 py-1.5"
@@ -412,53 +425,76 @@ export function MessageTimeline({
             />
           </div>
         ) : null}
-        <MessageRow
-          entering={
-            message.created_at > openedAtNewest &&
-            !settledLiveReplyMessageIds.has(message.id)
-          }
-          showAuthor={
-            startsConversation ||
-            previous?.author.id !== message.author.id ||
-            isRoomNotice(previous)
-          }
-          actorDisplayNames={actorDisplayNames}
-          currentActorId={currentActorId}
-          documentTitles={referenceTitles}
-          documentMetadata={documentMetadata}
-          loadingDocumentIds={loadingDocumentIds}
-          message={message}
-          messageFilePreview={messageFilePreview}
-          canMentionAuthor={mentionableActorIds.has(message.author.id)}
-          isAuthorMember={memberActorIds.has(message.author.id)}
-          onCardDecision={onCardDecision}
-          onOpenArtifact={onOpenArtifact}
-          onOpenMessageFile={previewMessageFile}
-          presentation={presentations[message.id]}
-          onOpenProfile={onOpenProfile}
-          onOpenDirectChat={onOpenDirectChat}
-          onOpenUrl={onOpenUrl}
-          onOpenThread={onOpenThread}
-          onMentionAuthor={onMentionAuthor}
-          onCreateIssueMessage={onCreateIssueMessage}
-          onForkToSideChat={onForkToSideChat}
-          onForwardMessage={onForwardMessage}
-          onReply={onReply}
-          onReplyWithQuote={onReplyWithQuote}
-          onToggleReaction={onToggleReaction}
-          onTogglePin={onTogglePin}
-          isPinned={pinnedMessageIds.has(message.id)}
-          actorKinds={actorKinds}
-          selectedAsContext={selectedContextMessageIds.has(message.id)}
-          tenantId={tenantId}
-          focused={message.id === focusedMessageId}
-          focusHighlight={
-            message.id === focusedMessageId
-              ? focusedMessageHighlight
-              : undefined
-          }
-          workspaceAgentIds={workspaceAgentIds}
-        />
+      </>
+    );
+  };
+  const renderMessageRow = (
+    message: TeamHubMessage,
+    index: number,
+    options?: { forceShowAuthor?: boolean; startsConversation?: boolean },
+  ) => {
+    const previous = candidateMessages[index - 1];
+    return (
+      <MessageRow
+        entering={
+          message.created_at > openedAtNewest &&
+          !settledLiveReplyMessageIds.has(message.id)
+        }
+        showAuthor={
+          options?.forceShowAuthor ||
+          Boolean(options?.startsConversation) ||
+          previous?.author.id !== message.author.id ||
+          isRoomNotice(previous)
+        }
+        actorDisplayNames={actorDisplayNames}
+        currentActorId={currentActorId}
+        documentTitles={referenceTitles}
+        documentMetadata={documentMetadata}
+        loadingDocumentIds={loadingDocumentIds}
+        message={message}
+        messageFilePreview={messageFilePreview}
+        canMentionAuthor={mentionableActorIds.has(message.author.id)}
+        isAuthorMember={memberActorIds.has(message.author.id)}
+        onCardDecision={onCardDecision}
+        onOpenArtifact={onOpenArtifact}
+        onOpenMessageFile={previewMessageFile}
+        presentation={presentations[message.id]}
+        onOpenProfile={onOpenProfile}
+        onOpenDirectChat={onOpenDirectChat}
+        onOpenUrl={onOpenUrl}
+        onOpenThread={onOpenThread}
+        onMentionAuthor={onMentionAuthor}
+        onCreateIssueMessage={onCreateIssueMessage}
+        onForkToSideChat={onForkToSideChat}
+        onForwardMessage={onForwardMessage}
+        onReply={onReply}
+        onReplyWithQuote={onReplyWithQuote}
+        onToggleReaction={onToggleReaction}
+        onTogglePin={onTogglePin}
+        isPinned={pinnedMessageIds.has(message.id)}
+        actorKinds={actorKinds}
+        selectedAsContext={selectedContextMessageIds.has(message.id)}
+        tenantId={tenantId}
+        focused={message.id === focusedMessageId}
+        focusHighlight={
+          message.id === focusedMessageId ? focusedMessageHighlight : undefined
+        }
+        workspaceAgentIds={workspaceAgentIds}
+      />
+    );
+  };
+  const renderMessage = (
+    message: TeamHubMessage,
+    index: number,
+    hideTime = false,
+  ) => {
+    const previous = candidateMessages[index - 1];
+    const startsConversation =
+      !hideTime && messageStartsConversation(message, previous);
+    return (
+      <Fragment key={message.id}>
+        {renderMessageDividers(message, index, hideTime)}
+        {renderMessageRow(message, index, { startsConversation })}
       </Fragment>
     );
   };
@@ -518,18 +554,29 @@ export function MessageTimeline({
                 return null;
               const pair = answerPairAt.starts.get(index);
               if (pair) {
+                const groupMessages = candidateMessages.slice(
+                  pair.start,
+                  pair.end + 1,
+                );
                 return (
-                  <div
-                    className="grid items-start gap-1 md:grid-cols-2"
-                    data-paired-answers={pair.parentId}
-                    key={message.id}
-                  >
-                    {candidateMessages
-                      .slice(pair.start, pair.end + 1)
-                      .map((answer, offset) =>
-                        renderMessage(answer, pair.start + offset, offset > 0),
-                      )}
-                  </div>
+                  <Fragment key={message.id}>
+                    {renderMessageDividers(message, index)}
+                    <ParallelRepliesGroup
+                      items={groupMessages.map((answer, offset) => ({
+                        authorId: answer.author.id,
+                        authorName:
+                          actorDisplayNames[answer.author.id] ??
+                          answer.author.display_name,
+                        message: answer,
+                        node: renderMessageRow(answer, pair.start + offset, {
+                          forceShowAuthor: true,
+                          startsConversation: false,
+                        }),
+                      }))}
+                      kind="paired-answers"
+                      parentId={pair.parentId}
+                    />
+                  </Fragment>
                 );
               }
               const next = candidateMessages[index + 1];
@@ -537,15 +584,24 @@ export function MessageTimeline({
                 return renderMessage(message, index);
               }
               return (
-                <div
-                  aria-label={t(chatMessages.saidAtTheSameMoment)}
-                  className="grid items-start gap-x-4 md:grid-cols-2"
-                  key={message.id}
-                  role="group"
-                >
-                  {renderMessage(message, index)}
-                  {renderMessage(next, index + 1)}
-                </div>
+                <Fragment key={message.id}>
+                  {renderMessageDividers(message, index)}
+                  <ParallelRepliesGroup
+                    ariaLabel={t(chatMessages.saidAtTheSameMoment)}
+                    items={[message, next].map((entry, offset) => ({
+                      authorId: entry.author.id,
+                      authorName:
+                        actorDisplayNames[entry.author.id] ??
+                        entry.author.display_name,
+                      message: entry,
+                      node: renderMessageRow(entry, index + offset, {
+                        forceShowAuthor: true,
+                        startsConversation: false,
+                      }),
+                    }))}
+                    kind="same-moment"
+                  />
+                </Fragment>
               );
             })}
             {pendingMessages.map((message, index) => {

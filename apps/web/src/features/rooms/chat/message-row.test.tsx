@@ -10,6 +10,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { MessageRow } from "./message-row";
+import { ThreadReplyPreview } from "./thread-reply-preview";
 
 const agentAuthor: TeamHubActorRef = {
   display_name: "Nova",
@@ -165,5 +166,40 @@ describe("MessageRow settled card CSS transition", () => {
     const notice = screen.getByRole("note");
     expect(notice).toBeVisible();
     expect(notice).toHaveTextContent(/Run production deploy/);
+  });
+});
+
+describe("ThreadReplyPreview hit target (#613)", () => {
+  it("gives the thread reply pill expanded desktop and touch-device hit targets", () => {
+    const queryClient = new QueryClient();
+    const message: TeamHubMessage = {
+      attachments: [],
+      author: agentAuthor,
+      created_at: "2026-12-06T12:00:00Z",
+      id: "msg-thread-1",
+      message_kind: "conversation",
+      raw_message: "Thread root",
+      room_id: "room-a",
+      segments: [],
+      tenant_id: "tenant-a",
+      thread: {
+        reply_count: 2,
+        room_id: "room-thread-1",
+      },
+    };
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ThreadReplyPreview message={message} onOpen={() => undefined} />
+      </QueryClientProvider>,
+    );
+
+    const button = screen.getByRole("button", { name: /2 replies/i });
+    expect(button).toHaveClass(
+      "min-h-7",
+      "max-md:min-h-9",
+      "[@media(pointer:coarse)]:min-h-9",
+    );
+    expect(button).not.toHaveClass("h-6");
   });
 });

@@ -676,4 +676,19 @@ describe("Agent cheer on Reactions", () => {
     await react("Thumbs Up");
     expect(floatingPieces(human.container)).toEqual([]);
   });
+
+  it("gives reaction chips expanded desktop and touch-device hit targets (#613)", () => {
+    renderTimeline([
+      message({ reactions: [{ reaction_id: "+1", actor_ids: ["human-1"] }] }),
+    ]);
+
+    const chip = screen.getByRole("button", { name: /^Thumbs Up 1/ });
+    expect(chip).toHaveClass(
+      "min-h-7",
+      "min-w-9",
+      "max-md:min-h-9",
+      "[@media(pointer:coarse)]:min-h-9",
+    );
+    expect(chip).not.toHaveClass("h-6");
+  });
 });

@@ -236,26 +236,57 @@ const fragmentThemeTokens = [
   ["--border-radius", "--app-card-radius", "12px"],
 ] as const;
 
+export type FragmentColorScheme = "light" | "dark";
+
 export type FragmentTheme = Record<
   (typeof fragmentThemeTokens)[number][0],
   string
->;
+> & {
+  readonly colorScheme?: FragmentColorScheme;
+};
 
-export const defaultFragmentTheme = Object.fromEntries(
-  fragmentThemeTokens.map(([name, , fallback]) => [name, fallback]),
-) as FragmentTheme;
+export const defaultFragmentTheme: FragmentTheme = {
+  ...(Object.fromEntries(
+    fragmentThemeTokens.map(([name, , fallback]) => [name, fallback]),
+  ) as Record<(typeof fragmentThemeTokens)[number][0], string>),
+  colorScheme: "light",
+};
+
+function resolveFragmentColorScheme(
+  root: Element,
+  style: CSSStyleDeclaration,
+): FragmentColorScheme {
+  const dataTheme = root.getAttribute("data-theme")?.trim().toLowerCase();
+  if (dataTheme === "dark") return "dark";
+  if (dataTheme === "light") return "light";
+  if (root.classList.contains("dark")) return "dark";
+  const declaredScheme = (
+    style.getPropertyValue("color-scheme") ||
+    style.colorScheme ||
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  if (declaredScheme === "dark" || declaredScheme === "only dark") {
+    return "dark";
+  }
+  return "light";
+}
 
 /** The fragment variables as the app's stylesheet currently resolves them. */
 export function currentFragmentTheme(
   root: Element = document.documentElement,
 ): FragmentTheme {
   const style = getComputedStyle(root);
-  return Object.fromEntries(
-    fragmentThemeTokens.map(([name, token, fallback]) => [
-      name,
-      style.getPropertyValue(token).trim() || fallback,
-    ]),
-  ) as FragmentTheme;
+  return {
+    ...(Object.fromEntries(
+      fragmentThemeTokens.map(([name, token, fallback]) => [
+        name,
+        style.getPropertyValue(token).trim() || fallback,
+      ]),
+    ) as Record<(typeof fragmentThemeTokens)[number][0], string>),
+    colorScheme: resolveFragmentColorScheme(root, style),
+  };
 }
 
 /**
@@ -288,12 +319,17 @@ export function appFontFaces(root: Document = document): string {
 }
 
 function fragmentThemeDeclarations(theme: FragmentTheme): string {
+  const colorScheme: FragmentColorScheme =
+    theme.colorScheme === "dark" ? "dark" : "light";
   return [
-    "      color-scheme: light;",
-    ...Object.entries(theme).map(
-      // A value never closes the declaration or the style element.
-      ([name, value]) => `      ${name}: ${value.replace(/[;{}<>]/g, "")};`,
-    ),
+    `      color-scheme: ${colorScheme};`,
+    ...Object.entries(theme)
+      .filter(([name]) => name.startsWith("--"))
+      .map(
+        // A value never closes the declaration or the style element.
+        ([name, value]) =>
+          `      ${name}: ${String(value).replace(/[;{}<>]/g, "")};`,
+      ),
   ].join("\n");
 }
 
@@ -320,6 +356,22 @@ ${fragmentThemeDeclarations(theme)}
       font: inherit;
       color: inherit;
       letter-spacing: inherit;
+    }
+    :where(
+      input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+      select,
+      textarea
+    ) {
+      background-color: var(--color-background-secondary);
+      color: var(--color-text-primary);
+      border: 1px solid var(--color-border-secondary);
+    }
+    :where(option, optgroup) {
+      background-color: var(--color-background-primary);
+      color: var(--color-text-primary);
+    }
+    :where(input, textarea)::placeholder {
+      color: var(--color-text-tertiary);
     }
     html, body {
       margin: 0;
