@@ -219,6 +219,7 @@ data class CoreScopeDto(
     @SerialName("active_endpoint") val activeEndpoint: String? = null,
     @SerialName("relay_encrypted") val relayEncrypted: Boolean = false,
     @SerialName("tenant_id") val tenantId: String? = null,
+    val identity: CurrentIdentityDto? = null,
     @SerialName("needs_you_available") val needsYouAvailable: Boolean = false,
     @SerialName("needs_you_counts") val needsYouCounts: NeedsYouInboxCountsDto = NeedsYouInboxCountsDto(),
     @SerialName("pending_decision_count") val pendingDecisionCount: Int = 0,
@@ -233,7 +234,26 @@ data class CoreScopeDto(
 ) {
     val isConnected: Boolean
         get() = phase == "connected" || demoMode
+
+    /**
+     * Resolves the active human actor ID for the current tenant, failing closed
+     * (empty string) when the tenant is known but no actor matches it.
+     */
+    fun currentActorId(): String {
+        val actors = identity?.actors.orEmpty()
+        if (actors.isEmpty()) return ""
+        val tid = tenantId?.trim().orEmpty()
+        if (tid.isNotEmpty()) {
+            return actors.firstOrNull { it.tenantId == tid }?.id.orEmpty()
+        }
+        return actors.first().id
+    }
 }
+
+@Serializable
+data class CurrentIdentityDto(
+    val actors: List<ActorDto> = emptyList(),
+)
 
 @Serializable
 data class ActorRefDto(
@@ -322,16 +342,27 @@ data class DecisionCardDto(
     val version: Long = 1L,
     val requester: MessageCardActorRefDto = MessageCardActorRefDto(),
     @SerialName("decision_owner") val decisionOwner: MessageCardActorRefDto = MessageCardActorRefDto(),
+    @SerialName("decided_by") val decidedBy: MessageCardActorRefDto? = null,
     val outcome: String? = null,
+    val answer: JsonElement? = null,
     @SerialName("decided_at") val decidedAt: String? = null,
     @SerialName("expires_at") val expiresAt: String? = null,
-    @SerialName("runtime_permission") val runtimePermission: JsonElement? = null,
+    @SerialName("agent_change") val agentChange: JsonElement? = null,
+    @SerialName("browser_connection") val browserConnection: JsonElement? = null,
+    @SerialName("cli_action_confirmation") val cliActionConfirmation: JsonElement? = null,
     @SerialName("computer_permission") val computerPermission: JsonElement? = null,
+    @SerialName("connection_auth") val connectionAuth: JsonElement? = null,
     @SerialName("connector_write") val connectorWrite: JsonElement? = null,
     @SerialName("external_access_request") val externalAccessRequest: JsonElement? = null,
-    @SerialName("cli_action_confirmation") val cliActionConfirmation: JsonElement? = null,
+    @SerialName("profile_setup") val profileSetup: JsonElement? = null,
+    @SerialName("provider_key") val providerKey: JsonElement? = null,
+    val question: JsonElement? = null,
+    @SerialName("room_creation") val roomCreation: JsonElement? = null,
+    @SerialName("runtime_permission") val runtimePermission: JsonElement? = null,
+    @SerialName("search_key") val searchKey: JsonElement? = null,
 ) {
-    val isPending: Boolean get() = status == "pending"
+    val isPending: Boolean
+        get() = status.trim().lowercase() in setOf("pending", "open", "waiting", "requested")
 
     fun extractedCommand(): String? = approvalDetails().command
 

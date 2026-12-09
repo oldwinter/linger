@@ -217,9 +217,32 @@ private fun AttachmentLightbox(
     preview: ImageBitmap?,
     onDismiss: () -> Unit,
 ) {
-    var full by remember(url) { mutableStateOf(AttachmentImageLoader.cached(url, ATTACHMENT_FULL_MAX_SIDE)) }
-    LaunchedEffect(url) {
-        if (full == null) AttachmentImageLoader.load(url, ATTACHMENT_FULL_MAX_SIDE).onSuccess { full = it }
+    TownImageLightbox(
+        title = filename,
+        preview = preview,
+        initialFull = remember(url) { AttachmentImageLoader.cached(url, ATTACHMENT_FULL_MAX_SIDE) },
+        loadFull = { AttachmentImageLoader.load(url, ATTACHMENT_FULL_MAX_SIDE) },
+        onDismiss = onDismiss,
+        cacheKey = url,
+    )
+}
+
+/**
+ * Reusable full-screen pinch-to-zoom image lightbox shared by message attachments
+ * and `runtime_permission` decision screenshots. Double tap toggles zoom.
+ */
+@Composable
+fun TownImageLightbox(
+    title: String,
+    preview: ImageBitmap?,
+    loadFull: suspend () -> Result<ImageBitmap>,
+    onDismiss: () -> Unit,
+    cacheKey: Any = title,
+    initialFull: ImageBitmap? = null,
+) {
+    var full by remember(cacheKey) { mutableStateOf(initialFull) }
+    LaunchedEffect(cacheKey) {
+        if (full == null) loadFull().onSuccess { full = it }
     }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
@@ -242,7 +265,7 @@ private fun AttachmentLightbox(
             if (shown != null) {
                 Image(
                     bitmap = shown,
-                    contentDescription = filename,
+                    contentDescription = title,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxSize()

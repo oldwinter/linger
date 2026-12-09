@@ -45,7 +45,8 @@ import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ActionResponseDto
 import dev.oldwinter.lingerx.core.BlockedTerminalDto
-import dev.oldwinter.lingerx.core.DecisionCommand
+import dev.oldwinter.lingerx.core.DecisionSubmission
+import dev.oldwinter.lingerx.core.DecisionVerb
 import dev.oldwinter.lingerx.core.LiveOpsController
 import dev.oldwinter.lingerx.core.LiveRunsOrdering
 import dev.oldwinter.lingerx.core.LiveScopeDto
@@ -53,6 +54,7 @@ import dev.oldwinter.lingerx.core.NeedsYouItemKind
 import dev.oldwinter.lingerx.core.RoomRunStatusDto
 import dev.oldwinter.lingerx.core.TenantRunningTaskDto
 import dev.oldwinter.lingerx.core.runCoreGateway
+import dev.oldwinter.lingerx.ui.components.DecisionCardView
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
@@ -84,6 +86,8 @@ fun LiveApprovalsScreen(
     onWatchRun: (roomId: String, runId: String) -> Unit = { _, _ -> },
     roomNames: Map<String, String> = emptyMap(),
     nativeCoreActive: Boolean = false,
+    onSubmitDecision: ((roomId: String, decisionId: String, submission: DecisionSubmission, onDone: (Boolean, String?) -> Unit) -> Unit)? = null,
+    currentActorId: String = "",
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -338,18 +342,29 @@ fun LiveApprovalsScreen(
                                 }
                             }
 
-                            ApprovalCardBox(
+                            DecisionCardView(
                                 card = item.card,
+                                currentActorId = currentActorId,
                                 defaultExpanded = index == 0,
-                                onSkip = {
-                                    haptics?.confirm()
-                                    onDecideCard(item.roomId, item.card.decisionId, DecisionCommand.DENY, item.card.version)
-                                    onShowToast(skippedToast)
-                                },
-                                onAllow = {
-                                    haptics?.confirm()
-                                    onDecideCard(item.roomId, item.card.decisionId, DecisionCommand.APPROVE, item.card.version)
-                                    onShowToast(approvedToast)
+                                onOpenConfigureHint = { onShowToast(it) },
+                                onSubmit = { submission, onDone ->
+                                    val submitHandler = onSubmitDecision
+                                    if (submitHandler != null) {
+                                        submitHandler(item.roomId, item.card.decisionId, submission) { ok, err ->
+                                            onDone(ok, err)
+                                            if (ok) {
+                                                val isDeny = submission.decision == DecisionVerb.DENY ||
+                                                    submission.decision == DecisionVerb.SKIPPED
+                                                onShowToast(if (isDeny) skippedToast else approvedToast)
+                                            }
+                                        }
+                                    } else {
+                                        onDecideCard(item.roomId, item.card.decisionId, submission.decision, submission.expectedVersion)
+                                        onDone(true, null)
+                                        val isDeny = submission.decision == DecisionVerb.DENY ||
+                                            submission.decision == DecisionVerb.SKIPPED
+                                        onShowToast(if (isDeny) skippedToast else approvedToast)
+                                    }
                                 },
                             )
                             if (nativeCoreActive) {

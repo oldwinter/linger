@@ -578,6 +578,11 @@ private fun LingerRootRouter(
                     onDecideCard = { decisionId, decision, version ->
                         viewModel.decideCard(dest.roomId, decisionId, decision, version)
                     },
+                    onSubmitDecision = { decisionId, submission, onDone ->
+                        viewModel.submitDecision(dest.roomId, decisionId, submission, onDone)
+                    },
+                    currentActorId = state.core.currentActorId(),
+                    nativeCoreActive = state.nativeCoreActive,
                     onTogglePin = { pinned -> viewModel.toggleRoomPin(dest.roomId, pinned) },
                     onSetParticipation = { status -> viewModel.setRoomParticipation(dest.roomId, status) },
                     onMarkRead = { viewModel.markRoomRead(dest.roomId) },
@@ -688,6 +693,10 @@ private fun LingerRootRouter(
                                 onDecideCard = { roomId, decId, decision, version ->
                                     viewModel.decideCard(roomId, decId, decision, version)
                                 },
+                                onSubmitDecision = { roomId, decId, submission, onDone ->
+                                    viewModel.submitDecision(roomId, decId, submission, onDone)
+                                },
+                                currentActorId = state.core.currentActorId(),
                                 onReplyTerminal = { term, text -> viewModel.replyBlockedTerminal(term, text) },
                                 onWatchRun = { roomId, runId -> viewModel.openRunWatch(roomId, runId) },
                                 roomNames = state.roomsScope.rooms.associate { it.id to it.name },

@@ -2,7 +2,6 @@ package dev.oldwinter.lingerx.ui.screens
 
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -44,14 +43,15 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -68,22 +68,34 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.DecisionCardDto
-import dev.oldwinter.lingerx.core.DecisionCommand
+import dev.oldwinter.lingerx.core.DecisionSubmission
+import dev.oldwinter.lingerx.core.DecisionVerb
+import dev.oldwinter.lingerx.core.JuryRunnerController
 import dev.oldwinter.lingerx.core.LingerAppViewModel
+import dev.oldwinter.lingerx.core.MailCanvasController
+import dev.oldwinter.lingerx.core.MailCanvasDetector
 import dev.oldwinter.lingerx.core.MessageDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.core.RoomParticipation
+import dev.oldwinter.lingerx.core.parseJurySlashTopic
+import dev.oldwinter.lingerx.core.runCoreGateway
+import dev.oldwinter.lingerx.ui.components.DecisionCardView
+import dev.oldwinter.lingerx.ui.components.HtmlFragmentPreviewSheet
+import dev.oldwinter.lingerx.ui.components.HtmlPreviewTarget
+import dev.oldwinter.lingerx.ui.components.JuryRunnerSheet
+import dev.oldwinter.lingerx.ui.components.JurySlashQuickBar
+import dev.oldwinter.lingerx.ui.components.MailCanvasReviewSheet
+import dev.oldwinter.lingerx.ui.components.MessageAttachments
+import dev.oldwinter.lingerx.ui.components.MessageDecisionSurfaces
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
-import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownMarkdown
 import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
 import dev.oldwinter.lingerx.ui.components.TownMarkdownStyle
-import dev.oldwinter.lingerx.ui.components.MessageAttachments
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
@@ -122,9 +134,13 @@ fun RoomChatScreen(
     modifier: Modifier = Modifier,
     onOpenRunWatch: (runId: String) -> Unit = {},
     returnKeySends: Boolean = false,
+    onSubmitDecision: ((decisionId: String, submission: DecisionSubmission, onDone: (Boolean, String?) -> Unit) -> Unit)? = null,
+    currentActorId: String = "",
+    nativeCoreActive: Boolean = false,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val coroutineScope = rememberCoroutineScope()
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
 
@@ -133,7 +149,17 @@ fun RoomChatScreen(
     var showOptionsSheet by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var showLeaveConfirm by remember { mutableStateOf(false) }
+    var htmlPreviewTarget by remember { mutableStateOf<HtmlPreviewTarget?>(null) }
+    var showJurySheet by remember { mutableStateOf(false) }
+    val mailController = remember(nativeCoreActive) { MailCanvasController(coroutineScope, runCoreGateway(nativeCoreActive)) }
+    val mailUi by mailController.state.collectAsState()
+    val juryController = remember(nativeCoreActive) { JuryRunnerController(coroutineScope, runCoreGateway(nativeCoreActive)) }
+    val juryUi by juryController.state.collectAsState()
     val listState = rememberLazyListState()
+
+    val mailSentToast = stringResource(R.string.decisions_mail_sent_toast)
+    val mailDeclinedToast = stringResource(R.string.decisions_mail_declined_toast)
+    val juryPostedToast = stringResource(R.string.decisions_jury_posted_toast)
 
     val justNowLabel = stringResource(R.string.common_just_now)
     val copiedToast = stringResource(R.string.common_copied)
@@ -324,12 +350,30 @@ fun RoomChatScreen(
                                 message = msg,
                                 card = msg.card,
                                 actorAvatars = detail.actorAvatars,
+                                currentActorId = currentActorId,
                                 justNowLabel = justNowLabel,
-                                onSkip = { onDecideCard(msg.card.decisionId, DecisionCommand.DENY, msg.card.version) },
-                                onAllow = { onDecideCard(msg.card.decisionId, DecisionCommand.APPROVE, msg.card.version) },
-                                onFeedback = { approved ->
-                                    onShowToast(if (approved) approvedToast else skippedToast, null, null)
+                                onSubmitDecision = { submission, onDone ->
+                                    val submitHandler = onSubmitDecision
+                                    if (submitHandler != null) {
+                                        submitHandler(msg.card.decisionId, submission) { ok, err ->
+                                            onDone(ok, err)
+                                            if (ok) {
+                                                val toast = if (submission.decision == DecisionVerb.DENY || submission.decision == DecisionVerb.SKIPPED) {
+                                                    skippedToast
+                                                } else {
+                                                    approvedToast
+                                                }
+                                                onShowToast(toast, null, null)
+                                            }
+                                        }
+                                    } else {
+                                        onDecideCard(msg.card.decisionId, submission.decision, submission.expectedVersion)
+                                        onDone(true, null)
+                                        val isDeny = submission.decision == DecisionVerb.DENY || submission.decision == DecisionVerb.SKIPPED
+                                        onShowToast(if (isDeny) skippedToast else approvedToast, null, null)
+                                    }
                                 },
+                                onOpenConfigureHint = { hint -> onShowToast(hint, null, null) },
                             )
                         }
 
@@ -350,6 +394,8 @@ fun RoomChatScreen(
                                 justNowLabel = justNowLabel,
                                 copyHint = copyHint,
                                 onCopy = { copyMessageText(msg.rawMessage) },
+                                onOpenMailCanvas = { mailController.open(it) },
+                                onOpenHtmlPreview = { htmlPreviewTarget = it },
                             )
                         }
 
@@ -361,11 +407,25 @@ fun RoomChatScreen(
                                 justNowLabel = justNowLabel,
                                 copyHint = copyHint,
                                 onCopy = { copyMessageText(msg.rawMessage) },
+                                onOpenMailCanvas = { mailController.open(it) },
+                                onOpenHtmlPreview = { htmlPreviewTarget = it },
                             )
                         }
                     }
                 }
             }
+        }
+
+        val (isJurySlash, jurySlashTopic) = remember(draft) { parseJurySlashTopic(draft) }
+        if (isJurySlash) {
+            JurySlashQuickBar(
+                topic = jurySlashTopic,
+                onOpenJury = {
+                    juryController.open(jurySlashTopic)
+                    showJurySheet = true
+                },
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            )
         }
 
         // Desktop-minimal floating composer (16dp radius, single animated voice/send circle)
@@ -445,10 +505,65 @@ fun RoomChatScreen(
             onDismiss = { showAttachSheet = false },
             onInsertMention = { name -> insertDraftToken("@$name") },
             onInsertSkill = { skill -> insertDraftToken(skill) },
+            onOpenJury = {
+                showAttachSheet = false
+                juryController.open("")
+                showJurySheet = true
+            },
             onComingSoon = {
                 showAttachSheet = false
                 onShowToast(comingSoonToast, null, null)
             },
+        )
+    }
+
+    if (mailUi.documentId.isNotBlank()) {
+        MailCanvasReviewSheet(
+            uiState = mailUi,
+            onRetry = { mailController.open(mailUi.documentId) },
+            onArmSend = { mailController.armSend(it) },
+            onDisarmSend = { mailController.disarmSend() },
+            onConfirmSend = {
+                mailController.send { ok, _ ->
+                    if (ok) onShowToast(mailSentToast, null, null)
+                }
+            },
+            onDecline = {
+                mailController.decline { ok, _ ->
+                    if (ok) onShowToast(mailDeclinedToast, null, null)
+                }
+            },
+            onDismiss = { mailController.close() },
+        )
+    }
+
+    htmlPreviewTarget?.let { target ->
+        HtmlFragmentPreviewSheet(
+            target = target,
+            onDismiss = { htmlPreviewTarget = null },
+        )
+    }
+
+    if (showJurySheet) {
+        JuryRunnerSheet(
+            uiState = juryUi,
+            nativeCoreActive = nativeCoreActive,
+            onTopicChange = { juryController.setTopic(it) },
+            onContextChange = { juryController.setContextNote(it) },
+            onHybridChange = { juryController.setHybridMode(it) },
+            onTogglePreset = { juryController.togglePreset(it) },
+            onRunDebate = { reqErr, longErr, minErr -> juryController.runDebate(reqErr, longErr, minErr) },
+            onPostVerdict = {
+                juryController.postVerdict(detail.roomId) {
+                    showJurySheet = false
+                    if (parseJurySlashTopic(draft).first) {
+                        draft = ""
+                        onDraftChange("")
+                    }
+                    onShowToast(juryPostedToast, null, null)
+                }
+            },
+            onDismiss = { showJurySheet = false },
         )
     }
 }
@@ -562,6 +677,7 @@ private fun ComposerAttachSheet(
     onDismiss: () -> Unit,
     onInsertMention: (String) -> Unit,
     onInsertSkill: (String) -> Unit,
+    onOpenJury: () -> Unit,
     onComingSoon: () -> Unit,
 ) {
     val colors = TownTheme.colors
@@ -649,6 +765,14 @@ private fun ComposerAttachSheet(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            QuickInsertChip(
+                label = stringResource(R.string.decisions_jury_chip_btn),
+                isCode = true,
+                onClick = {
+                    haptics?.tick()
+                    onOpenJury()
+                },
+            )
             QuickSlashSkills.forEach { skill ->
                 QuickInsertChip(
                     label = skill,
@@ -734,6 +858,8 @@ private fun OwnMessageBubble(
     justNowLabel: String,
     copyHint: String,
     onCopy: () -> Unit,
+    onOpenMailCanvas: (String) -> Unit,
+    onOpenHtmlPreview: (HtmlPreviewTarget) -> Unit,
 ) {
     val colors = TownTheme.colors
     val mentions = remember(message.segments) { messageMentions(message) }
@@ -763,6 +889,8 @@ private fun OwnMessageBubble(
                     markdownStyle = TownMarkdownDefaults.own(),
                     mentions = mentions,
                     attachmentTile = colors.bubbleOwnInk.copy(alpha = 0.12f),
+                    onOpenMailCanvas = onOpenMailCanvas,
+                    onOpenHtmlPreview = onOpenHtmlPreview,
                 )
             }
 
@@ -790,6 +918,8 @@ private fun PeerMessageRow(
     justNowLabel: String,
     copyHint: String,
     onCopy: () -> Unit,
+    onOpenMailCanvas: (String) -> Unit,
+    onOpenHtmlPreview: (HtmlPreviewTarget) -> Unit,
 ) {
     val colors = TownTheme.colors
     Row(
@@ -853,6 +983,8 @@ private fun PeerMessageRow(
                     markdownStyle = TownMarkdownDefaults.peer(),
                     mentions = remember(message.segments) { messageMentions(message) },
                     attachmentTile = colors.muted,
+                    onOpenMailCanvas = onOpenMailCanvas,
+                    onOpenHtmlPreview = onOpenHtmlPreview,
                 )
             }
         }
@@ -863,22 +995,36 @@ private fun PeerMessageRow(
 private fun messageMentions(message: MessageDto): List<String> =
     message.segments.orEmpty().filter { it.type == "mention" && it.content.isNotBlank() }.map { it.content }
 
-/** Markdown text followed by any attachments, shared by own and peer bubbles. */
+/** Markdown text followed by decision surfaces (Jury, HTML, Mail Canvas) and attachments. */
 @Composable
 private fun MessageBody(
     message: MessageDto,
     markdownStyle: TownMarkdownStyle,
     mentions: List<String>,
     attachmentTile: Color,
+    onOpenMailCanvas: (String) -> Unit,
+    onOpenHtmlPreview: (HtmlPreviewTarget) -> Unit,
 ) {
-    val text = message.rawMessage.ifBlank { message.segments.orEmpty().joinToString("") { it.content } }
+    val text = message.rawMessage.ifBlank {
+        message.segments.orEmpty()
+            .filter { it.type != "html_fragment" && !it.type.equals("mail_canvas", ignoreCase = true) }
+            .joinToString("") { it.content }
+    }
+    val regularAttachments = remember(message.attachments) {
+        message.attachments.filterNot { MailCanvasDetector.isMailCanvasAttachment(it) }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (text.isNotBlank()) {
             TownMarkdown(markdown = text, style = markdownStyle, mentions = mentions)
         }
-        if (message.attachments.isNotEmpty()) {
+        MessageDecisionSurfaces(
+            message = message,
+            onOpenMailCanvas = onOpenMailCanvas,
+            onOpenHtmlPreview = onOpenHtmlPreview,
+        )
+        if (regularAttachments.isNotEmpty()) {
             MessageAttachments(
-                attachments = message.attachments,
+                attachments = regularAttachments,
                 ink = markdownStyle.ink,
                 muted = markdownStyle.muted,
                 tileBackground = attachmentTile,
@@ -888,18 +1034,17 @@ private fun MessageBody(
 }
 
 /**
- * Quiet single-hairline inline approval row with collapsible command/diff preview
- * so Skip / Allow always remain visible above the fold (no double-nested black boxes).
+ * Quiet single-hairline inline decision card row backed by [DecisionCardView].
  */
 @Composable
 fun InlineApprovalMessageRow(
     message: MessageDto,
     card: DecisionCardDto,
     actorAvatars: Map<String, ResolvedAvatarDto>,
-    onSkip: () -> Unit,
-    onAllow: () -> Unit,
+    onSubmitDecision: (DecisionSubmission, (Boolean, String?) -> Unit) -> Unit,
+    currentActorId: String = "",
     justNowLabel: String = "",
-    onFeedback: ((Boolean) -> Unit)? = null,
+    onOpenConfigureHint: ((String) -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     Row(
@@ -936,323 +1081,11 @@ fun InlineApprovalMessageRow(
                 )
             }
 
-            ApprovalCardBox(
+            DecisionCardView(
                 card = card,
-                onSkip = onSkip,
-                onAllow = onAllow,
-                onFeedback = onFeedback,
-            )
-        }
-    }
-}
-
-@Composable
-fun ApprovalCardBox(
-    card: DecisionCardDto,
-    onSkip: () -> Unit,
-    onAllow: () -> Unit,
-    defaultExpanded: Boolean = false,
-    onFeedback: ((Boolean) -> Unit)? = null,
-    modifier: Modifier = Modifier,
-) {
-    val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
-    var expanded by remember(card.decisionId) { mutableStateOf(defaultExpanded) }
-    val details = remember(card) { card.approvalDetails() }
-    val command = details.command
-    val cwd = details.cwd
-    val diff = details.diff
-    val hasExpandableDetails = details.hasExpandableDetails
-    val shape = TownTheme.shapes.card
-
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(colors.surface)
-            .border(0.75.dp, colors.borderHairline, shape)
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = card.title,
-                style = TownTheme.typography.cardTitle.copy(fontSize = 14.5.sp),
-                color = colors.ink,
-                modifier = Modifier.weight(1f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (card.isPending) {
-                TownBadge(
-                    label = stringResource(R.string.chat_approval_pending),
-                    dotColor = colors.warn,
-                )
-            } else {
-                val approved = card.outcome.equals("approved", ignoreCase = true) ||
-                    card.status.equals("approved", ignoreCase = true)
-                TownBadge(
-                    label = stringResource(
-                        if (approved) R.string.chat_approval_approved else R.string.chat_approval_skipped,
-                    ),
-                    dotColor = if (approved) colors.successDot else colors.inkSubtle,
-                )
-            }
-        }
-
-        if (!details.tool.isNullOrBlank()) {
-            Text(
-                text = stringResource(R.string.chat_approval_tool_label) + " · " + details.tool,
-                style = TownTheme.typography.badge,
-                color = colors.inkMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
-        if (!command.isNullOrBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(colors.muted)
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = command,
-                    style = TownTheme.typography.code,
-                    color = colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (!cwd.isNullOrBlank()) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = cwd,
-                        style = TownTheme.typography.code.copy(fontSize = 10.5.sp),
-                        color = colors.inkMuted,
-                    )
-                }
-            }
-        } else if (card.intent.isNotBlank()) {
-            Text(
-                text = card.intent,
-                style = TownTheme.typography.meta,
-                color = colors.inkMuted,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
-        if (hasExpandableDetails) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = TownTheme.spacing.touchTarget)
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(role = Role.Button) {
-                        haptics?.tick()
-                        expanded = !expanded
-                    }
-                    .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.chat_approval_details),
-                    style = TownTheme.typography.badge,
-                    color = colors.inkMuted,
-                )
-                TownIcon(
-                    resId = R.drawable.ic_town_chevron_down,
-                    contentDescription = null,
-                    size = 13.dp,
-                    tint = colors.inkSubtle,
-                    modifier = Modifier.rotate(if (expanded) 180f else 0f),
-                )
-            }
-
-            AnimatedVisibility(visible = expanded) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (!command.isNullOrBlank() && (command.contains('\n') || command.length > 48)) {
-                        Text(
-                            text = command,
-                            style = TownTheme.typography.code,
-                            color = colors.ink,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.muted)
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                        )
-                    }
-                    if (!diff.isNullOrBlank()) {
-                        UnifiedDiffPlate(diff = diff)
-                    }
-                    if (!details.scriptBody.isNullOrBlank()) {
-                        ApprovalScriptPlate(
-                            path = details.scriptPath,
-                            body = details.scriptBody,
-                        )
-                    }
-                    if (!details.rationale.isNullOrBlank()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = stringResource(R.string.chat_approval_rationale_label),
-                                style = TownTheme.typography.badge,
-                                color = colors.inkMuted,
-                            )
-                            Text(
-                                text = details.rationale,
-                                style = TownTheme.typography.meta,
-                                color = colors.ink,
-                                maxLines = 6,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        if (card.isPending) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .height(TownTheme.spacing.touchTarget)
-                        .clip(TownTheme.shapes.control)
-                        .clickable(role = Role.Button) {
-                            haptics?.confirm()
-                            onSkip()
-                            onFeedback?.invoke(false)
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .height(34.dp)
-                            .clip(TownTheme.shapes.control)
-                            .background(colors.muted)
-                            .padding(horizontal = 14.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.chat_approval_skip),
-                            style = TownTheme.typography.button,
-                            color = colors.inkSecondary,
-                        )
-                    }
-                }
-                Spacer(Modifier.width(8.dp))
-                Box(
-                    modifier = Modifier
-                        .height(TownTheme.spacing.touchTarget)
-                        .clip(TownTheme.shapes.control)
-                        .clickable(role = Role.Button) {
-                            haptics?.confirm()
-                            onAllow()
-                            onFeedback?.invoke(true)
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .height(34.dp)
-                            .clip(TownTheme.shapes.control)
-                            .background(colors.ink)
-                            .padding(horizontal = 16.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.chat_approval_allow),
-                            style = TownTheme.typography.button,
-                            color = colors.onPrimary,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun UnifiedDiffPlate(diff: String) {
-    val colors = TownTheme.colors
-    val lines = remember(diff) { diff.lines().take(12) }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(colors.codePlateBg)
-            .padding(vertical = 8.dp),
-    ) {
-        lines.forEach { line ->
-            val (bg, fg) = when {
-                line.startsWith("+") && !line.startsWith("+++") -> colors.diffAddBg to colors.diffAdd
-                line.startsWith("-") && !line.startsWith("---") -> colors.diffDelBg to colors.diffDel
-                line.startsWith("@@") -> Color.Transparent to colors.diffHunk
-                line.startsWith("---") || line.startsWith("+++") -> Color.Transparent to colors.codePlateMuted
-                else -> Color.Transparent to colors.codePlateInk
-            }
-            Text(
-                text = line,
-                style = TownTheme.typography.code.copy(fontSize = 10.5.sp, lineHeight = 15.5.sp),
-                color = fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(bg)
-                    .padding(horizontal = 10.dp, vertical = 1.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun ApprovalScriptPlate(path: String?, body: String?) {
-    val colors = TownTheme.colors
-    val text = body.orEmpty()
-    val lines = remember(text) { text.lines().take(14) }
-    val label = stringResource(R.string.chat_approval_script_label) +
-        if (path.isNullOrBlank()) "" else " · " + path
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(colors.codePlateBg)
-            .padding(vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        Text(
-            text = label,
-            style = TownTheme.typography.badge,
-            color = colors.codePlateMuted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 10.dp),
-        )
-        lines.forEach { line ->
-            Text(
-                text = line,
-                style = TownTheme.typography.code.copy(fontSize = 10.5.sp, lineHeight = 15.5.sp),
-                color = colors.codePlateInk,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp),
+                currentActorId = currentActorId,
+                onSubmit = onSubmitDecision,
+                onOpenConfigureHint = onOpenConfigureHint,
             )
         }
     }

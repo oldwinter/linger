@@ -956,17 +956,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"room": room}, "", nil
 
 	case "rooms.decideCard":
-		var p struct {
-			RoomID     string              `json:"room_id"`
-			DecisionID string              `json:"decision_id"`
-			Request    api.DecisionRequest `json:"request"`
-			Decision   string              `json:"decision,omitempty"`
-		}
-		if err := decodePayload(payload, &p); err != nil {
+		p, err := decodeDecideCardPayload(payload)
+		if err != nil {
 			return nil, "INVALID_PAYLOAD", err
-		}
-		if p.Request.Decision == "" && p.Decision != "" {
-			p.Request.Decision = p.Decision
 		}
 		if d := r.demoRef(); d != nil {
 			msg, err := d.decideCard(p.RoomID, p.DecisionID, p.Request.Decision)
@@ -1464,6 +1456,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"text": text, "locale": i18n.ActiveLocale()}, "", nil
 
 	default:
+		if data, code, handled, err := r.dispatchDecisionAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
 		return nil, "UNKNOWN_ACTION", fmt.Errorf("corebridge: unknown action %q", actionType)
 	}
 }

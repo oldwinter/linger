@@ -1045,11 +1045,29 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun decideCard(roomId: String, decisionId: String, decision: String, expectedVersion: Long = 1L) {
+        submitDecision(
+            roomId = roomId,
+            decisionId = decisionId,
+            submission = DecisionSubmission(decision = decision, expectedVersion = expectedVersion),
+        )
+    }
+
+    fun submitDecision(
+        roomId: String,
+        decisionId: String,
+        submission: DecisionSubmission,
+        onDone: (ok: Boolean, error: String?) -> Unit = { _, _ -> },
+    ) {
         if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
+            val outcome = when (submission.decision.lowercase()) {
+                DecisionVerb.APPROVE -> "approved"
+                DecisionVerb.DENY -> "denied"
+                else -> submission.decision
+            }
             val msgs = localMessages[roomId].orEmpty().map { msg ->
                 val card = msg.card
                 if (card != null && card.decisionId == decisionId) {
-                    msg.copy(card = card.copy(status = "decided", outcome = decision, decidedAt = currentLocalHHmm()))
+                    msg.copy(card = card.copy(status = outcome, outcome = outcome, decidedAt = currentLocalHHmm()))
                 } else {
                     msg
                 }
@@ -1071,17 +1089,19 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         ?: st.activeRoomDetail,
                 )
             }
+            onDone(true, null)
             return
         }
-        dispatchAsync("rooms.decideCard", buildJsonObject {
-            put("room_id", roomId)
-            put("decision_id", decisionId)
-            put("decision", decision)
-            put("request", buildJsonObject {
-                put("decision", decision)
-                put("expected_version", expectedVersion)
-            })
-        }, scopes = listOf("core", "rooms", "live", "room:$roomId"))
+        val payload = submission.toCoreBridgePayload(roomId, decisionId)
+        viewModelScope.launch(Dispatchers.IO) {
+            val resp = CoreBridge.dispatch("rooms.decideCard", payload)
+            if (resp.ok) {
+                refreshScopes(listOf("core", "rooms", "live", "room:$roomId"))
+            }
+            withContext(Dispatchers.Main) {
+                onDone(resp.ok, resp.message)
+            }
+        }
     }
 
     fun replyBlockedTerminal(item: BlockedTerminalDto, text: String) {
