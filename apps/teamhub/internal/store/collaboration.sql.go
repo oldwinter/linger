@@ -273,7 +273,7 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
           side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
-          archived_by_actor_id
+          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override
 `
 
 type CreateRoomParams struct {
@@ -321,6 +321,8 @@ func (q *Queries) CreateRoom(ctx context.Context, arg CreateRoomParams) (Room, e
 		&i.ArchivedAt,
 		&i.AutoTitle,
 		&i.ArchivedByActorID,
+		&i.QuickAskEphemeral,
+		&i.ReasoningEffortOverride,
 	)
 	return i, err
 }
@@ -599,7 +601,7 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        r.team_md_raw_markdown, r.team_md_collaborate_pattern, r.team_md_document,
        r.team_md_revision, r.team_md_updated_at, r.team_md_updated_by_actor_id,
        r.side_chat_of_room_id, r.forked_from_message_id, r.archived_at, r.auto_title,
-       r.archived_by_actor_id
+       r.archived_by_actor_id, r.quick_ask_ephemeral, r.reasoning_effort_override
 FROM rooms r
 JOIN actors caller ON caller.tenant_id=r.tenant_id AND caller.account_id=$2 AND caller.kind='human'
 JOIN rooms access_room
@@ -647,6 +649,8 @@ func (q *Queries) GetRoomForAccount(ctx context.Context, arg GetRoomForAccountPa
 		&i.ArchivedAt,
 		&i.AutoTitle,
 		&i.ArchivedByActorID,
+		&i.QuickAskEphemeral,
+		&i.ReasoningEffortOverride,
 	)
 	return i, err
 }
@@ -1514,7 +1518,7 @@ RETURNING id,tenant_id,name,description,created_by_actor_id,next_room_seq,create
           team_md_raw_markdown,team_md_collaborate_pattern,team_md_document,
           team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
           side_chat_of_room_id,forked_from_message_id,archived_at,auto_title,
-          archived_by_actor_id
+          archived_by_actor_id,quick_ask_ephemeral,reasoning_effort_override
 `
 
 type SetRoomArchiveParams struct {
@@ -1554,6 +1558,8 @@ func (q *Queries) SetRoomArchive(ctx context.Context, arg SetRoomArchiveParams) 
 		&i.ArchivedAt,
 		&i.AutoTitle,
 		&i.ArchivedByActorID,
+		&i.QuickAskEphemeral,
+		&i.ReasoningEffortOverride,
 	)
 	return i, err
 }
@@ -1569,7 +1575,7 @@ RETURNING id,tenant_id,name,description,created_by_actor_id,next_room_seq,create
           team_md_raw_markdown,team_md_collaborate_pattern,team_md_document,
           team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
           side_chat_of_room_id,forked_from_message_id,archived_at,auto_title,
-          archived_by_actor_id
+          archived_by_actor_id,quick_ask_ephemeral,reasoning_effort_override
 `
 
 type UpdateRoomParams struct {
@@ -1609,6 +1615,8 @@ func (q *Queries) UpdateRoom(ctx context.Context, arg UpdateRoomParams) (Room, e
 		&i.ArchivedAt,
 		&i.AutoTitle,
 		&i.ArchivedByActorID,
+		&i.QuickAskEphemeral,
+		&i.ReasoningEffortOverride,
 	)
 	return i, err
 }

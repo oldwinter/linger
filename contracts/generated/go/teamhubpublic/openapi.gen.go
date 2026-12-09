@@ -7406,6 +7406,27 @@ func (e SearchKeyDecisionViewReason) Valid() bool {
 	}
 }
 
+// Defines values for SideChatEphemeralFilter.
+const (
+	Exclude SideChatEphemeralFilter = "exclude"
+	Include SideChatEphemeralFilter = "include"
+	Only    SideChatEphemeralFilter = "only"
+)
+
+// Valid indicates whether the value is a known member of the SideChatEphemeralFilter enum.
+func (e SideChatEphemeralFilter) Valid() bool {
+	switch e {
+	case Exclude:
+		return true
+	case Include:
+		return true
+	case Only:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SideChatRunState.
 const (
 	SideChatRunStateIdle    SideChatRunState = "idle"
@@ -18457,15 +18478,22 @@ type SharedDocumentTree struct {
 
 // SideChatCreateRequest defines model for SideChatCreateRequest.
 type SideChatCreateRequest struct {
+	// Ephemeral When true, creates an unpromoted Quick Ask Side Chat hidden from default Side Chat listings and mobile push alerts until promoted.
+	Ephemeral *bool `json:"ephemeral,omitempty"`
+
 	// ForkedFromMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ForkedFromMessageId *Id `json:"forked_from_message_id,omitempty"`
 
 	// InitialPrompt Optional opening Human message posted immediately into the new Side Chat to wake its Agent.
-	InitialPrompt *string `json:"initial_prompt,omitempty"`
+	InitialPrompt           *string               `json:"initial_prompt,omitempty"`
+	ReasoningEffortOverride *AgentReasoningEffort `json:"reasoning_effort_override,omitempty"`
 
 	// Title Optional custom title. When omitted, a title is derived or auto-filled from the first prompt.
 	Title *string `json:"title,omitempty"`
 }
+
+// SideChatEphemeralFilter Controls whether unpromoted Quick Ask ephemeral Side Chats are excluded (default), returned exclusively, or included alongside regular Side Chats.
+type SideChatEphemeralFilter string
 
 // SideChatList defines model for SideChatList.
 type SideChatList struct {
@@ -18500,12 +18528,16 @@ type SideChatSummary struct {
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt Timestamp `json:"created_at"`
 
+	// Ephemeral True while this Side Chat is an unpromoted Quick Ask preview hidden from normal Side Chat lists.
+	Ephemeral *bool `json:"ephemeral,omitempty"`
+
 	// ForkedFromMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ForkedFromMessageId *Id `json:"forked_from_message_id,omitempty"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	Id            Id                    `json:"id"`
-	LatestMessage *LatestMessageSummary `json:"latest_message,omitempty"`
+	Id                      Id                    `json:"id"`
+	LatestMessage           *LatestMessageSummary `json:"latest_message,omitempty"`
+	ReasoningEffortOverride *AgentReasoningEffort `json:"reasoning_effort_override,omitempty"`
 
 	// RunState Current Meta Agent execution state for this Side Chat.
 	RunState SideChatRunState `json:"run_state"`
@@ -18524,8 +18556,15 @@ type SideChatSummary struct {
 
 // SideChatUpdateRequest defines model for SideChatUpdateRequest.
 type SideChatUpdateRequest struct {
-	Archived *bool   `json:"archived,omitempty"`
-	Title    *string `json:"title,omitempty"`
+	Archived *bool `json:"archived,omitempty"`
+
+	// ClearReasoningEffortOverride When true, clears any per-Side-Chat reasoning effort override so subsequent turns use the Agent's primary effort.
+	ClearReasoningEffortOverride *bool `json:"clear_reasoning_effort_override,omitempty"`
+
+	// Promote When true, promotes an ephemeral Quick Ask Side Chat into a regular visible Side Chat, clears any reasoning_effort_override so follow-up turns use the Agent's primary effort, and restores it if archived.
+	Promote                 *bool                 `json:"promote,omitempty"`
+	ReasoningEffortOverride *AgentReasoningEffort `json:"reasoning_effort_override,omitempty"`
+	Title                   *string               `json:"title,omitempty"`
 }
 
 // SkillIdentifier Stable, case-sensitive logical Skill identifier.
@@ -21461,7 +21500,8 @@ type ListRoomRuntimePresentationRunsParams struct {
 
 // ListRoomSideChatsParams defines parameters for ListRoomSideChats.
 type ListRoomSideChatsParams struct {
-	IncludeArchived *bool `form:"include_archived,omitempty" json:"include_archived,omitempty"`
+	IncludeArchived *bool                    `form:"include_archived,omitempty" json:"include_archived,omitempty"`
+	Ephemeral       *SideChatEphemeralFilter `form:"ephemeral,omitempty" json:"ephemeral,omitempty"`
 }
 
 // ListRoomWorkItemsParams defines parameters for ListRoomWorkItems.
@@ -21704,7 +21744,8 @@ type ListRoomsParams struct {
 
 // ListTenantSideChatsParams defines parameters for ListTenantSideChats.
 type ListTenantSideChatsParams struct {
-	IncludeArchived *bool `form:"include_archived,omitempty" json:"include_archived,omitempty"`
+	IncludeArchived *bool                    `form:"include_archived,omitempty" json:"include_archived,omitempty"`
+	Ephemeral       *SideChatEphemeralFilter `form:"ephemeral,omitempty" json:"ephemeral,omitempty"`
 }
 
 // ListSkillManifestsParams defines parameters for ListSkillManifests.

@@ -97,7 +97,7 @@ SELECT id,tenant_id,name,description,created_by_actor_id,
        team_md_raw_markdown,team_md_collaborate_pattern,team_md_document,
        team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
        side_chat_of_room_id,forked_from_message_id,archived_at,auto_title,
-       archived_by_actor_id
+       archived_by_actor_id,quick_ask_ephemeral,reasoning_effort_override
 FROM rooms
 WHERE tenant_id=$1::text
   AND direct_human_actor_id=$2::text
@@ -143,6 +143,8 @@ func (q *Queries) GetDirectRoomByPair(ctx context.Context, arg GetDirectRoomByPa
 		&i.ArchivedAt,
 		&i.AutoTitle,
 		&i.ArchivedByActorID,
+		&i.QuickAskEphemeral,
+		&i.ReasoningEffortOverride,
 	)
 	return i, err
 }

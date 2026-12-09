@@ -5,6 +5,13 @@ components:
       enum: [running, idle]
       description: >-
         Current Meta Agent execution state for this Side Chat.
+    SideChatEphemeralFilter:
+      type: string
+      enum: [exclude, only, include]
+      default: exclude
+      description: >-
+        Controls whether unpromoted Quick Ask ephemeral Side Chats are excluded
+        (default), returned exclusively, or included alongside regular Side Chats.
     SideChatSummary:
       type: object
       additionalProperties: false
@@ -42,6 +49,17 @@ components:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         archived_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
+        ephemeral:
+          type: boolean
+          description: >-
+            True while this Side Chat is an unpromoted Quick Ask preview hidden
+            from normal Side Chat lists.
+        reasoning_effort_override:
+          $ref: "./domain.yaml#/components/schemas/AgentReasoningEffort"
+          description: >-
+            Optional per-Side-Chat reasoning effort override applied on top of
+            the Agent's primary model and harness. Omitted when using the Agent's
+            default effort.
         latest_message:
           $ref: "./domain.yaml#/components/schemas/LatestMessageSummary"
       description: >-
@@ -74,6 +92,16 @@ components:
           minLength: 1
           maxLength: 50000
           description: Optional opening Human message posted immediately into the new Side Chat to wake its Agent.
+        ephemeral:
+          type: boolean
+          description: >-
+            When true, creates an unpromoted Quick Ask Side Chat hidden from
+            default Side Chat listings and mobile push alerts until promoted.
+        reasoning_effort_override:
+          $ref: "./domain.yaml#/components/schemas/AgentReasoningEffort"
+          description: >-
+            Optional per-Side-Chat reasoning effort override while keeping the
+            Agent's primary model and harness.
     SideChatUpdateRequest:
       type: object
       additionalProperties: false
@@ -84,6 +112,22 @@ components:
           maxLength: 120
         archived:
           type: boolean
+        promote:
+          type: boolean
+          description: >-
+            When true, promotes an ephemeral Quick Ask Side Chat into a regular
+            visible Side Chat, clears any reasoning_effort_override so follow-up
+            turns use the Agent's primary effort, and restores it if archived.
+        reasoning_effort_override:
+          $ref: "./domain.yaml#/components/schemas/AgentReasoningEffort"
+          description: >-
+            Sets a per-Side-Chat reasoning effort override. Cannot be combined
+            with promote=true or clear_reasoning_effort_override=true.
+        clear_reasoning_effort_override:
+          type: boolean
+          description: >-
+            When true, clears any per-Side-Chat reasoning effort override so
+            subsequent turns use the Agent's primary effort.
     SideChatRecapRequest:
       type: object
       additionalProperties: false

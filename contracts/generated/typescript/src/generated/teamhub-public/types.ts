@@ -10917,6 +10917,12 @@ export interface components {
       forked_from_message_id?: components["schemas"]["Id"];
     };
     /**
+     * @description Controls whether unpromoted Quick Ask ephemeral Side Chats are excluded (default), returned exclusively, or included alongside regular Side Chats.
+     * @default exclude
+     * @enum {string}
+     */
+    SideChatEphemeralFilter: "exclude" | "only" | "include";
+    /**
      * @description Current Meta Agent execution state for this Side Chat.
      * @enum {string}
      */
@@ -10934,6 +10940,10 @@ export interface components {
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
       archived_at?: components["schemas"]["Timestamp"];
+      /** @description True while this Side Chat is an unpromoted Quick Ask preview hidden from normal Side Chat lists. */
+      ephemeral?: boolean;
+      /** @description Optional per-Side-Chat reasoning effort override applied on top of the Agent's primary model and harness. Omitted when using the Agent's default effort. */
+      reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
       latest_message?: components["schemas"]["LatestMessageSummary"];
     };
     SideChatList: {
@@ -14237,10 +14247,20 @@ export interface components {
       forked_from_message_id?: components["schemas"]["Id"];
       /** @description Optional opening Human message posted immediately into the new Side Chat to wake its Agent. */
       initial_prompt?: string;
+      /** @description When true, creates an unpromoted Quick Ask Side Chat hidden from default Side Chat listings and mobile push alerts until promoted. */
+      ephemeral?: boolean;
+      /** @description Optional per-Side-Chat reasoning effort override while keeping the Agent's primary model and harness. */
+      reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
     };
     SideChatUpdateRequest: {
       title?: string;
       archived?: boolean;
+      /** @description When true, promotes an ephemeral Quick Ask Side Chat into a regular visible Side Chat, clears any reasoning_effort_override so follow-up turns use the Agent's primary effort, and restores it if archived. */
+      promote?: boolean;
+      /** @description Sets a per-Side-Chat reasoning effort override. Cannot be combined with promote=true or clear_reasoning_effort_override=true. */
+      reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
+      /** @description When true, clears any per-Side-Chat reasoning effort override so subsequent turns use the Agent's primary effort. */
+      clear_reasoning_effort_override?: boolean;
     };
     SideChatRecapRequest: {
       /** @description Optional edited summary text. When omitted, TeamHub extracts a concise recap from recent Side Chat messages. */
@@ -20498,6 +20518,7 @@ export interface operations {
     parameters: {
       query?: {
         include_archived?: boolean;
+        ephemeral?: components["schemas"]["SideChatEphemeralFilter"];
       };
       header?: never;
       path: {
@@ -24769,6 +24790,7 @@ export interface operations {
     parameters: {
       query?: {
         include_archived?: boolean;
+        ephemeral?: components["schemas"]["SideChatEphemeralFilter"];
       };
       header?: never;
       path: {
