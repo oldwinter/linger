@@ -67,6 +67,7 @@ import dev.oldwinter.lingerx.core.LingerUiState
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
+import dev.oldwinter.lingerx.ui.components.GlobalUpdateBannerHost
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
 import dev.oldwinter.lingerx.ui.components.TownToastBar
@@ -813,19 +814,35 @@ private fun LingerRootRouter(
                     onMinimize = { viewModel.minimizeVoice() },
                     onSwitchToKeyboard = { viewModel.openRoom(dest.roomId) },
                     onEndCall = { viewModel.endVoice() },
+                    onRetry = { viewModel.openVoice(dest.roomId) },
                 )
             }
 
             is TopLevelDestination.Main -> {
                 val mergedAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars
+                var updateBannerVisible by remember { mutableStateOf(false) }
                 Column(modifier = Modifier.fillMaxSize()) {
+                    GlobalUpdateBannerHost(
+                        update = state.settingsScope.update,
+                        activeTab = activeMainTab,
+                        onOpenUpdates = { viewModel.selectTab(RootTab.MORE) },
+                        onInstallUpdate = { viewModel.settings.installUpdate() },
+                        onVisibilityChange = { updateBannerVisible = it },
+                    )
                     Crossfade(
                         targetState = activeMainTab,
                         animationSpec = tween(durationMillis = 150),
                         label = "main_tab_crossfade",
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth(),
+                            .fillMaxWidth()
+                            .then(
+                                if (updateBannerVisible) {
+                                    Modifier.consumeWindowInsets(WindowInsets.statusBars)
+                                } else {
+                                    Modifier
+                                },
+                            ),
                     ) { tab ->
                         when (tab) {
                             RootTab.ROOMS -> RoomsScreen(

@@ -126,8 +126,8 @@ dependencies {
     // Biometric / device-credential App Lock.
     implementation(libs.androidx.biometric)
 
-    testImplementation(libs.junit)
+    // Native LiveKit WebRTC SDK for Live Voice microphone streaming (16 KB ELF aligned).
+    implementation(libs.livekit.android)
 
-    // Phase 2 native LiveKit WebRTC SDK hook (replaces server-sdk-go in Go core):
-    // implementation("io.livekit:livekit-android:<version>")
+    testImplementation(libs.junit)
 }
