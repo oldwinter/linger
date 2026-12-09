@@ -28,6 +28,8 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -41,9 +43,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.ActionResponseDto
 import dev.oldwinter.lingerx.core.BlockedTerminalDto
 import dev.oldwinter.lingerx.core.DecisionCommand
+import dev.oldwinter.lingerx.core.LiveOpsController
+import dev.oldwinter.lingerx.core.LiveRunsOrdering
 import dev.oldwinter.lingerx.core.LiveScopeDto
+import dev.oldwinter.lingerx.core.NeedsYouItemKind
+import dev.oldwinter.lingerx.core.RoomRunStatusDto
+import dev.oldwinter.lingerx.core.TenantRunningTaskDto
+import dev.oldwinter.lingerx.core.runCoreGateway
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
@@ -72,17 +81,36 @@ fun LiveApprovalsScreen(
     onRefresh: () -> Unit,
     onShowToast: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onWatchRun: (roomId: String, runId: String) -> Unit = { _, _ -> },
+    roomNames: Map<String, String> = emptyMap(),
+    nativeCoreActive: Boolean = false,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     var activeFilter by rememberSaveable { mutableStateOf("all") }
+    val coroutineScope = rememberCoroutineScope()
+    val ops = remember(nativeCoreActive) { LiveOpsController(coroutineScope, runCoreGateway(nativeCoreActive)) }
+    var snoozeTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var stopRunTarget by remember { mutableStateOf<RoomRunStatusDto?>(null) }
+    var stopTaskTarget by remember { mutableStateOf<TenantRunningTaskDto?>(null) }
+    var snoozedExpanded by rememberSaveable { mutableStateOf(false) }
+    val snoozedToast = stringResource(R.string.runwatch_snoozed_toast)
+    val unsnoozedToast = stringResource(R.string.runwatch_unsnoozed_toast)
+    val stopRequestedToast = stringResource(R.string.runwatch_stop_requested_toast)
+    val taskStoppedToast = stringResource(R.string.runwatch_live_task_stopped_toast)
+    fun report(okMessage: String): (ActionResponseDto) -> Unit = { resp ->
+        if (resp.ok) onShowToast(okMessage) else resp.message?.takeIf { it.isNotBlank() }?.let(onShowToast)
+    }
 
     val totalPending = scope.pendingDecisions.size + scope.blockedTerminals.size
     val showApprovals = activeFilter == "all" || activeFilter == "approvals"
     val showTerminals = activeFilter == "all" || activeFilter == "terminals"
     val visibleDecisions = if (showApprovals) scope.pendingDecisions else emptyList()
     val visibleTerminals = if (showTerminals) scope.blockedTerminals else emptyList()
-    val isEmpty = visibleDecisions.isEmpty() && visibleTerminals.isEmpty()
+    val snoozedDecisions = if (showApprovals) scope.snoozedDecisions else emptyList()
+    val snoozedTerminals = if (showTerminals) scope.snoozedTerminals else emptyList()
+    val isEmpty = visibleDecisions.isEmpty() && visibleTerminals.isEmpty() &&
+        snoozedDecisions.isEmpty() && snoozedTerminals.isEmpty()
 
     val justNowLabel = stringResource(R.string.common_just_now)
     val approvedToast = stringResource(R.string.chat_approval_approved_toast)
@@ -104,6 +132,11 @@ fun LiveApprovalsScreen(
             key = "terminals",
             label = stringResource(R.string.live_tab_terminals),
             count = scope.blockedTerminals.size,
+        ),
+        TownTabItem(
+            key = "runs",
+            label = stringResource(R.string.runwatch_live_tab_runs),
+            count = LiveRunsOrdering.runningCount(scope),
         ),
     )
 
@@ -167,7 +200,18 @@ fun LiveApprovalsScreen(
                 .weight(1f)
                 .fillMaxWidth(),
         ) {
-            if (isEmpty) {
+            if (activeFilter == "runs") {
+                LiveRunsList(
+                    runs = LiveRunsOrdering.sorted(scope.activeRuns),
+                    tasks = scope.runningTasks,
+                    roomNames = roomNames,
+                    actorAvatars = scope.actorAvatars,
+                    onWatchRun = onWatchRun,
+                    onOpenRoom = onOpenRoom,
+                    onStopRun = { stopRunTarget = it },
+                    onStopTask = { stopTaskTarget = it },
+                )
+            } else if (isEmpty) {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                 ) {
@@ -217,6 +261,16 @@ fun LiveApprovalsScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(vertical = 8.dp),
                 ) {
+                    if (visibleDecisions.isEmpty() && visibleTerminals.isEmpty()) {
+                        item(key = "live_clear") {
+                            Text(
+                                text = stringResource(R.string.live_empty_title),
+                                style = TownTheme.typography.meta,
+                                color = colors.inkMuted,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                            )
+                        }
+                    }
                     itemsIndexed(
                         items = visibleDecisions,
                         key = { _, item -> "dec_${item.card.decisionId}" },
@@ -298,6 +352,14 @@ fun LiveApprovalsScreen(
                                     onShowToast(approvedToast)
                                 },
                             )
+                            if (nativeCoreActive) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                    LiveTextAction(
+                                        label = stringResource(R.string.runwatch_snooze),
+                                        onClick = { snoozeTarget = NeedsYouItemKind.DECISION to item.card.decisionId },
+                                    )
+                                }
+                            }
                         }
 
                         if (index < visibleDecisions.lastIndex || visibleTerminals.isNotEmpty()) {
@@ -341,15 +403,73 @@ fun LiveApprovalsScreen(
                                     onReplyTerminal(term, keyText)
                                     onShowToast(sentTerminalToast)
                                 },
+                                onSnooze = if (nativeCoreActive) {
+                                    { snoozeTarget = NeedsYouItemKind.HERDR_TERMINAL to term.id }
+                                } else {
+                                    null
+                                },
                             )
                             if (idx < visibleTerminals.lastIndex) {
                                 TownHairline(startInset = 16.dp, endInset = 16.dp)
                             }
                         }
                     }
+
+                    snoozedSection(
+                        decisions = snoozedDecisions,
+                        terminals = snoozedTerminals,
+                        expanded = snoozedExpanded,
+                        onToggle = { snoozedExpanded = !snoozedExpanded },
+                        onUnsnoozeDecision = {
+                            ops.unsnooze(NeedsYouItemKind.DECISION, it.card.decisionId, report(unsnoozedToast))
+                        },
+                        onUnsnoozeTerminal = {
+                            ops.unsnooze(NeedsYouItemKind.HERDR_TERMINAL, it.id, report(unsnoozedToast))
+                        },
+                    )
                 }
             }
         }
+    }
+
+    snoozeTarget?.let { (kind, id) ->
+        SnoozePresetSheet(
+            onDismiss = { snoozeTarget = null },
+            onPick = { preset ->
+                snoozeTarget = null
+                ops.snooze(kind, id, preset, report(snoozedToast))
+            },
+        )
+    }
+    stopRunTarget?.let { run ->
+        RunStopConfirmSheet(
+            body = stringResource(
+                R.string.runwatch_stop_body_named,
+                run.agent.displayName.ifBlank { stringResource(R.string.common_default_agent) },
+                roomNames[run.roomId].orEmpty().ifBlank { run.roomId },
+            ),
+            onDismiss = { stopRunTarget = null },
+            onConfirm = {
+                stopRunTarget = null
+                ops.cancelRun(run.roomId, run.runId, report(stopRequestedToast))
+            },
+        )
+    }
+    stopTaskTarget?.let { task ->
+        RunStopConfirmSheet(
+            title = stringResource(R.string.runwatch_live_task_stop_title),
+            confirmLabel = stringResource(R.string.runwatch_live_task_stop_confirm),
+            body = stringResource(
+                R.string.runwatch_live_task_stop_body,
+                task.title.ifBlank { task.taskId },
+                roomNames[task.originRoomId].orEmpty().ifBlank { task.originRoomId },
+            ),
+            onDismiss = { stopTaskTarget = null },
+            onConfirm = {
+                stopTaskTarget = null
+                ops.cancelTask(task.originRoomId, task.taskId, report(taskStoppedToast))
+            },
+        )
     }
 }
 
@@ -357,6 +477,7 @@ fun LiveApprovalsScreen(
 private fun BlockedTerminalRow(
     terminal: BlockedTerminalDto,
     onSendKey: (String) -> Unit,
+    onSnooze: (() -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     val label = terminal.name?.takeIf { it.isNotBlank() } ?: terminal.address
@@ -428,13 +549,22 @@ private fun BlockedTerminalRow(
             TerminalKeycap(label = "Esc", onClick = { onSendKey("\u001b") })
         }
 
-        Text(
-            text = stringResource(R.string.live_terminal_risk_hint),
-            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-            color = colors.inkSubtle,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.live_terminal_risk_hint),
+                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                color = colors.inkSubtle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (onSnooze != null) {
+                LiveTextAction(label = stringResource(R.string.runwatch_snooze), onClick = onSnooze)
+            }
+        }
     }
 }
 

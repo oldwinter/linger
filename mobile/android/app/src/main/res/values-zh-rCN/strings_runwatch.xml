@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Live Run Watch -->
+    <string name="runwatch_title">智能体运行</string>
+    <string name="runwatch_back_a11y">返回</string>
+    <string name="runwatch_sync_a11y">同步事件</string>
+    <string name="runwatch_header_meta">运行 %1$s · %2$s</string>
+    <string name="runwatch_live">实时</string>
+    <string name="runwatch_failure">执行失败：%1$s</string>
+    <string name="runwatch_stop_run">停止运行</string>
+    <string name="runwatch_redeliver">重发未送达消息</string>
+    <string name="runwatch_redelivered_toast">已重发未送达的消息。</string>
+    <string name="runwatch_plan_title">执行计划</string>
+    <string name="runwatch_activities_title">工具与活动</string>
+    <string name="runwatch_activities_empty">正在等待运行时活动事件…</string>
+    <string name="runwatch_expand_all">全部展开</string>
+    <string name="runwatch_collapse_all">全部收起</string>
+    <string name="runwatch_filter_all">全部</string>
+    <string name="runwatch_filter_running">执行中</string>
+    <string name="runwatch_filter_failed">失败</string>
+    <string name="runwatch_filter_empty">当前筛选条件下没有匹配的活动。</string>
+    <string name="runwatch_output_title">实时输出</string>
+    <string name="runwatch_stop_title">停止智能体运行？</string>
+    <string name="runwatch_stop_body">当前进行中的智能体回合将立即中断。</string>
+    <string name="runwatch_stop_body_named">确定停止 %2$s 中的 %1$s？当前进行中的回合将立即中断。</string>
+    <string name="runwatch_keep_running">继续运行</string>
+    <string name="runwatch_stop_now">立即停止</string>
+    <string name="runwatch_stop_requested_toast">已请求停止。</string>
+    <string name="runwatch_status_working">工作中</string>
+    <string name="runwatch_status_active">运行中</string>
+    <string name="runwatch_status_running">执行中</string>
+    <string name="runwatch_status_completed">已完成</string>
+    <string name="runwatch_status_succeeded">已成功</string>
+    <string name="runwatch_status_aborted">已中止</string>
+    <string name="runwatch_status_stopped">已停止</string>
+    <string name="runwatch_status_failed">已失败</string>
+    <string name="runwatch_elapsed_seconds">%1$d 秒</string>
+    <string name="runwatch_elapsed_minutes">%1$d 分钟</string>
+    <string name="runwatch_elapsed_hours">%1$d 小时 %2$d 分</string>
+
+    <!-- Room Chat run banner -->
+    <string name="runwatch_banner_working">%1$s 正在工作 · %2$s</string>
+    <string name="runwatch_banner_stopped">%1$s 已提前停止</string>
+    <string name="runwatch_banner_watch">实时查看</string>
+    <string name="runwatch_banner_view">查看运行</string>
+
+    <!-- Live tab: runs, background tasks, snooze -->
+    <string name="runwatch_live_tab_runs">运行</string>
+    <string name="runwatch_live_runs_section">智能体运行</string>
+    <string name="runwatch_live_tasks_section">后台任务</string>
+    <string name="runwatch_live_runs_empty_title">全部智能体空闲</string>
+    <string name="runwatch_live_runs_empty_body">所有房间中正在进行的运行与后台任务都会实时显示在这里。</string>
+    <string name="runwatch_live_watch">查看</string>
+    <string name="runwatch_live_stop">停止</string>
+    <string name="runwatch_live_open_room">进入房间</string>
+    <string name="runwatch_live_task_running">运行中</string>
+    <string name="runwatch_live_task_waiting">待批准</string>
+    <string name="runwatch_live_task_stop_title">取消后台任务？</string>
+    <string name="runwatch_live_task_stop_body">确定停止来自 %2$s 的后台任务“%1$s”？正在执行的后台工作将被中止。</string>
+    <string name="runwatch_live_task_stop_confirm">取消任务</string>
+    <string name="runwatch_live_task_stopped_toast">后台任务已取消。</string>
+    <string name="runwatch_snooze">稍后</string>
+    <string name="runwatch_snooze_title">稍后提醒</string>
+    <string name="runwatch_snooze_subtitle">稍后处理的项目会在你的设备间同步。</string>
+    <string name="runwatch_snooze_1h">1 小时后</string>
+    <string name="runwatch_snooze_later">今天稍后</string>
+    <string name="runwatch_snooze_tomorrow">明天上午</string>
+    <string name="runwatch_snoozed_toast">已同步设为稍后处理。</string>
+    <string name="runwatch_unsnoozed_toast">已恢复到待处理收件箱。</string>
+    <string name="runwatch_snoozed_section">已稍后</string>
+    <string name="runwatch_unsnooze">取消稍后</string>
+    <string name="runwatch_snoozed_until">提醒时间：%1$s</string>
+</resources>

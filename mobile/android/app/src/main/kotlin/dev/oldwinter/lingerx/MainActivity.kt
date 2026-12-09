@@ -69,6 +69,7 @@ import dev.oldwinter.lingerx.ui.screens.LiveApprovalsScreen
 import dev.oldwinter.lingerx.ui.screens.MoreScreen
 import dev.oldwinter.lingerx.ui.screens.RoomChatScreen
 import dev.oldwinter.lingerx.ui.screens.RoomsScreen
+import dev.oldwinter.lingerx.ui.screens.RunWatchScreen
 import dev.oldwinter.lingerx.ui.screens.VoiceScreen
 import dev.oldwinter.lingerx.ui.screens.WorkScreen
 import dev.oldwinter.lingerx.ui.theme.TownTheme
@@ -79,6 +80,7 @@ private sealed interface TopLevelDestination {
     data object Main : TopLevelDestination
     data class RoomChat(val roomId: String) : TopLevelDestination
     data class Voice(val roomId: String, val roomName: String, val agentId: String) : TopLevelDestination
+    data class RunWatch(val roomId: String, val runId: String) : TopLevelDestination
 }
 
 private data class ActiveToastPayload(
@@ -163,7 +165,7 @@ class MainActivity : ComponentActivity() {
                         targetValue = when (state.route) {
                             is AppRoute.Main -> 70.dp
                             is AppRoute.RoomChat -> 106.dp
-                            is AppRoute.Connect, is AppRoute.Voice -> 20.dp
+                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch -> 20.dp
                         },
                         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
                         label = "toast_bottom_padding",
@@ -192,7 +194,7 @@ class MainActivity : ComponentActivity() {
                                         } else {
                                             colors.canvasFlush
                                         }
-                                        is AppRoute.Voice -> colors.canvasFlush
+                                        is AppRoute.Voice, is AppRoute.RunWatch -> colors.canvasFlush
                                     }
                                     Box(
                                         modifier = Modifier
@@ -370,11 +372,13 @@ private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) 
         roomName = roomName,
         agentId = agentId,
     )
+    is AppRoute.RunWatch -> TopLevelDestination.RunWatch(roomId = roomId, runId = runId)
 }
 
 private fun TopLevelDestination.layerZIndex(): Float = when (this) {
     is TopLevelDestination.Main -> 0f
     is TopLevelDestination.RoomChat -> 1f
+    is TopLevelDestination.RunWatch -> 1.5f
     is TopLevelDestination.Voice -> 2f
     is TopLevelDestination.Connect -> 2f
 }
@@ -425,6 +429,22 @@ private fun LingerRootRouter(
                     )
                 }
 
+                // Horizontal push / pop for Run Watch
+                to is TopLevelDestination.RunWatch || from is TopLevelDestination.RunWatch -> {
+                    val forward = to is TopLevelDestination.RunWatch
+                    ContentTransform(
+                        targetContentEnter = slideInHorizontally(
+                            animationSpec = tween(durationMillis = 230, easing = FastOutSlowInEasing),
+                            initialOffsetX = { if (forward) (it * 0.28f).toInt() else -(it * 0.14f).toInt() },
+                        ) + fadeIn(tween(170)),
+                        initialContentExit = slideOutHorizontally(
+                            animationSpec = tween(durationMillis = 230, easing = FastOutSlowInEasing),
+                            targetOffsetX = { if (forward) -(it * 0.14f).toInt() else (it * 0.28f).toInt() },
+                        ) + fadeOut(tween(170)),
+                        targetContentZIndex = z,
+                    )
+                }
+
                 // Horizontal push / pop between Main and RoomChat
                 from is TopLevelDestination.Main && to is TopLevelDestination.RoomChat -> {
                     ContentTransform(
@@ -469,6 +489,7 @@ private fun LingerRootRouter(
                 is TopLevelDestination.Main -> "main"
                 is TopLevelDestination.RoomChat -> "room:${dest.roomId}"
                 is TopLevelDestination.Voice -> "voice:${dest.roomId}"
+                is TopLevelDestination.RunWatch -> "run:${dest.runId}"
             }
         },
         label = "root_route_transition",
@@ -525,6 +546,7 @@ private fun LingerRootRouter(
                     },
                     onTogglePin = { pinned -> viewModel.toggleRoomPin(dest.roomId, pinned) },
                     onMarkRead = { viewModel.markRoomRead(dest.roomId) },
+                    onOpenRunWatch = { runId -> viewModel.openRunWatch(dest.roomId, runId) },
                     onShowToast = { msg, actionLabel, onAction ->
                         viewModel.showToast(
                             message = msg,
@@ -532,6 +554,24 @@ private fun LingerRootRouter(
                             onAction = onAction,
                         )
                     },
+                )
+            }
+
+            is TopLevelDestination.RunWatch -> {
+                val runMeta = state.liveScope.activeRuns.firstOrNull { it.runId == dest.runId }
+                    ?: state.activeRoomDetail?.runStatuses?.firstOrNull { it.runId == dest.runId }
+                RunWatchScreen(
+                    roomId = dest.roomId,
+                    runId = dest.runId,
+                    runMeta = runMeta,
+                    roomName = state.roomsScope.rooms.firstOrNull { it.id == dest.roomId }?.name.orEmpty(),
+                    agentAvatar = runMeta?.agent?.id?.let { id ->
+                        state.liveScope.actorAvatars[id] ?: state.roomsScope.actorAvatars[id]
+                    },
+                    nativeCoreActive = state.nativeCoreActive,
+                    dirtyScopes = viewModel.dirtyScopes,
+                    onBack = { viewModel.navigateBack() },
+                    onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
                 )
             }
 
@@ -601,6 +641,9 @@ private fun LingerRootRouter(
                                     viewModel.decideCard(roomId, decId, decision, version)
                                 },
                                 onReplyTerminal = { term, text -> viewModel.replyBlockedTerminal(term, text) },
+                                onWatchRun = { roomId, runId -> viewModel.openRunWatch(roomId, runId) },
+                                roomNames = state.roomsScope.rooms.associate { it.id to it.name },
+                                nativeCoreActive = state.nativeCoreActive,
                                 onRefresh = { viewModel.refreshAll() },
                                 onShowToast = { viewModel.showToast(it) },
                             )

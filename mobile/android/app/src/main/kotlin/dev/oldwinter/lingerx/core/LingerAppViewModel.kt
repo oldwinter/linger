@@ -13,7 +13,11 @@ import dev.oldwinter.lingerx.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -51,6 +55,7 @@ sealed interface AppRoute {
     data class Main(val tab: RootTab = RootTab.ROOMS) : AppRoute
     data class RoomChat(val roomId: String) : AppRoute
     data class Voice(val roomId: String, val roomName: String, val agentId: String) : AppRoute
+    data class RunWatch(val roomId: String, val runId: String, val fromChat: Boolean = false) : AppRoute
 }
 
 data class MinimizedVoiceCall(
@@ -106,6 +111,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _uiState = MutableStateFlow(LingerUiState(route = AppRoute.Connect))
     val uiState: StateFlow<LingerUiState> = _uiState.asStateFlow()
+
+    // Raw snapshot.changed dirty scopes for screen-scoped controllers (Run Watch).
+    private val _dirtyScopes = MutableSharedFlow<List<String>>(
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val dirtyScopes: SharedFlow<List<String>> = _dirtyScopes.asSharedFlow()
 
     val voiceController: VoiceMediaController = PreviewVoiceMediaController(
         scope = viewModelScope,
@@ -320,6 +332,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 } else {
                     event.dirty
                 }
+                _dirtyScopes.tryEmit(dirty)
                 val currentRoomId = (_uiState.value.route as? AppRoute.RoomChat)?.roomId
                 val scopes = buildList {
                     addAll(dirty)
@@ -654,8 +667,22 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun openRunWatch(roomId: String, runId: String) {
+        if (roomId.isBlank() || runId.isBlank()) return
+        val fromChat = (_uiState.value.route as? AppRoute.RoomChat)?.roomId == roomId
+        _uiState.update { it.copy(route = AppRoute.RunWatch(roomId, runId, fromChat)) }
+    }
+
     fun navigateBack(): Boolean {
-        return when (_uiState.value.route) {
+        return when (val route = _uiState.value.route) {
+            is AppRoute.RunWatch -> {
+                if (route.fromChat) {
+                    openRoom(route.roomId)
+                } else {
+                    _uiState.update { it.copy(route = AppRoute.Main(RootTab.LIVE)) }
+                }
+                true
+            }
             is AppRoute.Voice -> {
                 minimizeVoice()
                 true

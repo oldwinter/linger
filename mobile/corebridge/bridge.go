@@ -1039,6 +1039,23 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		r.coalescer.MarkDirty("live", "room:"+p.RoomID)
 		return map[string]any{"canceled": true}, "", nil
 
+	case "runs.redeliver":
+		var p struct {
+			RoomID string `json:"room_id"`
+			RunID  string `json:"run_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if strings.TrimSpace(p.RoomID) == "" || strings.TrimSpace(p.RunID) == "" {
+			return nil, "INVALID_PAYLOAD", errors.New("room_id and run_id are required")
+		}
+		if err := r.store.RedeliverRunInputs(ctx, p.RoomID, p.RunID); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "run:"+p.RunID)
+		return map[string]any{"redelivered": true}, "", nil
+
 	case "runs.cancelTask":
 		var p struct {
 			RoomID string `json:"room_id"`

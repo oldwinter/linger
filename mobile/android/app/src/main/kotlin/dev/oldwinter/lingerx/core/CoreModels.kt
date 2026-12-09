@@ -415,6 +415,7 @@ data class PendingDecisionDto(
     val card: DecisionCardDto = DecisionCardDto(),
     @SerialName("created_at") val createdAt: String = "",
     val snoozed: Boolean = false,
+    @SerialName("snoozed_until") val snoozedUntil: String? = null,
 )
 
 @Serializable
@@ -437,6 +438,7 @@ data class BlockedTerminalDto(
     @SerialName("block_reason") val blockReason: String? = null,
     val tail: String? = null,
     val snoozed: Boolean = false,
+    @SerialName("snoozed_until") val snoozedUntil: String? = null,
 )
 
 @Serializable
@@ -455,6 +457,8 @@ data class RoomDetailScopeDto(
     @SerialName("has_more") val hasMore: Boolean = false,
     val draft: String = "",
     @SerialName("actor_avatars") val actorAvatars: Map<String, ResolvedAvatarDto> = emptyMap(),
+    @SerialName("run_statuses") val runStatuses: List<RoomRunStatusDto> = emptyList(),
+    @SerialName("running_tasks") val runningTasks: List<TenantRunningTaskDto> = emptyList(),
 )
 
 @Serializable
@@ -464,6 +468,10 @@ data class LiveScopeDto(
     @SerialName("actor_avatars") val actorAvatars: Map<String, ResolvedAvatarDto> = emptyMap(),
     @SerialName("needs_you_available") val needsYouAvailable: Boolean = false,
     @SerialName("needs_you_counts") val needsYouCounts: NeedsYouInboxCountsDto = NeedsYouInboxCountsDto(),
+    @SerialName("active_runs") val activeRuns: List<RoomRunStatusDto> = emptyList(),
+    @SerialName("running_tasks") val runningTasks: List<TenantRunningTaskDto> = emptyList(),
+    @SerialName("snoozed_decisions") val snoozedDecisions: List<PendingDecisionDto> = emptyList(),
+    @SerialName("snoozed_terminals") val snoozedTerminals: List<BlockedTerminalDto> = emptyList(),
 )
 
 @Serializable

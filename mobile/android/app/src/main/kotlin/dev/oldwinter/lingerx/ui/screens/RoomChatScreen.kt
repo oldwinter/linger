@@ -117,6 +117,7 @@ fun RoomChatScreen(
     onMarkRead: () -> Unit,
     onShowToast: (message: String, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenRunWatch: (runId: String) -> Unit = {},
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -248,6 +249,7 @@ fun RoomChatScreen(
             )
         }
         TownHairline(color = colors.borderHairline)
+        RunWatchChatBanner(runs = detail.runStatuses, onOpenRunWatch = onOpenRunWatch)
 
         // Message stream or quiet empty-room state
         if (detail.messages.isEmpty()) {
