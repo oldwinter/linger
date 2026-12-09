@@ -843,6 +843,7 @@ private fun LingerRootRouter(
                                 docsController = viewModel.docs,
                                 rooms = state.roomsScope.rooms,
                                 onOpenDocument = { docId, title -> viewModel.openDocument(docId, title) },
+                                wikiMemoryController = viewModel.wikiMemory,
                             )
 
                             RootTab.MORE -> {

@@ -153,65 +153,64 @@ func startConnectedFakeServerRuntime(t *testing.T) (*Runtime, *testutil.FakeServ
 	srv.SeedAllFixtures()
 
 	// Wrap FakeServer in a test-local proxy that adds GET/PATCH /v0/rooms/:roomId
-	// without modifying shared internal/testutil files.
+	// without modifying shared internal/testutil files or mutating srv.Rooms
+	// concurrently with FakeServer.serveHTTP.
 	var proxyMu sync.Mutex
 	var proxyEndpoints []string
+	roomMeta := make(map[string]api.Room, len(srv.Rooms))
+	for _, rm := range srv.Rooms {
+		roomMeta[rm.ID] = api.Room{
+			ID:          rm.ID,
+			TenantID:    rm.TenantID,
+			Kind:        rm.Kind,
+			Name:        rm.Name,
+			Description: rm.Description,
+			CreatedBy:   rm.CreatedBy,
+			ArchivedAt:  rm.ArchivedAt,
+			CreatedAt:   rm.CreatedAt,
+			UpdatedAt:   rm.UpdatedAt,
+		}
+	}
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		if strings.HasPrefix(p, "/v0/rooms/") && !strings.Contains(strings.TrimPrefix(p, "/v0/rooms/"), "/") {
 			roomID := strings.TrimPrefix(p, "/v0/rooms/")
 			proxyMu.Lock()
 			proxyEndpoints = append(proxyEndpoints, r.Method+" "+p)
-			proxyMu.Unlock()
 			switch r.Method {
 			case http.MethodGet:
-				for _, rm := range srv.Rooms {
-					if rm.ID == roomID {
-						w.Header().Set("Content-Type", "application/json")
-						_ = json.NewEncoder(w).Encode(api.Room{
-							ID:          rm.ID,
-							TenantID:    rm.TenantID,
-							Kind:        rm.Kind,
-							Name:        rm.Name,
-							Description: rm.Description,
-							CreatedBy:   rm.CreatedBy,
-							ArchivedAt:  rm.ArchivedAt,
-							CreatedAt:   rm.CreatedAt,
-							UpdatedAt:   rm.UpdatedAt,
-						})
-						return
-					}
+				if rm, ok := roomMeta[roomID]; ok {
+					proxyMu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(rm)
+					return
 				}
+				proxyMu.Unlock()
 			case http.MethodPatch:
+				proxyMu.Unlock()
 				var body struct {
 					Name        *string `json:"name"`
 					Description *string `json:"description"`
 				}
 				_ = json.NewDecoder(r.Body).Decode(&body)
-				for i := range srv.Rooms {
-					if srv.Rooms[i].ID == roomID {
-						if body.Name != nil {
-							srv.Rooms[i].Name = *body.Name
-						}
-						if body.Description != nil {
-							srv.Rooms[i].Description = body.Description
-						}
-						rm := srv.Rooms[i]
-						w.Header().Set("Content-Type", "application/json")
-						_ = json.NewEncoder(w).Encode(api.Room{
-							ID:          rm.ID,
-							TenantID:    rm.TenantID,
-							Kind:        rm.Kind,
-							Name:        rm.Name,
-							Description: rm.Description,
-							CreatedBy:   rm.CreatedBy,
-							ArchivedAt:  rm.ArchivedAt,
-							CreatedAt:   rm.CreatedAt,
-							UpdatedAt:   time.Now().UTC(),
-						})
-						return
+				proxyMu.Lock()
+				if rm, ok := roomMeta[roomID]; ok {
+					if body.Name != nil {
+						rm.Name = *body.Name
 					}
+					if body.Description != nil {
+						rm.Description = body.Description
+					}
+					rm.UpdatedAt = time.Now().UTC()
+					roomMeta[roomID] = rm
+					proxyMu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(rm)
+					return
 				}
+				proxyMu.Unlock()
+			default:
+				proxyMu.Unlock()
 			}
 		}
 		srv.Server.Config.Handler.ServeHTTP(w, r)
