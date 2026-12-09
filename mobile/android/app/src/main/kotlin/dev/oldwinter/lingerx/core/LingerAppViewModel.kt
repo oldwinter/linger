@@ -144,9 +144,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     )
     val dirtyScopes: SharedFlow<List<String>> = _dirtyScopes.asSharedFlow()
 
-    val voiceController: VoiceMediaController = PreviewVoiceMediaController(
+    val voiceController: VoiceMediaController = LiveKitVoiceMediaController(
+        appContext = application.applicationContext,
         scope = viewModelScope,
         demoTurnsProvider = { localizedDemoVoiceTurns() },
+        onRemoteEndCall = { endVoice() },
     )
 
     private var bootStarted = false
@@ -702,6 +704,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update {
             it.copy(
                 route = AppRoute.Voice(roomId, roomName, agentId),
+                activeVoiceSession = null,
                 minimizedVoice = null,
             )
         }
@@ -721,6 +724,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
+        voiceController.beginPreparing()
         viewModelScope.launch(Dispatchers.IO) {
             val resp = CoreBridge.dispatch("voice.prepareSession", buildJsonObject {
                 put("room_id", roomId)
@@ -732,8 +736,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         _uiState.update { it.copy(activeVoiceSession = session) }
                         voiceController.connect(session)
                     }
+                    .onFailure { err ->
+                        voiceController.reportPreparationError("DECODE_ERROR", err.message)
+                    }
             } else if (!resp.ok) {
-                _uiState.update { it.copy(bannerError = resp.message) }
+                voiceController.reportPreparationError(resp.code, resp.message)
             }
         }
     }
