@@ -69,6 +69,7 @@ type AvailableAgent struct {
 	ActorID     string
 	Name        string
 	Description string
+	AvatarKey   string
 }
 
 type AvailableAgentPage struct {
@@ -160,8 +161,12 @@ func (s *Service) ListAvailableAgents(
 			utf8.RuneCountInString(row.Name) > 120 || utf8.RuneCountInString(row.Description) > 1000 {
 			return AvailableAgentPage{}, ErrUnavailable
 		}
+		avatarKey := ""
+		if row.AvatarKey.Valid {
+			avatarKey = row.AvatarKey.String
+		}
 		agents = append(agents, AvailableAgent{
-			ActorID: row.ActorID, Name: row.Name, Description: row.Description,
+			ActorID: row.ActorID, Name: row.Name, Description: row.Description, AvatarKey: avatarKey,
 		})
 	}
 	if err := tx.Commit(ctx); err != nil {

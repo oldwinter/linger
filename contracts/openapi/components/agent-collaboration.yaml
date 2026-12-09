@@ -571,6 +571,152 @@ components:
           type: string
           minLength: 1
           maxLength: 50000
+        avatar_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Current configured or resolved avatar key (`figure:<name>:RRGGBB` or `image:RRGGBB`).
+    AgentAvatarFigureOption:
+      type: object
+      description: One built-in mascot character and its default primary color hex.
+      additionalProperties: false
+      required:
+        - name
+        - default_color
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 32
+          pattern: "^[a-z][a-z_]{0,31}$"
+        default_color:
+          type: string
+          pattern: "^#[0-9A-F]{6}$"
+    AgentAvatarSummary:
+      type: object
+      description: Resolved avatar and primary brand color for one Sponsor-owned Agent.
+      additionalProperties: false
+      required:
+        - actor_id
+        - name
+        - agent_type
+        - avatar_key
+        - kind
+        - figure
+        - color
+        - has_avatar_image
+      properties:
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        agent_type:
+          type: string
+          enum: [anotherme, general]
+          x-enum-varnames:
+            [AgentAvatarAgentTypeAnotherMe, AgentAvatarAgentTypeGeneral]
+        avatar_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        kind:
+          type: string
+          enum: [figure, image]
+          x-enum-varnames: [AgentAvatarKindFigure, AgentAvatarKindImage]
+        figure:
+          type: string
+          minLength: 1
+          maxLength: 32
+          description: Active figure or deterministic fallback figure when rendering a custom image.
+        color:
+          type: string
+          pattern: "^#[0-9A-F]{6}$"
+          description: Primary brand color hex shared by the avatar tile and outgoing chat bubbles addressed to this Agent.
+        has_avatar_image:
+          type: boolean
+        avatar_image_url:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Versioned authenticated TeamHub path for the uploaded avatar image, when present.
+    AgentListAgentAvatarsRequest:
+      type: object
+      description: Lists all active Sponsor-owned Agents (Another Me and General) with their avatars and primary colors.
+      additionalProperties: false
+      properties: {}
+    AgentListAgentAvatarsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - agents
+        - available_figures
+      properties:
+        agents:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentAvatarSummary"
+        available_figures:
+          type: array
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/AgentAvatarFigureOption"
+    AgentUpdateAgentAvatarRequest:
+      type: object
+      description: >-
+        Replaces the avatar or primary brand color of the caller or any active Sponsor-owned Agent
+        (Another Me or General). Server center-crops and optimizes uploaded PNG/JPEG images to fit
+        the storage bound while keeping a deterministic mascot fallback.
+      additionalProperties: false
+      required:
+        - invocation_id
+      properties:
+        invocation_id:
+          $ref: "#/components/schemas/AgentInvocationId"
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Target Agent Actor ID owned by your Sponsor; defaults to the calling Agent.
+        avatar_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[A-Za-z0-9][A-Za-z0-9:_-]{0,63}$"
+          description: Explicit avatar key (figure:<name>:RRGGBB or image:RRGGBB).
+        figure:
+          type: string
+          minLength: 1
+          maxLength: 32
+          pattern: "^[a-z][a-z_]{0,31}$"
+          description: Built-in curated mascot name; clears any custom uploaded image unless avatar_image is also provided.
+        color:
+          type: string
+          pattern: "^#?[0-9a-fA-F]{6}$"
+          description: Primary brand color hex (#RRGGBB or RRGGBB).
+        auto_color:
+          type: boolean
+          description: When uploading avatar_image without an explicit color, derive a harmonious primary color from the image.
+        avatar_image:
+          type: string
+          maxLength: 7340032
+          description: Empty string to clear the uploaded image, or a data:image/(jpeg|png|webp);base64,... payload (up to 5 MiB raw).
+        reset:
+          type: boolean
+          description: When true, resets the Agent back to its deterministic default mascot and primary color and removes any uploaded image.
+    AgentUpdateAgentAvatarResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - agent
+      properties:
+        status:
+          type: string
+          enum: [applied]
+          x-enum-varnames: [AgentAvatarUpdateApplied]
+        agent:
+          $ref: "#/components/schemas/AgentAvatarSummary"
     AgentCreateAgentRequest:
       type: object
       description: >-
@@ -1629,6 +1775,11 @@ components:
           type: string
           maxLength: 1000
           description: Current Human-facing description of the Agent's role and capability.
+        avatar_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Optional current avatar key (`figure:<name>:RRGGBB` or `image:RRGGBB`).
     AgentListAvailableAgentsResponse:
       type: object
       description: >-

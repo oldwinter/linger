@@ -909,6 +909,46 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/agents/avatars/query": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * List avatars and primary colors of all active Sponsor-owned Agents
+     * @description Returns all active Agents owned by the calling Agent's Sponsor (including Another Me and all General Agents) along with their resolved avatar keys, primary colors, custom image availability, and the curated mascot figure list.
+     */
+    post: operations["listAgentAvatars"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/agents/avatar": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Replace the avatar or primary color of any active Sponsor-owned Agent
+     * @description Replaces the mascot figure, uploaded custom avatar image, or primary brand color of the caller or any active Sponsor-owned Agent (Another Me or General). Updates apply immediately without interrupting running tasks, emit a directory update to Web/Desktop/Mobile clients, and preserve a deterministic mascot fallback when custom images cannot be rendered.
+     */
+    post: operations["updateAgentAvatar"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/room-members/add": {
     parameters: {
       query?: never;
@@ -3564,6 +3604,8 @@ export interface components {
       name: string;
       /** @description Current Human-facing description of the Agent's role and capability. */
       description: string;
+      /** @description Optional current avatar key (`figure:<name>:RRGGBB` or `image:RRGGBB`). */
+      avatar_key?: string;
     };
     /** @description One stable page of active General Agents authorized for the calling Agent's exact Human Sponsor, plus the Manifest attested in the same authorization transaction. */
     AgentListAvailableAgentsResponse: {
@@ -4211,6 +4253,8 @@ export interface components {
       name: string;
       description: string;
       prompt: string;
+      /** @description Current configured or resolved avatar key (`figure:<name>:RRGGBB` or `image:RRGGBB`). */
+      avatar_key?: string;
     };
     /** @description Changes to one General Agent of the calling Agent's Sponsor. Omitted fields are kept; actor_id defaults to the caller. */
     AgentUpdateAgentRequest: {
@@ -4219,6 +4263,57 @@ export interface components {
       name?: string;
       description?: string;
       prompt?: string;
+    };
+    /** @description Lists all active Sponsor-owned Agents (Another Me and General) with their avatars and primary colors. */
+    AgentListAgentAvatarsRequest: Record<string, never>;
+    /** @description Resolved avatar and primary brand color for one Sponsor-owned Agent. */
+    AgentAvatarSummary: {
+      actor_id: components["schemas"]["Id"];
+      name: string;
+      /** @enum {string} */
+      agent_type: "anotherme" | "general";
+      avatar_key: string;
+      /** @enum {string} */
+      kind: "figure" | "image";
+      /** @description Active figure or deterministic fallback figure when rendering a custom image. */
+      figure: string;
+      /** @description Primary brand color hex shared by the avatar tile and outgoing chat bubbles addressed to this Agent. */
+      color: string;
+      has_avatar_image: boolean;
+      /** @description Versioned authenticated TeamHub path for the uploaded avatar image, when present. */
+      avatar_image_url?: string;
+    };
+    /** @description One built-in mascot character and its default primary color hex. */
+    AgentAvatarFigureOption: {
+      name: string;
+      default_color: string;
+    };
+    AgentListAgentAvatarsResponse: {
+      agents: components["schemas"]["AgentAvatarSummary"][];
+      available_figures: components["schemas"]["AgentAvatarFigureOption"][];
+    };
+    /** @description Replaces the avatar or primary brand color of the caller or any active Sponsor-owned Agent (Another Me or General). Server center-crops and optimizes uploaded PNG/JPEG images to fit the storage bound while keeping a deterministic mascot fallback. */
+    AgentUpdateAgentAvatarRequest: {
+      invocation_id: components["schemas"]["AgentInvocationId"];
+      /** @description Target Agent Actor ID owned by your Sponsor; defaults to the calling Agent. */
+      actor_id?: components["schemas"]["Id"];
+      /** @description Explicit avatar key (figure:<name>:RRGGBB or image:RRGGBB). */
+      avatar_key?: string;
+      /** @description Built-in curated mascot name; clears any custom uploaded image unless avatar_image is also provided. */
+      figure?: string;
+      /** @description Primary brand color hex (#RRGGBB or RRGGBB). */
+      color?: string;
+      /** @description When uploading avatar_image without an explicit color, derive a harmonious primary color from the image. */
+      auto_color?: boolean;
+      /** @description Empty string to clear the uploaded image, or a data:image/(jpeg|png|webp);base64,... payload (up to 5 MiB raw). */
+      avatar_image?: string;
+      /** @description When true, resets the Agent back to its deterministic default mascot and primary color and removes any uploaded image. */
+      reset?: boolean;
+    };
+    AgentUpdateAgentAvatarResponse: {
+      /** @enum {string} */
+      status: "applied";
+      agent: components["schemas"]["AgentAvatarSummary"];
     };
     /** @description One existing Agent to add to the calling Agent's Context Room. The Room and the Sponsor who admits the Agent are derived by TeamHub, never accepted from the caller. Adding a member is idempotent by itself, so TeamHub keeps no receipt for invocation_id. */
     AgentAddRoomMemberRequest: {
@@ -7498,6 +7593,66 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["AgentAgentChangeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentAvatars: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentListAgentAvatarsRequest"];
+      };
+    };
+    responses: {
+      /** @description Sponsor-owned Agent avatars and available built-in figures. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentListAgentAvatarsResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentAvatar: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentUpdateAgentAvatarRequest"];
+      };
+    };
+    responses: {
+      /** @description The Agent avatar was updated. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentUpdateAgentAvatarResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

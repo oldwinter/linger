@@ -233,6 +233,42 @@ func (e AgentAskUserResponseStatus) Valid() bool {
 	}
 }
 
+// Defines values for AgentAvatarSummaryAgentType.
+const (
+	AgentAvatarAgentTypeAnotherMe AgentAvatarSummaryAgentType = "anotherme"
+	AgentAvatarAgentTypeGeneral   AgentAvatarSummaryAgentType = "general"
+)
+
+// Valid indicates whether the value is a known member of the AgentAvatarSummaryAgentType enum.
+func (e AgentAvatarSummaryAgentType) Valid() bool {
+	switch e {
+	case AgentAvatarAgentTypeAnotherMe:
+		return true
+	case AgentAvatarAgentTypeGeneral:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentAvatarSummaryKind.
+const (
+	AgentAvatarKindFigure AgentAvatarSummaryKind = "figure"
+	AgentAvatarKindImage  AgentAvatarSummaryKind = "image"
+)
+
+// Valid indicates whether the value is a known member of the AgentAvatarSummaryKind enum.
+func (e AgentAvatarSummaryKind) Valid() bool {
+	switch e {
+	case AgentAvatarKindFigure:
+		return true
+	case AgentAvatarKindImage:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentCLIFileRole.
 const (
 	Editor  AgentCLIFileRole = "editor"
@@ -1523,6 +1559,21 @@ func (e AgentTemplateCategory) Valid() bool {
 	case Releases:
 		return true
 	case Support:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentUpdateAgentAvatarResponseStatus.
+const (
+	AgentAvatarUpdateApplied AgentUpdateAgentAvatarResponseStatus = "applied"
+)
+
+// Valid indicates whether the value is a known member of the AgentUpdateAgentAvatarResponseStatus enum.
+func (e AgentUpdateAgentAvatarResponseStatus) Valid() bool {
+	switch e {
+	case AgentAvatarUpdateApplied:
 		return true
 	default:
 		return false
@@ -3093,10 +3144,13 @@ type AgentAgentChangeResponseStatus string
 // AgentAgentProfile The current profile of one General Agent of the calling Agent's Sponsor.
 type AgentAgentProfile struct {
 	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ActorId     Id     `json:"actor_id"`
-	Description string `json:"description"`
-	Name        string `json:"name"`
-	Prompt      string `json:"prompt"`
+	ActorId Id `json:"actor_id"`
+
+	// AvatarKey Current configured or resolved avatar key (`figure:<name>:RRGGBB` or `image:RRGGBB`).
+	AvatarKey   *string `json:"avatar_key,omitempty"`
+	Description string  `json:"description"`
+	Name        string  `json:"name"`
+	Prompt      string  `json:"prompt"`
 }
 
 // AgentApiError Safe error detail returned by the TeamHub Agent API.
@@ -3217,12 +3271,47 @@ type AgentAvailableAgent struct {
 	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ActorId Id `json:"actor_id"`
 
+	// AvatarKey Optional current avatar key (`figure:<name>:RRGGBB` or `image:RRGGBB`).
+	AvatarKey *string `json:"avatar_key,omitempty"`
+
 	// Description Current Human-facing description of the Agent's role and capability.
 	Description string `json:"description"`
 
 	// Name Current Agent display name.
 	Name string `json:"name"`
 }
+
+// AgentAvatarFigureOption One built-in mascot character and its default primary color hex.
+type AgentAvatarFigureOption struct {
+	DefaultColor string `json:"default_color"`
+	Name         string `json:"name"`
+}
+
+// AgentAvatarSummary Resolved avatar and primary brand color for one Sponsor-owned Agent.
+type AgentAvatarSummary struct {
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId   Id                          `json:"actor_id"`
+	AgentType AgentAvatarSummaryAgentType `json:"agent_type"`
+
+	// AvatarImageUrl Versioned authenticated TeamHub path for the uploaded avatar image, when present.
+	AvatarImageUrl *string `json:"avatar_image_url,omitempty"`
+	AvatarKey      string  `json:"avatar_key"`
+
+	// Color Primary brand color hex shared by the avatar tile and outgoing chat bubbles addressed to this Agent.
+	Color string `json:"color"`
+
+	// Figure Active figure or deterministic fallback figure when rendering a custom image.
+	Figure         string                 `json:"figure"`
+	HasAvatarImage bool                   `json:"has_avatar_image"`
+	Kind           AgentAvatarSummaryKind `json:"kind"`
+	Name           string                 `json:"name"`
+}
+
+// AgentAvatarSummaryAgentType defines model for AgentAvatarSummary.AgentType.
+type AgentAvatarSummaryAgentType string
+
+// AgentAvatarSummaryKind defines model for AgentAvatarSummary.Kind.
+type AgentAvatarSummaryKind string
 
 // AgentCLIFile A Document the Agent reads. An Agent reads, writes and manages every Document its Human does; shared_with_me marks a Document someone shared with this Agent so it knows to look at it.
 type AgentCLIFile struct {
@@ -3897,6 +3986,15 @@ type AgentKnowledgeSearchRequest struct {
 
 // AgentKnowledgeSearchRequestScope Return only one list with the whole result size, summaries (Wiki pages and Daily/Weekly reports) or originals (conversations, recordings, mail, documents, notes, the Profile). Omit to get both.
 type AgentKnowledgeSearchRequestScope string
+
+// AgentListAgentAvatarsRequest Lists all active Sponsor-owned Agents (Another Me and General) with their avatars and primary colors.
+type AgentListAgentAvatarsRequest = map[string]interface{}
+
+// AgentListAgentAvatarsResponse defines model for AgentListAgentAvatarsResponse.
+type AgentListAgentAvatarsResponse struct {
+	Agents           []AgentAvatarSummary      `json:"agents"`
+	AvailableFigures []AgentAvatarFigureOption `json:"available_figures"`
+}
 
 // AgentListAvailableAgentsRequest Manifest-attested pagination input for Sponsor-authorized Agent discovery. Sponsor, Human, Tenant, and candidate Agent identifiers are derived by TeamHub rather than accepted as authority from the caller.
 type AgentListAvailableAgentsRequest struct {
@@ -5503,6 +5601,43 @@ type AgentTextMessageSegment struct {
 	// Type Discriminator identifying the message segment kind.
 	Type string `json:"type"`
 }
+
+// AgentUpdateAgentAvatarRequest Replaces the avatar or primary brand color of the caller or any active Sponsor-owned Agent (Another Me or General). Server center-crops and optimizes uploaded PNG/JPEG images to fit the storage bound while keeping a deterministic mascot fallback.
+type AgentUpdateAgentAvatarRequest struct {
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId *Id `json:"actor_id,omitempty"`
+
+	// AutoColor When uploading avatar_image without an explicit color, derive a harmonious primary color from the image.
+	AutoColor *bool `json:"auto_color,omitempty"`
+
+	// AvatarImage Empty string to clear the uploaded image, or a data:image/(jpeg|png|webp);base64,... payload (up to 5 MiB raw).
+	AvatarImage *string `json:"avatar_image,omitempty"`
+
+	// AvatarKey Explicit avatar key (figure:<name>:RRGGBB or image:RRGGBB).
+	AvatarKey *string `json:"avatar_key,omitempty"`
+
+	// Color Primary brand color hex (#RRGGBB or RRGGBB).
+	Color *string `json:"color,omitempty"`
+
+	// Figure Built-in curated mascot name; clears any custom uploaded image unless avatar_image is also provided.
+	Figure *string `json:"figure,omitempty"`
+
+	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
+	InvocationId AgentInvocationId `json:"invocation_id"`
+
+	// Reset When true, resets the Agent back to its deterministic default mascot and primary color and removes any uploaded image.
+	Reset *bool `json:"reset,omitempty"`
+}
+
+// AgentUpdateAgentAvatarResponse defines model for AgentUpdateAgentAvatarResponse.
+type AgentUpdateAgentAvatarResponse struct {
+	// Agent Resolved avatar and primary brand color for one Sponsor-owned Agent.
+	Agent  AgentAvatarSummary                   `json:"agent"`
+	Status AgentUpdateAgentAvatarResponseStatus `json:"status"`
+}
+
+// AgentUpdateAgentAvatarResponseStatus defines model for AgentUpdateAgentAvatarResponse.Status.
+type AgentUpdateAgentAvatarResponseStatus string
 
 // AgentUpdateAgentRequest Changes to one General Agent of the calling Agent's Sponsor. Omitted fields are kept; actor_id defaults to the caller.
 type AgentUpdateAgentRequest struct {
@@ -7270,6 +7405,12 @@ type UpdateAgentAccountProfileJSONRequestBody = AgentAccountProfileUpdateRequest
 
 // CreateAgentJSONRequestBody defines body for CreateAgent for application/json ContentType.
 type CreateAgentJSONRequestBody = AgentCreateAgentRequest
+
+// UpdateAgentAvatarJSONRequestBody defines body for UpdateAgentAvatar for application/json ContentType.
+type UpdateAgentAvatarJSONRequestBody = AgentUpdateAgentAvatarRequest
+
+// ListAgentAvatarsJSONRequestBody defines body for ListAgentAvatars for application/json ContentType.
+type ListAgentAvatarsJSONRequestBody = AgentListAgentAvatarsRequest
 
 // DispatchAgentJSONRequestBody defines body for DispatchAgent for application/json ContentType.
 type DispatchAgentJSONRequestBody = AgentDispatchRequest

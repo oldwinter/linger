@@ -607,7 +607,7 @@ export interface paths {
     get?: never;
     /**
      * Replace one Sponsor-owned Agent's avatar.
-     * @description Records the character or uploaded image, and its background, that every Human sees for this Agent. Unlike profile and Runtime updates it needs no configuration revision and succeeds while the Agent works. Builder and Another Me Agents keep their system avatar and answer 409.
+     * @description Records the character or uploaded image, and its background primary color, that every Human sees for this Agent (including Another Me and General Agents owned by the Sponsor). Unlike profile and Runtime updates it needs no configuration revision and succeeds while the Agent works.
      */
     put: operations["updateTenantAgentAvatar"];
     post?: never;

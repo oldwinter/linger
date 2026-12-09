@@ -59,9 +59,14 @@ func (a *App) listAvailableAgents(c *gin.Context) {
 			a.writeAgentCreationApprovalError(c, agentcreationapproval.ErrUnavailable)
 			return
 		}
-		agents = append(agents, teamhubagentapi.AgentAvailableAgent{
+		item := teamhubagentapi.AgentAvailableAgent{
 			ActorId: agent.ActorID, Name: agent.Name, Description: agent.Description,
-		})
+		}
+		if agent.AvatarKey != "" {
+			key := agent.AvatarKey
+			item.AvatarKey = &key
+		}
+		agents = append(agents, item)
 	}
 	response := teamhubagentapi.AgentListAvailableAgentsResponse{
 		Agents: agents,
