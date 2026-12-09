@@ -475,3 +475,60 @@ func TestAntigravityRuntimeHomeSyncsKeyringUnavailableMarker(t *testing.T) {
 		}
 	})
 }
+
+func TestAntigravityCredentialRevisionStableAcrossKeychainSwitches(t *testing.T) {
+	userHome := t.TempDir()
+	env := map[string]string{"HOME": userHome}
+	sourceDir := AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	currentMeta := AntigravityKeychainMetadata{
+		KeychainPath: "/Users/test/Library/Keychains/login.keychain-db",
+		Version:      "512",
+		Class:        "genp",
+		Service:      AntigravityKeychainService,
+		Account:      AntigravityKeychainAccount,
+		CreatedAt:    "20261209120000Z",
+		ModifiedAt:   "20261209120000Z",
+	}
+	withAntigravityKeychainHooks(
+		t,
+		"darwin",
+		func(context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+			return currentMeta, AntigravityKeychainFound, nil
+		},
+		func() bool { return false },
+	)
+
+	payloadA := []byte(`{"access_token":"tok-a","refresh_token":"ref-a","email":"a@example.test"}`)
+	payloadB := []byte(`{"access_token":"tok-b","refresh_token":"ref-b","email":"b@example.test"}`)
+	store := &memoryAntigravityStore{mode: AntigravityStorageKeychain, data: payloadA, present: true}
+	switcher := NewAntigravityCredentialSwitcher(AntigravityCredentialSwitcherOptions{
+		ResolveStore: func(map[string]string) (AntigravityCredentialStore, error) { return store, nil },
+	})
+
+	revBefore := AntigravityCredentialRevision(env)
+	res, err := switcher.Switch(context.Background(), AntigravityCredentialSwitchRequest{
+		Environment:   env,
+		TargetPayload: payloadB,
+	})
+	if err != nil || !res.Changed {
+		t.Fatalf("Switch A->B = (%+v, %v), want Changed=true err=nil", res, err)
+	}
+	revAfterSameMdat := AntigravityCredentialRevision(env)
+	if revAfterSameMdat != revBefore {
+		t.Fatalf("AntigravityCredentialRevision drifted without persistent metadata change: before=%q after=%q", revBefore, revAfterSameMdat)
+	}
+	if res.Revision != revBefore {
+		t.Fatalf("switch result revision = %q, want stable persistent revision %q", res.Revision, revBefore)
+	}
+
+	// Updating persistent Keychain mdat must still produce a distinct revision.
+	currentMeta.ModifiedAt = "20261209120005Z"
+	revAfterMdatUpdate := AntigravityCredentialRevision(env)
+	if revAfterMdatUpdate == revBefore {
+		t.Fatal("AntigravityCredentialRevision did not change after Keychain mdat update")
+	}
+}

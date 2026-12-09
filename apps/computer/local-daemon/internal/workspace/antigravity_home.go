@@ -360,18 +360,17 @@ func AntigravityCredentialRevision(environment map[string]string) string {
 		cancel()
 		switch status {
 		case AntigravityKeychainFound:
-			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\x00gen\x00%d\n",
-				AntigravityStorageKeychain, meta.Fingerprint(), currentAntigravitySwitchGeneration())
+			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\n",
+				AntigravityStorageKeychain, meta.Fingerprint())
 		case AntigravityKeychainNotFound:
-			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00not_found\x00gen\x00%d\n",
-				AntigravityStorageFileStore, currentAntigravitySwitchGeneration())
+			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00not_found\n",
+				AntigravityStorageFileStore)
 		default:
-			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00unavailable\x00gen\x00%d\n",
-				AntigravityStorageFileStore, currentAntigravitySwitchGeneration())
+			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00unavailable\n",
+				AntigravityStorageFileStore)
 		}
 	} else {
-		_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00skipped\x00gen\x00%d\n",
-			baseline, currentAntigravitySwitchGeneration())
+		_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00skipped\n", baseline)
 	}
 
 	writeAntigravitySeedFileHash(sum, sourceDir, filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile), antigravityKeyringMarkerRel)

@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -271,16 +270,7 @@ var (
 	antigravityKeychainWriteFn  = writeAntigravityKeychainSecretPlatform
 	antigravityKeychainDeleteFn = deleteAntigravityKeychainSecretPlatform
 	antigravityContainerCheckFn = detectContainerMarkerFiles
-	antigravitySwitchGeneration atomic.Uint64
 )
-
-func bumpAntigravitySwitchGeneration() uint64 {
-	return antigravitySwitchGeneration.Add(1)
-}
-
-func currentAntigravitySwitchGeneration() uint64 {
-	return antigravitySwitchGeneration.Load()
-}
 
 func currentAntigravityGOOS() string {
 	antigravityKeychainHooksMu.RLock()
