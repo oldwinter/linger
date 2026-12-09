@@ -614,6 +614,7 @@ function GoalInspectorPanel({
           <button
             aria-label={t(m.goalStatusArchive)}
             className="rounded-lg border border-border p-1.5 text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground"
+            data-voice-risk="never"
             onClick={() => void onUpdate({ status: "archived" })}
             title={t(m.goalStatusArchive)}
             type="button"
@@ -623,6 +624,7 @@ function GoalInspectorPanel({
           <button
             aria-label={t(m.goalDeleteConfirm)}
             className="rounded-lg border border-border p-1.5 text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive"
+            data-voice-risk="never"
             onClick={() => void onDelete()}
             title={t(m.goalDeleteConfirm)}
             type="button"
@@ -828,7 +830,7 @@ function GoalInspectorPanel({
                   {isVerifying ? (
                     <div className="ml-7 flex flex-col gap-2 rounded-lg border border-border bg-card p-2.5">
                       <input
-                        className="w-full bg-transparent text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
+                        className="w-full bg-transparent text-xs text-foreground placeholder:text-app-placeholder focus:outline-none"
                         maxLength={320}
                         onChange={(e) => setEvidenceInput(e.target.value)}
                         placeholder={t(m.checkpointEvidencePlaceholder)}
@@ -880,7 +882,7 @@ function GoalInspectorPanel({
               onSubmit={(event) => void handleAddCheckpoint(event)}
             >
               <input
-                className="min-w-0 flex-1 rounded-lg border border-border bg-app-surface px-3 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-foreground focus:outline-none"
+                className="min-w-0 flex-1 rounded-lg border border-border bg-app-surface px-3 py-1.5 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
                 maxLength={180}
                 onChange={(e) => setNewCheckpointTitle(e.target.value)}
                 placeholder={t(m.checkpointAddPlaceholder)}
@@ -991,7 +993,7 @@ function GoalInspectorPanel({
         onSubmit={(event) => void handleSteerSubmit(event)}
       >
         <input
-          className="min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
+          className="min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-app-placeholder focus:outline-none"
           maxLength={400}
           onChange={(e) => setSteerInput(e.target.value)}
           placeholder={t(m.goalSteerPlaceholder)}
@@ -999,6 +1001,7 @@ function GoalInspectorPanel({
           value={steerInput}
         />
         <Button
+          data-voice-risk="never"
           disabled={!steerInput.trim()}
           loading={isSteering}
           size="compact"
@@ -1150,7 +1153,7 @@ function CreateGoalModal({
         <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
           {t(m.fieldTitleLabel)}
           <input
-            className="rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:border-foreground focus:outline-none"
+            className="rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
             maxLength={140}
             onChange={(e) => setTitle(e.target.value)}
             placeholder={t(m.fieldTitlePlaceholder)}
@@ -1163,7 +1166,7 @@ function CreateGoalModal({
         <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
           {t(m.fieldOutcomeLabel)}
           <textarea
-            className="min-h-20 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:border-foreground focus:outline-none"
+            className="min-h-20 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
             maxLength={800}
             onChange={(e) => setOutcome(e.target.value)}
             placeholder={t(m.fieldOutcomePlaceholder)}
@@ -1174,7 +1177,7 @@ function CreateGoalModal({
         <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
           {t(m.fieldCheckpointsLabel)}
           <textarea
-            className="min-h-20 rounded-lg border border-border bg-card px-3 py-2 text-xs leading-relaxed text-foreground placeholder:text-muted-foreground focus:border-foreground focus:outline-none"
+            className="min-h-20 rounded-lg border border-border bg-card px-3 py-2 text-xs leading-relaxed text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
             onChange={(e) => setCheckpointsText(e.target.value)}
             placeholder={t(m.fieldCheckpointsPlaceholder)}
             value={checkpointsText}
@@ -1235,7 +1238,7 @@ function CreateGoalModal({
           <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
             {t(m.fieldBudgetCapLabel)}
             <input
-              className="rounded-lg border border-border bg-card px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-foreground focus:outline-none"
+              className="rounded-lg border border-border bg-card px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
               maxLength={120}
               onChange={(e) => setBudgetCap(e.target.value)}
               placeholder={t(m.fieldBudgetCapPlaceholder)}

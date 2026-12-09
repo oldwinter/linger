@@ -78,7 +78,7 @@ export function EditionAudioStrip({
             <span
               className={`w-[2px] rounded-full transition-all duration-300 ${
                 speaking
-                  ? "animate-pulse bg-foreground"
+                  ? "motion-safe:animate-pulse bg-foreground"
                   : "bg-muted-foreground/45"
               }`}
               key={idx}

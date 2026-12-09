@@ -40,13 +40,13 @@ import {
 } from "./queries";
 
 const ORIGIN_DOT_COLORS: Record<PersonalIdeaOriginKind, string> = {
-  local_pattern: "bg-[#4E9BA2]", // Rain
-  manual: "bg-[#1A1A16] dark:bg-[#E8E7E2]",
-  meeting: "bg-[#698CC7]", // Bluebell
-  pocket_note: "bg-[#B88022]", // Acorn
-  undercurrent: "bg-[#A17CB9]", // Lavender
-  unmet_promise: "bg-[#D95B31]", // Sun
-  wiki_collision: "bg-[#509578]", // Lake
+  local_pattern: "bg-rain-500",
+  manual: "bg-foreground",
+  meeting: "bg-bluebell-500",
+  pocket_note: "bg-acorn-500",
+  undercurrent: "bg-lavender-500",
+  unmet_promise: "bg-sun-500",
+  wiki_collision: "bg-lake-500",
 };
 
 function originLabel(kind: PersonalIdeaOriginKind | undefined) {
@@ -281,7 +281,7 @@ export function IdeasPage() {
                 <Icon icon={Idea01Icon} size={15} />
               </span>
               <input
-                className="w-full min-w-0 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
+                className="w-full min-w-0 bg-transparent text-sm text-foreground placeholder:text-app-placeholder focus:outline-none"
                 maxLength={140}
                 onChange={(e) => setCaptureTitle(e.target.value)}
                 onFocus={() => setCaptureExpanded(true)}
@@ -317,7 +317,7 @@ export function IdeasPage() {
           {captureExpanded ? (
             <div className="mt-3 grid gap-2.5 border-t border-border/70 pt-3 sm:grid-cols-2">
               <input
-                className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-foreground focus:outline-none sm:col-span-2"
+                className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none sm:col-span-2"
                 maxLength={600}
                 onChange={(e) => setCaptureSummary(e.target.value)}
                 placeholder={t(m.captureSummaryPlaceholder)}
@@ -325,7 +325,7 @@ export function IdeasPage() {
                 value={captureSummary}
               />
               <input
-                className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-foreground focus:outline-none"
+                className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
                 maxLength={320}
                 onChange={(e) => setCaptureFirstStep(e.target.value)}
                 placeholder={t(m.captureFirstStepPlaceholder)}
@@ -333,7 +333,7 @@ export function IdeasPage() {
                 value={captureFirstStep}
               />
               <input
-                className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-foreground focus:outline-none"
+                className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
                 maxLength={120}
                 onChange={(e) => setCaptureTags(e.target.value)}
                 placeholder={t(m.captureTagsPlaceholder)}
@@ -462,6 +462,7 @@ export function IdeasPage() {
                       <button
                         aria-label={t(m.delete)}
                         className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-destructive"
+                        data-voice-risk="never"
                         onClick={() => void deleteIdea.mutateAsync(idea.id)}
                         type="button"
                       >
@@ -631,6 +632,7 @@ export function IdeasPage() {
                             <button
                               aria-label={t(m.dismissIdea)}
                               className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                              data-voice-risk="never"
                               onClick={() =>
                                 void updateIdea.mutateAsync({
                                   body: { status: "dismissed" },
@@ -863,7 +865,7 @@ function PromoteIdeaModal({
           <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
             {t(m.fieldBudgetCapLabel)}
             <input
-              className="rounded-lg border border-border bg-card px-2.5 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-foreground focus:outline-none"
+              className="rounded-lg border border-border bg-card px-2.5 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
               maxLength={120}
               onChange={(e) => setBudgetCap(e.target.value)}
               placeholder={t(m.fieldBudgetCapPlaceholder)}

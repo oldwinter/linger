@@ -49,9 +49,9 @@ import {
 } from "./queries";
 
 const FOCUS_ACCENT_BARS = [
-  "bg-[#509578]", // Lake
-  "bg-[#B88022]", // Acorn
-  "bg-[#4E9BA2]", // Rain
+  "bg-lake-500",
+  "bg-acorn-500",
+  "bg-rain-500",
 ] as const;
 
 function editionLabel(slot: PersonalMomentsEditionSlot | undefined) {
