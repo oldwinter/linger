@@ -140,17 +140,25 @@ var (
 	// Mainland China 11-digit mobile numbers (plain or grouped with spaces/dashes).
 	cnMobilePhonePattern = regexp.MustCompile(`1[3-9]\d(?:[\s-]\d{4}[\s-]\d{4}|\d{8})`)
 
-	// Private contact and client links (Markdown and Obsidian WikiLink forms).
-	// Matches ASCII, CJK, uppercase, space-containing, and percent-encoded paths.
-	mdContactLinkPattern       = regexp.MustCompile(`(?i)\[([^\]]*)\]\([ \t]*<?(?:\.\./|\./|/)*(?:contacts|clients)/[^)>\r\n]+>?\)`)
-	obsidianContactLinkPattern = regexp.MustCompile(`(?i)\[\[[ \t]*(?:\.\./|\./|/)*(?:contacts|clients)/([^\]|#\r\n]+)(?:#[^|\]\r\n]+)?(?:\|([^\]\r\n]+))?\]\]`)
+	// Private contact and client links (Markdown, embed, and Obsidian WikiLink forms).
+	// Matches ASCII, CJK, uppercase, space-containing, angle-bracket, and percent-encoded paths.
+	mdContactLinkPattern       = regexp.MustCompile(`(?i)(!?)\[([^\]]*)\]\([ \t]*(?:<(?:\.\./|\./|/)*(?:contacts|clients)/[^>\r\n]+>|(?:\.\./|\./|/)*(?:contacts|clients)/[^)>\r\n]+)[ \t]*(?:["'][^"'\r\n]*["'])?[ \t]*\)`)
+	obsidianContactLinkPattern = regexp.MustCompile(`(?i)!?\[\[[ \t]*(?:\.\./|\./|/)*(?:contacts|clients)/([^\]|#\r\n]+)(?:#[^|\]\r\n]+)?(?:\|([^\]\r\n]+))?\]\]`)
 
-	// Private session/chat/timeline/daily/private transcript links (Markdown and Obsidian WikiLink forms).
-	mdSessionLinkPattern       = regexp.MustCompile(`(?i)\[([^\]]*)\]\([ \t]*<?(?:\.\./|\./|/)*(?:sessions|timeline|daily|private)/[^)>\r\n]+>?\)`)
-	obsidianSessionLinkPattern = regexp.MustCompile(`(?i)\[\[[ \t]*(?:\.\./|\./|/)*(?:sessions|timeline|daily|private)/([^\]|#\r\n]+)(?:#[^|\]\r\n]+)?(?:\|([^\]\r\n]+))?\]\]`)
+	// Private session/chat/timeline/daily/private transcript links (Markdown, embed, and Obsidian WikiLink forms).
+	mdSessionLinkPattern       = regexp.MustCompile(`(?i)(!?)\[([^\]]*)\]\([ \t]*(?:<(?:\.\./|\./|/)*(?:sessions|timeline|daily|private)/[^>\r\n]+>|(?:\.\./|\./|/)*(?:sessions|timeline|daily|private)/[^)>\r\n]+)[ \t]*(?:["'][^"'\r\n]*["'])?[ \t]*\)`)
+	obsidianSessionLinkPattern = regexp.MustCompile(`(?i)!?\[\[[ \t]*(?:\.\./|\./|/)*(?:sessions|timeline|daily|private)/([^\]|#\r\n]+)(?:#[^|\]\r\n]+)?(?:\|([^\]\r\n]+))?\]\]`)
 
-	// Internal non-contact relative Wiki links (supports ASCII, uppercase, CJK, and percent-encoded paths).
-	mdRelativeWikiLinkPattern = regexp.MustCompile(`(?i)(!?)\[([^\]]+)\]\([ \t]*<?((?:\.\./|\./)?[^():\s<>]+\.md(?:#[^)>\s]+)?)>?\)`)
+	// Internal non-contact relative Wiki links and .md embeds (supports ASCII, uppercase, CJK,
+	// percent-encoded paths, and angle-bracket targets containing spaces).
+	mdRelativeWikiLinkPattern = regexp.MustCompile(`(?i)(!?)\[([^\]]+)\]\([ \t]*(?:<([^>\r\n]+\.md(?:#[^>\r\n]+)?)>|((?:\.\./|\./|/)?[^():\s<>]+\.md(?:#[^)>\s]+)?))[ \t]*(?:["'][^"'\r\n]*["'])?[ \t]*\)`)
+
+	// Markdown reference-style link definitions: [label]: target "optional title"
+	mdReferenceLinkDefPattern = regexp.MustCompile(`(?im)^[ ]{0,3}\[([^\]]+)\]:[ \t]*(?:<([^>\r\n]+)>|([^\s\r\n]+))(?:[ \t]+.*)?$`)
+
+	// Private collection path prefix matcher for reference definitions.
+	privateContactRefTargetPattern = regexp.MustCompile(`(?i)^(?:\.\./|\./|/)*(?:contacts|clients)/`)
+	privateSessionRefTargetPattern = regexp.MustCompile(`(?i)^(?:\.\./|\./|/)*(?:sessions|timeline|daily|private)/`)
 
 	// Heading detector for private citation sections (H2-H6).
 	markdownHeadingPattern = regexp.MustCompile(`^(#{2,6})\s+(.+?)\s*$`)
@@ -446,18 +454,38 @@ func rewriteGardenInternalLinks(body, currentPageKey string, opts GardenExportOp
 		})
 	})
 
-	// Pass 2: rewrite relative Markdown .md links outside code fences and inline code.
-	return replaceOutsideCodeFences(body, func(segment string) string {
+	// Pass 2: rewrite relative Markdown .md links and .md embeds outside code fences and inline code.
+	body = replaceOutsideCodeFences(body, func(segment string) string {
 		return replaceOutsideInlineCode(segment, func(chunk string) string {
 			return mdRelativeWikiLinkPattern.ReplaceAllStringFunc(chunk, func(match string) string {
 				sub := mdRelativeWikiLinkPattern.FindStringSubmatch(match)
-				if len(sub) < 4 || sub[1] == "!" {
+				if len(sub) < 5 {
 					return match
 				}
 				label := sub[2]
-				rawHref := sub[3]
+				rawHref := strings.TrimSpace(sub[3])
+				if rawHref == "" {
+					rawHref = strings.TrimSpace(sub[4])
+				}
+				if rawHref == "" || strings.Contains(rawHref, "://") || strings.HasPrefix(strings.ToLower(rawHref), "mailto:") {
+					return match
+				}
 				resolved, anchor := resolveRelativePageKey(currentPageKey, rawHref)
 				if resolved == "" {
+					// Fail closed on root/traversal or leading-slash .md targets so private or
+					// unpublished paths never survive in Public Garden output.
+					cleaned := strings.TrimPrefix(strings.TrimPrefix(rawHref, "/"), "./")
+					for strings.HasPrefix(cleaned, "../") {
+						cleaned = strings.TrimPrefix(cleaned, "../")
+					}
+					if IsPermanentlyPrivateGardenPage(cleaned, CollectionFromPageKey(cleaned)) {
+						counts["internal_citations"]++
+						return "[redacted-internal-link]"
+					}
+					if opts.EnforceAllowedLinks {
+						counts["unpublished_links"]++
+						return "[redacted-internal-link]"
+					}
 					return match
 				}
 				if IsPermanentlyPrivateGardenPage(resolved, CollectionFromPageKey(resolved)) {
@@ -480,6 +508,65 @@ func rewriteGardenInternalLinks(body, currentPageKey string, opts GardenExportOp
 				targetSlug := GardenSlug(resolved, "")
 				return formatGardenPublicLink(opts, targetSlug, anchor, label)
 			})
+		})
+	})
+
+	// Pass 3: prune or rewrite Markdown reference-style link definitions targeting .md pages.
+	return replaceOutsideCodeFences(body, func(segment string) string {
+		return mdReferenceLinkDefPattern.ReplaceAllStringFunc(segment, func(match string) string {
+			sub := mdReferenceLinkDefPattern.FindStringSubmatch(match)
+			if len(sub) < 4 {
+				return match
+			}
+			refLabel := sub[1]
+			rawHref := strings.TrimSpace(sub[2])
+			if rawHref == "" {
+				rawHref = strings.TrimSpace(sub[3])
+			}
+			if rawHref == "" || strings.Contains(rawHref, "://") || strings.HasPrefix(strings.ToLower(rawHref), "mailto:") {
+				return match
+			}
+			hrefNoAnchor := rawHref
+			if hashIdx := strings.IndexByte(hrefNoAnchor, '#'); hashIdx >= 0 {
+				hrefNoAnchor = hrefNoAnchor[:hashIdx]
+			}
+			if !strings.HasSuffix(strings.ToLower(hrefNoAnchor), ".md") {
+				return match
+			}
+			resolved, anchor := resolveRelativePageKey(currentPageKey, rawHref)
+			if resolved == "" {
+				cleaned := strings.TrimPrefix(strings.TrimPrefix(hrefNoAnchor, "/"), "./")
+				for strings.HasPrefix(cleaned, "../") {
+					cleaned = strings.TrimPrefix(cleaned, "../")
+				}
+				if IsPermanentlyPrivateGardenPage(cleaned, CollectionFromPageKey(cleaned)) {
+					counts["internal_citations"]++
+					return ""
+				}
+				if opts.EnforceAllowedLinks {
+					counts["unpublished_links"]++
+					return ""
+				}
+				return match
+			}
+			if IsPermanentlyPrivateGardenPage(resolved, CollectionFromPageKey(resolved)) {
+				counts["internal_citations"]++
+				return ""
+			}
+			if opts.EnforceAllowedLinks {
+				slug, ok := lookupAllowedGardenSlug(currentPageKey, resolved, opts.AllowedPageSlugs)
+				if !ok {
+					baseSlug := strings.TrimSuffix(path.Base(resolved), ".md")
+					slug, ok = lookupAllowedGardenSlug(currentPageKey, baseSlug, opts.AllowedPageSlugs)
+				}
+				if !ok {
+					counts["unpublished_links"]++
+					return ""
+				}
+				return fmt.Sprintf("[%s]: ./%s.md%s", refLabel, slug, anchor)
+			}
+			targetSlug := GardenSlug(resolved, "")
+			return fmt.Sprintf("[%s]: ./%s.md%s", refLabel, targetSlug, anchor)
 		})
 	})
 }
@@ -552,15 +639,34 @@ func sanitizeGardenPrivateContent(text string, opts GardenExportOptions, counts 
 	})
 	text = redactBarePrivateIPv4(text, counts)
 
-	// Anonymize or delink private contact, client, and session references.
+	// Anonymize or delink private contact, client, and session references (inline, embed, and reference definitions).
+	text = mdReferenceLinkDefPattern.ReplaceAllStringFunc(text, func(match string) string {
+		sub := mdReferenceLinkDefPattern.FindStringSubmatch(match)
+		if len(sub) < 4 {
+			return match
+		}
+		rawHref := strings.TrimSpace(sub[2])
+		if rawHref == "" {
+			rawHref = strings.TrimSpace(sub[3])
+		}
+		if privateContactRefTargetPattern.MatchString(rawHref) {
+			counts["private_contacts"]++
+			return ""
+		}
+		if privateSessionRefTargetPattern.MatchString(rawHref) {
+			counts["internal_citations"]++
+			return ""
+		}
+		return match
+	})
 	text = mdContactLinkPattern.ReplaceAllStringFunc(text, func(match string) string {
 		counts["private_contacts"]++
 		if opts.AnonymizeContacts {
 			return "[redacted-contact]"
 		}
 		sub := mdContactLinkPattern.FindStringSubmatch(match)
-		if len(sub) > 1 {
-			if label := strings.TrimSpace(sub[1]); label != "" {
+		if len(sub) > 2 {
+			if label := strings.TrimSpace(sub[2]); label != "" {
 				return label
 			}
 		}

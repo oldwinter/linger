@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -266,7 +267,7 @@ describe("WikiGardenExportDialog", () => {
       const obsidianBtn = screen.getByRole("button", {
         name: zhCN.wikiLiving.gardenLinkFormatObsidian,
       });
-      expect(obsidianBtn.className).toContain("min-h-9");
+      expect(obsidianBtn.className).toContain("min-h-11");
       expect(obsidianBtn.className).toContain("sm:min-h-8");
 
       const frontmatterCheckbox = screen.getByRole("checkbox", {
@@ -555,10 +556,12 @@ describe("WikiGardenExportDialog", () => {
       },
     );
 
+    let deleteCalls = 0;
     runtime.server.on(
       "DELETE",
       "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots/{snapshotId}",
       () => {
+        deleteCalls += 1;
         if (snapshots[0]) {
           snapshots[0] = { ...snapshots[0], revoked: true };
         }
@@ -609,9 +612,160 @@ describe("WikiGardenExportDialog", () => {
     await screen.findByText("Snapshot published");
     expect(screen.getByText(/\/s\/garden\/garden_share_B+/)).toBeTruthy();
 
-    // 3. Revoke invalidates active snapshot in list.
+    // 3. Revoke requires explicit 2-step confirmation before firing DELETE.
     const revokeBtn = await screen.findByRole("button", { name: "Revoke" });
     fireEvent.click(revokeBtn);
+    expect(deleteCalls).toBe(0);
+    await screen.findByText("Revoking permanently invalidates this link.");
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    fireEvent.click(cancelBtn);
+    expect(deleteCalls).toBe(0);
+    expect(
+      screen.queryByText("Revoking permanently invalidates this link."),
+    ).toBeNull();
+
+    // Re-open confirmation and click Confirm revoke -> fires DELETE once.
+    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm revoke" }));
     await screen.findByText("Revoked");
+    expect(deleteCalls).toBe(1);
+  });
+
+  it("renders frontmatter-only publish: true pages as checked+disabled with explanation and edit link", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const seenUpdates: unknown[] = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+      () => ({
+        items: [
+          {
+            page_key: "topics/frontmatter-only.md",
+            document_id: "doc_fm_1",
+            slug: "frontmatter-only",
+            title: "Frontmatter Controlled Page",
+            collection: "topics",
+            eligible: true,
+            publish_approved: false,
+            frontmatter_publish: true,
+            allowlisted: true,
+            updated_at: "2026-12-09T08:00:00Z",
+          },
+        ],
+      }),
+    );
+
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+      async ({ request }) => {
+        seenUpdates.push(await request.json());
+        return { items: [] };
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <WikiGardenExportDialog
+            initialSection="allowlist"
+            onClose={vi.fn()}
+            tenantId="tenant_1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const fmCheckbox = await screen.findByRole<HTMLInputElement>("checkbox", {
+      name: "Frontmatter Controlled Page",
+    });
+    // Never contradictory: checked + disabled when controlled by frontmatter publish: true.
+    expect(fmCheckbox.checked).toBe(true);
+    expect(fmCheckbox.disabled).toBe(true);
+    expect(
+      screen.getByText(
+        "Controlled by document publish: true. Remove it from the page to unpublish.",
+      ),
+    ).toBeTruthy();
+    const editLink = screen.getByRole("link", { name: "Edit page" });
+    expect(editLink.getAttribute("href")).toBe(
+      "/t/tenant_1/documents/doc_fm_1",
+    );
+
+    fireEvent.click(fmCheckbox);
+    expect(seenUpdates).toHaveLength(0);
+  });
+
+  it("uses SPA navigation and closes dialog when clicking 422 Open Wiki page to edit inside Router", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-export",
+      () =>
+        new Response(
+          JSON.stringify({
+            blocked: true,
+            code: "SECRET_SCAN_BLOCKED",
+            message: "Blocked",
+            findings: [
+              {
+                file: "topics/hybrid-search.md",
+                line: 2,
+                column: 1,
+                rule: "openai_api_key",
+                severity: "critical",
+                masked_location:
+                  "topics/hybrid-search.md:2:1 [redacted 38 chars]",
+              },
+            ],
+          }),
+          {
+            status: 422,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onClose = vi.fn();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/tenant_1/library/wiki"]}>
+            <Routes>
+              <Route
+                element={
+                  <WikiGardenExportDialog
+                    documentId="document_wiki_1"
+                    onClose={onClose}
+                    tenantId="tenant_1"
+                    title="Hybrid Search ADR"
+                  />
+                }
+                path="/t/:tenantId/library/wiki"
+              />
+              <Route
+                element={<div>Editing Wiki Document Target</div>}
+                path="/t/:tenantId/documents/:documentId"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const editLink = await screen.findByRole("link", {
+      name: "Open Wiki page to edit",
+    });
+    fireEvent.click(editLink);
+    await screen.findByText("Editing Wiki Document Target");
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

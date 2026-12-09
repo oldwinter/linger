@@ -1,4 +1,4 @@
-import { mkdir, readFile, stat } from "node:fs/promises";
+import { lstat, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import type { components } from "@linger/wire-contracts/teamhub-agent-api/types";
 import type { CommandDefinition } from "./command-definition.js";
@@ -811,17 +811,24 @@ const wikiExportGardenCommand: CommandDefinition = {
 
       const filesWritten: string[] = [];
       if (!dryRun && built.files.length > 0) {
-        let existingIsFile: boolean;
         try {
-          existingIsFile = (await stat(outputPath)).isFile();
-        } catch {
-          existingIsFile = false;
-        }
-        if (existingIsFile) {
-          throw new CliError(
-            "invalid_input",
-            `Destination must be a directory for --bundle ${bundleFormat}: ${outputPath}.`,
-          );
+          const info = await lstat(outputPath);
+          if (info.isSymbolicLink()) {
+            throw new CliError(
+              "invalid_input",
+              `Refusing to write through symbolic link directory: ${outputPath}.`,
+            );
+          }
+          if (info.isFile()) {
+            throw new CliError(
+              "invalid_input",
+              `Destination must be a directory for --bundle ${bundleFormat}: ${outputPath}.`,
+            );
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+            throw error;
+          }
         }
         // Validate every destination path before writing the first file.
         const resolvedWrites = built.files.map((file) => ({
@@ -864,19 +871,25 @@ const wikiExportGardenCommand: CommandDefinition = {
     const writeAsSingleFile =
       data.pages.length === 1 && outputPath.toLowerCase().endsWith(".md");
     if (!writeAsSingleFile && data.pages.length > 0 && !dryRun) {
-      let existingIsFile: boolean;
       try {
-        existingIsFile = (await stat(outputPath)).isFile();
-      } catch {
-        existingIsFile = false;
+        const info = await lstat(outputPath);
+        if (info.isSymbolicLink()) {
+          throw new CliError(
+            "invalid_input",
+            `Refusing to write through symbolic link directory: ${outputPath}.`,
+          );
+        }
+        if (info.isFile()) {
+          throw new CliError(
+            "invalid_input",
+            `Destination must be a directory when exporting ${data.pages.length} pages: ${outputPath}.`,
+          );
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+          throw error;
+        }
       }
-      if (existingIsFile) {
-        throw new CliError(
-          "invalid_input",
-          `Destination must be a directory when exporting ${data.pages.length} pages: ${outputPath}.`,
-        );
-      }
-      await mkdir(outputPath, { recursive: true });
     }
 
     const emitted: Json[] = [];

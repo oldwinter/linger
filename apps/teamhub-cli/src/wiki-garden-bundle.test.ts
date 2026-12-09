@@ -155,6 +155,10 @@ describe("wiki-garden-bundle XSS sanitization, offline static-html, quartz, and 
     );
     const guideHtml = await readFile(path.join(outDir, "guide.html"), "utf8");
     const css = await readFile(path.join(outDir, "assets/style.css"), "utf8");
+    const clientJs = await readFile(
+      path.join(outDir, "assets/garden.js"),
+      "utf8",
+    );
     const searchIndex = JSON.parse(
       await readFile(path.join(outDir, "search-index.json"), "utf8"),
     ) as Array<{ slug: string; body_text: string }>;
@@ -165,18 +169,34 @@ describe("wiki-garden-bundle XSS sanitization, offline static-html, quartz, and 
       edges: Array<{ source: string; target: string }>;
     };
 
-    // Strict CSP, boundary banner, zero external CDN links!
+    // Strict CSP (omitting frame-ancestors which browsers ignore inside <meta>), boundary banner, brand link, search empty state, typographic ellipsis, zero external CDN links!
+    expect(STATIC_HTML_CSP).not.toContain("frame-ancestors");
     for (const html of [indexHtml, archHtml, guideHtml]) {
       expect(html).toContain(STATIC_HTML_CSP);
       expect(html).toContain("Public Snapshot Only");
       expect(html).toContain("\u4ec5\u57fa\u4e8e\u516c\u5f00\u5feb\u7167");
+      expect(html).toContain('class="garden-brand"');
+      expect(html).toContain('id="garden-search-empty"');
+      expect(html).toContain("No matching published pages");
+      expect(html).toContain(
+        "\u65e0\u5339\u914d\u7684\u5df2\u516c\u5f00\u9875\u9762",
+      );
+      expect(html).toContain('placeholder="Filter published pages\u2026"');
+      expect(html).not.toContain('placeholder="Filter published pages..."');
       expect(html).not.toMatch(/https?:\/\/(?:cdn|fonts|unpkg|jsdelivr)/iu);
       expect(html).not.toContain("projects/secret");
     }
 
-    // Light & Dark CSS variables + manual theme toggle support.
+    // Light & Dark CSS variables, color-scheme, dark brand contrast, focus rings, and 44px mobile touch targets.
+    expect(css).toContain("color-scheme: light;");
+    expect(css).toContain("color-scheme: dark;");
+    expect(css).toContain(".garden-brand {");
+    expect(css).toContain("color: var(--garden-ink);");
+    expect(css).toContain(":focus-visible");
+    expect(css).toContain("min-height: 44px;");
     expect(css).toContain("prefers-color-scheme: dark");
     expect(css).toContain('data-theme="dark"');
+    expect(clientJs).toContain("garden-search-empty");
 
     // Backlinks rendered cleanly on guide.html.
     expect(guideHtml).toContain("Backlinks");
@@ -346,5 +366,145 @@ describe("wiki-garden-bundle XSS sanitization, offline static-html, quartz, and 
       },
     ]);
     expect(built.pageSlugs).toEqual(["wiki-page", "topics-wiki-page"]);
+  });
+
+  it("renders Markdown tables safely while stripping XSS payloads inside table cells", () => {
+    const md = [
+      "| Component | Status | Link |",
+      "| --- | :---: | --- |",
+      "| Search | **Ready** | [Guide](./guide.md) |",
+      "| Attack | <script>alert(1)</script><img src=x onerror=alert(2)> | [Click](javascript:alert(3)) |",
+    ].join("\n");
+    const html = renderSafeGardenMarkdownHtml(md, new Set(["guide"]));
+    expect(html).toContain('<div class="garden-table-wrap"><table>');
+    expect(html).toContain(
+      "<thead><tr><th>Component</th><th>Status</th><th>Link</th></tr></thead>",
+    );
+    expect(html).toContain("<td><strong>Ready</strong></td>");
+    expect(html).toContain('<td><a href="./guide.html">Guide</a></td>');
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("onerror=");
+    expect(html).not.toContain("javascript:");
+  });
+
+  it("strips raw HTML tags, event handlers, and dangerous URIs in --bundle quartz while keeping fenced/inline code", () => {
+    const built = buildGardenBundle("quartz", [
+      {
+        document_id: "doc_qxss",
+        page_key: "topics/quartz-xss.md",
+        slug: "quartz-xss",
+        title: "Quartz XSS",
+        collection: "topics",
+        updated_at: "2026-12-09T12:00:00Z",
+        sanitized_markdown: [
+          "# Quartz XSS",
+          "",
+          '<script>alert("xss1")</script>',
+          "<script>",
+          "alert('multiline')",
+          "</script>",
+          '<iframe src="https://evil.test/frame"></iframe>',
+          '<svg onload="alert(2)"><circle /></svg>',
+          '<svg onload="alert(22)" />',
+          '<object data="https://evil.test/a.swf"></object>',
+          "<style>body{display:none}</style>",
+          '<img src="x" onerror="alert(3)">',
+          "Link [BadJS](javascript:alert(4)) and [BadData](data:text/html,<script>alert(5)</script>).",
+          "Embed ![Secret](../projects/secret.md) and [RefBad][badref].",
+          "Safe [Docs](https://docs.example.org/guide) and inline `<script>literal</script>`.",
+          "",
+          "[badref]: javascript:alert(6)",
+          "",
+          "```html",
+          "<script>console.log('code-example')</script>",
+          "```",
+        ].join("\n"),
+      },
+    ]);
+    const noteFile = built.files.find(
+      (f) => f.relativePath === "content/topics/quartz-xss.md",
+    );
+    expect(noteFile).toBeTruthy();
+    const content = noteFile!.content;
+    const beforeFence = content.split("```html")[0] ?? "";
+    const beforeFenceWithoutInlineCode = beforeFence.replace(
+      "`<script>literal</script>`",
+      "",
+    );
+    expect(beforeFenceWithoutInlineCode).not.toContain("<script");
+    expect(beforeFenceWithoutInlineCode).not.toContain("<iframe");
+    expect(beforeFenceWithoutInlineCode).not.toContain("<svg");
+    expect(beforeFenceWithoutInlineCode).not.toContain("<object");
+    expect(beforeFenceWithoutInlineCode).not.toContain("<style");
+    expect(beforeFenceWithoutInlineCode).not.toContain("onerror=");
+    expect(beforeFenceWithoutInlineCode).not.toContain("onload=");
+    expect(beforeFenceWithoutInlineCode).not.toContain("javascript:");
+    expect(beforeFenceWithoutInlineCode).not.toContain("data:text/html");
+    expect(beforeFenceWithoutInlineCode).not.toContain("projects/secret");
+    expect(beforeFenceWithoutInlineCode).not.toContain("BadJS)");
+    expect(beforeFence).toContain("[Docs](https://docs.example.org/guide)");
+    expect(beforeFence).toContain("`<script>literal</script>`");
+    expect(content).toContain("<script>console.log('code-example')</script>");
+  });
+
+  it("refuses symlinked --output directory for quartz, static-html, and nested missing subdirs without writing outside", async () => {
+    const env = await createCliEnv(async () =>
+      Response.json({
+        blocked: false,
+        pages: [
+          {
+            document_id: "doc_symdir",
+            page_key: "topics/safe.md",
+            slug: "safe",
+            title: "Safe",
+            collection: "topics",
+            updated_at: "2026-12-09T12:00:00Z",
+            original_markdown: "# Safe\n",
+            sanitized_markdown: "# Safe\n\nClean.\n",
+            redactions: [],
+          },
+        ],
+      }),
+    );
+
+    const outsideTarget = path.join(env.cwd, "outside-real-dir");
+    await mkdir(outsideTarget, { recursive: true });
+    const symlinkOutput = path.join(env.cwd, "symlink-output");
+    await symlink(outsideTarget, symlinkOutput);
+
+    for (const bundle of ["quartz", "static-html", "markdown"] as const) {
+      const res = await env.run([
+        "wiki",
+        "export-garden",
+        "--output",
+        symlinkOutput,
+        "--bundle",
+        bundle,
+        "--force",
+        "--json",
+      ]);
+      expect(res.code).not.toBe(0);
+    }
+
+    // Nested non-existent subdirectory beneath a symlinked parent must also fail closed.
+    const nestedUnderSymlink = path.join(symlinkOutput, "nested", "out");
+    const nestedRes = await env.run([
+      "wiki",
+      "export-garden",
+      "--output",
+      nestedUnderSymlink,
+      "--bundle",
+      "quartz",
+      "--force",
+      "--json",
+    ]);
+    expect(nestedRes.code).not.toBe(0);
+
+    // Zero files or directories written into outsideTarget.
+    expect(existsSync(path.join(outsideTarget, "content"))).toBe(false);
+    expect(existsSync(path.join(outsideTarget, "assets"))).toBe(false);
+    expect(existsSync(path.join(outsideTarget, "index.html"))).toBe(false);
+    expect(existsSync(path.join(outsideTarget, "safe.md"))).toBe(false);
+    expect(existsSync(path.join(outsideTarget, "nested"))).toBe(false);
   });
 });

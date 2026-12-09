@@ -242,6 +242,8 @@ type App struct {
 	wikiGardenGuideOverride    wikiGardenGuideRunner
 	wikiGardenGuideOnce        sync.Once
 	wikiGardenGuide            wikiGardenGuideRunner
+	wikiGardenReadLimiterOnce  sync.Once
+	wikiGardenReadLimiter      *wikiGardenIPRateLimiter
 	agentMessages              *agentmessages.Service
 	canvas                     *agentconnectedapps.Canvas
 	mailCanvas                 *mailcanvas.Service

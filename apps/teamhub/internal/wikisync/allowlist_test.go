@@ -24,6 +24,10 @@ func TestHasStrictFrontmatterPublishTrue(t *testing.T) {
 			name: "crlf frontmatter with trailing spaces on delimiter",
 			md:   "---  \r\npublish: true\r\n---  \r\n\r\nBody\r\n",
 		},
+		{
+			name: "quoted title containing indented delimiter line before real publish true",
+			md:   "---\ntitle: \"Intro\n  ---\nSection\"\npublish: true\n---\n\nBody\n",
+		},
 	}
 	for _, tc := range accepted {
 		t.Run("accept_"+tc.name, func(t *testing.T) {
@@ -80,6 +84,46 @@ func TestHasStrictFrontmatterPublishTrue(t *testing.T) {
 		{
 			name: "unclosed frontmatter",
 			md:   "---\npublish: true\n# Body without closing delimiter\n",
+		},
+		{
+			name: "multiline double-quoted scalar smuggling publish true",
+			md:   "---\ntitle: \"Draft\npublish: true\nend\"\n---\n\nBody\n",
+		},
+		{
+			name: "multiline single-quoted scalar smuggling publish true",
+			md:   "---\ntitle: 'Draft\npublish: true\nend'\n---\n\nBody\n",
+		},
+		{
+			name: "multiline flow sequence smuggling publish true",
+			md:   "---\ntags: [\npublish: true\n]\n---\n\nBody\n",
+		},
+		{
+			name: "multiline quoted delimiter smuggling publish true inside string",
+			md:   "---\ntitle: \"Draft\n---\npublish: true\n\"\n---\n\nBody\n",
+		},
+		{
+			name: "duplicate publish true keys fail closed",
+			md:   "---\npublish: true\npublish: true\n---\n\nBody\n",
+		},
+		{
+			name: "quoted publish key fails closed",
+			md:   "---\n\"publish\": true\n---\n\nBody\n",
+		},
+		{
+			name: "yaml alias to boolean true fails closed",
+			md:   "---\nanchor: &t true\npublish: *t\n---\n\nBody\n",
+		},
+		{
+			name: "yaml merge key fails closed",
+			md:   "---\nbase: &b\n  publish: true\n<<: *b\n---\n\nBody\n",
+		},
+		{
+			name: "block literal scalar true fails closed",
+			md:   "---\npublish: |\n  true\n---\n\nBody\n",
+		},
+		{
+			name: "malformed yaml fails closed",
+			md:   "---\ntitle: [unclosed\npublish: true\n---\n\nBody\n",
 		},
 	}
 	for _, tc := range rejected {
@@ -234,5 +278,90 @@ func TestSanitizeForGardenStripsLintWarningsAndPrunesUnpublishedLinks(t *testing
 		if strings.Contains(f.MaskedLocation, syntheticSecret) {
 			t.Fatalf("metadata finding leaked raw secret: %q", f.MaskedLocation)
 		}
+	}
+}
+
+func TestSanitizeForGardenPrunesReferenceLinksEmbedsAndSpacedAngleTargets(t *testing.T) {
+	t.Parallel()
+
+	raw := strings.Join([]string{
+		"---",
+		`title: "Public Spec"`,
+		"publish: true",
+		"---",
+		"",
+		"# Public Spec",
+		"",
+		"Embed unpublished: ![Secret](../projects/secret.md) and ![Alice](../contacts/alice.md).",
+		"Angle spaced unpublished: [Draft](<../projects/secret plan.md>).",
+		"Angle spaced approved: [Arch](<./architecture.md>).",
+		"Reference link usage: [Alice][c], [Secret][r], [Spaced][s], [Approved][ok].",
+		"",
+		"[c]: ../contacts/alice.md",
+		"[r]: ../projects/secret.md",
+		"[s]: <../projects/secret plan.md>",
+		"[ok]: ./architecture.md",
+		"",
+		"```python",
+		"# CodeCommentNotHeading",
+		"x = 1",
+		"```",
+		"",
+		"## Real Heading",
+	}, "\n")
+
+	slugs := AllocateGardenSlugs([]GardenSlugCandidate{
+		{PageKey: "topics/public-spec.md", Title: "Public Spec", Collection: "topics"},
+		{PageKey: "topics/architecture.md", Title: "Architecture", Collection: "topics"},
+	})
+	opts := DefaultGardenExportOptions()
+	opts.EnforceAllowedLinks = true
+	opts.AllowedPageSlugs = BuildAllowedPageSlugMap(slugs)
+	opts.SlugOverride = slugs["topics/public-spec.md"]
+
+	res := SanitizeForGarden(GardenExportInput{
+		PageKey:    "topics/public-spec.md",
+		Title:      "Public Spec",
+		Collection: "topics",
+		UpdatedAt:  "2026-12-09T12:00:00Z",
+		Markdown:   raw,
+		Options:    opts,
+	})
+	if res.Blocked {
+		t.Fatalf("unexpected block: %+v", res.Findings)
+	}
+	out := res.SanitizedMarkdown
+	for _, forbidden := range []string{
+		"contacts/alice",
+		"projects/secret.md",
+		"secret plan.md",
+	} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("sanitized markdown leaked private/unpublished link %q:\n%s", forbidden, out)
+		}
+	}
+	for _, required := range []string{
+		"[Arch](./architecture.md)",
+		"[ok]: ./architecture.md",
+	} {
+		if !strings.Contains(out, required) {
+			t.Fatalf("sanitized markdown missing approved link %q:\n%s", required, out)
+		}
+	}
+
+	// BuildGardenSearchIndex must ignore # comments inside fenced code blocks.
+	index := BuildGardenSearchIndex([]GardenPublicPageInput{
+		{Slug: "public-spec", Title: "Public Spec", Collection: "topics", SanitizedMarkdown: out},
+	})
+	if len(index) != 1 {
+		t.Fatalf("expected 1 search index entry, got %d", len(index))
+	}
+	for _, h := range index[0].Headings {
+		if strings.Contains(h, "CodeCommentNotHeading") {
+			t.Fatalf("search index mistakenly extracted fenced code comment as heading: %+v", index[0].Headings)
+		}
+	}
+	if !strings.Contains(strings.Join(index[0].Headings, ","), "Real Heading") {
+		t.Fatalf("expected Real Heading in search index headings, got %+v", index[0].Headings)
 	}
 }

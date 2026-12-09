@@ -1,5 +1,5 @@
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open } from "node:fs/promises";
+import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import path from "node:path";
 import { CliError } from "./errors.js";
 import {
@@ -62,7 +62,7 @@ const PUBLIC_SNAPSHOT_BANNER_ZH = "\u4ec5\u57fa\u4e8e\u516c\u5f00\u5feb\u7167";
 const PUBLIC_GARDEN_TITLE_ZH = "\u516c\u5f00\u77e5\u8bc6\u82b1\u56ed";
 
 export const STATIC_HTML_CSP =
-  "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' https:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'";
+  "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' https:; base-uri 'none'; form-action 'none'; object-src 'none'";
 
 const PRIVATE_COLLECTIONS = new Set([
   "contacts",
@@ -74,12 +74,18 @@ const PRIVATE_COLLECTIONS = new Set([
 ]);
 
 const RAW_DANGEROUS_BLOCK_RE =
-  /<(script|iframe|object|embed|style|form)\b[^>]*>[\s\S]*?<\/\1>/giu;
+  /<(script|iframe|svg|math|object|embed|style|form|template|noscript|textarea|title)\b[^>]*>[\s\S]*?<\/\1>/giu;
 const RAW_DANGEROUS_SELF_CLOSING_RE =
-  /<(script|iframe|object|embed|style|form)\b[^>]*\/?>/giu;
+  /<\/?(script|iframe|svg|math|object|embed|style|form|meta|link|base|template|noscript|textarea|title)\b[^>]*\/?>/giu;
+const RAW_DANGEROUS_OPEN_TAG_RE =
+  /<(script|iframe|svg|math|object|embed|style|form|template|noscript|textarea|title)\b[^>]*>/iu;
 const RAW_EVENT_ATTR_RE = /\bon[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/giu;
+const RAW_HTML_TAG_RE = /<\/?[a-z][a-z0-9-]*(?:\s[^>\r\n]*)?\/?>/giu;
 
-const MD_LINK_INLINE_RE = /(!?)\[([^\]]+)\]\(([^)\s]+)\)/gu;
+const MD_LINK_INLINE_RE =
+  /(!?)\[([^\]]*)\]\([ \t]*(?:<([^>\r\n]+)>|((?:[^()\s]+|\([^()\s]*\))+))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)/gu;
+const MD_REF_LINK_DEF_RE =
+  /^[ ]{0,3}\[([^\]]+)\]:[ \t]*(?:<([^>\r\n]+)>|([^\s\r\n]+))([ \t]+.*)?$/u;
 const OBSIDIAN_LINK_INLINE_RE =
   /\[\[([^\]|#\r\n]+)(#[^\]|\r\n]+)?(?:\|([^\]\r\n]+))?\]\]/gu;
 
@@ -297,8 +303,30 @@ function renderInlineMarkdownToSafeHtml(
 
       work = work.replace(
         MD_LINK_INLINE_RE,
-        (_m, bang: string, label: string, rawHref: string) => {
+        (
+          _m,
+          bang: string,
+          label: string,
+          angleHref: string | undefined,
+          bareHref: string | undefined,
+        ) => {
+          const rawHref = (angleHref ?? bareHref ?? "").trim();
           if (bang === "!") {
+            if (/\.md(?:#.*)?$/iu.test(rawHref)) {
+              const approvedEmbed = resolveApprovedHrefSlug(
+                rawHref,
+                approvedSlugs,
+              );
+              if (!approvedEmbed) {
+                return "[redacted-internal-link]";
+              }
+              const safeAnchor = approvedEmbed.anchor
+                ? `#${sanitizeGardenSlugSegment(approvedEmbed.anchor.slice(1))}`
+                : "";
+              return stash(
+                `<a href="./${escapeHtml(approvedEmbed.slug)}.html${escapeHtml(safeAnchor)}">${escapeHtml(label || approvedEmbed.slug)}</a>`,
+              );
+            }
             const safeImg = sanitizeSafeExternalUrl(rawHref);
             if (!safeImg || !safeImg.startsWith("https://")) {
               return escapeHtml(label);
@@ -316,7 +344,7 @@ function renderInlineMarkdownToSafeHtml(
               `<a href="./${escapeHtml(approved.slug)}.html${escapeHtml(safeAnchor)}">${escapeHtml(label)}</a>`,
             );
           }
-          if (/\.md(?:#.*)?$/iu.test(rawHref.trim())) {
+          if (/\.md(?:#.*)?$/iu.test(rawHref)) {
             return "[redacted-internal-link]";
           }
           const safeUrl = sanitizeSafeExternalUrl(rawHref);
@@ -343,6 +371,41 @@ function renderInlineMarkdownToSafeHtml(
       );
     })
     .join("");
+}
+
+function parseMarkdownTableCells(rawLine: string): string[] | null {
+  const trimmed = rawLine.trim();
+  if (!trimmed.includes("|")) return null;
+  let inner = trimmed;
+  if (inner.startsWith("|")) inner = inner.slice(1);
+  if (inner.endsWith("|")) inner = inner.slice(0, -1);
+  const cells: string[] = [];
+  let buf = "";
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (ch === "\\" && i + 1 < inner.length && inner[i + 1] === "|") {
+      buf += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      cells.push(buf.trim());
+      buf = "";
+      continue;
+    }
+    buf += ch;
+  }
+  cells.push(buf.trim());
+  return cells.length > 0 ? cells : null;
+}
+
+function isMarkdownTableSeparator(
+  rawLine: string,
+  expectedCols: number,
+): boolean {
+  const cells = parseMarkdownTableCells(rawLine);
+  if (!cells || cells.length !== expectedCols) return false;
+  return cells.every((cell) => /^:?-{3,}:?$/u.test(cell));
 }
 
 /**
@@ -378,7 +441,8 @@ export function renderSafeGardenMarkdownHtml(
     }
   };
 
-  for (const rawLine of lines) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    const rawLine = lines[lineIdx]!;
     const trimmed = rawLine.trim();
     if (inCode) {
       if (trimmed.startsWith(codeFence)) {
@@ -443,6 +507,46 @@ export function renderSafeGardenMarkdownHtml(
       continue;
     }
 
+    const headerCells =
+      lineIdx + 1 < lines.length ? parseMarkdownTableCells(trimmed) : null;
+    if (
+      headerCells &&
+      isMarkdownTableSeparator(lines[lineIdx + 1]!, headerCells.length)
+    ) {
+      flushParagraph();
+      closeList();
+      const headRow = headerCells
+        .map(
+          (cell) =>
+            `<th>${renderInlineMarkdownToSafeHtml(cell, approvedSlugs)}</th>`,
+        )
+        .join("");
+      const bodyRows: string[] = [];
+      lineIdx += 2;
+      while (lineIdx < lines.length) {
+        const candidate = lines[lineIdx]!.trim();
+        if (!candidate || !candidate.includes("|")) {
+          lineIdx -= 1;
+          break;
+        }
+        const cells = parseMarkdownTableCells(candidate);
+        if (!cells) {
+          lineIdx -= 1;
+          break;
+        }
+        const rowHtml = Array.from({ length: headerCells.length }, (_, col) => {
+          const val = cells[col] ?? "";
+          return `<td>${renderInlineMarkdownToSafeHtml(val, approvedSlugs)}</td>`;
+        }).join("");
+        bodyRows.push(`<tr>${rowHtml}</tr>`);
+        lineIdx += 1;
+      }
+      out.push(
+        `<div class="garden-table-wrap"><table><thead><tr>${headRow}</tr></thead><tbody>${bodyRows.join("")}</tbody></table></div>`,
+      );
+      continue;
+    }
+
     const ulMatch = /^[-*+]\s+(.+)$/u.exec(trimmed);
     if (ulMatch) {
       flushParagraph();
@@ -499,7 +603,10 @@ function extractOutboundApprovedSlugs(
     if (inCode) continue;
     for (const m of rawLine.matchAll(MD_LINK_INLINE_RE)) {
       if (m[1] === "!") continue;
-      const resolved = resolveApprovedHrefSlug(m[3] ?? "", approvedSlugs);
+      const resolved = resolveApprovedHrefSlug(
+        m[3] ?? m[4] ?? "",
+        approvedSlugs,
+      );
       if (resolved) targets.add(resolved.slug);
     }
     for (const m of rawLine.matchAll(OBSIDIAN_LINK_INLINE_RE)) {
@@ -538,12 +645,22 @@ function buildSearchEntry(
         if (!ok) return "";
         return String(alias ?? target).trim();
       })
-      .replace(MD_LINK_INLINE_RE, (_m, _b, label: string, href: string) => {
-        if (/\.md(?:#.*)?$/iu.test(href.trim())) {
-          return resolveApprovedHrefSlug(href, approvedSlugs) ? label : "";
-        }
-        return label;
-      })
+      .replace(
+        MD_LINK_INLINE_RE,
+        (
+          _m,
+          _b,
+          label: string,
+          angleHref: string | undefined,
+          bareHref: string | undefined,
+        ) => {
+          const href = (angleHref ?? bareHref ?? "").trim();
+          if (/\.md(?:#.*)?$/iu.test(href)) {
+            return resolveApprovedHrefSlug(href, approvedSlugs) ? label : "";
+          }
+          return label;
+        },
+      )
       .replace(/[*_`~]/gu, "")
       .trim();
     if (cleanedLine) plainLines.push(cleanedLine);
@@ -563,6 +680,7 @@ function buildSearchEntry(
 
 function buildStaticStylesheet(): string {
   return `:root {
+  color-scheme: light;
   --garden-bg: #faf8f4;
   --garden-surface: #ffffff;
   --garden-surface-soft: #f2eee7;
@@ -575,6 +693,7 @@ function buildStaticStylesheet(): string {
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --garden-bg: #151412;
     --garden-surface: #1d1b18;
     --garden-surface-soft: #26231f;
@@ -587,6 +706,7 @@ function buildStaticStylesheet(): string {
   }
 }
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --garden-bg: #151412;
   --garden-surface: #1d1b18;
   --garden-surface-soft: #26231f;
@@ -598,6 +718,10 @@ function buildStaticStylesheet(): string {
   --garden-banner-ink: #e5c39f;
 }
 * { box-sizing: border-box; }
+a:focus-visible, button:focus-visible, input:focus-visible {
+  outline: 2px solid var(--garden-accent);
+  outline-offset: 2px;
+}
 body {
   margin: 0;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans SC", sans-serif;
@@ -643,6 +767,16 @@ body {
   padding: 1rem;
   align-self: start;
 }
+.garden-brand {
+  display: block;
+  margin-bottom: 0.75rem;
+  color: var(--garden-ink);
+  text-decoration: none;
+  font-weight: 600;
+}
+.garden-brand:hover {
+  text-decoration: underline;
+}
 .garden-search {
   width: 100%;
   border: 1px solid var(--garden-border);
@@ -666,6 +800,28 @@ body {
 .garden-nav-list a:hover, .garden-nav-list a[aria-current="page"] {
   background: var(--garden-surface-soft);
   color: var(--garden-accent);
+}
+.garden-nav-empty {
+  margin: 0.35rem 0 0;
+  padding: 0.45rem 0.5rem;
+  font-size: 0.82rem;
+  color: var(--garden-muted);
+}
+@media (max-width: 768px), (pointer: coarse) {
+  .garden-theme-btn,
+  .garden-brand,
+  .garden-search,
+  .garden-nav-list a {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+    padding-top: 0.5rem;
+    padding-bottom: 0.5rem;
+  }
+  .garden-theme-btn {
+    padding-left: 0.85rem;
+    padding-right: 0.85rem;
+  }
 }
 .garden-main {
   background: var(--garden-surface);
@@ -691,6 +847,29 @@ body {
   padding: 0.25rem 1rem;
   border-left: 3px solid var(--garden-accent);
   color: var(--garden-muted);
+}
+.garden-table-wrap {
+  margin: 1rem 0;
+  overflow-x: auto;
+  border: 1px solid var(--garden-border);
+  border-radius: 8px;
+}
+.garden-main table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+}
+.garden-main th, .garden-main td {
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--garden-border);
+  text-align: left;
+}
+.garden-main th {
+  background: var(--garden-surface-soft);
+  font-weight: 600;
+}
+.garden-main tbody tr:last-child td {
+  border-bottom: none;
 }
 .garden-meta { font-size: 0.8rem; color: var(--garden-muted); margin-bottom: 1rem; }
 .garden-backlinks {
@@ -744,6 +923,7 @@ function buildStaticClientScript(): string {
 
   var searchInput = document.getElementById("garden-search-input");
   var navList = document.getElementById("garden-nav-list");
+  var emptyNode = document.getElementById("garden-search-empty");
   var dataNode = document.getElementById("garden-search-data");
   if (!searchInput || !navList || !dataNode) return;
 
@@ -765,10 +945,16 @@ function buildStaticClientScript(): string {
         matched.add(e.slug);
       }
     }
+    var visibleCount = 0;
     for (var j = 0; j < items.length; j += 1) {
       var li = items[j];
       var slug = li.getAttribute("data-slug") || "";
-      li.style.display = !q || matched.has(slug) ? "" : "none";
+      var visible = !q || matched.has(slug);
+      li.style.display = visible ? "" : "none";
+      if (visible) visibleCount += 1;
+    }
+    if (emptyNode) {
+      emptyNode.hidden = !(q && visibleCount === 0);
     }
   });
 })();
@@ -810,11 +996,12 @@ function renderStaticHtmlShell(opts: {
   </header>
   <div class="garden-shell">
     <aside class="garden-nav" aria-label="Public Garden navigation">
-      <a href="./index.html"><strong>Public Garden · ${PUBLIC_GARDEN_TITLE_ZH}</strong></a>
-      <input id="garden-search-input" class="garden-search" type="search" placeholder="Filter published pages..." aria-label="Filter published pages" />
+      <a class="garden-brand" href="./index.html"><strong>Public Garden · ${PUBLIC_GARDEN_TITLE_ZH}</strong></a>
+      <input id="garden-search-input" class="garden-search" type="search" placeholder="Filter published pages\u2026" aria-label="Filter published pages" />
       <ul id="garden-nav-list" class="garden-nav-list">
           ${navItemsHtml}
       </ul>
+      <p id="garden-search-empty" class="garden-nav-empty" hidden>No matching published pages · \u65e0\u5339\u914d\u7684\u5df2\u516c\u5f00\u9875\u9762</p>
     </aside>
     <main class="garden-main">
       ${opts.mainHtml}
@@ -827,56 +1014,171 @@ function renderStaticHtmlShell(opts: {
 `;
 }
 
+function sanitizeQuartzInlineOutsideCode(
+  segment: string,
+  approvedSlugs: ReadonlySet<string>,
+): string {
+  let work = stripDangerousHtmlRaw(segment);
+  work = work.replace(
+    OBSIDIAN_LINK_INLINE_RE,
+    (
+      _m,
+      rawTarget: string,
+      anchor: string | undefined,
+      alias: string | undefined,
+    ) => {
+      const resolved = resolveApprovedHrefSlug(
+        `${rawTarget}${anchor ?? ""}`,
+        approvedSlugs,
+      );
+      if (!resolved) return "[redacted-internal-link]";
+      const safeAlias = alias?.trim();
+      return safeAlias
+        ? `[[${resolved.slug}${resolved.anchor}|${safeAlias}]]`
+        : `[[${resolved.slug}${resolved.anchor}]]`;
+    },
+  );
+  work = work.replace(
+    MD_LINK_INLINE_RE,
+    (
+      _match,
+      bang: string,
+      label: string,
+      angleHref: string | undefined,
+      bareHref: string | undefined,
+    ) => {
+      const rawHref = (angleHref ?? bareHref ?? "").trim();
+      const safeLabel = escapeHtml(label);
+      if (/\.md(?:#.*)?$/iu.test(rawHref)) {
+        const resolved = resolveApprovedHrefSlug(rawHref, approvedSlugs);
+        if (!resolved) return "[redacted-internal-link]";
+        return `[[${resolved.slug}${resolved.anchor}|${label || resolved.slug}]]`;
+      }
+      if (bang === "!") {
+        const safeImg = sanitizeSafeExternalUrl(rawHref);
+        if (!safeImg || !safeImg.startsWith("https://")) {
+          return safeLabel;
+        }
+        return `![${safeLabel}](${safeImg})`;
+      }
+      const safeUrl = sanitizeSafeExternalUrl(rawHref);
+      if (!safeUrl) {
+        return safeLabel;
+      }
+      return `[${safeLabel}](${safeUrl})`;
+    },
+  );
+  // Escape any remaining raw HTML tags (e.g. <img onerror=...>, <a href=javascript:...>,
+  // <div onmouseover=...>) so Quartz v4 never passes stored HTML/XSS through.
+  work = work.replace(RAW_HTML_TAG_RE, (tag) => escapeHtml(tag));
+  work = work.replace(RAW_EVENT_ATTR_RE, "");
+  return work;
+}
+
 function sanitizeQuartzMarkdown(
   page: GardenBundlePageInput,
   slug: string,
   approvedSlugs: ReadonlySet<string>,
 ): string {
   const rawBody = stripLeadingFrontmatter(page.sanitized_markdown);
-  // Strip any links pointing outside approvedSlugs even inside Quartz output.
+  // Strip any links pointing outside approvedSlugs and sanitize raw HTML/XSS
+  // outside fenced code blocks and inline code spans.
   const prunedLines: string[] = [];
   let inCode = false;
+  let codeFenceChar = "";
+  let dangerousTagCloseRe: RegExp | null = null;
   for (const rawLine of rawBody.split("\n")) {
     const trimmed = rawLine.trim();
-    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-      inCode = !inCode;
+    if (!inCode && (trimmed.startsWith("```") || trimmed.startsWith("~~~"))) {
+      inCode = true;
+      codeFenceChar = trimmed[0]!;
       prunedLines.push(rawLine);
       continue;
     }
     if (inCode) {
+      if (
+        (codeFenceChar === "`" && trimmed.startsWith("```")) ||
+        (codeFenceChar === "~" && trimmed.startsWith("~~~"))
+      ) {
+        inCode = false;
+        codeFenceChar = "";
+      }
       prunedLines.push(rawLine);
       continue;
     }
-    let line = rawLine.replace(
-      OBSIDIAN_LINK_INLINE_RE,
-      (
-        _m,
-        rawTarget: string,
-        anchor: string | undefined,
-        alias: string | undefined,
-      ) => {
-        const resolved = resolveApprovedHrefSlug(
-          `${rawTarget}${anchor ?? ""}`,
-          approvedSlugs,
+
+    if (dangerousTagCloseRe) {
+      const closeMatch = dangerousTagCloseRe.exec(rawLine);
+      if (!closeMatch) {
+        continue;
+      }
+      const remainder = rawLine.slice(closeMatch.index + closeMatch[0].length);
+      dangerousTagCloseRe = null;
+      if (!remainder.trim()) {
+        continue;
+      }
+      const cleanedRemainder = remainder
+        .split(/(`[^`]+`)/gu)
+        .map((part) =>
+          part.length >= 2 && part.startsWith("`") && part.endsWith("`")
+            ? part
+            : sanitizeQuartzInlineOutsideCode(part, approvedSlugs),
+        )
+        .join("");
+      if (cleanedRemainder.trim()) {
+        prunedLines.push(cleanedRemainder);
+      }
+      continue;
+    }
+
+    // Check reference-style link definitions for private/unpublished or unsafe URI targets.
+    const refMatch = MD_REF_LINK_DEF_RE.exec(rawLine);
+    if (refMatch) {
+      const refLabel = refMatch[1]!;
+      const refHref = (refMatch[2] ?? refMatch[3] ?? "").trim();
+      if (/\.md(?:#.*)?$/iu.test(refHref)) {
+        const resolved = resolveApprovedHrefSlug(refHref, approvedSlugs);
+        if (!resolved) {
+          continue;
+        }
+        prunedLines.push(
+          `[${refLabel}]: ./${resolved.slug}.md${resolved.anchor}`,
         );
-        if (!resolved) return "[redacted-internal-link]";
-        const safeAlias = alias?.trim();
-        return safeAlias
-          ? `[[${resolved.slug}${resolved.anchor}|${safeAlias}]]`
-          : `[[${resolved.slug}${resolved.anchor}]]`;
-      },
-    );
-    line = line.replace(
-      MD_LINK_INLINE_RE,
-      (match, bang: string, label: string, rawHref: string) => {
-        if (bang === "!") return match;
-        if (!/\.md(?:#.*)?$/iu.test(rawHref.trim())) return match;
-        const resolved = resolveApprovedHrefSlug(rawHref, approvedSlugs);
-        if (!resolved) return "[redacted-internal-link]";
-        return `[[${resolved.slug}${resolved.anchor}|${label}]]`;
-      },
-    );
-    prunedLines.push(line);
+        continue;
+      }
+      const safeRefUrl = sanitizeSafeExternalUrl(refHref);
+      if (!safeRefUrl) {
+        continue;
+      }
+      prunedLines.push(`[${refLabel}]: ${safeRefUrl}`);
+      continue;
+    }
+
+    // Split around inline code spans so legitimate inline code examples stay intact.
+    const segments = rawLine.split(/(`[^`]+`)/gu);
+    const outSegments: string[] = [];
+    for (const part of segments) {
+      if (part.length >= 2 && part.startsWith("`") && part.endsWith("`")) {
+        outSegments.push(part);
+        continue;
+      }
+      const strippedBlocks = part.replace(RAW_DANGEROUS_BLOCK_RE, "");
+      const openMatch = RAW_DANGEROUS_OPEN_TAG_RE.exec(strippedBlocks);
+      if (openMatch && openMatch[1] && !/\/\s*>$/u.test(openMatch[0])) {
+        const before = strippedBlocks.slice(0, openMatch.index);
+        if (before) {
+          outSegments.push(
+            sanitizeQuartzInlineOutsideCode(before, approvedSlugs),
+          );
+        }
+        dangerousTagCloseRe = new RegExp(`</${openMatch[1]}\\s*>`, "iu");
+        break;
+      }
+      outSegments.push(
+        sanitizeQuartzInlineOutsideCode(strippedBlocks, approvedSlugs),
+      );
+    }
+    prunedLines.push(outSegments.join(""));
   }
 
   const safeCollection =
@@ -1132,58 +1434,141 @@ export function resolveSafeBundleFilePath(
   return resolvedTarget;
 }
 
-async function assertNoSymlinkAncestors(
-  rootDir: string,
-  targetPath: string,
-): Promise<void> {
-  const resolvedRoot = path.resolve(rootDir);
-  const rel = path.relative(resolvedRoot, path.dirname(targetPath));
-  if (!rel || rel === ".") {
+async function ensureSafeRootDirectory(resolvedRoot: string): Promise<string> {
+  // Walk upward to find the nearest existing ancestor of resolvedRoot so we
+  // reject symlinks at resolvedRoot itself or any newly-traversed parent before
+  // creating missing directories (without tripping over OS-level system links
+  // like macOS /var -> /private/var above already-existing temp roots).
+  const missingSegments: string[] = [];
+  let probe = resolvedRoot;
+  while (true) {
     try {
-      const info = await lstat(resolvedRoot);
+      const info = await lstat(probe);
       if (info.isSymbolicLink()) {
         throw new CliError(
           "invalid_input",
-          `Refusing to write through symbolic link directory: ${resolvedRoot}.`,
-        );
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
-        throw error;
-      }
-    }
-    return;
-  }
-  let cursor = resolvedRoot;
-  for (const seg of rel.split(path.sep)) {
-    cursor = path.join(cursor, seg);
-    try {
-      const info = await lstat(cursor);
-      if (info.isSymbolicLink()) {
-        throw new CliError(
-          "invalid_input",
-          `Refusing to traverse symbolic link directory: ${cursor}.`,
+          `Refusing to write through symbolic link directory: ${probe}.`,
         );
       }
       if (!info.isDirectory()) {
         throw new CliError(
           "invalid_input",
-          `Expected directory along destination path: ${cursor}.`,
+          `Expected directory along destination path: ${probe}.`,
         );
       }
+      break;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
-        await mkdir(cursor, { recursive: false });
-      } else {
+      if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+        throw error;
+      }
+      const parent = path.dirname(probe);
+      if (parent === probe) {
+        throw new CliError(
+          "invalid_input",
+          `Destination root directory does not exist: ${resolvedRoot}.`,
+        );
+      }
+      missingSegments.unshift(path.basename(probe));
+      probe = parent;
+    }
+  }
+
+  let cursor = probe;
+  for (const seg of missingSegments) {
+    cursor = path.join(cursor, seg);
+    try {
+      await mkdir(cursor, { recursive: false });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") {
         throw error;
       }
     }
+    const info = await lstat(cursor);
+    if (info.isSymbolicLink()) {
+      throw new CliError(
+        "invalid_input",
+        `Refusing to write through symbolic link directory: ${cursor}.`,
+      );
+    }
+    if (!info.isDirectory()) {
+      throw new CliError(
+        "invalid_input",
+        `Expected directory along destination path: ${cursor}.`,
+      );
+    }
+  }
+  return realpath(resolvedRoot);
+}
+
+async function assertNoSymlinkAncestors(
+  rootDir: string,
+  targetPath: string,
+): Promise<void> {
+  const resolvedRoot = path.resolve(rootDir);
+  const realRoot = await ensureSafeRootDirectory(resolvedRoot);
+
+  const targetDir = path.dirname(path.resolve(targetPath));
+  const rel = path.relative(resolvedRoot, targetDir);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing to write Knowledge Garden output outside destination directory: ${targetPath}.`,
+    );
+  }
+
+  if (rel && rel !== ".") {
+    let cursor = resolvedRoot;
+    for (const seg of rel.split(path.sep)) {
+      cursor = path.join(cursor, seg);
+      try {
+        const info = await lstat(cursor);
+        if (info.isSymbolicLink()) {
+          throw new CliError(
+            "invalid_input",
+            `Refusing to traverse symbolic link directory: ${cursor}.`,
+          );
+        }
+        if (!info.isDirectory()) {
+          throw new CliError(
+            "invalid_input",
+            `Expected directory along destination path: ${cursor}.`,
+          );
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+          await mkdir(cursor, { recursive: false });
+          const created = await lstat(cursor);
+          if (created.isSymbolicLink() || !created.isDirectory()) {
+            throw new CliError(
+              "invalid_input",
+              `Refusing to traverse symbolic link directory: ${cursor}.`,
+            );
+          }
+        } else {
+          throw error;
+        }
+      }
+    }
+  }
+
+  // Final realpath boundary check ensures targetDir stays strictly inside realRoot.
+  const realTargetDir = await realpath(targetDir);
+  const realRel = path.relative(realRoot, realTargetDir);
+  if (
+    realRel === ".." ||
+    realRel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(realRel)
+  ) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing to write Knowledge Garden output outside destination directory: ${targetPath}.`,
+    );
   }
 }
 
 /**
- * Writes one file strictly inside rootDir using O_NOFOLLOW to prevent symlink
- * overwrite attacks, respecting --force (O_TRUNC vs O_EXCL).
+ * Writes one file strictly inside rootDir using O_NOFOLLOW and unconditional
+ * symlink ancestor + realpath boundary verification, respecting --force.
  */
 export async function writeGardenFileNoFollow(
   rootDir: string,
@@ -1191,7 +1576,6 @@ export async function writeGardenFileNoFollow(
   content: string,
   force: boolean,
 ): Promise<void> {
-  await mkdir(path.resolve(rootDir), { recursive: true });
   await assertNoSymlinkAncestors(rootDir, targetPath);
 
   const openFlags =

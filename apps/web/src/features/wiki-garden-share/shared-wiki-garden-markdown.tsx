@@ -3,6 +3,24 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 const SAFE_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+const SAFE_RELATIVE_GARDEN_PAGE_RE =
+  /^\.\/[a-z0-9][a-z0-9._-]*\.md(?:#[a-z0-9_-]*)?$/iu;
+const SAFE_HASH_ANCHOR_RE = /^#[a-z0-9_-]+$/iu;
+
+function safePublicImageUrl(rawUrl: string | undefined): string | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 function stripLeadingFrontmatter(markdown: string): string {
   const normalized = markdown.replaceAll("\r\n", "\n");
@@ -38,7 +56,14 @@ function resolveSnapshotSlug(
 function safePublicUrlTransform(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return "";
-  if (trimmed.startsWith("#") || trimmed.startsWith("./")) {
+  if (SAFE_HASH_ANCHOR_RE.test(trimmed)) {
+    return trimmed;
+  }
+  if (
+    SAFE_RELATIVE_GARDEN_PAGE_RE.test(trimmed) &&
+    !trimmed.includes("..") &&
+    !trimmed.includes("\\")
+  ) {
     return trimmed;
   }
   try {
@@ -137,6 +162,23 @@ export function SharedWikiGardenMarkdown({
         >
           {children}
         </a>
+      );
+    },
+    img({ alt, src }) {
+      const safeSrc = safePublicImageUrl(src);
+      if (!safeSrc) {
+        return alt ? (
+          <span className="text-xs text-app-muted">[{alt}]</span>
+        ) : null;
+      }
+      return (
+        <img
+          alt={alt ?? ""}
+          className="my-4 max-w-full rounded-lg border border-app-border"
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          src={safeSrc}
+        />
       );
     },
     h1({ children }) {

@@ -10,7 +10,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router";
 
 import { setThemePreference, useTheme } from "@/app/theme";
@@ -107,6 +107,36 @@ function SharedGardenSurface({ token }: { token: string }) {
   const [questionInput, setQuestionInput] = useState("");
   const [exchanges, setExchanges] = useState<readonly GuideExchange[]>([]);
   const [guideError, setGuideError] = useState<string | null>(null);
+  const guideSectionRef = useRef<HTMLElement | null>(null);
+  const guideInputRef = useRef<HTMLInputElement | null>(null);
+  const articleTopRef = useRef<HTMLElement | null>(null);
+
+  const prefersReducedMotion = () =>
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const selectPageSlug = (nextSlug: string) => {
+    setSelectedSlug(nextSlug);
+    const behavior: ScrollBehavior = prefersReducedMotion() ? "auto" : "smooth";
+    if (typeof articleTopRef.current?.scrollIntoView === "function") {
+      articleTopRef.current.scrollIntoView({ behavior, block: "start" });
+    } else if (
+      typeof window !== "undefined" &&
+      typeof window.scrollTo === "function"
+    ) {
+      window.scrollTo({ top: 0, behavior });
+    }
+  };
+
+  useEffect(() => {
+    if (!guideOpen) return;
+    const behavior: ScrollBehavior = prefersReducedMotion() ? "auto" : "smooth";
+    if (typeof guideSectionRef.current?.scrollIntoView === "function") {
+      guideSectionRef.current.scrollIntoView({ behavior, block: "start" });
+    }
+    guideInputRef.current?.focus({ preventScroll: true });
+  }, [guideOpen]);
 
   const gardenQuery = useQuery<ReadSharedWikiGardenResponse>({
     enabled: validToken,
@@ -180,12 +210,36 @@ function SharedGardenSurface({ token }: { token: string }) {
     },
   });
 
-  const handleSubmitQuestion = () => {
-    const trimmed = questionInput.trim();
+  const submitQuestion = (rawQuestion: string) => {
+    const trimmed = rawQuestion.trim();
     if (!trimmed || askMutation.isPending) return;
     setGuideError(null);
     askMutation.mutate(trimmed);
   };
+
+  const handleSubmitQuestion = () => {
+    submitQuestion(questionInput);
+  };
+
+  const starterPrompts = useMemo(() => {
+    if (pages.length === 0) return [];
+    const prompts: string[] = [t(m.guideStarterOverview)];
+    const orderedPages = activePage
+      ? [
+          ...pages.filter((p) => p.slug === activePage.slug),
+          ...pages.filter((p) => p.slug !== activePage.slug),
+        ]
+      : pages;
+    const seenTitles = new Set<string>();
+    for (const page of orderedPages) {
+      const title = page.title.trim();
+      if (!title || seenTitles.has(title)) continue;
+      seenTitles.add(title);
+      prompts.push(t(m.guideStarterSummarizePage, { title }));
+      if (prompts.length >= 3) break;
+    }
+    return prompts;
+  }, [activePage, pages, t]);
 
   const toggleTheme = () => {
     setThemePreference(theme.resolved === "dark" ? "light" : "dark");
@@ -212,6 +266,7 @@ function SharedGardenSurface({ token }: { token: string }) {
             {snapshot?.guide_enabled ? (
               <Button
                 aria-expanded={guideOpen}
+                className="h-auto min-h-11 sm:min-h-8"
                 data-voice-close={guideOpen ? "" : undefined}
                 onClick={() => setGuideOpen((open) => !open)}
                 size="compact"
@@ -225,6 +280,7 @@ function SharedGardenSurface({ token }: { token: string }) {
             ) : null}
             <Button
               aria-label={isDark ? t(m.themeToggleLight) : t(m.themeToggleDark)}
+              className="h-auto min-h-11 min-w-11 sm:min-h-8 sm:min-w-8"
               onClick={toggleTheme}
               size="compact"
               tone="ghost"
@@ -289,7 +345,7 @@ function SharedGardenSurface({ token }: { token: string }) {
                 aria-label={t(m.pagesHeading)}
                 className="rounded-xl border border-app-border bg-app-surface-soft p-3 lg:self-start"
               >
-                <label className="mb-3 flex h-9 items-center gap-2 rounded-lg border border-app-border bg-app-surface px-2.5 text-app-muted">
+                <label className="mb-3 flex min-h-11 items-center gap-2 rounded-lg border border-app-border bg-app-surface px-2.5 text-app-muted sm:min-h-9">
                   <Icon icon={Search01Icon} size={14} />
                   <input
                     aria-label={t(m.searchLabel)}
@@ -315,10 +371,10 @@ function SharedGardenSurface({ token }: { token: string }) {
                             aria-current={isActive ? "page" : undefined}
                             className={
                               isActive
-                                ? "flex min-h-9 w-full flex-col rounded-lg bg-app-surface px-2.5 py-2 text-left text-xs font-medium text-app-ink shadow-xs ring-1 ring-app-border"
-                                : "flex min-h-9 w-full flex-col rounded-lg px-2.5 py-2 text-left text-xs text-app-muted transition-colors hover:bg-app-surface hover:text-app-ink"
+                                ? "flex min-h-11 w-full flex-col justify-center rounded-lg bg-app-surface px-2.5 py-2 text-left text-xs font-medium text-app-ink shadow-xs ring-1 ring-app-border sm:min-h-9"
+                                : "flex min-h-11 w-full flex-col justify-center rounded-lg px-2.5 py-2 text-left text-xs text-app-muted transition-colors hover:bg-app-surface hover:text-app-ink sm:min-h-9"
                             }
-                            onClick={() => setSelectedSlug(page.slug)}
+                            onClick={() => selectPageSlug(page.slug)}
                             type="button"
                           >
                             <span className="truncate font-medium text-app-ink">
@@ -335,7 +391,10 @@ function SharedGardenSurface({ token }: { token: string }) {
                 )}
               </aside>
 
-              <main className="min-w-0 rounded-xl border border-app-border bg-app-surface p-5 sm:p-7">
+              <main
+                className="min-w-0 rounded-xl border border-app-border bg-app-surface p-5 sm:p-7"
+                ref={articleTopRef}
+              >
                 {activePage ? (
                   <article>
                     <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-app-muted">
@@ -348,7 +407,7 @@ function SharedGardenSurface({ token }: { token: string }) {
                     <SharedWikiGardenMarkdown
                       approvedSlugs={approvedSlugs}
                       markdown={activePage.sanitized_markdown}
-                      onSelectSlug={(slug) => setSelectedSlug(slug)}
+                      onSelectSlug={selectPageSlug}
                     />
 
                     {Array.isArray(activePage.backlinks) &&
@@ -363,9 +422,9 @@ function SharedGardenSurface({ token }: { token: string }) {
                         <div className="flex flex-wrap gap-2">
                           {activePage.backlinks.map((bl) => (
                             <button
-                              className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-app-border bg-app-surface-soft px-3 py-1.5 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-app-border bg-app-surface-soft px-3 py-1.5 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                               key={bl.slug}
-                              onClick={() => setSelectedSlug(bl.slug)}
+                              onClick={() => selectPageSlug(bl.slug)}
                               type="button"
                             >
                               <Icon icon={LinkSquare02Icon} size={12} />
@@ -382,7 +441,8 @@ function SharedGardenSurface({ token }: { token: string }) {
               {guideOpen && snapshot.guide_enabled ? (
                 <section
                   aria-label={t(m.guideTitle)}
-                  className="flex flex-col gap-3 rounded-xl border border-app-border bg-app-surface-soft p-4 lg:self-start"
+                  className="order-first flex flex-col gap-3 rounded-xl border border-app-border bg-app-surface-soft p-4 lg:order-none lg:self-start"
+                  ref={guideSectionRef}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
@@ -393,7 +453,7 @@ function SharedGardenSurface({ token }: { token: string }) {
                     </div>
                     <button
                       aria-label={t(m.guideToggleClose)}
-                      className="inline-flex size-8 items-center justify-center rounded-md text-app-muted hover:bg-app-surface hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="inline-flex size-11 items-center justify-center rounded-md text-app-muted hover:bg-app-surface hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-8"
                       data-voice-close
                       onClick={() => setGuideOpen(false)}
                       type="button"
@@ -406,6 +466,30 @@ function SharedGardenSurface({ token }: { token: string }) {
                     {t(m.guideBoundaryNotice)}
                   </p>
 
+                  {exchanges.length === 0 && starterPrompts.length > 0 ? (
+                    <div
+                      aria-label={t(m.guideStartersLabel)}
+                      className="space-y-1.5"
+                    >
+                      <p className="text-[11px] font-medium text-app-muted">
+                        {t(m.guideStartersLabel)}
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {starterPrompts.map((prompt) => (
+                          <button
+                            className="inline-flex min-h-11 items-center rounded-lg border border-app-border bg-app-surface px-3 py-1.5 text-left text-xs text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 sm:min-h-9"
+                            disabled={askMutation.isPending}
+                            key={prompt}
+                            onClick={() => submitQuestion(prompt)}
+                            type="button"
+                          >
+                            {prompt}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
                   <div className="max-h-[48vh] space-y-3 overflow-y-auto pr-0.5">
                     {exchanges.map((item) => (
                       <div
@@ -416,7 +500,9 @@ function SharedGardenSurface({ token }: { token: string }) {
                           {item.question}
                         </p>
                         <p className="whitespace-pre-wrap leading-relaxed text-app-body">
-                          {item.response.answer}
+                          {item.response.mode === "out_of_scope"
+                            ? t(m.guideOutOfScopeAnswer)
+                            : item.response.answer}
                         </p>
                         {item.response.mode === "extractive_fallback" ? (
                           <span className="inline-block rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[10px] text-app-muted">
@@ -439,11 +525,9 @@ function SharedGardenSurface({ token }: { token: string }) {
                                   aria-label={t(m.guideOpenCitation, {
                                     title: cite.title,
                                   })}
-                                  className="inline-flex min-h-8 items-center gap-1 rounded-md border border-app-border bg-app-surface-soft px-2 py-1 text-[11px] font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                  className="inline-flex min-h-11 items-center gap-1 rounded-md border border-app-border bg-app-surface-soft px-2.5 py-1 text-[11px] font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                                   key={cite.page_slug}
-                                  onClick={() =>
-                                    setSelectedSlug(cite.page_slug)
-                                  }
+                                  onClick={() => selectPageSlug(cite.page_slug)}
                                   title={cite.excerpt}
                                   type="button"
                                 >
@@ -470,7 +554,7 @@ function SharedGardenSurface({ token }: { token: string }) {
                   <div className="flex flex-col gap-2">
                     <input
                       aria-label={t(m.guideInputLabel)}
-                      className="h-9 w-full rounded-lg border border-app-border bg-app-surface px-3 text-xs text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
+                      className="min-h-11 w-full rounded-lg border border-app-border bg-app-surface px-3 text-xs text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring sm:min-h-9"
                       disabled={askMutation.isPending}
                       maxLength={600}
                       onChange={(event) => setQuestionInput(event.target.value)}
@@ -488,10 +572,12 @@ function SharedGardenSurface({ token }: { token: string }) {
                         }
                       }}
                       placeholder={t(m.guideInputPlaceholder)}
+                      ref={guideInputRef}
                       type="text"
                       value={questionInput}
                     />
                     <Button
+                      className="h-auto min-h-11 sm:min-h-8"
                       disabled={
                         askMutation.isPending || !questionInput.trim().length
                       }

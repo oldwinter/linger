@@ -39,6 +39,11 @@ export const sharedWikiGardenMessages = defineMessages("sharedWikiGarden", {
   guideOpenCitation: "Open {title}",
   guideModeFallbackBadge: "Snapshot excerpt mode",
   guideModeOutOfScopeBadge: "Outside snapshot",
+  guideOutOfScopeAnswer:
+    "This question is outside the published pages of this Public Garden snapshot, so it cannot be answered from the available content.",
+  guideStartersLabel: "Try asking",
+  guideStarterOverview: "What is this Public Garden about?",
+  guideStarterSummarizePage: "Summarize {title}",
   guideErrorRateLimited:
     "Too many guide questions right now. Wait a moment and try again.",
   guideErrorDisabled:
