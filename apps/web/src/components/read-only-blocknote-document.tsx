@@ -11,17 +11,36 @@ import {
 } from "@blocknote/core";
 import { BlockNoteView } from "@blocknote/mantine";
 import { useCreateBlockNote } from "@blocknote/react";
-import { useMemo } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from "react";
 import { useTheme } from "@/app/theme";
 import { createKnowledgeReadingExtension } from "./knowledge-reading-extension";
 import { documentEditorMessages } from "@/features/rooms/documents/document-editor.messages";
 import { roomDocumentCodeBlockSpec } from "@/features/rooms/documents/room-document-mermaid-code-block";
+import { isWikiCitationHref } from "@/features/wiki/wiki-citation-links";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  extractReadOnlyKnowledgeMetadata,
+  isSafeProvenanceHref,
+  parseProvenanceLineAnchor,
   prepareReadOnlyMarkdown,
+  type ReadOnlyKnowledgeMetadata,
   type ReadOnlyMarkdownPresentation,
+  type ReadOnlyWikiLintWarning,
 } from "./read-only-markdown-presentation";
+
+const WikiLintStrip = lazy(() =>
+  import("./wiki-lint-strip").then((module) => ({
+    default: module.WikiLintStrip,
+  })),
+);
+
+const EMPTY_KNOWLEDGE_METADATA: ReadOnlyKnowledgeMetadata = {
+  sources: {},
+  lintWarnings: [],
+};
+
+const PROVENANCE_HIGHLIGHT_CLASS = "read-only-provenance-target-highlight";
 
 const knowledgeSchema = BlockNoteSchema.create({
   blockSpecs: { ...defaultBlockSpecs, codeBlock: roomDocumentCodeBlockSpec },
@@ -35,6 +54,10 @@ export interface ReadOnlyBlockNoteDocumentProps {
   documentTitle?: string;
   hiddenSectionTitles?: readonly string[];
   resolveLink?: (reference: string) => string | null | undefined;
+  onRequestLintFix?: (
+    warning: ReadOnlyWikiLintWarning,
+    correctionPrompt: string,
+  ) => void | Promise<void>;
 }
 
 export function ReadOnlyBlockNoteDocument({
@@ -45,10 +68,21 @@ export function ReadOnlyBlockNoteDocument({
   documentTitle,
   hiddenSectionTitles,
   resolveLink,
+  onRequestLintFix,
 }: ReadOnlyBlockNoteDocumentProps) {
   const t = useT();
   const { resolved: theme } = useTheme();
   const mediaOmitted = t(documentEditorMessages.embeddedMediaOmitted);
+  const articleRef = useRef<HTMLElement | null>(null);
+
+  const knowledgeMetadata = useMemo(
+    () =>
+      presentation === "knowledge"
+        ? extractReadOnlyKnowledgeMetadata(markdown)
+        : EMPTY_KNOWLEDGE_METADATA,
+    [markdown, presentation],
+  );
+
   const initialContent = useMemo(
     () =>
       parseSafeMarkdown(
@@ -83,6 +117,116 @@ export function ReadOnlyBlockNoteDocument({
     [initialContent, presentation],
   );
 
+  const jumpToLineRange = useCallback(
+    (startLine: number, endLine?: number): boolean => {
+      const root = articleRef.current;
+      if (!root) return false;
+      const blocks = Array.from(
+        root.querySelectorAll<HTMLElement>(".bn-editor .bn-block-outer"),
+      );
+      if (blocks.length === 0) return false;
+
+      const targetBlock = findBlockForMarkdownLine(
+        markdown,
+        blocks,
+        startLine,
+        endLine,
+      );
+      if (!targetBlock) return false;
+
+      for (const block of blocks) {
+        block.classList.remove(PROVENANCE_HIGHLIGHT_CLASS);
+        block.removeAttribute("data-provenance-highlighted");
+      }
+      targetBlock.classList.add(PROVENANCE_HIGHLIGHT_CLASS);
+      targetBlock.setAttribute("data-provenance-highlighted", "true");
+      if (typeof targetBlock.scrollIntoView === "function") {
+        targetBlock.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      return true;
+    },
+    [markdown],
+  );
+
+  useEffect(() => {
+    if (presentation !== "knowledge") return;
+    const root = articleRef.current;
+    if (!root) return;
+
+    const sourceHrefs = new Set<string>();
+    for (const source of Object.values(knowledgeMetadata.sources)) {
+      sourceHrefs.add(source.href);
+      const resolved = resolveLink?.(source.href);
+      if (typeof resolved === "string" && resolved.trim()) {
+        sourceHrefs.add(resolved.trim());
+      }
+    }
+
+    const anchors =
+      root.querySelectorAll<HTMLAnchorElement>(".bn-editor a[href]");
+    for (const anchor of anchors) {
+      const href = anchor.getAttribute("href")?.trim() ?? "";
+      const text = anchor.textContent?.trim() ?? "";
+      if (
+        sourceHrefs.has(href) ||
+        isWikiCitationHref(href) ||
+        href.startsWith("#L") ||
+        (isSafeProvenanceHref(href) &&
+          parseProvenanceLineAnchor(href) !== null) ||
+        /^R\d+$/u.test(text)
+      ) {
+        anchor.setAttribute("data-provenance-chip", "true");
+      }
+    }
+  }, [initialContent, knowledgeMetadata.sources, presentation, resolveLink]);
+
+  useEffect(() => {
+    if (presentation !== "knowledge" || typeof window === "undefined") return;
+    const applyHashLineAnchor = () => {
+      const hash = window.location.hash;
+      if (!hash.startsWith("#L")) return;
+      const range = parseProvenanceLineAnchor(hash);
+      if (!range) return;
+      jumpToLineRange(range.startLine, range.endLine);
+    };
+    applyHashLineAnchor();
+    window.addEventListener("hashchange", applyHashLineAnchor);
+    return () => {
+      window.removeEventListener("hashchange", applyHashLineAnchor);
+    };
+  }, [initialContent, jumpToLineRange, presentation]);
+
+  useEffect(() => {
+    if (presentation !== "knowledge") return;
+    const root = articleRef.current;
+    if (!root) return;
+
+    const handleArticleClick = (event: globalThis.MouseEvent) => {
+      const anchor =
+        event.target instanceof Element
+          ? event.target.closest("a[href]")
+          : null;
+      if (!(anchor instanceof HTMLAnchorElement)) return;
+      const href = anchor.getAttribute("href")?.trim() ?? "";
+      const isSamePageResourceAnchor =
+        Boolean(knowledgeMetadata.pageResource) &&
+        href.split("#")[0]?.trim().toLowerCase() ===
+          knowledgeMetadata.pageResource?.trim().toLowerCase() &&
+        href.includes("#L");
+      if (!href.startsWith("#L") && !isSamePageResourceAnchor) return;
+      const range = parseProvenanceLineAnchor(href);
+      if (!range) return;
+      event.preventDefault();
+      event.stopPropagation();
+      jumpToLineRange(range.startLine, range.endLine);
+    };
+
+    root.addEventListener("click", handleArticleClick);
+    return () => {
+      root.removeEventListener("click", handleArticleClick);
+    };
+  }, [jumpToLineRange, knowledgeMetadata.pageResource, presentation]);
+
   return (
     <article
       aria-label={ariaLabel}
@@ -96,7 +240,22 @@ export function ReadOnlyBlockNoteDocument({
       data-knowledge-presentation={
         presentation === "knowledge" ? "true" : undefined
       }
+      ref={articleRef}
     >
+      {presentation === "knowledge" &&
+      knowledgeMetadata.lintWarnings.length > 0 ? (
+        <Suspense fallback={null}>
+          <WikiLintStrip
+            documentTitle={documentTitle}
+            onJumpToLine={jumpToLineRange}
+            onRequestFix={onRequestLintFix}
+            pageResource={knowledgeMetadata.pageResource}
+            resolveLink={resolveLink}
+            sources={knowledgeMetadata.sources}
+            warnings={knowledgeMetadata.lintWarnings}
+          />
+        </Suspense>
+      ) : null}
       <BlockNoteView
         className="read-only-blocknote-document__view"
         comments={false}
@@ -133,10 +292,12 @@ function parseSafeMarkdown(
           presentation,
           documentTitle,
           hiddenSectionTitles,
+          presentation === "knowledge" ? { provenanceChips: true } : undefined,
         ),
       ),
       mediaOmitted,
       assetBaseUrl,
+      presentation,
       resolveLink,
     );
     return blocks.length ? blocks : [{ type: "paragraph", content: "" }];
@@ -149,7 +310,8 @@ function sanitizeEmbeddedContent(
   blocks: Block[],
   /** Shown in place of media the reader cannot load. */
   mediaOmitted: string,
-  assetBaseUrl?: string,
+  assetBaseUrl: string | undefined,
+  presentation: ReadOnlyMarkdownPresentation,
   resolveLink?: ReadOnlyBlockNoteDocumentProps["resolveLink"],
 ): PartialBlock[] {
   return blocks.map((block) => {
@@ -190,16 +352,35 @@ function sanitizeEmbeddedContent(
         block.children,
         mediaOmitted,
         assetBaseUrl,
+        presentation,
         resolveLink,
       ),
-      content: sanitizeInlineLinks(block.content, assetBaseUrl, resolveLink),
+      content: sanitizeInlineLinks(
+        block.content,
+        assetBaseUrl,
+        presentation,
+        resolveLink,
+      ),
     } as PartialBlock;
   });
+}
+
+function isForbiddenLinkProtocol(reference: string): boolean {
+  const trimmed = reference.trim();
+  // eslint-disable-next-line no-control-regex -- reject control-char protocol obfuscation
+  const stripped = trimmed.replace(/[\u0000-\u0020]+/gu, "").toLowerCase();
+  return (
+    stripped.startsWith("javascript:") ||
+    stripped.startsWith("data:") ||
+    stripped.startsWith("vbscript:") ||
+    stripped.startsWith("file:")
+  );
 }
 
 function sanitizeInlineLinks(
   content: Block["content"],
   assetBaseUrl: string | undefined,
+  presentation: ReadOnlyMarkdownPresentation,
   resolveLink?: ReadOnlyBlockNoteDocumentProps["resolveLink"],
 ): Block["content"] {
   if (!Array.isArray(content)) {
@@ -210,12 +391,13 @@ function sanitizeInlineLinks(
         ...row,
         cells: row.cells.map((cell) =>
           Array.isArray(cell)
-            ? sanitizeInlineLinks(cell, assetBaseUrl, resolveLink)
+            ? sanitizeInlineLinks(cell, assetBaseUrl, presentation, resolveLink)
             : {
                 ...cell,
                 content: sanitizeInlineLinks(
                   cell.content,
                   assetBaseUrl,
+                  presentation,
                   resolveLink,
                 ),
               },
@@ -225,13 +407,102 @@ function sanitizeInlineLinks(
   }
   return content.flatMap((item) => {
     if (item.type !== "link") return item;
-    const resolved = resolveLink?.(item.href);
+    const rawHref = item.href.trim();
+    if (isForbiddenLinkProtocol(rawHref)) {
+      return item.content;
+    }
+
+    // Same-page line anchors (`#L18`, `#L18-27`) and in-app Room citation links
+    // stay clickable even when a page-only `resolveLink` callback returns null.
+    const isSamePageLineAnchor =
+      rawHref.startsWith("#L") && parseProvenanceLineAnchor(rawHref) !== null;
+    const isCitationLink = isWikiCitationHref(rawHref);
+
+    const resolved = resolveLink?.(rawHref);
+    if (typeof resolved === "string") {
+      if (isForbiddenLinkProtocol(resolved)) return item.content;
+      return { ...item, href: resolved };
+    }
+    if (isSamePageLineAnchor || isCitationLink) {
+      return { ...item, href: rawHref };
+    }
     if (resolved === null) return item.content;
-    if (resolved !== undefined) return { ...item, href: resolved };
-    if (!isRelativeReference(item.href)) return item;
-    const href = resolvePreviewAssetUrl(item.href, assetBaseUrl);
-    return href ? { ...item, href } : item.content;
+    if (!isRelativeReference(rawHref)) return item;
+    const href = resolvePreviewAssetUrl(rawHref, assetBaseUrl);
+    if (href) return { ...item, href };
+    if (
+      presentation === "knowledge" &&
+      !assetBaseUrl &&
+      isSafeProvenanceHref(rawHref)
+    ) {
+      return { ...item, href: rawHref };
+    }
+    return item.content;
   });
+}
+
+function normalizeTextForLineMatch(text: string): string {
+  return text
+    .replace(/^\s{0,3}(?:#{1,6}\s+|[-+*]\s+|\d+[.)]\s+|>\s+)/u, "")
+    .replace(/\[([^\]]+)\]\([^)]*\)/gu, "$1")
+    .replace(/\^\[[^\]]+\]/gu, "")
+    .replace(/[*_`~]/gu, "")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function stripFrontmatterLines(lines: readonly string[]): readonly string[] {
+  const first = lines.findIndex((line) => line.trim() !== "");
+  if (first < 0 || lines[first]?.trim() !== "---") return lines;
+  for (let index = first + 1; index < lines.length; index += 1) {
+    if (/^(?:---|\.\.\.)\s*$/u.test(lines[index]?.trim() ?? "")) {
+      return lines.slice(index + 1);
+    }
+  }
+  return lines;
+}
+
+function findBlockForMarkdownLine(
+  markdown: string,
+  blocks: readonly HTMLElement[],
+  startLine: number,
+  endLine?: number,
+): HTMLElement | null {
+  const allLines = markdown.replace(/^\uFEFF/u, "").split(/\r?\n/u);
+  const bodyLines = stripFrontmatterLines(allLines);
+  const upperLine = Math.max(startLine, endLine ?? startLine);
+
+  const candidateSnippets: string[] = [];
+  for (const sourceLines of [bodyLines, allLines]) {
+    for (
+      let lineNumber = startLine;
+      lineNumber <= Math.min(upperLine, sourceLines.length);
+      lineNumber += 1
+    ) {
+      const normalized = normalizeTextForLineMatch(
+        sourceLines[lineNumber - 1] ?? "",
+      );
+      if (normalized.length >= 4) {
+        candidateSnippets.push(normalized);
+      }
+    }
+  }
+
+  for (const snippet of candidateSnippets) {
+    const matched = blocks.find((block) =>
+      normalizeTextForLineMatch(block.textContent ?? "").includes(snippet),
+    );
+    if (matched) return matched;
+  }
+
+  const totalLines = Math.max(1, bodyLines.length);
+  const ratio = Math.min(1, Math.max(0, (startLine - 1) / totalLines));
+  const fallbackIndex = Math.min(
+    blocks.length - 1,
+    Math.floor(ratio * blocks.length),
+  );
+  return blocks[fallbackIndex] ?? null;
 }
 
 function isRelativeReference(reference: string) {

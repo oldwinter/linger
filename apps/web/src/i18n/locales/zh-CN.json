@@ -8774,6 +8774,29 @@
     "writingStyle": "写作风格",
     "writingWiki": "Another Me 正在撰写你的 Wiki"
   },
+  "wikiLint": {
+    "allDismissed": "已全部忽略",
+    "checkedBy": "核对模型：{model}",
+    "collapse": "收起",
+    "dismiss": "忽略",
+    "expand": "展开",
+    "fixPromptCopied": "已复制修正提示",
+    "fixPromptCopyUnavailable": "当前浏览器无法复制",
+    "fixRequested": "已发起修正",
+    "itemCount": {
+      "other": "{count} 项待核对"
+    },
+    "jumpToSource": "跳到原句",
+    "regionLabel": "夜间 Wiki 体检结果",
+    "requestFix": "发起修正",
+    "restoreDismissed": "恢复已忽略",
+    "restoreDismissedCount": {
+      "other": "恢复 {count} 项已忽略"
+    },
+    "severityHigh": "高优先级",
+    "severityMedium": "中优先级",
+    "title": "夜间 Wiki 体检"
+  },
   "wikiLiving": {
     "askAboutPage": "基于此页追问",
     "askAboutPageShort": "追问",

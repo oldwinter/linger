@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  extractReadOnlyKnowledgeMetadata,
   isKnowledgeChangeLogHeading,
+  isSafeProvenanceHref,
+  MAX_READ_ONLY_LINT_WARNINGS,
+  parseProvenanceLineAnchor,
   prepareReadOnlyMarkdown,
+  resolveProvenanceTargetHref,
   stripKnowledgeCitations,
 } from "./read-only-markdown-presentation";
 
@@ -488,5 +493,234 @@ describe("Meeting note Main Topics", () => {
       ].join("\n"),
     );
     expect(prepareReadOnlyMarkdown(markdown)).toBe(markdown);
+  });
+});
+
+describe("extractReadOnlyKnowledgeMetadata and provenance chips", () => {
+  it("extracts sources, pageResource, and defensively capped <= 2 lintWarnings from YAML frontmatter", () => {
+    const markdown = [
+      "---",
+      'type: "Project"',
+      'title: "Alpha"',
+      'resource: "projects/alpha.md"',
+      "sources:",
+      "  - id: R1",
+      '    href: "architecture-lessons.md:L18-27"',
+      '    label: "Architecture Lessons"',
+      "  - id: R2",
+      '    href: "/t/tenant_1/rooms/room_1/chat?message=msg_42"',
+      '    label: "Launch Chat"',
+      "  - id: R3",
+      '    href: "javascript:alert(1)"',
+      '    label: "Blocked XSS"',
+      "lint_warnings:",
+      "  - id: lint_medium_1",
+      '    claim: "Medium mismatch"',
+      '    concern: "Minor wording conflict"',
+      '    source_ref: "projects/alpha.md:L10"',
+      "    severity: medium",
+      '    checked_by: "llama-3.3-8b (heterogeneous)"',
+      "  - id: lint_high_1",
+      '    claim: "Ships May 1 vs July 9"',
+      '    concern: "Two conflicting launch dates"',
+      '    source_ref: "projects/alpha.md:L18-27"',
+      "    source_line: 18",
+      "    severity: high",
+      '    checked_by: "llama-3.3-8b (heterogeneous)"',
+      "  - id: lint_high_2",
+      '    claim: "Budget discrepancy"',
+      '    concern: "Summary and table disagree"',
+      '    source_ref: "R1"',
+      "    severity: high",
+      '    checked_by: "llama-3.3-8b (heterogeneous)"',
+      "  - id: lint_xss",
+      '    claim: "Malicious ref"',
+      '    concern: "Should be dropped"',
+      '    source_ref: "javascript:alert(1)"',
+      "    severity: high",
+      '    checked_by: "llama-3.3-8b"',
+      "---",
+      "",
+      "# Alpha",
+      "",
+      "Decision recorded [R1, R2]. See ^[architecture-lessons.md:L18-27].",
+    ].join("\n");
+
+    const meta = extractReadOnlyKnowledgeMetadata(markdown);
+    expect(meta.pageResource).toBe("projects/alpha.md");
+    expect(meta.sources).toEqual({
+      R1: {
+        id: "R1",
+        label: "Architecture Lessons",
+        href: "architecture-lessons.md#L18-27",
+        line: 18,
+        endLine: 27,
+      },
+      R2: {
+        id: "R2",
+        label: "Launch Chat",
+        href: "/t/tenant_1/rooms/room_1/chat?message=msg_42",
+      },
+    });
+    expect(meta.sources.R3).toBeUndefined();
+    expect(meta.lintWarnings).toHaveLength(MAX_READ_ONLY_LINT_WARNINGS);
+    expect(meta.lintWarnings.map((item) => item.id)).toEqual([
+      "lint_high_1",
+      "lint_high_2",
+    ]);
+    expect(meta.lintWarnings[0]).toMatchObject({
+      sourceRef: "projects/alpha.md:L18-27",
+      sourceLine: 18,
+      sourceEndLine: 27,
+      severity: "high",
+      checkedBy: "llama-3.3-8b (heterogeneous)",
+    });
+  });
+
+  it("extracts nested YAML source maps, JSON frontmatter, and ## Sources section entries", () => {
+    const nestedYaml = [
+      "---",
+      "sources:",
+      "  R1:",
+      "    href: architecture-lessons.md:L5",
+      "    label: Architecture",
+      "---",
+      "",
+      "Body text [R1] and [R2].",
+      "",
+      "## Sources",
+      "",
+      "- [R2] [Design Doc](projects/design.md#L12-16)",
+      "- [R3] [Unsafe](data:text/html;base64,PHNjcmlwdD4=)",
+    ].join("\n");
+
+    const nestedMeta = extractReadOnlyKnowledgeMetadata(nestedYaml);
+    expect(nestedMeta.sources.R1).toEqual({
+      id: "R1",
+      label: "Architecture",
+      href: "architecture-lessons.md#L5",
+      line: 5,
+    });
+    expect(nestedMeta.sources.R2).toEqual({
+      id: "R2",
+      label: "Design Doc",
+      href: "projects/design.md#L12-16",
+      line: 12,
+      endLine: 16,
+    });
+    expect(nestedMeta.sources.R3).toBeUndefined();
+
+    const jsonFm = [
+      "---",
+      JSON.stringify(
+        {
+          type: "Project",
+          resource: "projects/alpha.md",
+          lint_warnings: [
+            {
+              id: "lint_json_1",
+              claim: "Claim in JSON frontmatter",
+              concern: "Conflicting date",
+              source_ref: "projects/alpha.md:L4",
+              severity: "high",
+              checked_by: "gemma-3 (heterogeneous)",
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "---",
+      "",
+      "Body.",
+    ].join("\n");
+
+    const jsonMeta = extractReadOnlyKnowledgeMetadata(jsonFm);
+    expect(jsonMeta.pageResource).toBe("projects/alpha.md");
+    expect(jsonMeta.lintWarnings).toHaveLength(1);
+    expect(jsonMeta.lintWarnings[0]?.id).toBe("lint_json_1");
+  });
+
+  it("fails safely without crashing on malformed frontmatter", () => {
+    const broken = "---\n{ not valid json\n---\n# Broken\n";
+    expect(extractReadOnlyKnowledgeMetadata(broken)).toEqual({
+      sources: {},
+      lintWarnings: [],
+    });
+  });
+
+  it("converts resolvable [R1] and ^[page:L18-27] provenance anchors when provenanceChips is enabled and strips unsafe schemes", () => {
+    const markdown = [
+      "---",
+      "sources:",
+      "  R1: architecture-lessons.md:L18-27",
+      "  R2: /t/t1/rooms/r1/chat?message=m9",
+      "---",
+      "",
+      "Local routing [R1, R2] is preferred ^[projects/beta.md:L4-9] and same-page ^[#L12].",
+      "Malicious ^[javascript:alert(1)] ^[data:text/html,hi] ^[../../etc/passwd] and unmapped [R9] stay safe.",
+      "",
+      "```md",
+      "Keep [R1] and ^[projects/beta.md:L4-9] literal in code",
+      "```",
+    ].join("\n");
+
+    const withChips = prepareReadOnlyMarkdown(
+      markdown,
+      "knowledge",
+      undefined,
+      [],
+      { provenanceChips: true },
+    );
+
+    expect(withChips).toContain(
+      "Local routing [R1](architecture-lessons.md#L18-27) [R2](/t/t1/rooms/r1/chat?message=m9) is preferred [projects/beta.md:L4-9](projects/beta.md#L4-9) and same-page [L12](#L12).",
+    );
+    expect(withChips).not.toContain("javascript:");
+    expect(withChips).not.toContain("data:");
+    expect(withChips).not.toContain("../../etc/passwd");
+    expect(withChips).not.toContain("[R9]");
+    expect(withChips).toContain(
+      "Keep [R1] and ^[projects/beta.md:L4-9] literal in code",
+    );
+
+    // Default knowledge mode without provenanceChips keeps legacy stripping behavior.
+    const legacy = prepareReadOnlyMarkdown(markdown, "knowledge");
+    expect(legacy).not.toContain("[R1](");
+  });
+
+  it("validates provenance hrefs and line anchors strictly", () => {
+    expect(parseProvenanceLineAnchor("#L18-27")).toEqual({
+      startLine: 18,
+      endLine: 27,
+    });
+    expect(parseProvenanceLineAnchor("projects/alpha.md:L5")).toEqual({
+      startLine: 5,
+    });
+    expect(parseProvenanceLineAnchor("#L27-18")).toBeNull();
+    expect(parseProvenanceLineAnchor("#L0")).toBeNull();
+
+    expect(isSafeProvenanceHref("architecture-lessons.md#L18-27")).toBe(true);
+    expect(isSafeProvenanceHref("#L18")).toBe(true);
+    expect(isSafeProvenanceHref("/t/t1/rooms/r1/chat?message=m1")).toBe(true);
+    expect(isSafeProvenanceHref("javascript:alert(1)")).toBe(false);
+    expect(isSafeProvenanceHref("data:text/html,<svg>")).toBe(false);
+    expect(isSafeProvenanceHref("file:///etc/passwd")).toBe(false);
+    expect(isSafeProvenanceHref("../../etc/passwd")).toBe(false);
+    expect(isSafeProvenanceHref("https://evil.example.test")).toBe(false);
+
+    expect(
+      resolveProvenanceTargetHref(
+        "R1:L30-35",
+        {
+          R1: {
+            id: "R1",
+            label: "Lessons",
+            href: "architecture-lessons.md",
+          },
+        },
+        undefined,
+      ),
+    ).toBe("architecture-lessons.md#L30-35");
   });
 });
