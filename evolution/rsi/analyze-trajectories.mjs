@@ -72,14 +72,26 @@ const HARNESS_INV_SIGNATURES = new Set([
   "read_file:relative_path_rejected",
   "write_file:relative_path_rejected",
   "edit_file:relative_path_rejected",
+  "edit_file:target_mismatch",
   "teamhub_cli:message_file_flag_misuse",
   "teamhub_cli:task_create_schema_error",
   "teamhub_cli:docs_get_output_write_failed",
   "gh_cli:unknown_json_field",
+  "cli:arg_count_or_flag_error",
+  "git:command_failed",
   "shell:unquoted_path_or_syntax_error",
   "manage_task:kill_non_running_task",
   "tool_call:unknown_tool_name",
 ]);
+
+export function isOpaqueDiagnosticlessCluster(cluster) {
+  const sig = String(cluster?.signature ?? "");
+  if (!/:(failed|empty_failure)$/u.test(sig)) {
+    return false;
+  }
+  const samples = Array.isArray(cluster?.samples) ? cluster.samples : [];
+  return !samples.some((sample) => String(sample?.excerpt ?? "").trim());
+}
 
 const RUNTIME_INFRA_SIGNATURES = new Set([
   "computer_ui:browser_extension_disconnected",
@@ -213,12 +225,17 @@ function buildIntakeFindings({
   const findings = [];
   const relativeEvidencePath = "diagnostics.json";
 
-  for (const cluster of toolClusters.slice(0, 5)) {
-    if (cluster.occurrences < 10) continue;
+  const actionableClusters = toolClusters.filter(
+    (cluster) =>
+      cluster.occurrences >= 10 && !isOpaqueDiagnosticlessCluster(cluster),
+  );
+  for (const cluster of actionableClusters.slice(0, 5)) {
     const isHarnessFixable = cluster.lever !== "runtime_infra";
     const severity = cluster.occurrences >= 100 ? "p1" : "p2";
-    const sampleExcerpt = cluster.samples[0]
-      ? redactString(String(cluster.samples[0].excerpt ?? ""))
+    const bestSample =
+      cluster.samples.find((s) => String(s?.excerpt ?? "").trim()) ?? null;
+    const sampleExcerpt = bestSample
+      ? redactString(String(bestSample.excerpt ?? "")).trim()
       : "";
     const base = {
       schema_version: 1,
@@ -230,8 +247,8 @@ function buildIntakeFindings({
       summary: [
         `Observed ${cluster.occurrences} failed tool calls across ${cluster.affected_runs} LingerX runs in ${cluster.affected_domains.length} domain(s).`,
         `Recommended RSI lever: ${cluster.lever} -> ${cluster.recommended_component}.`,
-        cluster.samples[0]
-          ? `Sample error (run ${cluster.samples[0].run_id}): ${sampleExcerpt}`
+        bestSample && sampleExcerpt
+          ? `Sample error (run ${bestSample.run_id}): ${sampleExcerpt}`
           : "",
       ]
         .filter(Boolean)
@@ -512,14 +529,20 @@ export async function analyzeTrajectories(options = {}) {
         cluster.affected_runs_set.add(run.run_id);
       }
       cluster.affected_domains_set.add(domain);
+      const sample = {
+        run_id: run.run_id,
+        domain,
+        event_ordinal: sigObj.event_ordinal ?? null,
+        tool_title: sigObj.tool_title ?? null,
+        excerpt: redactString(String(sigObj.excerpt ?? "")).trim(),
+      };
       if (cluster.samples.length < 3) {
-        cluster.samples.push({
-          run_id: run.run_id,
-          domain,
-          event_ordinal: sigObj.event_ordinal ?? null,
-          tool_title: sigObj.tool_title ?? null,
-          excerpt: redactString(String(sigObj.excerpt ?? "")),
-        });
+        cluster.samples.push(sample);
+      } else if (sample.excerpt) {
+        const emptyIdx = cluster.samples.findIndex((s) => !s.excerpt);
+        if (emptyIdx !== -1) {
+          cluster.samples[emptyIdx] = sample;
+        }
       }
     }
 
