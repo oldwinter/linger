@@ -7,6 +7,7 @@ import { ConfigStore } from "../config.js";
 import { EventBus, type ModuleContext } from "../modules.js";
 import {
   TailscaleMeshGateway,
+  incomingScheme,
   isAllowedMeshPeerIp,
   rewriteEnrollmentGatewayUrl,
   rewriteInstallScriptOrigin,
@@ -908,5 +909,306 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
 
     const config = new ConfigStore(configFile);
     expect(config.get().tailscaleMesh?.allowLan).toBe(false);
+  });
+
+  it("rejects non-object JSON arrays in parseTailscaleStatusJson so candidate fallback continues (#733)", async () => {
+    expect(parseTailscaleStatusJson("[]", [])).toBeUndefined();
+    let calls = 0;
+    const status = await probeTailscaleStatus({
+      discover: () => ({
+        lan: [],
+        tailscale: ["100.80.1.9"],
+        allIps: ["127.0.0.1", "100.80.1.9"],
+      }),
+      runCli: async () => {
+        calls += 1;
+        if (calls === 1) return "[]";
+        return JSON.stringify({
+          BackendState: "Running",
+          Self: {
+            HostName: "fallback-mac",
+            DNSName: "fallback-mac.tail1234.ts.net.",
+            TailscaleIPs: ["100.80.1.9"],
+          },
+        });
+      },
+    });
+    expect(calls).toBe(2);
+    expect(status.dnsName).toBe("fallback-mac.tail1234.ts.net");
+  });
+
+  it("ignores X-Forwarded-Proto: https from non-loopback peers and handles default port 80 install script rewriting (#733)", () => {
+    const fakeReq = {
+      headers: { "x-forwarded-proto": "https" },
+    } as unknown as http.IncomingMessage;
+    expect(incomingScheme(fakeReq, "127.0.0.1")).toBe("https");
+    expect(incomingScheme(fakeReq, "::1")).toBe("https");
+    expect(incomingScheme(fakeReq, "100.64.10.1")).toBe("http");
+    expect(incomingScheme(fakeReq, "192.168.1.50")).toBe("http");
+
+    expect(
+      rewriteInstallScriptOrigin(
+        "URL1=http://localhost:8080/a URL2=http://127.0.0.1:9000/b URL3=http://127.0.0.1/install URL4=http://localhost",
+        "http://127.0.0.1",
+        "http://100.64.0.1:48220",
+      ),
+    ).toBe(
+      "URL1=http://localhost:8080/a URL2=http://127.0.0.1:9000/b URL3=http://100.64.0.1:48220/install URL4=http://100.64.0.1:48220",
+    );
+  });
+
+  it("blocks shell-injection customHost in Host allowlist and terminates downstream on upstream mid-stream abort (#733)", async () => {
+    const upstream = http.createServer((req, res) => {
+      if (req.url === "/install/linger-computer.sh") {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("WEB_URL='http://127.0.0.1:3000'\n");
+        return;
+      }
+      if (req.url === "/aborted-stream") {
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "content-length": "50000",
+        });
+        res.write("hello");
+        setTimeout(() => {
+          res.socket?.destroy();
+        }, 20);
+        return;
+      }
+      res.writeHead(200);
+      res.end("ok");
+    });
+    await new Promise<void>((resolve) =>
+      upstream.listen(0, "127.0.0.1", resolve),
+    );
+    const upstreamPort = (upstream.address() as AddressInfo).port;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          upstream.closeAllConnections?.();
+          upstream.close(() => resolve());
+        }),
+    );
+
+    const gateway = new TailscaleMeshGateway({
+      bindHost: "127.0.0.1",
+      port: 0,
+      hostName: () => "Hub",
+      customHost: "hub';id;echo'",
+      getUpstreamOrigin: () => `http://127.0.0.1:${upstreamPort}`,
+      getAddresses: () => ({
+        lan: [],
+        tailscale: ["100.64.10.1"],
+        allIps: ["127.0.0.1", "100.64.10.1"],
+      }),
+      invites: new MeshInviteManager(),
+      mintSession: async () => undefined,
+    });
+    const port = await gateway.start();
+    cleanups.push(() => gateway.stop());
+
+    // Malicious customHost must never be accepted in Host allowlist.
+    const injectionStatus = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          agent: false,
+          hostname: "127.0.0.1",
+          port,
+          path: "/install/linger-computer.sh",
+          headers: { host: `hub';id;echo':${port}` },
+        },
+        (res) => {
+          res.resume();
+          res.once("end", () => resolve(res.statusCode ?? 0));
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(injectionStatus).toBe(403);
+
+    // Mid-stream upstream socket destruction aborts downstream promptly without hanging.
+    const abortedResult = await Promise.race([
+      new Promise<string>((resolve) => {
+        const req = http.request(
+          {
+            agent: false,
+            hostname: "127.0.0.1",
+            port,
+            path: "/aborted-stream",
+            headers: { host: `100.64.10.1:${port}` },
+          },
+          (res) => {
+            res.on("aborted", () => resolve("aborted"));
+            res.on("error", () => resolve("error"));
+            res.on("close", () => resolve("close"));
+            res.resume();
+          },
+        );
+        req.on("error", () => resolve("req_error"));
+        req.end();
+      }),
+      new Promise<string>((resolve) =>
+        setTimeout(() => resolve("timeout"), 1_500),
+      ),
+    ]);
+    expect(abortedResult).not.toBe("timeout");
+  });
+
+  it("validates customHost strictly, updates/revokes on live gateway, blocks HTTPS self-join, and serializes concurrent hub.join (#733)", async () => {
+    const tmpDir = `${process.cwd()}/.linger-test-mesh-733-${Date.now()}`;
+    const config = new ConfigStore(`${tmpDir}/config.json`, {
+      serverUrl: "http://127.0.0.1:3000",
+      localServer: true,
+      displayName: "Hub Mac",
+    });
+    const bus = new EventBus();
+    const joinOrder: string[] = [];
+    const setServerMock = vi.fn((url: string) => {
+      joinOrder.push(url);
+      config.update({ serverUrl: url, localServer: false });
+      bus.emit("server.changed", url);
+      return true;
+    });
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: (name: string) =>
+        name === "WindowManager" ? { setServer: setServerMock } : undefined,
+    } as unknown as ModuleContext;
+
+    const confirmJoin = vi.fn(async () => true);
+    const fetcher = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes("100.64.2.1")) {
+        // Intentionally ignore AbortSignal and resolve slowly to test generation ordering.
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const mesh = new TailscaleMeshModule({
+      bindHost: "127.0.0.1",
+      resolveLocalEndpoints: async () => ({
+        webOrigin: "http://127.0.0.1:3000",
+        teamhubUrl: "http://127.0.0.1:8080",
+        root: tmpDir,
+      }),
+      discoverAddresses: () => ({
+        lan: ["192.168.1.10"],
+        tailscale: ["100.64.0.10"],
+        allIps: ["127.0.0.1", "192.168.1.10", "100.64.0.10"],
+      }),
+      probeTailscale: async () => ({
+        cliAvailable: true,
+        running: true,
+        selfIp: "100.64.0.10",
+        dnsName: "mac.tail123.ts.net",
+        addresses: ["100.64.0.10"],
+        peers: [],
+      }),
+      confirmJoin,
+      fetcher: fetcher as unknown as typeof fetch,
+    });
+    cleanups.push(async () => {
+      await mesh.stop();
+      const { rm } = await import("node:fs/promises");
+      await rm(tmpDir, { recursive: true, force: true });
+    });
+
+    await mesh.start(ctx);
+
+    const enabled = await mesh.runCommand({
+      op: "config.update",
+      patch: { enabled: true, port: 48233 },
+    });
+    expect(enabled.hubRunning).toBe(true);
+
+    // Adding a valid Tailscale customHost makes the running gateway accept it immediately.
+    await mesh.runCommand({
+      op: "config.update",
+      patch: { customHost: "hub-alias.tail123.ts.net" },
+    });
+    const probeHost = async (host: string): Promise<number> =>
+      new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            agent: false,
+            hostname: "127.0.0.1",
+            port: 48233,
+            path: "/__mesh/health",
+            headers: { connection: "close", host: `${host}:48233` },
+          },
+          (res) => {
+            res.resume();
+            res.once("end", () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+    expect(await probeHost("hub-alias.tail123.ts.net")).toBe(200);
+
+    // Invalid/non-mesh/scheme-prefixed customHost throws and preserves existing customHost.
+    await expect(
+      mesh.runCommand({
+        op: "config.update",
+        patch: { customHost: "hub';id;echo'" },
+      }),
+    ).rejects.toThrow("Custom host");
+    await expect(
+      mesh.runCommand({
+        op: "config.update",
+        patch: { customHost: "hub.example.com" },
+      }),
+    ).rejects.toThrow("Custom host");
+    await expect(
+      mesh.runCommand({
+        op: "config.update",
+        patch: { customHost: "https://mac.tail123.ts.net" },
+      }),
+    ).rejects.toThrow("Custom host");
+    expect(mesh.state().config.customHost).toBe("hub-alias.tail123.ts.net");
+
+    // Revoking customHost immediately denies the revoked Host header on the running gateway.
+    await mesh.runCommand({
+      op: "config.update",
+      patch: { customHost: null },
+    });
+    expect(mesh.state().config.customHost).toBeUndefined();
+    expect(await probeHost("hub-alias.tail123.ts.net")).toBe(403);
+
+    // Self-join via https:// to own Tailscale DNS/IP is rejected before confirmJoin.
+    await expect(
+      mesh.runCommand({
+        op: "hub.join",
+        target: "https://mac.tail123.ts.net",
+      }),
+    ).rejects.toThrow("own LingerX Hub");
+    await expect(
+      mesh.runCommand({
+        op: "hub.join",
+        target: "https://100.64.0.10",
+      }),
+    ).rejects.toThrow("own LingerX Hub");
+    expect(confirmJoin).not.toHaveBeenCalled();
+
+    // Concurrent slow hub.join(A) + fast hub.join(B) always ends on B (latest call wins).
+    await Promise.all([
+      mesh.runCommand({
+        op: "hub.join",
+        target: "http://100.64.2.1:48220",
+      }),
+      mesh.runCommand({
+        op: "hub.join",
+        target: "http://100.64.2.2:48220",
+      }),
+    ]);
+    expect(config.get().serverUrl).toBe("http://100.64.2.2:48220");
+    expect(joinOrder).toEqual(["http://100.64.2.2:48220"]);
   });
 });

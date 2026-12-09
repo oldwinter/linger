@@ -14,6 +14,7 @@ import {
   sanitizeExternalHttpUrl,
   isSafeSubframeUrl,
   isSandboxedFragmentFrame,
+  isLocalNetworkHost,
   serverSwitch,
   windowLoadDecision,
   isVoiceIslandFrameName,
@@ -740,5 +741,23 @@ describe("voiceWindowRequest", () => {
       false,
     );
     expect(voiceWindowRequest(open, undefined, page)).toBe(false);
+  });
+});
+
+describe("isLocalNetworkHost and parseServerUrl IPv6 ULA guards (#733)", () => {
+  it("rejects short non-ULA IPv6 addresses such as fc::1 and fd::1 over plain http", () => {
+    expect(isLocalNetworkHost("fc::1")).toBe(false);
+    expect(isLocalNetworkHost("fd::1")).toBe(false);
+    expect(isLocalNetworkHost("fe8::1")).toBe(false);
+    expect(isLocalNetworkHost("fc00::1")).toBe(true);
+    expect(isLocalNetworkHost("fd12:3456::1")).toBe(true);
+    expect(isLocalNetworkHost("fe80::1")).toBe(true);
+
+    expect(parseServerUrl("http://[fc::1]:8080")).toBeUndefined();
+    expect(parseServerUrl("http://[fd::1]:8080")).toBeUndefined();
+    expect(parseServerUrl("http://[fe8::1]:8080")).toBeUndefined();
+    expect(parseServerUrl("http://[fd7a:115c:a1e0::1]:48220")).toBe(
+      "http://[fd7a:115c:a1e0::1]:48220",
+    );
   });
 });
