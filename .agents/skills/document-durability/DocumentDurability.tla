@@ -16,6 +16,7 @@ VARIABLES
   openLoadedSeq,
   openLoadedEdits,
   openWatchStale,
+  pendingOpen,
   hasOpenClient,
   resOpen,
   resSeq,
@@ -40,7 +41,8 @@ VARIABLES
 
 vars == <<
   dbSeq, dbEdits, opRecorded, opSavedSeq,
-  openingState, openLoadedSeq, openLoadedEdits, openWatchStale, hasOpenClient,
+  openingState, openLoadedSeq, openLoadedEdits, openWatchStale,
+  pendingOpen, hasOpenClient,
   resOpen, resSeq, resEdits, pending, clientEditUsed,
   drainPhase, batchBaseSeq, batchEdits, batchPending,
   orderingLocked, changePhase, changeAttempts, changeBaseSeq, changeBaseEdits,
@@ -57,6 +59,7 @@ Init ==
   /\ openLoadedSeq = 0
   /\ openLoadedEdits = {}
   /\ openWatchStale = FALSE
+  /\ pendingOpen = FALSE
   /\ hasOpenClient = FALSE
   /\ resOpen = FALSE
   /\ resSeq = 0
@@ -79,7 +82,7 @@ Init ==
   /\ ackedSeq = 0
   /\ ackedEdits = {}
 
-(* DocumentSessionManager.open: durability.watchOpenBody + await bodies.load(documentId) *)
+(* DocumentSessionManager.open: disconnects.mark + durability.watchOpenBody + await bodies.load(documentId) *)
 SessionOpenLoad ==
   /\ openingState = "none"
   /\ openingState' = "loaded"
@@ -88,18 +91,19 @@ SessionOpenLoad ==
   /\ openWatchStale' = FALSE
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       hasOpenClient, resOpen, resSeq, resEdits, pending, clientEditUsed,
+       pendingOpen, hasOpenClient, resOpen, resSeq, resEdits, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        orderingLocked, changePhase, changeAttempts, changeBaseSeq, changeBaseEdits,
        reconcileSeq, reconcileEdits,
        appliedSeq, appliedEdits, ackedSeq, ackedEdits
      >>
 
-(* DocumentSessionManager.open: warm registration when durability.hasDocument is already true *)
+(* DocumentSessionManager.open: warm registration when durability.hasDocument is already true, followed by connected *)
 SessionOpenRegisterWarm ==
   /\ openingState = "loaded"
   /\ resOpen
   /\ openingState' = "none"
+  /\ pendingOpen' = FALSE
   /\ hasOpenClient' = TRUE
   /\ openLoadedSeq' = 0
   /\ openLoadedEdits' = {}
@@ -130,29 +134,27 @@ SessionOpenRegisterWarm ==
        appliedSeq, appliedEdits
      >>
 
-(* DocumentSessionManager.open: cold registration acquires ordering lease; if watch stayed clean, registers immediately *)
+(* DocumentSessionManager.open in onAuthenticate: cold registration acquires ordering lease; if watch stayed clean, registers durability and enters pendingOpen before onLoadDocument/connected *)
 SessionOpenColdRegister ==
   /\ openingState = "loaded"
   /\ ~resOpen
   /\ ~orderingLocked
   /\ ~openWatchStale
   /\ openingState' = "none"
-  /\ hasOpenClient' = TRUE
+  /\ pendingOpen' = TRUE
   /\ resOpen' = TRUE
   /\ resSeq' = openLoadedSeq
   /\ resEdits' = openLoadedEdits
-  /\ ackedSeq' = openLoadedSeq
-  /\ ackedEdits' = openLoadedEdits
   /\ openLoadedSeq' = 0
   /\ openLoadedEdits' = {}
   /\ openWatchStale' = FALSE
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       pending, clientEditUsed,
+       hasOpenClient, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        orderingLocked, changePhase, changeAttempts, changeBaseSeq, changeBaseEdits,
        reconcileSeq, reconcileEdits,
-       appliedSeq, appliedEdits
+       appliedSeq, appliedEdits, ackedSeq, ackedEdits
      >>
 
 (* DocumentSessionManager.open: cold registration saw a concurrent write/unload, holds ordering lease and starts reload *)
@@ -165,7 +167,7 @@ SessionOpenColdReloadStart ==
   /\ openingState' = "reloading"
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       openLoadedSeq, openLoadedEdits, openWatchStale, hasOpenClient,
+       openLoadedSeq, openLoadedEdits, openWatchStale, pendingOpen, hasOpenClient,
        resOpen, resSeq, resEdits, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        changePhase, changeAttempts, changeBaseSeq, changeBaseEdits,
@@ -181,7 +183,7 @@ SessionOpenColdReloadLoad ==
   /\ openLoadedEdits' = dbEdits
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       openWatchStale, hasOpenClient,
+       openWatchStale, pendingOpen, hasOpenClient,
        resOpen, resSeq, resEdits, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        orderingLocked, changePhase, changeAttempts, changeBaseSeq, changeBaseEdits,
@@ -189,35 +191,77 @@ SessionOpenColdReloadLoad ==
        appliedSeq, appliedEdits, ackedSeq, ackedEdits
      >>
 
-(* DocumentSessionManager.open: register reloaded snapshot and release ordering lease *)
+(* DocumentSessionManager.open in onAuthenticate: register reloaded snapshot, release ordering lease, and enter pendingOpen before onLoadDocument/connected *)
 SessionOpenColdReloadRegister ==
   /\ openingState = "reloaded"
   /\ openingState' = "none"
   /\ orderingLocked' = FALSE
-  /\ hasOpenClient' = TRUE
+  /\ pendingOpen' = TRUE
   /\ resOpen' = TRUE
   /\ resSeq' = openLoadedSeq
   /\ resEdits' = openLoadedEdits
-  /\ ackedSeq' = openLoadedSeq
-  /\ ackedEdits' = openLoadedEdits
   /\ openLoadedSeq' = 0
   /\ openLoadedEdits' = {}
   /\ openWatchStale' = FALSE
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       pending, clientEditUsed,
+       hasOpenClient, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        changePhase, changeAttempts, changeBaseSeq, changeBaseEdits,
+       reconcileSeq, reconcileEdits,
+       appliedSeq, appliedEdits, ackedSeq, ackedEdits
+     >>
+
+(* realtime.ts: onLoadDocument + connected establishes the authenticated connection and emits durability_ack from captureCommittedState *)
+SessionOpenEstablish ==
+  /\ pendingOpen
+  /\ ~hasOpenClient
+  /\ resOpen
+  /\ ~orderingLocked
+  /\ pendingOpen' = FALSE
+  /\ hasOpenClient' = TRUE
+  /\ ackedSeq' = resSeq
+  /\ ackedEdits' = resEdits
+  /\ UNCHANGED <<
+       dbSeq, dbEdits, opRecorded, opSavedSeq,
+       openingState, openLoadedSeq, openLoadedEdits, openWatchStale,
+       resOpen, resSeq, resEdits, pending, clientEditUsed,
+       drainPhase, batchBaseSeq, batchEdits, batchPending,
+       orderingLocked, changePhase, changeAttempts, changeBaseSeq, changeBaseEdits,
        reconcileSeq, reconcileEdits,
        appliedSeq, appliedEdits
      >>
 
-(* Last connection disconnects after beforeUnloadDocument flushes pending mutations; releaseDocument notifies open watchers *)
+(* realtime.ts: admission abort or onLoadDocument catch runs releasePendingOpen -> releaseOrphanedDurability -> durability.releaseDocument when no document, loader, or disconnectMark holder remains *)
+SessionOpenAbortRelease ==
+  /\ pendingOpen
+  /\ ~hasOpenClient
+  /\ resOpen
+  /\ openingState = "none"
+  /\ drainPhase = "idle"
+  /\ pending = {}
+  /\ pendingOpen' = FALSE
+  /\ resOpen' = FALSE
+  /\ resSeq' = 0
+  /\ resEdits' = {}
+  /\ openWatchStale' = IF openingState = "loaded" THEN TRUE ELSE openWatchStale
+  /\ UNCHANGED <<
+       dbSeq, dbEdits, opRecorded, opSavedSeq,
+       openingState, openLoadedSeq, openLoadedEdits, hasOpenClient,
+       pending, clientEditUsed,
+       drainPhase, batchBaseSeq, batchEdits, batchPending,
+       orderingLocked, changePhase, changeAttempts, changeBaseSeq, changeBaseEdits,
+       reconcileSeq, reconcileEdits,
+       appliedSeq, appliedEdits, ackedSeq, ackedEdits
+     >>
+
+(* Last connection disconnects after beforeUnloadDocument flushes pending mutations; afterUnloadDocument calls releaseDocument which notifies open watchers *)
 SessionCloseUnload ==
   /\ hasOpenClient
   /\ resOpen
   /\ drainPhase = "idle"
   /\ pending = {}
+  /\ pendingOpen' = FALSE
   /\ hasOpenClient' = FALSE
   /\ resOpen' = FALSE
   /\ resSeq' = 0
@@ -243,7 +287,7 @@ ClientMutate ==
   /\ clientEditUsed' = TRUE
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, pendingOpen, hasOpenClient,
        resOpen, resSeq, resEdits,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        orderingLocked, changePhase, changeAttempts, changeBaseSeq, changeBaseEdits,
@@ -262,7 +306,7 @@ DrainStart ==
   /\ batchEdits' = resEdits \cup pending
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, pendingOpen, hasOpenClient,
        resOpen, resSeq, resEdits, pending, clientEditUsed,
        orderingLocked, changePhase, changeAttempts, changeBaseSeq, changeBaseEdits,
        reconcileSeq, reconcileEdits,
@@ -278,15 +322,15 @@ DrainSaveSuccess ==
   /\ resSeq' = batchBaseSeq + 1
   /\ resEdits' = batchEdits
   /\ pending' = pending \ batchPending
-  /\ ackedSeq' = batchBaseSeq + 1
-  /\ ackedEdits' = batchEdits
+  /\ ackedSeq' = IF hasOpenClient THEN batchBaseSeq + 1 ELSE ackedSeq
+  /\ ackedEdits' = IF hasOpenClient THEN batchEdits ELSE ackedEdits
   /\ drainPhase' = "idle"
   /\ batchBaseSeq' = 0
   /\ batchEdits' = {}
   /\ batchPending' = {}
   /\ UNCHANGED <<
        opRecorded, opSavedSeq,
-       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, pendingOpen, hasOpenClient,
        resOpen, clientEditUsed,
        orderingLocked, changePhase, changeAttempts, changeBaseSeq, changeBaseEdits,
        reconcileSeq, reconcileEdits,
@@ -301,7 +345,7 @@ DrainSaveLostReply ==
   /\ dbEdits' = batchEdits
   /\ UNCHANGED <<
        opRecorded, opSavedSeq,
-       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, pendingOpen, hasOpenClient,
        resOpen, resSeq, resEdits, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        orderingLocked, changePhase, changeAttempts, changeBaseSeq, changeBaseEdits,
@@ -319,7 +363,7 @@ DrainSaveStale ==
   /\ batchPending' = {}
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, pendingOpen, hasOpenClient,
        resOpen, resSeq, resEdits, pending, clientEditUsed,
        batchBaseSeq,
        orderingLocked, changePhase, changeAttempts, changeBaseSeq, changeBaseEdits,
@@ -337,8 +381,8 @@ DrainAdopt ==
        THEN
          /\ resSeq' = dbSeq
          /\ resEdits' = dbEdits
-         /\ ackedSeq' = dbSeq
-         /\ ackedEdits' = dbEdits
+         /\ ackedSeq' = IF hasOpenClient THEN dbSeq ELSE ackedSeq
+         /\ ackedEdits' = IF hasOpenClient THEN dbEdits ELSE ackedEdits
        ELSE
          /\ resSeq' = resSeq
          /\ resEdits' = resEdits
@@ -346,7 +390,7 @@ DrainAdopt ==
          /\ ackedEdits' = ackedEdits
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, pendingOpen, hasOpenClient,
        resOpen, pending, clientEditUsed,
        batchEdits, batchPending,
        orderingLocked, changePhase, changeAttempts, changeBaseSeq, changeBaseEdits,
@@ -381,7 +425,7 @@ ChangeStartFindOp ==
          /\ UNCHANGED <<appliedSeq, appliedEdits>>
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, pendingOpen, hasOpenClient,
        resOpen, resSeq, resEdits, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        changeBaseSeq, changeBaseEdits, reconcileSeq, reconcileEdits,
@@ -407,7 +451,7 @@ ChangeReconcileAppliedLoad ==
          /\ UNCHANGED <<appliedSeq, appliedEdits>>
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, pendingOpen, hasOpenClient,
        resOpen, resSeq, resEdits, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        changeAttempts, changeBaseSeq, changeBaseEdits, ackedSeq, ackedEdits
@@ -434,8 +478,8 @@ ChangeReconcileAppliedFinish ==
               THEN
                 /\ resSeq' = reconcileSeq
                 /\ resEdits' = reconcileEdits
-                /\ ackedSeq' = reconcileSeq
-                /\ ackedEdits' = reconcileEdits
+                /\ ackedSeq' = IF hasOpenClient THEN reconcileSeq ELSE ackedSeq
+                /\ ackedEdits' = IF hasOpenClient THEN reconcileEdits ELSE ackedEdits
               ELSE
                 /\ resSeq' = resSeq
                 /\ resEdits' = resEdits
@@ -443,7 +487,7 @@ ChangeReconcileAppliedFinish ==
                 /\ ackedEdits' = ackedEdits
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, pendingOpen, hasOpenClient,
        resOpen, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        changeAttempts, changeBaseSeq, changeBaseEdits
@@ -458,7 +502,7 @@ ChangeReadBase ==
   /\ changePhase' = "saving"
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, openWatchStale, pendingOpen, hasOpenClient,
        resOpen, resSeq, resEdits, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        orderingLocked, changeAttempts, reconcileSeq, reconcileEdits,
@@ -485,15 +529,15 @@ ChangeSaveCommit ==
        THEN
          /\ resSeq' = changeBaseSeq + 1
          /\ resEdits' = changeBaseEdits \cup {ServerEdit}
-         /\ ackedSeq' = changeBaseSeq + 1
-         /\ ackedEdits' = changeBaseEdits \cup {ServerEdit}
+         /\ ackedSeq' = IF hasOpenClient THEN changeBaseSeq + 1 ELSE ackedSeq
+         /\ ackedEdits' = IF hasOpenClient THEN changeBaseEdits \cup {ServerEdit} ELSE ackedEdits
        ELSE
          /\ resSeq' = resSeq
          /\ resEdits' = resEdits
          /\ ackedSeq' = ackedSeq
          /\ ackedEdits' = ackedEdits
   /\ UNCHANGED <<
-       openingState, openLoadedSeq, openLoadedEdits, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, pendingOpen, hasOpenClient,
        resOpen, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        reconcileSeq, reconcileEdits
@@ -514,7 +558,7 @@ ChangeSaveLostReply ==
   /\ changeBaseEdits' = {}
   /\ openWatchStale' = IF openingState = "loaded" THEN TRUE ELSE openWatchStale
   /\ UNCHANGED <<
-       openingState, openLoadedSeq, openLoadedEdits, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, pendingOpen, hasOpenClient,
        resOpen, resSeq, resEdits, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        reconcileSeq, reconcileEdits,
@@ -545,7 +589,7 @@ ChangeSaveStale ==
                 /\ changeAttempts' = 0
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       openingState, openLoadedSeq, openLoadedEdits, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, pendingOpen, hasOpenClient,
        resOpen, resSeq, resEdits, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        reconcileSeq, reconcileEdits,
@@ -576,7 +620,7 @@ ChangeReconcileStaleLoad ==
          /\ UNCHANGED <<openWatchStale, changeAttempts>>
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       openingState, openLoadedSeq, openLoadedEdits, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, pendingOpen, hasOpenClient,
        resOpen, resSeq, resEdits, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        changeBaseSeq, changeBaseEdits,
@@ -609,8 +653,8 @@ ChangeReconcileStaleFinish ==
               THEN
                 /\ resSeq' = reconcileSeq
                 /\ resEdits' = reconcileEdits
-                /\ ackedSeq' = reconcileSeq
-                /\ ackedEdits' = reconcileEdits
+                /\ ackedSeq' = IF hasOpenClient THEN reconcileSeq ELSE ackedSeq
+                /\ ackedEdits' = IF hasOpenClient THEN reconcileEdits ELSE ackedEdits
               ELSE
                 /\ resSeq' = resSeq
                 /\ resEdits' = resEdits
@@ -618,7 +662,7 @@ ChangeReconcileStaleFinish ==
                 /\ ackedEdits' = ackedEdits
   /\ UNCHANGED <<
        dbSeq, dbEdits, opRecorded, opSavedSeq,
-       openingState, openLoadedSeq, openLoadedEdits, hasOpenClient,
+       openingState, openLoadedSeq, openLoadedEdits, pendingOpen, hasOpenClient,
        resOpen, pending, clientEditUsed,
        drainPhase, batchBaseSeq, batchEdits, batchPending,
        changeBaseSeq, changeBaseEdits,
@@ -632,6 +676,8 @@ Next ==
   \/ SessionOpenColdReloadStart
   \/ SessionOpenColdReloadLoad
   \/ SessionOpenColdReloadRegister
+  \/ SessionOpenEstablish
+  \/ SessionOpenAbortRelease
   \/ SessionCloseUnload
   \/ ClientMutate
   \/ DrainStart
