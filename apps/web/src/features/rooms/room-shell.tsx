@@ -72,6 +72,8 @@ import {
   useNeedsYouInbox,
 } from "./action-center/use-needs-you-inbox";
 import { pocketNotesQueryKey } from "./pocket-notes/pocket-note-queries";
+import { tenantSideChatsQueryKey } from "./side-chat/side-chat-queries";
+import { teamHubQueryRoot } from "./room-queries";
 import { requestPocketNoteClose } from "./pocket-notes/pocket-note-hold";
 import { shouldAutoCollapseRoomList } from "./task-sidebar/panel-width";
 import { VoiceControlProvider } from "./voice-control/voice-backend-provider";
@@ -505,6 +507,7 @@ function RoomShellContent({
   // and voice stay Tenant-wide.
   const [searchRoom, setSearchRoom] = useState<SearchRoomScope>();
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const queryClient = useQueryClient();
   const [autoListCollapsed, setAutoListCollapsed] = useState(false);
   const onRightPanelOpenChange = useCallback((open: boolean) => {
     setRightPanelOpen(open);
@@ -648,9 +651,35 @@ function RoomShellContent({
           closeGlobalSearch();
           setMobileNavigationOpen(false);
           onOpenActionCenter(actionCenterTarget.tab);
+          return;
+        }
+        const roomPrefix = `/t/${encodeURIComponent(tenantId)}/rooms/`;
+        if (path.startsWith(roomPrefix)) {
+          requestPocketNoteClose();
+          closeGlobalSearch();
+          setMobileNavigationOpen(false);
+          void queryClient.invalidateQueries({
+            queryKey: tenantSideChatsQueryKey(tenantId),
+          });
+          void queryClient.invalidateQueries({
+            predicate: (query) =>
+              Array.isArray(query.queryKey) &&
+              query.queryKey[0] === teamHubQueryRoot[0] &&
+              query.queryKey[1] === tenantId &&
+              query.queryKey[2] === "room" &&
+              query.queryKey[4] === "side-chats",
+          });
+          void navigate(path);
         }
       }),
-    [closeGlobalSearch, inert, navigate, onOpenActionCenter, tenantId],
+    [
+      closeGlobalSearch,
+      inert,
+      navigate,
+      onOpenActionCenter,
+      queryClient,
+      tenantId,
+    ],
   );
   useEffect(() => {
     const handleOpenActionCenter = (event: Event) => {

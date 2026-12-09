@@ -209,6 +209,9 @@ const desktopConfig = z.object({
     .object({
       quickNoteEnabled: z.boolean().default(true),
       quickNoteAccelerator: z.string().trim().min(1).max(64).optional(),
+      quickPanelEnabled: z.boolean().default(true),
+      quickPanelAccelerator: z.string().trim().min(1).max(64).optional(),
+      quickAskReasoningEffort: z.string().trim().min(1).max(20).optional(),
     })
     .optional()
     .catch(undefined),
