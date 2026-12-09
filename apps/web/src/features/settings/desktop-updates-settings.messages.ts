@@ -25,6 +25,8 @@ export const desktopUpdatesSettingsMessages = defineMessages(
     historyDbRestored: "Database restored",
     historyEmpty: "No automatic rollbacks recorded.",
     historyManualRecovery: "Manual check recommended",
+    historyReasonAutomaticRollback: "Automatic rollback recorded",
+    historyReasonManualRollback: "User-initiated verified version rollback",
     historySafeTag: "Schema compatible",
     historyStageHealthcheck: "Health check",
     historyStageMigrate: "Migration",
@@ -47,25 +49,29 @@ export const desktopUpdatesSettingsMessages = defineMessages(
     rollbackCurrentLabel: "Current",
     rollbackDescription:
       "Return to the verified previous release stored on this computer if an upgrade affects your workflow.",
+    rollbackErrorFailed:
+      "Could not restore the previous version. Local data and conversation history remain unchanged.",
+    rollbackErrorInvalidRequest:
+      "Rollback target is locked to the locally verified previous release.",
     rollbackFailed: "Could not roll back: {error}",
     rollbackNoPrevious: "None stored",
     rollbackPreviousLabel: "Previous",
     rollbackReasonActiveOps:
       "Wait for running tasks and voice sessions to finish before rolling back.",
     rollbackReasonDenylisted:
-      "The previous release previously failed startup checks and cannot be restored.",
+      "The previous release previously failed startup checks and is blocked from automatic rollback.",
     rollbackReasonIntegrity:
-      "The cached previous release failed integrity verification.",
+      "The cached previous release failed integrity verification. Download the version you need from the official release page.",
     rollbackReasonNoPrevious:
       "No verified previous release is available on this computer yet.",
     rollbackReasonSchema:
       "Database schema version differs from the previous release. Automatic rollback is disabled to protect local data.",
     rollbackReasonShell:
-      "The previous release requires a different LingerX desktop shell version.",
+      "The previous release requires a different LingerX desktop shell version. Download the matching installer from the official release page.",
     rollbackReasonUnavailable:
       "Version rollback is unavailable for this installation.",
     rollbackReasonUnsafe:
-      "This release includes database schema updates that cannot be downgraded automatically.",
+      "This release includes database schema updates that cannot be downgraded automatically. Keep this version or restore from an external backup.",
     rollbackReasonUpdateBusy:
       "Wait until the active update completes or is canceled before rolling back.",
     rollbackRollingBack: "Rolling back…",

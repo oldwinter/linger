@@ -66,9 +66,11 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   giftOrbTooltip: "What's New Highlight · {version}",
   giftVersionRange: "{from} \u2192 {to}",
   giftVersionSingle: "v{version}",
+  giftForYou: "For you",
   giftTryIt: "Try it",
   giftGotIt: "Got it",
   giftMoreCount: "+{count} more",
+  giftLoadError: "Could not load release notes right now. Try again later.",
   giftFallbackFixes: "This release focuses on reliability and stability fixes.",
   giftGuardKeptOps: {
     one: "Guard report: {count} active task stayed online during upgrade.",

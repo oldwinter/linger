@@ -297,9 +297,10 @@ describe("DesktopUpdatesSettings", () => {
     expect(
       screen.getByTestId("desktop-updates-rollback-disabled-reason"),
     ).toHaveTextContent(zhCN.desktopUpdatesSettings.rollbackReasonUnsafe);
+    // Must NEVER leak hardcoded English main-process manualRecoveryHint underneath zh-CN copy.
     expect(
       screen.getByTestId("desktop-updates-rollback-disabled-reason"),
-    ).toHaveTextContent("Restore manually from an external backup.");
+    ).not.toHaveTextContent("Restore manually from an external backup.");
     expect(screen.getByTestId("desktop-updates-history")).toHaveTextContent(
       zhCN.desktopUpdatesSettings.historyEmpty,
     );
@@ -335,5 +336,110 @@ describe("DesktopUpdatesSettings", () => {
         expect(form).not.toMatch(/[!\uff01]/);
       }
     }
+  });
+
+  it("prefers localized zh-CN error codes and timeline reasons over hardcoded English main-process strings", async () => {
+    await setLanguage("zh-CN");
+    const report: DesktopUpdateGuardReport = {
+      currentVersion: "0.4.0",
+      shellVersion: "0.4.0",
+      channel: "stable",
+      upgradedFrom: "0.3.9",
+      daemonTelemetry: {
+        attached: false,
+        detachedDaemonsKept: 0,
+        keptActiveOperations: 0,
+        pendingBinaryRotation: false,
+        autoResumedTasks: 0,
+      },
+      rollback: {
+        available: true,
+        rollbackSafe: true,
+        targetVersion: "0.3.9",
+        bundleVerified: true,
+      },
+      history: [
+        {
+          timestamp: "2026-12-09T02:00:00Z",
+          failedVersion: "0.4.0",
+          restoredVersion: "0.3.9",
+          stage: "healthcheck",
+          changedModules: ["web"],
+          failedServices: [],
+          reason: "User-initiated verified version rollback",
+          rollbackSafe: true,
+          dbBackupAvailable: false,
+          dbRestored: false,
+          manualRecoveryRequired: false,
+          denylisted: false,
+        },
+        {
+          timestamp: "2026-12-08T02:00:00Z",
+          failedVersion: "0.3.9",
+          restoredVersion: "0.3.8",
+          stage: "crash-watchdog",
+          changedModules: ["backend"],
+          failedServices: ["teamhub"],
+          reason: "Automatic rollback recorded",
+          rollbackSafe: true,
+          dbBackupAvailable: false,
+          dbRestored: false,
+          manualRecoveryRequired: false,
+          denylisted: true,
+        },
+      ],
+    };
+    const rollbackToPreviousVersion = vi.fn(async () => ({
+      ok: false as const,
+      code: "active_operations" as const,
+      message: "Hardcoded English active ops error should not shadow zh-CN.",
+    }));
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      settings: {
+        get: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+        set: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" })),
+        getGuardReport: vi.fn(async () => report),
+        rollbackToPreviousVersion,
+      },
+    };
+
+    render(<DesktopUpdatesSettings />);
+
+    // Standard history reasons localize cleanly in zh-CN without mixed English.
+    const historyEl = await screen.findByTestId("desktop-updates-history");
+    expect(historyEl).toHaveTextContent(
+      zhCN.desktopUpdatesSettings.historyReasonManualRollback,
+    );
+    expect(historyEl).toHaveTextContent(
+      zhCN.desktopUpdatesSettings.historyReasonAutomaticRollback,
+    );
+    expect(historyEl).not.toHaveTextContent(
+      "User-initiated verified version rollback",
+    );
+    expect(historyEl).not.toHaveTextContent("Automatic rollback recorded");
+
+    // Trigger rollback failure with a known code -> localized zh-CN copy wins over English result.message.
+    fireEvent.click(screen.getByTestId("desktop-updates-rollback-btn"));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByTestId("desktop-updates-rollback-confirm-checkbox"),
+    );
+    fireEvent.click(
+      within(dialog).getByTestId("desktop-updates-rollback-confirm-submit"),
+    );
+
+    const feedback = await screen.findByTestId(
+      "desktop-updates-rollback-feedback",
+    );
+    expect(feedback).toHaveTextContent(
+      zhCN.desktopUpdatesSettings.rollbackReasonActiveOps,
+    );
+    expect(feedback).not.toHaveTextContent(
+      "Hardcoded English active ops error should not shadow zh-CN.",
+    );
   });
 });

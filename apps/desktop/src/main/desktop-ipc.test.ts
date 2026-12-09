@@ -1,9 +1,12 @@
+import { tmpdir } from "node:os";
+import path from "node:path";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { IPC, type DesktopChangelogFeed } from "../shared/api.js";
 import type { BundleUpdaterState } from "./bundle-updater.js";
 import type { ChangelogReader } from "./changelog.js";
-import type { DesktopConfig } from "./config.js";
+import { ConfigStore, type DesktopConfig } from "./config.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import type { UpdateState } from "./updater.js";
 
@@ -34,7 +37,7 @@ vi.mock("electron", () => ({
 
 const { DesktopIpcModule } = await import("./desktop-ipc.js");
 const { LanguageModule } = await import("./language.js");
-const { EventBus } = await import("./modules.js");
+const { EventBus, ModuleHost } = await import("./modules.js");
 const { stubModule, testHost } = await import("./test-support.js");
 
 const SERVER = "http://localhost:3000";
@@ -1832,5 +1835,98 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
     expect(send).not.toHaveBeenCalled();
 
     await host.stop("quit");
+  });
+
+  it("redacts sensitive tokens in ipc.rollback_failed logs", async () => {
+    const warnLogs: Array<{ event: string; fields?: Record<string, unknown> }> =
+      [];
+    const bus = new EventBus();
+    const webContents = {
+      send: vi.fn(),
+      mainFrame: { origin: SERVER },
+      getURL: () => `${SERVER}/rooms/main`,
+      isDestroyed: () => false,
+    };
+    const host = new ModuleHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        stubModule("Enrollment"),
+        Object.assign(stubModule("PowerGuard"), {
+          alwaysOn: () => false,
+          active: () => false,
+          setAlwaysOn: vi.fn(),
+        }),
+        Object.assign(stubModule("ComputerDaemon"), {
+          connection: () => "online",
+          state: () => "ready",
+          running: () => 0,
+        }),
+        Object.assign(stubModule("Diagnostics"), {
+          save: vi.fn(async () => "/tmp/diag.zip"),
+        }),
+        Object.assign(stubModule("WindowManager"), {
+          webContents: () => webContents,
+          show: vi.fn(),
+        }),
+        stubModule("WorkspaceGrants"),
+        stubModule("Tray"),
+        Object.assign(stubModule("Updater"), {
+          state: () => ({ kind: "idle" }),
+          install: vi.fn(),
+          check: vi.fn(),
+          rollbackToPreviousVersion: vi.fn(async () => {
+            throw new Error(
+              "rollback boom Authorization: Bearer super_secret_rollback_token",
+            );
+          }),
+        }),
+        Object.assign(stubModule("LocalServer"), {
+          ownsWindow: vi.fn(async () => true),
+          servesWindow: vi.fn(async () => true),
+        }),
+        new DesktopIpcModule({ defaultDisplayName: "Desk" }),
+      ],
+      {
+        config: new ConfigStore(
+          path.join(tmpdir(), `linger-ipc-redaction-${Date.now()}.json`),
+          { serverUrl: SERVER },
+        ),
+        log: {
+          info: () => {},
+          warn: (event: string, fields?: Record<string, unknown>) => {
+            warnLogs.push({ event, fields });
+          },
+          error: () => {},
+        },
+        bus,
+      },
+    );
+    await host.start();
+    const invoke = (channel: string, ...args: unknown[]) =>
+      handlers.get(channel)!(
+        { sender: webContents, senderFrame: webContents.mainFrame },
+        ...args,
+      );
+    try {
+      const result = (await invoke(IPC.updateRollbackToVersion)) as {
+        ok: boolean;
+        code?: string;
+        message?: string;
+      };
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe("rollback_failed");
+      expect(result.message).not.toContain("super_secret_rollback_token");
+      const warn = warnLogs.find(
+        (entry) => entry.event === "ipc.rollback_failed",
+      );
+      expect(warn).toBeDefined();
+      expect(String(warn?.fields?.error)).not.toContain(
+        "super_secret_rollback_token",
+      );
+      expect(String(warn?.fields?.error)).toContain("[REDACTED]");
+    } finally {
+      await host.stop("quit");
+    }
   });
 });

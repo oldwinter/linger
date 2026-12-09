@@ -5996,6 +5996,203 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       await host.stop("quit");
     }
   });
+
+  it("enforces bidirectional rollback mutex, merged V2 busy checks, and stops watchdog observation before service switch", async () => {
+    const home = tempDirectory();
+    const store = new BundleStoreModule({ home });
+    const makeDesc = (
+      version: string,
+      webSha: string,
+      opts?: { shellWeb?: boolean; originAppVersion?: string },
+    ): LocalReleaseDescriptor => ({
+      schema: 1,
+      appVersion: version,
+      channel: "stable",
+      installedAt: "2026-12-09T00:00:00Z",
+      source: "incremental-update",
+      compat: {
+        minShellVersion: "0.3.0",
+        minNativeDepsHash: "deps-1",
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 15,
+        rollbackSafe: true,
+      },
+      infra: {
+        node: "infra/node/v26",
+        postgres: "infra/postgres/17",
+        voiceTools: "infra/voice/v1",
+        nodeDeps: "infra/node-deps/deps-1",
+      },
+      modules: {
+        web: opts?.shellWeb
+          ? {
+              source: "shell",
+              artifactId: `web-${version}`,
+              sha256: webSha,
+              path: "shell/web",
+              originAppVersion: opts.originAppVersion ?? version,
+            }
+          : {
+              source: "store",
+              artifactId: `web-${version}`,
+              sha256: webSha,
+              path: `store/web/web-${version}`,
+              originAppVersion: version,
+            },
+        backend: {
+          source: "store",
+          artifactId: `backend-${version}`,
+          sha256: "2".repeat(64),
+          path: `store/backend/backend-${version}`,
+          originAppVersion: version,
+        },
+      },
+    });
+    const seedVerified = async (desc: LocalReleaseDescriptor) => {
+      await store.writeReleaseDescriptor(desc);
+      for (const mod of ["web", "backend"] as const) {
+        if (desc.modules[mod].source === "shell") continue;
+        const dir = store.moduleDir(mod, desc.modules[mod].artifactId);
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        await writeJsonAtomic(path.join(dir, "verified.json"), {
+          artifactId: desc.modules[mod].artifactId,
+          sha256: desc.modules[mod].sha256,
+          verifiedAt: "2026-12-09T00:00:00Z",
+        });
+      }
+      const depsDir = store.nodeDepsDir("deps-1");
+      mkdirSync(depsDir, { recursive: true, mode: 0o700 });
+      await writeJsonAtomic(path.join(depsDir, "verified.json"), {
+        shortId: "deps-1",
+        sha256: "f".repeat(64),
+        verifiedAt: "2026-12-09T00:00:00Z",
+      });
+    };
+    const writePtr = async (kind: "current" | "previous", version: string) => {
+      await writeJsonAtomic(path.join(store.stateDir, `${kind}.json`), {
+        appVersion: version,
+        releaseFile: `releases/${version}/release.json`,
+        updatedAt: "2026-12-09T00:00:00Z",
+        confirmedAt: "2026-12-09T00:00:00Z",
+      } satisfies ReleasePointer);
+    };
+
+    const prevDesc = makeDesc("0.3.9", "1".repeat(64));
+    const currDesc = makeDesc("0.4.0", "3".repeat(64));
+    await seedVerified(prevDesc);
+    await seedVerified(currDesc);
+    await writePtr("previous", "0.3.9");
+    await writePtr("current", "0.4.0");
+
+    let bundleState: { kind: string } = { kind: "idle" };
+    let orchestratorState: { kind: string } = { kind: "idle" };
+    const callOrder: string[] = [];
+    let releaseActivate!: () => void;
+    let markActivate!: () => void;
+    const activateStarted = new Promise<void>((resolve) => {
+      markActivate = resolve;
+    });
+    const activateGate = new Promise<void>((resolve) => {
+      releaseActivate = resolve;
+    });
+    const restart = vi.fn(async () => {});
+    const stopTasks = vi.fn(async () => {});
+
+    const runtime = {
+      ...stubModule("ComputerDaemon"),
+      running: () => 0,
+      modelInvokes: () => 0,
+    };
+    const updater = new UpdaterModule({
+      version: "0.4.0",
+      platform: "darwin",
+      arch: "arm64",
+      install: undefined,
+      downloadDirectory: path.join(home, "updates"),
+      logDirectory: path.join(home, "logs"),
+      restart,
+      quit: async () => {},
+      stopTasksBeforeUpdate: stopTasks,
+      openExternal: async () => {},
+      rollback: {
+        activatePreviousRelease: async () => {
+          callOrder.push("activate");
+          markActivate();
+          await activateGate;
+        },
+        getBundleUpdaterState: () => bundleState,
+        getOrchestratorState: () => orchestratorState,
+        stopWatchdogObservation: () => {
+          callOrder.push("stopWatchdog");
+        },
+      },
+    });
+    const host = new ModuleHost(
+      [stubModule("Config"), runtime, store, updater],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {}),
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+        bus: new EventBus(),
+      },
+    );
+    await host.start();
+    try {
+      // Blocked when bundleUpdater is downloading/checking or orchestrator is waiting/applying.
+      bundleState = { kind: "downloading" };
+      expect(await updater.rollbackToPreviousVersion()).toMatchObject({
+        ok: false,
+        code: "update_in_progress",
+      });
+      bundleState = { kind: "checking" };
+      expect(await updater.rollbackToPreviousVersion()).toMatchObject({
+        ok: false,
+        code: "update_in_progress",
+      });
+      bundleState = { kind: "idle" };
+      orchestratorState = { kind: "waiting" };
+      expect(await updater.rollbackToPreviousVersion()).toMatchObject({
+        ok: false,
+        code: "update_in_progress",
+      });
+      orchestratorState = { kind: "applying" };
+      expect(await updater.rollbackToPreviousVersion()).toMatchObject({
+        ok: false,
+        code: "update_in_progress",
+      });
+      orchestratorState = { kind: "idle" };
+
+      // Start rollback and verify isRollingBack() mutex blocks install() and stops watchdog first.
+      const rollbackPromise = updater.rollbackToPreviousVersion();
+      await activateStarted;
+      expect(updater.isRollingBack()).toBe(true);
+      expect(callOrder).toEqual(["stopWatchdog", "activate"]);
+      await updater.install({ force: true, userInitiated: true });
+      expect(restart).not.toHaveBeenCalled();
+      expect(stopTasks).not.toHaveBeenCalled();
+
+      releaseActivate();
+      expect(await rollbackPromise).toMatchObject({
+        ok: true,
+        fromVersion: "0.4.0",
+        toVersion: "0.3.9",
+      });
+      expect(updater.isRollingBack()).toBe(false);
+
+      // Mismatched source: "shell" originAppVersion is rejected as shell_incompatible.
+      const shellPrev = makeDesc("0.3.8", "4".repeat(64), {
+        shellWeb: true,
+        originAppVersion: "0.3.8",
+      });
+      await seedVerified(shellPrev);
+      await writePtr("previous", "0.3.8");
+      expect(await updater.rollbackToPreviousVersion()).toMatchObject({
+        ok: false,
+        code: "shell_incompatible",
+      });
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });
 
 const waitFor = async (condition: () => boolean): Promise<void> => {

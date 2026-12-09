@@ -15,6 +15,7 @@ import {
   buildUpdateGuardReport,
   evaluateRollbackEligibility,
   redactRollbackHistoryEntries,
+  sanitizeHistoryReason,
 } from "./update-guard-report.js";
 import { appendRollbackHistory } from "./v2-rollback-history.js";
 
@@ -391,5 +392,154 @@ describe("update-guard-report", () => {
         denylisted: true,
       },
     ]);
+  });
+
+  it("rejects mismatched shell-origin modules, non-canonical nodeDeps paths, and V2 busy states", async () => {
+    const home = makeTempDir("linger-guard-sec-");
+    const store = new BundleStoreModule({ home });
+    const curr = makeRelease("0.3.12", {
+      rollbackSafe: true,
+      dbSchemaEpoch: 10,
+      minShellVersion: "0.3.0",
+    });
+    const prevShellMismatch: LocalReleaseDescriptor = {
+      ...makeRelease("0.3.11", {
+        rollbackSafe: true,
+        dbSchemaEpoch: 10,
+        minShellVersion: "0.3.0",
+      }),
+      modules: {
+        web: {
+          source: "shell",
+          artifactId: "web-shell",
+          sha256: "a".repeat(64),
+          path: "shell/web",
+          originAppVersion: "0.3.11",
+        },
+        backend: {
+          source: "store",
+          artifactId: "backend-0.3.11",
+          sha256: "b".repeat(64),
+          path: "store/backend/backend-0.3.11",
+          originAppVersion: "0.3.11",
+        },
+      },
+    };
+    await seedStoreRelease(store, curr);
+    await seedStoreRelease(store, prevShellMismatch);
+    await writePointer(store, "previous", "0.3.11");
+    await writePointer(store, "current", "0.3.12");
+
+    // source: "shell" module from 0.3.11 cannot roll back under 0.3.12 shell.
+    const shellMismatch = await evaluateRollbackEligibility({
+      bundleStore: store,
+      shellVersion: "0.3.12",
+    });
+    expect(shellMismatch.eligible).toBe(false);
+    expect(shellMismatch.capability.reason).toBe("shell_incompatible");
+
+    // Non-canonical infra.nodeDeps path (subpath / traversal) fails integrity check.
+    const prevBase = makeRelease("0.3.11", {
+      rollbackSafe: true,
+      dbSchemaEpoch: 10,
+      minShellVersion: "0.3.0",
+    });
+    const prevBadDeps: LocalReleaseDescriptor = {
+      ...prevBase,
+      infra: {
+        ...prevBase.infra,
+        nodeDeps: "infra/node-deps/nested/deps-abc",
+      },
+    };
+    await seedStoreRelease(store, prevBadDeps);
+    const badDeps = await evaluateRollbackEligibility({
+      bundleStore: store,
+      shellVersion: "0.3.12",
+    });
+    expect(badDeps.eligible).toBe(false);
+    expect(badDeps.capability.reason).toBe("bundle_integrity_failed");
+
+    // Seed clean valid 0.3.11 store release, then check merged V2 busy states.
+    await seedStoreRelease(
+      store,
+      makeRelease("0.3.11", {
+        rollbackSafe: true,
+        dbSchemaEpoch: 10,
+        minShellVersion: "0.3.0",
+      }),
+    );
+    for (const busyInput of [
+      { bundleUpdaterState: { kind: "checking" } },
+      { bundleUpdaterState: { kind: "downloading", version: "0.3.13" } },
+      { orchestratorState: { kind: "waiting", version: "0.3.13" } },
+      { orchestratorState: { kind: "applying", version: "0.3.13" } },
+      { rollbackInProgress: true },
+    ]) {
+      const blocked = await evaluateRollbackEligibility({
+        bundleStore: store,
+        shellVersion: "0.3.12",
+        ...busyInput,
+      });
+      expect(blocked.eligible).toBe(false);
+      expect(blocked.capability.reason).toBe("update_in_progress");
+    }
+  });
+
+  it("strips space-containing host paths, tilde paths, and unsafe failedServices entries", () => {
+    const withSpaces = sanitizeHistoryReason(
+      "/Users/alice/.linger/data/dump-2026.sql and /Users/alice/Library/Application Support/Linger/config.json",
+      "/Users/alice",
+    );
+    expect(withSpaces).toBe("[redacted-path] and [redacted-path]");
+    expect(withSpaces).not.toContain("alice");
+    expect(withSpaces).not.toContain("Support");
+    expect(withSpaces).not.toContain("config.json");
+    expect(withSpaces).not.toContain("dump-2026.sql");
+
+    const tildePosix = sanitizeHistoryReason(
+      "failed reading ~/Library/Application Support/Linger/secret.db",
+      "/Users/alice",
+    );
+    expect(tildePosix).toBe("failed reading [redacted-path]");
+    expect(tildePosix).not.toContain("secret.db");
+    expect(tildePosix).not.toContain("Support");
+
+    const tildeWin = sanitizeHistoryReason(
+      "restore failed at ~\\AppData\\Local\\Linger\\secret.db",
+      "C:\\Users\\alice",
+    );
+    expect(tildeWin).toBe("restore failed at [redacted-path]");
+    expect(tildeWin).not.toContain("secret.db");
+
+    const redacted = redactRollbackHistoryEntries(
+      [
+        {
+          timestamp: "2026-12-09T00:00:00Z",
+          failedVersion: "0.4.0",
+          restoredVersion: "0.3.9",
+          stage: "healthcheck",
+          changedModules: ["backend"],
+          failedServices: [
+            "teamhub",
+            "/Users/alice/Library/Application Support/Linger/teamhub",
+            "node-services --token=secret",
+            "../etc/passwd",
+            "backend.api",
+            "teamhub",
+          ],
+          reason:
+            "failed at ~/Library/Application Support/Linger/secret.db and /Users/alice/.linger/data/dump-2026.sql",
+          rollbackSafe: true,
+          dbRestored: false,
+          manualRecoveryRequired: false,
+          denylisted: false,
+        },
+      ],
+      "/Users/alice",
+    );
+    expect(redacted[0]?.failedServices).toEqual(["teamhub", "backend.api"]);
+    expect(redacted[0]?.reason).toBe(
+      "failed at [redacted-path] and [redacted-path]",
+    );
   });
 });

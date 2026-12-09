@@ -107,6 +107,58 @@ function rollbackReasonCopy(
   }
 }
 
+function rollbackResultErrorCopy(
+  code:
+    | DesktopRollbackUnavailableReason
+    | "invalid_request"
+    | "rollback_failed"
+    | undefined,
+  fallbackMessage: string | undefined,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  switch (code) {
+    case "no_previous_release":
+      return t(m.rollbackReasonNoPrevious);
+    case "rollback_unsafe":
+      return t(m.rollbackReasonUnsafe);
+    case "schema_incompatible":
+      return t(m.rollbackReasonSchema);
+    case "shell_incompatible":
+      return t(m.rollbackReasonShell);
+    case "bundle_integrity_failed":
+      return t(m.rollbackReasonIntegrity);
+    case "previous_denylisted":
+      return t(m.rollbackReasonDenylisted);
+    case "update_in_progress":
+      return t(m.rollbackReasonUpdateBusy);
+    case "active_operations":
+      return t(m.rollbackReasonActiveOps);
+    case "not_available":
+      return t(m.rollbackReasonUnavailable);
+    case "invalid_request":
+      return t(m.rollbackErrorInvalidRequest);
+    case "rollback_failed":
+      return t(m.rollbackErrorFailed);
+    default:
+      return fallbackMessage?.trim() || t(m.rollbackErrorFailed);
+  }
+}
+
+function formatHistoryReason(
+  rawReason: string | undefined,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  const trimmed = typeof rawReason === "string" ? rawReason.trim() : "";
+  if (!trimmed) return "";
+  if (trimmed === "User-initiated verified version rollback") {
+    return t(m.historyReasonManualRollback);
+  }
+  if (trimmed === "Automatic rollback recorded") {
+    return t(m.historyReasonAutomaticRollback);
+  }
+  return trimmed;
+}
+
 function stageLabel(
   stage: DesktopUpdateRollbackHistoryItem["stage"],
   t: ReturnType<typeof useTranslation>["t"],
@@ -146,6 +198,8 @@ export function DesktopUpdateTimeMachinePanel({
     | null
   >(null);
   const [localReplayOpen, setLocalReplayOpen] = useState(false);
+  const [localReplayLoading, setLocalReplayLoading] = useState(false);
+  const [localReplayError, setLocalReplayError] = useState(false);
   const [localReplayFeed, setLocalReplayFeed] =
     useState<DesktopChangelogFeed | null>(null);
   const [routerNav, setRouterNav] = useState<((to: string) => void) | null>(
@@ -193,11 +247,28 @@ export function DesktopUpdateTimeMachinePanel({
       return;
     }
     setLocalReplayOpen(true);
+    setLocalReplayError(false);
     if (typeof updateApi.getChangelog === "function") {
+      setLocalReplayLoading(true);
       void updateApi
         .getChangelog()
-        .then((feed) => setLocalReplayFeed(feed ?? null))
-        .catch(() => setLocalReplayFeed(null));
+        .then((feed) => {
+          setLocalReplayLoading(false);
+          if (feed) {
+            setLocalReplayFeed(feed);
+            setLocalReplayError(false);
+          } else {
+            setLocalReplayFeed(null);
+            setLocalReplayError(true);
+          }
+        })
+        .catch(() => {
+          setLocalReplayLoading(false);
+          setLocalReplayFeed(null);
+          setLocalReplayError(true);
+        });
+    } else {
+      setLocalReplayLoading(false);
     }
   }, [updateApi]);
 
@@ -264,15 +335,7 @@ export function DesktopUpdateTimeMachinePanel({
         setFeedback({
           tone: "danger",
           text: t(m.rollbackFailed, {
-            error:
-              result?.message ||
-              rollbackReasonCopy(
-                result?.code === "invalid_request" ||
-                  result?.code === "rollback_failed"
-                  ? undefined
-                  : result?.code,
-                t,
-              ),
+            error: rollbackResultErrorCopy(result?.code, result?.message, t),
           }),
         });
       }
@@ -439,11 +502,6 @@ export function DesktopUpdateTimeMachinePanel({
             data-testid="desktop-updates-rollback-disabled-reason"
           >
             <p>{rollbackReasonCopy(rollback?.reason, t)}</p>
-            {rollback?.manualRecoveryHint ? (
-              <p className="mt-1 text-muted-foreground">
-                {rollback.manualRecoveryHint}
-              </p>
-            ) : null}
           </div>
         ) : null}
 
@@ -516,9 +574,9 @@ export function DesktopUpdateTimeMachinePanel({
                     </span>
                   ) : null}
                 </div>
-                {item.reason ? (
+                {formatHistoryReason(item.reason, t) ? (
                   <p className="mt-1.5 leading-relaxed text-muted-foreground">
-                    {item.reason}
+                    {formatHistoryReason(item.reason, t)}
                   </p>
                 ) : null}
               </li>
@@ -602,6 +660,8 @@ export function DesktopUpdateTimeMachinePanel({
             foldedHighlights={localRankedReplay.foldedHighlights}
             guardReport={report}
             hiddenCount={localRankedReplay.hiddenCount}
+            loadError={localReplayError}
+            loading={localReplayLoading}
             mode="modal"
             onAcknowledge={() => setLocalReplayOpen(false)}
             onCollapse={() => setLocalReplayOpen(false)}

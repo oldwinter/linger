@@ -959,7 +959,13 @@ export class DesktopIpcModule implements Module {
             ? daemon.getLastAttachTelemetry()
             : undefined,
         updaterState: updater.state(),
+        bundleUpdaterState: bundleUpdater?.state(),
+        orchestratorState: orchestrator?.state(),
         orchestratorTransitioning: orchestrator?.isTransitioning() ?? false,
+        rollbackInProgress:
+          typeof updater.isRollingBack === "function"
+            ? updater.isRollingBack()
+            : false,
         activeOperations,
         voiceIdle,
       });
@@ -981,7 +987,9 @@ export class DesktopIpcModule implements Module {
       try {
         return await updater.rollbackToPreviousVersion();
       } catch (error) {
-        ctx.log.warn("ipc.rollback_failed", { error: String(error) });
+        ctx.log.warn("ipc.rollback_failed", {
+          error: redactDiagnostics(String(error)),
+        });
         return {
           ok: false,
           code: "rollback_failed",

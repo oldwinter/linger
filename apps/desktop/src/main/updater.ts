@@ -52,6 +52,7 @@ import {
   isAutoInstallUpdatesWhenIdle,
 } from "./config.js";
 import { redactDiagnostics } from "./diagnostics-redaction.js";
+import type { HealthWatchdogModule } from "./health-watchdog.js";
 import { resolveIsolatedExecutableSpawn } from "./isolated-spawn.js";
 import { unpackArchive } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
@@ -140,6 +141,9 @@ export interface UpdateRollbackHooks {
     changedModules: readonly BundleModuleId[],
   ) => Promise<void>;
   readonly isTransitioning?: () => boolean;
+  readonly getBundleUpdaterState?: () => { readonly kind: string } | undefined;
+  readonly getOrchestratorState?: () => { readonly kind: string } | undefined;
+  readonly stopWatchdogObservation?: () => void;
   readonly onRollbackComplete?: (info: {
     readonly fromVersion: string;
     readonly toVersion: string;
@@ -2046,12 +2050,22 @@ export class UpdaterModule implements Module {
     return this.#lastKnownVersion;
   }
 
+  isRollingBack(): boolean {
+    return this.#rollingBack !== undefined;
+  }
+
   // "Restart to Update" or "Download". With tasks or voice active, the restart
   // waits for them unless `options.force` is set, in which case running tasks
   // are stopped first and the update installs immediately (subject to the
   // post-install cooldown window unless explicitly triggered by the user).
   async install(options?: InstallUpdateOptions): Promise<void> {
     if (this.#stopped || !this.#ctx) return;
+    if (this.#rollingBack) {
+      this.#ctx.log.warn("update.install_blocked_by_rollback", {
+        state: this.#state.kind,
+      });
+      return;
+    }
     const state = this.#state;
     if (state.kind === "available") {
       await this.#options.openExternal(state.url);
@@ -2186,6 +2200,8 @@ export class UpdaterModule implements Module {
       bundleStore,
       shellVersion: this.#options.version,
       updaterState: this.#state,
+      bundleUpdaterState: this.#options.rollback?.getBundleUpdaterState?.(),
+      orchestratorState: this.#options.rollback?.getOrchestratorState?.(),
       orchestratorTransitioning:
         this.#options.rollback?.isTransitioning?.() ?? false,
       activeOperations,
@@ -2250,6 +2266,15 @@ export class UpdaterModule implements Module {
     });
 
     try {
+      // Stop any active post-commit HealthWatchdog observation window BEFORE
+      // switching services so watchdog probes cannot misinterpret the manual
+      // rollback restart as a crash or denylist the restored version.
+      this.#options.rollback.stopWatchdogObservation?.();
+      try {
+        ctx.get<HealthWatchdogModule>("HealthWatchdog").stopObservation();
+      } catch {
+        // HealthWatchdog is optional in minimal test harnesses.
+      }
       await this.#options.rollback.activatePreviousRelease(
         previousRelease,
         changedModules,
@@ -2308,6 +2333,13 @@ export class UpdaterModule implements Module {
 
   async #executeInstall(version: string, force: boolean): Promise<void> {
     if (this.#stopped || !this.#ctx) return;
+    if (this.#rollingBack) {
+      this.#ctx.log.warn("update.install_blocked_by_rollback", {
+        version,
+        forced: force,
+      });
+      return;
+    }
     if (this.#state.kind !== "ready" && this.#state.kind !== "waiting") return;
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
     this.#prepareAbort?.abort();

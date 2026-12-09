@@ -358,4 +358,86 @@ describe("ChangelogClient", () => {
     ).toEqual(SAMPLE_FEED);
     await expect(readFile(cacheFile2, "utf8")).rejects.toThrow();
   });
+
+  it("validates redirects hop-by-hop under redirect: manual and blocks SSRF/downgrade targets before issuing a second fetch", async () => {
+    const dir = await makeTempDir("linger-changelog-redirects-");
+    const feedUrl = "https://cdn.example.com/linger";
+    const blockedTargets = [
+      "http://127.0.0.1:8080/changelog.json",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://cdn.example.com/downgrade.json",
+      "https://user:pass@cdn.example.com/changelog.json",
+    ];
+
+    for (const target of blockedTargets) {
+      const requested: string[] = [];
+      const mockFetch = vi.fn(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          expect(init?.redirect).toBe("manual");
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          requested.push(url);
+          return new Response(null, {
+            status: 302,
+            headers: { location: target },
+          });
+        },
+      ) as unknown as typeof fetch;
+
+      const client = new ChangelogClient({
+        cacheFile: path.join(dir, `cache-${requested.length}.json`),
+        fetch: mockFetch,
+      });
+      const result = await client.getChangelog({ feedUrl, channel: "stable" });
+      expect(result).toBeNull();
+      // Only the initial channel candidate URLs were requested; NEVER the redirected SSRF/downgrade target.
+      expect(requested.every((u) => !u.includes("127.0.0.1"))).toBe(true);
+      expect(requested.every((u) => !u.includes("169.254.169.254"))).toBe(true);
+      expect(requested.every((u) => !u.includes("downgrade.json"))).toBe(true);
+      expect(requested.every((u) => !u.includes("user:pass"))).toBe(true);
+    }
+
+    // Valid bounded HTTPS redirect succeeds cleanly.
+    const validRequested: string[] = [];
+    const validFetch = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        expect(init?.redirect).toBe("manual");
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        validRequested.push(url);
+        if (url.endsWith("/channels/stable/changelog.json")) {
+          return new Response(null, {
+            status: 302,
+            headers: {
+              location: "https://objects.cdn.example.com/v0.4.0/changelog.json",
+            },
+          });
+        }
+        return new Response(JSON.stringify(SAMPLE_FEED), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    ) as unknown as typeof fetch;
+
+    const okClient = new ChangelogClient({
+      cacheFile: path.join(dir, "cache-valid.json"),
+      fetch: validFetch,
+    });
+    expect(await okClient.getChangelog({ feedUrl, channel: "stable" })).toEqual(
+      SAMPLE_FEED,
+    );
+    expect(validRequested).toEqual([
+      "https://cdn.example.com/linger/channels/stable/changelog.json",
+      "https://objects.cdn.example.com/v0.4.0/changelog.json",
+    ]);
+  });
 });

@@ -881,7 +881,7 @@
 
 .linger-gift-popover {
   position: fixed;
-  left: 68px;
+  left: 16px;
   bottom: 16px;
   z-index: 55;
   width: min(356px, calc(100vw - 24px));
@@ -896,12 +896,21 @@
   animation: linger-upd-sheet-in 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.linger-gift-popover:focus {
+  outline: none;
+}
+
+.linger-gift-popover:focus-visible {
+  outline: 2px solid var(--app-ring);
+  outline-offset: 2px;
+}
+
 @media (max-width: 767px) {
   .linger-gift-popover {
-    left: 12px;
-    right: 12px;
+    left: 12px !important;
+    right: 12px !important;
+    bottom: 12px !important;
     width: auto;
-    bottom: 16px;
   }
 }
 
@@ -911,7 +920,7 @@
   max-width: none;
   max-height: calc(100dvh - 32px);
   padding: 0;
-  overflow: hidden;
+  overflow-y: auto;
   border-radius: 18px;
   border: 1px solid hsl(var(--town-border));
   background: hsl(var(--town-popover));
@@ -1019,6 +1028,20 @@
   border: 1px solid var(--app-border);
 }
 
+.linger-gift-for-you {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 560;
+  line-height: 1.25;
+  background: var(--app-status-warning-surface);
+  color: var(--app-status-warning-text);
+  border: 1px solid var(--app-status-warning-border);
+}
+
 .linger-gift-top-title {
   margin: 0;
   font-size: 13.5px;
@@ -1073,39 +1096,67 @@
   color: var(--app-muted);
 }
 
+.linger-gift-error {
+  color: var(--app-status-danger-text);
+}
+
 .linger-gift-folded-list {
   margin: 0;
   padding: 0;
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 .linger-gift-folded-item {
-  position: relative;
-  padding-left: 12px;
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--app-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  min-width: 0;
 }
 
-.linger-gift-folded-item::before {
-  content: "";
-  position: absolute;
-  left: 2px;
-  top: 7px;
+.linger-gift-folded-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--app-ink);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease;
+}
+
+.linger-gift-folded-btn:hover {
+  background: var(--app-surface-soft);
+  border-color: var(--app-border);
+}
+
+.linger-gift-folded-btn:focus-visible {
+  outline: 2px solid var(--app-ring);
+  outline-offset: 1px;
+}
+
+.linger-gift-folded-dot {
   width: 4px;
   height: 4px;
   border-radius: 999px;
+  flex-shrink: 0;
   background: hsl(var(--town-muted-foreground) / 0.55);
 }
 
 .linger-gift-folded-title {
   color: var(--app-ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .linger-gift-folded-more {
@@ -1170,6 +1221,7 @@
 }
 
 @media (max-width: 767px), (pointer: coarse) {
+  .linger-gift-folded-btn,
   .linger-gift-try-btn,
   .linger-gift-gotit-btn {
     min-height: 44px;
@@ -1181,6 +1233,7 @@
   .linger-gift-orb-tooltip,
   .linger-gift-popover,
   .linger-gift-close,
+  .linger-gift-folded-btn,
   .linger-gift-try-btn,
   .linger-gift-gotit-btn {
     transition: none !important;

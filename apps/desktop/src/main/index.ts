@@ -302,7 +302,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const shellDaemonPath = daemonExecutable();
   const nodeBinaryName = process.platform === "win32" ? "node.exe" : "node";
   const bundleStoreRef: { current?: BundleStoreModule } = {};
+  const bundleUpdaterRef: { current?: BundleUpdaterModule } = {};
   const releaseOrchestratorRef: { current?: ReleaseOrchestratorModule } = {};
+  const healthWatchdogRef: { current?: HealthWatchdogModule } = {};
   const switchReleaseServicesRef: {
     current?: (
       release: LocalReleaseDescriptor,
@@ -514,6 +516,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       },
       isTransitioning: () =>
         releaseOrchestratorRef.current?.isTransitioning() ?? false,
+      getBundleUpdaterState: () => bundleUpdaterRef.current?.state(),
+      getOrchestratorState: () => releaseOrchestratorRef.current?.state(),
+      stopWatchdogObservation: () => {
+        healthWatchdogRef.current?.stopObservation();
+      },
       onRollbackComplete: ({ scope }) => {
         if (scope === "web") {
           windows.webContents()?.reloadIgnoringCache();
@@ -682,6 +689,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       ? { checkIntervalMs: bundleCheckIntervalMs }
       : {}),
   });
+  bundleUpdaterRef.current = bundleUpdater;
   const dbBackupHooks = createV2DatabaseBackupHooks({
     getHome: () => bundleStore.home,
     installerDirectory: path.join(here, "../installer"),
@@ -690,6 +698,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   });
 
   const healthWatchdog = new HealthWatchdogModule();
+  healthWatchdogRef.current = healthWatchdog;
   const healthGateTimeoutMs =
     !app.isPackaged && process.env.LINGER_HEALTH_GATE_TIMEOUT_MS
       ? Number(process.env.LINGER_HEALTH_GATE_TIMEOUT_MS)
@@ -803,6 +812,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
 
   const releaseOrchestrator = new ReleaseOrchestratorModule({
     deferStartupRecovery: true,
+    isRollbackInProgress: () => updater.isRollingBack(),
     activeOperations: () =>
       daemon.running() +
       daemon.modelInvokes() +
@@ -1142,7 +1152,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           typeof __BUNDLED_CHANGELOG__ !== "undefined"
             ? __BUNDLED_CHANGELOG__
             : null,
-        fetch: outboundFetch,
+        fetch: bundleUpdateFetch,
         log,
       }),
     }),

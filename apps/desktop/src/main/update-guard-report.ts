@@ -1,6 +1,5 @@
 import { existsSync } from "node:fs";
 import os from "node:os";
-import path from "node:path";
 
 import type {
   BundleModuleId,
@@ -30,11 +29,17 @@ import { redactServiceLogText } from "./v2-service-logs.js";
 const MAX_GUARD_HISTORY_ENTRIES = 10;
 const MAX_HISTORY_REASON_CHARS = 240;
 const MODULE_IDS: readonly BundleModuleId[] = ["web", "backend"];
+const SAFE_SERVICE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,40}$/;
 
+// Match host filesystem paths including space-containing OS directories (e.g.
+// `/Users/alice/Library/Application Support/Linger/config.json`, `~/Library/Application Support/...`,
+// `C:\Users\Alice Smith\AppData\...`) before `homeRedactor` runs so neither
+// tilde prefixes nor trailing path segments survive.
 const HOST_PATH_PATTERNS: readonly RegExp[] = [
-  /(?:[A-Za-z]:\\[^\s"'`<>|;,)]+)/g,
-  /(?:\/(?:Users|home|var|tmp|private|opt|etc|Volumes|Applications|Library)\/[^\s"'`<>|;,)]+)/g,
-  /(?:\b(?:backups|state|releases|store)\/[^\s"'`<>|;,)]+)/g,
+  /[A-Za-z]:\\(?:[^\s"'`<>|;,)/\\]+(?: (?!and |or |to |from |with |in |at |for |on |by |of |failed |error )[^\s"'`<>|;,)/\\]+){0,3}(?=\\)|[^\s"'`<>|;,)/\\]+)(?:\\(?:[^\s"'`<>|;,)/\\]+(?: (?!and |or |to |from |with |in |at |for |on |by |of |failed |error )[^\s"'`<>|;,)/\\]+){0,3}(?=\\)|[^\s"'`<>|;,)/\\]+))*/g,
+  /~\\(?:[^\s"'`<>|;,)/\\]+(?: (?!and |or |to |from |with |in |at |for |on |by |of |failed |error )[^\s"'`<>|;,)/\\]+){0,3}(?=\\)|[^\s"'`<>|;,)/\\]+)(?:\\(?:[^\s"'`<>|;,)/\\]+(?: (?!and |or |to |from |with |in |at |for |on |by |of |failed |error )[^\s"'`<>|;,)/\\]+){0,3}(?=\\)|[^\s"'`<>|;,)/\\]+))*/g,
+  /(?:~|\/(?:Users|home|var|tmp|private|opt|etc|Volumes|Applications|Library))(?:\/(?:[^\s"'`<>|;,):/\\]+(?: (?!and |or |to |from |with |in |at |for |on |by |of |failed |error )[^\s"'`<>|;,):/\\]+){0,3}(?=\/)|[^\s"'`<>|;,):/\\]+))+/g,
+  /\b(?:backups|state|releases|store)(?:\/[^\s"'`<>|;,):/\\]+)+/g,
 ];
 
 const MANUAL_RECOVERY_HINTS: Readonly<
@@ -64,6 +69,7 @@ export type RollbackBundleStoreView = Pick<
   | "hasVerifiedNodeDeps"
   | "isDenylisted"
   | "moduleRelativePath"
+  | "nodeDepsRelativePath"
 >;
 
 export interface UpdaterStateSnapshot {
@@ -75,7 +81,10 @@ export interface RollbackEligibilityInput {
   readonly bundleStore?: RollbackBundleStoreView;
   readonly shellVersion: string;
   readonly updaterState?: UpdaterStateSnapshot;
+  readonly bundleUpdaterState?: UpdaterStateSnapshot;
+  readonly orchestratorState?: UpdaterStateSnapshot;
   readonly orchestratorTransitioning?: boolean;
+  readonly rollbackInProgress?: boolean;
   readonly activeOperations?: number;
   readonly voiceIdle?: boolean;
 }
@@ -93,15 +102,25 @@ export type RollbackEligibilityResult =
       readonly capability: DesktopUpdateRollbackCapability;
     };
 
+function scrubHostPaths(value: string): string {
+  let cleaned = value;
+  for (const pattern of HOST_PATH_PATTERNS) {
+    cleaned = cleaned.replace(pattern, "[redacted-path]");
+  }
+  return cleaned;
+}
+
 export function sanitizeHistoryReason(
   rawReason: string,
   homeDir = os.homedir(),
 ): string {
   const withoutHome = homeRedactor(homeDir);
-  let cleaned = withoutHome(redactDiagnostics(redactServiceLogText(rawReason)));
-  for (const pattern of HOST_PATH_PATTERNS) {
-    cleaned = cleaned.replace(pattern, "[redacted-path]");
-  }
+  // Run HOST_PATH_PATTERNS BEFORE `homeRedactor` so absolute paths containing
+  // spaces (e.g. `Library/Application Support/...`) are stripped intact, then
+  // normalize any custom homeDir via `homeRedactor` and scrub any residual `~/`.
+  let cleaned = scrubHostPaths(redactServiceLogText(rawReason));
+  cleaned = scrubHostPaths(withoutHome(cleaned));
+  cleaned = redactDiagnostics(cleaned);
   cleaned = cleaned.replace(/\s+/g, " ").trim();
   if (!cleaned) return "Automatic rollback recorded";
   return cleaned.length > MAX_HISTORY_REASON_CHARS
@@ -129,12 +148,16 @@ export function redactRollbackHistoryEntries(
         )
       : [];
     const failedServices = Array.isArray(entry.failedServices)
-      ? (entry.failedServices as readonly unknown[])
-          .filter(
-            (svc: unknown): svc is string =>
-              typeof svc === "string" && svc.trim().length > 0,
-          )
-          .slice(0, 10)
+      ? Array.from(
+          new Set(
+            (entry.failedServices as readonly unknown[])
+              .filter((svc: unknown): svc is string => typeof svc === "string")
+              .map((svc) => svc.trim())
+              .filter(
+                (svc) => SAFE_SERVICE_NAME_RE.test(svc) && !svc.includes(".."),
+              ),
+          ),
+        ).slice(0, 10)
       : [];
     items.push({
       timestamp: entry.timestamp,
@@ -180,12 +203,24 @@ async function verifyReleaseBundleIntegrity(
       return false;
     }
   }
-  if (release.infra.nodeDeps.startsWith("infra/node-deps/")) {
-    const shortId = path.basename(release.infra.nodeDeps);
+  const nodeDepsPrefix = "infra/node-deps/";
+  if (!release.infra.nodeDeps.startsWith(nodeDepsPrefix)) {
+    return false;
+  }
+  const shortId = release.infra.nodeDeps.slice(nodeDepsPrefix.length);
+  try {
+    if (
+      !shortId ||
+      release.infra.nodeDeps !== bundleStore.nodeDepsRelativePath(shortId)
+    ) {
+      return false;
+    }
     const verifiedDeps = await bundleStore
       .hasVerifiedNodeDeps(shortId)
       .catch(() => false);
     if (!verifiedDeps) return false;
+  } catch {
+    return false;
   }
   return true;
 }
@@ -209,6 +244,15 @@ function isShellCompatibleWithRelease(
       compareVersions(shellVersion, release.compat.maxShellVersion) > 0)
   ) {
     return false;
+  }
+  // Shell-origin baseline modules resolve to binaries inside the currently
+  // installed desktop shell; prevent fake rollbacks after a shell upgrade by
+  // requiring exact `originAppVersion === shellVersion`.
+  for (const modId of MODULE_IDS) {
+    const entry = release.modules[modId];
+    if (entry?.source === "shell" && entry.originAppVersion !== shellVersion) {
+      return false;
+    }
   }
   return true;
 }
@@ -362,15 +406,27 @@ export async function evaluateRollbackEligibility(
   const writeFenceActive = existsSync(bundleStore.upgradeWriteFencePath);
   const updaterBusy =
     input.updaterState !== undefined &&
-    (input.updaterState.kind === "downloading" ||
+    (input.updaterState.kind === "checking" ||
+      input.updaterState.kind === "downloading" ||
       input.updaterState.kind === "installing" ||
       input.updaterState.kind === "waiting");
+  const bundleUpdaterBusy =
+    input.bundleUpdaterState !== undefined &&
+    (input.bundleUpdaterState.kind === "checking" ||
+      input.bundleUpdaterState.kind === "downloading");
+  const orchestratorBusy =
+    input.orchestratorTransitioning === true ||
+    (input.orchestratorState !== undefined &&
+      (input.orchestratorState.kind === "waiting" ||
+        input.orchestratorState.kind === "applying"));
 
   if (
     pendingPtr ||
     writeFenceActive ||
     updaterBusy ||
-    input.orchestratorTransitioning === true
+    bundleUpdaterBusy ||
+    orchestratorBusy ||
+    input.rollbackInProgress === true
   ) {
     return unavailableResult("update_in_progress", {
       targetVersion: previousRelease.appVersion,
@@ -418,7 +474,10 @@ export interface BuildUpdateGuardReportInput {
   readonly bundleStore?: RollbackBundleStoreView;
   readonly attachTelemetry?: DaemonAttachTelemetry;
   readonly updaterState?: UpdaterStateSnapshot;
+  readonly bundleUpdaterState?: UpdaterStateSnapshot;
+  readonly orchestratorState?: UpdaterStateSnapshot;
   readonly orchestratorTransitioning?: boolean;
+  readonly rollbackInProgress?: boolean;
   readonly activeOperations?: number;
   readonly voiceIdle?: boolean;
   readonly homeDir?: string;
@@ -482,7 +541,10 @@ export async function buildUpdateGuardReport(
       bundleStore,
       shellVersion,
       updaterState: input.updaterState,
+      bundleUpdaterState: input.bundleUpdaterState,
+      orchestratorState: input.orchestratorState,
       orchestratorTransitioning: input.orchestratorTransitioning,
+      rollbackInProgress: input.rollbackInProgress,
       activeOperations: input.activeOperations,
       voiceIdle: input.voiceIdle,
     }),

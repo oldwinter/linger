@@ -1028,14 +1028,45 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
 
     const topCard = within(card).getByTestId("desktop-whats-new-top-highlight");
     expect(topCard).toHaveTextContent("Streaming Voice Mode");
+    // Personalized Top-1 (score > 0) displays subtle "For you" micro-badge.
+    expect(
+      within(topCard).getByTestId("desktop-whats-new-for-you"),
+    ).toHaveTextContent("For you");
     // HTML tags and javascript: URIs are stripped cleanly.
     expect(topCard.innerHTML).not.toContain("<script");
     expect(topCard.textContent).not.toContain("javascript:");
 
-    // Remaining highlights from both 0.4.0 and 0.3.9 are folded as compact titles.
+    // Popover mode portals to document.body so it survives hidden drawer parents.
+    const popoverEl = card.closest("aside.linger-gift-popover");
+    expect(popoverEl?.parentElement).toBe(document.body);
+
+    // Remaining highlights from both 0.4.0 and 0.3.9 are clickable buttons in the folded list.
     const folded = within(card).getByTestId("desktop-whats-new-folded-list");
-    expect(within(folded).getByText("Dual-engine local models")).toBeVisible();
-    expect(within(folded).getByText("Wiki report heatmap")).toBeVisible();
+    const modelBtn = within(folded).getByRole("button", {
+      name: "Dual-engine local models",
+    });
+    expect(modelBtn).toBeVisible();
+    expect(
+      within(folded).getByRole("button", { name: "Wiki report heatmap" }),
+    ).toBeVisible();
+
+    // Clicking a folded item swaps it into the featured preview box in-place and hides "For you" (score === 0).
+    fireEvent.click(modelBtn);
+    expect(
+      within(card).getByTestId("desktop-whats-new-top-highlight"),
+    ).toHaveTextContent("Dual-engine local models");
+    expect(
+      within(card).getByTestId("desktop-whats-new-top-highlight"),
+    ).toHaveTextContent("Faster startup on Apple silicon.");
+    expect(within(card).queryByTestId("desktop-whats-new-for-you")).toBeNull();
+    // Previously featured Voice Mode moved into the folded list; clicking it swaps back cleanly.
+    const swappedBackBtn = within(
+      within(card).getByTestId("desktop-whats-new-folded-list"),
+    ).getByRole("button", { name: /Streaming Voice Mode/ });
+    fireEvent.click(swappedBackBtn);
+    expect(
+      within(card).getByTestId("desktop-whats-new-for-you"),
+    ).toHaveTextContent("For you");
 
     // Real 1-line Guard Report is displayed at the bottom.
     expect(
@@ -1053,11 +1084,22 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     const giftOrb = screen.getByTestId("desktop-whats-new-orb");
     expect(giftOrb).toBeVisible();
 
-    // Reopening via Gift orb and clicking Try it navigates to the live route & marks seen.
+    // Reopening via Gift orb moves focus into popover; Escape restores focus back to Gift orb.
     fireEvent.click(giftOrb);
     const reopenedCard = await screen.findByTestId("desktop-whats-new-card");
+    const reopenedPopover = reopenedCard.closest("aside.linger-gift-popover");
+    expect(document.activeElement).toBe(reopenedPopover);
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByTestId("desktop-whats-new-card")).toBeNull(),
+    );
+    await waitFor(() => expect(document.activeElement).toBe(giftOrb));
+
+    // Reopening again and clicking Try it navigates to the live route & marks seen.
+    fireEvent.click(giftOrb);
+    const reopenedAgain = await screen.findByTestId("desktop-whats-new-card");
     fireEvent.click(
-      within(reopenedCard).getByTestId("desktop-whats-new-try-btn"),
+      within(reopenedAgain).getByTestId("desktop-whats-new-try-btn"),
     );
     await waitFor(() => {
       expect(window.location.pathname).toBe("/t/tenant-42/settings/voice");
@@ -1091,6 +1133,9 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     expect(giftCss).not.toMatch(/\brgba?\s*\(/i);
     expect(giftCss).toContain("-webkit-app-region: no-drag");
     expect(giftCss).toContain("prefers-reduced-motion: reduce");
+    expect(giftCss).toMatch(
+      /\.app-dialog\.linger-gift-modal[\s\S]*?overflow-y:\s*auto/,
+    );
 
     const giftMsgKeys = Object.keys(desktopUpdateMessages).filter((k) =>
       k.startsWith("gift"),
@@ -1112,5 +1157,138 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     }
     expect(desktopUpdateMessages.giftTitle.source).toBe("What's New Highlight");
     expect(zhCN.desktopUpdate.giftTitle).toBe("\u65b0\u7248\u672c\u4eae\u70b9");
+    expect(desktopUpdateMessages.giftForYou.source).toBe("For you");
+    expect(zhCN.desktopUpdate.giftForYou).toBe("\u4e3a\u4f60\u7cbe\u9009");
+  });
+
+  it("preserves multi-version replay highlights after marking seen and shows explicit loading & error states", async () => {
+    const replayFeed: DesktopChangelogFeed = {
+      schema: 1,
+      generatedAt: "2026-12-09T00:00:00Z",
+      releases: [
+        {
+          version: "0.3.11",
+          publishedAt: "2026-12-09",
+          zh: { headline: "0.3.11 fixes", highlights: [], fixes: ["Bug fix"] },
+          en: { headline: "0.3.11 fixes", highlights: [], fixes: ["Bug fix"] },
+        },
+        {
+          version: "0.3.9",
+          publishedAt: "2026-12-07",
+          zh: {
+            headline: "0.3.9 features",
+            highlights: [
+              {
+                icon: "sparkles",
+                title: "Knowledge Graph Canvas",
+                summary: "Visual map of linked Wiki pages.",
+                module: "wiki",
+              },
+            ],
+            fixes: [],
+          },
+          en: {
+            headline: "0.3.9 features",
+            highlights: [
+              {
+                icon: "sparkles",
+                title: "Knowledge Graph Canvas",
+                summary: "Visual map of linked Wiki pages.",
+                module: "wiki",
+              },
+            ],
+            fixes: [],
+          },
+        },
+      ],
+    };
+
+    let resolveChangelog!: (feed: DesktopChangelogFeed | null) => void;
+    let rejectNext = false;
+    const getChangelog = vi.fn(
+      () =>
+        new Promise<DesktopChangelogFeed | null>((resolve, reject) => {
+          if (rejectNext) {
+            reject(new Error("offline"));
+            return;
+          }
+          resolveChangelog = resolve;
+        }),
+    );
+
+    installMockUpdater({
+      initialState: { kind: "idle" },
+      info: {
+        appVersion: "0.3.11",
+        shellVersion: "0.3.11",
+        lastSeenChangelogVersion: "0.3.11",
+      },
+      guardReport: {
+        currentVersion: "0.3.11",
+        shellVersion: "0.3.11",
+        channel: "stable",
+        upgradedFrom: "0.3.7",
+        lastSeenChangelogVersion: "0.3.11",
+        daemonTelemetry: {
+          attached: false,
+          detachedDaemonsKept: 0,
+          keptActiveOperations: 0,
+          pendingBinaryRotation: false,
+          autoResumedTasks: 0,
+        },
+        rollback: {
+          available: false,
+          rollbackSafe: false,
+          bundleVerified: false,
+          reason: "no_previous_release",
+        },
+        history: [],
+      },
+    });
+    const host = (
+      window as { lingerDesktop?: { update: Record<string, unknown> } }
+    ).lingerDesktop!;
+    host.update.getChangelog = getChangelog;
+
+    render(<DesktopUpdateEntry />);
+    await waitFor(() => expect(openDesktopWhatsNewPanel()).toBe(true));
+
+    // While replay changelog fetch is pending, shows loading indicator (NOT bug-fix fallback copy).
+    const loadingCard = await screen.findByTestId("desktop-whats-new-card");
+    expect(
+      within(loadingCard).getByTestId("desktop-whats-new-loading"),
+    ).toBeVisible();
+    expect(
+      within(loadingCard).queryByTestId("desktop-whats-new-fallback"),
+    ).toBeNull();
+
+    // Once resolved, merges (0.3.7, 0.3.11] and renders the intermediate 0.3.9 highlight.
+    await act(async () => {
+      resolveChangelog(replayFeed);
+    });
+    expect(
+      await within(loadingCard).findByTestId("desktop-whats-new-top-highlight"),
+    ).toHaveTextContent("Knowledge Graph Canvas");
+    expect(within(loadingCard).getByText("0.3.7 \u2192 0.3.11")).toBeVisible();
+
+    fireEvent.click(
+      within(loadingCard).getByTestId("desktop-whats-new-got-it"),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("desktop-whats-new-card")).toBeNull(),
+    );
+
+    // When replay changelog fetch fails, displays explicit error copy rather than bug-fix fallback.
+    rejectNext = true;
+    act(() => {
+      expect(openDesktopWhatsNewPanel()).toBe(true);
+    });
+    const errorCard = await screen.findByTestId("desktop-whats-new-card");
+    expect(
+      await within(errorCard).findByTestId("desktop-whats-new-error"),
+    ).toHaveTextContent(desktopUpdateMessages.giftLoadError.source);
+    expect(
+      within(errorCard).queryByTestId("desktop-whats-new-fallback"),
+    ).toBeNull();
   });
 });

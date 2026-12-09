@@ -156,9 +156,14 @@ export function DesktopUpdateRuntime() {
   const [unboxCheckedKey, setUnboxCheckedKey] = useState<string>("");
   const [giftCardOpen, setGiftCardOpen] = useState(false);
   const [giftCardReplay, setGiftCardReplay] = useState(false);
+  const [giftFocusOnOpen, setGiftFocusOnOpen] = useState(false);
+  const [giftReplayLoading, setGiftReplayLoading] = useState(false);
+  const [giftReplayError, setGiftReplayError] = useState(false);
   const [giftDismissedVersion, setGiftDismissedVersion] = useState<string>("");
   const autoOpenedKeyRef = useRef<string>("");
   const silentMarkedKeyRef = useRef<string>("");
+  const replaySeqRef = useRef(0);
+  const giftOrbRef = useRef<HTMLButtonElement>(null);
   const routerNavigateRef = useRef<((to: string) => void) | null>(null);
 
   const handleRouterNavigateReady = useCallback(
@@ -175,21 +180,39 @@ export function DesktopUpdateRuntime() {
   }, []);
 
   const openWhatsNewReplay = useCallback(() => {
+    const seq = ++replaySeqRef.current;
     setOpen(false);
     setGiftCardReplay(true);
+    setGiftFocusOnOpen(false);
+    setGiftReplayError(false);
     setGiftCardOpen(true);
     if (api?.getChangelog) {
+      setGiftReplayLoading(true);
       void api
         .getChangelog()
         .then((feed) => {
-          if (feed) setUnboxFeed(feed);
+          if (replaySeqRef.current !== seq) return;
+          setGiftReplayLoading(false);
+          if (feed) {
+            setUnboxFeed(feed);
+            setGiftReplayError(false);
+          } else {
+            setGiftReplayError(true);
+          }
         })
-        .catch(() => undefined);
+        .catch(() => {
+          if (replaySeqRef.current !== seq) return;
+          setGiftReplayLoading(false);
+          setGiftReplayError(true);
+        });
+    } else {
+      setGiftReplayLoading(false);
     }
     if (api?.getGuardReport) {
       void api
         .getGuardReport()
         .then((report) => {
+          if (replaySeqRef.current !== seq) return;
           if (report) setGuardReport(report);
         })
         .catch(() => undefined);
@@ -329,19 +352,22 @@ export function DesktopUpdateRuntime() {
   }, [api, unseenRange.shouldCheck, unboxRangeKey, unboxCheckedKey]);
 
   const activeChangelogFeed = unboxFeed ?? changelogResult?.feed ?? null;
+  const effectiveBaselineVersion = giftCardReplay
+    ? (unseenRange.baselineVersion ?? guardReport?.upgradedFrom)
+    : unseenRange.baselineVersion;
 
   const mergedUnbox = useMemo(
     () =>
       mergeReleaseHighlights({
         feed: activeChangelogFeed,
-        baselineVersion: unseenRange.baselineVersion,
+        baselineVersion: effectiveBaselineVersion,
         currentVersion,
         isZh,
         replayLatest: giftCardReplay,
       }),
     [
       activeChangelogFeed,
-      unseenRange.baselineVersion,
+      effectiveBaselineVersion,
       currentVersion,
       isZh,
       giftCardReplay,
@@ -401,6 +427,8 @@ export function DesktopUpdateRuntime() {
     }
     autoOpenedKeyRef.current = unboxRangeKey;
     setGiftCardReplay(false);
+    setGiftFocusOnOpen(false);
+    setGiftReplayError(false);
     setGiftCardOpen(true);
   }, [hasUnseenHighlights, open, orbKind, unboxRangeKey]);
 
@@ -420,11 +448,17 @@ export function DesktopUpdateRuntime() {
   const handleGiftCollapse = useCallback(() => {
     setGiftCardOpen(false);
     setGiftCardReplay(false);
+    setGiftFocusOnOpen(false);
+    setGiftReplayLoading(false);
+    setGiftReplayError(false);
   }, []);
 
   const handleGiftAcknowledge = useCallback(() => {
     setGiftCardOpen(false);
     setGiftCardReplay(false);
+    setGiftFocusOnOpen(false);
+    setGiftReplayLoading(false);
+    setGiftReplayError(false);
     if (normalizedCurrentVersion) {
       setGiftDismissedVersion(normalizedCurrentVersion);
       setInfo((prev) =>
@@ -685,8 +719,12 @@ export function DesktopUpdateRuntime() {
           data-testid="desktop-whats-new-orb"
           onClick={() => {
             setGiftCardReplay(false);
+            setGiftReplayLoading(false);
+            setGiftReplayError(false);
+            setGiftFocusOnOpen(true);
             setGiftCardOpen((prev) => !prev);
           }}
+          ref={giftOrbRef}
           type="button"
         >
           <span
@@ -704,10 +742,14 @@ export function DesktopUpdateRuntime() {
       {giftCardOpen ? (
         <Suspense fallback={null}>
           <LazyDesktopWhatsNewCard
+            anchorRef={giftOrbRef}
             currentVersion={currentVersion}
+            focusOnOpen={giftFocusOnOpen}
             foldedHighlights={rankedUnbox.foldedHighlights}
             guardReport={guardReport}
             hiddenCount={rankedUnbox.hiddenCount}
+            loadError={giftCardReplay && giftReplayError}
+            loading={giftCardReplay && giftReplayLoading}
             mode={giftCardReplay ? "modal" : "popover"}
             onAcknowledge={handleGiftAcknowledge}
             onCollapse={handleGiftCollapse}
