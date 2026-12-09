@@ -1,12 +1,20 @@
-// Typed IPC contract for Tailscale Mesh (Hub-and-Spoke multi-device networking)
-// shared between the Desktop main process, preload bridge, and Web UI.
+// Typed IPC contract for Multi-Device Mesh (LAN & Tailscale Hub-and-Spoke
+// networking) shared between the Desktop main process, preload bridge, and Web UI.
 
 export const DEFAULT_TAILSCALE_MESH_PORT = 48220;
 
 export interface TailscaleMeshConfigState {
   readonly enabled: boolean;
   readonly port: number;
+  readonly allowLan: boolean;
   readonly customHost?: string;
+}
+
+export type TailscaleMeshEndpointKind = "custom" | "tailscale" | "lan";
+
+export interface TailscaleMeshEndpoint {
+  readonly url: string;
+  readonly kind: TailscaleMeshEndpointKind;
 }
 
 export interface TailscalePeerView {
@@ -43,6 +51,8 @@ export interface TailscaleMeshState {
   readonly hubListenPort?: number;
   readonly hubError?: string;
   readonly hubUrls: readonly string[];
+  readonly hubEndpoints: readonly TailscaleMeshEndpoint[];
+  readonly lanAddresses: readonly string[];
   readonly currentServerUrl?: string;
   readonly hostName: string;
   readonly hasLocalInstance: boolean;
@@ -58,10 +68,11 @@ export type TailscaleMeshCommand =
       readonly patch: Partial<{
         readonly enabled: boolean;
         readonly port: number;
+        readonly allowLan: boolean;
         readonly customHost: string | null;
       }>;
     }
-  | { readonly op: "invite.create" }
+  | { readonly op: "invite.create"; readonly hubUrl?: string }
   | { readonly op: "invite.revoke" }
   | { readonly op: "refresh" }
   | { readonly op: "hub.join"; readonly target: string }

@@ -54,6 +54,9 @@ export type MobileCompanionConfig = z.infer<typeof mobileCompanionConfig>;
 const tailscaleMeshConfig = z.object({
   enabled: z.boolean().default(false),
   port: z.number().int().min(1024).max(65535).default(48220),
+  // Persisted pre-LAN configs default fail-closed to Tailscale-only; fresh
+  // unconfigured installs default to LAN + Tailscale in TailscaleMeshModule.
+  allowLan: z.boolean().default(false),
   customHost: z.string().trim().min(1).max(255).optional(),
 });
 export type TailscaleMeshConfig = z.infer<typeof tailscaleMeshConfig>;

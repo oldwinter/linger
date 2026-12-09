@@ -9,7 +9,7 @@ import {
   normalizeNoProxy,
   parseProxyUrl,
 } from "@linger/local-installation/service-proxy";
-import { isTailscaleHost } from "./companion/network.js";
+import { isPrivateLanHost, isTailscaleHost } from "./companion/network.js";
 
 // The voice websocket the services open; a PAC script is evaluated for it.
 const SONIOX_URL = "wss://stt-rt.soniox.com/transcribe-websocket";
@@ -234,9 +234,9 @@ export async function processProxyEnv(
     for (const raw of options.directUrls) {
       const target = nonLoopbackProxyHost(raw);
       if (!target) continue;
-      // Tailscale overlay traffic must always stay direct even when a local
-      // HTTP/TUN proxy (e.g. Clash/FlClash/Surge) is active on the host.
-      if (isTailscaleHost(target.host)) {
+      // Local LAN and Tailscale overlay traffic must always stay direct even
+      // when a local HTTP/TUN proxy (e.g. Clash/FlClash/Surge) is active.
+      if (isTailscaleHost(target.host) || isPrivateLanHost(target.host)) {
         extraNoProxy.push(target.host);
         continue;
       }

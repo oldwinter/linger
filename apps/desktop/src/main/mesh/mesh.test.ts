@@ -20,6 +20,7 @@ import {
 } from "./invite.js";
 import { TailscaleMeshModule } from "./module.js";
 import {
+  buildHubReachableEndpoints,
   buildHubReachableUrls,
   parseTailscaleStatusJson,
   probeTailscaleStatus,
@@ -198,6 +199,42 @@ describe("TailscaleMeshGateway", () => {
     expect(isAllowedMeshPeerIp("192.168.1.50")).toBe(false);
     expect(isAllowedMeshPeerIp("10.0.0.5")).toBe(false);
     expect(isAllowedMeshPeerIp("8.8.8.8")).toBe(false);
+
+    // Opt-in LAN mode allows RFC 1918 IPv4 and IPv6 ULA peers while still
+    // rejecting public internet and proxy TUN fake-IP ranges.
+    expect(
+      isAllowedMeshPeerIp("192.168.1.50", {
+        allowLan: true,
+        allowLoopback: false,
+      }),
+    ).toBe(true);
+    expect(
+      isAllowedMeshPeerIp("::ffff:10.0.0.5", {
+        allowLan: true,
+        allowLoopback: false,
+      }),
+    ).toBe(true);
+    expect(
+      isAllowedMeshPeerIp("172.16.20.4", {
+        allowLan: true,
+        allowLoopback: false,
+      }),
+    ).toBe(true);
+    expect(
+      isAllowedMeshPeerIp("fd12:3456::9", {
+        allowLan: true,
+        allowLoopback: false,
+      }),
+    ).toBe(true);
+    expect(
+      isAllowedMeshPeerIp("198.18.0.1", {
+        allowLan: true,
+        allowLoopback: false,
+      }),
+    ).toBe(false);
+    expect(
+      isAllowedMeshPeerIp("8.8.8.8", { allowLan: true, allowLoopback: false }),
+    ).toBe(false);
   });
 
   it("rewrites loopback enrollment gateway_url and install script origins", () => {
@@ -685,5 +722,181 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
       undefined,
     );
     expect(setServerMock).not.toHaveBeenCalled();
+
+    // Valid LAN target is also accepted and triggers confirmation.
+    confirmJoin.mockClear();
+    await mesh.runCommand({
+      op: "hub.join",
+      target: "192.168.1.55:48220",
+    });
+    expect(confirmJoin).toHaveBeenCalledWith(
+      "http://192.168.1.55:48220",
+      undefined,
+    );
+    expect(setServerMock).not.toHaveBeenCalled();
+  });
+
+  it("supports LAN-only Hub mode without Tailscale, endpoint-targeted invites, and live allowLan toggles", async () => {
+    const tmpDir = `${process.cwd()}/.linger-test-mesh-lan-${Date.now()}`;
+    const config = new ConfigStore(`${tmpDir}/config.json`, {
+      serverUrl: "http://127.0.0.1:3000",
+      localServer: true,
+      displayName: "Studio Mac",
+    });
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => undefined,
+    } as unknown as ModuleContext;
+
+    const mesh = new TailscaleMeshModule({
+      bindHost: "127.0.0.1",
+      defaultHostName: "Studio Mac",
+      resolveLocalEndpoints: async () => ({
+        webOrigin: "http://127.0.0.1:3000",
+        teamhubUrl: "http://127.0.0.1:8080",
+        root: tmpDir,
+      }),
+      discoverAddresses: () => ({
+        lan: ["192.168.1.10", "10.0.0.8"],
+        tailscale: [],
+        allIps: ["127.0.0.1", "192.168.1.10", "10.0.0.8"],
+      }),
+      probeTailscale: async () => ({
+        cliAvailable: false,
+        running: false,
+        addresses: [],
+        peers: [],
+      }),
+    });
+    cleanups.push(async () => {
+      await mesh.stop();
+      const { rm } = await import("node:fs/promises");
+      await rm(tmpDir, { recursive: true, force: true });
+    });
+
+    await mesh.start(ctx);
+
+    // Fresh unconfigured Desktop defaults allowLan to true so LAN devices can
+    // join immediately even without Tailscale installed.
+    expect(mesh.state().config.allowLan).toBe(true);
+    expect(mesh.state().lanAddresses).toEqual(["192.168.1.10", "10.0.0.8"]);
+
+    const enabled = await mesh.runCommand({
+      op: "config.update",
+      patch: { enabled: true, port: 48231 },
+    });
+    expect(enabled.hubRunning).toBe(true);
+    expect(enabled.hubUrls).toEqual([
+      "http://192.168.1.10:48231",
+      "http://10.0.0.8:48231",
+    ]);
+    expect(enabled.hubEndpoints).toEqual([
+      { url: "http://192.168.1.10:48231", kind: "lan" },
+      { url: "http://10.0.0.8:48231", kind: "lan" },
+    ]);
+
+    // Gateway accepts Host header matching the LAN IP when allowLan is true.
+    const lanHostStatus = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: enabled.hubListenPort,
+          path: "/__mesh/health",
+          headers: { host: `192.168.1.10:${enabled.hubListenPort}` },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(lanHostStatus).toBe(200);
+
+    // Invite can target a specific LAN endpoint.
+    const invited = await mesh.runCommand({
+      op: "invite.create",
+      hubUrl: "http://10.0.0.8:48231",
+    });
+    expect(invited.invite?.hubUrl).toBe("http://10.0.0.8:48231");
+    expect(parseMeshInvite(invited.invite!.inviteToken)?.hubUrl).toBe(
+      "http://10.0.0.8:48231",
+    );
+
+    // Rejects arbitrary URLs not active on this Hub.
+    await expect(
+      mesh.runCommand({
+        op: "invite.create",
+        hubUrl: "http://192.168.99.99:48231",
+      }),
+    ).rejects.toThrow("not active on this device");
+
+    // Disabling allowLan while keeping the same port restarts the gateway to
+    // reject LAN Host headers and revokes the now-unreachable LAN invite.
+    const tailscaleOnly = await mesh.runCommand({
+      op: "config.update",
+      patch: { allowLan: false },
+    });
+    expect(tailscaleOnly.config.allowLan).toBe(false);
+    expect(tailscaleOnly.hubUrls).toEqual([]);
+    expect(tailscaleOnly.invite).toBeUndefined();
+
+    const rejectedHostStatus = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: tailscaleOnly.hubListenPort,
+          path: "/__mesh/health",
+          headers: { host: `192.168.1.10:${tailscaleOnly.hubListenPort}` },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(rejectedHostStatus).toBe(403);
+
+    expect(
+      buildHubReachableEndpoints({
+        port: 48220,
+        tailscale: {
+          cliAvailable: false,
+          running: false,
+          addresses: [],
+          peers: [],
+        },
+        lanAddresses: ["192.168.1.10"],
+        allowLan: true,
+      }),
+    ).toEqual([{ url: "http://192.168.1.10:48220", kind: "lan" }]);
+  });
+
+  it("keeps persisted pre-LAN configs fail-closed (allowLan: false) when upgrading", async () => {
+    const { mkdir, writeFile, rm } = await import("node:fs/promises");
+    const tmpDir = `${process.cwd()}/.linger-test-mesh-compat-${Date.now()}`;
+    await mkdir(tmpDir, { recursive: true });
+    const configFile = `${tmpDir}/config.json`;
+    await writeFile(
+      configFile,
+      JSON.stringify({
+        serverUrl: "http://127.0.0.1:3000",
+        localServer: true,
+        tailscaleMesh: { enabled: true, port: 48220 },
+      }),
+      "utf8",
+    );
+    cleanups.push(async () => {
+      await rm(tmpDir, { recursive: true, force: true });
+    });
+
+    const config = new ConfigStore(configFile);
+    expect(config.get().tailscaleMesh?.allowLan).toBe(false);
   });
 });
