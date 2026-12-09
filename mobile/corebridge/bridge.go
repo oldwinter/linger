@@ -52,6 +52,7 @@ type Runtime struct {
 	osLocale   string
 	httpClient *http.Client
 	demo       *demoState
+	work       *workActionState
 	stopOnce   sync.Once
 }
 
@@ -1463,6 +1464,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			return data, code, err
 		}
 		if data, code, handled, err := r.dispatchRoomAdminAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchWorkAction(ctx, actionType, payload); handled {
 			return data, code, err
 		}
 		return nil, "UNKNOWN_ACTION", fmt.Errorf("corebridge: unknown action %q", actionType)
