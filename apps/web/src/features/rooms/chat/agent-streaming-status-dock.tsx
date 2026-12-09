@@ -1118,6 +1118,9 @@ function RoomExecutionDockBody({
 
   const hasForeground = entries.length > 0;
   const hasBackground = backgroundTasks.length > 0;
+  if (!hasBackground && tasksOpen) {
+    setTasksOpen(false);
+  }
   const dockMode =
     hasForeground && hasBackground
       ? "combined"
@@ -1269,8 +1272,10 @@ function RoomExecutionDockBody({
   return (
     // Sits directly above the composer in document flow so it never paints a
     // solid box over the latest Message or collides with JumpToLatestButton.
+    // Keep BackgroundTasksPopover outside `.room-notice-enter` so the row's
+    // enter animation never clips the upward-anchored popover.
     <div
-      className="@container relative room-notice-enter room-readable pb-1"
+      className="@container relative room-readable pb-1"
       data-dock-mode={dockMode}
       data-testid="agent-streaming-status-dock"
       onBlur={(event) => {
@@ -1295,40 +1300,42 @@ function RoomExecutionDockBody({
           tasks={sortedBackgroundTasks}
         />
       ) : null}
-      {hasForeground ? (
-        <ForegroundExecutionSection
-          backgroundChip={backgroundChip}
-          cancelRoomRun={cancelRoomRun}
-          detailsOpen={detailsOpen}
-          entries={entries}
-          hasBackground={hasBackground}
-          liveRunControls={liveRunControls}
-          onToggleDetails={toggleDetailsPanel}
-          onViewActivity={onViewActivity}
-          pauseRotation={hovered || tasksPopoverVisible}
-          runtimePresentationEventsByRunStatusId={
-            runtimePresentationEventsByRunStatusId
-          }
-          scopeKey={scopeKey}
-          t={t}
-          waitingDecisionSince={waitingDecisionSince}
-        />
-      ) : (
-        <BackgroundOnlyExecutionRow
-          currentNow={currentNow}
-          latestRunningTask={latestRunningTask}
-          onCancelTask={onCancelTask}
-          onOpenTask={onOpenTask}
-          onTogglePopover={toggleTasksPopover}
-          popoverId={tasksPopoverId}
-          popoverOpen={tasksPopoverVisible}
-          roomId={backgroundTaskControls?.roomId}
-          roomNamesById={backgroundTaskControls?.roomNamesById}
-          sortedTasks={sortedBackgroundTasks}
-          t={t}
-          waitingApprovalCount={waitingApprovalCount}
-        />
-      )}
+      <div className="room-notice-enter">
+        {hasForeground ? (
+          <ForegroundExecutionSection
+            backgroundChip={backgroundChip}
+            cancelRoomRun={cancelRoomRun}
+            detailsOpen={detailsOpen}
+            entries={entries}
+            hasBackground={hasBackground}
+            liveRunControls={liveRunControls}
+            onToggleDetails={toggleDetailsPanel}
+            onViewActivity={onViewActivity}
+            pauseRotation={hovered || tasksPopoverVisible}
+            runtimePresentationEventsByRunStatusId={
+              runtimePresentationEventsByRunStatusId
+            }
+            scopeKey={scopeKey}
+            t={t}
+            waitingDecisionSince={waitingDecisionSince}
+          />
+        ) : (
+          <BackgroundOnlyExecutionRow
+            currentNow={currentNow}
+            latestRunningTask={latestRunningTask}
+            onCancelTask={onCancelTask}
+            onOpenTask={onOpenTask}
+            onTogglePopover={toggleTasksPopover}
+            popoverId={tasksPopoverId}
+            popoverOpen={tasksPopoverVisible}
+            roomId={backgroundTaskControls?.roomId}
+            roomNamesById={backgroundTaskControls?.roomNamesById}
+            sortedTasks={sortedBackgroundTasks}
+            t={t}
+            waitingApprovalCount={waitingApprovalCount}
+          />
+        )}
+      </div>
     </div>
   );
 }
@@ -1377,6 +1384,8 @@ function BackgroundOnlyExecutionRow({
         data-testid="room-execution-warning-row"
       >
         <button
+          aria-controls={popoverOpen ? popoverId : undefined}
+          aria-expanded={popoverOpen}
           className="flex min-h-7 min-w-0 flex-1 items-center gap-2 text-left text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           onClick={onTogglePopover}
           type="button"
@@ -1495,6 +1504,8 @@ function BackgroundOnlyExecutionRow({
   return (
     <div className="flex min-h-8 max-w-full items-center gap-1">
       <button
+        aria-controls={popoverOpen ? popoverId : undefined}
+        aria-expanded={popoverOpen}
         className="flex min-h-7 min-w-0 flex-1 items-center gap-2 rounded-md px-1 text-left text-xs text-app-muted transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onClick={onTogglePopover}
         type="button"
