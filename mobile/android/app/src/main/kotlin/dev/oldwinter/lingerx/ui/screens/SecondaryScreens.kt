@@ -30,6 +30,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.BuildConfig
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.ActorDto
 import dev.oldwinter.lingerx.core.ActorRefDto
 import dev.oldwinter.lingerx.core.CoreScopeDto
 import dev.oldwinter.lingerx.core.DocsController
@@ -60,7 +63,12 @@ import dev.oldwinter.lingerx.core.LibraryScopeDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.core.WikiMemoryController
+import dev.oldwinter.lingerx.core.WorkController
+import dev.oldwinter.lingerx.core.WorkIssueFilterEngine
 import dev.oldwinter.lingerx.core.WorkItemDto
+import dev.oldwinter.lingerx.core.WorkPocketLogic
+import dev.oldwinter.lingerx.core.workCoreGateway
+import kotlinx.coroutines.flow.SharedFlow
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
@@ -77,64 +85,73 @@ import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 
 /**
- * Interactive Work tab for tasks, routines, and quick pocket notes.
- * Flush warm-paper list with 0.5dp inset hairlines, underline category tabs,
- * tactile check toggles, real agent avatars, and room jump navigation.
+ * Interactive Work tab for Issues & Tasks (filters, create, detail, assignees, comments,
+ * timeline, task execution), Scheduled Routines (create/edit cadence, Run Now, toggle, delete),
+ * and offline-resilient Pocket Notes (scratchpad, outbox durability, on-device Structure Note,
+ * and Send to Another Me).
  */
 @Composable
 fun WorkScreen(
-    items: List<WorkItemDto>,
+    availableRooms: List<RoomListItemDto>,
+    availableActors: List<ActorDto>,
     actorAvatars: Map<String, ResolvedAvatarDto>,
-    onToggleDone: (String) -> Unit,
-    onAddNote: (String) -> Unit,
+    currentActorId: String?,
+    nativeCoreActive: Boolean,
+    dirtyScopes: SharedFlow<List<String>>,
     onOpenRoom: (String) -> Unit,
-    onShowToast: (String) -> Unit,
+    onShowToast: (message: String, isError: Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
-    var activeCategory by rememberSaveable { mutableStateOf("task") }
-    var noteDraft by rememberSaveable { mutableStateOf("") }
-
-    val tasks = items.filter { it.category == "task" }
-    val routines = items.filter { it.category == "routine" }
-    val notes = items.filter { it.category == "note" }
-    val visibleItems = when (activeCategory) {
-        "routine" -> routines
-        "note" -> notes
-        else -> tasks
+    val scope = rememberCoroutineScope()
+    val controller = remember(nativeCoreActive) {
+        WorkController(
+            scope = scope,
+            gateway = workCoreGateway(nativeCoreActive),
+            onToast = onShowToast,
+        )
     }
-    val openCount = items.count { !it.isDone }
+    val ui by controller.state.collectAsState()
+    var activeSegment by rememberSaveable { mutableStateOf("issues") }
 
-    val justNowLabel = stringResource(R.string.common_just_now)
-    val doneLabel = stringResource(R.string.work_status_done)
-    val openLabel = stringResource(R.string.work_status_open)
-    val inProgressLabel = stringResource(R.string.work_status_in_progress)
+    LaunchedEffect(controller) {
+        controller.refreshAll()
+    }
+    LaunchedEffect(controller, dirtyScopes) {
+        dirtyScopes.collect { dirty ->
+            controller.onDirty(dirty)
+        }
+    }
+    DisposableEffect(controller) {
+        onDispose { controller.flushPocketDraft() }
+    }
+
+    val openBadgeCount = remember(ui.issues, ui.pocketOutboxPending) {
+        WorkIssueFilterEngine.activeBadgeCount(ui.issues, ui.pocketOutboxPending)
+    }
+    val pastNotesCount = remember(ui.pocketNotes, ui.pocketToday) {
+        WorkPocketLogic.pastNotes(ui.pocketNotes, ui.pocketToday).size +
+            if (ui.pocketDraft.isNotBlank()) 1 else 0
+    }
 
     val tabs = listOf(
         TownTabItem(
-            key = "task",
-            label = stringResource(R.string.work_tab_tasks),
-            count = tasks.size,
+            key = "issues",
+            label = stringResource(R.string.work_seg_issues),
+            count = ui.issues.count { !it.isArchived && it.state != "resolved" },
         ),
         TownTabItem(
-            key = "routine",
-            label = stringResource(R.string.work_tab_routines),
-            count = routines.size,
+            key = "routines",
+            label = stringResource(R.string.work_seg_routines),
+            count = ui.routines.size,
         ),
         TownTabItem(
-            key = "note",
-            label = stringResource(R.string.work_tab_notes),
-            count = notes.size,
+            key = "pocket",
+            label = stringResource(R.string.work_seg_pocket),
+            count = pastNotesCount,
         ),
     )
-
-    fun submitNote() {
-        val trimmed = noteDraft.trim()
-        if (trimmed.isEmpty()) return
-        onAddNote(trimmed)
-        noteDraft = ""
-    }
 
     Column(
         modifier = modifier
@@ -145,296 +162,71 @@ fun WorkScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = stringResource(R.string.tab_work),
                 style = TownTheme.typography.rootHeader,
                 color = colors.ink,
             )
-            if (openCount > 0) {
-                TownBadge(label = openCount.toString())
+            if (openBadgeCount > 0) {
+                TownBadge(label = openBadgeCount.toString())
             }
+            if (ui.issuesOffline || ui.routinesOffline) {
+                TownBadge(
+                    label = stringResource(R.string.work_offline_badge),
+                    dotColor = colors.warn,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            TownCompactIconButton(
+                iconRes = R.drawable.ic_town_refresh,
+                contentDescription = stringResource(R.string.work_sync_a11y),
+                onClick = {
+                    haptics?.tick()
+                    controller.refreshAll()
+                },
+            )
         }
 
         TownUnderlineTabs(
             tabs = tabs,
-            selectedKey = activeCategory,
-            onSelect = { activeCategory = it },
+            selectedKey = activeSegment,
+            onSelect = { next ->
+                if (activeSegment == "pocket" && next != "pocket") {
+                    controller.flushPocketDraft()
+                }
+                activeSegment = next
+            },
         )
 
-        if (activeCategory == "note") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                TownTextField(
-                    value = noteDraft,
-                    onValueChange = { noteDraft = it },
-                    placeholder = stringResource(R.string.work_add_note_hint),
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { submitNote() }),
-                    modifier = Modifier.weight(1f),
-                )
-                TownPrimaryButton(
-                    label = stringResource(R.string.work_add_note_action),
-                    enabled = noteDraft.isNotBlank(),
-                    onClick = { submitNote() },
-                )
-            }
-            TownHairline(color = colors.borderHairline)
-        }
-
-        if (visibleItems.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(32.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.muted),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        TownIcon(
-                            resId = R.drawable.ic_town_work,
-                            contentDescription = null,
-                            size = 20.dp,
-                            tint = colors.inkMuted,
-                        )
-                    }
-                    Text(
-                        text = stringResource(R.string.work_empty),
-                        style = TownTheme.typography.meta,
-                        color = colors.inkMuted,
-                        textAlign = TextAlign.Center,
-                    )
-                }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(vertical = 4.dp),
-            ) {
-                itemsIndexed(
-                    items = visibleItems,
-                    key = { _, item -> item.id },
-                ) { index, item ->
-                    val statusLabel = when (item.status) {
-                        "in_progress" -> inProgressLabel
-                        "done" -> doneLabel
-                        else -> openLabel
-                    }
-                    val statusDot = when (item.status) {
-                        "in_progress" -> colors.infoDot
-                        "done" -> colors.successDot
-                        else -> colors.warn
-                    }
-                    WorkItemRow(
-                        item = item,
-                        statusLabel = statusLabel,
-                        statusDot = statusDot,
-                        timestamp = formatCompactTimestamp(item.updatedAt, justNowLabel = justNowLabel),
-                        actorAvatars = actorAvatars,
-                        onToggleDone = {
-                            val markingDone = !item.isDone
-                            if (markingDone) {
-                                haptics?.confirm()
-                            } else {
-                                haptics?.tick()
-                            }
-                            onToggleDone(item.id)
-                            if (markingDone) {
-                                onShowToast(doneLabel)
-                            }
-                        },
-                        onOpenRoom = item.roomId?.takeIf { it.isNotBlank() }?.let { roomId ->
-                            {
-                                haptics?.tick()
-                                onOpenRoom(roomId)
-                            }
-                        },
-                    )
-                    if (index < visibleItems.lastIndex) {
-                        TownHairline(startInset = 60.dp)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun WorkItemRow(
-    item: WorkItemDto,
-    statusLabel: String,
-    statusDot: Color,
-    timestamp: String,
-    actorAvatars: Map<String, ResolvedAvatarDto>,
-    onToggleDone: () -> Unit,
-    onOpenRoom: (() -> Unit)?,
-) {
-    val colors = TownTheme.colors
-    val circleFill by animateColorAsState(
-        targetValue = if (item.isDone) colors.successDot else Color.Transparent,
-        animationSpec = tween(durationMillis = 150),
-        label = "work_check_fill_${item.id}",
-    )
-    val circleBorder by animateColorAsState(
-        targetValue = if (item.isDone) colors.successDot else colors.inkSubtle,
-        animationSpec = tween(durationMillis = 150),
-        label = "work_check_border_${item.id}",
-    )
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 6.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        // 44dp accessible tactile check target
-        Box(
-            modifier = Modifier
-                .size(TownTheme.spacing.touchTarget)
-                .clip(CircleShape)
-                .clickable(role = Role.Checkbox, onClick = onToggleDone),
-            contentAlignment = Alignment.Center,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(22.dp)
-                    .clip(CircleShape)
-                    .background(circleFill)
-                    .border(1.5.dp, circleBorder, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (item.isDone) {
-                    TownIcon(
-                        resId = R.drawable.ic_town_check,
-                        contentDescription = statusLabel,
-                        size = 13.dp,
-                        tint = Color.White,
-                    )
-                }
-            }
-        }
-
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .clip(RoundedCornerShape(8.dp))
-                .then(
-                    if (onOpenRoom != null) {
-                        Modifier.clickable(role = Role.Button, onClick = onOpenRoom)
-                    } else {
-                        Modifier
-                    },
-                )
-                .padding(horizontal = 4.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Column(
+        when (activeSegment) {
+            "routines" -> WorkRoutinesSegment(
+                ui = ui,
+                controller = controller,
+                availableRooms = availableRooms,
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Text(
-                    text = item.title,
-                    style = TownTheme.typography.rowTitle.copy(
-                        textDecoration = if (item.isDone) TextDecoration.LineThrough else TextDecoration.None,
-                    ),
-                    color = if (item.isDone) colors.inkMuted else colors.ink,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            )
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    TownBadge(
-                        label = statusLabel,
-                        dotColor = statusDot,
-                    )
+            "pocket" -> WorkPocketSegment(
+                ui = ui,
+                controller = controller,
+                onOpenRoom = onOpenRoom,
+                modifier = Modifier.weight(1f),
+            )
 
-                    val assigneeId = item.assigneeId?.takeIf { it.isNotBlank() }
-                    val assigneeName = item.assigneeName?.takeIf { it.isNotBlank() }
-                    if (assigneeId != null || assigneeName != null) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier.weight(1f, fill = false),
-                        ) {
-                            if (assigneeId != null && actorAvatars.containsKey(assigneeId)) {
-                                TownAgentAvatar(
-                                    resolved = actorAvatars[assigneeId],
-                                    fallbackSeed = assigneeId,
-                                    contentDescription = assigneeName,
-                                    size = 18.dp,
-                                    cornerRadius = 5.dp,
-                                    cutoutColor = colors.canvasFlush,
-                                )
-                            } else if (assigneeId != null) {
-                                TownActorAvatar(
-                                    actor = ActorRefDto(
-                                        id = assigneeId,
-                                        kind = "human",
-                                        displayName = assigneeName.orEmpty(),
-                                    ),
-                                    actorAvatars = actorAvatars,
-                                    size = 18.dp,
-                                    cornerRadius = 5.dp,
-                                    cutoutColor = colors.canvasFlush,
-                                )
-                            }
-                            if (assigneeName != null) {
-                                Text(
-                                    text = assigneeName,
-                                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                                    color = colors.inkMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-
-                    if (timestamp.isNotBlank()) {
-                        Text(
-                            text = timestamp,
-                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                            color = colors.inkSubtle,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-
-            if (onOpenRoom != null) {
-                TownIcon(
-                    resId = R.drawable.ic_town_chevron_right,
-                    contentDescription = null,
-                    size = 15.dp,
-                    tint = colors.inkSubtle,
-                )
-            }
+            else -> WorkIssuesSegment(
+                ui = ui,
+                controller = controller,
+                availableActors = availableActors,
+                availableRooms = availableRooms,
+                actorAvatars = actorAvatars,
+                currentActorId = currentActorId,
+                onOpenRoom = onOpenRoom,
+                modifier = Modifier.weight(1f),
+            )
         }
     }
 }

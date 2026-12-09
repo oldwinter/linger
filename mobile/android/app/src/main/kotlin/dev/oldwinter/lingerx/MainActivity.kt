@@ -824,14 +824,24 @@ private fun LingerRootRouter(
                                 onShowToast = { viewModel.showToast(it) },
                             )
 
-                            RootTab.WORK -> WorkScreen(
-                                items = state.workItems,
-                                actorAvatars = mergedAvatars,
-                                onToggleDone = { viewModel.toggleWorkItemDone(it) },
-                                onAddNote = { viewModel.addPocketNote(it) },
-                                onOpenRoom = { viewModel.openRoom(it) },
-                                onShowToast = { viewModel.showToast(it) },
-                            )
+                            RootTab.WORK -> {
+                                val mergedWorkActors = remember(state.libraryScope.actors, state.libraryScope.agents) {
+                                    (state.libraryScope.actors + state.libraryScope.agents.map { it.actor })
+                                        .distinctBy { it.id }
+                                }
+                                WorkScreen(
+                                    availableRooms = state.roomsScope.rooms,
+                                    availableActors = mergedWorkActors,
+                                    actorAvatars = mergedAvatars,
+                                    currentActorId = RoomOrganizationEngine.currentActorIdForTenant(state.core),
+                                    nativeCoreActive = state.nativeCoreActive,
+                                    dirtyScopes = viewModel.dirtyScopes,
+                                    onOpenRoom = { viewModel.openRoom(it) },
+                                    onShowToast = { msg, isError ->
+                                        viewModel.showToast(message = msg, isError = isError)
+                                    },
+                                )
+                            }
 
                             RootTab.LIBRARY -> LibraryScreen(
                                 scope = state.libraryScope,

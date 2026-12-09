@@ -1,0 +1,239 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Work Tab Shared -->
+    <string name="work_seg_issues">Issues</string>
+    <string name="work_seg_routines">Routines</string>
+    <string name="work_seg_pocket">Pocket</string>
+    <string name="work_sync_a11y">Refresh work</string>
+    <string name="work_offline_badge">Offline</string>
+    <string name="work_dismiss">Dismiss</string>
+    <string name="work_cancel">Cancel</string>
+    <string name="work_save">Save</string>
+    <string name="work_saving">Saving...</string>
+    <string name="work_edit">Edit</string>
+    <string name="work_delete">Delete</string>
+
+    <!-- Issues Segment -->
+    <string name="work_filter_active">Active</string>
+    <string name="work_filter_mine">Mine</string>
+    <string name="work_filter_open">Open</string>
+    <string name="work_filter_in_progress">In Progress</string>
+    <string name="work_filter_waiting">Waiting</string>
+    <string name="work_filter_resolved">Resolved</string>
+    <string name="work_filter_archived">Archived</string>
+
+    <string name="work_issues_new_short">New</string>
+    <string name="work_issues_new_btn">New Issue</string>
+    <string name="work_issues_empty_title">No matching items</string>
+    <string name="work_issues_empty_filtered">No issues or tasks match this filter.</string>
+    <string name="work_issues_empty_all">Create an issue or assign a task to get started.</string>
+
+    <string name="work_kind_issue">Issue</string>
+    <string name="work_kind_task">Task</string>
+    <string name="work_priority_low">Low</string>
+    <string name="work_priority_medium">Medium</string>
+    <string name="work_priority_high">High</string>
+    <string name="work_priority_urgent">Urgent</string>
+
+    <string name="work_state_open">Open</string>
+    <string name="work_state_in_progress">In progress</string>
+    <string name="work_state_waiting">Waiting</string>
+    <string name="work_state_resolved">Resolved</string>
+    <string name="work_state_archived">Archived</string>
+
+    <string name="work_issues_exec_badge">Run: %1$s</string>
+    <string name="work_issues_executing_agent">Running with %1$s</string>
+    <string name="work_issues_delegated_by">Delegated by %1$s</string>
+    <string name="work_issues_waiting_banner">Waiting for attention</string>
+    <string name="work_issues_wait_reason">Waiting: %1$s</string>
+    <string name="work_issues_wake_source">Wake trigger: %1$s</string>
+
+    <!-- Issue Create & Edit Sheets -->
+    <string name="work_issues_create_title">New Issue or Task</string>
+    <string name="work_issues_edit_title">Edit #%1$d</string>
+    <string name="work_issues_kind_label">Kind</string>
+    <string name="work_issues_title_label">Title</string>
+    <string name="work_issues_title_placeholder">Short summary of the work</string>
+    <string name="work_issues_desc_label">Description (Markdown)</string>
+    <string name="work_issues_desc_placeholder">Details, links, or acceptance criteria</string>
+    <string name="work_issues_priority_label">Priority</string>
+    <string name="work_issues_assignees_optional">Assignees (optional)</string>
+    <string name="work_issues_source_room_optional">Source room (optional)</string>
+    <string name="work_issues_room_none">None</string>
+    <string name="work_issues_create_submit">Create</string>
+    <string name="work_issues_save_changes">Save changes</string>
+    <string name="work_issues_toast_created">Created #%1$d</string>
+    <string name="work_issues_toast_saved">Issue updated</string>
+
+    <!-- Issue Detail -->
+    <string name="work_issues_detail_title">Issue #%1$d</string>
+    <string name="work_issues_loading_detail">Loading details...</string>
+    <string name="work_issues_resume_btn">Resume</string>
+    <string name="work_issues_transition_btn">Status</string>
+    <string name="work_issues_archive_btn">Archive</string>
+    <string name="work_issues_unarchive_btn">Unarchive</string>
+    <string name="work_issues_open_conversation">Open conversation</string>
+    <string name="work_issues_toast_archived">Issue archived</string>
+    <string name="work_issues_toast_unarchived">Issue restored</string>
+    <string name="work_issues_toast_status_updated">Status updated to %1$s</string>
+
+    <string name="work_issues_transition_sheet_title">Change status</string>
+    <string name="work_issues_transition_current">Current status: %1$s</string>
+    <string name="work_issues_res_completed">Resolved (Completed)</string>
+    <string name="work_issues_res_not_planned">Resolved (Not planned)</string>
+
+    <string name="work_issues_assignees_section">Assignees</string>
+    <string name="work_issues_assign_btn">Assign</string>
+    <string name="work_issues_unassigned">Unassigned</string>
+    <string name="work_issues_assign_sheet_title">Assign member or agent</string>
+    <string name="work_issues_no_actors">No workspace members or agents loaded.</string>
+    <string name="work_issues_assigned_badge">Assigned</string>
+    <string name="work_issues_actor_human">Human</string>
+    <string name="work_issues_actor_agent">Agent</string>
+    <string name="work_issues_toast_assigned">Assignee added</string>
+    <string name="work_issues_toast_unassigned">Assignee removed</string>
+    <string name="work_issues_remove_assignee_title">Remove %1$s?</string>
+    <string name="work_issues_remove_assignee_body">Remove %1$s from this work item?</string>
+    <string name="work_issues_remove_assignee_confirm">Remove</string>
+
+    <string name="work_issues_task_exec_section">Task execution</string>
+    <string name="work_issues_task_status">Status: %1$s</string>
+    <string name="work_issues_task_gen">Gen %1$d</string>
+    <string name="work_issues_task_control">Control: %1$s</string>
+    <string name="work_issues_task_exec_empty">No active task execution yet.</string>
+    <string name="work_issues_task_inputs_cards">%1$d inputs - %2$d cards</string>
+    <string name="work_issues_task_runs">%1$d active runs - %2$d history</string>
+
+    <string name="work_issues_comments_section">Comments (%1$d)</string>
+    <string name="work_issues_comments_empty">No comments yet.</string>
+    <string name="work_issues_comment_placeholder">Write a comment...</string>
+    <string name="work_issues_send_comment">Post comment</string>
+    <string name="work_issues_delete_comment_title">Delete comment?</string>
+    <string name="work_issues_delete_comment_body">Delete comment by %1$s?</string>
+    <string name="work_issues_delete_comment_confirm">Delete comment</string>
+
+    <string name="work_issues_timeline_section">Activity (%1$d)</string>
+    <string name="work_issues_timeline_empty">No activity recorded yet.</string>
+    <string name="work_issues_timeline_transition">%1$s moved status %2$s -> %3$s</string>
+    <string name="work_issues_timeline_commented">%1$s commented</string>
+    <string name="work_issues_timeline_activity">%1$s - %2$s</string>
+
+    <!-- Routines Segment -->
+    <string name="work_routines_all_rooms">All rooms</string>
+    <string name="work_routines_new_short">New</string>
+    <string name="work_routines_create_btn">New Routine</string>
+    <string name="work_routines_edit_btn">Edit Routine</string>
+    <string name="work_routines_empty_title">No routines yet</string>
+    <string name="work_routines_empty_body">Schedule recurring prompts for your rooms and agents.</string>
+    <string name="work_routines_enabled">Enabled</string>
+    <string name="work_routines_paused">Paused</string>
+    <string name="work_routines_next_run">Next: %1$s</string>
+    <string name="work_routines_run_now">Run Now</string>
+    <string name="work_routines_running">Running...</string>
+    <string name="work_routines_toast_saved">Routine saved</string>
+    <string name="work_routines_toast_triggered">Triggered %1$s</string>
+    <string name="work_routines_toast_deleted">Routine deleted</string>
+
+    <string name="work_routines_room_label">Room</string>
+    <string name="work_routines_name_label">Name</string>
+    <string name="work_routines_name_placeholder">e.g. Morning release digest</string>
+    <string name="work_routines_prompt_label">Prompt / Instructions</string>
+    <string name="work_routines_prompt_placeholder">What should the agent do when this fires?</string>
+    <string name="work_routines_cadence_label">Schedule</string>
+    <string name="work_routines_cadence_daily">Daily</string>
+    <string name="work_routines_cadence_weekly">Weekly</string>
+    <string name="work_routines_cadence_hours">Every N hours</string>
+    <string name="work_routines_cadence_minutes">Every N min</string>
+    <string name="work_routines_cadence_cron">Cron</string>
+    <string name="work_routines_cadence_once">Once</string>
+    <string name="work_routines_weekdays_label">Weekdays</string>
+    <string name="work_routines_time_label">Time (24h)</string>
+    <string name="work_routines_hour_label">Hour</string>
+    <string name="work_routines_minute_label">Minute</string>
+    <string name="work_routines_interval_hours_label">Interval (hours)</string>
+    <string name="work_routines_interval_minutes_label">Interval (minutes)</string>
+    <string name="work_routines_cron_label">Cron expression (5 fields)</string>
+    <string name="work_routines_cron_placeholder">0 9 * * 1-5</string>
+    <string name="work_routines_once_date_label">Date (YYYY-MM-DD)</string>
+    <string name="work_routines_once_date_placeholder">2026-12-10</string>
+    <string name="work_routines_timezone_label">Timezone</string>
+    <string name="work_routines_save_btn">Save routine</string>
+
+    <string name="work_routines_err_room">Select a room for this routine.</string>
+    <string name="work_routines_err_name">Enter a routine name.</string>
+    <string name="work_routines_err_prompt">Enter instructions for this routine.</string>
+    <string name="work_routines_err_cron">Enter a valid 5-field cron expression.</string>
+    <string name="work_routines_err_date">Enter a valid YYYY-MM-DD date.</string>
+
+    <string name="work_routines_delete_title">Delete routine?</string>
+    <string name="work_routines_delete_body">Delete %1$s? Scheduled runs will stop immediately.</string>
+    <string name="work_routines_delete_confirm">Delete routine</string>
+
+    <string name="work_routines_summary_app_listener">App listener</string>
+    <string name="work_routines_summary_custom">Custom schedule</string>
+    <string name="work_routines_summary_scheduled">Scheduled</string>
+    <string name="work_routines_summary_hourly">Hourly</string>
+    <string name="work_routines_summary_minutes_interval">Interval</string>
+    <string name="work_routines_summary_once">One-time</string>
+    <string name="work_routines_summary_daily">Daily at %1$s (%2$s)</string>
+    <string name="work_routines_summary_weekly">%1$s at %2$s</string>
+    <string name="work_routines_summary_every_hours">Every %1$dh</string>
+    <string name="work_routines_summary_every_minutes">Every %1$dm</string>
+    <string name="work_routines_summary_once_at">Once at %1$s</string>
+    <string name="work_routines_summary_cron">Cron %1$s (%2$s)</string>
+
+    <string name="work_weekday_mon">Mon</string>
+    <string name="work_weekday_tue">Tue</string>
+    <string name="work_weekday_wed">Wed</string>
+    <string name="work_weekday_thu">Thu</string>
+    <string name="work_weekday_fri">Fri</string>
+    <string name="work_weekday_sat">Sat</string>
+    <string name="work_weekday_sun">Sun</string>
+
+    <!-- Pocket Notes Segment -->
+    <string name="work_pocket_today_title">Today\'s scratchpad</string>
+    <string name="work_pocket_placeholder">Capture notes, voice thoughts, or quick tasks for today...</string>
+    <string name="work_pocket_quick_add_placeholder">Quick-add a line to today\'s note...</string>
+    <string name="work_pocket_quick_add_btn">Add</string>
+    <string name="work_pocket_save_now">Save now</string>
+    <string name="work_pocket_retry_sync">Sync now</string>
+    <string name="work_pocket_structure_btn">Structure Note</string>
+    <string name="work_pocket_structuring">Structuring...</string>
+    <string name="work_pocket_send_another_me">Send to Another Me</string>
+    <string name="work_pocket_sending">Sending...</string>
+
+    <string name="work_pocket_status_saved">Saved</string>
+    <string name="work_pocket_status_saving">Saving</string>
+    <string name="work_pocket_status_offline">Queued offline</string>
+    <string name="work_pocket_status_conflict">Conflict</string>
+    <string name="work_pocket_status_error">Sync error</string>
+
+    <string name="work_pocket_offline_banner">%1$d note edit queued offline. Will sync automatically when reconnected.</string>
+    <string name="work_pocket_conflict_banner">Today\'s note changed on another device. Compare and choose which version to keep.</string>
+    <string name="work_pocket_conflict_preview_show">Show server version</string>
+    <string name="work_pocket_conflict_preview_hide">Hide server version</string>
+    <string name="work_pocket_conflict_server_label">Latest on server</string>
+    <string name="work_pocket_conflict_server_empty">(Empty on server)</string>
+    <string name="work_pocket_reload_latest">Reload latest</string>
+    <string name="work_pocket_keep_mine">Overwrite server</string>
+    <string name="work_pocket_confirm_reload_title">Reload server note?</string>
+    <string name="work_pocket_confirm_reload_body">This replaces your local draft with the latest version from the server.</string>
+    <string name="work_pocket_confirm_keep_title">Overwrite server note?</string>
+    <string name="work_pocket_confirm_keep_body">This replaces the newer version on the server with your local draft.</string>
+
+    <string name="work_pocket_structure_sheet_title">Structured Note Preview</string>
+    <string name="work_pocket_structure_badge">On-device cleanup</string>
+    <string name="work_pocket_structure_fillers">%1$d fillers removed</string>
+    <string name="work_pocket_structure_todos_label">Action items (%1$d)</string>
+    <string name="work_pocket_structure_tags_label">Tags</string>
+    <string name="work_pocket_structure_apply">Apply &amp; Save</string>
+    <string name="work_pocket_toast_structured">Applied structured note</string>
+    <string name="work_pocket_toast_sent_another_me">Sent to Another Me</string>
+
+    <string name="work_pocket_history_title">Past days (%1$d)</string>
+    <string name="work_pocket_history_empty">No earlier pocket notes yet.</string>
+    <string name="work_pocket_delete_title">Delete note?</string>
+    <string name="work_pocket_delete_body">Delete pocket note for %1$s?</string>
+    <string name="work_pocket_delete_confirm">Delete note</string>
+    <string name="work_pocket_toast_deleted">Deleted note for %1$s</string>
+</resources>

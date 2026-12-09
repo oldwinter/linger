@@ -48,16 +48,16 @@ Legend: core action ✓ means it already exists in `corebridge`; **new** means i
 
 ## Wave 3: Work and Library depth
 
-| Feature                                                                          | Legacy source               | Core action                                                                                                 | Status  |
-| -------------------------------------------------------------------------------- | --------------------------- | ----------------------------------------------------------------------------------------------------------- | ------- |
-| Issue filters (Mine, Open, In Progress, Resolved, Archived)                      | `screens/work/issues.go`    | **new** (`ListWorkItemsFiltered`)                                                                           | Pending |
-| Issue create, detail, assignees, comments, timeline, task execution              | `screens/work/issues.go`    | **new** (`CreateWorkItemIdempotent`, `*WorkItemComment*`, `ListWorkItemTimelineTyped`, `GetTaskExecution`)  | Pending |
-| Routine create/edit schedule, Run Now, delete                                    | `screens/work/routines.go`  | **new** (`CreateRoomRoutineTyped`, `UpdateRoutineTyped`, `RunRoutineNowTyped`, `DeleteRoutineWithRevision`) | Pending |
-| Pocket Notes Structure Note and Send to Another Me                               | `screens/work/pocket.go`    | **new** (edge model + `GetAnotherMe`)                                                                       | Pending |
-| Document trees (My, Shared, Room)                                                | `screens/library/docs.go`   | `docs.tree` ✓ (`GetMyDocumentTreeTyped`, `GetMySharedDocumentTreeTyped`, `ListRoomDocuments`)               | Ported  |
-| Document reader (Markdown, code, image, HTML), versions, comments, share, upload | `screens/library/docs.go`   | `docs.{get,versionContent,restoreHistory,create,update,delete,upload,previewSession}`, `docs.comments.*` ✓  | Ported  |
-| Personal Wiki graph and page detail                                              | `screens/library/wiki.go`   | `wiki.load`, `wiki.refresh`, `wiki.page` ✓ (`GetPersonalWikiGraphData`, `GetPersonalWikiPreview`)           | Ported  |
-| Memory journals, voice capture transcript, question-to-task                      | `screens/library/memory.go` | `memory.list`, `memory.entry`, `memory.capture.{get,transcript,stop,retry,ask,sendQuestionTask,audio}` ✓    | Ported  |
+| Feature                                                                          | Legacy source               | Core action                                                                                                            | Status |
+| -------------------------------------------------------------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ------ |
+| Issue filters (Mine, Open, In Progress, Resolved, Archived)                      | `screens/work/issues.go`    | `work.listFiltered` ✓ (`ListWorkItemsFiltered`)                                                                        | Ported |
+| Issue create, detail, assignees, comments, timeline, task execution              | `screens/work/issues.go`    | `work.{create,update,transition,archive,unarchive,detail,assign,unassign}`, `work.comment.{create,update,delete}` ✓    | Ported |
+| Routine create/edit schedule, Run Now, delete                                    | `screens/work/routines.go`  | `work.routine.{list,create,update,runNow,delete}` ✓                                                                    | Ported |
+| Pocket Notes Structure Note and Send to Another Me                               | `screens/work/pocket.go`    | `work.pocket.{list,save,delete,structure,sendToAnotherMe}` ✓ (edge model + outbox + `GetAnotherMe` / `OpenDirectRoom`) | Ported |
+| Document trees (My, Shared, Room)                                                | `screens/library/docs.go`   | `docs.tree` ✓ (`GetMyDocumentTreeTyped`, `GetMySharedDocumentTreeTyped`, `ListRoomDocuments`)                          | Ported |
+| Document reader (Markdown, code, image, HTML), versions, comments, share, upload | `screens/library/docs.go`   | `docs.{get,versionContent,restoreHistory,create,update,delete,upload,previewSession}`, `docs.comments.*` ✓             | Ported |
+| Personal Wiki graph and page detail                                              | `screens/library/wiki.go`   | `wiki.load`, `wiki.refresh`, `wiki.page` ✓ (`GetPersonalWikiGraphData`, `GetPersonalWikiPreview`)                      | Ported |
+| Memory journals, voice capture transcript, question-to-task                      | `screens/library/memory.go` | `memory.list`, `memory.entry`, `memory.capture.{get,transcript,stop,retry,ask,sendQuestionTask,audio}` ✓               | Ported |
 
 ## Wave 4: Operations
 
