@@ -139,6 +139,7 @@ func (l *runStatusLog) publish(ctx context.Context, queries *store.Queries) erro
 			RunID: run.RunID, RoomID: run.StatusRoomID, RunStatus: run.Status, Replied: run.Replied,
 			AgentActorID: run.AgentActorID, AgentKind: run.AgentKind, AgentDisplayName: run.AgentDisplayName,
 			EventOrdinal: run.EventOrdinal, StopReason: run.StopReason,
+			AttemptCount: OptionalAttemptCount(run.AttemptCount), FinishedAt: run.FinishedAt, Terminal: run.Terminal,
 			VisibilityKind: run.VisibilityKind, QueueAhead: OptionalQueueAhead(run.QueueAhead), VisibilityTitle: run.VisibilityTitle,
 			CreatedAt: run.CreatedAt, UpdatedAt: run.UpdatedAt,
 		})},
@@ -158,6 +159,15 @@ func OptionalQueueAhead(value int32) *int32 {
 	return &value
 }
 
+// OptionalAttemptCount returns a pointer to value when a non-negative attempt
+// count was recorded, or nil when absent.
+func OptionalAttemptCount(value int32) *int32 {
+	if value < 0 {
+		return nil
+	}
+	return &value
+}
+
 // RoomRunStatusFields are the stored facts of one Run status.
 type RoomRunStatusFields struct {
 	RunID            string
@@ -169,6 +179,9 @@ type RoomRunStatusFields struct {
 	AgentDisplayName string
 	EventOrdinal     int64
 	StopReason       string
+	AttemptCount     *int32
+	FinishedAt       pgtype.Timestamptz
+	Terminal         json.RawMessage
 	VisibilityKind   string
 	QueueAhead       *int32
 	VisibilityTitle  string
@@ -191,6 +204,17 @@ func RoomRunStatus(fields RoomRunStatusFields) httpapi.RoomRunStatus {
 	}
 	if fields.StopReason != "" {
 		status.StopReason = &fields.StopReason
+	}
+	if fields.AttemptCount != nil && *fields.AttemptCount >= 0 {
+		attemptCount := *fields.AttemptCount
+		status.AttemptCount = &attemptCount
+	}
+	if fields.FinishedAt.Valid {
+		finishedAt := fields.FinishedAt.Time
+		status.FinishedAt = &finishedAt
+	}
+	if fields.RunStatus == "failed" {
+		status.Failure = PublicRuntimeFailureModel(ExtractPublicRuntimeFailure(fields.Terminal))
 	}
 	if fields.RunStatus == "queued" {
 		queued := true
