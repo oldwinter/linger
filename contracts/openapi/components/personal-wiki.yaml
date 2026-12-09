@@ -53,11 +53,12 @@ components:
       type: string
       description: >-
         Actionable cause of the latest failed refresh when known: computer_offline,
-        runtime_incompatible, runtime_auth_required, or runtime_unavailable.
+        runtime_incompatible, runtime_auth_required, runtime_rate_limited, or runtime_unavailable.
       enum:
         - computer_offline
         - runtime_incompatible
         - runtime_auth_required
+        - runtime_rate_limited
         - runtime_unavailable
     PersonalWikiDispatchFailureReason:
       type: string
@@ -71,6 +72,7 @@ components:
         - computer_offline
         - runtime_incompatible
         - runtime_auth_required
+        - runtime_rate_limited
         - runtime_unavailable
     PersonalWikiRefreshStatus:
       type: string

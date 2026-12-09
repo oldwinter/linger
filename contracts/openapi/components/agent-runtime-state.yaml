@@ -78,6 +78,13 @@ components:
         status:
           type: string
           enum: [active, updating]
+        workload_overrides:
+          type: object
+          description: >-
+            Optional per-workload routing overrides configured by the Human.
+            Omitted workloads inherit Another Me's placement.
+          additionalProperties:
+            $ref: "./system-model-routes.yaml#/components/schemas/SystemModelRouteOverride"
     RecordAnotherMeBackgroundCallRequest:
       type: object
       additionalProperties: false

@@ -857,6 +857,7 @@ async function invokeLintModel(
     ...(options.placement ? { placement: options.placement } : {}),
     ...(options.anotherMe ? { anotherMe: options.anotherMe } : {}),
     preferHeterogeneousFrom: preference,
+    workloadKind: "wiki_lint" as const,
   };
 
   if (options.modelCall) {

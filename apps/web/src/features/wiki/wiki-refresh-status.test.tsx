@@ -484,4 +484,35 @@ describe("WikiRefreshDiagnosticsBar", () => {
     );
     expect(bodies).toEqual([undefined]);
   });
+
+  it("links Background models for runtime_rate_limited and shows effective generator engine", async () => {
+    renderBar({
+      diagnostics: {
+        ...failedDiagnostics,
+        latest_refresh: {
+          ...failedDiagnostics.latest_refresh!,
+          error_code: "runtime_rate_limited",
+        },
+      },
+      failed: true,
+      failureReason: "runtime_rate_limited",
+    });
+
+    expect(
+      screen.getByText(
+        "Wiki update paused — the configured Runtime reached its rate or quota limit. Switch its model or retry once quota resets.",
+      ),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(
+      screen.getByRole("link", {
+        name: "Open Settings › Background models",
+      }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/settings/system-models");
+    expect(
+      screen.getByRole("link", { name: "Configure model" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/settings/system-models");
+    expect(await screen.findByText("Following Another Me")).toBeVisible();
+  });
 });

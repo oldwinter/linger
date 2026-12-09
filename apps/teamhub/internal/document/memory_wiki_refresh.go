@@ -91,11 +91,12 @@ func (s *Service) requestMemoryWikiRefreshInTransaction(
 	}
 	// A source-set hash is not a refresh intent: after settlement or a
 	// terminal generation failure the next request must re-evaluate
-	// freshness, not replay an obsolete accepted response. A meeting refresh
-	// hashes only that meeting's Sessions.
+	// freshness, not replay an obsolete accepted response. Full nightly and
+	// targeted refreshes cover every current source (Documents and Sessions);
+	// a meeting refresh hashes only that meeting's recording Sessions.
 	var stateSHA256, currentRevisionID, failedRefreshID string
 	targeted := hasWikiRefreshTargets(input.TargetPageKeys, input.TargetDocumentIDs)
-	if targeted {
+	if input.CaptureID == "" {
 		if err := tx.QueryRow(ctx, `SELECT
 			encode(sha256(convert_to(coalesce(string_agg(source.source_id||' '||source.version_id,chr(10)
 				ORDER BY source.source_id),''),'UTF8')),'hex'),
@@ -117,9 +118,9 @@ func (s *Service) requestMemoryWikiRefreshInTransaction(
 			  AND refresh.dispatch_last_error_code IS DISTINCT FROM 'candidate_invalid'
 			ORDER BY refresh.created_at DESC,refresh.id DESC LIMIT 1),'')
 		FROM wiki_session_sources source WHERE source.wiki_id=$1
-		  AND ($2='' OR EXISTS(SELECT 1 FROM memory_index.sources session
+		  AND EXISTS(SELECT 1 FROM memory_index.sources session
 		    WHERE session.id=source.source_id AND session.tenant_id=source.tenant_id
-		      AND session.source_kind='recording_transcript' AND session.metadata->>'capture_id'=$2))`,
+		      AND session.source_kind='recording_transcript' AND session.metadata->>'capture_id'=$2)`,
 		wikiID, input.CaptureID).Scan(&stateSHA256, &currentRevisionID, &failedRefreshID); err != nil {
 		return MemoryWikiRefreshResult{}, err
 	}

@@ -2133,6 +2133,14 @@ export interface components {
       runtime: components["schemas"]["AgentRuntimeSettingsSnapshot"];
       resources: components["schemas"]["AgentRuntimeResourceSnapshot"];
     };
+    /** @enum {string} */
+    SystemModelReasoningEffort: "none" | "low" | "medium" | "high";
+    SystemModelRouteOverride: {
+      computer_id: components["schemas"]["Id"];
+      local_runtime_type: components["schemas"]["LocalRuntimeType"];
+      runtime_model?: string;
+      runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+    };
     /** @description Where one Human's Another Me runs; background model calls for that Human run on this Computer. */
     AnotherMePlacement: {
       tenant_id: components["schemas"]["Id"];
@@ -2146,6 +2154,10 @@ export interface components {
       runtime_model?: string;
       /** @enum {string} */
       status: "active" | "updating";
+      /** @description Optional per-workload routing overrides configured by the Human. Omitted workloads inherit Another Me's placement. */
+      workload_overrides?: {
+        [key: string]: components["schemas"]["SystemModelRouteOverride"];
+      };
     };
     AnotherMePlacementList: {
       items: components["schemas"]["AnotherMePlacement"][];

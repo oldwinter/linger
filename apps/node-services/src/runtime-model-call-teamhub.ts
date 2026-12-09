@@ -28,6 +28,23 @@ export interface ModelOwner {
   readonly ownerActorId: string;
 }
 
+export type SystemWorkloadKind =
+  | "wiki"
+  | "wiki_lint"
+  | "memory"
+  | "profile_insight"
+  | "voice"
+  | "approval";
+
+export type WorkloadReasoningEffort = "none" | "low" | "medium" | "high";
+
+export interface WorkloadRouteOverride {
+  readonly computerId: string;
+  readonly runtimeType: LocalRuntimeType;
+  readonly model?: string;
+  readonly reasoningEffort?: WorkloadReasoningEffort;
+}
+
 /** Where an Agent runs; the Daemon refuses a call for a locally stopped Agent. */
 export interface ModelPlacement extends ModelOwner {
   /** The Agent Service Agent id. */
@@ -36,8 +53,14 @@ export interface ModelPlacement extends ModelOwner {
   readonly runtimeType: LocalRuntimeType;
   /** The model configured for this Agent on its local Runtime. */
   readonly model?: string;
+  /** Optional reasoning effort configured on a custom workload route. */
+  readonly reasoningEffort?: WorkloadReasoningEffort;
   /** The Another Me's own actor; TeamHub placements always carry it. */
   readonly agentActorId?: string;
+  /** Optional per-workload routing overrides configured by the Human. */
+  readonly workloadOverrides?: Readonly<
+    Partial<Record<SystemWorkloadKind, WorkloadRouteOverride>>
+  >;
 }
 
 /** Placements of active Another Me Agents; with an owner, only that owner's. */
@@ -101,17 +124,23 @@ export function createTeamHubAnotherMePlacementSource(options: {
     const body: unknown = await response.json();
     return (isRecord(body) && Array.isArray(body.items) ? body.items : [])
       .filter(isPlacementItem)
-      .map((item) => ({
-        tenantId: item.tenant_id,
-        ownerActorId: item.owner_actor_id,
-        agentId: item.agent_id,
-        computerId: item.computer_id,
-        runtimeType: item.local_runtime_type,
-        ...(typeof item.runtime_model === "string" && item.runtime_model
-          ? { model: item.runtime_model }
-          : {}),
-        agentActorId: item.agent_actor_id,
-      }));
+      .map((item) => {
+        const workloadOverrides = parseWorkloadOverrides(
+          item.workload_overrides,
+        );
+        return {
+          tenantId: item.tenant_id,
+          ownerActorId: item.owner_actor_id,
+          agentId: item.agent_id,
+          computerId: item.computer_id,
+          runtimeType: item.local_runtime_type,
+          ...(typeof item.runtime_model === "string" && item.runtime_model
+            ? { model: item.runtime_model }
+            : {}),
+          agentActorId: item.agent_actor_id,
+          ...(workloadOverrides ? { workloadOverrides } : {}),
+        };
+      });
   };
 }
 
@@ -194,6 +223,76 @@ export function createTeamHubModelCallUsageReporter(options: {
   };
 }
 
+const SYSTEM_WORKLOAD_KINDS: ReadonlySet<SystemWorkloadKind> = new Set([
+  "wiki",
+  "wiki_lint",
+  "memory",
+  "profile_insight",
+  "voice",
+  "approval",
+]);
+
+function isLocalRuntimeType(value: unknown): value is LocalRuntimeType {
+  return (
+    value === "codex" ||
+    value === "claude" ||
+    value === "pi" ||
+    value === "antigravity" ||
+    value === "gemini" ||
+    value === "cursor" ||
+    value === "opencode" ||
+    value === "hermes"
+  );
+}
+
+function isWorkloadReasoningEffort(
+  value: unknown,
+): value is WorkloadReasoningEffort {
+  return (
+    value === "none" ||
+    value === "low" ||
+    value === "medium" ||
+    value === "high"
+  );
+}
+
+function parseWorkloadOverrides(
+  value: unknown,
+):
+  | Readonly<Partial<Record<SystemWorkloadKind, WorkloadRouteOverride>>>
+  | undefined {
+  if (!isRecord(value)) return undefined;
+  const parsed: Partial<Record<SystemWorkloadKind, WorkloadRouteOverride>> = {};
+  let count = 0;
+  for (const [key, raw] of Object.entries(value)) {
+    if (!SYSTEM_WORKLOAD_KINDS.has(key as SystemWorkloadKind) || !isRecord(raw))
+      continue;
+    if (
+      typeof raw.computer_id !== "string" ||
+      !raw.computer_id ||
+      !isLocalRuntimeType(raw.local_runtime_type)
+    )
+      continue;
+    const model =
+      typeof raw.runtime_model === "string" && raw.runtime_model.trim()
+        ? raw.runtime_model.trim()
+        : undefined;
+    const reasoningEffort = isWorkloadReasoningEffort(
+      raw.runtime_reasoning_effort,
+    )
+      ? raw.runtime_reasoning_effort
+      : undefined;
+    parsed[key as SystemWorkloadKind] = {
+      computerId: raw.computer_id,
+      runtimeType: raw.local_runtime_type,
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+    };
+    count += 1;
+  }
+  return count > 0 ? parsed : undefined;
+}
+
 function isPlacementItem(item: unknown): item is AnotherMePlacement {
   return (
     isRecord(item) &&
@@ -202,13 +301,6 @@ function isPlacementItem(item: unknown): item is AnotherMePlacement {
     typeof item.agent_id === "string" &&
     typeof item.agent_actor_id === "string" &&
     typeof item.computer_id === "string" &&
-    (item.local_runtime_type === "codex" ||
-      item.local_runtime_type === "claude" ||
-      item.local_runtime_type === "pi" ||
-      item.local_runtime_type === "antigravity" ||
-      item.local_runtime_type === "gemini" ||
-      item.local_runtime_type === "cursor" ||
-      item.local_runtime_type === "opencode" ||
-      item.local_runtime_type === "hermes")
+    isLocalRuntimeType(item.local_runtime_type)
   );
 }

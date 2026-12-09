@@ -11,6 +11,7 @@ import {
   canonicalRawSourceUrl,
   isRawSourceUrl,
   OMITTED_PERSONAL_PAGES,
+  rawSourceReference,
   rawSourceUrlsIn,
 } from "./personal-wiki-policy.js";
 import { personalWikiNodeTypeForPath } from "./personal-wiki-node-types.js";
@@ -85,6 +86,8 @@ interface WikiCandidateInspectionOptions {
   newSourceUrls?: readonly string[];
   sourceNodeTypes?: readonly string[];
   requiredSourceUrls?: readonly string[];
+  /** Baseline pages that originally carried each required provenance URL. */
+  requiredSourceUrlsByPage?: ReadonlyMap<string, readonly string[]>;
   requireContentChange?: boolean;
   requireContentPage?: boolean;
   preserveBaselineContentPages?: boolean;
@@ -367,12 +370,39 @@ function inspectCandidateCoverage(
     .filter((relativePath) => !isIndexPage(relativePath))
     .map((relativePath) => contents.get(relativePath) ?? "")
     .join("\n");
-  for (const sourceUrl of new Set(options.requiredSourceUrls ?? [])) {
+  const ownerPagesByUrl = new Map<string, string[]>();
+  for (const [page, urls] of options.requiredSourceUrlsByPage ?? []) {
+    if (isIndexPage(page)) continue;
+    for (const url of urls) {
+      const owners = ownerPagesByUrl.get(url) ?? [];
+      if (!owners.includes(page)) owners.push(page);
+      ownerPagesByUrl.set(url, owners);
+    }
+  }
+  const requiredUrls = new Set<string>(options.requiredSourceUrls ?? []);
+  for (const urls of options.requiredSourceUrlsByPage?.values() ?? []) {
+    for (const url of urls) requiredUrls.add(url);
+  }
+  for (const sourceUrl of requiredUrls) {
     if (!contentCorpus.includes(sourceUrl)) {
-      issues.push({
-        code: "missing_source_coverage",
-        detail: `no entity or topic page preserves required provenance ${sourceUrl}`,
-      });
+      const owners = ownerPagesByUrl.get(sourceUrl);
+      if (owners && owners.length > 0) {
+        const refHint = isRawSourceUrl(sourceUrl)
+          ? ` (cite as [[source:${rawSourceReference(sourceUrl)}]])`
+          : "";
+        for (const page of owners) {
+          issues.push({
+            code: "missing_source_coverage",
+            page,
+            detail: `no entity or topic page preserves required provenance ${sourceUrl}${refHint}`,
+          });
+        }
+      } else {
+        issues.push({
+          code: "missing_source_coverage",
+          detail: `no entity or topic page preserves required provenance ${sourceUrl}`,
+        });
+      }
     }
   }
   if (options.requireContentChange && changedContentPaths.length === 0) {

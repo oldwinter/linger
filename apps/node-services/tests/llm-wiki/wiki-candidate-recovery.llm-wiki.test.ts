@@ -124,4 +124,44 @@ describe("safe candidate degradation", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("restores a changed existing page when page-attributed missing_source_coverage occurs", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wiki-coverage-recovery-"));
+    try {
+      const baseline = join(root, "baseline");
+      const candidate = join(root, "candidate");
+      await mkdir(join(baseline, "projects"), { recursive: true });
+      await mkdir(join(candidate, "projects"), { recursive: true });
+      const priorContent =
+        "trusted baseline with teamhub://rooms/room_a/messages/msg_1";
+      await writeFile(join(baseline, "projects/alpha.md"), priorContent);
+      await writeFile(
+        join(candidate, "projects/alpha.md"),
+        "updated page that dropped msg_1",
+      );
+      const result = await recoverOptionalWikiPages({
+        directory: candidate,
+        baselineDirectory: baseline,
+        baseline: new Map([["projects/alpha.md", "hash"]]),
+        requiredTargets: [],
+        issues: [
+          {
+            code: "missing_source_coverage",
+            page: "projects/alpha.md",
+            detail:
+              "no entity or topic page preserves required provenance teamhub://rooms/room_a/messages/msg_1",
+          },
+        ],
+      });
+      expect(result).toEqual({
+        restored: ["projects/alpha.md"],
+        omitted: [],
+      });
+      expect(await readFile(join(candidate, "projects/alpha.md"), "utf8")).toBe(
+        priorContent,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

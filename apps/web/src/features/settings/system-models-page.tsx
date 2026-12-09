@@ -1,0 +1,624 @@
+import { useQuery } from "@tanstack/react-query";
+import { useState } from "react";
+import { Link, useParams } from "react-router";
+
+import { Button } from "@/components/ui/button";
+import { Select, SelectItem } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { StatusPill } from "@/components/ui/status-pill";
+import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import {
+  runtimeLabels,
+  type LocalComputer,
+} from "@/features/rooms/members/agent-move-target";
+import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubLocalRuntimeType,
+  TeamHubSystemModelReasoningEffort,
+  TeamHubSystemModelRouteItem,
+  TeamHubSystemModelRouteMode,
+  TeamHubSystemWorkloadKind,
+  TeamHubUpdateSystemModelRouteRequest,
+} from "@/features/teamhub/teamhub-types";
+import type { Message } from "@/i18n/messages";
+import { useT } from "@/i18n/use-translation";
+
+import { SettingsPageHeading } from "./settings-page-heading";
+import {
+  formatSystemModelTarget,
+  useSystemModelRoutes,
+  useUpdateSystemModelRoute,
+} from "./system-model-routes-queries";
+import { systemModelsMessages as m } from "./system-models.messages";
+
+const RUNTIME_DEFAULT_SENTINEL = "__runtime_default__";
+const TASK_DEFAULT_EFFORT_SENTINEL = "__task_default__";
+
+const ALL_RUNTIMES: readonly TeamHubLocalRuntimeType[] = [
+  "claude",
+  "codex",
+  "antigravity",
+  "pi",
+  "gemini",
+  "cursor",
+  "opencode",
+  "hermes",
+];
+
+const WORKLOAD_COPY: Record<
+  TeamHubSystemWorkloadKind,
+  { readonly description: Message<string>; readonly title: Message<string> }
+> = {
+  wiki: {
+    description: m.workloadWikiDescription,
+    title: m.workloadWikiTitle,
+  },
+  wiki_lint: {
+    description: m.workloadWikiLintDescription,
+    title: m.workloadWikiLintTitle,
+  },
+  memory: {
+    description: m.workloadMemoryDescription,
+    title: m.workloadMemoryTitle,
+  },
+  profile_insight: {
+    description: m.workloadProfileInsightDescription,
+    title: m.workloadProfileInsightTitle,
+  },
+  voice: {
+    description: m.workloadVoiceDescription,
+    title: m.workloadVoiceTitle,
+  },
+  approval: {
+    description: m.workloadApprovalDescription,
+    title: m.workloadApprovalTitle,
+  },
+};
+
+const EFFORT_OPTIONS: readonly {
+  readonly label: Message<string>;
+  readonly value: TeamHubSystemModelReasoningEffort;
+}[] = [
+  { label: m.effortNone, value: "none" },
+  { label: m.effortLow, value: "low" },
+  { label: m.effortMedium, value: "medium" },
+  { label: m.effortHigh, value: "high" },
+];
+
+interface DraftRoute {
+  computerId: string;
+  effort: string;
+  mode: TeamHubSystemModelRouteMode;
+  model: string;
+  runtimeType: TeamHubLocalRuntimeType;
+}
+
+function initialDraft(
+  item: TeamHubSystemModelRouteItem,
+  computers: readonly LocalComputer[],
+): DraftRoute {
+  const fallbackComputer =
+    computers.find((computer) => computer.status === "online") ?? computers[0];
+  const preferredComputerId =
+    item.configured?.computer_id ??
+    item.effective?.computer_id ??
+    fallbackComputer?.computer_id ??
+    "";
+  const selectedComputer =
+    computers.find(
+      (computer) => computer.computer_id === preferredComputerId,
+    ) ?? fallbackComputer;
+  const preferredRuntime =
+    item.configured?.local_runtime_type ??
+    item.effective?.local_runtime_type ??
+    selectedComputer?.runtimes.find((runtime) => runtime.status === "ready")
+      ?.type ??
+    selectedComputer?.runtimes[0]?.type ??
+    "codex";
+  return {
+    computerId: selectedComputer?.computer_id ?? preferredComputerId,
+    effort:
+      item.configured?.runtime_reasoning_effort ?? TASK_DEFAULT_EFFORT_SENTINEL,
+    mode: item.mode,
+    model: item.configured?.runtime_model ?? RUNTIME_DEFAULT_SENTINEL,
+    runtimeType: preferredRuntime,
+  };
+}
+
+function isDraftDirty(
+  item: TeamHubSystemModelRouteItem,
+  draft: DraftRoute,
+): boolean {
+  if (draft.mode !== item.mode) return true;
+  if (draft.mode === "follow_another_me") return false;
+  const configuredModel =
+    item.configured?.runtime_model ?? RUNTIME_DEFAULT_SENTINEL;
+  const configuredEffort =
+    item.configured?.runtime_reasoning_effort ?? TASK_DEFAULT_EFFORT_SENTINEL;
+  return (
+    draft.computerId !== (item.configured?.computer_id ?? "") ||
+    draft.runtimeType !== item.configured?.local_runtime_type ||
+    draft.model !== configuredModel ||
+    draft.effort !== configuredEffort
+  );
+}
+
+/** Unified visibility and per-workload model routing for built-in system tasks. */
+export function SystemModelsPage() {
+  const t = useT();
+  const { client } = useTeamHubRuntime();
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const routes = useSystemModelRoutes(tenantId);
+  const computersQuery = useQuery({
+    ...localComputersQueryOptions(client, tenantId),
+    enabled: Boolean(tenantId),
+  });
+  const updateRoute = useUpdateSystemModelRoute(tenantId);
+  const [feedbackByWorkload, setFeedbackByWorkload] = useState<
+    Partial<
+      Record<TeamHubSystemWorkloadKind, { error?: boolean; text: string }>
+    >
+  >({});
+
+  const computers = Array.isArray(computersQuery.data?.items)
+    ? computersQuery.data.items
+    : [];
+  const anotherMeTarget = formatSystemModelTarget(
+    routes.data?.another_me,
+    t(m.runtimeDefaultModel),
+    { includeComputer: true },
+  );
+
+  async function saveWorkload(
+    workloadKind: TeamHubSystemWorkloadKind,
+    input: TeamHubUpdateSystemModelRouteRequest,
+  ) {
+    const workloadTitle = t(WORKLOAD_COPY[workloadKind].title);
+    setFeedbackByWorkload((previous) => ({
+      ...previous,
+      [workloadKind]: undefined,
+    }));
+    try {
+      await updateRoute.mutateAsync({ input, workloadKind });
+      setFeedbackByWorkload((previous) => ({
+        ...previous,
+        [workloadKind]: {
+          text: t(m.savedNotice, { workload: workloadTitle }),
+        },
+      }));
+    } catch {
+      setFeedbackByWorkload((previous) => ({
+        ...previous,
+        [workloadKind]: {
+          error: true,
+          text: t(m.saveFailed),
+        },
+      }));
+    }
+  }
+
+  return (
+    <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-8 pb-6">
+      <SettingsPageHeading description={t(m.description)} title={t(m.title)} />
+
+      {routes.isLoading ? (
+        <div aria-busy="true" className="space-y-3" role="status">
+          <Skeleton className="h-20 w-full rounded-2xl" />
+          <Skeleton className="h-32 w-full rounded-2xl" />
+          <Skeleton className="h-32 w-full rounded-2xl" />
+        </div>
+      ) : routes.isError ? (
+        <section className="flex items-center justify-between gap-4 rounded-2xl border border-destructive/30 bg-destructive/5 p-5">
+          <p className="text-sm text-foreground">{t(m.loadError)}</p>
+          <Button
+            onClick={() => void routes.refetch()}
+            size="compact"
+            tone="secondary"
+          >
+            {t(m.retryLoad)}
+          </Button>
+        </section>
+      ) : (
+        <>
+          <section
+            aria-labelledby="system-models-default-heading"
+            className="flex flex-col gap-1.5 rounded-2xl border border-border bg-background p-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2
+                className="text-sm font-medium text-foreground"
+                id="system-models-default-heading"
+              >
+                {t(m.defaultTargetHeading)}
+              </h2>
+              {anotherMeTarget ? (
+                <span className="rounded-full border border-border bg-muted/50 px-2.5 py-0.5 text-xs font-medium text-foreground">
+                  {anotherMeTarget}
+                </span>
+              ) : null}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {anotherMeTarget
+                ? t(m.defaultTargetHint)
+                : t(m.defaultTargetNotPlaced)}
+            </p>
+          </section>
+
+          {computers.length === 0 && !computersQuery.isLoading ? (
+            <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-muted/30 px-5 py-3.5 text-xs text-muted-foreground">
+              <span>{t(m.noComputersHint)}</span>
+              <Link
+                className="font-medium text-foreground underline underline-offset-2 hover:opacity-80"
+                to={`/t/${encodeURIComponent(tenantId)}/settings/computers`}
+              >
+                {t(m.openComputers)}
+              </Link>
+            </section>
+          ) : null}
+
+          <section
+            aria-labelledby="system-models-workloads-heading"
+            className="flex flex-col gap-3"
+          >
+            <h2
+              className="text-sm font-medium text-foreground"
+              id="system-models-workloads-heading"
+            >
+              {t(m.workloadsHeading)}
+            </h2>
+            <div className="flex flex-col gap-3">
+              {(routes.data?.items ?? []).map((item) => (
+                <WorkloadRouteCard
+                  computers={computers}
+                  feedback={feedbackByWorkload[item.workload_kind]}
+                  item={item}
+                  key={item.workload_kind}
+                  onSave={(input) => saveWorkload(item.workload_kind, input)}
+                  saving={
+                    updateRoute.isPending &&
+                    updateRoute.variables?.workloadKind === item.workload_kind
+                  }
+                />
+              ))}
+            </div>
+          </section>
+        </>
+      )}
+    </div>
+  );
+}
+
+function routeServerSignature(item: TeamHubSystemModelRouteItem): string {
+  return [
+    item.mode,
+    item.updated_at ?? "",
+    item.configured?.computer_id ?? "",
+    item.configured?.local_runtime_type ?? "",
+    item.configured?.runtime_model ?? "",
+    item.configured?.runtime_reasoning_effort ?? "",
+  ].join("|");
+}
+
+function WorkloadRouteCard({
+  computers,
+  feedback,
+  item,
+  onSave,
+  saving,
+}: {
+  computers: readonly LocalComputer[];
+  feedback?: { error?: boolean; text: string };
+  item: TeamHubSystemModelRouteItem;
+  onSave: (input: TeamHubUpdateSystemModelRouteRequest) => Promise<void>;
+  saving: boolean;
+}) {
+  const t = useT();
+  const serverSignature = routeServerSignature(item);
+  const [draftState, setDraftState] = useState<{
+    readonly draft: DraftRoute;
+    readonly signature: string;
+  }>(() => ({
+    draft: initialDraft(item, computers),
+    signature: serverSignature,
+  }));
+  const draft =
+    draftState.signature === serverSignature
+      ? draftState.draft
+      : initialDraft(item, computers);
+  const setDraft = (updater: (previous: DraftRoute) => DraftRoute) => {
+    setDraftState((current) => {
+      const base =
+        current.signature === serverSignature
+          ? current.draft
+          : initialDraft(item, computers);
+      return { draft: updater(base), signature: serverSignature };
+    });
+  };
+  const copy = WORKLOAD_COPY[item.workload_kind];
+  const workloadTitle = t(copy.title);
+
+  const fallbackComputer =
+    computers.find((computer) => computer.status === "online") ?? computers[0];
+  const effectiveComputerId =
+    draft.computerId || fallbackComputer?.computer_id || "";
+  const selectedComputer = computers.find(
+    (computer) => computer.computer_id === effectiveComputerId,
+  );
+  const computerRuntimes = Array.isArray(selectedComputer?.runtimes)
+    ? selectedComputer.runtimes
+    : [];
+  const runtimeOptions: readonly {
+    readonly label: string;
+    readonly type: TeamHubLocalRuntimeType;
+  }[] =
+    computerRuntimes.length > 0
+      ? computerRuntimes.map((runtime) => ({
+          label: `${runtimeLabels[runtime.type] ?? runtime.type}${runtime.status === "ready" ? "" : ` ${t(m.runtimeNotReadySuffix)}`}`,
+          type: runtime.type,
+        }))
+      : ALL_RUNTIMES.map((type) => ({
+          label: runtimeLabels[type],
+          type,
+        }));
+  const hasSelectedRuntime = runtimeOptions.some(
+    (option) => option.type === draft.runtimeType,
+  );
+  const effectiveRuntimeOptions = hasSelectedRuntime
+    ? runtimeOptions
+    : [
+        ...runtimeOptions,
+        {
+          label: runtimeLabels[draft.runtimeType] ?? draft.runtimeType,
+          type: draft.runtimeType,
+        },
+      ];
+
+  const selectedRuntime = computerRuntimes.find(
+    (runtime) => runtime.type === draft.runtimeType,
+  );
+  const discoveredModels = Array.isArray(selectedRuntime?.models)
+    ? selectedRuntime.models
+    : [];
+  const hasSelectedModel =
+    draft.model === RUNTIME_DEFAULT_SENTINEL ||
+    discoveredModels.some((model) => model.id === draft.model);
+
+  const effectiveTarget = formatSystemModelTarget(
+    item.effective,
+    t(m.runtimeDefaultModel),
+    { includeComputer: true },
+  );
+  const dirty = isDraftDirty(item, {
+    ...draft,
+    computerId: effectiveComputerId,
+  });
+  const canSaveCustom = Boolean(effectiveComputerId && draft.runtimeType);
+
+  const statusTone =
+    item.effective?.source === "another_me_fallback"
+      ? "warning"
+      : item.mode === "custom"
+        ? "info"
+        : "neutral";
+  const statusLabel =
+    item.effective?.source === "another_me_fallback"
+      ? t(m.badgeFallback)
+      : item.mode === "custom"
+        ? t(m.badgeCustom)
+        : t(m.badgeFollowing);
+
+  function handleComputerChange(nextComputerId: string) {
+    const nextComputer = computers.find(
+      (computer) => computer.computer_id === nextComputerId,
+    );
+    const nextRuntimes = Array.isArray(nextComputer?.runtimes)
+      ? nextComputer.runtimes
+      : [];
+    const keepsRuntime = nextRuntimes.some(
+      (runtime) => runtime.type === draft.runtimeType,
+    );
+    const nextRuntimeType = keepsRuntime
+      ? draft.runtimeType
+      : (nextRuntimes.find((runtime) => runtime.status === "ready")?.type ??
+        nextRuntimes[0]?.type ??
+        draft.runtimeType);
+    setDraft((previous) => ({
+      ...previous,
+      computerId: nextComputerId,
+      model: RUNTIME_DEFAULT_SENTINEL,
+      runtimeType: nextRuntimeType,
+    }));
+  }
+
+  function handleRuntimeChange(nextRuntime: string) {
+    setDraft((previous) => ({
+      ...previous,
+      model: RUNTIME_DEFAULT_SENTINEL,
+      runtimeType: nextRuntime as TeamHubLocalRuntimeType,
+    }));
+  }
+
+  function handleModeChange(nextMode: string) {
+    const mode = nextMode as TeamHubSystemModelRouteMode;
+    setDraft((previous) => ({ ...previous, mode }));
+    if (mode === "follow_another_me" && item.mode === "custom") {
+      void onSave({ mode: "follow_another_me" });
+    }
+  }
+
+  function handleSave() {
+    if (draft.mode === "follow_another_me") {
+      void onSave({ mode: "follow_another_me" });
+      return;
+    }
+    if (!canSaveCustom) return;
+    void onSave({
+      computer_id: effectiveComputerId,
+      local_runtime_type: draft.runtimeType,
+      mode: "custom",
+      ...(draft.model !== RUNTIME_DEFAULT_SENTINEL
+        ? { runtime_model: draft.model }
+        : {}),
+      ...(draft.effort !== TASK_DEFAULT_EFFORT_SENTINEL
+        ? {
+            runtime_reasoning_effort:
+              draft.effort as TeamHubSystemModelReasoningEffort,
+          }
+        : {}),
+    });
+  }
+
+  return (
+    <article
+      className="flex flex-col gap-4 rounded-2xl border border-border bg-background p-5"
+      data-workload-kind={item.workload_kind}
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-medium text-foreground">
+              {workloadTitle}
+            </h3>
+            <StatusPill tone={statusTone}>{statusLabel}</StatusPill>
+          </div>
+          <p className="text-xs text-muted-foreground">{t(copy.description)}</p>
+        </div>
+
+        <div className="w-full sm:w-52">
+          <Select
+            aria-label={t(m.modeLabel, { workload: workloadTitle })}
+            disabled={saving}
+            onValueChange={handleModeChange}
+            value={draft.mode}
+          >
+            <SelectItem value="follow_another_me">
+              {t(m.modeFollowAnotherMe)}
+            </SelectItem>
+            <SelectItem disabled={computers.length === 0} value="custom">
+              {t(m.modeCustom)}
+            </SelectItem>
+          </Select>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+        <span className="font-medium text-foreground">
+          {t(m.effectiveTargetLabel)}:
+        </span>
+        <span>{effectiveTarget ?? t(m.effectiveTargetUnresolved)}</span>
+        {item.effective?.source === "another_me_fallback" ? (
+          <span className="text-warning-foreground">
+            {t(m.fallbackComputerRemoved)}
+          </span>
+        ) : null}
+      </div>
+
+      {draft.mode === "custom" ? (
+        <div className="grid grid-cols-1 gap-3 border-t border-border/70 pt-3 sm:grid-cols-2 lg:grid-cols-4">
+          <Select
+            aria-label={t(m.computerLabel, { workload: workloadTitle })}
+            disabled={saving || computers.length === 0}
+            onValueChange={handleComputerChange}
+            value={effectiveComputerId}
+          >
+            {computers.map((computer) => (
+              <SelectItem
+                key={computer.computer_id}
+                value={computer.computer_id}
+              >
+                {computer.display_name}
+                {computer.status === "online"
+                  ? ""
+                  : ` ${t(m.computerOfflineSuffix)}`}
+              </SelectItem>
+            ))}
+          </Select>
+
+          <Select
+            aria-label={t(m.runtimeLabel, { workload: workloadTitle })}
+            disabled={saving}
+            onValueChange={handleRuntimeChange}
+            value={draft.runtimeType}
+          >
+            {effectiveRuntimeOptions.map((option) => (
+              <SelectItem key={option.type} value={option.type}>
+                {option.label}
+              </SelectItem>
+            ))}
+          </Select>
+
+          <Select
+            aria-label={t(m.modelLabel, { workload: workloadTitle })}
+            disabled={saving}
+            onValueChange={(value) =>
+              setDraft((previous) => ({ ...previous, model: value }))
+            }
+            value={draft.model}
+          >
+            <SelectItem value={RUNTIME_DEFAULT_SENTINEL}>
+              {t(m.runtimeDefaultModel)}
+            </SelectItem>
+            {discoveredModels.map((model) => (
+              <SelectItem key={model.id} value={model.id}>
+                {model.label || model.id}
+              </SelectItem>
+            ))}
+            {!hasSelectedModel ? (
+              <SelectItem value={draft.model}>{draft.model}</SelectItem>
+            ) : null}
+          </Select>
+
+          <Select
+            aria-label={t(m.effortLabel, { workload: workloadTitle })}
+            disabled={saving}
+            onValueChange={(value) =>
+              setDraft((previous) => ({ ...previous, effort: value }))
+            }
+            value={draft.effort}
+          >
+            <SelectItem value={TASK_DEFAULT_EFFORT_SENTINEL}>
+              {t(m.taskDefaultEffort)}
+            </SelectItem>
+            {EFFORT_OPTIONS.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {t(option.label)}
+              </SelectItem>
+            ))}
+          </Select>
+
+          <div className="flex flex-wrap items-center gap-2 sm:col-span-2 lg:col-span-4">
+            <Button
+              disabled={!dirty || !canSaveCustom}
+              loading={saving}
+              onClick={handleSave}
+              size="compact"
+              tone="primary"
+            >
+              {t(m.saveAction)}
+            </Button>
+            {item.mode === "custom" ? (
+              <Button
+                disabled={saving}
+                onClick={() => void onSave({ mode: "follow_another_me" })}
+                size="compact"
+                tone="secondary"
+              >
+                {t(m.resetAction)}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {feedback ? (
+        <p
+          className={`text-xs ${feedback.error ? "text-destructive" : "text-muted-foreground"}`}
+          role={feedback.error ? "alert" : "status"}
+        >
+          {feedback.text}
+        </p>
+      ) : null}
+    </article>
+  );
+}

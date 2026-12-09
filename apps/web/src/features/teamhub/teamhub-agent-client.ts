@@ -1,8 +1,20 @@
 import { teamHubData, type TeamHubApi } from "./teamhub-api";
-import type { TeamHubLocalComputerPage } from "./teamhub-types";
+import type {
+  TeamHubLocalComputerPage,
+  TeamHubSystemModelRouteItem,
+  TeamHubSystemModelRouteList,
+  TeamHubSystemWorkloadKind,
+  TeamHubUpdateSystemModelRouteRequest,
+} from "./teamhub-types";
 
 export interface TeamHubAgentClient {
   listTenantLocalComputers(tenantId: string): Promise<TeamHubLocalComputerPage>;
+  listSystemModelRoutes(tenantId: string): Promise<TeamHubSystemModelRouteList>;
+  putSystemModelRoute(
+    tenantId: string,
+    workloadKind: TeamHubSystemWorkloadKind,
+    input: TeamHubUpdateSystemModelRouteRequest,
+  ): Promise<TeamHubSystemModelRouteItem>;
 }
 
 export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
@@ -35,5 +47,23 @@ export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
         })),
       };
     },
+    listSystemModelRoutes: async (tenantId) => {
+      const result = await teamHubData(
+        api.GET("/v0/tenants/{tenantId}/system-model-routes", {
+          params: { path: { tenantId } },
+        }),
+      );
+      return {
+        ...result,
+        items: Array.isArray(result?.items) ? result.items : [],
+      };
+    },
+    putSystemModelRoute: async (tenantId, workloadKind, input) =>
+      teamHubData(
+        api.PUT("/v0/tenants/{tenantId}/system-model-routes/{workloadKind}", {
+          body: input,
+          params: { path: { tenantId, workloadKind } },
+        }),
+      ),
   };
 }

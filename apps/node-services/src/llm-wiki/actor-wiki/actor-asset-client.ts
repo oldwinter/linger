@@ -6,6 +6,7 @@ export type ActorAssetErrorCode =
   | "WIKI_COMPUTER_OFFLINE"
   | "WIKI_RUNTIME_INCOMPATIBLE"
   | "WIKI_RUNTIME_AUTH_REQUIRED"
+  | "WIKI_RUNTIME_RATE_LIMITED"
   | "WIKI_RUNTIME_UNAVAILABLE";
 
 export class ActorAssetError extends Error {

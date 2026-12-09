@@ -207,6 +207,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/models",
+      "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/services",
       "/t/tenant-northstar/settings/system",
@@ -448,6 +449,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/models",
+      "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/services",
       "/t/tenant-northstar/settings/system",
@@ -709,7 +711,7 @@ describe("Browser preferences", () => {
       within(aiAndVoice)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual(["Models", "Voice", "Services", "System"]);
+    ).toEqual(["Models", "Background models", "Voice", "Services", "System"]);
     const services = within(aiAndVoice).getByRole("link", { name: "Services" });
     expect(services).toHaveAttribute(
       "href",

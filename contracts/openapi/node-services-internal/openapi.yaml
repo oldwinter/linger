@@ -3916,6 +3916,8 @@ components:
         because its process is restarting; TeamHub runs it again shortly,
         also without spending an attempt. The code WIKI_RUNTIME_UNAVAILABLE
         means the owner's Local Computer Runtime is not ready for model calls.
+        The code WIKI_RUNTIME_RATE_LIMITED means the Runtime hit a provider
+        rate or quota limit.
       content:
         application/json:
           schema:

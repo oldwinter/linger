@@ -25,6 +25,26 @@ export type TeamHubCreatableAgentType =
 export type TeamHubMessageActivityRecord =
   components["schemas"]["MessageActivityRecord"];
 export type TeamHubAnotherMe = components["schemas"]["AnotherMe"];
+export type TeamHubSystemWorkloadKind =
+  components["schemas"]["SystemWorkloadKind"];
+export type TeamHubSystemModelRouteMode =
+  components["schemas"]["SystemModelRouteMode"];
+export type TeamHubSystemModelRouteSource =
+  components["schemas"]["SystemModelRouteSource"];
+export type TeamHubSystemModelReasoningEffort =
+  components["schemas"]["SystemModelReasoningEffort"];
+export type TeamHubSystemModelRouteOverride =
+  components["schemas"]["SystemModelRouteOverride"];
+export type TeamHubSystemModelRouteEffective =
+  components["schemas"]["SystemModelRouteEffective"];
+export type TeamHubSystemModelRouteAnotherMeSummary =
+  components["schemas"]["SystemModelRouteAnotherMeSummary"];
+export type TeamHubSystemModelRouteItem =
+  components["schemas"]["SystemModelRouteItem"];
+export type TeamHubSystemModelRouteList =
+  components["schemas"]["SystemModelRouteList"];
+export type TeamHubUpdateSystemModelRouteRequest =
+  components["schemas"]["UpdateSystemModelRouteRequest"];
 export type TeamHubPocketNote = components["schemas"]["PocketNote"];
 export type TeamHubPocketNotePage = components["schemas"]["PocketNotePage"];
 export type TeamHubProactiveRuleBook =

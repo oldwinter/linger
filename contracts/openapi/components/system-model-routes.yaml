@@ -1,0 +1,153 @@
+components:
+  schemas:
+    SystemWorkloadKind:
+      type: string
+      description: >-
+        Built-in system or background model workload that inherits Another Me's
+        Local Computer Runtime by default and may be routed independently.
+      enum:
+        - wiki
+        - wiki_lint
+        - memory
+        - profile_insight
+        - voice
+        - approval
+    SystemModelRouteMode:
+      type: string
+      enum:
+        - follow_another_me
+        - custom
+    SystemModelRouteSource:
+      type: string
+      description: >-
+        Where the effective runtime target comes from: Another Me's placement,
+        this workload's custom override, or an automatic fallback to Another Me
+        when the custom target is unavailable.
+      enum:
+        - another_me
+        - custom
+        - another_me_fallback
+    SystemModelRouteFallbackReason:
+      type: string
+      enum:
+        - computer_missing
+        - computer_removed
+    SystemModelReasoningEffort:
+      type: string
+      enum:
+        - none
+        - low
+        - medium
+        - high
+    SystemModelRouteOverride:
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - local_runtime_type
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        local_runtime_type:
+          $ref: "./domain.yaml#/components/schemas/LocalRuntimeType"
+        runtime_model:
+          type: string
+          minLength: 1
+          maxLength: 160
+        runtime_reasoning_effort:
+          $ref: "#/components/schemas/SystemModelReasoningEffort"
+    SystemModelRouteEffective:
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - local_runtime_type
+        - source
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        computer_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        local_runtime_type:
+          $ref: "./domain.yaml#/components/schemas/LocalRuntimeType"
+        runtime_model:
+          type: string
+          minLength: 1
+          maxLength: 160
+        runtime_reasoning_effort:
+          $ref: "#/components/schemas/SystemModelReasoningEffort"
+        source:
+          $ref: "#/components/schemas/SystemModelRouteSource"
+        fallback_reason:
+          $ref: "#/components/schemas/SystemModelRouteFallbackReason"
+    SystemModelRouteAnotherMeSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - local_runtime_type
+      properties:
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        computer_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        local_runtime_type:
+          $ref: "./domain.yaml#/components/schemas/LocalRuntimeType"
+        runtime_model:
+          type: string
+          minLength: 1
+          maxLength: 160
+        runtime_reasoning_effort:
+          $ref: "#/components/schemas/SystemModelReasoningEffort"
+    SystemModelRouteItem:
+      type: object
+      additionalProperties: false
+      required:
+        - workload_kind
+        - mode
+      properties:
+        workload_kind:
+          $ref: "#/components/schemas/SystemWorkloadKind"
+        mode:
+          $ref: "#/components/schemas/SystemModelRouteMode"
+        configured:
+          $ref: "#/components/schemas/SystemModelRouteOverride"
+        effective:
+          $ref: "#/components/schemas/SystemModelRouteEffective"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    SystemModelRouteList:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+      properties:
+        another_me:
+          $ref: "#/components/schemas/SystemModelRouteAnotherMeSummary"
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SystemModelRouteItem"
+    UpdateSystemModelRouteRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - mode
+      properties:
+        mode:
+          $ref: "#/components/schemas/SystemModelRouteMode"
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        local_runtime_type:
+          $ref: "./domain.yaml#/components/schemas/LocalRuntimeType"
+        runtime_model:
+          type: string
+          maxLength: 160
+        runtime_reasoning_effort:
+          $ref: "#/components/schemas/SystemModelReasoningEffort"

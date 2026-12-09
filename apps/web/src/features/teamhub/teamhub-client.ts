@@ -173,6 +173,8 @@ const roomHistoryMethods = [
 
 const agentClientMethods = [
   "listTenantLocalComputers",
+  "listSystemModelRoutes",
+  "putSystemModelRoute",
 ] as const satisfies ReadonlyArray<keyof TeamHubAgentClient>;
 
 const documentTransferClientMethods = [

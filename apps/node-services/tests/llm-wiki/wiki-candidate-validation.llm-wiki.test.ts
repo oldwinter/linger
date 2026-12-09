@@ -896,6 +896,41 @@ okf_version: "0.2"
     });
   });
 
+  it("attributes missing_source_coverage to the baseline owner page when requiredSourceUrlsByPage is provided", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wiki-candidate-coverage-page-"));
+    await mkdir(join(root, "projects"), { recursive: true });
+    await writeFile(join(root, "index.md"), "# Wiki\n");
+    await writeFile(
+      join(root, "projects/alpha.md"),
+      validTopicFrontmatter +
+        "# Alpha\n\nUpdated summary without old citation.\n\n" +
+        "Source: teamhub://rooms/room_one/messages/message_1\n",
+    );
+
+    const inspection = await inspectWikiCandidate(root, {
+      requiredSourceUrlsByPage: new Map([
+        [
+          "projects/alpha.md",
+          [
+            "teamhub://rooms/room_one/messages/message_1",
+            "teamhub://rooms/room_two/messages/message_2",
+          ],
+        ],
+      ]),
+    });
+    expect(inspection.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "missing_source_coverage",
+          page: "projects/alpha.md",
+          detail: expect.stringContaining(
+            "teamhub://rooms/room_two/messages/message_2",
+          ),
+        }),
+      ]),
+    );
+  });
+
   it("rejects deletion of an existing entity page during an additive Memory update", async () => {
     const root = await mkdtemp(join(tmpdir(), "wiki-candidate-preserve-"));
     await writeFile(join(root, "index.md"), "# Wiki\n");

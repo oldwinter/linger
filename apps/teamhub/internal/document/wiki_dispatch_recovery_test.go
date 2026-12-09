@@ -73,6 +73,7 @@ func TestWikiCandidateGenerationResultPreservesFailureCodeAndRetrySemantics(t *t
 		{name: "terminal", result: valid, err: fmt.Errorf("wrapped: %w", ErrWikiCandidateTerminal), wantCode: "candidate_unavailable", wantCause: ErrWikiCandidateTerminal, wantTerminal: true},
 		{name: "runtime incompatible", result: valid, err: fmt.Errorf("wrapped: %w", ErrWikiCandidateRuntimeIncompatible), wantCode: "runtime_incompatible", wantCause: ErrWikiCandidateRuntimeIncompatible, wantTerminal: true},
 		{name: "runtime auth required", result: valid, err: fmt.Errorf("wrapped: %w", ErrWikiCandidateRuntimeAuthRequired), wantCode: "runtime_auth_required", wantCause: ErrWikiCandidateRuntimeAuthRequired, wantTerminal: true},
+		{name: "runtime rate limited", result: valid, err: fmt.Errorf("wrapped: %w", ErrWikiCandidateRuntimeRateLimited), wantCode: "runtime_rate_limited", wantCause: ErrWikiCandidateRuntimeRateLimited, wantTerminal: true},
 		{name: "runtime unavailable", result: valid, err: fmt.Errorf("wrapped: %w", ErrWikiCandidateRuntimeUnavailable), wantCode: "runtime_unavailable", wantCause: ErrWikiCandidateRuntimeUnavailable},
 		{name: "invalid frozen input", result: valid, err: fmt.Errorf("wrapped: %w", ErrWikiCandidateInvalidRequest), wantCode: "candidate_invalid", wantCause: ErrWikiCandidateInvalidRequest, wantTerminal: true},
 		{name: "transport", result: valid, err: transportErr, wantCode: "candidate_unavailable", wantCause: transportErr, wantRuntime: true},

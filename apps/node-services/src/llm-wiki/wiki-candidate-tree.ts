@@ -134,6 +134,13 @@ export function generationInvocationError(error: unknown): ActorAssetError {
       "retryable",
       { cause: error },
     );
+  if (error instanceof ModelCallError && error.rateLimited)
+    return new ActorAssetError(
+      "WIKI_RUNTIME_RATE_LIMITED",
+      `The Wiki owner's Local Computer Runtime hit a rate or quota limit${detail ? `: ${detail}` : ""}`,
+      "terminal",
+      { cause: error },
+    );
   if (error instanceof ModelCallError && error.kind === "runtime_unavailable") {
     if (error.runtimeOutcome === "runtime_incompatible")
       return new ActorAssetError(
