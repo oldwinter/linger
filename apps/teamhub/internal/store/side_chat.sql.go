@@ -29,7 +29,8 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
           side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
-          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override
+          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override,
+          side_chat_kind, owner_human_actor_id, memory_excluded, mute_notifications
 `
 
 type AutoTitleSideChatRoomParams struct {
@@ -70,8 +71,130 @@ func (q *Queries) AutoTitleSideChatRoom(ctx context.Context, arg AutoTitleSideCh
 		&i.ArchivedByActorID,
 		&i.QuickAskEphemeral,
 		&i.ReasoningEffortOverride,
+		&i.SideChatKind,
+		&i.OwnerHumanActorID,
+		&i.MemoryExcluded,
+		&i.MuteNotifications,
 	)
 	return i, err
+}
+
+const getCallerActiveAnotherMeForSideChat = `-- name: GetCallerActiveAnotherMeForSideChat :one
+SELECT actor.id, actor.tenant_id, actor.kind, actor.display_name,
+       actor.account_id, actor.handle, actor.created_at,
+       (registration.status = 'active')::boolean AS active
+FROM agent_registrations registration
+JOIN actors actor
+  ON actor.id = registration.actor_id
+ AND actor.tenant_id = registration.tenant_id
+ AND actor.kind = 'agent'
+WHERE registration.tenant_id = $1::text
+  AND registration.agent_type = 'anotherme'
+  AND registration.represented_human_actor_id = $2::text
+  AND registration.status = 'active'
+ORDER BY actor.created_at ASC, actor.id ASC
+LIMIT 1
+`
+
+type GetCallerActiveAnotherMeForSideChatParams struct {
+	TenantID     string `json:"tenant_id"`
+	HumanActorID string `json:"human_actor_id"`
+}
+
+type GetCallerActiveAnotherMeForSideChatRow struct {
+	ID          string             `json:"id"`
+	TenantID    string             `json:"tenant_id"`
+	Kind        string             `json:"kind"`
+	DisplayName string             `json:"display_name"`
+	AccountID   pgtype.Text        `json:"account_id"`
+	Handle      pgtype.Text        `json:"handle"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	Active      bool               `json:"active"`
+}
+
+func (q *Queries) GetCallerActiveAnotherMeForSideChat(ctx context.Context, arg GetCallerActiveAnotherMeForSideChatParams) (GetCallerActiveAnotherMeForSideChatRow, error) {
+	row := q.db.QueryRow(ctx, getCallerActiveAnotherMeForSideChat, arg.TenantID, arg.HumanActorID)
+	var i GetCallerActiveAnotherMeForSideChatRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Kind,
+		&i.DisplayName,
+		&i.AccountID,
+		&i.Handle,
+		&i.CreatedAt,
+		&i.Active,
+	)
+	return i, err
+}
+
+const getMessageSteerDeliveryOutcome = `-- name: GetMessageSteerDeliveryOutcome :one
+SELECT
+  EXISTS (
+    SELECT 1
+    FROM agent_runtime_inputs input
+    JOIN agent_execution_contexts ctx ON ctx.context_key = input.context_key
+    WHERE ctx.tenant_id = $1::text
+      AND input.source_message_id = $2::text
+      AND input.source_kind = 'inbox'
+      AND input.status = 'steering'
+  )::boolean AS steered,
+  coalesce((
+    SELECT coalesce(nullif(input.selection_result->>'target_run_id', ''), input.local_run_id, '')
+    FROM agent_runtime_inputs input
+    JOIN agent_execution_contexts ctx ON ctx.context_key = input.context_key
+    WHERE ctx.tenant_id = $1::text
+      AND input.source_message_id = $2::text
+      AND input.source_kind = 'inbox'
+    ORDER BY (input.status = 'steering') DESC, input.input_sequence ASC
+    LIMIT 1
+  ), '')::text AS local_run_id
+`
+
+type GetMessageSteerDeliveryOutcomeParams struct {
+	TenantID  string `json:"tenant_id"`
+	MessageID string `json:"message_id"`
+}
+
+type GetMessageSteerDeliveryOutcomeRow struct {
+	Steered    bool   `json:"steered"`
+	LocalRunID string `json:"local_run_id"`
+}
+
+func (q *Queries) GetMessageSteerDeliveryOutcome(ctx context.Context, arg GetMessageSteerDeliveryOutcomeParams) (GetMessageSteerDeliveryOutcomeRow, error) {
+	row := q.db.QueryRow(ctx, getMessageSteerDeliveryOutcome, arg.TenantID, arg.MessageID)
+	var i GetMessageSteerDeliveryOutcomeRow
+	err := row.Scan(&i.Steered, &i.LocalRunID)
+	return i, err
+}
+
+const getParentRoomAgentMetaContextKey = `-- name: GetParentRoomAgentMetaContextKey :one
+SELECT ctx.context_key
+FROM agent_execution_contexts ctx
+JOIN active_room_members member
+  ON member.room_id = ctx.room_id
+ AND member.tenant_id = ctx.tenant_id
+ AND member.actor_id = ctx.agent_actor_id
+ AND member.membership_epoch_id = ctx.membership_epoch_id
+WHERE ctx.tenant_id = $1::text
+  AND ctx.context_kind = 'meta'
+  AND ctx.room_id = $2::text
+  AND ctx.agent_actor_id = $3::text
+  AND ctx.terminal_reason IS NULL
+LIMIT 1
+`
+
+type GetParentRoomAgentMetaContextKeyParams struct {
+	TenantID     string `json:"tenant_id"`
+	RoomID       string `json:"room_id"`
+	AgentActorID string `json:"agent_actor_id"`
+}
+
+func (q *Queries) GetParentRoomAgentMetaContextKey(ctx context.Context, arg GetParentRoomAgentMetaContextKeyParams) (string, error) {
+	row := q.db.QueryRow(ctx, getParentRoomAgentMetaContextKey, arg.TenantID, arg.RoomID, arg.AgentActorID)
+	var context_key string
+	err := row.Scan(&context_key)
+	return context_key, err
 }
 
 const getRoomReasoningEffortOverride = `-- name: GetRoomReasoningEffortOverride :one
@@ -93,25 +216,38 @@ SELECT peer.id, peer.tenant_id, peer.kind, peer.display_name,
        peer.account_id, peer.handle, peer.created_at,
        (registration.status = 'active')::boolean AS active
 FROM rooms side_chat
-JOIN rooms direct
-  ON direct.id = side_chat.side_chat_of_room_id
- AND direct.tenant_id = side_chat.tenant_id
+JOIN rooms parent
+  ON parent.id = side_chat.side_chat_of_room_id
+ AND parent.tenant_id = side_chat.tenant_id
 JOIN actors caller
-  ON caller.id = direct.direct_human_actor_id
- AND caller.tenant_id = direct.tenant_id
+  ON caller.tenant_id = side_chat.tenant_id
  AND caller.account_id = $1::text
  AND caller.kind = 'human'
+ AND (
+   (side_chat.side_chat_kind = 'btw' AND side_chat.owner_human_actor_id = caller.id)
+   OR (side_chat.side_chat_kind <> 'btw' AND caller.id = parent.direct_human_actor_id)
+ )
 JOIN active_room_members caller_membership
   ON caller_membership.room_id = side_chat.id
  AND caller_membership.actor_id = caller.id
+LEFT JOIN active_room_members btw_peer_membership
+  ON btw_peer_membership.room_id = side_chat.id
+ AND btw_peer_membership.tenant_id = side_chat.tenant_id
+ AND btw_peer_membership.actor_id <> caller.id
+ AND side_chat.side_chat_kind = 'btw'
 JOIN actors peer
-  ON peer.id = direct.direct_agent_actor_id
- AND peer.tenant_id = direct.tenant_id
+  ON peer.tenant_id = side_chat.tenant_id
+ AND peer.id = CASE
+       WHEN side_chat.side_chat_kind = 'btw' THEN btw_peer_membership.actor_id
+       ELSE parent.direct_agent_actor_id
+     END
+ AND peer.kind = 'agent'
 JOIN agent_registrations registration
   ON registration.actor_id = peer.id
  AND registration.tenant_id = peer.tenant_id
 WHERE side_chat.id = $2::text
   AND side_chat.deleted_at IS NULL
+LIMIT 1
 `
 
 type GetSideChatDirectPeerForAccountParams struct {
@@ -148,6 +284,7 @@ func (q *Queries) GetSideChatDirectPeerForAccount(ctx context.Context, arg GetSi
 
 const getSideChatSummaryForAccount = `-- name: GetSideChatSummaryForAccount :one
 SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_id,
+       sc.side_chat_kind, sc.memory_excluded, sc.mute_notifications,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
        sc.quick_ask_ephemeral,
@@ -185,18 +322,21 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
              )
          )
        )::boolean AS is_running,
-       (
-         SELECT count(*)
-         FROM room_events message_event
-         JOIN messages unread_message
-           ON unread_message.id = message_event.resource_id
-          AND unread_message.room_id = message_event.room_id
-         WHERE message_event.room_id = sc.id
-           AND message_event.event_type = 'message.created'
-           AND unread_message.message_kind = 'conversation'
-           AND message_event.room_seq > coalesce(state.read_through_room_seq, 0)
-           AND message_event.actor_id <> caller.id
-       )::bigint AS unread_message_count,
+       CASE
+         WHEN sc.mute_notifications THEN 0::bigint
+         ELSE (
+           SELECT count(*)
+           FROM room_events message_event
+           JOIN messages unread_message
+             ON unread_message.id = message_event.resource_id
+            AND unread_message.room_id = message_event.room_id
+           WHERE message_event.room_id = sc.id
+             AND message_event.event_type = 'message.created'
+             AND unread_message.message_kind = 'conversation'
+             AND message_event.room_seq > coalesce(state.read_through_room_seq, 0)
+             AND message_event.actor_id <> caller.id
+         )::bigint
+       END AS unread_message_count,
        (latest.message_id IS NOT NULL)::boolean AS latest_message_present,
        coalesce(latest.message_id, '')::text AS latest_message_id,
        coalesce(latest.message_room_seq, 0)::bigint AS latest_message_room_seq,
@@ -211,8 +351,7 @@ JOIN rooms parent
  AND parent.tenant_id = sc.tenant_id
  AND parent.deleted_at IS NULL
 JOIN actors caller
-  ON caller.id = parent.direct_human_actor_id
- AND caller.tenant_id = parent.tenant_id
+  ON caller.tenant_id = parent.tenant_id
  AND caller.account_id = $1::text
  AND caller.kind = 'human'
 JOIN active_room_members membership
@@ -239,6 +378,10 @@ WHERE sc.id = $2::text
   AND sc.side_chat_of_room_id = $3::text
   AND sc.deleted_at IS NULL
   AND sc.deletion_started_at IS NULL
+  AND (
+    (sc.side_chat_kind = 'btw' AND sc.owner_human_actor_id = caller.id)
+    OR (sc.side_chat_kind <> 'btw' AND parent.direct_human_actor_id = caller.id)
+  )
 `
 
 type GetSideChatSummaryForAccountParams struct {
@@ -251,6 +394,9 @@ type GetSideChatSummaryForAccountRow struct {
 	ID                             string             `json:"id"`
 	TenantID                       string             `json:"tenant_id"`
 	SideChatOfRoomID               string             `json:"side_chat_of_room_id"`
+	SideChatKind                   string             `json:"side_chat_kind"`
+	MemoryExcluded                 bool               `json:"memory_excluded"`
+	MuteNotifications              bool               `json:"mute_notifications"`
 	Title                          string             `json:"title"`
 	ForkedFromMessageID            string             `json:"forked_from_message_id"`
 	QuickAskEphemeral              bool               `json:"quick_ask_ephemeral"`
@@ -277,6 +423,9 @@ func (q *Queries) GetSideChatSummaryForAccount(ctx context.Context, arg GetSideC
 		&i.ID,
 		&i.TenantID,
 		&i.SideChatOfRoomID,
+		&i.SideChatKind,
+		&i.MemoryExcluded,
+		&i.MuteNotifications,
 		&i.Title,
 		&i.ForkedFromMessageID,
 		&i.QuickAskEphemeral,
@@ -305,6 +454,7 @@ SELECT EXISTS(
   WHERE id = $1::text
     AND tenant_id = $2::text
     AND side_chat_of_room_id = $3::text
+    AND side_chat_kind = 'standard'
     AND deletion_started_at IS NULL
     AND deleted_at IS NULL
 )::boolean
@@ -321,6 +471,72 @@ func (q *Queries) IsActiveSideChatOfDirectRoom(ctx context.Context, arg IsActive
 	var column_1 bool
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const listActiveRoomAgentsForSideChat = `-- name: ListActiveRoomAgentsForSideChat :many
+SELECT actor.id, actor.tenant_id, actor.kind, actor.display_name,
+       actor.account_id, actor.handle, actor.created_at,
+       registration.agent_type,
+       (registration.status = 'active')::boolean AS active
+FROM active_room_members membership
+JOIN actors actor
+  ON actor.id = membership.actor_id
+ AND actor.tenant_id = membership.tenant_id
+ AND actor.kind = 'agent'
+JOIN agent_registrations registration
+  ON registration.actor_id = actor.id
+ AND registration.tenant_id = actor.tenant_id
+WHERE membership.room_id = $1::text
+  AND membership.tenant_id = $2::text
+  AND registration.status = 'active'
+ORDER BY membership.joined_at ASC, actor.id ASC
+`
+
+type ListActiveRoomAgentsForSideChatParams struct {
+	RoomID   string `json:"room_id"`
+	TenantID string `json:"tenant_id"`
+}
+
+type ListActiveRoomAgentsForSideChatRow struct {
+	ID          string             `json:"id"`
+	TenantID    string             `json:"tenant_id"`
+	Kind        string             `json:"kind"`
+	DisplayName string             `json:"display_name"`
+	AccountID   pgtype.Text        `json:"account_id"`
+	Handle      pgtype.Text        `json:"handle"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	AgentType   string             `json:"agent_type"`
+	Active      bool               `json:"active"`
+}
+
+func (q *Queries) ListActiveRoomAgentsForSideChat(ctx context.Context, arg ListActiveRoomAgentsForSideChatParams) ([]ListActiveRoomAgentsForSideChatRow, error) {
+	rows, err := q.db.Query(ctx, listActiveRoomAgentsForSideChat, arg.RoomID, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActiveRoomAgentsForSideChatRow{}
+	for rows.Next() {
+		var i ListActiveRoomAgentsForSideChatRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.Kind,
+			&i.DisplayName,
+			&i.AccountID,
+			&i.Handle,
+			&i.CreatedAt,
+			&i.AgentType,
+			&i.Active,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listRecentSideChatMessagesForRecap = `-- name: ListRecentSideChatMessagesForRecap :many
@@ -385,6 +601,7 @@ SELECT id AS room_id,
 FROM rooms
 WHERE id = ANY($1::text[])
   AND side_chat_of_room_id IS NOT NULL
+  AND side_chat_kind = 'standard'
 `
 
 type ListSideChatOriginsByRoomIDsRow struct {
@@ -394,6 +611,9 @@ type ListSideChatOriginsByRoomIDsRow struct {
 	ReasoningEffortOverride string `json:"reasoning_effort_override"`
 }
 
+// Only standard Direct Room Side Chats advertise direct-chat Side Chat origin
+// semantics to Agent meta-instructions; /btw cabins never inherit direct-chat
+// prompt permissions in group Rooms.
 func (q *Queries) ListSideChatOriginsByRoomIDs(ctx context.Context, roomIds []string) ([]ListSideChatOriginsByRoomIDsRow, error) {
 	rows, err := q.db.Query(ctx, listSideChatOriginsByRoomIDs, roomIds)
 	if err != nil {
@@ -421,6 +641,7 @@ func (q *Queries) ListSideChatOriginsByRoomIDs(ctx context.Context, roomIds []st
 
 const listSideChatsForDirectRoom = `-- name: ListSideChatsForDirectRoom :many
 SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_id,
+       sc.side_chat_kind, sc.memory_excluded, sc.mute_notifications,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
        sc.quick_ask_ephemeral,
@@ -458,18 +679,21 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
              )
          )
        )::boolean AS is_running,
-       (
-         SELECT count(*)
-         FROM room_events message_event
-         JOIN messages unread_message
-           ON unread_message.id = message_event.resource_id
-          AND unread_message.room_id = message_event.room_id
-         WHERE message_event.room_id = sc.id
-           AND message_event.event_type = 'message.created'
-           AND unread_message.message_kind = 'conversation'
-           AND message_event.room_seq > coalesce(state.read_through_room_seq, 0)
-           AND message_event.actor_id <> caller.id
-       )::bigint AS unread_message_count,
+       CASE
+         WHEN sc.mute_notifications THEN 0::bigint
+         ELSE (
+           SELECT count(*)
+           FROM room_events message_event
+           JOIN messages unread_message
+             ON unread_message.id = message_event.resource_id
+            AND unread_message.room_id = message_event.room_id
+           WHERE message_event.room_id = sc.id
+             AND message_event.event_type = 'message.created'
+             AND unread_message.message_kind = 'conversation'
+             AND message_event.room_seq > coalesce(state.read_through_room_seq, 0)
+             AND message_event.actor_id <> caller.id
+         )::bigint
+       END AS unread_message_count,
        (latest.message_id IS NOT NULL)::boolean AS latest_message_present,
        coalesce(latest.message_id, '')::text AS latest_message_id,
        coalesce(latest.message_room_seq, 0)::bigint AS latest_message_room_seq,
@@ -484,10 +708,12 @@ JOIN rooms parent
  AND parent.tenant_id = sc.tenant_id
  AND parent.deleted_at IS NULL
 JOIN actors caller
-  ON caller.id = parent.direct_human_actor_id
- AND caller.tenant_id = parent.tenant_id
+  ON caller.tenant_id = parent.tenant_id
  AND caller.account_id = $1::text
  AND caller.kind = 'human'
+JOIN active_room_members parent_membership
+  ON parent_membership.room_id = parent.id
+ AND parent_membership.actor_id = caller.id
 JOIN active_room_members membership
   ON membership.room_id = sc.id
  AND membership.actor_id = caller.id
@@ -511,11 +737,16 @@ LEFT JOIN LATERAL (
 WHERE sc.side_chat_of_room_id = $2::text
   AND sc.deleted_at IS NULL
   AND sc.deletion_started_at IS NULL
-  AND ($3::boolean OR sc.archived_at IS NULL)
   AND (
-    ($4::text = 'exclude' AND NOT sc.quick_ask_ephemeral)
-    OR ($4::text = 'only' AND sc.quick_ask_ephemeral)
-    OR $4::text = 'include'
+    (sc.side_chat_kind = 'btw' AND sc.owner_human_actor_id = caller.id)
+    OR (sc.side_chat_kind <> 'btw' AND parent.direct_human_actor_id = caller.id)
+  )
+  AND ($3::text = '' OR sc.side_chat_kind = $3::text)
+  AND ($4::boolean OR sc.archived_at IS NULL)
+  AND (
+    ($5::text = 'exclude' AND NOT sc.quick_ask_ephemeral)
+    OR ($5::text = 'only' AND sc.quick_ask_ephemeral)
+    OR $5::text = 'include'
   )
 ORDER BY (sc.archived_at IS NULL) DESC,
          COALESCE(latest.message_created_at, sc.updated_at) DESC,
@@ -525,6 +756,7 @@ ORDER BY (sc.archived_at IS NULL) DESC,
 type ListSideChatsForDirectRoomParams struct {
 	AccountID       string `json:"account_id"`
 	ParentRoomID    string `json:"parent_room_id"`
+	SideChatKind    string `json:"side_chat_kind"`
 	IncludeArchived bool   `json:"include_archived"`
 	EphemeralFilter string `json:"ephemeral_filter"`
 }
@@ -533,6 +765,9 @@ type ListSideChatsForDirectRoomRow struct {
 	ID                             string             `json:"id"`
 	TenantID                       string             `json:"tenant_id"`
 	SideChatOfRoomID               string             `json:"side_chat_of_room_id"`
+	SideChatKind                   string             `json:"side_chat_kind"`
+	MemoryExcluded                 bool               `json:"memory_excluded"`
+	MuteNotifications              bool               `json:"mute_notifications"`
 	Title                          string             `json:"title"`
 	ForkedFromMessageID            string             `json:"forked_from_message_id"`
 	QuickAskEphemeral              bool               `json:"quick_ask_ephemeral"`
@@ -556,6 +791,7 @@ func (q *Queries) ListSideChatsForDirectRoom(ctx context.Context, arg ListSideCh
 	rows, err := q.db.Query(ctx, listSideChatsForDirectRoom,
 		arg.AccountID,
 		arg.ParentRoomID,
+		arg.SideChatKind,
 		arg.IncludeArchived,
 		arg.EphemeralFilter,
 	)
@@ -570,6 +806,9 @@ func (q *Queries) ListSideChatsForDirectRoom(ctx context.Context, arg ListSideCh
 			&i.ID,
 			&i.TenantID,
 			&i.SideChatOfRoomID,
+			&i.SideChatKind,
+			&i.MemoryExcluded,
+			&i.MuteNotifications,
 			&i.Title,
 			&i.ForkedFromMessageID,
 			&i.QuickAskEphemeral,
@@ -600,6 +839,7 @@ func (q *Queries) ListSideChatsForDirectRoom(ctx context.Context, arg ListSideCh
 
 const listSideChatsForTenantAccount = `-- name: ListSideChatsForTenantAccount :many
 SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_id,
+       sc.side_chat_kind, sc.memory_excluded, sc.mute_notifications,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
        sc.quick_ask_ephemeral,
@@ -690,6 +930,7 @@ LEFT JOIN LATERAL (
 ) latest ON true
 WHERE sc.tenant_id = $2::text
   AND sc.side_chat_of_room_id IS NOT NULL
+  AND sc.side_chat_kind = 'standard'
   AND sc.deleted_at IS NULL
   AND sc.deletion_started_at IS NULL
   AND ($3::boolean OR (sc.archived_at IS NULL AND parent.archived_at IS NULL))
@@ -714,6 +955,9 @@ type ListSideChatsForTenantAccountRow struct {
 	ID                             string             `json:"id"`
 	TenantID                       string             `json:"tenant_id"`
 	SideChatOfRoomID               string             `json:"side_chat_of_room_id"`
+	SideChatKind                   string             `json:"side_chat_kind"`
+	MemoryExcluded                 bool               `json:"memory_excluded"`
+	MuteNotifications              bool               `json:"mute_notifications"`
 	Title                          string             `json:"title"`
 	ForkedFromMessageID            string             `json:"forked_from_message_id"`
 	QuickAskEphemeral              bool               `json:"quick_ask_ephemeral"`
@@ -751,6 +995,9 @@ func (q *Queries) ListSideChatsForTenantAccount(ctx context.Context, arg ListSid
 			&i.ID,
 			&i.TenantID,
 			&i.SideChatOfRoomID,
+			&i.SideChatKind,
+			&i.MemoryExcluded,
+			&i.MuteNotifications,
 			&i.Title,
 			&i.ForkedFromMessageID,
 			&i.QuickAskEphemeral,
@@ -782,13 +1029,17 @@ func (q *Queries) ListSideChatsForTenantAccount(ctx context.Context, arg ListSid
 const markSideChatRoom = `-- name: MarkSideChatRoom :one
 UPDATE rooms
 SET side_chat_of_room_id = $1::text,
-    forked_from_message_id = $2::text,
-    auto_title = $3::boolean,
-    quick_ask_ephemeral = $4::boolean,
-    reasoning_effort_override = $5::text,
+    side_chat_kind = $2::text,
+    owner_human_actor_id = $3::text,
+    memory_excluded = $4::boolean,
+    mute_notifications = $5::boolean,
+    forked_from_message_id = $6::text,
+    auto_title = $7::boolean,
+    quick_ask_ephemeral = $8::boolean,
+    reasoning_effort_override = $9::text,
     updated_at = clock_timestamp()
-WHERE id = $6::text
-  AND tenant_id = $7::text
+WHERE id = $10::text
+  AND tenant_id = $11::text
   AND parent_room_id IS NULL
   AND direct_agent_actor_id IS NULL
   AND side_chat_of_room_id IS NULL
@@ -797,6 +1048,10 @@ RETURNING id
 
 type MarkSideChatRoomParams struct {
 	SideChatOfRoomID        string      `json:"side_chat_of_room_id"`
+	SideChatKind            string      `json:"side_chat_kind"`
+	OwnerHumanActorID       string      `json:"owner_human_actor_id"`
+	MemoryExcluded          bool        `json:"memory_excluded"`
+	MuteNotifications       bool        `json:"mute_notifications"`
 	ForkedFromMessageID     pgtype.Text `json:"forked_from_message_id"`
 	AutoTitle               bool        `json:"auto_title"`
 	QuickAskEphemeral       bool        `json:"quick_ask_ephemeral"`
@@ -808,6 +1063,10 @@ type MarkSideChatRoomParams struct {
 func (q *Queries) MarkSideChatRoom(ctx context.Context, arg MarkSideChatRoomParams) (string, error) {
 	row := q.db.QueryRow(ctx, markSideChatRoom,
 		arg.SideChatOfRoomID,
+		arg.SideChatKind,
+		arg.OwnerHumanActorID,
+		arg.MemoryExcluded,
+		arg.MuteNotifications,
 		arg.ForkedFromMessageID,
 		arg.AutoTitle,
 		arg.QuickAskEphemeral,
@@ -850,6 +1109,7 @@ WHERE id = $10::text
   AND side_chat_of_room_id = $11::text
   AND deleted_at IS NULL
   AND deletion_started_at IS NULL
+  AND (side_chat_kind <> 'btw' OR owner_human_actor_id = $12::text)
 RETURNING id, tenant_id, name, description, created_by_actor_id,
           next_room_seq, created_at, updated_at,
           deletion_started_at, deletion_started_by_actor_id,
@@ -858,7 +1118,8 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
           side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
-          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override
+          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override,
+          side_chat_kind, owner_human_actor_id, memory_excluded, mute_notifications
 `
 
 type UpdateSideChatRoomParams struct {
@@ -873,6 +1134,7 @@ type UpdateSideChatRoomParams struct {
 	ArchivedByActorID            string `json:"archived_by_actor_id"`
 	SideChatID                   string `json:"side_chat_id"`
 	ParentRoomID                 string `json:"parent_room_id"`
+	CallerActorID                string `json:"caller_actor_id"`
 }
 
 func (q *Queries) UpdateSideChatRoom(ctx context.Context, arg UpdateSideChatRoomParams) (Room, error) {
@@ -888,6 +1150,7 @@ func (q *Queries) UpdateSideChatRoom(ctx context.Context, arg UpdateSideChatRoom
 		arg.ArchivedByActorID,
 		arg.SideChatID,
 		arg.ParentRoomID,
+		arg.CallerActorID,
 	)
 	var i Room
 	err := row.Scan(
@@ -920,6 +1183,10 @@ func (q *Queries) UpdateSideChatRoom(ctx context.Context, arg UpdateSideChatRoom
 		&i.ArchivedByActorID,
 		&i.QuickAskEphemeral,
 		&i.ReasoningEffortOverride,
+		&i.SideChatKind,
+		&i.OwnerHumanActorID,
+		&i.MemoryExcluded,
+		&i.MuteNotifications,
 	)
 	return i, err
 }

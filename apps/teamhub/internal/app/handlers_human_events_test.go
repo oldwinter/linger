@@ -1,10 +1,12 @@
 package app
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 )
 
@@ -74,5 +76,63 @@ func TestClassifyHumanWakesIsolatesTenantsWithSameResourceAndID(t *testing.T) {
 	}
 	if !reflect.DeepEqual(burst.hints, want) {
 		t.Fatalf("cross-tenant invalidation hints collided: got=%+v want=%+v", burst.hints, want)
+	}
+}
+
+func TestHumanEventStreamFilterBurstIsolatesBtwCabins(t *testing.T) {
+	app := &App{}
+	app.roomTenants.visibilities = map[string]collaboration.RoomRealtimeVisibility{
+		"room_group": {TenantID: "tenant_a", IsBtw: false},
+		"room_btw_a": {TenantID: "tenant_a", IsBtw: true, BtwOwnerAccountID: "account_alice"},
+	}
+
+	burst := classifyHumanWakes([]realtime.Event{
+		{Topic: "room:room_group", Kind: "room.event", ResourceID: "e1", Sequence: 2},
+		{Topic: "room:room_btw_a", Kind: "room.event", ResourceID: "e2", Sequence: 5},
+		{Topic: "tenant:tenant_a", Kind: "invalidate.room", ResourceID: "room_btw_a", Sequence: 5},
+		{Topic: "tenant:tenant_a", Kind: "invalidate.room-run-status", ResourceID: "room_btw_a"},
+		{Topic: "tenant:tenant_a", Kind: "invalidate.room", ResourceID: "room_group", Sequence: 2},
+		{Topic: "tenant:tenant_a", Kind: "invalidate.document", ResourceID: "doc_1"},
+	}, nil)
+
+	aliceStream := &humanEventStream{
+		app:       app,
+		ctx:       context.Background(),
+		accountID: "account_alice",
+		tenantID:  "tenant_a",
+	}
+	aliceFiltered, ok := aliceStream.filterBurst(burst)
+	if !ok {
+		t.Fatal("alice filterBurst returned false")
+	}
+	if len(aliceFiltered.otherRooms) != 2 || len(aliceFiltered.hints) != 4 {
+		t.Fatalf("owner should see own /btw room wakes and hints: otherRooms=%+v hints=%+v", aliceFiltered.otherRooms, aliceFiltered.hints)
+	}
+
+	bobStream := &humanEventStream{
+		app:       app,
+		ctx:       context.Background(),
+		accountID: "account_bob",
+		tenantID:  "tenant_a",
+	}
+	bobFiltered, ok := bobStream.filterBurst(burst)
+	if !ok {
+		t.Fatal("bob filterBurst returned false")
+	}
+	for _, hint := range bobFiltered.otherRooms {
+		if hint.ID == "room_btw_a" {
+			t.Fatalf("peer Human received /btw otherRooms wake: %+v", bobFiltered.otherRooms)
+		}
+	}
+	for _, hint := range bobFiltered.hints {
+		if hint.ID == "room_btw_a" {
+			t.Fatalf("peer Human received /btw invalidation hint: %+v", bobFiltered.hints)
+		}
+	}
+	if len(bobFiltered.otherRooms) != 1 || bobFiltered.otherRooms[0].ID != "room_group" {
+		t.Fatalf("peer Human should still receive shared group room wake: %+v", bobFiltered.otherRooms)
+	}
+	if len(bobFiltered.hints) != 2 {
+		t.Fatalf("peer Human should still receive non-/btw hints: %+v", bobFiltered.hints)
 	}
 }

@@ -235,7 +235,10 @@ export function SideChatStrip({
   const sideChatsQuery = useQuery(
     roomSideChatsQueryOptions(client, tenantId, directRoomId, true),
   );
-  const allItems = sideChatsQuery.data?.items ?? [];
+  const rawItems = Array.isArray(sideChatsQuery.data?.items)
+    ? sideChatsQuery.data.items
+    : [];
+  const allItems = rawItems.filter((item) => item.side_chat_kind !== "btw");
   const activeItems = allItems.filter((item) => !item.archived_at);
   const archivedItems = allItems.filter((item) => Boolean(item.archived_at));
   const currentSideChat = isSideChat

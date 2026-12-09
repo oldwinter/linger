@@ -40,6 +40,7 @@ WITH page AS (
   WHERE r.tenant_id=sqlc.arg(tenant_id)::text
     AND r.deleted_at IS NULL
     AND r.deletion_started_at IS NULL
+    AND r.side_chat_kind <> 'btw'
     AND (sqlc.arg(room_id)::text='' OR r.id=sqlc.arg(room_id)::text)
     AND m.message_kind='conversation'
     AND m.card_context_message_id IS NULL

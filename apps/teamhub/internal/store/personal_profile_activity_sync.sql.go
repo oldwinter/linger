@@ -94,6 +94,7 @@ WHERE message.tenant_id = $2
   AND message.message_kind = 'conversation'
   AND message.card_context_message_id IS NULL
   AND room.deleted_at IS NULL
+  AND NOT room.memory_excluded
   AND octet_length(btrim(message.body)) >= $4::integer
   AND message.created_at > $5::timestamptz
 `
@@ -256,6 +257,7 @@ WHERE message.tenant_id = $1
   AND message.message_kind = 'conversation'
   AND message.card_context_message_id IS NULL
   AND room.deleted_at IS NULL
+  AND NOT room.memory_excluded
   AND octet_length(btrim(message.body)) >= $3::integer
   AND message.created_at > $4::timestamptz
   AND message.created_at <= $5::timestamptz
@@ -360,6 +362,7 @@ WHERE registration.agent_type = 'anotherme'
             AND message.message_kind = 'conversation'
             AND message.card_context_message_id IS NULL
             AND room.deleted_at IS NULL
+            AND NOT room.memory_excluded
             AND octet_length(btrim(message.body)) >= $3::integer
             AND message.created_at > coalesce(
                   state.synced_style_at,

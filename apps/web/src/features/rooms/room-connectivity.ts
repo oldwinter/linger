@@ -29,6 +29,16 @@ export interface OpenPanelTabInput {
   previewCurrentVersion?: boolean;
 }
 
+export interface MainRunSteerableInfo {
+  readonly agentId: string;
+  readonly agentName: string;
+}
+
+export interface OpenBtwCabinInput {
+  readonly initialPrompt?: string;
+  readonly targetAgentActorId?: string;
+}
+
 export interface RoomOutletContext {
   prefetchPanel?: () => void;
   focusPanelMessageId: string | null;
@@ -40,6 +50,12 @@ export interface RoomOutletContext {
   openRoomSearch?: (room: SearchRoomScope) => void;
   /** Forks a Main Direct Room Message into a new parallel Side Chat. */
   onForkToSideChat?: (message: TeamHubMessage) => void;
+  /** Opens or focuses the in-place stealth /btw Side Cabin for this Room. */
+  openBtwCabin?: (input?: OpenBtwCabinInput) => void;
+  /** Whether the in-place stealth /btw Side Cabin is currently open. */
+  btwCabinOpen?: boolean;
+  /** Reports whether the main Room currently has an active steerable run. */
+  reportMainRunSteerable?: (info: MainRunSteerableInfo | null) => void;
   recordMessagePresentation: (
     messageId: string,
     presentation: TeamHubMessagePresentation,

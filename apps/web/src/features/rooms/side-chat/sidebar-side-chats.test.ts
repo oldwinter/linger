@@ -58,13 +58,20 @@ describe("sidebar-side-chats", () => {
       archived_at: "2026-12-09T11:50:00Z",
       id: "sc_arch",
     });
+    const stealthBtw = makeSideChat({
+      id: "sc_btw",
+      side_chat_kind: "btw",
+      memory_excluded: true,
+      mute_notifications: true,
+    });
 
-    const index = indexActiveSideChats([older, archived, newer]);
+    const index = indexActiveSideChats([older, archived, stealthBtw, newer]);
     expect(
       index.byParentRoomId.get("room_dm_1")?.map((item) => item.id),
     ).toEqual(["sc_new", "sc_old"]);
     expect(index.parentBySideChatId.get("sc_new")).toBe("room_dm_1");
     expect(index.parentBySideChatId.has("sc_arch")).toBe(false);
+    expect(index.parentBySideChatId.has("sc_btw")).toBe(false);
   });
 
   it("summarizes unread, running, failed, active, and freshest child timestamp", () => {

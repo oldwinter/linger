@@ -2005,6 +2005,10 @@ type Room struct {
 	ArchivedByActorID        pgtype.Text        `json:"archived_by_actor_id"`
 	QuickAskEphemeral        bool               `json:"quick_ask_ephemeral"`
 	ReasoningEffortOverride  pgtype.Text        `json:"reasoning_effort_override"`
+	SideChatKind             string             `json:"side_chat_kind"`
+	OwnerHumanActorID        pgtype.Text        `json:"owner_human_actor_id"`
+	MemoryExcluded           bool               `json:"memory_excluded"`
+	MuteNotifications        bool               `json:"mute_notifications"`
 }
 
 type RoomAgentMessageCancellation struct {

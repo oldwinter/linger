@@ -1,5 +1,12 @@
 components:
   schemas:
+    SideChatKind:
+      type: string
+      enum: [standard, btw]
+      description: >-
+        Side Chat variant. standard attaches a parallel Direct Room Side Chat;
+        btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin
+        to either a Direct Room or a Group Room.
     SideChatRunState:
       type: string
       enum: [running, idle]
@@ -31,6 +38,14 @@ components:
           $ref: "./common.yaml#/components/schemas/Id"
         side_chat_of_room_id:
           $ref: "./common.yaml#/components/schemas/Id"
+        side_chat_kind:
+          $ref: "#/components/schemas/SideChatKind"
+        memory_excluded:
+          type: boolean
+          description: True when messages in this Side Chat are excluded from memory and profile pipelines.
+        mute_notifications:
+          type: boolean
+          description: True when this Side Chat never emits push notifications, inbox items, or unread badges.
         title:
           type: string
           minLength: 1
@@ -63,9 +78,9 @@ components:
         latest_message:
           $ref: "./domain.yaml#/components/schemas/LatestMessageSummary"
       description: >-
-        Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat
-        owns an independent Meta Execution Context so it runs concurrently with the main
-        Direct Room.
+        Summary of a parallel Side Chat or stealth /btw Side Cabin attached to a
+        Room. Each owns an independent Meta Execution Context so it runs
+        concurrently with the parent Room.
     SideChatList:
       type: object
       additionalProperties: false
@@ -79,6 +94,12 @@ components:
       type: object
       additionalProperties: false
       properties:
+        kind:
+          $ref: "#/components/schemas/SideChatKind"
+          description: Side Chat variant (defaults to standard). Use btw for a stealth Side Cabin on a Direct or Group Room.
+        target_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional active Agent actor ID for a btw Side Cabin. Defaults to the Direct peer, sole parent Room Agent, or caller's Another Me.
         title:
           type: string
           minLength: 1
@@ -86,7 +107,7 @@ components:
           description: Optional custom title. When omitted, a title is derived or auto-filled from the first prompt.
         forked_from_message_id:
           $ref: "./common.yaml#/components/schemas/Id"
-          description: Optional message ID in the parent Direct Room to seed the Side Chat with quoted origin context.
+          description: Optional message ID in the parent Room to seed the Side Chat with quoted origin context.
         initial_prompt:
           type: string
           minLength: 1
@@ -139,7 +160,10 @@ components:
           description: Optional edited summary text. When omitted, TeamHub extracts a concise recap from recent Side Chat messages.
         archive:
           type: boolean
-          description: When true, archives the Side Chat in the same operation after posting the recap to the main Direct Room.
+          description: When true, archives the Side Chat in the same operation after posting the recap to the parent Room.
+        steer:
+          type: boolean
+          description: When true, submits the reviewed recap as a Human mid-flight steer message into the parent Room subject to steer security boundaries.
     SideChatRecapResult:
       type: object
       additionalProperties: false
@@ -149,3 +173,12 @@ components:
           $ref: "#/components/schemas/SideChatSummary"
         message:
           $ref: "./messages.yaml#/components/schemas/Message"
+        steered:
+          type: boolean
+          description: True when steer was requested and bound to an active running Run in the parent Room.
+        downgraded_to_queue:
+          type: boolean
+          description: True when steer was requested but safely downgraded to queue mode because no steerable run was active or steer boundaries prohibited interruption.
+        local_run_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Target running or queued Local Run ID associated with the steer recap delivery, when available.

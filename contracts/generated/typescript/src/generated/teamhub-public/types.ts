@@ -4356,10 +4356,10 @@ export interface paths {
       };
       cookie?: never;
     };
-    /** List parallel Side Chats of a Direct Room. */
+    /** List parallel Side Chats or caller-owned /btw Side Cabins of a Room. */
     get: operations["listRoomSideChats"];
     put?: never;
-    /** Create a parallel Side Chat for a Direct Room without approval. */
+    /** Create a parallel Side Chat or stealth /btw Side Cabin without approval. */
     post: operations["createRoomSideChat"];
     delete?: never;
     options?: never;
@@ -4380,7 +4380,8 @@ export interface paths {
     get?: never;
     put?: never;
     post?: never;
-    delete?: never;
+    /** Delete a caller-owned /btw Side Cabin cleanly. */
+    delete: operations["deleteRoomSideChat"];
     options?: never;
     head?: never;
     /** Rename, archive, or restore a Side Chat. */
@@ -4399,7 +4400,7 @@ export interface paths {
     };
     get?: never;
     put?: never;
-    /** Post a concise Side Chat recap card back to the parent Direct Room. */
+    /** Post a reviewed Side Chat recap or mid-flight steer back to the parent Room. */
     post: operations["recapRoomSideChat"];
     delete?: never;
     options?: never;
@@ -11170,6 +11171,11 @@ export interface components {
       name: string;
       description?: string;
     };
+    /**
+     * @description Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+     * @enum {string}
+     */
+    SideChatKind: "standard" | "btw";
     /** @description A member-scoped collaboration space. Current Room members can read the complete Room history, including data committed before they joined. Non-members and callers from another Tenant receive the same not-found response even if they know the Room ID. */
     Room: {
       /**
@@ -11194,8 +11200,14 @@ export interface components {
       parent_room_id?: components["schemas"]["Id"];
       /** @description Parent-timeline Message this Thread is rooted at. Present only when kind is thread. */
       root_message_id?: components["schemas"]["Id"];
-      /** @description Parent Direct Room ID when this Room is a parallel Side Chat. Omitted otherwise. */
+      /** @description Parent Room ID when this Room is a parallel Side Chat or stealth /btw Side Cabin. Omitted otherwise. */
       side_chat_of_room_id?: components["schemas"]["Id"];
+      /** @description Side Chat variant when side_chat_of_room_id is set. Omitted otherwise. */
+      side_chat_kind?: components["schemas"]["SideChatKind"];
+      /** @description True when messages in this Room are excluded from memory and profile pipelines. */
+      memory_excluded?: boolean;
+      /** @description True when this Room suppresses push notifications, inbox badges, and unread counts. */
+      mute_notifications?: boolean;
       /** @description Message ID in the parent Direct Room that this Side Chat forked from. Omitted otherwise. */
       forked_from_message_id?: components["schemas"]["Id"];
     };
@@ -11210,11 +11222,16 @@ export interface components {
      * @enum {string}
      */
     SideChatRunState: "running" | "idle";
-    /** @description Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat owns an independent Meta Execution Context so it runs concurrently with the main Direct Room. */
+    /** @description Summary of a parallel Side Chat or stealth /btw Side Cabin attached to a Room. Each owns an independent Meta Execution Context so it runs concurrently with the parent Room. */
     SideChatSummary: {
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
       side_chat_of_room_id: components["schemas"]["Id"];
+      side_chat_kind?: components["schemas"]["SideChatKind"];
+      /** @description True when messages in this Side Chat are excluded from memory and profile pipelines. */
+      memory_excluded?: boolean;
+      /** @description True when this Side Chat never emits push notifications, inbox items, or unread badges. */
+      mute_notifications?: boolean;
       title: string;
       run_state: components["schemas"]["SideChatRunState"];
       /** Format: int64 */
@@ -14628,9 +14645,13 @@ export interface components {
       web_version?: string;
     };
     SideChatCreateRequest: {
+      /** @description Side Chat variant (defaults to standard). Use btw for a stealth Side Cabin on a Direct or Group Room. */
+      kind?: components["schemas"]["SideChatKind"];
+      /** @description Optional active Agent actor ID for a btw Side Cabin. Defaults to the Direct peer, sole parent Room Agent, or caller's Another Me. */
+      target_agent_actor_id?: components["schemas"]["Id"];
       /** @description Optional custom title. When omitted, a title is derived or auto-filled from the first prompt. */
       title?: string;
-      /** @description Optional message ID in the parent Direct Room to seed the Side Chat with quoted origin context. */
+      /** @description Optional message ID in the parent Room to seed the Side Chat with quoted origin context. */
       forked_from_message_id?: components["schemas"]["Id"];
       /** @description Optional opening Human message posted immediately into the new Side Chat to wake its Agent. */
       initial_prompt?: string;
@@ -14652,12 +14673,20 @@ export interface components {
     SideChatRecapRequest: {
       /** @description Optional edited summary text. When omitted, TeamHub extracts a concise recap from recent Side Chat messages. */
       summary?: string;
-      /** @description When true, archives the Side Chat in the same operation after posting the recap to the main Direct Room. */
+      /** @description When true, archives the Side Chat in the same operation after posting the recap to the parent Room. */
       archive?: boolean;
+      /** @description When true, submits the reviewed recap as a Human mid-flight steer message into the parent Room subject to steer security boundaries. */
+      steer?: boolean;
     };
     SideChatRecapResult: {
       side_chat: components["schemas"]["SideChatSummary"];
       message: components["schemas"]["Message"];
+      /** @description True when steer was requested and bound to an active running Run in the parent Room. */
+      steered?: boolean;
+      /** @description True when steer was requested but safely downgraded to queue mode because no steerable run was active or steer boundaries prohibited interruption. */
+      downgraded_to_queue?: boolean;
+      /** @description Target running or queued Local Run ID associated with the steer recap delivery, when available. */
+      local_run_id?: components["schemas"]["Id"];
     };
     ReadRoomHistoryShare: {
       token: string;
@@ -25626,6 +25655,7 @@ export interface operations {
       query?: {
         include_archived?: boolean;
         ephemeral?: components["schemas"]["SideChatEphemeralFilter"];
+        kind?: components["schemas"]["SideChatKind"];
       };
       header?: never;
       path: {
@@ -25635,7 +25665,7 @@ export interface operations {
     };
     requestBody?: never;
     responses: {
-      /** @description Side Chats attached to the Direct Room. */
+      /** @description Side Chats attached to the Room and visible to the caller. */
       200: {
         headers: {
           [name: string]: unknown;
@@ -25675,6 +25705,30 @@ export interface operations {
         };
       };
       400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  deleteRoomSideChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+        sideChatId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Side Cabin deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
@@ -25727,7 +25781,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Recap posted to the parent Direct Room. */
+      /** @description Recap posted to the parent Room. */
       201: {
         headers: {
           [name: string]: unknown;

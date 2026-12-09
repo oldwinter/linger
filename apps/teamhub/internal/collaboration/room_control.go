@@ -494,6 +494,14 @@ func (s *Service) RoomEventsThrough(ctx context.Context, accountID, roomID strin
 	return items, nil
 }
 
+// RoomRealtimeVisibility describes a Room's Tenant and whether realtime hints
+// for that Room are restricted to a single /btw cabin owner Account.
+type RoomRealtimeVisibility struct {
+	TenantID          string
+	IsBtw             bool
+	BtwOwnerAccountID string
+}
+
 // RoomTenants returns the Tenant of each listed Room that still exists.
 func (s *Service) RoomTenants(ctx context.Context, roomIDs []string) (map[string]string, error) {
 	rows, err := s.queries.ListRoomTenants(ctx, roomIDs)
@@ -505,4 +513,22 @@ func (s *Service) RoomTenants(ctx context.Context, roomIDs []string) (map[string
 		tenants[row.ID] = row.TenantID
 	}
 	return tenants, nil
+}
+
+// RoomRealtimeVisibilities returns Tenant and /btw owner visibility for each
+// listed Room that still exists.
+func (s *Service) RoomRealtimeVisibilities(ctx context.Context, roomIDs []string) (map[string]RoomRealtimeVisibility, error) {
+	rows, err := s.queries.ListRoomRealtimeVisibilities(ctx, roomIDs)
+	if err != nil {
+		return nil, err
+	}
+	visibilities := make(map[string]RoomRealtimeVisibility, len(rows))
+	for _, row := range rows {
+		visibilities[row.ID] = RoomRealtimeVisibility{
+			TenantID:          row.TenantID,
+			IsBtw:             row.IsBtw,
+			BtwOwnerAccountID: row.BtwOwnerAccountID,
+		}
+	}
+	return visibilities, nil
 }

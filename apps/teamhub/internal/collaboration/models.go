@@ -93,6 +93,15 @@ func sideChatRoomModel(room store.Room, creator, peer store.Actor, peerActive bo
 	if room.SideChatOfRoomID.Valid {
 		parent := room.SideChatOfRoomID.String
 		model.SideChatOfRoomId = &parent
+		kind := httpapi.SideChatKind(room.SideChatKind)
+		if kind == "" {
+			kind = httpapi.Standard
+		}
+		model.SideChatKind = &kind
+		memoryExcluded := room.MemoryExcluded
+		model.MemoryExcluded = &memoryExcluded
+		muteNotifications := room.MuteNotifications
+		model.MuteNotifications = &muteNotifications
 	}
 	if room.ForkedFromMessageID.Valid {
 		forked := room.ForkedFromMessageID.String

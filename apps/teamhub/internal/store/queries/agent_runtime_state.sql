@@ -55,9 +55,24 @@ SELECT
         WHEN sqlc.arg(context_kind)::text='meta' AND sqlc.narg(room_id)::text IS NOT NULL THEN
             CASE WHEN EXISTS (
                 SELECT 1 FROM rooms direct
+                LEFT JOIN rooms parent
+                  ON parent.id=direct.side_chat_of_room_id
+                 AND parent.tenant_id=direct.tenant_id
                 WHERE direct.id=sqlc.narg(room_id)::text
                   AND direct.tenant_id=registration.tenant_id
-                  AND (direct.direct_agent_actor_id IS NOT NULL OR direct.side_chat_of_room_id IS NOT NULL)
+                  AND (
+                    direct.direct_agent_actor_id IS NOT NULL
+                    OR (
+                      direct.side_chat_of_room_id IS NOT NULL
+                      AND (
+                        direct.side_chat_kind='standard'
+                        OR (
+                          parent.direct_agent_actor_id=registration.actor_id
+                          AND parent.direct_human_actor_id=direct.owner_human_actor_id
+                        )
+                      )
+                    )
+                  )
             ) THEN 'direct' ELSE 'collaboration' END
         ELSE NULL
     END,
