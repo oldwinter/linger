@@ -200,6 +200,7 @@ export interface LocalContextRuntimeGateway
   readonly readReadyLocalAgentRunnerRevision?: RunnerGateway["readReadyLocalAgentRunnerRevision"];
   readonly localComputerPlatform?: RunnerGateway["localComputerPlatform"];
   readonly localComputerHasWindowsGitBash?: RunnerGateway["localComputerHasWindowsGitBash"];
+  readonly localComputerPublicOrigin?: RunnerGateway["localComputerPublicOrigin"];
   readonly contextViewContent?: ContextViewContent;
   readonly awaitLocalComputerReconnect?: RunnerGateway["awaitLocalComputerReconnect"];
   readonly inspectDetachedLocalHistory?: RunnerContextDebugInspector["inspectDetachedLocalHistory"];
@@ -594,6 +595,9 @@ async function activateLocalContextRuntime(
             "Local Context Run resources require the active Shell Run",
           );
         }
+        const relayPublicOrigin = options.gateway.localComputerPublicOrigin?.(
+          relayRun.computerId,
+        );
         const descriptors: readonly LocalMcpRelayDescriptor[] =
           relayServers.length === 0
             ? []
@@ -601,6 +605,9 @@ async function activateLocalContextRuntime(
                 run: relayRun,
                 expiresAt: new Date(now() + relayCapabilityTtlMs).toISOString(),
                 servers: relayServers,
+                ...(relayPublicOrigin
+                  ? { publicOrigin: relayPublicOrigin }
+                  : {}),
                 signal: resolveSignal,
               });
         activeRelayRun = relayServers.length === 0 ? null : relayRun;

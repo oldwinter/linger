@@ -1713,6 +1713,140 @@ describe("Runner Gateway WebSocket", () => {
     await Promise.all([fixture.webSocket.close(), fixture.webSocket.close()]);
     await fixture.webSocket.close();
   });
+
+  it("issues per-connection Tailscale and tailscale serve context_content_url origins alongside loopback local connections", async () => {
+    const server = createServer();
+    const computerRegistry = createTestLocalComputerRegistry();
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 30_000,
+      computerRegistry,
+      contextContent: {
+        publicOrigin: "http://127.0.0.1:58802/",
+        signingKey: "0123456789abcdef0123456789abcdef",
+      },
+    });
+    const webSocket = attachRunnerGatewayWebSocket({
+      server,
+      gateway,
+      credentialAuthenticators: [
+        createTestRunnerCredentialAuthority([
+          {
+            runnerId: "runner-local",
+            token: "secret-local",
+            credentialGeneration: 0,
+            tenantOwners: [
+              { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
+            ],
+          },
+          {
+            runnerId: "runner-tailscale",
+            token: "secret-tailscale",
+            credentialGeneration: 0,
+            tenantOwners: [
+              { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
+            ],
+          },
+          {
+            runnerId: "runner-serve",
+            token: "secret-serve",
+            credentialGeneration: 0,
+            tenantOwners: [
+              { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
+            ],
+          },
+        ]),
+      ],
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const address = server.address() as AddressInfo;
+    const url = `ws://127.0.0.1:${address.port}/v1/runner-gateway`;
+    cleanups.push(async () => {
+      await webSocket.close();
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    });
+
+    const connectAndReadWelcome = async (
+      runnerId: string,
+      token: string,
+      extraHeaders: Record<string, string>,
+    ) => {
+      const socket = new WebSocket(url, {
+        headers: { Authorization: `Bearer ${token}`, ...extraHeaders },
+      });
+      cleanups.push(async () => {
+        socket.terminate();
+      });
+      const incoming = messages(socket);
+      await opened(socket);
+      socket.send(
+        JSON.stringify({
+          ...hello(),
+          runner_id: runnerId,
+        }),
+      );
+      const welcome = (await incoming.next()).value;
+      if (welcome?.type !== "runner.welcome") {
+        throw new Error(`Expected runner.welcome, got ${welcome?.type}`);
+      }
+      return welcome;
+    };
+
+    const localWelcome = await connectAndReadWelcome(
+      "runner-local",
+      "secret-local",
+      {},
+    );
+    const tailscaleWelcome = await connectAndReadWelcome(
+      "runner-tailscale",
+      "secret-tailscale",
+      {
+        "x-forwarded-host": "100.69.249.28:48220",
+        "x-forwarded-proto": "http",
+      },
+    );
+    const serveWelcome = await connectAndReadWelcome(
+      "runner-serve",
+      "secret-serve",
+      {
+        "x-forwarded-host": "mac-mini.tail1234.ts.net",
+        "x-forwarded-proto": "https",
+      },
+    );
+
+    expect(localWelcome.context_content_url).toMatch(
+      /^http:\/\/127\.0\.0\.1:58802\/v1\/context-content\//u,
+    );
+    expect(tailscaleWelcome.context_content_url).toMatch(
+      /^http:\/\/100\.69\.249\.28:48220\/v1\/context-content\//u,
+    );
+    expect(serveWelcome.context_content_url).toMatch(
+      /^https:\/\/mac-mini\.tail1234\.ts\.net\/v1\/context-content\//u,
+    );
+
+    expect(gateway.localComputerPublicOrigin("runner-local")).toBeUndefined();
+    expect(gateway.localComputerPublicOrigin("runner-tailscale")).toBe(
+      "http://100.69.249.28:48220",
+    );
+    expect(gateway.localComputerPublicOrigin("runner-serve")).toBe(
+      "https://mac-mini.tail1234.ts.net",
+    );
+
+    // The signed token inside the rewritten Tailscale URL authorizes real content fetches.
+    const token = new URL(tailscaleWelcome.context_content_url).pathname
+      .split("/")
+      .at(-1)!;
+    const prefixRes = await gateway.contextViewContent!.handle(
+      token,
+      "static-prefixes",
+      "v1",
+      new Request(`${tailscaleWelcome.context_content_url}/static-prefixes/v1`),
+    );
+    expect(prefixRes.status).toBe(200);
+  });
 });
 
 const startFixture = async (

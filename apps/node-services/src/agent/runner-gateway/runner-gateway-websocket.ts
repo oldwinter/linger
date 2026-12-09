@@ -25,6 +25,7 @@ import {
   parseDaemonToAgentEnvelope,
 } from "@linger/wire-contracts/runner-gateway/validator";
 
+import { resolveConnectionPublicOrigin } from "./runner-gateway-config.js";
 import type { OperationEnvelope } from "./runner-operation.js";
 import {
   RunnerDaemonIdentityInUseError,
@@ -50,6 +51,8 @@ export interface AttachRunnerGatewayWebSocketOptions {
    */
   readonly upgrades?: Pick<HttpHost, "mountUpgrade">;
   readonly gateway: RunnerGateway;
+  /** Configured Gateway HTTP(S) origin; defaults to `gateway.configuredPublicOrigin`. */
+  readonly publicOrigin?: string;
   readonly credentialAuthenticators: readonly RunnerCredentialAuthenticator[];
   readonly path?: string;
   readonly ignoredPaths?: readonly string[];
@@ -158,6 +161,14 @@ export const attachRunnerGatewayWebSocket = (
       });
       return;
     }
+    const connectionPublicOrigin = resolveConnectionPublicOrigin({
+      configuredPublicOrigin:
+        options.publicOrigin ?? options.gateway.configuredPublicOrigin,
+      remoteAddress: request.socket.remoteAddress,
+      hostHeader: request.headers.host,
+      forwardedHostHeader: request.headers["x-forwarded-host"],
+      forwardedProtoHeader: request.headers["x-forwarded-proto"],
+    });
     webSocketServer.handleUpgrade(request, socket, head, (webSocket) => {
       if (closePromise) {
         webSocket.close(1001, "Gateway closing");
@@ -166,6 +177,9 @@ export const attachRunnerGatewayWebSocket = (
       const session = new RunnerSocketSession({
         webSocket,
         gateway: options.gateway,
+        ...(connectionPublicOrigin
+          ? { publicOrigin: connectionPublicOrigin }
+          : {}),
         credential,
         // TeamHub checked the credential at upgrade. A renewal or removal
         // replaces or closes this connection, so later frames check expiry.
@@ -282,6 +296,7 @@ export class RunnerSocketSession {
   #outdated = false;
   readonly #webSocket: RunnerSocket;
   readonly #gateway: RunnerGateway;
+  readonly #publicOrigin?: string;
   readonly #credential: RunnerGatewayCredential;
   readonly #credentialStatus: () => Promise<CredentialStatus>;
   readonly #helloTimeoutMs: number;
@@ -324,6 +339,7 @@ export class RunnerSocketSession {
   constructor(options: {
     readonly webSocket: RunnerSocket;
     readonly gateway: RunnerGateway;
+    readonly publicOrigin?: string;
     readonly credential: RunnerGatewayCredential;
     readonly credentialStatus: () => Promise<CredentialStatus>;
     readonly helloTimeoutMs: number;
@@ -333,6 +349,7 @@ export class RunnerSocketSession {
   }) {
     this.#webSocket = options.webSocket;
     this.#gateway = options.gateway;
+    this.#publicOrigin = options.publicOrigin;
     this.#credential = options.credential;
     this.#credentialStatus = options.credentialStatus;
     this.#helloTimeoutMs = options.helloTimeoutMs;
@@ -550,6 +567,9 @@ export class RunnerSocketSession {
               this.#credentialStatus,
               (code, reason) => this.#closeProtocol(code, reason),
             ),
+            this.#publicOrigin
+              ? { publicOrigin: this.#publicOrigin }
+              : undefined,
           );
         } catch (error) {
           if (error instanceof ComputerDaemonIdentityStaleError) {

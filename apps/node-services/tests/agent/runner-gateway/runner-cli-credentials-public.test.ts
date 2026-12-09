@@ -744,4 +744,66 @@ describe("RunnerGateway Agent CLI credentials", () => {
     ).rejects.toThrow("Agent CLI credential issuance is not configured");
     connection.disconnect();
   });
+
+  it("rewrites a loopback CLI profile URL to the connection's Tailscale origin and re-pushes if the Computer holds a stale loopback profile", async () => {
+    const loopbackIssuer = {
+      profile: (identity: { tenantId: string; agentId: string }) => ({
+        url: "http://127.0.0.1:58799",
+        tenantId: identity.tenantId,
+        agentId: identity.agentId,
+      }),
+      issue: vi.fn(async () => ({ accessToken: tokenOf("t") })),
+    };
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 60_000,
+      agentCliCredentialIssuer: loopbackIssuer,
+    });
+    const peer = new RecordingPeer();
+    placeAgent(gateway, placement());
+    const connection = await gateway.acceptConnection(
+      authenticatedPrincipal(),
+      contextHello(),
+      peer,
+      { publicOrigin: "http://100.69.249.28:48220" },
+    );
+    await acknowledgeEnsuredAgent(
+      connection,
+      peer,
+      true,
+      held(tokenOf("t"), 1, "http://127.0.0.1:58799"),
+    );
+
+    const ensuring = gateway.ensureAgentCliCredential(credentialInput());
+    await vi.waitFor(() => expect(credentialPuts(peer)).toHaveLength(1));
+    expect(credentialPuts(peer)[0]?.profile.url).toBe(
+      "http://100.69.249.28:48220",
+    );
+    await storeLastPut(connection, peer);
+    await ensuring;
+    connection.disconnect();
+  });
+
+  it("preserves an explicit non-loopback CLI profile URL even when the connection has a publicOrigin", async () => {
+    const issuer = fakeIssuer();
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 60_000,
+      agentCliCredentialIssuer: issuer,
+    });
+    const peer = new RecordingPeer();
+    placeAgent(gateway, placement());
+    const connection = await gateway.acceptConnection(
+      authenticatedPrincipal(),
+      contextHello(),
+      peer,
+      { publicOrigin: "https://mac-mini.tail1234.ts.net" },
+    );
+    await acknowledgeEnsuredAgent(connection, peer, true);
+
+    const ensuring = gateway.ensureAgentCliCredential(credentialInput());
+    await vi.waitFor(() => expect(credentialPuts(peer)).toHaveLength(1));
+    expect(credentialPuts(peer)[0]?.profile.url).toBe("https://teamhub.test");
+    await storeLastPut(connection, peer);
+    await ensuring;
+    connection.disconnect();
+  });
 });
