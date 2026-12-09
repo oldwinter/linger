@@ -495,7 +495,10 @@ export function JuryComposerDialog({
       size="lg"
       title={t(m.juryDialogTitle)}
     >
-      <div className="flex flex-col gap-4" data-jury-composer-dialog="true">
+      <div
+        className="flex flex-col gap-4 px-5 pt-1 pb-2"
+        data-jury-composer-dialog="true"
+      >
         {/* 24 GB unified memory guard strip */}
         <div
           className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-muted/45 px-3 py-2 text-xs text-app-muted"

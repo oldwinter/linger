@@ -24,6 +24,7 @@ export interface AwayRecap {
 
 const ROW_LIMIT = 3;
 const DISMISSAL_PREFIX = "away-recap-dismissed.v1:";
+const dismissalListeners = new Map<string, Set<(cutoff: string) => void>>();
 
 /**
  * Summarizes the Rooms with unread Messages. A Thread is a reply inside a
@@ -108,11 +109,31 @@ export function writeAwayRecapDismissal(
   cutoff: string | null,
 ): void {
   if (!accountId || cutoff === null) return;
+  const key = dismissalKey(accountId, tenantId);
   try {
-    window.localStorage.setItem(dismissalKey(accountId, tenantId), cutoff);
+    window.localStorage.setItem(key, cutoff);
   } catch {
     // Blocked storage keeps the dismissal for this tab only.
   }
+  dismissalListeners.get(key)?.forEach((listener) => {
+    listener(cutoff);
+  });
+}
+
+export function subscribeAwayRecapDismissal(
+  accountId: string | undefined,
+  tenantId: string,
+  listener: (cutoff: string) => void,
+): () => void {
+  if (!accountId) return () => {};
+  const key = dismissalKey(accountId, tenantId);
+  const listeners = dismissalListeners.get(key) ?? new Set();
+  listeners.add(listener);
+  dismissalListeners.set(key, listeners);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) dismissalListeners.delete(key);
+  };
 }
 
 function dismissalKey(accountId: string, tenantId: string) {

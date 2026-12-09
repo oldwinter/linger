@@ -89,6 +89,72 @@ function findAriaLabelSelectors(relPath: string, content: string): string[] {
   return issues;
 }
 
+function findOpeningTagEnd(source: string, start: number): number {
+  let depth = 0;
+  let quote: '"' | "'" | "`" | null = null;
+  for (let i = start; i < source.length; i += 1) {
+    const ch = source[i]!;
+    if (quote) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+    } else if (ch === ">" && depth === 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Standard `<ModalDialog title={...}>` renders `.app-dialog-body` flush so
+ * callers control their own scroll regions, which means an intrinsic root
+ * wrapper (`div`, `form`, `p`, `section`, `ul`) without horizontal padding
+ * renders flush against the dialog border.
+ */
+function findUnpaddedTitledModalDialogs(
+  relPath: string,
+  content: string,
+): string[] {
+  const issues: string[] = [];
+  const pattern = /<ModalDialog\b/gu;
+  for (const match of content.matchAll(pattern)) {
+    const start = match.index;
+    if (start === undefined) continue;
+    const end = findOpeningTagEnd(content, start + match[0].length);
+    if (end === -1) continue;
+    const props = content.slice(start + match[0].length, end);
+    if (!/\btitle\s*=/u.test(props)) continue;
+    const closeIdx = content.indexOf("</ModalDialog>", end);
+    const body = (
+      closeIdx !== -1
+        ? content.slice(end + 1, closeIdx)
+        : content.slice(end + 1, end + 400)
+    ).trim();
+    if (!body || body === "{null}") continue;
+    const rootTag = /^<([a-z][a-z0-9-]*)\b/u.exec(body);
+    if (!rootTag) continue;
+    const rootEnd = findOpeningTagEnd(body, rootTag[0].length);
+    const rootOpen = rootEnd !== -1 ? body.slice(0, rootEnd + 1) : body;
+    if (!/\b(?:px-[1-9]|p-[1-9]|px-\[|p-\[)/u.test(rootOpen)) {
+      const line = content.slice(0, start).split("\n").length;
+      issues.push(
+        `${relPath}:${line}: titled <ModalDialog> root <${rootTag[1]}> lacks horizontal padding (expected px-5 or equivalent)`,
+      );
+    }
+  }
+  return issues;
+}
+
 describe("web style and bundle invariants", () => {
   const allFiles = walkFiles(webSrcRoot).sort();
 
@@ -180,6 +246,17 @@ describe("web style and bundle invariants", () => {
         "el.closest('button[aria-label=\"Close\"]')",
       ),
     ).toHaveLength(1);
+  });
+
+  it("ensures every titled ModalDialog root body element sets horizontal padding", () => {
+    const violations: string[] = [];
+    for (const file of allFiles) {
+      if (!file.endsWith(".tsx")) continue;
+      if (file.includes(".test.") || file.startsWith("test/")) continue;
+      const content = readFileSync(path.join(webSrcRoot, file), "utf8");
+      violations.push(...findUnpaddedTitledModalDialogs(file, content));
+    }
+    expect(violations).toEqual([]);
   });
 
   it("keeps .room-notice-enter free of persistent overflow clipping", () => {

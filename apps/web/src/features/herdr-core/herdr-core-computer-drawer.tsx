@@ -59,11 +59,12 @@ export function HerdrCoreComputerDialog({
     >
       <div
         className={cn(
-          "min-h-[380px] w-full",
+          "min-h-[380px] w-full px-5 pb-1",
           fullscreen ? "h-[calc(100dvh-156px)]" : "h-[min(78vh,700px)]",
         )}
       >
         <HerdrCoreWorkbench
+          className="overflow-hidden rounded-xl border border-border"
           client={client}
           computerId={computerId}
           embedded

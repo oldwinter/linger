@@ -140,10 +140,6 @@ const MeetingCarryBar = lazy(async () => ({
 const AnotherMeArrivedBanner = lazy(async () => ({
   default: (await import("./another-me-arrived-banner")).AnotherMeArrivedBanner,
 }));
-const AmbientStatusBar = lazy(async () => ({
-  default: (await import("./primary-navigation/ambient-status-bar"))
-    .AmbientStatusBar,
-}));
 
 const EMPTY_ROOMS: TeamHubRoomListItem[] = [];
 
@@ -361,7 +357,6 @@ function RoomShellReady({
           }
           anotherMeActorId={anotherMe?.agent_actor_id}
           anotherMeRoomId={anotherMe?.room_id}
-          showStatusBar={!gateBlocking && !navigationPending}
           tenantId={tenantId}
         />
         {arrived.arrival && anotherMeRoomId ? (
@@ -446,7 +441,6 @@ function RoomShellContent({
   anotherMeRoomId,
   navigationStatus,
   rooms,
-  showStatusBar,
   tenantId,
 }: {
   actionCenterOpen: boolean;
@@ -461,7 +455,6 @@ function RoomShellContent({
   anotherMeRoomId?: string;
   rooms: TeamHubRoomListItem[];
   navigationStatus?: ReactNode;
-  showStatusBar: boolean;
   tenantId: string;
 }) {
   const { client } = useTeamHubRuntime();
@@ -911,15 +904,6 @@ function RoomShellContent({
                 />
               </div>
             </div>
-            {showStatusBar ? (
-              <Suspense fallback={null}>
-                <AmbientStatusBar
-                  onOpenActionCenter={onOpenActionCenter}
-                  rooms={rooms}
-                  tenantId={tenantId}
-                />
-              </Suspense>
-            ) : null}
             {/* Mount persistent inset top-bar controls after the work surface so
                 Electron/Chromium draggable regions (evaluated strictly in DOM
                 order, ignoring z-index) never cover them with a later drag bar,

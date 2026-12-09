@@ -365,8 +365,8 @@ export function EditAgentRuntimeDialog({
         </>
       }
     >
-      <form id={formId} onSubmit={submit}>
-        <fieldset className="min-w-0 px-3 pb-1" disabled={isPending || loading}>
+      <form className="px-5 pt-1 pb-2" id={formId} onSubmit={submit}>
+        <fieldset className="min-w-0" disabled={isPending || loading}>
           <SettingSelect
             aria-label={t(agentRuntimeMessages.computerLabel)}
             disabled={placementLocked}

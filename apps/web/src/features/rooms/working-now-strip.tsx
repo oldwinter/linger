@@ -266,7 +266,7 @@ export function RoomRunningTasksBadge({
       {open && typeof document !== "undefined"
         ? createPortal(
             <div
-              className="workspace-scrollbar fixed z-50 max-h-[calc(100dvh-24px)] w-72 max-w-[calc(100vw-24px)] overflow-y-auto rounded-xl border border-border bg-popover p-2.5 text-foreground shadow-lg"
+              className="workspace-scrollbar fixed z-50 max-h-[calc(100dvh-24px)] w-72 max-w-[calc(100vw-24px)] overflow-y-auto rounded-xl border border-border bg-popover p-3 text-foreground shadow-lg"
               data-testid="room-running-tasks-popover"
               id={popoverId}
               onBlur={handleBlur}
@@ -535,7 +535,7 @@ export function RoomFailureBadge({
         ? createPortal(
             <div
               aria-label={t(runtimeStatusMessages.failurePopoverTitle)}
-              className="workspace-scrollbar fixed z-50 max-h-[calc(100dvh-24px)] w-80 max-w-[calc(100vw-24px)] overflow-y-auto rounded-xl border border-border bg-popover p-3 text-foreground shadow-lg"
+              className="workspace-scrollbar fixed z-50 max-h-[calc(100dvh-24px)] w-80 max-w-[calc(100vw-24px)] overflow-y-auto rounded-xl border border-border bg-popover p-3.5 text-foreground shadow-lg"
               data-testid="room-failure-popover"
               id={popoverId}
               onBlur={handleBlur}

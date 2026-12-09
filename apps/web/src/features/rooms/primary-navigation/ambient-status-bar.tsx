@@ -1,6 +1,12 @@
-import { Activity01Icon, CpuIcon } from "@hugeicons/core-free-icons";
+import {
+  Activity01Icon,
+  ArrowRight01Icon,
+  Cancel01Icon,
+  CpuIcon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
@@ -21,8 +27,20 @@ import {
   normalizeNeedsYouInbox,
   useNeedsYouInbox,
 } from "../action-center/use-needs-you-inbox";
+import { useRecentlyCompletedTasks } from "../action-center/use-recently-completed-tasks";
+import {
+  awayRecap,
+  awayRecapVisible,
+  readAwayRecapDismissal,
+  subscribeAwayRecapDismissal,
+  writeAwayRecapDismissal,
+  type AwayRecap,
+} from "../away-recap";
+import { beginCatchUp, readCatchUpWalk } from "../catch-up";
+import { roomListMessages } from "../room-list.messages";
 import { navigationMessages as m } from "../room-navigation.messages";
 import { useRoomActivity } from "../use-room-activity";
+import { RECENTLY_COMPLETED_TTL_MS } from "../working-now";
 
 function formatCompactTokens(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
@@ -30,16 +48,37 @@ function formatCompactTokens(value: number): string {
   return String(value);
 }
 
+function formatAwaySummary(recap: AwayRecap, t: ReturnType<typeof useT>) {
+  const messages = t(roomListMessages.awayRecapNewMessages, {
+    count: recap.messageCount,
+  });
+  if (recap.mentionCount === 0) {
+    return t(roomListMessages.awayRecapStripSummary, { messages });
+  }
+  return t(roomListMessages.awayRecapStripSummaryWithMentions, {
+    mentions: t(roomListMessages.awayRecapMentions, {
+      count: recap.mentionCount,
+    }),
+    messages,
+  });
+}
+
 /**
  * 24px ambient status strip along the bottom edge of the desktop/web shell.
  * Surfaces Local Computer online status, model quota / active runtime, and
- * live running / needs-you workload without adding critical-path latency.
+ * right-aligned activity reminders (away recap / catch-up, recently completed
+ * tasks, and live running / needs-you workload) without adding critical-path
+ * latency.
  */
 export function AmbientStatusBar({
+  accountId,
+  activeRoomId,
   onOpenActionCenter,
   rooms,
   tenantId,
 }: {
+  readonly accountId?: string;
+  readonly activeRoomId?: string;
   readonly onOpenActionCenter: (tab?: ActionCenterTab) => void;
   readonly rooms: readonly TeamHubRoomListItem[];
   readonly tenantId: string;
@@ -104,6 +143,73 @@ export function AmbientStatusBar({
       }),
     [failedRoomIds, needsYouInbox.data, rooms, runningRoomIds, runningTasks],
   );
+
+  const recentlyCompleted = useRecentlyCompletedTasks({
+    enabled: Boolean(tenantId) && rooms.length > 0 && canQueryApi,
+    runningTasks,
+    tenantId,
+    ttlMs: RECENTLY_COMPLETED_TTL_MS,
+  });
+  const latestCompleted =
+    recentlyCompleted.items.length > 0
+      ? recentlyCompleted.items[recentlyCompleted.items.length - 1]
+      : undefined;
+
+  const recap = useMemo(
+    () => awayRecap(rooms, activeRoomId),
+    [activeRoomId, rooms],
+  );
+  const recapScopeKey = `${accountId}:${tenantId}`;
+  const [recapDismissal, setRecapDismissal] = useState<{
+    at: string | null;
+    scopeKey: string;
+  }>(() => ({
+    at: readAwayRecapDismissal(accountId, tenantId),
+    scopeKey: recapScopeKey,
+  }));
+  const awayRecapDismissedAt =
+    recapDismissal.scopeKey === recapScopeKey
+      ? recapDismissal.at
+      : readAwayRecapDismissal(accountId, tenantId);
+  useEffect(
+    () =>
+      subscribeAwayRecapDismissal(accountId, tenantId, (cutoff) => {
+        setRecapDismissal({ at: cutoff, scopeKey: `${accountId}:${tenantId}` });
+      }),
+    [accountId, tenantId],
+  );
+  const showingAwayRecap = awayRecapVisible(recap, awayRecapDismissedAt);
+  const catchUpCount = useMemo(() => beginCatchUp(rooms).rooms.length, [rooms]);
+  const storedCatchUp = accountId
+    ? readCatchUpWalk(accountId, tenantId)
+    : undefined;
+  const remainingCatchUpCount =
+    storedCatchUp && storedCatchUp.index < storedCatchUp.rooms.length
+      ? storedCatchUp.rooms.length - storedCatchUp.index
+      : 0;
+  const catchUpLink =
+    catchUpCount > 0 || remainingCatchUpCount > 0
+      ? {
+          ariaLabel:
+            catchUpCount > 0
+              ? t(roomListMessages.catchUpChats, { count: catchUpCount })
+              : t(roomListMessages.resumeCatchUpChats, {
+                  count: remainingCatchUpCount,
+                }),
+          count: catchUpCount > 0 ? catchUpCount : remainingCatchUpCount,
+          label: t(
+            catchUpCount > 0
+              ? roomListMessages.catchUp
+              : roomListMessages.resumeCatchUp,
+          ),
+        }
+      : null;
+
+  function dismissAwayRecap() {
+    const cutoff = recap.newestAt ?? new Date().toISOString();
+    writeAwayRecapDismissal(accountId, tenantId, cutoff);
+    setRecapDismissal({ at: cutoff, scopeKey: recapScopeKey });
+  }
 
   // Computer online status label and tone (omit while the initial probe is pending
   // so fresh loads never flash "No computer connected" before inventory arrives).
@@ -233,6 +339,8 @@ export function AmbientStatusBar({
   ]);
 
   const encodedTenant = encodeURIComponent(tenantId);
+  const hasAwayOrCatchUp = showingAwayRecap || Boolean(catchUpLink);
+  const hasLeadingRightReminder = hasAwayOrCatchUp || Boolean(latestCompleted);
 
   return (
     <footer
@@ -300,42 +408,159 @@ export function AmbientStatusBar({
         ) : null}
       </div>
 
-      <button
-        className="inline-flex h-5 shrink-0 items-center gap-1.5 rounded px-1.5 transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        data-testid="status-bar-activity"
-        onClick={() =>
-          onOpenActionCenter(
-            activitySummary.runningCount > 0 ? "running" : "needs-you",
-          )
-        }
-        type="button"
-      >
-        {activitySummary.runningCount > 0 ? (
-          <>
-            <span
-              aria-hidden="true"
-              className="size-1.5 shrink-0 rounded-full bg-app-success motion-safe:animate-pulse"
-            />
-            <span className="font-medium text-app-ink">
-              {t(m.statusRunningCount, { count: activitySummary.runningCount })}
-            </span>
-          </>
-        ) : (
-          <>
+      <div className="flex min-w-0 items-center justify-end gap-1.5">
+        {showingAwayRecap ? (
+          <div
+            className="inline-flex h-5 min-w-0 max-w-72 items-center gap-0.5 rounded px-1 transition-colors hover:bg-app-hover"
+            data-testid="status-bar-away-recap"
+          >
+            <Link
+              aria-label={
+                catchUpLink?.ariaLabel ??
+                t(roomListMessages.catchUpChats, { count: recap.roomCount })
+              }
+              className="inline-flex h-5 min-w-0 items-center gap-1 rounded px-1 text-app-ink transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              title={formatAwaySummary(recap, t)}
+              to={`/t/${encodedTenant}/rooms/catch-up`}
+            >
+              <span
+                aria-hidden="true"
+                className="size-1.5 shrink-0 rounded-full bg-app-info"
+              />
+              <span className="truncate font-medium">
+                {formatAwaySummary(recap, t)}
+              </span>
+              <span className="hidden shrink-0 text-app-muted xl:inline">
+                {" · "}
+                {catchUpLink?.label ?? t(roomListMessages.catchUp)}
+              </span>
+              <Icon
+                className="shrink-0 text-app-muted"
+                icon={ArrowRight01Icon}
+                size={11}
+              />
+            </Link>
+            <button
+              aria-label={t(roomListMessages.dismissRecap)}
+              className="inline-flex size-4 shrink-0 items-center justify-center rounded text-app-muted transition-colors hover:bg-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              data-testid="status-bar-dismiss-recap"
+              data-voice-close
+              onClick={dismissAwayRecap}
+              title={t(roomListMessages.dismiss)}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={10} />
+            </button>
+          </div>
+        ) : catchUpLink ? (
+          <Link
+            aria-label={catchUpLink.ariaLabel}
+            className="inline-flex h-5 shrink-0 items-center gap-1 rounded px-1.5 text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            data-testid="status-bar-catch-up"
+            to={`/t/${encodedTenant}/rooms/catch-up`}
+          >
+            <span className="font-medium">{catchUpLink.label}</span>
+            <span className="text-app-muted">{catchUpLink.count}</span>
             <Icon
-              className="shrink-0 opacity-70"
-              icon={Activity01Icon}
-              size={12}
+              className="shrink-0 text-app-muted"
+              icon={ArrowRight01Icon}
+              size={11}
             />
-            <span>{t(m.statusIdle)}</span>
-          </>
-        )}
-        {activitySummary.needsYouCount > 0 ? (
-          <span className="inline-flex h-3.5 items-center rounded-full bg-(--app-unread) px-1.5 text-[10px] font-semibold text-(--app-unread-foreground)">
-            {t(m.statusNeedsYouCount, { count: activitySummary.needsYouCount })}
-          </span>
+          </Link>
         ) : null}
-      </button>
+
+        {latestCompleted ? (
+          <>
+            {hasAwayOrCatchUp ? (
+              <span
+                aria-hidden="true"
+                className="h-3 w-px shrink-0 bg-border/80"
+              />
+            ) : null}
+            <div
+              className="inline-flex h-5 min-w-0 max-w-52 items-center gap-0.5 rounded px-1 transition-colors hover:bg-app-hover"
+              data-testid="status-bar-completed"
+            >
+              <Link
+                aria-label={`${t(roomListMessages.pulseJustCompleted)}: ${latestCompleted.title}`}
+                className="inline-flex h-5 min-w-0 items-center gap-1 rounded px-1 text-app-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                to={`/t/${encodedTenant}/rooms/${encodeURIComponent(latestCompleted.originRoomId)}/chat`}
+              >
+                <Icon
+                  className="shrink-0 text-(--app-status-success-text)"
+                  icon={Tick02Icon}
+                  size={11}
+                />
+                <span className="truncate">
+                  <span className="font-medium text-(--app-status-success-text)">
+                    {t(roomListMessages.pulseJustCompleted)}
+                  </span>
+                  {" · "}
+                  {latestCompleted.title}
+                </span>
+              </Link>
+              <button
+                aria-label={t(roomListMessages.pulseDismissCompleted, {
+                  title: latestCompleted.title,
+                })}
+                className="inline-flex size-4 shrink-0 items-center justify-center rounded text-app-muted transition-colors hover:bg-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                data-voice-close
+                onClick={() =>
+                  recentlyCompleted.dismissTask(latestCompleted.taskId)
+                }
+                type="button"
+              >
+                <Icon icon={Cancel01Icon} size={10} />
+              </button>
+            </div>
+          </>
+        ) : null}
+
+        {hasLeadingRightReminder ? (
+          <span aria-hidden="true" className="h-3 w-px shrink-0 bg-border/80" />
+        ) : null}
+
+        <button
+          className="inline-flex h-5 shrink-0 items-center gap-1.5 rounded px-1.5 transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          data-testid="status-bar-activity"
+          onClick={() =>
+            onOpenActionCenter(
+              activitySummary.runningCount > 0 ? "running" : "needs-you",
+            )
+          }
+          type="button"
+        >
+          {activitySummary.runningCount > 0 ? (
+            <>
+              <span
+                aria-hidden="true"
+                className="size-1.5 shrink-0 rounded-full bg-app-success motion-safe:animate-pulse"
+              />
+              <span className="font-medium text-app-ink">
+                {t(m.statusRunningCount, {
+                  count: activitySummary.runningCount,
+                })}
+              </span>
+            </>
+          ) : (
+            <>
+              <Icon
+                className="shrink-0 opacity-70"
+                icon={Activity01Icon}
+                size={12}
+              />
+              <span>{t(m.statusIdle)}</span>
+            </>
+          )}
+          {activitySummary.needsYouCount > 0 ? (
+            <span className="inline-flex h-3.5 items-center rounded-full bg-(--app-unread) px-1.5 text-[10px] font-semibold text-(--app-unread-foreground)">
+              {t(m.statusNeedsYouCount, {
+                count: activitySummary.needsYouCount,
+              })}
+            </span>
+          ) : null}
+        </button>
+      </div>
     </footer>
   );
 }

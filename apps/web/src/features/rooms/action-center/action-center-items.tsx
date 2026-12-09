@@ -283,7 +283,7 @@ export function InboxDecisionCardRow({
       : `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.room_id)}/chat?message=${encodeURIComponent(item.message_id)}`;
 
   return (
-    <li className="rounded-xl border border-border bg-card p-3 transition-colors hover:border-border-hover">
+    <li className="rounded-xl border border-border bg-card p-3.5 transition-colors hover:border-border-hover">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <span className="truncate text-xs font-semibold text-foreground">
@@ -380,7 +380,7 @@ export function InboxHerdrTerminalRow({
   };
 
   return (
-    <li className="rounded-xl border border-border bg-card p-3 transition-colors hover:border-border-hover">
+    <li className="rounded-xl border border-border bg-card p-3.5 transition-colors hover:border-border-hover">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -542,7 +542,7 @@ export function InboxWaitingWorkItemRow({
     item.state === "waiting" && !item.task_execution && Boolean(onResume);
 
   return (
-    <li className="rounded-xl border border-border bg-card p-3 transition-colors hover:border-border-hover">
+    <li className="rounded-xl border border-border bg-card p-3.5 transition-colors hover:border-border-hover">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -663,7 +663,7 @@ export function ActionCenterRunningTaskRow({
   const waitingApproval = task.status === "waiting_for_approval";
 
   return (
-    <li className="rounded-xl border border-border bg-app-surface-soft/50 p-3 transition-colors hover:border-border-hover">
+    <li className="rounded-xl border border-border bg-app-surface-soft/50 p-3.5 transition-colors hover:border-border-hover">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">

@@ -63,6 +63,7 @@ import {
   awayRecap,
   awayRecapVisible,
   readAwayRecapDismissal,
+  subscribeAwayRecapDismissal,
   writeAwayRecapDismissal,
 } from "./away-recap";
 import { AwayRecapCard, type AwayRecapCatchUp } from "./away-recap-card";
@@ -537,6 +538,16 @@ export function RoomSecondaryNavigation({
     recapDismissal.scopeKey === recapScopeKey
       ? recapDismissal.at
       : readAwayRecapDismissal(accountId, tenant.id);
+  useEffect(
+    () =>
+      subscribeAwayRecapDismissal(accountId, tenant.id, (cutoff) => {
+        setRecapDismissal({
+          at: cutoff,
+          scopeKey: `${accountId}:${tenant.id}`,
+        });
+      }),
+    [accountId, tenant.id],
+  );
   const showingAwayRecap =
     !navigationStatus && awayRecapVisible(recap, awayRecapDismissedAt);
   function dismissAwayRecap(cutoff: string) {
@@ -1103,6 +1114,17 @@ export function RoomSecondaryNavigation({
   }
 
   const overflowMenuItems: ActionMenuItem[] = [
+    ...(catchUpAction
+      ? [
+          {
+            label: `${catchUpAction.label} (${catchUpAction.count})`,
+            onSelect: () => {
+              onCloseMobile();
+              void navigate(`/t/${tenant.id}/rooms/catch-up`);
+            },
+          },
+        ]
+      : []),
     {
       label: t(roomListMessages.jumpAnywhereShortcut, {
         shortcut: jumpShortcutLabel(),
@@ -1247,25 +1269,26 @@ export function RoomSecondaryNavigation({
 
       <div
         data-voice-scroll="sidebar"
-        className="room-secondary-navigation-list workspace-scrollbar flex-1 space-y-2 overflow-y-auto pb-1 pt-1.5"
+        className="room-secondary-navigation-list workspace-scrollbar flex flex-1 flex-col gap-2 overflow-y-auto pb-1 pt-1.5 [&>*]:shrink-0"
         ref={listRef}
       >
-        <WorkingNowStrip
-          finished={runsYouStarted.finished}
-          needsYouCount={needsYouCount}
-          onDismissCompleted={recentlyCompleted.dismissTask}
-          onDismissFinished={handleDismissFinished}
-          onNavigate={onCloseMobile}
-          onOpenActionCenter={onOpenActionCenter}
-          recentlyCompleted={recentlyCompleted.items}
-          runningCount={effectiveRunningCount}
-          tenantId={tenant.id}
-        />
-        {/* While the list loads only its skeleton shows; the card and list
-            land together once everything has settled. */}
-        {navigationStatus ?? (
-          <>
-            {showingAwayRecap ? (
+        <div
+          className="space-y-1.5 md:hidden"
+          data-testid="mobile-activity-reminders"
+        >
+          <WorkingNowStrip
+            finished={runsYouStarted.finished}
+            needsYouCount={needsYouCount}
+            onDismissCompleted={recentlyCompleted.dismissTask}
+            onDismissFinished={handleDismissFinished}
+            onNavigate={onCloseMobile}
+            onOpenActionCenter={onOpenActionCenter}
+            recentlyCompleted={recentlyCompleted.items}
+            runningCount={effectiveRunningCount}
+            tenantId={tenant.id}
+          />
+          {!navigationStatus ? (
+            showingAwayRecap ? (
               <AwayRecapCard
                 accountId={accountId}
                 activeRoomId={activeRoomId}
@@ -1290,7 +1313,13 @@ export function RoomSecondaryNavigation({
                   <Icon icon={ArrowRight01Icon} size={13} />
                 </span>
               </Link>
-            ) : null}
+            ) : null
+          ) : null}
+        </div>
+        {/* While the list loads only its skeleton shows; the card and list
+            land together once everything has settled. */}
+        {navigationStatus ?? (
+          <>
             {visibleAnotherMeRoom ? (
               <AnotherMeCard
                 accountId={accountId}

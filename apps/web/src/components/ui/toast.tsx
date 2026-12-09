@@ -56,7 +56,7 @@ function ToastCard({ toast }: { toast: ToastRecord }) {
       aria-atomic="true"
       aria-live={isDanger ? "assertive" : "polite"}
       className={cn(
-        "toast-item-enter pointer-events-auto flex w-full max-w-sm items-center gap-2.5 rounded-xl border bg-popover px-3.5 py-2.5 text-sm text-foreground shadow-lg",
+        "toast-item-enter pointer-events-auto flex w-full max-w-sm items-center gap-2.5 rounded-xl border bg-popover px-4 py-3 text-sm text-foreground shadow-lg",
         isDanger ? "border-(--app-status-danger-border)" : "border-border",
       )}
       onBlur={(event) => {

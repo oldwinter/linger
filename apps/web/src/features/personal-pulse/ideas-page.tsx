@@ -799,7 +799,7 @@ function PromoteIdeaModal({
       title={t(m.promoteDialogTitle)}
     >
       <form
-        className="flex flex-col gap-4"
+        className="flex flex-col gap-4 px-5 pt-1 pb-2"
         id="promote-idea-form"
         onSubmit={(event) => void handleSubmit(event)}
       >

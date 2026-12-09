@@ -624,7 +624,7 @@ export function DesktopUpdateTimeMachinePanel({
           size="sm"
           title={t(m.rollbackConfirmTitle)}
         >
-          <div className="space-y-3 text-sm">
+          <div className="space-y-3 px-5 pt-1 pb-2 text-sm">
             <div
               className="flex items-start gap-2 rounded-xl border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3.5 py-3 text-xs leading-relaxed text-(--app-status-success-text)"
               data-testid="desktop-updates-rollback-data-safe-note"
