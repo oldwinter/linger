@@ -178,22 +178,32 @@ describe("computeCompanionReachableUrls property invariants [57ad26e46]", () => 
     );
   });
 
-  // Discovered live bug: deduplication tracks raw host instead of formatted host/URL,
-  // so mixing bracketed "[fd00::1]" and unbracketed "fd00::1" emits duplicate URLs.
-  it.skip("known live bug [57ad26e46]: deduplicates equivalent bracketed and unbracketed IPv6 hosts", () => {
+  it("deduplicates equivalent bracketed and unbracketed IPv6 hosts", () => {
     fc.assert(
       fc.property(
         unbracketedIpv6Arb,
         fc.integer({ min: 1, max: 65535 }),
         fc.boolean(),
         (ipv6, port, tls) => {
-          const urls = computeCompanionReachableUrls(
+          const scheme = tls ? "https" : "http";
+          const expected = [`${scheme}://[${ipv6}]:${String(port)}`];
+          const bracketedFirst = computeCompanionReachableUrls(
             makeCompanionState({
               addresses: { lan: [ipv6], tailscale: [`[${ipv6}]`] },
               config: { customHost: `[${ipv6}]`, port, tls },
             }),
           );
-          expect(new Set(urls).size).toBe(urls.length);
+          expect(new Set(bracketedFirst).size).toBe(bracketedFirst.length);
+          expect(bracketedFirst).toEqual(expected);
+
+          const unbracketedFirst = computeCompanionReachableUrls(
+            makeCompanionState({
+              addresses: { lan: [`[${ipv6}]`], tailscale: [ipv6] },
+              config: { customHost: ipv6, port, tls },
+            }),
+          );
+          expect(new Set(unbracketedFirst).size).toBe(unbracketedFirst.length);
+          expect(unbracketedFirst).toEqual(expected);
         },
       ),
       { numRuns: 50 },

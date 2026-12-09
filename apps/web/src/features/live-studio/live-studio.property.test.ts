@@ -409,16 +409,11 @@ describe("timelapse canvas text truncation and wrapping [d06c0c678]", () => {
             return;
           }
           expect(lines.length).toBeLessThanOrEqual(maxLines);
-          const allPiecesFitIndividually = metrics.every(
-            (item) => measureCanvasTextWidth(ctx, item.text, 13) <= maxWidth,
-          );
           for (const line of lines) {
             expect(hasUnpairedSurrogate(line)).toBe(false);
-            if (maxLines <= 2 || allPiecesFitIndividually) {
-              expect(measureCanvasTextWidth(ctx, line, 13)).toBeLessThanOrEqual(
-                maxWidth,
-              );
-            }
+            expect(measureCanvasTextWidth(ctx, line, 13)).toBeLessThanOrEqual(
+              maxWidth,
+            );
           }
         },
       ),
@@ -426,10 +421,7 @@ describe("timelapse canvas text truncation and wrapping [d06c0c678]", () => {
     );
   });
 
-  // Discovered live bug: when maxLines >= 3 and a middle metric item itself exceeds maxWidth
-  // after an earlier item populated `current`, wrapMetricItemsToLines assigns `current = piece`
-  // and on the next iteration pushes `current` verbatim without calling truncateTextToWidth.
-  it.skip("known live bug [d06c0c678]: wrapMetricItemsToLines truncates oversized middle metric items when maxLines >= 3", () => {
+  it("wrapMetricItemsToLines truncates oversized middle metric items when maxLines >= 3", () => {
     const ctx = createFakeMeasureContext();
     const lines = wrapMetricItemsToLines(
       ctx,
@@ -442,6 +434,7 @@ describe("timelapse canvas text truncation and wrapping [d06c0c678]", () => {
       3,
       13,
     );
+    expect(lines.length).toBeLessThanOrEqual(3);
     for (const line of lines) {
       expect(measureCanvasTextWidth(ctx, line, 13)).toBeLessThanOrEqual(30);
     }

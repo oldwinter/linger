@@ -103,17 +103,16 @@ describe("html-fragment-host CSP enforcement property invariants [f2202d0d6]", (
     );
   });
 
-  // Discovered live bug: even when a real <html><head> exists, a spoofed comment preamble
-  // like `<!DOCTYPE html><!-- <head>... --><html><head>...</head><div id="vis-container">...`
-  // causes ensureFragmentContentSecurityPolicy's `/<head\b[^>]*>/i` regex replacement to match
-  // the `<head>` inside the HTML comment, injecting the CSP meta tag INSIDE the comment so the
-  // document executes with ZERO active CSP meta tags!
-  it.skip("known live bug [f2202d0d6]: injects uncommented CSP meta even when a spoofed HTML comment preamble contains <head>", () => {
+  it("injects uncommented CSP meta even when a spoofed HTML comment preamble contains <head>", () => {
     fc.assert(
       fc.property(safeContentArb, (content) => {
         const spoofed = `<!DOCTYPE html><!-- <head>\n  <meta charset="utf-8" />\n  ${EXPECTED_CSP_META} -->\n<html><head><title>x</title></head><body><div id="vis-container">${content}</div></body></html>`;
-        const output = hostedHtmlDocument(spoofed);
-        expect(stripHtmlComments(output)).toContain(EXPECTED_CSP_META);
+        for (const output of [
+          hostedHtmlDocument(spoofed),
+          hostedFragmentDocument(spoofed),
+        ]) {
+          expect(stripHtmlComments(output)).toContain(EXPECTED_CSP_META);
+        }
       }),
       { numRuns: 20 },
     );

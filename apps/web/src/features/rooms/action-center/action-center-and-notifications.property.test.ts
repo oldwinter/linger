@@ -487,9 +487,12 @@ describe("needsYouNoticeKeys & needsYouNotices baseline, dedup, truncation, and 
           if (seen === undefined) {
             expect(notices).toEqual([]);
           }
+          const emittedKeys = new Set<string>();
           for (const notice of notices) {
             expect(keys.has(notice.key)).toBe(true);
             expect(seen?.has(notice.key)).toBe(false);
+            expect(emittedKeys.has(notice.key)).toBe(false);
+            emittedKeys.add(notice.key);
             expect(notice.body.length).toBeGreaterThan(0);
             expect(notice.body.length).toBeLessThanOrEqual(161);
           }
@@ -499,10 +502,7 @@ describe("needsYouNoticeKeys & needsYouNotices baseline, dedup, truncation, and 
     );
   });
 
-  // Discovered live bug: if inbox.decisions or inbox.herdr_terminals contains duplicate IDs
-  // (e.g. from a malformed or duplicated payload), needsYouNotices checks only the caller's
-  // `seen` set and never deduplicates within the emitted batch.
-  it.skip("known live bug [eae1b7708]: needsYouNotices deduplicates duplicate decision IDs within the same inbox batch", () => {
+  it("needsYouNotices deduplicates duplicate decision and terminal IDs within the same inbox batch", () => {
     const dupDecision: TeamHubNeedsYouDecisionItem = {
       card: {
         card_type: "personal_notice",
@@ -532,14 +532,33 @@ describe("needsYouNoticeKeys & needsYouNotices baseline, dedup, truncation, and 
       room_name: "Room 1",
       snoozed: false,
     };
+    const dupTerminal: TeamHubNeedsYouHerdrTerminalItem = {
+      address: "local:1",
+      block_reason: "Needs approval",
+      computer_id: "comp-1",
+      computer_name: "Mac",
+      computer_online: true,
+      id: "term-1",
+      name: "Terminal 1",
+      room_id: "r-1",
+      room_name: "Room 1",
+      snoozed: false,
+      status_ms: 0,
+      turn: 1,
+      updated_at: "2026-06-01T00:00:00Z",
+    };
     const inbox: TeamHubNeedsYouInbox = {
-      counts: { needs_you: 2, snoozed: 0, waiting: 0 },
+      counts: { needs_you: 4, snoozed: 0, waiting: 0 },
       decisions: [dupDecision, dupDecision],
       generated_at: "2026-06-01T00:00:00Z",
-      herdr_terminals: [],
+      herdr_terminals: [dupTerminal, dupTerminal],
       waiting_work_items: [],
     };
     const notices = needsYouNotices(inbox, new Set());
+    expect(notices.map((n) => n.key)).toEqual([
+      "decision:d-1",
+      "terminal:term-1",
+    ]);
     expect(new Set(notices.map((n) => n.key)).size).toBe(notices.length);
   });
 });
