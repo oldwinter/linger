@@ -4,6 +4,8 @@ EXTENDS Integers, FiniteSets
 CONSTANT MaxEpoch
 
 VARIABLES
+  connectCount,
+  gwCachedEpoch,
   connEpoch,
   connPhase,
   staleConnClosing,
@@ -23,28 +25,38 @@ VARIABLES
   gwOpEpoch,
   gwOpPhase,
   opLeaseState,
+  qStrategy,
   qActive,
   qSuspended,
   qActiveNonBg,
   qProbing,
   probeWave,
   probeWaveLeases,
+  batchCohort,
+  cohortLeases,
+  cohortCompleted,
+  gateState,
+  gateHalfOpen,
+  chainKept,
   bgProbeActive,
   liveWaiter,
   liveWorkKilledByStaleDisconnect
 
 vars == <<
-  connEpoch, connPhase, staleConnClosing, helloReportedActive,
+  connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
   daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
   daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
   daemonExecCount, execAfterAccept, wireStartEpoch,
   gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-  opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
-  probeWave, probeWaveLeases, bgProbeActive,
+  opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
+  probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+  gateState, gateHalfOpen, chainKept, bgProbeActive,
   liveWaiter, liveWorkKilledByStaleDisconnect
 >>
 
 Init ==
+  /\ connectCount = 0
+  /\ gwCachedEpoch = 0
   /\ connEpoch = 0
   /\ connPhase = "offline"
   /\ staleConnClosing = FALSE
@@ -64,21 +76,36 @@ Init ==
   /\ gwOpEpoch = 0
   /\ gwOpPhase = "running"
   /\ opLeaseState = "none"
+  /\ qStrategy \in {"latency", "batch_tps"}
   /\ qActive = 0
   /\ qSuspended = 0
   /\ qActiveNonBg = 0
   /\ qProbing = FALSE
   /\ probeWave = "none"
   /\ probeWaveLeases = 0
+  /\ batchCohort = "none"
+  /\ cohortLeases = 0
+  /\ cohortCompleted = 0
+  /\ gateState = "none"
+  /\ gateHalfOpen = "none"
+  /\ chainKept = FALSE
   /\ bgProbeActive = 0
   /\ liveWaiter = "none"
   /\ liveWorkKilledByStaleDisconnect = FALSE
 
-(* Daemon.connectionHello -> RunnerConnections.#acceptConnectionInternal -> Daemon.acceptRunnerWelcome *)
+(* Helper: whether ModelQueue.#drain may admit liveWaiter when a slot frees *)
+CanAdmitLiveWaiter(afterActive, gState, gHalfOpen) ==
+  /\ liveWaiter = "waiting"
+  /\ afterActive < 1
+  /\ (gState = "none" \/ (gState = "half_open" /\ gHalfOpen = "none"))
+
+(* Daemon.connectionHello -> RunnerConnections.#acceptConnectionInternal -> #nextConnectionEpochFor -> Daemon.acceptRunnerWelcome *)
 ConnectFresh ==
   /\ connPhase = "offline"
-  /\ connEpoch < MaxEpoch
-  /\ LET nextEpoch == connEpoch + 1 IN
+  /\ connectCount < MaxEpoch
+  /\ LET nextEpoch == gwCachedEpoch + 1 IN
+     /\ connectCount' = connectCount + 1
+     /\ gwCachedEpoch' = nextEpoch
      /\ connEpoch' = nextEpoch
      /\ connPhase' = "reconciling"
      /\ helloReportedActive' = (daemonLedger = "running")
@@ -90,26 +117,53 @@ ConnectFresh ==
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
-       probeWave, probeWaveLeases, bgProbeActive,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+       gateState, gateHalfOpen, chainKept, bgProbeActive,
        liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
-(* RunnerConnections.#replaceConnection installs a new socket, cleans up previous's in-flight calls, and closes previous.peer asynchronously *)
+(* RunnerConnections.#pruneTimestampedRunnerMap / #nextConnectionEpochFor TTL expiry or LRU eviction drops runnerId from #connectionEpochs *)
+EvictConnectionEpochCache ==
+  /\ gwCachedEpoch > 0
+  /\ gwCachedEpoch' = 0
+  /\ UNCHANGED <<
+       connectCount, connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept, wireStartEpoch,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+       gateState, gateHalfOpen, chainKept, bgProbeActive,
+       liveWaiter, liveWorkKilledByStaleDisconnect
+     >>
+
+(* RunnerConnections.#replaceConnection installs a new socket, cleans up previous's in-flight calls (outcome="disconnected"), and closes previous.peer asynchronously *)
 ReplaceConnection ==
   /\ connPhase \in {"reconciling", "ready"}
-  /\ connEpoch < MaxEpoch
-  /\ LET nextEpoch == connEpoch + 1
+  /\ connectCount < MaxEpoch
+  /\ LET nextEpoch == gwCachedEpoch + 1
          afterActive == qActive - bgProbeActive
-         admitWaiter == (bgProbeActive > 0 /\ liveWaiter = "waiting" /\ afterActive < 1)
-         probeCleared ==
+         nextHalfOpen == IF bgProbeActive > 0 /\ gateHalfOpen = "bg" THEN "none" ELSE gateHalfOpen
+         admitWaiter == (bgProbeActive > 0 /\ CanAdmitLiveWaiter(afterActive, gateState, nextHalfOpen))
+         latencyProbeCleared ==
            \/ probeWave = "none"
            \/ probeWave = "filled"
            \/ admitWaiter
            \/ liveWaiter = "waiting"
            \/ qActiveNonBg > 0
            \/ (afterActive = 0 /\ qSuspended = 0)
+         batchCohortCleared ==
+           \/ batchCohort = "none"
+           \/ bgProbeActive > 0
+           \/ admitWaiter
+           \/ liveWaiter = "waiting"
+           \/ qActiveNonBg > 0
+           \/ (afterActive = 0 /\ qSuspended = 0)
      IN
+     /\ connectCount' = connectCount + 1
+     /\ gwCachedEpoch' = nextEpoch
      /\ connEpoch' = nextEpoch
      /\ connPhase' = "reconciling"
      /\ staleConnClosing' = TRUE
@@ -119,23 +173,36 @@ ReplaceConnection ==
      /\ wireStartEpoch' = 0
      /\ bgProbeActive' = 0
      /\ probeWaveLeases' = 0
-     /\ qProbing' = IF probeCleared THEN FALSE ELSE qProbing
-     /\ probeWave' = IF probeCleared THEN "none" ELSE probeWave
+     /\ IF qStrategy = "latency"
+          THEN
+            /\ qProbing' = IF latencyProbeCleared THEN FALSE ELSE qProbing
+            /\ probeWave' = IF latencyProbeCleared THEN "none" ELSE probeWave
+            /\ batchCohort' = "none"
+            /\ cohortLeases' = 0
+            /\ cohortCompleted' = 0
+          ELSE
+            /\ qProbing' = IF batchCohortCleared THEN FALSE ELSE qProbing
+            /\ probeWave' = "none"
+            /\ batchCohort' = IF batchCohortCleared THEN "none" ELSE batchCohort
+            /\ cohortLeases' = 0
+            /\ cohortCompleted' = IF batchCohortCleared THEN 0 ELSE cohortCompleted
      /\ IF admitWaiter
           THEN
             /\ liveWaiter' = "admitted"
             /\ qActive' = afterActive + 1
             /\ qActiveNonBg' = qActiveNonBg + 1
+            /\ gateHalfOpen' = IF gateState = "half_open" THEN "live" ELSE nextHalfOpen
           ELSE
             /\ liveWaiter' = liveWaiter
             /\ qActive' = afterActive
             /\ qActiveNonBg' = qActiveNonBg
+            /\ gateHalfOpen' = nextHalfOpen
   /\ UNCHANGED <<
        daemonBoot,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qSuspended, liveWorkKilledByStaleDisconnect
+       opLeaseState, qStrategy, qSuspended, gateState, chainKept, liveWorkKilledByStaleDisconnect
      >>
 
 (* RunnerOperations.completeOperationReconciliation + RunnerOperationState.reconnectCommands (keeps original connection_epoch immutable) *)
@@ -150,23 +217,91 @@ ReconcileComplete ==
          /\ gwOpEpoch' = gwOpEpoch
          /\ wireStartEpoch' = 0
   /\ UNCHANGED <<
-       connEpoch, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept,
        gwOpState, gwOpAccepted, gwOpPhase,
-       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
-       probeWave, probeWaveLeases, bgProbeActive,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+       gateState, gateHalfOpen, chainKept, bgProbeActive,
        liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
-(* Current connection drops: RunnerConnections.disconnect(current) -> RunnerModelInvocation.rejectInFlightForConnection + rejectWaitersForComputer *)
+(* RunnerOperations.completeOperationReconciliation: !places && hasAssignedPlacement && !retainedByDaemon -> operation.abandon("host_restart") + #retireOperation *)
+ReconcileAbandonHostRestart ==
+  /\ connPhase = "reconciling"
+  /\ gwOpState = "running"
+  /\ ~helloReportedActive
+  /\ LET releasedActive == IF opLeaseState = "active" THEN 1 ELSE 0
+         releasedSusp == IF opLeaseState = "suspended" THEN 1 ELSE 0
+         afterActive == qActive - releasedActive
+         afterSusp == qSuspended - releasedSusp
+         afterNonBg == qActiveNonBg - releasedActive
+         nextHalfOpen == IF gateHalfOpen = "op" THEN "none" ELSE gateHalfOpen
+         admitWaiter == CanAdmitLiveWaiter(afterActive, gateState, nextHalfOpen)
+         keepLatencyProbe == qStrategy = "latency" /\ qProbing /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0)
+         keepBatchCohort == qStrategy = "batch_tps" /\ batchCohort /= "none" /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0) /\ gateState = "none"
+     IN
+     /\ connPhase' = "ready"
+     /\ wireStartEpoch' = 0
+     /\ gwOpState' = "retired"
+     /\ opLeaseState' = "none"
+     /\ qSuspended' = afterSusp
+     /\ IF admitWaiter
+          THEN
+            /\ liveWaiter' = "admitted"
+            /\ qActive' = afterActive + 1
+            /\ qActiveNonBg' = afterNonBg + 1
+            /\ qProbing' = FALSE
+            /\ probeWave' = "none"
+            /\ probeWaveLeases' = 0
+            /\ batchCohort' = "none"
+            /\ cohortLeases' = 0
+            /\ cohortCompleted' = 0
+            /\ gateHalfOpen' = IF gateState = "half_open" THEN "live" ELSE nextHalfOpen
+          ELSE
+            /\ liveWaiter' = liveWaiter
+            /\ qActive' = afterActive
+            /\ qActiveNonBg' = afterNonBg
+            /\ gateHalfOpen' = nextHalfOpen
+            /\ IF qStrategy = "latency"
+                 THEN
+                   /\ qProbing' = keepLatencyProbe
+                   /\ probeWave' = IF keepLatencyProbe THEN probeWave ELSE "none"
+                   /\ probeWaveLeases' = IF keepLatencyProbe THEN probeWaveLeases ELSE 0
+                   /\ batchCohort' = "none"
+                   /\ cohortLeases' = 0
+                   /\ cohortCompleted' = 0
+                 ELSE
+                   /\ qProbing' = (keepBatchCohort /\ batchCohort = "trial")
+                   /\ probeWave' = "none"
+                   /\ probeWaveLeases' = 0
+                   /\ batchCohort' = IF keepBatchCohort THEN batchCohort ELSE "none"
+                   /\ cohortLeases' = IF keepBatchCohort THEN cohortLeases ELSE 0
+                   /\ cohortCompleted' = IF keepBatchCohort THEN cohortCompleted ELSE 0
+  /\ UNCHANGED <<
+       connectCount, gwCachedEpoch, connEpoch, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept,
+       gwOpAccepted, gwOpEpoch, gwOpPhase,
+       qStrategy, gateState, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect
+     >>
+
+(* Current connection drops: RunnerConnections.disconnect(current) -> rejectInFlightForConnection + ModelQueue.rejectWaiters (clears kept + gate) *)
 ConnectionDrop ==
   /\ connPhase \in {"reconciling", "ready"}
   /\ LET afterActive == qActive - bgProbeActive
-         probeCleared ==
+         latencyProbeCleared ==
            \/ probeWave = "none"
            \/ probeWave = "filled"
+           \/ liveWaiter = "waiting"
+           \/ qActiveNonBg > 0
+           \/ (afterActive = 0 /\ qSuspended = 0)
+         batchCohortCleared ==
+           \/ batchCohort = "none"
+           \/ bgProbeActive > 0
            \/ liveWaiter = "waiting"
            \/ qActiveNonBg > 0
            \/ (afterActive = 0 /\ qSuspended = 0)
@@ -178,16 +313,30 @@ ConnectionDrop ==
      /\ qActive' = afterActive
      /\ bgProbeActive' = 0
      /\ probeWaveLeases' = 0
-     /\ qProbing' = IF probeCleared THEN FALSE ELSE qProbing
-     /\ probeWave' = IF probeCleared THEN "none" ELSE probeWave
+     /\ gateState' = "none"
+     /\ gateHalfOpen' = "none"
+     /\ chainKept' = FALSE
+     /\ IF qStrategy = "latency"
+          THEN
+            /\ qProbing' = IF latencyProbeCleared THEN FALSE ELSE qProbing
+            /\ probeWave' = IF latencyProbeCleared THEN "none" ELSE probeWave
+            /\ batchCohort' = "none"
+            /\ cohortLeases' = 0
+            /\ cohortCompleted' = 0
+          ELSE
+            /\ qProbing' = IF batchCohortCleared THEN FALSE ELSE qProbing
+            /\ probeWave' = "none"
+            /\ batchCohort' = IF batchCohortCleared THEN "none" ELSE batchCohort
+            /\ cohortLeases' = 0
+            /\ cohortCompleted' = IF batchCohortCleared THEN 0 ELSE cohortCompleted
      /\ liveWaiter' = IF liveWaiter = "waiting" THEN "none" ELSE liveWaiter
   /\ UNCHANGED <<
-       connEpoch, staleConnClosing,
+       connectCount, gwCachedEpoch, connEpoch, staleConnClosing,
        daemonBoot, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qSuspended, qActiveNonBg, liveWorkKilledByStaleDisconnect
+       opLeaseState, qStrategy, qSuspended, qActiveNonBg, liveWorkKilledByStaleDisconnect
      >>
 
 (* Delayed WebSocket close on superseded socket runs RunnerConnections.disconnect(previous), which cleans only previous-epoch waiters and returns when #connections.get(runnerId) /= previous *)
@@ -195,13 +344,14 @@ StaleDisconnectFires ==
   /\ staleConnClosing
   /\ staleConnClosing' = FALSE
   /\ UNCHANGED <<
-       connEpoch, connPhase, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
-       probeWave, probeWaveLeases, bgProbeActive,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+       gateState, gateHalfOpen, chainKept, bgProbeActive,
        liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
@@ -219,9 +369,15 @@ DaemonCrashRestart ==
   /\ IF connPhase \in {"reconciling", "ready"}
        THEN
          LET afterActive == qActive - bgProbeActive
-             probeCleared ==
+             latencyProbeCleared ==
                \/ probeWave = "none"
                \/ probeWave = "filled"
+               \/ liveWaiter = "waiting"
+               \/ qActiveNonBg > 0
+               \/ (afterActive = 0 /\ qSuspended = 0)
+             batchCohortCleared ==
+               \/ batchCohort = "none"
+               \/ bgProbeActive > 0
                \/ liveWaiter = "waiting"
                \/ qActiveNonBg > 0
                \/ (afterActive = 0 /\ qSuspended = 0)
@@ -231,23 +387,42 @@ DaemonCrashRestart ==
          /\ qActive' = afterActive
          /\ bgProbeActive' = 0
          /\ probeWaveLeases' = 0
-         /\ qProbing' = IF probeCleared THEN FALSE ELSE qProbing
-         /\ probeWave' = IF probeCleared THEN "none" ELSE probeWave
+         /\ gateState' = "none"
+         /\ gateHalfOpen' = "none"
+         /\ chainKept' = FALSE
+         /\ IF qStrategy = "latency"
+              THEN
+                /\ qProbing' = IF latencyProbeCleared THEN FALSE ELSE qProbing
+                /\ probeWave' = IF latencyProbeCleared THEN "none" ELSE probeWave
+                /\ batchCohort' = "none"
+                /\ cohortLeases' = 0
+                /\ cohortCompleted' = 0
+              ELSE
+                /\ qProbing' = IF batchCohortCleared THEN FALSE ELSE qProbing
+                /\ probeWave' = "none"
+                /\ batchCohort' = IF batchCohortCleared THEN "none" ELSE batchCohort
+                /\ cohortLeases' = 0
+                /\ cohortCompleted' = IF batchCohortCleared THEN 0 ELSE cohortCompleted
          /\ liveWaiter' = IF liveWaiter = "waiting" THEN "none" ELSE liveWaiter
        ELSE
-         UNCHANGED <<connPhase, helloReportedActive, qActive, bgProbeActive, qProbing, probeWave, probeWaveLeases, liveWaiter>>
+         UNCHANGED <<
+           connPhase, helloReportedActive, qActive, bgProbeActive,
+           qProbing, probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+           gateState, gateHalfOpen, chainKept, liveWaiter
+         >>
   /\ UNCHANGED <<
-       connEpoch, staleConnClosing,
+       connectCount, gwCachedEpoch, connEpoch, staleConnClosing,
        daemonExecCount, execAfterAccept,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qSuspended, qActiveNonBg, liveWorkKilledByStaleDisconnect
+       opLeaseState, qStrategy, qSuspended, qActiveNonBg, liveWorkKilledByStaleDisconnect
      >>
 
-(* RunnerOperations.startOperation -> ModelQueue.acquire -> #drain (#abortProbe) -> #startReservedOperation *)
+(* RunnerOperations.startOperation -> ModelQueue.acquire -> #drain (#abortProbe / #abortBatchCohort) -> #startReservedOperation *)
 GatewayStartOp ==
   /\ connPhase = "ready"
   /\ gwOpState = "none"
   /\ qActive < 1
+  /\ (gateState = "none" \/ (gateState = "half_open" /\ gateHalfOpen = "none"))
   /\ gwOpState' = "running"
   /\ gwOpAccepted' = FALSE
   /\ gwOpEpoch' = connEpoch
@@ -258,13 +433,18 @@ GatewayStartOp ==
   /\ qProbing' = FALSE
   /\ probeWave' = "none"
   /\ probeWaveLeases' = 0
+  /\ batchCohort' = "none"
+  /\ cohortLeases' = 0
+  /\ cohortCompleted' = 0
+  /\ gateHalfOpen' = IF gateState = "half_open" THEN "op" ELSE gateHalfOpen
+  /\ chainKept' = IF gateState /= "none" THEN FALSE ELSE chainKept
   /\ wireStartEpoch' = connEpoch
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept,
-       qSuspended, bgProbeActive, liveWaiter, liveWorkKilledByStaleDisconnect
+       qStrategy, qSuspended, gateState, bgProbeActive, liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
 (* Daemon.handleOperationStart -> MemoryLedger.Begin -> finishStaleEpochStart / startAcceptedOperation *)
@@ -275,20 +455,17 @@ DaemonHandleStart ==
   /\ wireStartEpoch' = 0
   /\ IF daemonLedger /= "none"
        THEN
-         (* Existing ledger record: identity conflict rejects replay; matching epoch replays retained frames *)
          UNCHANGED <<
            daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
            daemonExecCount, execAfterAccept
          >>
        ELSE IF wireStartEpoch /= daemonConnEpoch
        THEN
-         (* finishStaleEpochStart: DAEMON_RESTARTED or EXECUTION_NOT_ADMITTED, never starts native turn *)
          /\ daemonLedger' = "terminal"
          /\ daemonLedgerEpoch' = wireStartEpoch
          /\ daemonTerminalPending' = TRUE
          /\ UNCHANGED <<daemonAcceptedPending, daemonExecCount, execAfterAccept>>
        ELSE
-         (* Fresh admission: Append(operation.accepted), register activeOperations, and launch startAcceptedOperation *)
          /\ daemonLedger' = "running"
          /\ daemonLedgerEpoch' = wireStartEpoch
          /\ daemonAcceptedPending' = TRUE
@@ -296,11 +473,32 @@ DaemonHandleStart ==
          /\ execAfterAccept' = (execAfterAccept \/ gwOpAccepted)
          /\ UNCHANGED <<daemonTerminalPending>>
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
-       probeWave, probeWaveLeases, bgProbeActive,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+       gateState, gateHalfOpen, chainKept, bgProbeActive,
+       liveWaiter, liveWorkKilledByStaleDisconnect
+     >>
+
+(* Daemon.handleOperationStart while d.draining (update_install/host_restart): refuses start with retryable EXECUTION_NOT_ADMITTED without mutating ledger or executing *)
+DaemonDrainRejectStart ==
+  /\ wireStartEpoch /= 0
+  /\ daemonConnEpoch = connEpoch
+  /\ daemonConnEpoch /= 0
+  /\ daemonLedger = "none"
+  /\ wireStartEpoch' = 0
+  /\ daemonTerminalPending' = TRUE
+  /\ UNCHANGED <<
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending,
+       daemonExecCount, execAfterAccept,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+       gateState, gateHalfOpen, chainKept, bgProbeActive,
        liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
@@ -313,17 +511,22 @@ DeliverAccepted ==
   /\ IF gwOpState = "running"
        THEN
          /\ gwOpAccepted' = TRUE
-         /\ UNCHANGED <<gwOpState, opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, probeWave, probeWaveLeases, liveWaiter>>
+         /\ UNCHANGED <<
+              gwOpState, opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
+              probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+              gateHalfOpen, liveWaiter
+            >>
        ELSE IF gwOpState = "terminal_retained"
        THEN
-         (* Late frame arriving on receiveOperation sees operation.terminal and calls #retireOperation *)
          LET releasedActive == IF opLeaseState = "active" THEN 1 ELSE 0
              releasedSusp == IF opLeaseState = "suspended" THEN 1 ELSE 0
              afterActive == qActive - releasedActive
              afterSusp == qSuspended - releasedSusp
              afterNonBg == qActiveNonBg - releasedActive
-             admitWaiter == (liveWaiter = "waiting" /\ afterActive < 1)
-             keepProbe == qProbing /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0)
+             nextHalfOpen == IF gateHalfOpen = "op" THEN "none" ELSE gateHalfOpen
+             admitWaiter == CanAdmitLiveWaiter(afterActive, gateState, nextHalfOpen)
+             keepLatencyProbe == qStrategy = "latency" /\ qProbing /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0)
+             keepBatchCohort == qStrategy = "batch_tps" /\ batchCohort /= "none" /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0) /\ gateState = "none"
          IN
          /\ gwOpState' = "retired"
          /\ opLeaseState' = "none"
@@ -336,22 +539,43 @@ DeliverAccepted ==
                 /\ qProbing' = FALSE
                 /\ probeWave' = "none"
                 /\ probeWaveLeases' = 0
+                /\ batchCohort' = "none"
+                /\ cohortLeases' = 0
+                /\ cohortCompleted' = 0
+                /\ gateHalfOpen' = IF gateState = "half_open" THEN "live" ELSE nextHalfOpen
               ELSE
                 /\ liveWaiter' = liveWaiter
                 /\ qActive' = afterActive
                 /\ qActiveNonBg' = afterNonBg
-                /\ qProbing' = keepProbe
-                /\ probeWave' = IF keepProbe THEN probeWave ELSE "none"
-                /\ probeWaveLeases' = IF keepProbe THEN probeWaveLeases ELSE 0
+                /\ gateHalfOpen' = nextHalfOpen
+                /\ IF qStrategy = "latency"
+                     THEN
+                       /\ qProbing' = keepLatencyProbe
+                       /\ probeWave' = IF keepLatencyProbe THEN probeWave ELSE "none"
+                       /\ probeWaveLeases' = IF keepLatencyProbe THEN probeWaveLeases ELSE 0
+                       /\ batchCohort' = "none"
+                       /\ cohortLeases' = 0
+                       /\ cohortCompleted' = 0
+                     ELSE
+                       /\ qProbing' = (keepBatchCohort /\ batchCohort = "trial")
+                       /\ probeWave' = "none"
+                       /\ probeWaveLeases' = 0
+                       /\ batchCohort' = IF keepBatchCohort THEN batchCohort ELSE "none"
+                       /\ cohortLeases' = IF keepBatchCohort THEN cohortLeases ELSE 0
+                       /\ cohortCompleted' = IF keepBatchCohort THEN cohortCompleted ELSE 0
          /\ UNCHANGED <<gwOpAccepted>>
        ELSE
-         UNCHANGED <<gwOpState, gwOpAccepted, opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, probeWave, probeWaveLeases, liveWaiter>>
+         UNCHANGED <<
+           gwOpState, gwOpAccepted, opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
+           probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+           gateHalfOpen, liveWaiter
+         >>
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
-       gwOpEpoch, gwOpPhase, bgProbeActive, liveWorkKilledByStaleDisconnect
+       gwOpEpoch, gwOpPhase, qStrategy, gateState, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect
      >>
 
 (* Daemon.finishOperation commits terminal in MemoryLedger *)
@@ -360,17 +584,18 @@ DaemonCompleteOp ==
   /\ daemonLedger' = "terminal"
   /\ daemonTerminalPending' = TRUE
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedgerEpoch, daemonAcceptedPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
-       probeWave, probeWaveLeases, bgProbeActive,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+       gateState, gateHalfOpen, chainKept, bgProbeActive,
        liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
-(* Daemon delivers terminal -> RunnerOperations.receiveOperation -> #retireOperation -> ModelLease.release *)
+(* Daemon delivers terminal -> RunnerOperations.receiveOperation -> #retireOperation -> ModelLease.release (#releaseHalfOpenLease clears gate on operation.completed) *)
 DeliverTerminal ==
   /\ connPhase \in {"reconciling", "ready"}
   /\ daemonConnEpoch = connEpoch
@@ -379,17 +604,23 @@ DeliverTerminal ==
   /\ daemonTerminalPending' = FALSE
   /\ IF gwOpState \in {"running", "terminal_retained"}
        THEN
+         \E opSucceeded \in {TRUE, FALSE} :
          LET releasedActive == IF opLeaseState = "active" THEN 1 ELSE 0
              releasedSusp == IF opLeaseState = "suspended" THEN 1 ELSE 0
              afterActive == qActive - releasedActive
              afterSusp == qSuspended - releasedSusp
              afterNonBg == qActiveNonBg - releasedActive
-             admitWaiter == (liveWaiter = "waiting" /\ afterActive < 1)
-             keepProbe == qProbing /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0)
+             clearedGate == (gateHalfOpen = "op" /\ opSucceeded)
+             nextGateState == IF clearedGate THEN "none" ELSE gateState
+             nextHalfOpen == IF gateHalfOpen = "op" THEN "none" ELSE gateHalfOpen
+             admitWaiter == CanAdmitLiveWaiter(afterActive, nextGateState, nextHalfOpen)
+             keepLatencyProbe == qStrategy = "latency" /\ qProbing /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0)
+             keepBatchCohort == qStrategy = "batch_tps" /\ batchCohort /= "none" /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0) /\ nextGateState = "none"
          IN
          /\ gwOpState' = "retired"
          /\ opLeaseState' = "none"
          /\ qSuspended' = afterSusp
+         /\ gateState' = nextGateState
          /\ IF admitWaiter
               THEN
                 /\ liveWaiter' = "admitted"
@@ -398,24 +629,45 @@ DeliverTerminal ==
                 /\ qProbing' = FALSE
                 /\ probeWave' = "none"
                 /\ probeWaveLeases' = 0
+                /\ batchCohort' = "none"
+                /\ cohortLeases' = 0
+                /\ cohortCompleted' = 0
+                /\ gateHalfOpen' = IF nextGateState = "half_open" THEN "live" ELSE nextHalfOpen
               ELSE
                 /\ liveWaiter' = liveWaiter
                 /\ qActive' = afterActive
                 /\ qActiveNonBg' = afterNonBg
-                /\ qProbing' = keepProbe
-                /\ probeWave' = IF keepProbe THEN probeWave ELSE "none"
-                /\ probeWaveLeases' = IF keepProbe THEN probeWaveLeases ELSE 0
+                /\ gateHalfOpen' = nextHalfOpen
+                /\ IF qStrategy = "latency"
+                     THEN
+                       /\ qProbing' = keepLatencyProbe
+                       /\ probeWave' = IF keepLatencyProbe THEN probeWave ELSE "none"
+                       /\ probeWaveLeases' = IF keepLatencyProbe THEN probeWaveLeases ELSE 0
+                       /\ batchCohort' = "none"
+                       /\ cohortLeases' = 0
+                       /\ cohortCompleted' = 0
+                     ELSE
+                       /\ qProbing' = (keepBatchCohort /\ batchCohort = "trial")
+                       /\ probeWave' = "none"
+                       /\ probeWaveLeases' = 0
+                       /\ batchCohort' = IF keepBatchCohort THEN batchCohort ELSE "none"
+                       /\ cohortLeases' = IF keepBatchCohort THEN cohortLeases ELSE 0
+                       /\ cohortCompleted' = IF keepBatchCohort THEN cohortCompleted ELSE 0
        ELSE
-         UNCHANGED <<gwOpState, opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, probeWave, probeWaveLeases, liveWaiter>>
+         UNCHANGED <<
+           gwOpState, opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
+           probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+           gateState, gateHalfOpen, liveWaiter
+         >>
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
-       gwOpAccepted, gwOpEpoch, gwOpPhase, bgProbeActive, liveWorkKilledByStaleDisconnect
+       gwOpAccepted, gwOpEpoch, gwOpPhase, qStrategy, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect
      >>
 
-(* Non-task RunnerOperationState.#cancel times out -> #complete -> #onSchedulingChange -> #retireOperation -> ModelLease.release *)
+(* Non-task RunnerOperationState.#cancel times out -> #complete -> #onSchedulingChange -> #retireOperation -> ModelLease.release (outcome="retired") *)
 GatewayCancelTimeout ==
   /\ gwOpState = "running"
   /\ LET releasedActive == IF opLeaseState = "active" THEN 1 ELSE 0
@@ -423,8 +675,10 @@ GatewayCancelTimeout ==
          afterActive == qActive - releasedActive
          afterSusp == qSuspended - releasedSusp
          afterNonBg == qActiveNonBg - releasedActive
-         admitWaiter == (liveWaiter = "waiting" /\ afterActive < 1)
-         keepProbe == qProbing /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0)
+         nextHalfOpen == IF gateHalfOpen = "op" THEN "none" ELSE gateHalfOpen
+         admitWaiter == CanAdmitLiveWaiter(afterActive, gateState, nextHalfOpen)
+         keepLatencyProbe == qStrategy = "latency" /\ qProbing /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0)
+         keepBatchCohort == qStrategy = "batch_tps" /\ batchCohort /= "none" /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0) /\ gateState = "none"
      IN
      /\ gwOpState' = "retired"
      /\ opLeaseState' = "none"
@@ -437,22 +691,39 @@ GatewayCancelTimeout ==
             /\ qProbing' = FALSE
             /\ probeWave' = "none"
             /\ probeWaveLeases' = 0
+            /\ batchCohort' = "none"
+            /\ cohortLeases' = 0
+            /\ cohortCompleted' = 0
+            /\ gateHalfOpen' = IF gateState = "half_open" THEN "live" ELSE nextHalfOpen
           ELSE
             /\ liveWaiter' = liveWaiter
             /\ qActive' = afterActive
             /\ qActiveNonBg' = afterNonBg
-            /\ qProbing' = keepProbe
-            /\ probeWave' = IF keepProbe THEN probeWave ELSE "none"
-            /\ probeWaveLeases' = IF keepProbe THEN probeWaveLeases ELSE 0
+            /\ gateHalfOpen' = nextHalfOpen
+            /\ IF qStrategy = "latency"
+                 THEN
+                   /\ qProbing' = keepLatencyProbe
+                   /\ probeWave' = IF keepLatencyProbe THEN probeWave ELSE "none"
+                   /\ probeWaveLeases' = IF keepLatencyProbe THEN probeWaveLeases ELSE 0
+                   /\ batchCohort' = "none"
+                   /\ cohortLeases' = 0
+                   /\ cohortCompleted' = 0
+                 ELSE
+                   /\ qProbing' = (keepBatchCohort /\ batchCohort = "trial")
+                   /\ probeWave' = "none"
+                   /\ probeWaveLeases' = 0
+                   /\ batchCohort' = IF keepBatchCohort THEN batchCohort ELSE "none"
+                   /\ cohortLeases' = IF keepBatchCohort THEN cohortLeases ELSE 0
+                   /\ cohortCompleted' = IF keepBatchCohort THEN cohortCompleted ELSE 0
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
-       gwOpAccepted, gwOpEpoch, gwOpPhase, bgProbeActive, liveWorkKilledByStaleDisconnect
+       gwOpAccepted, gwOpEpoch, gwOpPhase, qStrategy, gateState, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect
      >>
 
-(* run.background_waiting -> RunnerOperations.receiveOperation -> ModelLease.suspend -> ModelQueue.#drain *)
+(* run.background_waiting -> RunnerOperations.receiveOperation -> ModelLease.suspend (clears halfOpenLeaseId if held) -> ModelQueue.#drain *)
 DeliverBgWaiting ==
   /\ connPhase \in {"reconciling", "ready"}
   /\ daemonConnEpoch = connEpoch
@@ -466,7 +737,8 @@ DeliverBgWaiting ==
   /\ qSuspended' = qSuspended + 1
   /\ LET afterActive == qActive - 1
          afterNonBg == qActiveNonBg - 1
-         admitWaiter == (liveWaiter = "waiting" /\ afterActive < 1)
+         nextHalfOpen == IF gateHalfOpen = "op" THEN "none" ELSE gateHalfOpen
+         admitWaiter == CanAdmitLiveWaiter(afterActive, gateState, nextHalfOpen)
      IN
      IF admitWaiter
        THEN
@@ -476,6 +748,10 @@ DeliverBgWaiting ==
          /\ qProbing' = FALSE
          /\ probeWave' = "none"
          /\ probeWaveLeases' = 0
+         /\ batchCohort' = "none"
+         /\ cohortLeases' = 0
+         /\ cohortCompleted' = 0
+         /\ gateHalfOpen' = IF gateState = "half_open" THEN "live" ELSE nextHalfOpen
        ELSE
          /\ liveWaiter' = liveWaiter
          /\ qActive' = afterActive
@@ -483,15 +759,19 @@ DeliverBgWaiting ==
          /\ qProbing' = qProbing
          /\ probeWave' = probeWave
          /\ probeWaveLeases' = probeWaveLeases
+         /\ batchCohort' = batchCohort
+         /\ cohortLeases' = cohortLeases
+         /\ cohortCompleted' = cohortCompleted
+         /\ gateHalfOpen' = nextHalfOpen
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
-       gwOpState, gwOpAccepted, gwOpEpoch, bgProbeActive, liveWorkKilledByStaleDisconnect
+       gwOpState, gwOpAccepted, gwOpEpoch, qStrategy, gateState, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect
      >>
 
-(* run.background_resumed -> RunnerOperations.receiveOperation -> ModelLease.resume -> #abortProbe + #drain *)
+(* run.background_resumed -> RunnerOperations.receiveOperation -> ModelLease.resume -> #abortBatchCohort / #abortProbe + #drain *)
 DeliverBgResumed ==
   /\ connPhase \in {"reconciling", "ready"}
   /\ daemonConnEpoch = connEpoch
@@ -508,17 +788,21 @@ DeliverBgResumed ==
   /\ qProbing' = FALSE
   /\ probeWave' = "none"
   /\ probeWaveLeases' = 0
+  /\ batchCohort' = "none"
+  /\ cohortLeases' = 0
+  /\ cohortCompleted' = 0
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
-       gwOpState, gwOpAccepted, gwOpEpoch, bgProbeActive,
+       gwOpState, gwOpAccepted, gwOpEpoch, qStrategy, gateState, gateHalfOpen, chainKept, bgProbeActive,
        liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
-(* ModelQueue.#drain starts a full silent background probe wave (confirmed=1 -> probing=2, adopting activeLeases and setting probeWave.filled=true) when backgroundOnly *)
+(* Latency strategy: ModelQueue.#drain starts a full silent background probe wave (confirmed=1 -> probing=2, filled=true, releasing kept) *)
 StartBackgroundProbe ==
+  /\ qStrategy = "latency"
   /\ connPhase = "ready"
   /\ ~qProbing
   /\ qActiveNonBg = 0
@@ -530,34 +814,40 @@ StartBackgroundProbe ==
      /\ probeWaveLeases' = 2
      /\ bgProbeActive' = 2
      /\ qActive' = qActive + added
+     /\ chainKept' = FALSE
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qSuspended, qActiveNonBg, liveWaiter, liveWorkKilledByStaleDisconnect
+       opLeaseState, qStrategy, qSuspended, qActiveNonBg,
+       batchCohort, cohortLeases, cohortCompleted, gateState, gateHalfOpen,
+       liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
-(* ModelQueue.observe(..., { deferDrain: true }) ends limit.probing via promotion or failure before the finishing call releases its lease *)
+(* Latency strategy: ModelQueue.observe(..., { deferDrain: true }) ends limit.probing via promotion or failure before lease.release *)
 ObserveEndProbe ==
+  /\ qStrategy = "latency"
   /\ qProbing
   /\ bgProbeActive > 0
   /\ qProbing' = FALSE
   /\ probeWave' = "none"
   /\ probeWaveLeases' = 0
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qActive, qSuspended, qActiveNonBg, bgProbeActive,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg,
+       batchCohort, cohortLeases, cohortCompleted, gateState, gateHalfOpen, chainKept, bgProbeActive,
        liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
-(* ModelQueue.#drain starts a partial silent background probe wave (1 waiter admitted, probeWave.filled=false) *)
+(* Latency strategy: ModelQueue.#drain starts a partial silent background probe wave (1 waiter admitted, probeWave.filled=false) *)
 StartBackgroundProbePartial ==
+  /\ qStrategy = "latency"
   /\ connPhase = "ready"
   /\ ~qProbing
   /\ qActiveNonBg = 0
@@ -568,17 +858,21 @@ StartBackgroundProbePartial ==
   /\ probeWaveLeases' = 1
   /\ bgProbeActive' = 1
   /\ qActive' = qActive + 1
+  /\ chainKept' = FALSE
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qSuspended, qActiveNonBg, liveWaiter, liveWorkKilledByStaleDisconnect
+       opLeaseState, qStrategy, qSuspended, qActiveNonBg,
+       batchCohort, cohortLeases, cohortCompleted, gateState, gateHalfOpen,
+       liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
-(* ModelQueue.#drain admits a second background call into an unfilled probe wave, marking probeWave.filled=true at target=2 *)
+(* Latency strategy: ModelQueue.#drain admits a second background call into an unfilled probe wave, marking probeWave.filled=true at target=2 *)
 FillBackgroundProbeWave ==
+  /\ qStrategy = "latency"
   /\ connPhase = "ready"
   /\ qProbing
   /\ probeWave = "filling"
@@ -594,31 +888,136 @@ FillBackgroundProbeWave ==
      /\ probeWaveLeases' = nextWaveLeases
      /\ probeWave' = IF nextActive >= 2 THEN "filled" ELSE "filling"
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qSuspended, qActiveNonBg, qProbing,
+       opLeaseState, qStrategy, qSuspended, qActiveNonBg, qProbing,
+       batchCohort, cohortLeases, cohortCompleted, gateState, gateHalfOpen, chainKept,
        liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
-(* One background model_invoke completes -> ModelLease.release -> #releaseProbeWaveLease -> #drain / #prune *)
+(* BYOK batch_tps strategy: ModelQueue.#drain starts a trial BatchCohort (probing=2, targetSize=2, concurrency=2, releasing kept) *)
+StartBatchCohortTrial ==
+  /\ qStrategy = "batch_tps"
+  /\ connPhase = "ready"
+  /\ gateState = "none"
+  /\ batchCohort = "none"
+  /\ ~qProbing
+  /\ qActiveNonBg = 0
+  /\ liveWaiter /= "waiting"
+  /\ bgProbeActive < 2
+  /\ LET added == 2 - bgProbeActive IN
+     /\ qProbing' = TRUE
+     /\ batchCohort' = "trial"
+     /\ cohortLeases' = 2
+     /\ cohortCompleted' = 0
+     /\ bgProbeActive' = 2
+     /\ qActive' = qActive + added
+     /\ chainKept' = FALSE
+  /\ UNCHANGED <<
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept, wireStartEpoch,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qStrategy, qSuspended, qActiveNonBg,
+       probeWave, probeWaveLeases, gateState, gateHalfOpen,
+       liveWaiter, liveWorkKilledByStaleDisconnect
+     >>
+
+(* BYOK batch_tps strategy: ModelQueue.observe(..., { type: "overload" }) aborts trial cohort/probe, releases kept, and activates shared EndpointCooldownGate *)
+ObserveByokOverload ==
+  /\ qStrategy = "batch_tps"
+  /\ qActive > 0
+  /\ gateState' = "cooldown"
+  /\ gateHalfOpen' = "none"
+  /\ qProbing' = FALSE
+  /\ batchCohort' = "none"
+  /\ cohortLeases' = 0
+  /\ cohortCompleted' = 0
+  /\ chainKept' = FALSE
+  /\ UNCHANGED <<
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept, wireStartEpoch,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg,
+       probeWave, probeWaveLeases, bgProbeActive, liveWaiter, liveWorkKilledByStaleDisconnect
+     >>
+
+(* BYOK batch_tps strategy: cooldown timer fires (now >= cooldownUntil) -> enters half_open and admits at most one waiting probe *)
+GateCooldownExpire ==
+  /\ qStrategy = "batch_tps"
+  /\ gateState = "cooldown"
+  /\ gateState' = "half_open"
+  /\ IF liveWaiter = "waiting" /\ qActive < 1
+       THEN
+         /\ liveWaiter' = "admitted"
+         /\ qActive' = qActive + 1
+         /\ qActiveNonBg' = qActiveNonBg + 1
+         /\ gateHalfOpen' = "live"
+       ELSE
+         /\ liveWaiter' = liveWaiter
+         /\ qActive' = qActive
+         /\ qActiveNonBg' = qActiveNonBg
+         /\ gateHalfOpen' = "none"
+  /\ UNCHANGED <<
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept, wireStartEpoch,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qStrategy, qSuspended, qProbing,
+       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+       chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect
+     >>
+
+(* One background model_invoke completes -> ModelLease.release -> #releaseHalfOpenLease / #releaseBatchCohortLease / #releaseProbeWaveLease / #keepForChain -> #drain / #prune *)
 FinishBackgroundProbe ==
   /\ bgProbeActive > 0
-  /\ LET afterBg == bgProbeActive - 1
+  /\ \E bgSucceeded \in {TRUE, FALSE}, isChainCall \in {TRUE, FALSE} :
+     LET afterBg == bgProbeActive - 1
          afterActive == qActive - 1
+         clearedGate == (gateHalfOpen = "bg" /\ bgSucceeded)
+         nextGateState == IF clearedGate THEN "none" ELSE gateState
+         nextHalfOpen == IF gateHalfOpen = "bg" THEN "none" ELSE gateHalfOpen
+         admitWaiter == CanAdmitLiveWaiter(afterActive, nextGateState, nextHalfOpen)
+         (* Latency probeWave release *)
          afterWaveLeases == IF probeWaveLeases > 0 THEN probeWaveLeases - 1 ELSE 0
-         admitWaiter == (liveWaiter = "waiting" /\ afterActive < 1)
          waveDrained == (probeWave = "filled" /\ afterWaveLeases = 0)
-         keepProbe ==
+         keepLatencyProbe ==
+           /\ qStrategy = "latency"
            /\ qProbing
            /\ ~waveDrained
            /\ qActiveNonBg = 0
            /\ liveWaiter /= "waiting"
            /\ (afterActive > 0 \/ qSuspended > 0)
+         (* BYOK batch_tps BatchCohort release *)
+         afterCohortLeases == IF cohortLeases > 0 THEN cohortLeases - 1 ELSE 0
+         afterCohortCompleted == IF cohortLeases > 0 THEN cohortCompleted + 1 ELSE cohortCompleted
+         cohortDoneOrAborted ==
+           \/ batchCohort = "none"
+           \/ (cohortLeases > 0 /\ (~bgSucceeded \/ (afterCohortCompleted = 2 /\ afterCohortLeases = 0)))
+           \/ nextGateState /= "none"
+         keepBatchCohort ==
+           /\ qStrategy = "batch_tps"
+           /\ ~cohortDoneOrAborted
+           /\ qActiveNonBg = 0
+           /\ liveWaiter /= "waiting"
+           /\ (afterActive > 0 \/ qSuspended > 0)
+         (* #keepForChain runs after #release* and before #drain when single-slot, no probe/cohort/gate *)
+         canKeepChain ==
+           /\ bgSucceeded
+           /\ isChainCall
+           /\ nextGateState = "none"
+           /\ IF qStrategy = "latency" THEN ~keepLatencyProbe ELSE ~keepBatchCohort
      IN
      /\ bgProbeActive' = afterBg
+     /\ gateState' = nextGateState
+     /\ chainKept' = IF canKeepChain THEN TRUE ELSE IF nextGateState /= "none" THEN FALSE ELSE chainKept
      /\ IF admitWaiter
           THEN
             /\ liveWaiter' = "admitted"
@@ -627,23 +1026,56 @@ FinishBackgroundProbe ==
             /\ qProbing' = FALSE
             /\ probeWave' = "none"
             /\ probeWaveLeases' = 0
+            /\ batchCohort' = "none"
+            /\ cohortLeases' = 0
+            /\ cohortCompleted' = 0
+            /\ gateHalfOpen' = IF nextGateState = "half_open" THEN "live" ELSE nextHalfOpen
           ELSE
             /\ liveWaiter' = liveWaiter
             /\ qActive' = afterActive
             /\ qActiveNonBg' = qActiveNonBg
-            /\ qProbing' = keepProbe
-            /\ probeWave' = IF keepProbe THEN probeWave ELSE "none"
-            /\ probeWaveLeases' = IF keepProbe THEN afterWaveLeases ELSE 0
+            /\ gateHalfOpen' = nextHalfOpen
+            /\ IF qStrategy = "latency"
+                 THEN
+                   /\ qProbing' = keepLatencyProbe
+                   /\ probeWave' = IF keepLatencyProbe THEN probeWave ELSE "none"
+                   /\ probeWaveLeases' = IF keepLatencyProbe THEN afterWaveLeases ELSE 0
+                   /\ batchCohort' = "none"
+                   /\ cohortLeases' = 0
+                   /\ cohortCompleted' = 0
+                 ELSE
+                   /\ qProbing' = (keepBatchCohort /\ batchCohort = "trial")
+                   /\ probeWave' = "none"
+                   /\ probeWaveLeases' = 0
+                   /\ batchCohort' = IF keepBatchCohort THEN batchCohort ELSE "none"
+                   /\ cohortLeases' = IF keepBatchCohort THEN afterCohortLeases ELSE 0
+                   /\ cohortCompleted' = IF keepBatchCohort THEN afterCohortCompleted ELSE 0
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qSuspended, liveWorkKilledByStaleDisconnect
+       opLeaseState, qStrategy, qSuspended, liveWorkKilledByStaleDisconnect
      >>
 
-(* A second interactive Run queues on ModelQueue.acquire while the current connection is ready (#drain aborts active probe) *)
+(* CHAIN_NEXT_STEP_MS timer expires or chain AbortSignal aborts -> state.kept.release() -> #drain/#prune *)
+ChainKeepExpire ==
+  /\ chainKept
+  /\ chainKept' = FALSE
+  /\ UNCHANGED <<
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept, wireStartEpoch,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+       gateState, gateHalfOpen, bgProbeActive,
+       liveWaiter, liveWorkKilledByStaleDisconnect
+     >>
+
+(* A second interactive Run queues on ModelQueue.acquire while ready (#drain aborts active probe/cohort; priority < kept.priority bypasses kept) *)
 QueueLiveWaiter ==
   /\ connPhase = "ready"
   /\ liveWaiter = "none"
@@ -651,44 +1083,69 @@ QueueLiveWaiter ==
   /\ qProbing' = FALSE
   /\ probeWave' = "none"
   /\ probeWaveLeases' = 0
-  /\ IF qActive < 1
+  /\ batchCohort' = "none"
+  /\ cohortLeases' = 0
+  /\ cohortCompleted' = 0
+  /\ chainKept' = IF gateState /= "none" THEN FALSE ELSE chainKept
+  /\ IF qActive < 1 /\ (gateState = "none" \/ (gateState = "half_open" /\ gateHalfOpen = "none"))
        THEN
          /\ liveWaiter' = "admitted"
          /\ qActive' = qActive + 1
          /\ qActiveNonBg' = qActiveNonBg + 1
+         /\ gateHalfOpen' = IF gateState = "half_open" THEN "live" ELSE gateHalfOpen
        ELSE
          /\ liveWaiter' = "waiting"
          /\ qActive' = qActive
          /\ qActiveNonBg' = qActiveNonBg
+         /\ gateHalfOpen' = gateHalfOpen
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qSuspended, bgProbeActive, liveWorkKilledByStaleDisconnect
+       opLeaseState, qStrategy, qSuspended, gateState, bgProbeActive, liveWorkKilledByStaleDisconnect
      >>
 
 (* The admitted second interactive Run finishes and releases its ModelLease *)
 ReleaseLiveWaiter ==
   /\ liveWaiter = "admitted"
-  /\ LET afterActive == qActive - 1
+  /\ \E liveSucceeded \in {TRUE, FALSE} :
+     LET afterActive == qActive - 1
          afterNonBg == qActiveNonBg - 1
-         keepProbe == qProbing /\ afterNonBg = 0 /\ (afterActive > 0 \/ qSuspended > 0)
+         clearedGate == (gateHalfOpen = "live" /\ liveSucceeded)
+         nextGateState == IF clearedGate THEN "none" ELSE gateState
+         nextHalfOpen == IF gateHalfOpen = "live" THEN "none" ELSE gateHalfOpen
+         keepLatencyProbe == qStrategy = "latency" /\ qProbing /\ afterNonBg = 0 /\ (afterActive > 0 \/ qSuspended > 0)
+         keepBatchCohort == qStrategy = "batch_tps" /\ batchCohort /= "none" /\ afterNonBg = 0 /\ (afterActive > 0 \/ qSuspended > 0) /\ nextGateState = "none"
      IN
      /\ liveWaiter' = "none"
      /\ qActive' = afterActive
      /\ qActiveNonBg' = afterNonBg
-     /\ qProbing' = keepProbe
-     /\ probeWave' = IF keepProbe THEN probeWave ELSE "none"
-     /\ probeWaveLeases' = IF keepProbe THEN probeWaveLeases ELSE 0
+     /\ gateState' = nextGateState
+     /\ gateHalfOpen' = nextHalfOpen
+     /\ IF qStrategy = "latency"
+          THEN
+            /\ qProbing' = keepLatencyProbe
+            /\ probeWave' = IF keepLatencyProbe THEN probeWave ELSE "none"
+            /\ probeWaveLeases' = IF keepLatencyProbe THEN probeWaveLeases ELSE 0
+            /\ batchCohort' = "none"
+            /\ cohortLeases' = 0
+            /\ cohortCompleted' = 0
+          ELSE
+            /\ qProbing' = (keepBatchCohort /\ batchCohort = "trial")
+            /\ probeWave' = "none"
+            /\ probeWaveLeases' = 0
+            /\ batchCohort' = IF keepBatchCohort THEN batchCohort ELSE "none"
+            /\ cohortLeases' = IF keepBatchCohort THEN cohortLeases ELSE 0
+            /\ cohortCompleted' = IF keepBatchCohort THEN cohortCompleted ELSE 0
   /\ UNCHANGED <<
-       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       connectCount, gwCachedEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qSuspended, bgProbeActive, liveWorkKilledByStaleDisconnect
+       opLeaseState, qStrategy, qSuspended, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect
      >>
 
 (* Settled end state: no operation or waiter is stuck; protocol may idle *)
@@ -698,6 +1155,7 @@ Quiescent ==
   /\ bgProbeActive = 0
   /\ wireStartEpoch = 0
   /\ ~staleConnClosing
+  /\ ~chainKept
   /\ daemonLedger /= "running"
   /\ (connPhase = "ready" => (~daemonAcceptedPending /\ ~daemonTerminalPending))
   /\ connPhase \in {"offline", "ready"}
@@ -705,13 +1163,16 @@ Quiescent ==
 
 Next ==
   \/ ConnectFresh
+  \/ EvictConnectionEpochCache
   \/ ReplaceConnection
   \/ ReconcileComplete
+  \/ ReconcileAbandonHostRestart
   \/ ConnectionDrop
   \/ StaleDisconnectFires
   \/ DaemonCrashRestart
   \/ GatewayStartOp
   \/ DaemonHandleStart
+  \/ DaemonDrainRejectStart
   \/ DeliverAccepted
   \/ DaemonCompleteOp
   \/ DeliverTerminal
@@ -722,7 +1183,11 @@ Next ==
   \/ ObserveEndProbe
   \/ StartBackgroundProbePartial
   \/ FillBackgroundProbeWave
+  \/ StartBatchCohortTrial
+  \/ ObserveByokOverload
+  \/ GateCooldownExpire
   \/ FinishBackgroundProbe
+  \/ ChainKeepExpire
   \/ QueueLiveWaiter
   \/ ReleaseLiveWaiter
   \/ Quiescent
@@ -759,12 +1224,23 @@ ReplacementConnectionIsolated ==
 ProbeIsolation ==
   qProbing => (qActiveNonBg = 0)
 
-(* ProbeWave state stays synchronized with AdaptiveLimit.probing, aborts when a filled wave drains, and clears when idle *)
+(* Probe wave / BYOK batch cohort state stays synchronized with AdaptiveLimit.probing, clears on wave drain or cooldown gate, and clears when idle *)
 ProbeWaveConsistent ==
-  /\ (qProbing <=> probeWave /= "none")
-  /\ probeWaveLeases <= bgProbeActive
-  /\ (probeWave = "none" => probeWaveLeases = 0)
-  /\ (probeWave = "filled" => probeWaveLeases > 0)
-  /\ ((qActive = 0 /\ qSuspended = 0 /\ liveWaiter /= "waiting") => ~qProbing)
+  /\ (qStrategy = "latency" =>
+        /\ (qProbing <=> probeWave /= "none")
+        /\ probeWaveLeases <= bgProbeActive
+        /\ (probeWave = "none" => probeWaveLeases = 0)
+        /\ (probeWave = "filled" => probeWaveLeases > 0)
+        /\ batchCohort = "none" /\ cohortLeases = 0 /\ gateState = "none" /\ gateHalfOpen = "none"
+        /\ ((qActive = 0 /\ qSuspended = 0 /\ liveWaiter /= "waiting") => ~qProbing))
+  /\ (qStrategy = "batch_tps" =>
+        /\ (qProbing <=> batchCohort = "trial")
+        /\ cohortLeases <= bgProbeActive
+        /\ (batchCohort = "none" => cohortLeases = 0)
+        /\ (batchCohort = "trial" => cohortLeases > 0)
+        /\ probeWave = "none" /\ probeWaveLeases = 0
+        /\ (gateState /= "none" => (~qProbing /\ batchCohort = "none"))
+        /\ (gateState \in {"none", "cooldown"} => gateHalfOpen = "none")
+        /\ ((qActive = 0 /\ qSuspended = 0 /\ liveWaiter /= "waiting") => (~qProbing /\ batchCohort = "none")))
 
 =============================================================================
