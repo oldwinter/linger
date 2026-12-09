@@ -539,7 +539,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		event.Type == protocol.EventLocalModels || event.Type == protocol.EventLocalModelsKit || event.Type == protocol.EventLocalSpeech || event.Type == protocol.EventLocalTts ||
 		event.Type == protocol.EventSubscriptionPool ||
 		event.Type == protocol.EventProviderPrepared || event.Type == protocol.EventSessionCompacted ||
-		event.Type == protocol.EventModelInvoked || event.Type == protocol.EventComputerToolResult ||
+		event.Type == protocol.EventModelInvokeDelta || event.Type == protocol.EventModelInvoked || event.Type == protocol.EventComputerToolResult ||
 		event.Type == protocol.EventHerdrAgent || event.Type == protocol.EventHerdrCore:
 		// Their handlers already encode the generated wire shape.
 		value = event.Payload

@@ -1,5 +1,9 @@
 import { RUNNER_GATEWAY_PROTOCOL_VERSION } from "@linger/wire-contracts/runner-gateway/validator";
 import { isDeepStrictEqual } from "node:util";
+import {
+  resolveSupportedReasoningEffort,
+  type LocalRuntimeModelDefinition,
+} from "./local-computer-management.js";
 
 import type {
   AgentRunnerEnsure,
@@ -292,6 +296,7 @@ export class AgentRunnerDesiredState {
       AgentRunnerPlacement,
       "registrationId" | "assignmentRevision"
     >,
+    model?: LocalRuntimeModelDefinition,
   ): AgentRunnerDesiredRecord &
     Required<
       Pick<AgentRunnerDesiredRecord, "registrationId" | "assignmentRevision">
@@ -302,9 +307,14 @@ export class AgentRunnerDesiredState {
         "Agent Runner desired state is not ready",
       );
     }
+    const effort = placement.runtime.reasoning_effort;
     if (
       record.workspaceGrantId !== placement.workspaceGrantId ||
-      !isDeepStrictEqual(record.runtime, placement.runtime) ||
+      record.runtime?.type !== placement.runtime.type ||
+      record.runtime.model !== placement.runtime.model ||
+      (model
+        ? effort !== resolveSupportedReasoningEffort(model, effort)
+        : effort !== record.runtime.reasoning_effort) ||
       record.registrationId === undefined ||
       record.assignmentRevision === undefined
     ) {
@@ -327,9 +337,10 @@ export class AgentRunnerDesiredState {
       AgentRunnerPlacement,
       "registrationId" | "assignmentRevision"
     >,
+    model?: LocalRuntimeModelDefinition,
   ): ReturnType<AgentRunnerDesiredState["assertOperation"]> | undefined {
     try {
-      return this.assertOperation(placement);
+      return this.assertOperation(placement, model);
     } catch (error) {
       if (error instanceof AgentRunnerDesiredStateError) return undefined;
       throw error;

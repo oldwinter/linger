@@ -963,7 +963,10 @@ export class DesktopIpcModule implements Module {
     });
     const mergedUpdateState = (): DesktopUpdateState =>
       mergeDesktopUpdateState({
-        shellState: shellUpdateView(updater.state()),
+        shellState: shellUpdateView(
+          updater.state(),
+          updater.downloadProgress?.(),
+        ),
         orchestratorState: orchestrator?.state(),
         bundleState: bundleUpdater?.state(),
         bundleLastCheckSucceeded: bundleUpdater?.lastCheckSucceeded(),
@@ -1609,6 +1612,7 @@ export class DesktopIpcModule implements Module {
       ctx.bus.on("computer.renamed", pushSettings),
       ctx.bus.on("computer.changed", push),
       ctx.bus.on("update.changed", pushUpdate),
+      ctx.bus.on("update.progress", pushUpdate),
       ctx.bus.on("bundle.update_changed", pushUpdate),
       ctx.bus.on("pocket-note.updated", (payload) =>
         sendToWindow(IPC.pocketNoteUpdated, payload),

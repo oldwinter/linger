@@ -420,6 +420,9 @@ func sanitizeModel(model *wire.LocalModel) {
 	model.License = clip(strings.TrimSpace(model.License), 120)
 	model.SourceURL = strings.TrimSpace(model.SourceURL)
 	rawEngine := strings.TrimSpace(model.Engine)
+	if normalized := normalizeEngineName(rawEngine); isPolyStrataEngine(normalized) {
+		rawEngine = normalized
+	}
 	canonicalEngine := canonicalWireEngine(rawEngine)
 	model.EngineLabel = clip(strings.TrimSpace(model.EngineLabel), 120)
 	if canonicalEngine != "" && slices.Contains(engines, canonicalEngine) {
@@ -432,7 +435,7 @@ func sanitizeModel(model *wire.LocalModel) {
 		}
 		model.Engine = ""
 	}
-	if model.Concurrency != nil && (*model.Concurrency < 1 || *model.Concurrency > 64) {
+	if model.Concurrency != nil && (*model.Concurrency < 1 || *model.Concurrency > maxLocalModelConcurrency) {
 		model.Concurrency = nil
 	}
 	if model.Family != "" && !slices.Contains(families, model.Family) {

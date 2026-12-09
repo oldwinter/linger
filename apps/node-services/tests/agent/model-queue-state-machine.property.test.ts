@@ -23,7 +23,13 @@ interface TrackedUnit {
   readonly kind: "chat" | "memory" | "wiki";
   readonly priority: number;
   readonly controller: AbortController;
-  state: "waiting" | "active" | "suspended" | "released" | "aborted";
+  state:
+    | "waiting"
+    | "active"
+    | "suspended"
+    | "resuming"
+    | "released"
+    | "aborted";
   lease?: ModelLease;
   borrowHandle?: Pick<ModelLease, "release">;
 }
@@ -154,13 +160,26 @@ describe("ModelQueue stateful model-checking invariants (57696b25e)", () => {
           (u) => u.state === "active",
         ).length;
 
-        target.lease!.resume();
-        target.state = "active";
+        const resumePromise = target.lease!.resume();
+        target.state = "resuming";
+        void resumePromise.then(
+          () => {
+            if (target.state === "resuming") {
+              target.state = "active";
+            }
+          },
+          () => {
+            if (target.state === "resuming") {
+              target.state = "suspended";
+            }
+          },
+        );
         await flushMicrotasks();
 
-        // Key 57696b25e invariant: resuming non-background work above cap fires onInteractiveWait.
+        // Resuming non-background work when at/above cap stays queued and fires onInteractiveWait.
         const cap = admissionLimit(model.limit, target.priority);
         if (target.kind === "chat" && activeBefore + 1 > cap) {
+          expect(target.state).toBe("resuming");
           expect(real.interactiveWaitEvents.length).toBeGreaterThan(
             eventsBefore,
           );
@@ -183,14 +202,18 @@ describe("ModelQueue stateful model-checking invariants (57696b25e)", () => {
       check(model: Readonly<QueueModel>): boolean {
         return model.units.some(
           (u) =>
-            (u.state === "active" || u.state === "suspended") &&
+            (u.state === "active" ||
+              u.state === "suspended" ||
+              u.state === "resuming") &&
             u.borrowHandle === undefined,
         );
       }
       async run(model: QueueModel, _real: RealQueueHarness): Promise<void> {
         const eligible = model.units.filter(
           (u) =>
-            (u.state === "active" || u.state === "suspended") &&
+            (u.state === "active" ||
+              u.state === "suspended" ||
+              u.state === "resuming") &&
             u.borrowHandle === undefined,
         );
         const target = eligible[this.pickIndex % eligible.length]!;
@@ -216,12 +239,18 @@ describe("ModelQueue stateful model-checking invariants (57696b25e)", () => {
       ) {}
       check(model: Readonly<QueueModel>): boolean {
         return model.units.some(
-          (u) => u.state === "active" || u.state === "suspended",
+          (u) =>
+            u.state === "active" ||
+            u.state === "suspended" ||
+            u.state === "resuming",
         );
       }
       async run(model: QueueModel, _real: RealQueueHarness): Promise<void> {
         const held = model.units.filter(
-          (u) => u.state === "active" || u.state === "suspended",
+          (u) =>
+            u.state === "active" ||
+            u.state === "suspended" ||
+            u.state === "resuming",
         );
         const target = held[this.pickIndex % held.length]!;
         for (let i = 0; i < this.repeat; i += 1) {
@@ -309,13 +338,18 @@ describe("ModelQueue stateful model-checking invariants (57696b25e)", () => {
               (u) =>
                 u.state === "active" ||
                 u.state === "suspended" ||
+                u.state === "resuming" ||
                 u.state === "waiting",
             ) &&
             safety < 40
           ) {
             safety += 1;
             for (const u of model.units) {
-              if (u.state === "active" || u.state === "suspended") {
+              if (
+                u.state === "active" ||
+                u.state === "suspended" ||
+                u.state === "resuming"
+              ) {
                 u.lease!.release({ outcome: "completed" });
                 u.state = "released";
               }
@@ -368,6 +402,7 @@ describe("ModelQueue stateful model-checking invariants (57696b25e)", () => {
             expect(range).toEqual({ initial: 10, max: 10 });
           }
           const validExplicit = models
+            .filter((m) => m.link !== "subscription")
             .map((m) => m.concurrency)
             .filter(
               (c): c is number =>
@@ -378,12 +413,11 @@ describe("ModelQueue stateful model-checking invariants (57696b25e)", () => {
             validExplicit.length > 0
           ) {
             const minExplicit = Math.min(...validExplicit);
-            if (minExplicit === 1) {
-              expect(range).toEqual({ initial: 1, max: 1 });
-            } else {
-              expect(range.initial).toBe(minExplicit);
-              expect(range.max).toBeGreaterThanOrEqual(minExplicit);
-            }
+            expect(range).toEqual({
+              initial: minExplicit,
+              max: minExplicit,
+              pinned: true,
+            });
           }
         },
       ),

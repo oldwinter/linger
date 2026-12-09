@@ -269,7 +269,7 @@ func (p *codexProcess) alive() bool {
 		return false
 	default:
 	}
-	return !p.transport.isDead()
+	return !p.transport.isDead() && !p.transport.isInputClosed()
 }
 
 func (p *codexProcess) isReaped() bool {

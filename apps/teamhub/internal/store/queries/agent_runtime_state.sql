@@ -1521,23 +1521,24 @@ SET status='handled',selection_result=jsonb_build_object('selected','discard','r
     updated_at=clock_timestamp()
 WHERE context_key=sqlc.arg(context_key)::text AND status='steering';
 
--- name: ListTaskCoordinatorContextKeys :many
--- Shared Task directories key on the frozen coordinator of the current
--- generation; one batched read serves a Context list. Cross-Agent delegation
--- shares the coordinator's Room directory only when the executing participant
--- belongs to the same Tenant and Sponsor as the coordinator.
+-- name: ListTaskContextMetadata :many
+-- One batched read of the current generation serves a Context list. Cross-Agent
+-- delegation shares the coordinator's Room directory only when the executing
+-- participant belongs to the same Tenant and Sponsor as the coordinator.
 SELECT item.id AS task_id,
        item.tenant_id,
        generation.coordinator_context_key,
+       generation.spec,
        participant.agent_management_id AS participant_agent_management_id,
        COALESCE(coordinator_reg.agent_management_id, '')::text AS coordinator_agent_management_id,
-       (
+       COALESCE(
            generation.coordinator_actor_id = participant.actor_id
            OR (
                coordinator_reg.created_by_actor_id IS NOT NULL
                AND participant_reg.created_by_actor_id IS NOT NULL
                AND coordinator_reg.created_by_actor_id = participant_reg.created_by_actor_id
-           )
+           ),
+           false
        )::boolean AS same_sponsor
 FROM work_items item
 JOIN task_execution_generations generation
@@ -1552,8 +1553,7 @@ LEFT JOIN agent_registrations coordinator_reg
 LEFT JOIN agent_registrations participant_reg
   ON participant_reg.actor_id=participant.actor_id
  AND participant_reg.tenant_id=item.tenant_id
-WHERE item.id = ANY(sqlc.arg(task_ids)::text[])
-  AND generation.coordinator_context_key IS NOT NULL;
+WHERE item.id = ANY(sqlc.arg(task_ids)::text[]);
 
 -- name: ListAgentContextMessageSteers :many
 -- Steers TeamHub queued from Messages for this Context that the Agent

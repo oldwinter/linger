@@ -663,7 +663,7 @@ func validResidency(value string) bool {
 }
 
 func contextsFromRows(ctx context.Context, queries *store.Queries, rows []contextRecord) ([]Context, error) {
-	coordinators, err := readTaskCoordinators(ctx, queries, rows)
+	taskMetadata, err := readTaskContextMetadata(ctx, queries, rows)
 	if err != nil {
 		return nil, err
 	}
@@ -673,7 +673,7 @@ func contextsFromRows(ctx context.Context, queries *store.Queries, rows []contex
 	}
 	result := make([]Context, 0, len(rows))
 	for _, row := range rows {
-		converted, err := contextFromRowWithCoordinators(row, coordinators)
+		converted, err := contextFromRowWithTaskMetadata(row, taskMetadata)
 		if err != nil {
 			return nil, err
 		}
@@ -684,7 +684,7 @@ func contextsFromRows(ctx context.Context, queries *store.Queries, rows []contex
 }
 
 func contextFromRow(ctx context.Context, queries *store.Queries, row contextRecord) (Context, error) {
-	coordinators, err := readTaskCoordinators(ctx, queries, []contextRecord{row})
+	taskMetadata, err := readTaskContextMetadata(ctx, queries, []contextRecord{row})
 	if err != nil {
 		return Context{}, err
 	}
@@ -692,7 +692,7 @@ func contextFromRow(ctx context.Context, queries *store.Queries, row contextReco
 	if err != nil {
 		return Context{}, err
 	}
-	converted, err := contextFromRowWithCoordinators(row, coordinators)
+	converted, err := contextFromRowWithTaskMetadata(row, taskMetadata)
 	if err != nil {
 		return Context{}, err
 	}
@@ -739,43 +739,50 @@ func applySideChatOrigin(context *Context, origins map[string]sideChatOriginInfo
 	}
 }
 
-type taskCoordinatorKey struct{ tenantID, taskID, participantAgentID string }
+type taskContextKey struct{ tenantID, taskID, participantAgentID string }
 
-type taskCoordinatorInfo struct {
-	contextKey         string
-	coordinatorAgentID string
-	sameSponsor        bool
+type taskContextMetadata struct {
+	coordinatorContextKey string
+	coordinatorAgentID    string
+	sameSponsor           bool
+	SelectedSkills        []TaskSkill `json:"selected_skills"`
+	ThinkingEffort        string      `json:"thinking_effort"`
 }
 
-// readTaskCoordinators batches the frozen coordinator of every listed
-// alter_ego Task's current generation.
-func readTaskCoordinators(ctx context.Context, queries *store.Queries, rows []contextRecord) (map[taskCoordinatorKey]taskCoordinatorInfo, error) {
+// readTaskContextMetadata batches the frozen facts of each AlterEgo's current Task generation.
+func readTaskContextMetadata(ctx context.Context, queries *store.Queries, rows []contextRecord) (map[taskContextKey]taskContextMetadata, error) {
 	taskIDs := make([]string, 0)
 	for _, row := range rows {
 		if row.ContextKind == "alter_ego" && row.TaskID.Valid {
 			taskIDs = append(taskIDs, row.TaskID.String)
 		}
 	}
-	coordinators := make(map[taskCoordinatorKey]taskCoordinatorInfo)
 	if len(taskIDs) == 0 {
-		return coordinators, nil
+		return nil, nil
 	}
-	found, err := queries.ListTaskCoordinatorContextKeys(ctx, slices.Compact(slices.Sorted(slices.Values(taskIDs))))
+	found, err := queries.ListTaskContextMetadata(ctx, slices.Compact(slices.Sorted(slices.Values(taskIDs))))
 	if err != nil {
 		return nil, err
 	}
-	for _, coordinator := range found {
-		coordinators[taskCoordinatorKey{
-			tenantID:           coordinator.TenantID,
-			taskID:             coordinator.TaskID,
-			participantAgentID: coordinator.ParticipantAgentManagementID,
-		}] = taskCoordinatorInfo{
-			contextKey:         coordinator.CoordinatorContextKey.String,
-			coordinatorAgentID: coordinator.CoordinatorAgentManagementID,
-			sameSponsor:        coordinator.SameSponsor,
+	result := make(map[taskContextKey]taskContextMetadata, len(found))
+	for _, row := range found {
+		metadata := taskContextMetadata{
+			coordinatorContextKey: row.CoordinatorContextKey.String,
+			coordinatorAgentID:    row.CoordinatorAgentManagementID,
+			sameSponsor:           row.SameSponsor,
 		}
+		if len(row.Spec) > 0 {
+			if err := json.Unmarshal(row.Spec, &metadata); err != nil {
+				return nil, err
+			}
+		}
+		result[taskContextKey{
+			tenantID:           row.TenantID,
+			taskID:             row.TaskID,
+			participantAgentID: row.ParticipantAgentManagementID,
+		}] = metadata
 	}
-	return coordinators, nil
+	return result, nil
 }
 
 // sharedTaskScope derives the shared Task directory identity. A Room-bound Meta
@@ -783,7 +790,7 @@ func readTaskCoordinators(ctx context.Context, queries *store.Queries, rows []co
 // coordinating Room Meta's directory when coordinated by the same Agent or by
 // another Agent owned by the same Sponsor in the same Tenant. The origin Room
 // is that frozen coordinator's Room, never the Task Room.
-func sharedTaskScope(tenantID string, ref ContextRef, coordinators map[taskCoordinatorKey]taskCoordinatorInfo) *SharedTaskScope {
+func sharedTaskScope(tenantID string, ref ContextRef, metadata taskContextMetadata) *SharedTaskScope {
 	switch ref.Kind {
 	case "meta":
 		if ref.RoomID == "" {
@@ -791,15 +798,14 @@ func sharedTaskScope(tenantID string, ref ContextRef, coordinators map[taskCoord
 		}
 		return &SharedTaskScope{Version: 1, TenantID: tenantID, AgentID: ref.AgentID, OriginRoomID: ref.RoomID, Role: "meta"}
 	case "alter_ego":
-		info, found := coordinators[taskCoordinatorKey{tenantID: tenantID, taskID: ref.TaskID, participantAgentID: ref.AgentID}]
-		if !found || !info.sameSponsor {
+		if metadata.coordinatorContextKey == "" || !metadata.sameSponsor {
 			return nil
 		}
-		coordinator, err := DecodeContextKey(info.contextKey)
+		coordinator, err := DecodeContextKey(metadata.coordinatorContextKey)
 		if err != nil || coordinator.Kind != "meta" || coordinator.RoomID == "" {
 			return nil
 		}
-		if coordinator.AgentID != ref.AgentID && (info.coordinatorAgentID == "" || coordinator.AgentID != info.coordinatorAgentID) {
+		if coordinator.AgentID != ref.AgentID && (metadata.coordinatorAgentID == "" || coordinator.AgentID != metadata.coordinatorAgentID) {
 			return nil
 		}
 		return &SharedTaskScope{
@@ -814,18 +820,23 @@ func sharedTaskScope(tenantID string, ref ContextRef, coordinators map[taskCoord
 	return nil
 }
 
-func contextFromRowWithCoordinators(row contextRecord, coordinators map[taskCoordinatorKey]taskCoordinatorInfo) (Context, error) {
+func contextFromRowWithTaskMetadata(row contextRecord, taskMetadata map[taskContextKey]taskContextMetadata) (Context, error) {
 	ref, err := DecodeContextKey(row.ContextKey)
 	if err != nil || ref.AgentID != row.AgentManagementID || ref.Kind != row.ContextKind ||
 		ref.TaskID != row.TaskID.String || ref.RoomID != row.RoomID.String ||
 		ref.DocumentID != row.DocumentID.String {
 		return Context{}, errors.New("stored Agent Execution Context identity is invalid")
 	}
+	task := taskMetadata[taskContextKey{tenantID: row.TenantID, taskID: ref.TaskID, participantAgentID: ref.AgentID}]
 	result := Context{
 		Ref: ref, ContextKey: row.ContextKey, TenantID: row.TenantID,
 		AgentActorID: row.AgentActorID, TargetResidency: row.TargetResidency,
 		StateRevision: row.StateRevision, NextInputSequence: row.NextInputSequence,
-		SharedTaskScope: sharedTaskScope(row.TenantID, ref, coordinators),
+		SharedTaskScope: sharedTaskScope(row.TenantID, ref, task),
+	}
+	if ref.Kind == "alter_ego" {
+		result.TaskSkills = task.SelectedSkills
+		result.TaskThinkingEffort = task.ThinkingEffort
 	}
 	if ref.Kind == "meta" && ref.RoomID != "" {
 		if !row.RoomKind.Valid || (row.RoomKind.String != "direct" && row.RoomKind.String != "collaboration") {

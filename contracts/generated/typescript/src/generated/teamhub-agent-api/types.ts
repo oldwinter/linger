@@ -3029,6 +3029,10 @@ export interface components {
       existing_message_id?: string;
       interaction_id?: string;
       ready_backends?: string[];
+      /** @description Requested Skill names outside the calling Agent's effective set. */
+      unknown_skills?: string[];
+      /** @description Effective Skill names the calling Agent can delegate. */
+      available_skills?: string[];
       retry_after_seconds?: number;
     };
     /** @description Safe error detail returned by the TeamHub Agent API. */
@@ -3683,6 +3687,8 @@ export interface components {
       requirement: string;
       /** @description Optional active General Agent actor ID owned by the same Sponsor to execute this Task under. Omit (or pass self) to delegate to the calling Agent's own AlterEgo. */
       agent_id?: components["schemas"]["Id"];
+      /** @description Effective Skill names the Task must follow. Duplicates are removed in first-seen order. */
+      skills?: string[];
     };
     /** @description The created and started delegated Task. */
     AgentCreateTaskResponse: {

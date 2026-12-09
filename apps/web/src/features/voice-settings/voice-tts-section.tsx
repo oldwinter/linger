@@ -48,6 +48,7 @@ import {
   localTtsActionMutationKey,
   localTtsQueryOptions,
   refreshLocalComputerTts,
+  sortLocalTtsModels,
 } from "./voice-tts-queries";
 
 const MODEL_DEFAULT_VOICE = "__model_default__";
@@ -155,12 +156,7 @@ function useLocalTtsLibrary({
   const view = ttsQuery.data;
 
   const models = useMemo(
-    () =>
-      [...(Array.isArray(view?.models) ? view.models : [])].sort(
-        (left, right) =>
-          Number(right.id === "moss-tts-nano-100m") -
-          Number(left.id === "moss-tts-nano-100m"),
-      ),
+    () => sortLocalTtsModels(Array.isArray(view?.models) ? view.models : []),
     [view?.models],
   );
   const selectedModel = useMemo(
@@ -335,7 +331,7 @@ function useLocalTtsLibrary({
   function handleSelectModel(nextModelId: string) {
     onBeforeSelect?.();
     const model = models.find((item) => item.id === nextModelId);
-    const nextVoice = model?.default_voice ?? model?.voices?.[0]?.id ?? null;
+    const nextVoice = model?.voices?.[0]?.id ?? model?.default_voice ?? null;
     onUpdateSettings(
       {
         tts_engine: "local",
@@ -430,8 +426,8 @@ export function VoiceTtsSection({
       return settings.tts_voice;
     }
     return (
-      library.selectedModel?.default_voice ??
       localVoices[0]?.id ??
+      library.selectedModel?.default_voice ??
       MODEL_DEFAULT_VOICE
     );
   }, [localVoices, library.selectedModel?.default_voice, settings.tts_voice]);

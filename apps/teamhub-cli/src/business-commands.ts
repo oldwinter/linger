@@ -1541,17 +1541,20 @@ const taskCreate = definition(
     "--agent-id": flag(
       'Optional active General Agent Actor ID owned by your Sponsor to run this Task under its specialist identity; omit or pass "self" for your own AlterEgo.',
     ),
+    "--skill": flag("Effective Skill name. Repeat for up to 10 Skills.", true),
   },
   async (args, reader) => {
     assertPositionals(args, 0);
     const inline = option(args, "--requirement");
     const file = option(args, "--requirement-file");
+    const skills = values(args, "--skill");
     oneOf(args, ["--requirement", "--requirement-file"]);
     return {
       input: await validate("create_task", {
         name: requiredOption(args, "--name"),
         requirement: inline ?? (await reader.text(file!, "--requirement-file")),
         ...optional("agent_id", option(args, "--agent-id")),
+        ...(skills.length ? { skills } : {}),
       }),
     };
   },

@@ -207,6 +207,7 @@ const (
 	EventCapabilityGoogleDirectSucceeded         = wire.TypeExecuted + ":" + wire.KindGoogleDirect + ":" + wire.OutcomeSucceeded
 	EventCapabilityGoogleDirectFailed            = wire.TypeExecuted + ":" + wire.KindGoogleDirect + ":" + wire.OutcomeFailed
 	EventSessionCompacted                        = wire.TypeExecuted + ":" + wire.KindSessionCompact
+	EventModelInvokeDelta                        = wire.TypeModelInvokeDelta
 	EventModelInvoked                            = wire.TypeExecuted + ":" + wire.KindModelInvoke
 	EventComputerToolResult                      = wire.TypeExecuted + ":" + wire.KindComputerTool
 	EventOperationPrepared                       = wire.TypePrepared + ":" + wire.TargetOperation

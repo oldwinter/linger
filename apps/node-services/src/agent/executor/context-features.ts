@@ -108,6 +108,9 @@ export function composeExecutorFeatures(input: {
     ...(record.forkedFromMessageId !== undefined
       ? { forkedFromMessageId: record.forkedFromMessageId }
       : {}),
+    ...(record.taskSkills !== undefined
+      ? { taskSkills: record.taskSkills }
+      : {}),
     capabilities: ghost.permissionReview ? ["permissionReview"] : [],
     ...(record.compactionState !== undefined
       ? { compactionState: record.compactionState }

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -127,6 +128,42 @@ func OptionalFrontmatterVersion(extra []byte) string {
 	}
 	version, _ := values["version"].(string)
 	return strings.TrimSpace(version)
+}
+
+var thinkingEffortOrder = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+
+// ThinkingEffortRank orders canonical Skill efforts from lowest to highest.
+// An absent or unrecognized effort ranks below none.
+func ThinkingEffortRank(effort string) int {
+	return slices.Index(thinkingEffortOrder, effort)
+}
+
+func normalizeThinkingEffort(effort string) string {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if effort == "off" {
+		return "none"
+	}
+	if ThinkingEffortRank(effort) < 0 {
+		return ""
+	}
+	return effort
+}
+
+// OptionalFrontmatterThinkingEffort reads thinking-effort before effort.
+// Older sealed manifests may contain unnormalized or unrecognized values.
+func OptionalFrontmatterThinkingEffort(extra []byte) string {
+	var values map[string]any
+	if json.Unmarshal(extra, &values) != nil {
+		return ""
+	}
+	for _, key := range []string{"thinking-effort", "effort"} {
+		if value, ok := values[key].(string); ok {
+			if effort := normalizeThinkingEffort(value); effort != "" {
+				return effort
+			}
+		}
+	}
+	return ""
 }
 
 func looksLikeZIP(content []byte) bool {
@@ -347,14 +384,18 @@ func readZIPFile(file *zip.File, maximum int64) ([]byte, error) {
 }
 
 // ParsePackageFrontmatter applies the strict SKILL.md frontmatter contract
-// shared by upload validation and persisted Package audits.
+// used by upload validation and built-in catalog loads.
 func ParsePackageFrontmatter(content []byte) (PackageFrontmatter, error) {
+	return parsePackageFrontmatter(content, true)
+}
+
+func parsePackageFrontmatter(content []byte, validateThinkingEffort bool) (PackageFrontmatter, error) {
 	if !utf8.Valid(content) {
 		return PackageFrontmatter{}, errors.New("SKILL.md must be valid UTF-8")
 	}
 	var matter PackageFrontmatter
 	format := frontmatter.NewFormat("---", "---", func(data []byte, target any) error {
-		parsed, err := decodePackageFrontmatter(data)
+		parsed, err := decodePackageFrontmatter(data, validateThinkingEffort)
 		if err != nil {
 			return err
 		}
@@ -381,7 +422,7 @@ func ParsePackageFrontmatter(content []byte) (PackageFrontmatter, error) {
 	return matter, nil
 }
 
-func decodePackageFrontmatter(data []byte) (PackageFrontmatter, error) {
+func decodePackageFrontmatter(data []byte, validateThinkingEffort bool) (PackageFrontmatter, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	var raw map[string]any
 	if err := decoder.Decode(&raw); err != nil {
@@ -414,6 +455,18 @@ func decodePackageFrontmatter(data []byte) (PackageFrontmatter, error) {
 	}
 	if matter.AllowedTools, err = optionalFrontmatterString(raw, "allowed-tools"); err != nil {
 		return PackageFrontmatter{}, err
+	}
+	if validateThinkingEffort {
+		for _, key := range []string{"thinking-effort", "effort"} {
+			if value, present := raw[key]; present {
+				text, _ := value.(string)
+				effort := normalizeThinkingEffort(text)
+				if effort == "" {
+					return PackageFrontmatter{}, fmt.Errorf("frontmatter %s must be one of %s, or off", key, strings.Join(thinkingEffortOrder, ", "))
+				}
+				raw[key] = effort
+			}
+		}
 	}
 	if metadata, present := raw["metadata"]; present && metadata != nil {
 		values, ok := metadata.(map[string]any)

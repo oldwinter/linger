@@ -2,19 +2,42 @@ import type { DesktopUpdateState } from "../shared/api.js";
 import type { BundleUpdaterState } from "./bundle-updater.js";
 import type { OrchestratorState } from "./release-orchestrator.js";
 import type { TrayUpdateState } from "./tray-menu.js";
-import type { UpdateState } from "./updater.js";
+import type { ShellDownloadProgress, UpdateState } from "./updater.js";
 
-export function shellUpdateView(state: UpdateState): DesktopUpdateState {
-  return state.kind === "available"
-    ? {
-        kind: state.kind,
-        version: state.version,
-        ...(state.downloadPending ? { downloadPending: true } : {}),
-        ...(state.packageSize !== undefined
-          ? { packageSize: state.packageSize }
-          : {}),
-      }
-    : state;
+export function shellUpdateView(
+  state: UpdateState,
+  progress?: ShellDownloadProgress,
+): DesktopUpdateState {
+  if (state.kind === "available") {
+    return {
+      kind: state.kind,
+      version: state.version,
+      ...(state.downloadPending ? { downloadPending: true } : {}),
+      ...(state.packageSize !== undefined
+        ? { packageSize: state.packageSize }
+        : {}),
+    };
+  }
+  if (
+    state.kind === "downloading" &&
+    progress &&
+    progress.version === state.version &&
+    progress.bytesTotal > 0
+  ) {
+    const bytesPerSecond = state.progress?.bytesPerSecond;
+    return {
+      kind: "downloading",
+      version: state.version,
+      scope: "shell",
+      progress: {
+        bytesDownloaded: progress.bytesDownloaded,
+        bytesTotal: progress.bytesTotal,
+        changedModules: ["shell"],
+        ...(bytesPerSecond !== undefined ? { bytesPerSecond } : {}),
+      },
+    };
+  }
+  return state;
 }
 
 const ACTIVE_SHELL_UPDATE_KINDS = new Set<DesktopUpdateState["kind"]>([

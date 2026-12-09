@@ -57,6 +57,7 @@ import {
   LocalTtsSynthesizeFailedError,
   LocalTtsSynthesizeTimeoutError,
   type LocalTtsActionCommand,
+  type LocalTtsStreamStart,
 } from "../../runner-gateway/runner-local-tts.js";
 import { isRecord } from "@linger/service-kit";
 import {
@@ -494,6 +495,9 @@ export const createLocalComputerRouteHandlers = (options: {
         ...(body.instructions === undefined
           ? {}
           : { instructions: body.instructions }),
+        ...(body.context_id === undefined
+          ? {}
+          : { contextId: body.context_id }),
         signal: context.req.raw.signal,
       });
       return writeJson(context, 200, {
@@ -529,8 +533,9 @@ export const createLocalComputerRouteHandlers = (options: {
     const body = parseInternalLocalTtsSynthesizeRequest(
       await options.readJsonBody(context),
     );
+    let started: LocalTtsStreamStart | undefined;
     try {
-      const started = await management.streamLocalTts({
+      started = await management.streamLocalTts({
         tenantId: body.tenant_id,
         ownerActorId: body.owner_actor_id,
         computerId: body.computer_id,
@@ -545,33 +550,49 @@ export const createLocalComputerRouteHandlers = (options: {
         ...(body.instructions === undefined
           ? {}
           : { instructions: body.instructions }),
+        ...(body.context_id === undefined
+          ? {}
+          : { contextId: body.context_id }),
         signal: context.req.raw.signal,
       });
-      try {
-        const headers = new Headers({
-          "content-type": "audio/pcm",
-          "cache-control": "no-store",
-          "x-audio-sample-rate": String(started.sampleRate),
-          "x-audio-channels": "1",
-          "x-audio-bit-depth": "16",
-        });
-        if (started.model) headers.set("x-tts-model", started.model);
-        if (started.voice) headers.set("x-tts-voice", started.voice);
-        if (started.requestedDevice) {
-          headers.set("x-tts-requested-device", started.requestedDevice);
-        }
-        if (started.effectiveDevice) {
-          headers.set("x-tts-effective-device", started.effectiveDevice);
-        }
-        if (started.fallbackReason) {
-          headers.set("x-tts-fallback-reason", started.fallbackReason);
-        }
-        return new Response(started.stream, { status: 200, headers });
-      } catch (headerError) {
-        started.cancel();
-        throw headerError;
+      const headers = new Headers({
+        "content-type": "audio/pcm",
+        "cache-control": "no-store",
+        "x-audio-sample-rate": String(started.sampleRate),
+        "x-audio-channels": "1",
+        "x-audio-bit-depth": "16",
+      });
+      if (started.model) {
+        headers.set("x-tts-model", encodeAsciiHeaderValue(started.model));
       }
+      if (started.voice) {
+        headers.set("x-tts-voice", encodeAsciiHeaderValue(started.voice));
+      }
+      if (started.requestedDevice) {
+        headers.set(
+          "x-tts-requested-device",
+          encodeAsciiHeaderValue(started.requestedDevice),
+        );
+      }
+      if (started.effectiveDevice) {
+        headers.set(
+          "x-tts-effective-device",
+          encodeAsciiHeaderValue(started.effectiveDevice),
+        );
+      }
+      if (started.fallbackReason) {
+        headers.set(
+          "x-tts-fallback-reason",
+          encodeAsciiHeaderValue(started.fallbackReason),
+        );
+      }
+      return new Response(started.stream, { status: 200, headers });
     } catch (error) {
+      try {
+        started?.cancel();
+      } catch {
+        // Ignore stream cleanup failures while propagating the original error.
+      }
       throw localTtsSynthesizeRequestError(error);
     }
   },
@@ -2761,11 +2782,16 @@ const parseInternalLocalTtsSynthesizeRequest = (value: unknown) => {
           "use_gpu",
           "keep_loaded_seconds",
           "instructions",
+          "context_id",
         ].includes(key),
     ) ||
     !isProtocolId(value.tenant_id) ||
     !isProtocolId(value.owner_actor_id) ||
-    !isProtocolId(value.computer_id)
+    !isProtocolId(value.computer_id) ||
+    (value.context_id !== undefined &&
+      (typeof value.context_id !== "string" ||
+        value.context_id.trim().length === 0 ||
+        value.context_id.length > 128))
   ) {
     throw new LocalComputerHttpError(
       400,
@@ -2773,12 +2799,16 @@ const parseInternalLocalTtsSynthesizeRequest = (value: unknown) => {
       "Local TTS synthesis request is invalid",
     );
   }
-  const { tenant_id, owner_actor_id, computer_id, ...command } = value;
+  const { tenant_id, owner_actor_id, computer_id, context_id, ...command } =
+    value;
   const parsedCommand = parseLocalTtsSynthesizeCommand(command);
+  const trimmedContextId =
+    typeof context_id === "string" ? context_id.trim() : undefined;
   return {
     tenant_id,
     owner_actor_id,
     computer_id,
+    ...(trimmedContextId ? { context_id: trimmedContextId } : {}),
     ...parsedCommand,
   };
 };
@@ -3207,6 +3237,21 @@ const isProtocolId = (value: unknown): value is string =>
 
 const isTimestamp = (value: unknown): value is string =>
   typeof value === "string" && Number.isFinite(Date.parse(value));
+
+/** Percent-encodes non-printable-ASCII bytes so Fetch Headers never throws ByteString TypeError. */
+function encodeAsciiHeaderValue(value: string): string {
+  return value.replace(/[^\x20-\x7e]+/gu, (segment) => {
+    try {
+      return encodeURIComponent(segment);
+    } catch {
+      return Array.from(
+        segment,
+        (ch) =>
+          `%u${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`,
+      ).join("");
+    }
+  });
+}
 
 const writeJson = (
   context: Context,

@@ -193,11 +193,14 @@ type Library struct {
 	jobs             map[string]*job
 	probes           map[string]*activeProbe
 	probeUnknown     map[string]probeFingerprint
-	prober           *concurrencyProber
-	warmupPrefix     func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
-	warmupOMLXPrefix func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
-	prefixWarmups    map[string]*activePrefixWarmup
-	prefixWarmed     map[string]prefixWarmupFingerprint
+	polySlots        map[string]polySlotResult
+	// polySlotGenerations fences in-flight slot lookups against lifecycle changes.
+	polySlotGenerations map[string]uint64
+	prober              *concurrencyProber
+	warmupPrefix        func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	warmupOMLXPrefix    func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	prefixWarmups       map[string]*activePrefixWarmup
+	prefixWarmed        map[string]prefixWarmupFingerprint
 	// causes holds, by model, the cause the last job's error line gave. The
 	// tool's status keeps only the code, so each read puts the cause back on
 	// a row that still fails with that code.
@@ -241,6 +244,10 @@ type Library struct {
 	// local Pi model selector for disk-synced models before a Python status
 	// snapshot populates current.
 	diskEngines map[string]string
+	// thinkingControls caches llama.cpp /props thinking-control modes keyed by
+	// "<normalizedBaseURL>|<servedModel>" so disk fast-path checks never hit
+	// the network on the user message -> provider_ready critical path.
+	thinkingControls map[string]string
 	// settleOnce starts the one installer lock probe; settledCh closes when
 	// it ends.
 	settleOnce sync.Once
@@ -342,7 +349,9 @@ func New(options Options) *Library {
 		managedPiRoots:           options.ManagedPiRoots,
 		withPiSettingsSync:       options.WithPiSettingsSync,
 		now:                      nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeFingerprint),
-		prefixWarmups: make(map[string]*activePrefixWarmup), prefixWarmed: make(map[string]prefixWarmupFingerprint),
+		polySlots:                make(map[string]polySlotResult),
+		polySlotGenerations:      make(map[string]uint64),
+		prefixWarmups:            make(map[string]*activePrefixWarmup), prefixWarmed: make(map[string]prefixWarmupFingerprint),
 		causes:            make(map[string]*wire.LocalModelError),
 		installerLockWait: defaultInstallerLockWait, installerLockRetry: defaultInstallerLockRetry, settledCh: make(chan struct{}),
 		changed: make(chan struct{}), jobEnded: make(map[string]uint64), ensures: make(map[string]*ensureLoad),
@@ -352,6 +361,7 @@ func New(options Options) *Library {
 		engineUpgradeNotices:  make(map[string]*engineUpgradeNotice),
 		healthURLs:            make(map[string]cachedHealthEndpoint),
 		diskEngines:           make(map[string]string),
+		thinkingControls:      make(map[string]string),
 		bgRefreshDelay:        250 * time.Millisecond,
 		launchCtx:             launchCtx,
 		launchCancel:          launchCancel,
@@ -424,14 +434,8 @@ func (l *Library) ActiveJobCount() int {
 		}
 	}
 	if l.current != nil {
-		for _, model := range l.current.Models {
-			if model.State != "downloading" && model.State != "loading" {
-				continue
-			}
-			if _, probing := l.probes[model.ID]; probing {
-				continue
-			}
-			if _, supervised := l.jobs[model.ID]; !supervised {
+		for i := range l.current.Models {
+			if l.isAdoptedJobLocked(&l.current.Models[i]) {
 				count++
 			}
 		}
@@ -763,6 +767,26 @@ func (l *Library) recordHealthURL(rec diskModelRecord) {
 	l.mu.Unlock()
 }
 
+func (l *Library) recordHealthURLIfStopGen(rec diskModelRecord, expectedStopGen uint64) bool {
+	if l == nil {
+		return false
+	}
+	base := rec.effectiveBaseURL()
+	health := rec.healthURL()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.stoppingCount > 0 || l.stopGen != expectedStopGen {
+		return false
+	}
+	if rec.ID != "" && strings.TrimSpace(rec.HealthURL) != "" && base != "" && health != "" {
+		if l.healthURLs == nil {
+			l.healthURLs = make(map[string]cachedHealthEndpoint)
+		}
+		l.healthURLs[rec.ID] = cachedHealthEndpoint{baseURL: base, healthURL: health}
+	}
+	return true
+}
+
 // tryDiskLoadedFastPath checks whether rec is a loaded on-disk model whose
 // validated loopback /health endpoint answers 200 (300ms timeout, no proxy)
 // and, if so, ensures pi-home/.pi/agent/models.json is synced.
@@ -779,20 +803,24 @@ func (l *Library) tryDiskLoadedFastPath(
 	unloading := l.isUnloadingLocked(rec.ID)
 	_, jobRunning := l.jobs[rec.ID]
 	_, probing := l.probes[rec.ID]
+	stopping := l.closed || l.stoppingCount > 0
+	startStopGen := l.stopGen
 	l.mu.Unlock()
-	if unloading || jobRunning || probing {
+	if unloading || jobRunning || probing || stopping {
 		return false
 	}
 	healthURL := rec.healthURL()
 	if healthURL == "" || !l.probeHealth(ctx, healthURL) {
 		return false
 	}
-	l.recordHealthURL(rec)
+	if !l.recordHealthURLIfStopGen(rec, startStopGen) {
+		return false
+	}
 	spec, ok := rec.toDirectPiSpec()
 	if !ok {
 		return false
 	}
-	l.ensureDiskPiProfileSynced(scan.records, spec)
+	l.ensureDiskPiProfileSynced(scan.records, spec, startStopGen)
 	if opts.touchActivity && !l.touchActivityIfNotUnloading(rec.ID) {
 		return false
 	}
@@ -848,6 +876,10 @@ func (l *Library) BootstrapDiskFastPath(ctx context.Context) {
 	if tool == nil || !tool.installed() || tool.StateDirectory == "" {
 		return
 	}
+	stopping, startStopGen := l.stopState()
+	if stopping {
+		return
+	}
 	scan := readDiskModelRecords(tool.StateDirectory)
 	for _, rec := range scan.records {
 		if ctx.Err() != nil {
@@ -860,9 +892,12 @@ func (l *Library) BootstrapDiskFastPath(ctx context.Context) {
 		if healthURL == "" || !l.probeHealth(ctx, healthURL) {
 			continue
 		}
-		l.recordHealthURL(rec)
+		if !l.recordHealthURLIfStopGen(rec, startStopGen) {
+			return
+		}
 		if spec, ok := rec.toDirectPiSpec(); ok {
-			l.ensureDiskPiProfileSynced(scan.records, spec)
+			enriched := l.enrichLocalSpecsThinkingControl(ctx, []DirectPiModelSpec{spec}, startStopGen)
+			l.ensureDiskPiProfileSynced(scan.records, enriched[0], startStopGen)
 		}
 	}
 }
@@ -998,10 +1033,140 @@ func sameDirectPiSpecConfig(a, b DirectPiModelSpec) bool {
 		strings.TrimSpace(a.Name) == strings.TrimSpace(b.Name) &&
 		strings.TrimSpace(a.APIKeyFile) == strings.TrimSpace(b.APIKeyFile) &&
 		strings.TrimSpace(a.DefaultEffort) == strings.TrimSpace(b.DefaultEffort) &&
+		normalizePiThinkingControl(a.ThinkingControl) == normalizePiThinkingControl(b.ThinkingControl) &&
 		slices.Equal(a.Efforts, b.Efforts)
 }
 
-func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpec DirectPiModelSpec) {
+func localThinkingControlKey(spec DirectPiModelSpec) string {
+	return normalizeEndpointURL(spec.BaseURL) + "|" + strings.TrimSpace(spec.Model)
+}
+
+func (l *Library) evictThinkingControlsForModelLocked(modelID string) {
+	if len(l.thinkingControls) == 0 || modelID == "" {
+		return
+	}
+	providerID := localPiProviderID(modelID)
+	var baseURLs []string
+	var piModels []string
+	if l.current != nil {
+		for _, row := range l.current.Models {
+			if row.ID != modelID {
+				continue
+			}
+			if row.Endpoint != nil {
+				if base := normalizeEndpointURL(row.Endpoint.BaseURL); base != "" {
+					baseURLs = append(baseURLs, base)
+				}
+			}
+			if norm := NormalizeLocalPiModel(row.PiModel); norm != "" {
+				piModels = append(piModels, norm)
+			}
+		}
+	}
+	for _, spec := range l.specs {
+		if spec.Provider == providerID || (spec.PiModel != "" && slices.Contains(piModels, NormalizeLocalPiModel(spec.PiModel))) {
+			delete(l.thinkingControls, localThinkingControlKey(spec))
+		}
+	}
+	for key := range l.thinkingControls {
+		base, model, ok := strings.Cut(key, "|")
+		if !ok {
+			continue
+		}
+		if slices.Contains(baseURLs, base) || model == modelID {
+			delete(l.thinkingControls, key)
+			continue
+		}
+		if providerID != "" && slices.Contains(piModels, NormalizeLocalPiModel(providerID+"/"+model)) {
+			delete(l.thinkingControls, key)
+		}
+	}
+}
+
+func (l *Library) pruneThinkingControlsLocked(activeSpecs []DirectPiModelSpec) {
+	if len(l.thinkingControls) == 0 {
+		return
+	}
+	if len(activeSpecs) == 0 {
+		clear(l.thinkingControls)
+		return
+	}
+	activeKeys := make(map[string]struct{}, len(activeSpecs))
+	for _, spec := range activeSpecs {
+		activeKeys[localThinkingControlKey(spec)] = struct{}{}
+	}
+	for key := range l.thinkingControls {
+		if _, ok := activeKeys[key]; !ok {
+			delete(l.thinkingControls, key)
+		}
+	}
+}
+
+func (l *Library) applyCachedThinkingControls(specs []DirectPiModelSpec) []DirectPiModelSpec {
+	if l == nil || len(specs) == 0 {
+		return specs
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.thinkingControls) == 0 {
+		return specs
+	}
+	out := slices.Clone(specs)
+	for i := range out {
+		if out[i].ThinkingControl == "" {
+			if cached, ok := l.thinkingControls[localThinkingControlKey(out[i])]; ok {
+				out[i].ThinkingControl = cached
+			}
+		}
+	}
+	return out
+}
+
+func (l *Library) enrichLocalSpecsThinkingControl(ctx context.Context, specs []DirectPiModelSpec, expectedStopGen uint64) []DirectPiModelSpec {
+	if l == nil || len(specs) == 0 {
+		return specs
+	}
+	out := l.applyCachedThinkingControls(specs)
+	for i := range out {
+		spec := out[i]
+		api := strings.TrimSpace(spec.API)
+		if api == "" {
+			api = "openai-completions"
+		}
+		if api != "openai-completions" || len(spec.Efforts) == 0 || spec.ThinkingControl != "" {
+			continue
+		}
+		if _, ok := parseLoopbackHTTPURL(spec.BaseURL, true); !ok {
+			continue
+		}
+		l.mu.Lock()
+		stale := l.closed || l.stoppingCount > 0 || l.stopGen != expectedStopGen
+		l.mu.Unlock()
+		if stale {
+			return out
+		}
+		key := localThinkingControlKey(spec)
+		probeCtx, cancel := context.WithTimeout(ctx, localLlamaPropsTimeout)
+		detected := probeLlamaThinkingControl(probeCtx, nil, spec.BaseURL, readLocalAPIKey(spec.APIKeyFile), true)
+		cancel()
+		if detected != "" {
+			l.mu.Lock()
+			if l.closed || l.stoppingCount > 0 || l.stopGen != expectedStopGen {
+				l.mu.Unlock()
+				return out
+			}
+			if l.thinkingControls == nil {
+				l.thinkingControls = make(map[string]string)
+			}
+			l.thinkingControls[key] = detected
+			l.mu.Unlock()
+			out[i].ThinkingControl = detected
+		}
+	}
+	return out
+}
+
+func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpec DirectPiModelSpec, expectedStopGen uint64) {
 	tool := l.currentTool()
 	if tool == nil || tool.StateDirectory == "" {
 		return
@@ -1010,12 +1175,14 @@ func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpe
 	if targetSpec.PiModel == "" && targetSpec.Provider != "" && targetSpec.Model != "" {
 		targetSpec.PiModel = targetSpec.Provider + "/" + targetSpec.Model
 	}
+	if enriched := l.applyCachedThinkingControls([]DirectPiModelSpec{targetSpec}); len(enriched) == 1 {
+		targetSpec = enriched[0]
+	}
 	l.mu.Lock()
-	if l.closed || l.stoppingCount > 0 {
+	if l.closed || l.stoppingCount > 0 || l.stopGen != expectedStopGen {
 		l.mu.Unlock()
 		return
 	}
-	startStopGen := l.stopGen
 	l.recordDiskEnginesLocked(records)
 	// Merge only targetSpec (never pre-unload disk records) and do not bump
 	// specGen so an authoritative Refresh still prunes unloaded providers.
@@ -1026,7 +1193,7 @@ func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpe
 	}
 	syncProfile := func() {
 		l.mu.Lock()
-		stillCurrent := !l.closed && l.stoppingCount == 0 && l.stopGen == startStopGen && slices.ContainsFunc(l.specs, func(s DirectPiModelSpec) bool {
+		stillCurrent := !l.closed && l.stoppingCount == 0 && l.stopGen == expectedStopGen && slices.ContainsFunc(l.specs, func(s DirectPiModelSpec) bool {
 			return sameDirectPiSpecConfig(s, targetSpec)
 		})
 		l.mu.Unlock()
@@ -1132,7 +1299,7 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 				}
 			}
 		}
-		loadedSpecs := collectLoadedDiskSpecs(scan.records, targetSpec)
+		loadedSpecs := l.applyCachedThinkingControls(collectLoadedDiskSpecs(scan.records, targetSpec))
 		l.mu.Lock()
 		l.recordDiskEnginesLocked(scan.records)
 		l.specs = loadedSpecs
@@ -1169,6 +1336,7 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 	if len(loadedSpecs) == 0 {
 		return nil, "", false
 	}
+	loadedSpecs = l.applyCachedThinkingControls(loadedSpecs)
 	l.mu.Lock()
 	l.recordDiskEnginesLocked(scan.records)
 	l.specs = loadedSpecs
@@ -1207,13 +1375,27 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 		return current
 	}
 	l.mu.Unlock()
-	tool := l.currentTool()
 	var effectiveSpecs []DirectPiModelSpec
 	var refreshGen uint64
+	var toolStateDir string
 	if snapshot.Available {
-		l.reconcileProbes(&snapshot)
-		toolStateDir := l.effectiveStateDir()
-		effectiveSpecs = specsFromSnapshot(toolStateDir, snapshot, parsedSpecs)
+		l.reconcileProbes(ctx, &snapshot)
+		if ctx.Err() != nil {
+			l.refreshMu.Unlock()
+			return snapshot
+		}
+		toolStateDir = l.effectiveStateDir()
+		rawSpecs := specsFromSnapshot(toolStateDir, snapshot, parsedSpecs)
+		l.mu.Lock()
+		if l.stoppingCount > 0 || l.stopGen != startStopGen {
+			current := l.currentSnapshotLocked()
+			l.mu.Unlock()
+			l.refreshMu.Unlock()
+			return current
+		}
+		l.pruneThinkingControlsLocked(rawSpecs)
+		l.mu.Unlock()
+		effectiveSpecs = l.enrichLocalSpecsThinkingControl(ctx, rawSpecs, startStopGen)
 		l.mu.Lock()
 		if l.stoppingCount > 0 || l.stopGen != startStopGen {
 			current := l.currentSnapshotLocked()
@@ -1247,10 +1429,13 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 	} else {
 		l.cancelAllProbes()
 		l.cancelAllPrefixWarmups()
+		l.mu.Lock()
+		clear(l.thinkingControls)
+		l.mu.Unlock()
 	}
 	var runtimeIndexHealth map[string]cachedHealthEndpoint
-	if snapshot.Available && tool != nil && tool.StateDirectory != "" {
-		if idx, ok := readRuntimeIndex(tool.StateDirectory); ok {
+	if snapshot.Available && toolStateDir != "" {
+		if idx, ok := readRuntimeIndex(toolStateDir); ok {
 			runtimeIndexHealth = make(map[string]cachedHealthEndpoint, len(idx.models))
 			for _, rec := range idx.models {
 				if rec.State != "loaded" || strings.TrimSpace(rec.HealthURL) == "" {
@@ -1552,6 +1737,7 @@ func (l *Library) markModelsUnloaded(unloadedIDs map[string]struct{}) {
 	unloadedProviders := make(map[string]struct{}, len(unloadedIDs)*2)
 	unloadedPiModels := make(map[string]struct{}, len(unloadedIDs))
 	for id := range unloadedIDs {
+		l.evictThinkingControlsForModelLocked(id)
 		if pid := localPiProviderID(id); pid != "" {
 			unloadedProviders[pid] = struct{}{}
 		}
@@ -2049,6 +2235,7 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 			cancelledProbe = l.cancelProbe(action.Model)
 			l.mu.Lock()
 			l.cancelPrefixWarmupLocked(action.Model)
+			l.evictThinkingControlsForModelLocked(action.Model)
 			l.unloading[action.Model] = struct{}{}
 			l.mu.Unlock()
 			defer clearUnloading()
@@ -2662,8 +2849,11 @@ func (l *Library) superviseJob(action Action, events <-chan libraryEvent, ended 
 	l.mu.Lock()
 	delete(l.jobs, action.Model)
 	l.jobEnded[action.Model] = l.commits
-	if action.Name == ActionLoad && final != nil && final.Event == "result" {
-		l.touchActivityLocked(action.Model)
+	if action.Name == ActionLoad {
+		l.evictThinkingControlsForModelLocked(action.Model)
+		if final != nil && final.Event == "result" {
+			l.touchActivityLocked(action.Model)
+		}
 	}
 	if final != nil && final.Event == "error" {
 		if cause := final.cause(); cause != nil {
@@ -2711,7 +2901,11 @@ func (l *Library) phaseStarted(event libraryEvent) {
 	if event.Phase == "load" || event.Phase == "warm" {
 		applyProgress(&snapshot, event)
 	}
-	l.reconcileProbes(&snapshot)
+	l.reconcileProbes(l.ctx, &snapshot)
+	if l.ctx.Err() != nil {
+		l.refreshMu.Unlock()
+		return
+	}
 	l.publishMu.Lock()
 	l.mu.Lock()
 	if l.closed {
@@ -2986,14 +3180,9 @@ func (l *Library) pollAdopted(retryFailedRead bool) {
 
 func (l *Library) adoptedJobIDsLocked(snapshot wire.LocalModelsSnapshot) []string {
 	var ids []string
-	for _, model := range snapshot.Models {
-		if model.State != "downloading" && model.State != "loading" {
-			continue
-		}
-		if _, probing := l.probes[model.ID]; probing {
-			continue
-		}
-		if _, supervised := l.jobs[model.ID]; !supervised {
+	for i := range snapshot.Models {
+		model := &snapshot.Models[i]
+		if l.isAdoptedJobLocked(model) {
 			ids = append(ids, model.ID)
 		}
 	}
@@ -3061,6 +3250,9 @@ func applyDiskLibraryJob(snapshot *wire.LocalModelsSnapshot, job diskLibraryJob)
 		if model.State != "downloading" && model.State != "loading" {
 			return false, false
 		}
+		if model.ConcurrencyProbing != nil && *model.ConcurrencyProbing {
+			return false, false
+		}
 		switch job.Kind {
 		case "download":
 			step := "download"
@@ -3126,18 +3318,25 @@ func (l *Library) needsRereadLocked(snapshot wire.LocalModelsSnapshot) bool {
 }
 
 func (l *Library) hasAdoptedJobLocked(snapshot wire.LocalModelsSnapshot) bool {
-	for _, model := range snapshot.Models {
-		if model.State != "downloading" && model.State != "loading" {
-			continue
-		}
-		if _, probing := l.probes[model.ID]; probing {
-			continue
-		}
-		if _, supervised := l.jobs[model.ID]; !supervised {
+	for i := range snapshot.Models {
+		if l.isAdoptedJobLocked(&snapshot.Models[i]) {
 			return true
 		}
 	}
 	return false
+}
+
+func (l *Library) isAdoptedJobLocked(model *wire.LocalModel) bool {
+	if model.State != "downloading" && model.State != "loading" {
+		return false
+	}
+	// The probing overlay can outlive its entry in l.probes until the next refresh.
+	if model.ConcurrencyProbing != nil && *model.ConcurrencyProbing {
+		return false
+	}
+	_, probing := l.probes[model.ID]
+	_, supervised := l.jobs[model.ID]
+	return !probing && !supervised
 }
 
 // LocalModelLoadError says why the model a Run names could not be made

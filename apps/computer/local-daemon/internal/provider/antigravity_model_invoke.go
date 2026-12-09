@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -114,6 +115,24 @@ func antigravityModelInvokeEffort(models []RuntimeModel, modelID, requested stri
 	return ""
 }
 
+// antigravityStructuredRequest chooses between native `agy --json-schema` and
+// prompt-guided JSON text streaming. `agy --json-schema` routes the final
+// object through an internal `finish` tool call that emits no text_delta chunks
+// during generation and spawns a PreToolUse hook subprocess on every turn.
+// Streaming structured calls (OnDelta != nil, such as cascaded live voice)
+// therefore embed the schema once in cached instructions so `agy` streams JSON
+// text_delta incrementally while all tools stay denied.
+func antigravityStructuredRequest(request ModelInvokeRequest) (string, json.RawMessage) {
+	instructions := request.Instructions
+	if request.Mode != ModelInvokeStructured || len(bytes.TrimSpace(request.OutputSchema)) == 0 {
+		return instructions, nil
+	}
+	if request.OnDelta != nil {
+		return structuredModelInvokeInstructions(instructions, request.OutputSchema), nil
+	}
+	return instructions, request.OutputSchema
+}
+
 func invokeAntigravityModel(
 	ctx context.Context,
 	request ModelInvokeRequest,
@@ -134,10 +153,7 @@ func invokeAntigravityModel(
 	}
 	effectiveModel := cmp.Or(requestedModel, installed.DefaultModel)
 	effort := antigravityModelInvokeEffort(installed.Models, effectiveModel, request.ReasoningEffort)
-	var schema json.RawMessage
-	if request.Mode == ModelInvokeStructured {
-		schema = request.OutputSchema
-	}
+	instructions, schema := antigravityStructuredRequest(request)
 	invokeCtx, cancel := context.WithTimeout(ctx, modelInvokeTimeout(request.Timeout))
 	defer cancel()
 	answer, model, err := native.InvokeAntigravityModel(
@@ -146,12 +162,13 @@ func invokeAntigravityModel(
 		native.AntigravityModelInvokeOptions{
 			WorkDir:        work,
 			ScratchDir:     scratch,
-			Instructions:   request.Instructions,
+			Instructions:   instructions,
 			Input:          request.Input,
 			Model:          requestedModel,
 			Effort:         effort,
 			OutputSchema:   schema,
 			MaxOutputChars: request.MaxOutputChars,
+			OnDelta:        request.OnDelta,
 		},
 	)
 	reportedModel := cmp.Or(model, requestedModel, installed.DefaultModel)
@@ -186,8 +203,9 @@ func (m ModelInvoker) antigravitySessionInvoke(
 	installed ModelInvokeRuntime,
 ) (ModelInvokeResult, bool) {
 	sessions := m.AntigravitySessions
-	if sessions == nil || sessions.Root == "" || request.SessionKey == "" || request.RuntimeType != "antigravity" ||
-		request.Mode != ModelInvokeStructured || request.Instructions == "" {
+	if sessions == nil || sessions.Root == "" || request.SessionKey == "" || !wantsPersistentNodeSession(request) ||
+		request.RuntimeType != "antigravity" ||
+		(request.Mode != ModelInvokeStructured && request.Mode != ModelInvokeText) || request.Instructions == "" {
 		return ModelInvokeResult{}, false
 	}
 	scratch := filepath.Join(sessions.Root, "tmp")
@@ -207,6 +225,7 @@ func (m ModelInvoker) antigravitySessionInvoke(
 	}
 	effectiveModel := cmp.Or(requestedModel, installed.DefaultModel)
 	effort := antigravityModelInvokeEffort(installed.Models, effectiveModel, request.ReasoningEffort)
+	instructions, schema := antigravityStructuredRequest(request)
 	invokeCtx, cancel := context.WithTimeout(ctx, modelInvokeTimeout(request.Timeout))
 	defer cancel()
 	answer, err := sessions.Run(invokeCtx, native.AntigravityModelRuntime{
@@ -218,12 +237,14 @@ func (m ModelInvoker) antigravitySessionInvoke(
 		Root:            sessions.Root,
 		AuthFingerprint: localworkspace.AntigravityAuthFingerprint(environment),
 	}, native.AntigravityModelCall{
-		Session:        request.SessionKey,
-		Instructions:   request.Instructions,
-		Input:          request.Input,
-		OutputSchema:   request.OutputSchema,
-		Effort:         effort,
-		MaxOutputChars: request.MaxOutputChars,
+		Session:                   request.SessionKey,
+		ExpectedSessionInstanceID: request.ExpectedSessionInstanceID,
+		Instructions:              instructions,
+		Input:                     request.Input,
+		OutputSchema:              schema,
+		Effort:                    effort,
+		MaxOutputChars:            request.MaxOutputChars,
+		OnDelta:                   request.OnDelta,
 	})
 	model := cmp.Or(answer.Model, requestedModel, installed.DefaultModel)
 	answerOut := max(answer.Output, 0)
@@ -235,6 +256,12 @@ func (m ModelInvoker) antigravitySessionInvoke(
 		ReasoningTokens:       min(max(answer.Reasoning, 0), answerOut),
 	}
 	switch {
+	case errors.Is(err, native.ErrModelSessionMismatch):
+		return ModelInvokeResult{
+			Outcome:         ModelInvokeFailed,
+			Reason:          "Resident model session is no longer active",
+			SessionMismatch: true,
+		}, true
 	case errors.Is(err, native.ErrAntigravityModelSessionBusy):
 		return ModelInvokeResult{}, false
 	case errors.Is(err, native.ErrAntigravityModelOutputLimit):
@@ -269,10 +296,12 @@ func (m ModelInvoker) antigravitySessionInvoke(
 		}, true
 	}
 	return ModelInvokeResult{
-		Outcome: ModelInvokeCompleted,
-		Text:    answer.Text,
-		Model:   model,
-		Usage:   nonZeroModelInvokeUsage(answerUsage),
+		Outcome:           ModelInvokeCompleted,
+		Text:              answer.Text,
+		Model:             model,
+		Usage:             nonZeroModelInvokeUsage(answerUsage),
+		StatefulSession:   answer.SessionRetained,
+		SessionInstanceID: answer.SessionInstanceID,
 	}, true
 }
 

@@ -65,6 +65,10 @@ func runFixture(name string, args []string) int {
 		return claudeCatalogFixture(args)
 	case "codex-model-session":
 		return codexModelSessionFixture()
+	case "claude-model-session":
+		return claudeModelSessionFixture(args)
+	case "pi-model-session":
+		return piModelSessionFixture(args)
 	}
 	fmt.Fprintf(os.Stderr, "unknown fixture %q\n", name)
 	return 2

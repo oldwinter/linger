@@ -8,30 +8,30 @@ import (
 func TestSharedTaskScopeUsesFrozenCoordinatorRoom(t *testing.T) {
 	roomMeta := `["meta","agent-a","room","room-origin"]`
 	specialistCoordinatorMeta := `["meta","agent-b","room","room-origin"]`
-	coordinators := map[taskCoordinatorKey]taskCoordinatorInfo{
+	coordinators := map[taskContextKey]taskContextMetadata{
 		{tenantID: "tenant-a", taskID: "task-shared", participantAgentID: "agent-a"}: {
-			contextKey: roomMeta, coordinatorAgentID: "agent-a", sameSponsor: true,
+			coordinatorContextKey: roomMeta, coordinatorAgentID: "agent-a", sameSponsor: true,
 		},
 		{tenantID: "tenant-a", taskID: "task-cross-room", participantAgentID: "agent-a"}: {
-			contextKey: `["meta","agent-a"]`, coordinatorAgentID: "agent-a", sameSponsor: true,
+			coordinatorContextKey: `["meta","agent-a"]`, coordinatorAgentID: "agent-a", sameSponsor: true,
 		},
 		{tenantID: "tenant-a", taskID: "task-specialist-same-sponsor", participantAgentID: "agent-a"}: {
-			contextKey: specialistCoordinatorMeta, coordinatorAgentID: "agent-b", sameSponsor: true,
+			coordinatorContextKey: specialistCoordinatorMeta, coordinatorAgentID: "agent-b", sameSponsor: true,
 		},
 		{tenantID: "tenant-a", taskID: "task-specialist-other-sponsor", participantAgentID: "agent-a"}: {
-			contextKey: specialistCoordinatorMeta, coordinatorAgentID: "agent-b", sameSponsor: false,
+			coordinatorContextKey: specialistCoordinatorMeta, coordinatorAgentID: "agent-b", sameSponsor: false,
 		},
 		{tenantID: "tenant-a", taskID: "task-specialist-coord-mismatch", participantAgentID: "agent-a"}: {
-			contextKey: specialistCoordinatorMeta, coordinatorAgentID: "agent-c", sameSponsor: true,
+			coordinatorContextKey: specialistCoordinatorMeta, coordinatorAgentID: "agent-c", sameSponsor: true,
 		},
 		{tenantID: "tenant-a", taskID: "task-other-participant", participantAgentID: "agent-c"}: {
-			contextKey: specialistCoordinatorMeta, coordinatorAgentID: "agent-b", sameSponsor: true,
+			coordinatorContextKey: specialistCoordinatorMeta, coordinatorAgentID: "agent-b", sameSponsor: true,
 		},
 		{tenantID: "tenant-a", taskID: "task-alter-ego", participantAgentID: "agent-a"}: {
-			contextKey: `["alter_ego","agent-a","task-parent"]`, coordinatorAgentID: "agent-a", sameSponsor: true,
+			coordinatorContextKey: `["alter_ego","agent-a","task-parent"]`, coordinatorAgentID: "agent-a", sameSponsor: true,
 		},
 		{tenantID: "tenant-b", taskID: "task-tenant", participantAgentID: "agent-a"}: {
-			contextKey: roomMeta, coordinatorAgentID: "agent-a", sameSponsor: true,
+			coordinatorContextKey: roomMeta, coordinatorAgentID: "agent-a", sameSponsor: true,
 		},
 	}
 	for _, test := range []struct {
@@ -56,7 +56,7 @@ func TestSharedTaskScopeUsesFrozenCoordinatorRoom(t *testing.T) {
 		{"alter_ego coordinator", "tenant-a", ContextRef{Kind: "alter_ego", AgentID: "agent-a", TaskID: "task-alter-ego"}, nil},
 		{"other tenant", "tenant-a", ContextRef{Kind: "alter_ego", AgentID: "agent-a", TaskID: "task-tenant"}, nil},
 	} {
-		if got := sharedTaskScope(test.tenant, test.ref, coordinators); !reflect.DeepEqual(got, test.want) {
+		if got := sharedTaskScope(test.tenant, test.ref, coordinators[taskContextKey{tenantID: test.tenant, taskID: test.ref.TaskID, participantAgentID: test.ref.AgentID}]); !reflect.DeepEqual(got, test.want) {
 			t.Errorf("%s: scope=%+v want %+v", test.name, got, test.want)
 		}
 	}

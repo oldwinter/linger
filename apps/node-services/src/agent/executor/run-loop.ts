@@ -21,7 +21,8 @@ import {
   runtimeSessionAwaitsFirstRun,
   runtimeSessionStartsFresh,
 } from "./provider.js";
-import type { ExecutionContextRef } from "./context-ref.js";
+import type { ExecutionContextRef, TaskSkill } from "./context-ref.js";
+import { renderTaskSkillReminder } from "../prompt/environment-knowledge.js";
 import type { RunStopHookEvaluation } from "../agent-features/compose.js";
 import type { RunStopHookInput } from "../agent-features/contracts.js";
 import { awaitsReply, ReplyDelivery } from "./reply-delivery.js";
@@ -317,6 +318,7 @@ interface LocalRunExecution {
 export class RunLoop {
   readonly #logger: AgentLogger;
   readonly #executionContextRef: ExecutionContextRef | undefined;
+  readonly #taskSkillReminder: string | undefined;
   readonly #onActiveRunContextChanged:
     | ((context: ToolRunContext | null) => void)
     | undefined;
@@ -399,6 +401,7 @@ export class RunLoop {
   constructor(options: {
     readonly logger: AgentLogger;
     readonly executionContextRef?: ExecutionContextRef;
+    readonly taskSkills?: readonly TaskSkill[];
     readonly provider: AgentProvider;
     /** The activated Runtime, which a public Run failure names. */
     readonly runtimeName?: string;
@@ -461,6 +464,12 @@ export class RunLoop {
   }) {
     this.#logger = options.logger;
     this.#executionContextRef = options.executionContextRef;
+    if (
+      options.executionContextRef?.kind === "alter_ego" &&
+      options.taskSkills?.length
+    ) {
+      this.#taskSkillReminder = renderTaskSkillReminder(options.taskSkills);
+    }
     this.#onActiveRunContextChanged = options.onActiveRunContextChanged;
     this.#onActivityChanged = options.onActivityChanged;
     this.#activationFinishedAtMs = options.activationFinishedAtMs;
@@ -1503,6 +1512,7 @@ export class RunLoop {
             : resumesAttempt
               ? renderInterruptedRunReminder()
               : "",
+          execution.continuesContext === false ? this.#taskSkillReminder : "",
           formatMessagesForRuntime(preparedMessages, this.#executionContextRef),
         ]
           .filter(Boolean)

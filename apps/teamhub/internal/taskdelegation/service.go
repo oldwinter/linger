@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -20,13 +21,16 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/tenantmembership"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 )
 
 const (
-	createTaskTool = "create_task"
+	createTaskTool    = "create_task"
+	maxSelectedSkills = 10
 	// MaxRunningTasks bounds concurrent AlterEgos competing for one Computer.
 	MaxRunningTasks = 10
 )
@@ -47,12 +51,25 @@ var (
 	actorIDPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 )
 
-// CreateInput holds parameters for delegating a Task to self or a Sponsor-owned specialist Agent.
+// CreateInput holds parameters for delegating a Task (with optional Skill
+// selection) to self or a Sponsor-owned specialist Agent.
 type CreateInput struct {
 	InvocationID string
 	Name         string
 	Requirement  string
 	AgentID      string
+	Skills       []string
+}
+
+// UnavailableSkillsError describes requested names outside the Agent's effective Skill set.
+type UnavailableSkillsError struct {
+	Unknown   []string
+	Available []string
+}
+
+// Error describes the invalid selection.
+func (e *UnavailableSkillsError) Error() string {
+	return "requested Skills are outside the Agent's effective Skill set"
 }
 
 // CreateResult reports the created delegated Task and its executing Agent.
@@ -97,6 +114,10 @@ func (s *Service) Create(
 	if input.AgentID != "" && input.AgentID != "self" && !actorIDPattern.MatchString(input.AgentID) {
 		return CreateResult{}, ErrInvalid
 	}
+	var err error
+	if input.Skills, err = normalizeSkillNames(input.Skills); err != nil {
+		return CreateResult{}, err
+	}
 	if s == nil || s.pool == nil || s.contexts == nil {
 		return CreateResult{}, ErrUnavailable
 	}
@@ -108,7 +129,7 @@ func (s *Service) Create(
 		return CreateResult{}, ErrForbidden
 	}
 	assigneeActorID := resolveTargetAgentID(preflight.AgentActorID, input.AgentID)
-	requestHash, err := hashCreateRequest(input.Name, input.Requirement, preflight.AgentActorID, assigneeActorID)
+	requestHash, err := hashCreateRequest(input.Name, input.Requirement, preflight.AgentActorID, assigneeActorID, input.Skills...)
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -118,6 +139,12 @@ func (s *Service) Create(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
+	if len(input.Skills) > 0 {
+		// Skill policy writers take this lock before Agent and Room locks.
+		if err := queries.AcquireUnifiedSkillPolicySharedLock(ctx); err != nil {
+			return CreateResult{}, err
+		}
+	}
 	// Take per-Agent advisory locks in sorted deterministic actor_id order
 	// before any row lock or room-mutation fence to prevent AB-BA deadlocks:
 	// Work Room creation takes tenantmembership.LockAgents, and both Room and
@@ -158,8 +185,8 @@ func (s *Service) Create(
 		}
 		return CreateResult{TaskID: stored.TaskID, AssigneeAgentID: storedAssignee, Replay: true}, nil
 	}
-	taskID, err := StartForAgentInTx(ctx, tx, authorization, assigneeActorID, input.Name, input.Requirement,
-		"task_delegation:"+operationKey(authorization, input.InvocationID))
+	taskID, err := startForAgentWithSkillsInTx(ctx, tx, authorization, assigneeActorID, input.Name, input.Requirement,
+		"task_delegation:"+operationKey(authorization, input.InvocationID), input.Skills)
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -193,6 +220,16 @@ func StartForAgentInTx(
 	tx pgx.Tx,
 	authorization agentauth.Authorization,
 	assigneeActorID, name, requirement, sourceKey string,
+) (string, error) {
+	return startForAgentWithSkillsInTx(ctx, tx, authorization, assigneeActorID, name, requirement, sourceKey, nil)
+}
+
+func startForAgentWithSkillsInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	authorization agentauth.Authorization,
+	assigneeActorID, name, requirement, sourceKey string,
+	skills []string,
 ) (string, error) {
 	name, requirement = strings.TrimSpace(name), strings.TrimSpace(requirement)
 	if name == "" || requirement == "" || utf8.RuneCountInString(name) > 120 || utf8.RuneCountInString(requirement) > 20000 {
@@ -250,6 +287,7 @@ func StartForAgentInTx(
 	}
 	assignee := coordinator
 	assigneeManagementID := authorization.AgentID
+	assigneeAgentType := authorization.AgentType
 	inheritedTaint, err := resolveExternalTaintInTx(ctx, queries, authorization, coordinator.DisplayName)
 	if err != nil {
 		return "", err
@@ -264,6 +302,22 @@ func StartForAgentInTx(
 		}
 		assignee = resolved.actor
 		assigneeManagementID = resolved.agentManagementID
+		assigneeAgentType = "general"
+	}
+	var selectedSkills []taskexecution.TaskSkillSpec
+	var thinkingEffort string
+	if len(skills) > 0 {
+		effective, _, skillErr := skill.ResolveEffectiveInTx(ctx, tx, skill.Identity{
+			AgentID: assigneeManagementID, AgentActorID: assignee.ID,
+			TenantID: authorization.TenantID, AgentType: assigneeAgentType,
+		})
+		if skillErr != nil {
+			return "", skillErr
+		}
+		selectedSkills, thinkingEffort, skillErr = selectTaskSkills(skills, effective)
+		if skillErr != nil {
+			return "", skillErr
+		}
 	}
 	running, err := queries.CountRunningDelegatedTasksForAgent(ctx, store.CountRunningDelegatedTasksForAgentParams{
 		TenantID: authorization.TenantID, AgentActorID: assignee.ID,
@@ -288,6 +342,8 @@ func StartForAgentInTx(
 		Sponsor:                 sponsor,
 		Name:                    name,
 		Requirement:             requirement,
+		SelectedSkills:          selectedSkills,
+		ThinkingEffort:          thinkingEffort,
 		SourceKey:               sourceKey,
 		Quiet:                   quiet,
 	})
@@ -444,10 +500,18 @@ func startedByProactiveWake(ctx context.Context, queries *store.Queries, authori
 	return err == nil && source != reminder.SourceScheduled, err
 }
 
-func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string) ([]byte, error) {
+func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string, skills ...string) ([]byte, error) {
+	// Requests without cross-Agent assignment or Skills keep the same receipt hash across upgrades.
 	parts := []string{name, requirement}
-	if assigneeActorID != "" && assigneeActorID != callerActorID {
+	crossAgent := assigneeActorID != "" && assigneeActorID != callerActorID
+	if crossAgent {
 		parts = append(parts, assigneeActorID)
+	}
+	if len(skills) > 0 {
+		if crossAgent {
+			parts = append(parts, "\x00skills")
+		}
+		parts = append(parts, skills...)
 	}
 	encoded, err := json.Marshal(parts)
 	if err != nil {
@@ -455,6 +519,57 @@ func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string)
 	}
 	digest := sha256.Sum256(encoded)
 	return digest[:], nil
+}
+
+func normalizeSkillNames(names []string) ([]string, error) {
+	if len(names) > maxSelectedSkills {
+		return nil, ErrInvalid
+	}
+	var normalized []string
+	for _, name := range names {
+		if utf8.RuneCountInString(name) > 64 {
+			return nil, ErrInvalid
+		}
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, ErrInvalid
+		}
+		if !slices.Contains(normalized, name) {
+			normalized = append(normalized, name)
+		}
+	}
+	return normalized, nil
+}
+
+func selectTaskSkills(names []string, effective []skill.Item) ([]taskexecution.TaskSkillSpec, string, error) {
+	byName := make(map[string]skill.Item, len(effective))
+	available := make([]string, 0, len(effective))
+	for _, item := range effective {
+		byName[item.Name] = item
+		available = append(available, item.Name)
+	}
+	selected := make([]taskexecution.TaskSkillSpec, 0, len(names))
+	var unknown []string
+	highest := ""
+	for _, name := range names {
+		item, exists := byName[name]
+		if !exists {
+			unknown = append(unknown, name)
+			continue
+		}
+		selected = append(selected, taskexecution.TaskSkillSpec{
+			SkillID: item.SkillID, Name: item.Name, Description: item.Description,
+			ManifestVersion: item.ManifestVersion, ThinkingEffort: item.ThinkingEffort,
+		})
+		if skill.ThinkingEffortRank(item.ThinkingEffort) > skill.ThinkingEffortRank(highest) {
+			highest = item.ThinkingEffort
+		}
+	}
+	if len(unknown) > 0 {
+		slices.Sort(available)
+		return nil, "", &UnavailableSkillsError{Unknown: unknown, Available: available}
+	}
+	return selected, highest, nil
 }
 
 func operationKey(authorization agentauth.Authorization, invocationID string) string {

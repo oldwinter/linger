@@ -98,6 +98,7 @@ import { TailscaleMeshModule } from "./mesh/module.js";
 import { MobileCompanionModule } from "./mobile-companion.js";
 import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { parseServerUrl } from "./navigation.js";
+import { retainNotification } from "./notification-lifecycle.js";
 import { openWithXdg } from "./open-url.js";
 import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
@@ -486,7 +487,13 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     announce: (state) => {
       if (!Notification.isSupported()) return;
       const notice = new Notification(updateNotice(state, language.t));
-      notice.on("click", () => void updater.install({ userInitiated: true }));
+      // Retain the wrapper and defer the update action past the native
+      // click/activate_action stack; see notification-lifecycle.ts.
+      retainNotification(notice, () => {
+        void updater.install({ userInitiated: true }).catch((error) => {
+          log.warn("desktop.update_install_failed", { error: String(error) });
+        });
+      });
       notice.show();
     },
     restart: async () => {

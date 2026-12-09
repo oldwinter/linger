@@ -36,8 +36,8 @@ export interface UpdateFetchResponseInfo {
 }
 
 export interface UpdateFetchOptions {
-  readonly signal?: AbortSignal;
-  readonly headers?: Readonly<Record<string, string>>;
+  readonly signal?: AbortSignal | null;
+  readonly headers?: HeadersInit;
   readonly idleTimeoutMs?: number;
   readonly redirect?: "follow" | "manual";
   readonly resolveProxy?: (url: string) => Promise<string>;
@@ -1077,10 +1077,11 @@ async function getWithProxyFallback(
   options: UpdateFetchOptions,
   allowLocalUpdateUrl: boolean,
 ): Promise<http.IncomingMessage> {
+  const signal = options.signal ?? undefined;
   const routes = await resolveProxyRoutes(url, options);
   let lastError: unknown;
   for (let i = 0; i < routes.length; i += 1) {
-    options.signal?.throwIfAborted();
+    if (signal?.aborted) throw abortReason(signal);
     const route = routes[i]!;
     try {
       return await getOverRoute(
@@ -1089,10 +1090,10 @@ async function getWithProxyFallback(
         headers,
         idleTimeoutMs,
         allowLocalUpdateUrl,
-        options.signal,
+        signal,
       );
     } catch (error) {
-      if (options.signal?.aborted) throw abortReasonError(options.signal);
+      if (signal?.aborted) throw abortReason(signal);
       const canFallback =
         error instanceof ProxyRouteError && i + 1 < routes.length;
       if (!canFallback) {
@@ -1102,6 +1103,18 @@ async function getWithProxyFallback(
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
+export function abortReason(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason;
+  const error = new Error(
+    typeof reason === "string" && reason
+      ? reason
+      : "The operation was aborted.",
+  );
+  error.name = "AbortError";
+  return error;
 }
 
 /**
@@ -1122,16 +1135,19 @@ export async function updateFetch(
   url: URL,
   options: UpdateFetchOptions = {},
 ): Promise<Response> {
-  const signal = options.signal;
+  const signal = options.signal ?? undefined;
+  if (signal?.aborted) throw abortReason(signal);
   const idleTimeoutMs = normalizeIdleTimeoutMs(options.idleTimeoutMs);
-  const requestHeaders = sanitizeRequestHeaders(options.headers);
+  const requestHeaders = sanitizeRequestHeaders(
+    headerRecordFromInit(options.headers),
+  );
   let target = url;
   let requireHttps = url.protocol === "https:";
   const initialRestricted = isRestrictedNetworkHost(url.hostname);
   const allowLocalUpdateUrl = options.allowLocal ?? initialRestricted;
   assertAllowedUpdateUrl(target, requireHttps, !allowLocalUpdateUrl);
   for (let redirects = 0; ; redirects += 1) {
-    signal?.throwIfAborted();
+    if (signal?.aborted) throw abortReason(signal);
     const response = await getWithProxyFallback(
       target,
       requestHeaders,

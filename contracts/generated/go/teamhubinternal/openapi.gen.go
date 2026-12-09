@@ -2678,6 +2678,42 @@ func (e TaskProgressTaskStatus) Valid() bool {
 	}
 }
 
+// Defines values for TaskSkillThinkingEffort.
+const (
+	TaskSkillThinkingEffortHigh    TaskSkillThinkingEffort = "high"
+	TaskSkillThinkingEffortLow     TaskSkillThinkingEffort = "low"
+	TaskSkillThinkingEffortMax     TaskSkillThinkingEffort = "max"
+	TaskSkillThinkingEffortMedium  TaskSkillThinkingEffort = "medium"
+	TaskSkillThinkingEffortMinimal TaskSkillThinkingEffort = "minimal"
+	TaskSkillThinkingEffortNone    TaskSkillThinkingEffort = "none"
+	TaskSkillThinkingEffortUltra   TaskSkillThinkingEffort = "ultra"
+	TaskSkillThinkingEffortXhigh   TaskSkillThinkingEffort = "xhigh"
+)
+
+// Valid indicates whether the value is a known member of the TaskSkillThinkingEffort enum.
+func (e TaskSkillThinkingEffort) Valid() bool {
+	switch e {
+	case TaskSkillThinkingEffortHigh:
+		return true
+	case TaskSkillThinkingEffortLow:
+		return true
+	case TaskSkillThinkingEffortMax:
+		return true
+	case TaskSkillThinkingEffortMedium:
+		return true
+	case TaskSkillThinkingEffortMinimal:
+		return true
+	case TaskSkillThinkingEffortNone:
+		return true
+	case TaskSkillThinkingEffortUltra:
+		return true
+	case TaskSkillThinkingEffortXhigh:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for TaskWorkerTransitionRequestTransition.
 const (
 	Advance                TaskWorkerTransitionRequestTransition = "advance"
@@ -2900,6 +2936,24 @@ func (e VoiceLiveContextClient) Valid() bool {
 	case VoiceLiveContextClientMobile:
 		return true
 	case VoiceLiveContextClientWeb:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for VoiceLiveContextLiveEngine.
+const (
+	Cascaded VoiceLiveContextLiveEngine = "cascaded"
+	Xai      VoiceLiveContextLiveEngine = "xai"
+)
+
+// Valid indicates whether the value is a known member of the VoiceLiveContextLiveEngine enum.
+func (e VoiceLiveContextLiveEngine) Valid() bool {
+	switch e {
+	case Cascaded:
+		return true
+	case Xai:
 		return true
 	default:
 		return false
@@ -3274,6 +3328,12 @@ type AgentExecutionContext struct {
 	SideChatOfRoomId *Id                                  `json:"side_chat_of_room_id,omitempty"`
 	StateRevision    AgentRuntimePositiveInt64            `json:"state_revision"`
 	TargetResidency  AgentExecutionContextTargetResidency `json:"target_residency"`
+
+	// TaskSkills Skill pointers frozen for an AlterEgo's Task generation.
+	TaskSkills *[]AgentRuntimeTaskSkill `json:"task_skills,omitempty"`
+
+	// TaskThinkingEffort Highest thinking effort declared by the AlterEgo's selected Skills.
+	TaskThinkingEffort *TaskSkillThinkingEffort `json:"task_thinking_effort,omitempty"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId       Id                                   `json:"tenant_id"`
@@ -3836,6 +3896,13 @@ type AgentRuntimeSharedTaskScopeVersion int
 // AgentRuntimeSuccessResult defines model for AgentRuntimeSuccessResult.
 type AgentRuntimeSuccessResult struct {
 	Success bool `json:"success"`
+}
+
+// AgentRuntimeTaskSkill defines model for AgentRuntimeTaskSkill.
+type AgentRuntimeTaskSkill struct {
+	Description    string                   `json:"description"`
+	Name           string                   `json:"name"`
+	ThinkingEffort *TaskSkillThinkingEffort `json:"thinking_effort,omitempty"`
 }
 
 // AgentRuntimeWaitingContexts defines model for AgentRuntimeWaitingContexts.
@@ -6003,6 +6070,9 @@ type TaskRunSpecV1 struct {
 	SchemaVersion      int `json:"schema_version"`
 }
 
+// TaskSkillThinkingEffort defines model for TaskSkillThinkingEffort.
+type TaskSkillThinkingEffort string
+
 // TaskWorkerClaimRequest defines model for TaskWorkerClaimRequest.
 type TaskWorkerClaimRequest struct {
 	LeaseSeconds int    `json:"lease_seconds"`
@@ -6214,18 +6284,27 @@ type VoiceLiveAlert struct {
 
 // VoiceLiveContext defines model for VoiceLiveContext.
 type VoiceLiveContext struct {
-	AgentName string `json:"agent_name"`
+	AgentActorId *VoiceId `json:"agent_actor_id,omitempty"`
+	AgentName    string   `json:"agent_name"`
 
 	// Client The client the Human speaks through. The Runtime offers page tools (read_page, page_action) only to web; absent means web.
 	Client       *VoiceLiveContextClient   `json:"client,omitempty"`
 	History      []VoiceLiveContextMessage `json:"history"`
 	Instructions string                    `json:"instructions"`
-	RoomId       VoiceId                   `json:"room_id"`
-	Tools        []VoiceLiveTool           `json:"tools"`
+
+	// LiveEngine Live voice backend engine selected for this session; absent means xai.
+	LiveEngine   *VoiceLiveContextLiveEngine `json:"live_engine,omitempty"`
+	OwnerActorId *VoiceId                    `json:"owner_actor_id,omitempty"`
+	RoomId       VoiceId                     `json:"room_id"`
+	TenantId     *VoiceId                    `json:"tenant_id,omitempty"`
+	Tools        []VoiceLiveTool             `json:"tools"`
 }
 
 // VoiceLiveContextClient The client the Human speaks through. The Runtime offers page tools (read_page, page_action) only to web; absent means web.
 type VoiceLiveContextClient string
+
+// VoiceLiveContextLiveEngine Live voice backend engine selected for this session; absent means xai.
+type VoiceLiveContextLiveEngine string
 
 // VoiceLiveContextMessage defines model for VoiceLiveContextMessage.
 type VoiceLiveContextMessage struct {

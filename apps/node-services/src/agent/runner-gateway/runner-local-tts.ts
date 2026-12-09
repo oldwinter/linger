@@ -32,6 +32,7 @@ import { logAgentEvent } from "../observability/agent-log.js";
 import {
   FIRST_LOCAL_TTS_STREAM_COMPUTER_VERSION,
   FIRST_LOCAL_VOICE_TTS_COMPUTER_VERSION,
+  FIRST_MODEL_INVOKE_DELTA_COMPUTER_VERSION,
   isComputerVersionAtLeast,
   LocalComputerCapabilityError,
   LocalComputerNotFoundError,
@@ -91,6 +92,7 @@ export interface LocalTtsSynthesizeCommand {
   readonly useGpu?: boolean;
   readonly keepLoadedSeconds?: number;
   readonly instructions?: string;
+  readonly contextId?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -119,6 +121,7 @@ export interface LocalTtsStreamCommand {
   readonly useGpu?: boolean;
   readonly keepLoadedSeconds?: number;
   readonly instructions?: string;
+  readonly contextId?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -194,6 +197,10 @@ interface StreamWaiter {
   nextSeq: number;
   started: boolean;
   closed: boolean;
+  /** Whether execute:local_tts_stream has finished sending to the current Runner. */
+  sent: boolean;
+  /** Cancel was requested while execute:local_tts_stream was still in-flight on the transport. */
+  cancelPending: boolean;
   cancelSent: boolean;
   controller?: ReadableStreamDefaultController<Uint8Array>;
   readonly resolveStart: (started: LocalTtsStreamStart) => void;
@@ -207,7 +214,8 @@ interface StreamWaiter {
 const MAX_ACTION_ACK_WAIT_MS = 30_000;
 const LOCAL_TTS_SYNTHESIZE_TIMEOUT_MS = 60_000;
 const LOCAL_TTS_STREAM_IDLE_TIMEOUT_MS = 30_000;
-const LOCAL_TTS_STREAM_MAX_DURATION_MS = 5 * 60_000;
+export const LOCAL_TTS_STREAM_MAX_DURATION_MS = 5 * 60_000;
+export const LOCAL_TTS_STREAM_MAX_QUEUED_CHUNKS = 256;
 
 const SYNTHETIC_VOICE_PLACEHOLDERS: ReadonlySet<string> = new Set([
   "default",
@@ -525,6 +533,13 @@ export class RunnerLocalTts {
       ...(command.instructions === undefined
         ? {}
         : { instructions: command.instructions }),
+      ...(command.contextId !== undefined &&
+      isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_MODEL_INVOKE_DELTA_COMPUTER_VERSION,
+      )
+        ? { context_id: command.contextId }
+        : {}),
     });
     const signal = command.signal;
     let onAbort: (() => void) | undefined;
@@ -748,6 +763,13 @@ export class RunnerLocalTts {
       ...(command.instructions === undefined
         ? {}
         : { instructions: command.instructions }),
+      ...(command.contextId !== undefined &&
+      isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_MODEL_INVOKE_DELTA_COMPUTER_VERSION,
+      )
+        ? { context_id: command.contextId }
+        : {}),
     });
 
     const signal = command.signal;
@@ -785,6 +807,10 @@ export class RunnerLocalTts {
       };
       const sendCancel = (): void => {
         if (waiter.cancelSent || !connection.connected) return;
+        if (!waiter.sent) {
+          waiter.cancelPending = true;
+          return;
+        }
         waiter.cancelSent = true;
         const cancelEnvelope = parseAgentToDaemonEnvelope({
           type: "cancel",
@@ -828,12 +854,12 @@ export class RunnerLocalTts {
         waiter.closed = true;
         cleanup();
         sendCancel();
-        const err = new LocalTtsSynthesizeTimeoutError();
+        const timeoutErr = new LocalTtsSynthesizeTimeoutError();
         if (!waiter.started) {
-          reject(err);
+          reject(timeoutErr);
         } else {
           try {
-            waiter.controller?.error(err);
+            waiter.controller?.error(timeoutErr);
           } catch {
             // Consumer already closed or canceled the stream.
           }
@@ -847,6 +873,8 @@ export class RunnerLocalTts {
         nextSeq: 0,
         started: false,
         closed: false,
+        sent: false,
+        cancelPending: false,
         cancelSent: false,
         resolveStart: resolve,
         rejectStart: reject,
@@ -861,17 +889,31 @@ export class RunnerLocalTts {
       signal?.addEventListener("abort", onAbort, { once: true });
       this.#streamWaiters.set(commandId, waiter);
     });
+    startPromise.catch(() => undefined);
 
     try {
-      const [, started] = await Promise.all([
-        this.owners.connections().sendToCurrentRunner(envelope),
-        startPromise,
-      ]);
-      return started;
+      await this.owners.connections().sendToCurrentRunner(envelope);
+      waiter.sent = true;
+      if (waiter.cancelPending) {
+        waiter.cancelPending = false;
+        waiter.sendCancel();
+      }
+      return await startPromise;
     } catch (error) {
-      if (!waiter.started) {
+      waiter.cancelPending = false;
+      if (!waiter.closed) {
         waiter.closed = true;
         waiter.cleanup();
+        if (waiter.started) {
+          if (waiter.sent) {
+            waiter.sendCancel();
+          }
+          try {
+            waiter.controller?.error(error);
+          } catch {
+            // Consumer already closed or canceled the stream.
+          }
+        }
       }
       throw error;
     }
@@ -1000,9 +1042,16 @@ export class RunnerLocalTts {
             cancelStream();
           },
         },
-        new ByteLengthQueuingStrategy({
-          highWaterMark: MAX_STREAM_BUFFERED_BYTES,
-        }),
+        {
+          highWaterMark: LOCAL_TTS_STREAM_MAX_QUEUED_CHUNKS,
+          size(chunk) {
+            return Math.max(
+              1,
+              (chunk.byteLength / MAX_STREAM_BUFFERED_BYTES) *
+                LOCAL_TTS_STREAM_MAX_QUEUED_CHUNKS,
+            );
+          },
+        },
       );
       waiter.resolveStart({
         sampleRate: envelope.sample_rate,
@@ -1023,20 +1072,21 @@ export class RunnerLocalTts {
       return;
     }
     if (pcm.byteLength > 0) {
+      const controller = waiter.controller;
       if (
-        waiter.controller &&
-        typeof waiter.controller.desiredSize === "number" &&
-        waiter.controller.desiredSize <= 0
+        controller &&
+        controller.desiredSize !== null &&
+        controller.desiredSize <= 0
       ) {
         waiter.closed = true;
         waiter.cleanup();
         waiter.sendCancel();
         try {
-          waiter.controller.error(
+          controller.error(
             new LocalTtsSynthesizeFailedError(
               "LOCAL_TTS_STREAM_BACKPRESSURE",
               "Local TTS stream consumer buffer limit exceeded",
-              false,
+              true,
             ),
           );
         } catch {
@@ -1045,7 +1095,7 @@ export class RunnerLocalTts {
         return;
       }
       try {
-        waiter.controller?.enqueue(pcm);
+        controller?.enqueue(pcm);
       } catch {
         waiter.closed = true;
         waiter.cleanup();
