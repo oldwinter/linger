@@ -235,11 +235,14 @@ func terminateContextRuntimeForDeletion(
 	if err != nil {
 		return err
 	}
-	if _, err := TerminateLocalRuns(ctx, queries, runIDs, json.RawMessage(`{"type":"canceled","reason":"context_deleted"}`)); err != nil {
+	terminated, err := TerminateLocalRuns(ctx, queries, runIDs, json.RawMessage(`{"type":"canceled","reason":"context_deleted"}`))
+	if err != nil {
 		return err
 	}
-	_, err = queries.SettleAgentContextInputsForContextDeletion(ctx, contextKey)
-	return err
+	if _, err := queries.SettleAgentContextInputsForContextDeletion(ctx, contextKey); err != nil {
+		return err
+	}
+	return scheduleAgentLocalWorkSettledAfterTx(ctx, queries, contextKey, terminated)
 }
 
 // LockRoomMembershipContexts locks the meta Contexts of agentActorIDs in roomIDs
@@ -336,10 +339,14 @@ func SuspendAlterEgoContextsForTaskTerminal(
 		if err != nil {
 			return err
 		}
-		if _, err := TerminateLocalRuns(ctx, queries, runIDs, json.RawMessage(`{"type":"canceled","reason":"task_terminal"}`)); err != nil {
+		terminated, err := TerminateLocalRuns(ctx, queries, runIDs, json.RawMessage(`{"type":"canceled","reason":"task_terminal"}`))
+		if err != nil {
 			return err
 		}
 		if _, err := queries.SettleAgentContextInputsForTaskTerminal(ctx, contextKey); err != nil {
+			return err
+		}
+		if err := scheduleAgentLocalWorkSettledAfterTx(ctx, queries, contextKey, terminated); err != nil {
 			return err
 		}
 	}

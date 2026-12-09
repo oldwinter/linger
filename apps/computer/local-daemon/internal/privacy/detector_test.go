@@ -117,12 +117,84 @@ func TestDetectorSkipsExistingPlaceholders(t *testing.T) {
 func TestLocalClassifierRejectsNonLoopback(t *testing.T) {
 	t.Parallel()
 
-	_, err := NewLocalClassifierClient(LocalClassifierConfig{
+	if _, err := NewLocalClassifierClient(LocalClassifierConfig{
 		BaseURL: "https://api.openai.com/v1",
 		Model:   "gpt-4o-mini",
-	})
-	if err == nil {
+	}); err == nil {
 		t.Fatalf("expected error for non-loopback classifier URL")
+	}
+	if _, err := NewLocalClassifierClient(LocalClassifierConfig{
+		BaseURL: "http://127.0.0.1:8000",
+		Model:   "qwen3-4b",
+		APIKey:  "bad\r\nheader",
+	}); err == nil {
+		t.Fatalf("expected error for API key with CRLF control characters")
+	}
+}
+
+func TestLocalClassifierClientSendsBearerAPIKey(t *testing.T) {
+	t.Parallel()
+
+	const expectedKey = "omlx-privacy-airlock-key-711"
+	const servedModel = "mlx-community/Qwen3-4B-4bit"
+	var sawAuth, sawModel string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuth = r.Header.Get("Authorization")
+		if sawAuth != "Bearer "+expectedKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"missing api key"}}`))
+			return
+		}
+		var payload struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		sawModel = payload.Model
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{
+					"message": map[string]any{
+						"content": `{"entities":[{"text":"Project Helios","category":"CUSTOM_TERM","risk":"medium","confidence":0.95}]}`,
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	// Without APIKey -> 401 failure.
+	unauth, err := NewLocalClassifierClient(LocalClassifierConfig{
+		BaseURL: srv.URL,
+		Model:   servedModel,
+		Timeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalClassifierClient unauth: %v", err)
+	}
+	if _, err := unauth.Classify(context.Background(), "Discuss Project Helios"); err == nil {
+		t.Fatal("expected 401 error without APIKey")
+	}
+
+	// With APIKey -> sends Bearer header and succeeds.
+	authed, err := NewLocalClassifierClient(LocalClassifierConfig{
+		BaseURL: srv.URL,
+		Model:   servedModel,
+		APIKey:  expectedKey,
+		Timeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalClassifierClient authed: %v", err)
+	}
+	findings, err := authed.Classify(context.Background(), "Discuss Project Helios")
+	if err != nil {
+		t.Fatalf("Classify with Bearer APIKey failed: %v", err)
+	}
+	if sawAuth != "Bearer "+expectedKey || sawModel != servedModel {
+		t.Fatalf("unexpected auth/model: auth=%q model=%q", sawAuth, sawModel)
+	}
+	if len(findings) != 1 || findings[0].Value != "Project Helios" {
+		t.Fatalf("unexpected findings: %+v", findings)
 	}
 }
 

@@ -12,6 +12,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -106,6 +108,8 @@ type LocalAiController struct {
 	localMedia            *LocalMediaService
 	externalGateway       *ExternalGatewayService
 	localModelsSnapshot   func() *wire.LocalModelsSnapshot
+	localModelAuthLookup  func(model wire.LocalModel, baseURL string) (servedModel, apiKey string, ok bool)
+	omlxDescriptorPath    string
 	onAirlockPolicyChange func()
 	classifierTimeout     time.Duration
 	now                   func() time.Time
@@ -215,6 +219,28 @@ func (c *LocalAiController) SetLocalModelsSnapshotter(fn func() *wire.LocalModel
 	}
 	c.mu.Lock()
 	c.localModelsSnapshot = fn
+	c.mu.Unlock()
+}
+
+// SetLocalModelAuthResolver attaches an optional loopback model auth resolver
+// (e.g. localmodels.BackendAuthProvider.LookupProbeAuth) for L2 classifier requests.
+func (c *LocalAiController) SetLocalModelAuthResolver(fn func(model wire.LocalModel, baseURL string) (servedModel, apiKey string, ok bool)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.localModelAuthLookup = fn
+	c.mu.Unlock()
+}
+
+// SetOMLXDescriptorPath overrides the omlx-runtime.json descriptor path used by
+// the hot oMLX L2 privacy classifier when resolving Bearer credentials.
+func (c *LocalAiController) SetOMLXDescriptorPath(descriptorPath string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.omlxDescriptorPath = strings.TrimSpace(descriptorPath)
 	c.mu.Unlock()
 }
 
@@ -381,6 +407,7 @@ type hotOMLXClassifier struct {
 	mu         sync.Mutex
 	cachedURL  string
 	cachedMod  string
+	cachedKey  string
 	cachedWait time.Duration
 	client     *privacy.LocalClassifierClient
 }
@@ -392,6 +419,9 @@ func (h *hotOMLXClassifier) Classify(ctx context.Context, text string) ([]privac
 	h.controller.mu.RLock()
 	enabled := h.controller.policy.LocalClassifierEnabled
 	snapFn := h.controller.localModelsSnapshot
+	authFn := h.controller.localModelAuthLookup
+	explicitDescPath := h.controller.omlxDescriptorPath
+	extGateway := h.controller.externalGateway
 	timeout := h.controller.classifierTimeout
 	h.controller.mu.RUnlock()
 
@@ -399,30 +429,32 @@ func (h *hotOMLXClassifier) Classify(ctx context.Context, text string) ([]privac
 		return nil, nil
 	}
 	snap := snapFn()
-	baseURL, modelName, ok := selectHotLoopbackClassifierModel(snap)
+	row, baseURL, modelName, ok := selectHotLoopbackClassifierModel(snap)
 	if !ok {
 		// 24 GB Mac anti-OOM guard: never cold-load a model just to classify a cloud prompt.
 		return nil, nil
 	}
+	modelName, apiKey := resolveHotClassifierAuth(row, baseURL, modelName, authFn, explicitDescPath, extGateway)
 	if timeout <= 0 {
 		timeout = hotOMLXClassifierTimeout
 	}
-	client, err := h.clientFor(baseURL, modelName, timeout)
+	client, err := h.clientFor(baseURL, modelName, apiKey, timeout)
 	if err != nil {
 		return nil, err
 	}
 	return client.Classify(ctx, text)
 }
 
-func (h *hotOMLXClassifier) clientFor(baseURL, modelName string, timeout time.Duration) (*privacy.LocalClassifierClient, error) {
+func (h *hotOMLXClassifier) clientFor(baseURL, modelName, apiKey string, timeout time.Duration) (*privacy.LocalClassifierClient, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.client != nil && h.cachedURL == baseURL && h.cachedMod == modelName && h.cachedWait == timeout {
+	if h.client != nil && h.cachedURL == baseURL && h.cachedMod == modelName && h.cachedKey == apiKey && h.cachedWait == timeout {
 		return h.client, nil
 	}
 	client, err := privacy.NewLocalClassifierClient(privacy.LocalClassifierConfig{
 		BaseURL: baseURL,
 		Model:   modelName,
+		APIKey:  apiKey,
 		Timeout: timeout,
 	})
 	if err != nil {
@@ -430,15 +462,17 @@ func (h *hotOMLXClassifier) clientFor(baseURL, modelName string, timeout time.Du
 	}
 	h.cachedURL = baseURL
 	h.cachedMod = modelName
+	h.cachedKey = apiKey
 	h.cachedWait = timeout
 	h.client = client
 	return client, nil
 }
 
-func selectHotLoopbackClassifierModel(snap *wire.LocalModelsSnapshot) (baseURL, modelName string, ok bool) {
+func selectHotLoopbackClassifierModel(snap *wire.LocalModelsSnapshot) (selected *wire.LocalModel, baseURL, modelName string, ok bool) {
 	if snap == nil || !snap.Available || len(snap.Models) == 0 {
-		return "", "", false
+		return nil, "", "", false
 	}
+	var fallbackRow *wire.LocalModel
 	var fallbackURL, fallbackModel string
 	for i := range snap.Models {
 		row := &snap.Models[i]
@@ -451,17 +485,18 @@ func selectHotLoopbackClassifierModel(snap *wire.LocalModelsSnapshot) (baseURL, 
 		}
 		served := servedModelNameForRow(row)
 		if strings.EqualFold(strings.TrimSpace(row.Engine), localmodels.EngineOMLX) {
-			return rawURL, served, true
+			return row, rawURL, served, true
 		}
 		if fallbackURL == "" {
+			fallbackRow = row
 			fallbackURL = rawURL
 			fallbackModel = served
 		}
 	}
 	if fallbackURL != "" {
-		return fallbackURL, fallbackModel, true
+		return fallbackRow, fallbackURL, fallbackModel, true
 	}
-	return "", "", false
+	return nil, "", "", false
 }
 
 func servedModelNameForRow(row *wire.LocalModel) string {
@@ -473,6 +508,13 @@ func servedModelNameForRow(row *wire.LocalModel) string {
 			return strings.TrimSpace(served)
 		}
 	}
+	// Managed oMLX rows encode "/" as "--" in row.ID (wireID), while row.Name
+	// carries the served model ID expected by /v1/chat/completions.
+	if strings.EqualFold(strings.TrimSpace(row.Engine), localmodels.EngineOMLX) {
+		if name := strings.TrimSpace(row.Name); name != "" {
+			return name
+		}
+	}
 	if id := strings.TrimSpace(row.ID); id != "" {
 		return id
 	}
@@ -480,6 +522,162 @@ func servedModelNameForRow(row *wire.LocalModel) string {
 		return name
 	}
 	return "privacy-classifier"
+}
+
+const (
+	maxHotClassifierDescriptorBytes = 64 << 10
+	maxHotClassifierAPIKeyFileBytes = 4 << 10
+)
+
+func resolveHotClassifierAuth(
+	row *wire.LocalModel,
+	baseURL, modelName string,
+	authFn func(model wire.LocalModel, baseURL string) (servedModel, apiKey string, ok bool),
+	explicitDescPath string,
+	extGateway *ExternalGatewayService,
+) (string, string) {
+	served := modelName
+	if authFn != nil && row != nil {
+		if reqModel, key, found := authFn(*row, baseURL); found {
+			if trimmed := strings.TrimSpace(reqModel); trimmed != "" {
+				served = trimmed
+			}
+			if trimmedKey := strings.TrimSpace(key); trimmedKey != "" {
+				return served, trimmedKey
+			}
+		}
+	}
+
+	envLookup := func(key string) string {
+		if extGateway != nil && len(extGateway.env) > 0 {
+			if v := strings.TrimSpace(extGateway.env[key]); v != "" {
+				return v
+			}
+		}
+		return strings.TrimSpace(os.Getenv(key))
+	}
+
+	descPath := strings.TrimSpace(explicitDescPath)
+	if descPath == "" && extGateway != nil && strings.TrimSpace(extGateway.stateDir) != "" {
+		descPath = filepath.Join(filepath.Clean(extGateway.stateDir), "local-models", "omlx-runtime.json")
+	}
+	if descPath == "" {
+		for _, envKey := range []string{"LINGER_OMLX_DESCRIPTOR_FILE", "MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE", "OMLX_RUNTIME_DESCRIPTOR_FILE"} {
+			if candidate := envLookup(envKey); candidate != "" {
+				descPath = candidate
+				break
+			}
+		}
+	}
+
+	if descPath != "" {
+		if desc, ok := readHotOMLXRuntimeDescriptor(descPath); ok && sameLoopbackOrigin(baseURL, desc.BaseURL) {
+			if served == "" || (row != nil && served == strings.TrimSpace(row.ID) && desc.ChatModel != "" && strings.Contains(served, "--")) {
+				served = desc.ChatModel
+			}
+			if desc.APIKey != "" {
+				return served, desc.APIKey
+			}
+		}
+	}
+
+	if row != nil && strings.EqualFold(strings.TrimSpace(row.Engine), localmodels.EngineOMLX) {
+		for _, envKey := range []string{localmodels.OMLXAPIKeyEnvKey, "OMLX_API_KEY"} {
+			if key := envLookup(envKey); key != "" && !strings.ContainsAny(key, "\r\n\x00") {
+				return served, key
+			}
+		}
+		for _, fileEnvKey := range []string{localmodels.OMLXAPIKeyFileEnvKey, "OMLX_API_KEY_FILE"} {
+			if p := envLookup(fileEnvKey); p != "" {
+				if key := readPrivateClassifierKeyFile(p); key != "" {
+					return served, key
+				}
+			}
+		}
+	}
+	return served, ""
+}
+
+func readHotOMLXRuntimeDescriptor(descPath string) (localmodels.OMLXRuntimeDescriptor, bool) {
+	info, err := os.Lstat(descPath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxHotClassifierDescriptorBytes {
+		return localmodels.OMLXRuntimeDescriptor{}, false
+	}
+	raw, err := os.ReadFile(descPath)
+	if err != nil || len(raw) == 0 || len(raw) > maxHotClassifierDescriptorBytes {
+		return localmodels.OMLXRuntimeDescriptor{}, false
+	}
+	var desc localmodels.OMLXRuntimeDescriptor
+	if err := json.Unmarshal(raw, &desc); err != nil || desc.Version != 1 {
+		return localmodels.OMLXRuntimeDescriptor{}, false
+	}
+	desc.BaseURL = strings.TrimSpace(desc.BaseURL)
+	if !isLoopbackEndpointURL(desc.BaseURL) {
+		return localmodels.OMLXRuntimeDescriptor{}, false
+	}
+	desc.APIKey = strings.TrimSpace(desc.APIKey)
+	if strings.ContainsAny(desc.APIKey, "\r\n\x00") {
+		desc.APIKey = ""
+	}
+	if desc.APIKey == "" && strings.TrimSpace(desc.APIKeyFile) != "" {
+		desc.APIKey = readPrivateClassifierKeyFile(strings.TrimSpace(desc.APIKeyFile))
+	}
+	desc.ChatModel = strings.TrimSpace(desc.ChatModel)
+	desc.DecisionModel = strings.TrimSpace(desc.DecisionModel)
+	return desc, true
+}
+
+func readPrivateClassifierKeyFile(filePath string) string {
+	if strings.ContainsAny(filePath, "\r\n\x00") {
+		return ""
+	}
+	info, err := os.Lstat(filePath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxHotClassifierAPIKeyFileBytes {
+		return ""
+	}
+	raw, err := os.ReadFile(filePath)
+	if err != nil || len(raw) == 0 || len(raw) > maxHotClassifierAPIKeyFileBytes {
+		return ""
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
+		return ""
+	}
+	return trimmed
+}
+
+func sameLoopbackOrigin(leftRaw, rightRaw string) bool {
+	left, errL := url.Parse(strings.TrimSpace(leftRaw))
+	right, errR := url.Parse(strings.TrimSpace(rightRaw))
+	if errL != nil || errR != nil || left.Host == "" || right.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(left.Scheme, right.Scheme) {
+		return false
+	}
+	effectivePort := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return "443"
+		}
+		return "80"
+	}
+	if effectivePort(left) != effectivePort(right) {
+		return false
+	}
+	normHost := func(h string) string {
+		h = strings.TrimRight(strings.ToLower(strings.TrimSpace(h)), ".")
+		return strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	}
+	lh := normHost(left.Hostname())
+	rh := normHost(right.Hostname())
+	if lh == rh {
+		return true
+	}
+	isV4Local := func(h string) bool { return h == "127.0.0.1" || h == "localhost" }
+	return isV4Local(lh) && isV4Local(rh)
 }
 
 func isLoopbackEndpointURL(rawURL string) bool {

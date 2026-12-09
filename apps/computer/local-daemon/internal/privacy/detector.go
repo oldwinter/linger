@@ -55,6 +55,9 @@ type LocalClassifierConfig struct {
 	BaseURL string
 	// Model names the local small classifier model (e.g. "qwen2.5-1.5b-instruct").
 	Model string
+	// APIKey optionally supplies a bearer token for authenticated loopback
+	// runtimes such as managed headless oMLX (--api-key).
+	APIKey string
 	// Timeout limits each classification request; defaults to DefaultClassifierTimeout.
 	Timeout time.Duration
 	// HTTPClient optionally overrides the HTTP client (primarily for testing).
@@ -67,6 +70,7 @@ type LocalClassifierConfig struct {
 type LocalClassifierClient struct {
 	endpointURL string
 	model       string
+	apiKey      string
 	timeout     time.Duration
 	client      *http.Client
 }
@@ -123,9 +127,14 @@ func NewLocalClassifierClient(cfg LocalClassifierConfig) (*LocalClassifierClient
 	if model == "" {
 		model = "privacy-classifier"
 	}
+	apiKey := strings.TrimSpace(cfg.APIKey)
+	if strings.ContainsAny(apiKey, "\r\n\x00") {
+		return nil, errors.New("privacy classifier API key contains control characters")
+	}
 	return &LocalClassifierClient{
 		endpointURL: endpointURL,
 		model:       model,
+		apiKey:      apiKey,
 		timeout:     timeout,
 		client:      client,
 	}, nil
@@ -204,6 +213,9 @@ func (c *LocalClassifierClient) Classify(ctx context.Context, text string) ([]Fi
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(HeaderOMLXCacheStore, "off")
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 
 	resp, err := c.client.Do(req)
 	if err != nil {

@@ -1,0 +1,623 @@
+import { lstatSync, readFileSync } from "node:fs";
+import path from "node:path";
+
+import { isRecord } from "@linger/service-kit";
+
+const MAX_OMLX_DESCRIPTOR_BYTES = 64 * 1024;
+const MAX_OMLX_API_KEY_FILE_BYTES = 4 * 1024;
+const DEFAULT_OMLX_DESCRIPTOR_REFRESH_MS = 5_000;
+const MODELS_DISCOVERY_TIMEOUT_MS = 3_000;
+const MODELS_CACHE_TTL_MS = 30_000;
+const MAX_MODELS_RESPONSE_BYTES = 256 * 1024;
+const NON_CHAT_MODEL_RE =
+  /(?:embed|embedding|rerank|bge-|whisper|sensevoice|kokoro|tts|asr|transcrib)/iu;
+
+export interface LocalArenaOmlxDescriptor {
+  readonly version: 1;
+  readonly baseUrl: string;
+  readonly apiKey?: string;
+  readonly chatModel?: string;
+  readonly decisionModel?: string;
+}
+
+export interface ResolvedLoopbackOmlxTarget {
+  readonly endpointUrl: URL;
+  readonly apiKey?: string;
+  readonly chatModel?: string;
+  readonly decisionModel?: string;
+}
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function normalizeOptionalString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || hasControlChars(trimmed)) return undefined;
+  return trimmed;
+}
+
+function readPrivateKeyFile(filePath: string): {
+  readonly key?: string;
+  readonly mtimeMs: number;
+  readonly size: number;
+} {
+  const trimmed = filePath.trim();
+  if (!trimmed || hasControlChars(trimmed)) {
+    return { mtimeMs: -1, size: -1 };
+  }
+  try {
+    const stat = lstatSync(trimmed);
+    if (
+      stat.isSymbolicLink() ||
+      !stat.isFile() ||
+      stat.size <= 0 ||
+      stat.size > MAX_OMLX_API_KEY_FILE_BYTES
+    ) {
+      return { mtimeMs: -1, size: -1 };
+    }
+    const raw = readFileSync(trimmed, "utf8").trim();
+    if (!raw || hasControlChars(raw)) {
+      return { mtimeMs: stat.mtimeMs, size: stat.size };
+    }
+    return { key: raw, mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch {
+    return { mtimeMs: -1, size: -1 };
+  }
+}
+
+/**
+ * Mirrors local-daemon `normalizeOMLXWireModelID` so callers receiving a wire
+ * ID (`/` replaced with `--`) can deterministically match it back to the
+ * `servedID` advertised by oMLX `/v1/models` or `omlx-runtime.json`.
+ */
+export function normalizeOmlxWireModelId(servedId: string): string {
+  const trimmed = servedId.trim();
+  if (!trimmed) return "";
+  const replaced = trimmed.replaceAll("/", "--");
+  const sanitized = replaced
+    .replaceAll(/[^A-Za-z0-9._:-]+/gu, "-")
+    .replace(/^[._:-]+/u, "")
+    .slice(0, 160);
+  return sanitized;
+}
+
+function normalizeLoopbackHost(hostname: string): string {
+  const lower = hostname.toLowerCase();
+  if (lower.startsWith("[") && lower.endsWith("]")) {
+    return lower.slice(1, -1);
+  }
+  return lower;
+}
+
+function effectivePort(url: URL): string {
+  if (url.port) return url.port;
+  return url.protocol === "https:" ? "443" : "80";
+}
+
+/**
+ * Reports whether two loopback URLs refer to the same origin (protocol, host,
+ * and port), treating `127.0.0.1` and `localhost` as equivalent loopback hosts.
+ */
+export function sameLoopbackOrigin(left: URL, right: URL): boolean {
+  if (left.protocol !== right.protocol) return false;
+  if (effectivePort(left) !== effectivePort(right)) return false;
+  const leftHost = normalizeLoopbackHost(left.hostname);
+  const rightHost = normalizeLoopbackHost(right.hostname);
+  if (leftHost === rightHost) return true;
+  const isV4Local = (host: string): boolean =>
+    host === "127.0.0.1" || host === "localhost";
+  return isV4Local(leftHost) && isV4Local(rightHost);
+}
+
+/**
+ * Resolves the managed `omlx-runtime.json` path from explicit options or
+ * runtime environment variables.
+ */
+export function resolveArenaOmlxDescriptorPath(options: {
+  readonly descriptorFile?: string;
+  readonly environment?: NodeJS.ProcessEnv;
+}): string | undefined {
+  const explicit = options.descriptorFile?.trim();
+  if (explicit && !hasControlChars(explicit)) return explicit;
+  const env = options.environment ?? process.env;
+  for (const key of [
+    "LINGER_OMLX_DESCRIPTOR_FILE",
+    "MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE",
+    "OMLX_RUNTIME_DESCRIPTOR_FILE",
+  ] as const) {
+    const candidate = env[key]?.trim();
+    if (candidate && !hasControlChars(candidate)) return candidate;
+  }
+  const stateDir = env.LINGER_COMPUTER_STATE_DIR?.trim();
+  if (stateDir && !hasControlChars(stateDir)) {
+    return path.join(
+      path.resolve(stateDir),
+      "local-models",
+      "omlx-runtime.json",
+    );
+  }
+  return undefined;
+}
+
+function resolveEnvApiKey(env: NodeJS.ProcessEnv): string | undefined {
+  for (const key of ["LINGER_OMLX_API_KEY", "OMLX_API_KEY"] as const) {
+    const candidate = normalizeOptionalString(env[key]);
+    if (candidate) return candidate;
+  }
+  for (const key of [
+    "LINGER_OMLX_API_KEY_FILE",
+    "OMLX_API_KEY_FILE",
+  ] as const) {
+    const filePath = env[key]?.trim();
+    if (filePath) {
+      const read = readPrivateKeyFile(filePath);
+      if (read.key) return read.key;
+    }
+  }
+  return undefined;
+}
+
+function parseDescriptorContent(
+  raw: string,
+  assertLoopback: (rawUrl: string) => URL,
+): {
+  readonly descriptor?: LocalArenaOmlxDescriptor;
+  readonly apiKeyFile?: string;
+  readonly apiKeyFileMtimeMs: number;
+  readonly apiKeyFileSize: number;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+  }
+  if (!isRecord(parsed) || parsed.version !== 1) {
+    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+  }
+  const rawBaseUrl = normalizeOptionalString(parsed.base_url);
+  if (!rawBaseUrl) {
+    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+  }
+  let validatedBase: URL;
+  try {
+    validatedBase = assertLoopback(rawBaseUrl);
+  } catch {
+    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+  }
+
+  let apiKey = normalizeOptionalString(parsed.api_key);
+  const apiKeyFile = normalizeOptionalString(parsed.api_key_file);
+  let apiKeyFileMtimeMs = -1;
+  let apiKeyFileSize = -1;
+  if (!apiKey && apiKeyFile) {
+    const read = readPrivateKeyFile(apiKeyFile);
+    apiKey = read.key;
+    apiKeyFileMtimeMs = read.mtimeMs;
+    apiKeyFileSize = read.size;
+  }
+
+  const chatModel = normalizeOptionalString(parsed.chat_model);
+  const decisionModel = normalizeOptionalString(parsed.decision_model);
+
+  return {
+    descriptor: {
+      version: 1,
+      baseUrl: validatedBase.toString().replace(/\/+$/u, ""),
+      ...(apiKey ? { apiKey } : {}),
+      ...(chatModel ? { chatModel } : {}),
+      ...(decisionModel ? { decisionModel } : {}),
+    },
+    apiKeyFile,
+    apiKeyFileMtimeMs,
+    apiKeyFileSize,
+  };
+}
+
+/**
+ * Cooldown-gated `mtime` watcher for `omlx-runtime.json` so arena callers pick
+ * up daemon restarts, fallback ports, and API key rotation without disk churn.
+ */
+export class ArenaOmlxDescriptorCache {
+  readonly #assertLoopback: (rawUrl: string) => URL;
+  readonly #nowMs: () => number;
+  readonly #refreshIntervalMs: number;
+  #lastPath = "";
+  #lastCheckAt = -1;
+  #lastMtimeMs = -1;
+  #lastSize = -1;
+  #lastApiKeyFile: string | undefined;
+  #lastApiKeyFileMtimeMs = -1;
+  #lastApiKeyFileSize = -1;
+  #descriptor: LocalArenaOmlxDescriptor | undefined;
+
+  constructor(options: {
+    readonly assertLoopback: (rawUrl: string) => URL;
+    readonly nowMs?: () => number;
+    readonly refreshIntervalMs?: number;
+  }) {
+    this.#assertLoopback = options.assertLoopback;
+    this.#nowMs = options.nowMs ?? (() => Date.now());
+    this.#refreshIntervalMs =
+      options.refreshIntervalMs ?? DEFAULT_OMLX_DESCRIPTOR_REFRESH_MS;
+  }
+
+  read(
+    descriptorPath: string | undefined,
+  ): LocalArenaOmlxDescriptor | undefined {
+    const trimmed = descriptorPath?.trim() ?? "";
+    if (!trimmed) {
+      this.#clear();
+      return undefined;
+    }
+    const now = this.#nowMs();
+    if (
+      trimmed === this.#lastPath &&
+      this.#lastCheckAt >= 0 &&
+      now - this.#lastCheckAt < this.#refreshIntervalMs
+    ) {
+      return this.#descriptor;
+    }
+    if (trimmed !== this.#lastPath) {
+      this.#clear();
+      this.#lastPath = trimmed;
+    }
+    this.#lastCheckAt = now;
+
+    let stat;
+    try {
+      stat = lstatSync(trimmed);
+    } catch {
+      this.#descriptor = undefined;
+      this.#lastMtimeMs = -1;
+      this.#lastSize = -1;
+      return undefined;
+    }
+    if (
+      stat.isSymbolicLink() ||
+      !stat.isFile() ||
+      stat.size <= 0 ||
+      stat.size > MAX_OMLX_DESCRIPTOR_BYTES
+    ) {
+      this.#descriptor = undefined;
+      this.#lastMtimeMs = -1;
+      this.#lastSize = -1;
+      return undefined;
+    }
+
+    if (stat.mtimeMs === this.#lastMtimeMs && stat.size === this.#lastSize) {
+      if (this.#lastApiKeyFile && this.#descriptor) {
+        let keyMtimeMs = -1;
+        let keySize = -1;
+        try {
+          const keyStat = lstatSync(this.#lastApiKeyFile);
+          if (
+            !keyStat.isSymbolicLink() &&
+            keyStat.isFile() &&
+            keyStat.size > 0 &&
+            keyStat.size <= MAX_OMLX_API_KEY_FILE_BYTES
+          ) {
+            keyMtimeMs = keyStat.mtimeMs;
+            keySize = keyStat.size;
+          }
+        } catch {
+          keyMtimeMs = -1;
+          keySize = -1;
+        }
+        if (
+          keyMtimeMs === this.#lastApiKeyFileMtimeMs &&
+          keySize === this.#lastApiKeyFileSize
+        ) {
+          return this.#descriptor;
+        }
+      } else {
+        return this.#descriptor;
+      }
+    }
+
+    try {
+      const raw = readFileSync(trimmed, "utf8");
+      const parsed = parseDescriptorContent(raw, this.#assertLoopback);
+      this.#descriptor = parsed.descriptor;
+      this.#lastMtimeMs = stat.mtimeMs;
+      this.#lastSize = stat.size;
+      this.#lastApiKeyFile = parsed.apiKeyFile;
+      this.#lastApiKeyFileMtimeMs = parsed.apiKeyFileMtimeMs;
+      this.#lastApiKeyFileSize = parsed.apiKeyFileSize;
+      return this.#descriptor;
+    } catch {
+      this.#descriptor = undefined;
+      this.#lastMtimeMs = -1;
+      this.#lastSize = -1;
+      return undefined;
+    }
+  }
+
+  #clear(): void {
+    this.#lastPath = "";
+    this.#lastCheckAt = -1;
+    this.#lastMtimeMs = -1;
+    this.#lastSize = -1;
+    this.#lastApiKeyFile = undefined;
+    this.#lastApiKeyFileMtimeMs = -1;
+    this.#lastApiKeyFileSize = -1;
+    this.#descriptor = undefined;
+  }
+}
+
+export function resolveLoopbackOmlxTarget(options: {
+  readonly configuredUrl: URL;
+  readonly defaultUrl: string;
+  readonly explicitApiKey?: string;
+  readonly descriptorFile?: string;
+  readonly environment?: NodeJS.ProcessEnv;
+  readonly cache: ArenaOmlxDescriptorCache;
+  readonly assertLoopback: (rawUrl: string) => URL;
+  readonly normalizeChatUrl: (rawUrl: string) => URL;
+}): ResolvedLoopbackOmlxTarget {
+  const env = options.environment ?? process.env;
+  const descriptorPath = resolveArenaOmlxDescriptorPath({
+    descriptorFile: options.descriptorFile,
+    environment: env,
+  });
+  const descriptor = options.cache.read(descriptorPath);
+
+  let endpointUrl = options.configuredUrl;
+  let descriptorOriginUrl: URL | undefined;
+  if (descriptor?.baseUrl) {
+    try {
+      descriptorOriginUrl = options.assertLoopback(descriptor.baseUrl);
+      if (options.configuredUrl.toString() === options.defaultUrl) {
+        endpointUrl = options.normalizeChatUrl(descriptor.baseUrl);
+      }
+    } catch {
+      descriptorOriginUrl = undefined;
+    }
+  }
+
+  const originMatchesDescriptor =
+    descriptorOriginUrl !== undefined &&
+    sameLoopbackOrigin(endpointUrl, descriptorOriginUrl);
+
+  const explicitKey = normalizeOptionalString(options.explicitApiKey);
+  const envKey = resolveEnvApiKey(env);
+  const apiKey =
+    explicitKey ??
+    envKey ??
+    (originMatchesDescriptor ? descriptor?.apiKey : undefined);
+
+  return {
+    endpointUrl,
+    ...(apiKey ? { apiKey } : {}),
+    ...(originMatchesDescriptor && descriptor?.chatModel
+      ? { chatModel: descriptor.chatModel }
+      : {}),
+    ...(originMatchesDescriptor && descriptor?.decisionModel
+      ? { decisionModel: descriptor.decisionModel }
+      : {}),
+  };
+}
+
+export function buildLoopbackModelsListUrl(chatCompletionsUrl: URL): URL {
+  const url = new URL(chatCompletionsUrl.toString());
+  const trimmedPath = url.pathname.replace(/\/+$/u, "");
+  if (trimmedPath.endsWith("/chat/completions")) {
+    url.pathname = `${trimmedPath.slice(0, -"/chat/completions".length)}/models`;
+  } else if (trimmedPath.endsWith("/v1")) {
+    url.pathname = `${trimmedPath}/models`;
+  } else {
+    url.pathname = "/v1/models";
+  }
+  url.search = "";
+  url.hash = "";
+  return url;
+}
+
+function selectPreferredChatModel(
+  models: readonly string[],
+): string | undefined {
+  for (const id of models) {
+    if (!NON_CHAT_MODEL_RE.test(id)) return id;
+  }
+  return models[0];
+}
+
+function extractModelIdsFromList(payload: unknown): string[] {
+  if (!isRecord(payload) || !Array.isArray(payload.data)) return [];
+  const ids: string[] = [];
+  for (const item of payload.data) {
+    if (!isRecord(item) || typeof item.id !== "string") continue;
+    const trimmed = item.id.trim();
+    if (trimmed && !hasControlChars(trimmed)) {
+      ids.push(trimmed);
+    }
+  }
+  return ids;
+}
+
+/**
+ * Resolves a wire model ID or auto sentinel to the exact `servedID` expected
+ * by oMLX `/v1/chat/completions`, caching `/v1/models` responses per origin.
+ */
+export class LoopbackServedModelResolver {
+  readonly #nowMs: () => number;
+  readonly #cache = new Map<
+    string,
+    { readonly models: readonly string[]; readonly expiresAtMs: number }
+  >();
+
+  constructor(nowMs: () => number = () => Date.now()) {
+    this.#nowMs = nowMs;
+  }
+
+  invalidate(endpointUrl: URL): void {
+    this.#cache.delete(buildLoopbackModelsListUrl(endpointUrl).toString());
+  }
+
+  async resolveModelId(options: {
+    readonly requestedModelId: string;
+    readonly endpointUrl: URL;
+    readonly apiKey?: string;
+    readonly descriptorChatModel?: string;
+    readonly fetchImpl: typeof fetch;
+    readonly cacheStoreHeader: string;
+    readonly forceProbe?: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<string> {
+    const raw = options.requestedModelId.trim();
+    const adapterSep = raw.indexOf("::");
+    const basePart = adapterSep > 0 ? raw.slice(0, adapterSep) : raw;
+    const adapterSuffix = adapterSep > 0 ? raw.slice(adapterSep) : "";
+
+    const resolvedBase = await this.#resolveBaseModelId({
+      baseModelId: basePart,
+      endpointUrl: options.endpointUrl,
+      apiKey: options.apiKey,
+      descriptorChatModel: options.descriptorChatModel,
+      fetchImpl: options.fetchImpl,
+      cacheStoreHeader: options.cacheStoreHeader,
+      forceProbe: options.forceProbe,
+      signal: options.signal,
+    });
+    return `${resolvedBase}${adapterSuffix}`;
+  }
+
+  async #resolveBaseModelId(options: {
+    readonly baseModelId: string;
+    readonly endpointUrl: URL;
+    readonly apiKey?: string;
+    readonly descriptorChatModel?: string;
+    readonly fetchImpl: typeof fetch;
+    readonly cacheStoreHeader: string;
+    readonly forceProbe?: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<string> {
+    const candidate = stripPiProviderPrefix(options.baseModelId);
+    const lower = candidate.toLowerCase();
+    const isSentinel =
+      candidate === "" || lower === "auto" || lower === "default";
+
+    if (options.descriptorChatModel) {
+      if (isSentinel) {
+        return options.descriptorChatModel;
+      }
+      if (
+        candidate === options.descriptorChatModel ||
+        normalizeOmlxWireModelId(options.descriptorChatModel) === candidate
+      ) {
+        return options.descriptorChatModel;
+      }
+    }
+
+    const looksLikeWireId = candidate.includes("--");
+    if (!isSentinel && !looksLikeWireId && !options.forceProbe) {
+      return candidate;
+    }
+
+    const models = await this.#fetchModels({
+      endpointUrl: options.endpointUrl,
+      apiKey: options.apiKey,
+      fetchImpl: options.fetchImpl,
+      cacheStoreHeader: options.cacheStoreHeader,
+      forceRefresh: options.forceProbe === true,
+      signal: options.signal,
+    });
+    if (models.length === 0) {
+      return candidate;
+    }
+    if (isSentinel) {
+      return selectPreferredChatModel(models) ?? candidate;
+    }
+    for (const served of models) {
+      if (served === candidate) return served;
+    }
+    for (const served of models) {
+      if (normalizeOmlxWireModelId(served) === candidate) {
+        return served;
+      }
+    }
+    return candidate;
+  }
+
+  async #fetchModels(options: {
+    readonly endpointUrl: URL;
+    readonly apiKey?: string;
+    readonly fetchImpl: typeof fetch;
+    readonly cacheStoreHeader: string;
+    readonly forceRefresh: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<readonly string[]> {
+    const modelsUrl = buildLoopbackModelsListUrl(options.endpointUrl);
+    const cacheKey = modelsUrl.toString();
+    const now = this.#nowMs();
+    if (!options.forceRefresh) {
+      const cached = this.#cache.get(cacheKey);
+      if (cached && cached.expiresAtMs > now) {
+        return cached.models;
+      }
+    }
+
+    const headers: Record<string, string> = {
+      accept: "application/json",
+      [options.cacheStoreHeader]: "off",
+    };
+    if (options.apiKey) {
+      headers.authorization = `Bearer ${options.apiKey}`;
+    }
+
+    const timeoutSignal = AbortSignal.timeout(MODELS_DISCOVERY_TIMEOUT_MS);
+    const signal = options.signal
+      ? AbortSignal.any([timeoutSignal, options.signal])
+      : timeoutSignal;
+
+    try {
+      const response = await options.fetchImpl(modelsUrl, {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal,
+      });
+      if (
+        response.type === "opaqueredirect" ||
+        (response.status >= 300 && response.status < 400) ||
+        !response.ok
+      ) {
+        await response.body?.cancel?.().catch(() => undefined);
+        return [];
+      }
+      const text = await response.text();
+      if (Buffer.byteLength(text, "utf8") > MAX_MODELS_RESPONSE_BYTES) {
+        return [];
+      }
+      const parsed = JSON.parse(text) as unknown;
+      const models = extractModelIdsFromList(parsed);
+      if (models.length > 0) {
+        this.#cache.set(cacheKey, {
+          models,
+          expiresAtMs: now + MODELS_CACHE_TTL_MS,
+        });
+      }
+      return models;
+    } catch {
+      return [];
+    }
+  }
+}
+
+function stripPiProviderPrefix(rawModelId: string): string {
+  const trimmed = rawModelId.trim();
+  const slashIndex = trimmed.indexOf("/");
+  if (slashIndex <= 0) return trimmed;
+  const prefix = trimmed.slice(0, slashIndex).toLowerCase();
+  if (prefix.startsWith("omlx-") || prefix.startsWith("localmodels-lib-")) {
+    const rest = trimmed.slice(slashIndex + 1).trim();
+    if (rest) return rest;
+  }
+  return trimmed;
+}

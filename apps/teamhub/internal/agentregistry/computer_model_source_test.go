@@ -53,3 +53,35 @@ func TestMatchesLocalModelTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestIsValidReasoningEffortTokenAndComputerAgentScope(t *testing.T) {
+	for _, valid := range []string{"low", "medium", "high", "xhigh", "max_1", "level-2"} {
+		if !IsValidReasoningEffortToken(valid) {
+			t.Errorf("IsValidReasoningEffortToken(%q) = false, want true", valid)
+		}
+	}
+	for _, invalid := range []string{"", " ", "-low", "_high", "high\n", "bad!@#$", "more_than_twenty_chars"} {
+		if IsValidReasoningEffortToken(invalid) {
+			t.Errorf("IsValidReasoningEffortToken(%q) = true, want false", invalid)
+		}
+	}
+
+	if !MatchesComputerAgentScope(ComputerAgentScopeAll, nil, "actor_1", "agent_1", "general", false) {
+		t.Fatal("all scope must match any agent")
+	}
+	if !MatchesComputerAgentScope(ComputerAgentScopeFollowDefault, nil, "actor_me", "agent_me", "anotherme", false) {
+		t.Fatal("follow_default must match anotherme")
+	}
+	if !MatchesComputerAgentScope(ComputerAgentScopeFollowDefault, nil, "actor_f", "agent_f", "general", true) {
+		t.Fatal("follow_default must match general follower")
+	}
+	if MatchesComputerAgentScope(ComputerAgentScopeFollowDefault, nil, "actor_c", "agent_c", "general", false) {
+		t.Fatal("follow_default must not match custom general agent")
+	}
+	if !MatchesComputerAgentScope(ComputerAgentScopeSelected, []string{"agent_2"}, "actor_2", "agent_2", "general", false) {
+		t.Fatal("selected scope must match by agent management ID")
+	}
+	if MatchesComputerAgentScope(ComputerAgentScopeSelected, []string{"actor_other"}, "actor_2", "agent_2", "general", false) {
+		t.Fatal("selected scope must skip unselected agent")
+	}
+}

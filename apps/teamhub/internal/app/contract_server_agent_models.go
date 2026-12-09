@@ -798,11 +798,11 @@ func (a *App) switchAgentModelSource(c *gin.Context) {
 
 	var effortValue string
 	if req.ReasoningEffort != nil {
-		effortValue = strings.TrimSpace(*req.ReasoningEffort)
-		if effortValue == "" || len(effortValue) > 20 {
+		if !isValidReasoningEffortInput(*req.ReasoningEffort) {
 			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "reasoning_effort is invalid")
 			return
 		}
+		effortValue = strings.TrimSpace(*req.ReasoningEffort)
 	}
 
 	var onBusy string

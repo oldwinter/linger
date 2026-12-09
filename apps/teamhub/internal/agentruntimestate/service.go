@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -19,9 +22,25 @@ import (
 // inputs, Local Runs, Sessions, and Local Computers.
 type Service struct {
 	pool             *pgxpool.Pool
+	hooksMu          sync.RWMutex
 	onlineHooks      []LocalComputerOnlineHook
 	workSettledHooks []AgentLocalWorkSettledHook
 	reconcileHooks   []AgentWorkReconcileHook
+}
+
+var (
+	workSettledRegistryMu       sync.RWMutex
+	workSettledRegistryServices []*Service
+	workSettledAsyncWG          sync.WaitGroup
+)
+
+const postCommitWorkSettledTimeout = 5 * time.Second
+
+// WaitForAsyncWorkSettledNotifications waits until any background post-commit
+// work-settled notifications dispatched after abnormal local run termination
+// have finished (primarily for deterministic testing).
+func WaitForAsyncWorkSettledNotifications() {
+	workSettledAsyncWG.Wait()
 }
 
 // AgentLocalWorkSettledHook reacts after a Local Run or steering input settles
@@ -37,24 +56,51 @@ type AgentWorkReconcileHook func(ctx context.Context) error
 // OnAgentLocalWorkSettled subscribes a hook invoked when an Agent's local work
 // settles or before a queued Run is claimed while a deferred switch is pending.
 func (s *Service) OnAgentLocalWorkSettled(hook AgentLocalWorkSettledHook) {
-	if hook != nil {
-		s.workSettledHooks = append(s.workSettledHooks, hook)
+	if s == nil || hook == nil {
+		return
 	}
+	s.hooksMu.Lock()
+	s.workSettledHooks = append(s.workSettledHooks, hook)
+	s.hooksMu.Unlock()
+
+	workSettledRegistryMu.Lock()
+	if !slices.Contains(workSettledRegistryServices, s) {
+		workSettledRegistryServices = append(workSettledRegistryServices, s)
+	}
+	workSettledRegistryMu.Unlock()
 }
 
 // OnAgentWorkReconcile subscribes a hook invoked after StartEpoch interrupts
 // earlier-epoch Runs.
 func (s *Service) OnAgentWorkReconcile(hook AgentWorkReconcileHook) {
-	if hook != nil {
-		s.reconcileHooks = append(s.reconcileHooks, hook)
+	if s == nil || hook == nil {
+		return
 	}
+	s.hooksMu.Lock()
+	s.reconcileHooks = append(s.reconcileHooks, hook)
+	s.hooksMu.Unlock()
+}
+
+func (s *Service) hasWorkSettledHooks() bool {
+	if s == nil {
+		return false
+	}
+	s.hooksMu.RLock()
+	defer s.hooksMu.RUnlock()
+	return len(s.workSettledHooks) > 0
 }
 
 func (s *Service) notifyAgentLocalWorkSettled(ctx context.Context, tenantID, agentActorID string) {
-	if s == nil || tenantID == "" || agentActorID == "" || len(s.workSettledHooks) == 0 {
+	if s == nil || tenantID == "" || agentActorID == "" {
 		return
 	}
-	for _, hook := range s.workSettledHooks {
+	s.hooksMu.RLock()
+	hooks := append([]AgentLocalWorkSettledHook(nil), s.workSettledHooks...)
+	s.hooksMu.RUnlock()
+	if len(hooks) == 0 {
+		return
+	}
+	for _, hook := range hooks {
 		if err := hook(ctx, tenantID, agentActorID); err != nil {
 			slog.WarnContext(ctx, "agent_runtime_state.work_settled_hook_failed",
 				"tenant_id", tenantID, "agent_actor_id", agentActorID, "error", err)
@@ -62,11 +108,102 @@ func (s *Service) notifyAgentLocalWorkSettled(ctx context.Context, tenantID, age
 	}
 }
 
+func snapshotWorkSettledServices() []*Service {
+	workSettledRegistryMu.RLock()
+	defer workSettledRegistryMu.RUnlock()
+	if len(workSettledRegistryServices) == 0 {
+		return nil
+	}
+	return append([]*Service(nil), workSettledRegistryServices...)
+}
+
+func pruneWorkSettledService(target *Service) {
+	workSettledRegistryMu.Lock()
+	defer workSettledRegistryMu.Unlock()
+	workSettledRegistryServices = slices.DeleteFunc(workSettledRegistryServices, func(candidate *Service) bool {
+		return candidate == target
+	})
+}
+
+// scheduleAgentLocalWorkSettledAfterTx schedules a post-commit settle callback
+// when an abnormal termination path (task_terminal, task_archived,
+// context_deleted, room_membership_revoked) cancels running local work inside a
+// caller-owned transaction for an Agent that has a pending deferred runtime
+// switch. Waiting on a FOR SHARE row lock on the already-modified Context row
+// guarantees the hook runs strictly after the caller's transaction commits (or
+// rolls back) without polling or lock-order inversion.
+func scheduleAgentLocalWorkSettledAfterTx(
+	ctx context.Context,
+	queries *store.Queries,
+	contextKey string,
+	terminated []store.TerminateAgentLocalRunsRow,
+) error {
+	if len(terminated) == 0 || queries == nil || strings.TrimSpace(contextKey) == "" {
+		return nil
+	}
+	services := snapshotWorkSettledServices()
+	if len(services) == 0 {
+		return nil
+	}
+	owner, err := queries.GetAgentExecutionContext(ctx, contextKey)
+	if isNoRows(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if owner.TenantID == "" || owner.AgentActorID == "" {
+		return nil
+	}
+	hasPending, err := queries.HasPendingAgentRuntimeSwitch(ctx, store.HasPendingAgentRuntimeSwitchParams{
+		TenantID: owner.TenantID,
+		ActorID:  owner.AgentActorID,
+	})
+	if err != nil || !hasPending {
+		return err
+	}
+	baseCtx := context.WithoutCancel(ctx)
+	tenantID, actorID := owner.TenantID, owner.AgentActorID
+	workSettledAsyncWG.Add(1)
+	go func() {
+		defer workSettledAsyncWG.Done()
+		waitCtx, cancel := context.WithTimeout(baseCtx, postCommitWorkSettledTimeout)
+		defer cancel()
+		for _, svc := range services {
+			if svc == nil || !svc.hasWorkSettledHooks() {
+				continue
+			}
+			if svc.pool != nil {
+				var exists int
+				err := svc.pool.QueryRow(
+					waitCtx,
+					`SELECT 1 FROM agent_execution_contexts WHERE context_key = $1 FOR SHARE`,
+					contextKey,
+				).Scan(&exists)
+				if err != nil {
+					if strings.Contains(err.Error(), "closed pool") {
+						pruneWorkSettledService(svc)
+					}
+					continue
+				}
+			}
+			svc.notifyAgentLocalWorkSettled(waitCtx, tenantID, actorID)
+		}
+	}()
+	return nil
+}
+
 func (s *Service) notifyAgentWorkReconcile(ctx context.Context) {
-	if s == nil || len(s.reconcileHooks) == 0 {
+	if s == nil {
 		return
 	}
-	for _, hook := range s.reconcileHooks {
+	s.hooksMu.RLock()
+	hooks := append([]AgentWorkReconcileHook(nil), s.reconcileHooks...)
+	s.hooksMu.RUnlock()
+	if len(hooks) == 0 {
+		return
+	}
+	for _, hook := range hooks {
 		if err := hook(ctx); err != nil {
 			slog.WarnContext(ctx, "agent_runtime_state.work_reconcile_hook_failed", "error", err)
 		}

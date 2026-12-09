@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -245,8 +247,13 @@ func TestPreviewChatConcurrencyBusyAndLoopbackCompleter(t *testing.T) {
 		t.Fatalf("ResolveLocalInferenceURL base = %q, err=%v", got, err)
 	}
 
-	// Verify X-oMLX-Cache-Store: off, no tools key, max_tokens <= 512.
+	// Verify X-oMLX-Cache-Store: off, non-empty model, no tools key, max_tokens <= 512.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"mlx-community/Qwen3-4B-4bit"}]}`))
+			return
+		}
 		if r.URL.Path != "/v1/chat/completions" {
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
@@ -256,6 +263,9 @@ func TestPreviewChatConcurrencyBusyAndLoopbackCompleter(t *testing.T) {
 		var payload map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Errorf("decode payload: %v", err)
+		}
+		if model, _ := payload["model"].(string); model != "mlx-community/Qwen3-4B-4bit" {
+			t.Errorf("model = %q, want mlx-community/Qwen3-4B-4bit", model)
 		}
 		if _, hasTools := payload["tools"]; hasTools {
 			t.Errorf("sandbox completion request must never include tools")
@@ -374,8 +384,12 @@ func TestLoopbackCompleterIgnoresHTTPProxy(t *testing.T) {
 	t.Setenv("HTTP_PROXY", proxySrv.URL)
 	t.Setenv("http_proxy", proxySrv.URL)
 
-	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"mlx-community/Qwen3-4B-4bit"}]}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"direct-loopback"}}]}`))
 	}))
 	defer targetSrv.Close()
@@ -393,5 +407,186 @@ func TestLoopbackCompleterIgnoresHTTPProxy(t *testing.T) {
 	}
 	if proxyHit {
 		t.Fatal("LoopbackCompleter sent request through HTTP_PROXY instead of bypassing proxy")
+	}
+}
+
+func TestLoopbackCompleterOMLXBearerAuthAndServedModelResolution(t *testing.T) {
+	t.Parallel()
+
+	const expectedKey = "omlx-preview-secret-711"
+	const servedModel = "mlx-community/Qwen3-8B-4bit"
+
+	var sawModelsAuth string
+	var sawChatAuth string
+	var sawChatModel string
+	var modelsHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+expectedKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"unauthorized"}}`))
+			return
+		}
+		if r.Header.Get(PreviewCacheStoreHeader) != "off" {
+			t.Errorf("missing %s header on %s", PreviewCacheStoreHeader, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/models" {
+			modelsHits++
+			sawModelsAuth = r.Header.Get("Authorization")
+			_, _ = w.Write([]byte(`{"data":[{"id":"bge-m3-embeddings"},{"id":"` + servedModel + `"}]}`))
+			return
+		}
+		if r.URL.Path == "/v1/chat/completions" {
+			sawChatAuth = r.Header.Get("Authorization")
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode chat body: %v", err)
+			}
+			model, _ := payload["model"].(string)
+			sawChatModel = model
+			if model != servedModel {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"message":"model not found"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"Authenticated sandbox reply"}}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	// 1. Descriptor with api_key + chat_model routes default endpoint to descriptor base_url with Bearer auth.
+	stateDir := t.TempDir()
+	localModelsDir := filepath.Join(stateDir, "local-models")
+	if err := os.MkdirAll(localModelsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	descriptorPath := filepath.Join(localModelsDir, "omlx-runtime.json")
+	writeDescriptor := func(doc map[string]any) {
+		t.Helper()
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(descriptorPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeDescriptor(map[string]any{
+		"version":    1,
+		"base_url":   srv.URL,
+		"api_key":    expectedKey,
+		"chat_model": servedModel,
+	})
+
+	completer, err := NewLoopbackCompleterWithOptions(LoopbackCompleterOptions{
+		Timeout: 5 * time.Second,
+		EnvLookup: func(key string) string {
+			if key == "LINGER_OMLX_DESCRIPTOR_FILE" {
+				return descriptorPath
+			}
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLoopbackCompleterWithOptions: %v", err)
+	}
+	reply, err := completer.Complete(context.Background(), PreviewCompletionRequest{
+		SystemPrompt: "sandbox",
+		Messages:     []PreviewMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil || reply != "Authenticated sandbox reply" {
+		t.Fatalf("Complete via descriptor chat_model = %q, err=%v", reply, err)
+	}
+	if sawChatAuth != "Bearer "+expectedKey || sawChatModel != servedModel || modelsHits != 0 {
+		t.Fatalf("unexpected descriptor auth/model: auth=%q model=%q modelsHits=%d", sawChatAuth, sawChatModel, modelsHits)
+	}
+
+	// 2. Sibling discovery via TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE with empty chat_model probes /v1/models with Bearer auth.
+	writeDescriptor(map[string]any{
+		"version":  1,
+		"base_url": srv.URL,
+		"api_key":  expectedKey,
+	})
+	mediaGatewayPath := filepath.Join(stateDir, "local-media", "gateway.json")
+	completerViaGateway, err := NewLoopbackCompleterWithOptions(LoopbackCompleterOptions{
+		Timeout: 5 * time.Second,
+		EnvLookup: func(key string) string {
+			if key == "TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE" {
+				return mediaGatewayPath
+			}
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLoopbackCompleterWithOptions via gateway sibling: %v", err)
+	}
+	reply2, err := completerViaGateway.Complete(context.Background(), PreviewCompletionRequest{
+		SystemPrompt: "sandbox",
+		Messages:     []PreviewMessage{{Role: "user", Content: "probe"}},
+	})
+	if err != nil || reply2 != "Authenticated sandbox reply" {
+		t.Fatalf("Complete via /v1/models discovery = %q, err=%v", reply2, err)
+	}
+	if sawModelsAuth != "Bearer "+expectedKey || modelsHits != 1 || sawChatModel != servedModel {
+		t.Fatalf("unexpected /v1/models discovery: modelsAuth=%q hits=%d model=%q", sawModelsAuth, modelsHits, sawChatModel)
+	}
+
+	// 3. Never leaks descriptor API key to a different loopback server on another port.
+	var otherAuth string
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"other-local-model"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"other-ok"}}]}`))
+	}))
+	defer otherSrv.Close()
+	otherCompleter, err := NewLoopbackCompleterWithOptions(LoopbackCompleterOptions{
+		Endpoint:       otherSrv.URL,
+		Timeout:        5 * time.Second,
+		DescriptorFile: descriptorPath,
+		EnvLookup:      func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("otherCompleter: %v", err)
+	}
+	if got, err := otherCompleter.Complete(context.Background(), PreviewCompletionRequest{
+		SystemPrompt: "sandbox",
+		Messages:     []PreviewMessage{{Role: "user", Content: "hi"}},
+	}); err != nil || got != "other-ok" {
+		t.Fatalf("otherCompleter = %q, err=%v", got, err)
+	}
+	if otherAuth != "" {
+		t.Fatalf("oMLX API key leaked to unrelated loopback port: Authorization=%q", otherAuth)
+	}
+
+	// 4. Empty /v1/models with no configured model returns clear ErrPreviewModelUnavailable.
+	emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		t.Errorf("chat completions must not be called when no model is loaded")
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer emptySrv.Close()
+	emptyCompleter, err := NewLoopbackCompleterWithOptions(LoopbackCompleterOptions{
+		Endpoint:  emptySrv.URL,
+		Timeout:   5 * time.Second,
+		EnvLookup: func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("emptyCompleter: %v", err)
+	}
+	if _, err := emptyCompleter.Complete(context.Background(), PreviewCompletionRequest{
+		SystemPrompt: "sandbox",
+		Messages:     []PreviewMessage{{Role: "user", Content: "hi"}},
+	}); !errors.Is(err, ErrPreviewModelUnavailable) {
+		t.Fatalf("empty /v1/models err = %v, want ErrPreviewModelUnavailable", err)
 	}
 }

@@ -11,6 +11,25 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
+// IsValidReasoningEffortToken reports whether value matches the canonical
+// reasoning_effort grammar (^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$).
+func IsValidReasoningEffortToken(value string) bool {
+	return isValidReasoningEffortToken(value)
+}
+
+// MatchesModelSourceSwitchScope reports whether an Agent participates in a
+// model-source switch constrained by onlyRuntimeType.
+func MatchesModelSourceSwitchScope(onlyRuntimeType, runtimeType, runtimeModel string) bool {
+	return matchesModelSourceSwitchScope(onlyRuntimeType, runtimeType, runtimeModel)
+}
+
+// MatchesComputerAgentScope reports whether an Agent matches the requested
+// bulk-switch scope and optional explicit selected Agent IDs.
+func MatchesComputerAgentScope(scope ComputerAgentScope, agentIDs []string, actorID, agentManagementID, agentType string, followsAnotherMe bool) bool {
+	effectiveScope, targetSet := normalizeAgentTargetSet(scope, agentIDs)
+	return matchesComputerAgentScope(effectiveScope, targetSet, actorID, agentManagementID, agentType, followsAnotherMe)
+}
+
 // matchesModelSourceSwitchScope reports whether an Agent should participate in
 // a model-source switch. When onlyRuntimeType is "pi" (direct-Pi BYOK/local),
 // legacy BYOK Agents still parked on claude/codex with a localmodels-byok
@@ -485,7 +504,15 @@ func (s *Service) SwitchComputerRuntime(ctx context.Context, input ComputerRunti
 				})
 				continue
 			case BusyAgentPolicySkip:
-				if alreadyMatches && !row.PendingRuntimeType.Valid {
+				if alreadyMatches {
+					if row.PendingRuntimeType.Valid {
+						if _, err := queries.ClearAgentPendingRuntimeSwitch(ctx, store.ClearAgentPendingRuntimeSwitchParams{
+							ActorID: placement.ActorID, TenantID: input.TenantID,
+						}); err != nil {
+							return ComputerRuntimeSwitchResult{}, err
+						}
+						directoryChanged = true
+					}
 					continue
 				}
 				result.SkippedAgents = append(result.SkippedAgents, AffectedComputerAgent{
@@ -626,7 +653,7 @@ func (s *Service) ApplyPendingRuntimeSwitchIfIdle(ctx context.Context, tenantID,
 		row.RuntimeModel == targetModel &&
 		row.RuntimeReasoningEffort.String == targetEffort
 
-	var notifyAgentID string
+	var notifyAgentIDs []string
 	if alreadyMatches {
 		if _, err := queries.ClearAgentPendingRuntimeSwitch(ctx, store.ClearAgentPendingRuntimeSwitchParams{
 			ActorID: agentActorID, TenantID: tenantID,
@@ -675,7 +702,27 @@ func (s *Service) ApplyPendingRuntimeSwitchIfIdle(ctx context.Context, tenantID,
 				return err
 			}
 		}
-		notifyAgentID = row.AgentManagementID.String
+		if row.AgentManagementID.String != "" {
+			notifyAgentIDs = append(notifyAgentIDs, row.AgentManagementID.String)
+		}
+	}
+
+	if row.AgentType == "anotherme" {
+		syncedFollowers, err := syncAnotherMeDeferredFollowersTx(
+			ctx,
+			queries,
+			tenantID,
+			row.CreatedByActorID,
+			row.ComputerID.String,
+			row.WorkspaceGrantID.String,
+			targetRuntime,
+			targetModel,
+			targetEffort,
+		)
+		if err != nil {
+			return err
+		}
+		notifyAgentIDs = append(notifyAgentIDs, syncedFollowers...)
 	}
 
 	if err := createTenantAgentDirectoryDeliveries(ctx, queries, tenantID); err != nil {
@@ -684,10 +731,126 @@ func (s *Service) ApplyPendingRuntimeSwitchIfIdle(ctx context.Context, tenantID,
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	if notifyAgentID != "" {
-		s.NotifyAgentRegistrationChanged(ctx, notifyAgentID)
+	if len(notifyAgentIDs) > 0 {
+		s.NotifyAgentRegistrationsChanged(ctx, notifyAgentIDs)
 	}
 	return nil
+}
+
+// syncAnotherMeDeferredFollowersTx keeps General Agents configured with
+// follows_another_me_runtime=true aligned when Another Me's deferred runtime
+// switch takes effect. Idle followers switch immediately; busy followers have
+// their pending_runtime_* updated (or cleared if already matching) so they
+// converge atomically as soon as their active runs settle. Locks are acquired
+// in actor_id order strictly after Another Me to match SwitchComputerRuntime
+// and ExecuteTenantAgentUpdate.
+func syncAnotherMeDeferredFollowersTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, sponsorActorID, computerID, workspaceGrantID, runtimeType, model, reasoningEffort string,
+) ([]string, error) {
+	followerIDs, err := queries.ListSponsorRuntimeFollowerActorIDs(ctx, store.ListSponsorRuntimeFollowerActorIDsParams{
+		TenantID:         tenantID,
+		SponsorActorID:   sponsorActorID,
+		ComputerID:       computerID,
+		WorkspaceGrantID: workspaceGrantID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	effortText := textValue(reasoningEffort)
+	var updated []string
+	for _, followerID := range followerIDs {
+		if err := queries.AcquireAdvisoryTransactionLock(ctx, tenantID+"|agent-update|"+followerID); err != nil {
+			return nil, err
+		}
+		if err := queries.AcquireAdvisoryTransactionLock(ctx, "agent-skill-bindings|"+followerID); err != nil {
+			return nil, err
+		}
+		follower, err := queries.GetAgentRegistrationForUpdate(ctx, store.GetAgentRegistrationForUpdateParams{
+			ActorID: followerID, TenantID: tenantID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if follower.Status != "active" || follower.AgentType != "general" ||
+			follower.CreatedByActorID != sponsorActorID || !follower.FollowsAnotherMeRuntime ||
+			follower.ComputerID.String != computerID || follower.WorkspaceGrantID.String != workspaceGrantID {
+			continue
+		}
+		matches := followerRuntimeMatches(follower, runtimeType, model, effortText)
+		pendingWork, err := queries.HasPendingAgentLocalWork(ctx, store.HasPendingAgentLocalWorkParams{
+			TenantID: tenantID, AgentActorID: followerID,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if pendingWork {
+			if matches {
+				if follower.PendingRuntimeType.Valid {
+					if _, err := queries.ClearAgentPendingRuntimeSwitch(ctx, store.ClearAgentPendingRuntimeSwitchParams{
+						ActorID: followerID, TenantID: tenantID,
+					}); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
+			pendingAlreadyMatches := follower.PendingRuntimeType.Valid &&
+				follower.PendingRuntimeType.String == runtimeType &&
+				follower.PendingRuntimeModel.String == model &&
+				follower.PendingRuntimeReasoningEffort.String == reasoningEffort
+			if !pendingAlreadyMatches {
+				if _, err := queries.SetAgentPendingRuntimeSwitch(ctx, store.SetAgentPendingRuntimeSwitchParams{
+					ActorID:                       followerID,
+					TenantID:                      tenantID,
+					PendingRuntimeType:            runtimeType,
+					PendingRuntimeModel:           model,
+					PendingRuntimeReasoningEffort: effortText,
+				}); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		if matches {
+			if follower.PendingRuntimeType.Valid {
+				if _, err := queries.ClearAgentPendingRuntimeSwitch(ctx, store.ClearAgentPendingRuntimeSwitchParams{
+					ActorID: followerID, TenantID: tenantID,
+				}); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		changed, err := queries.ApplyAgentConfigurationUpdate(ctx, store.ApplyAgentConfigurationUpdateParams{
+			ActorID:                 followerID,
+			TenantID:                tenantID,
+			ExpectedRevision:        follower.ConfigurationRevision,
+			NextRevision:            follower.ConfigurationRevision + 1,
+			Description:             follower.Description,
+			Instructions:            follower.Instructions,
+			RuntimeModel:            model,
+			RuntimeReasoningEffort:  effortText,
+			ComputerID:              computerID,
+			LocalRuntimeType:        runtimeType,
+			WorkspaceGrantID:        workspaceGrantID,
+			FollowsAnotherMeRuntime: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if changed != 1 {
+			return nil, ErrAgentConfigurationConflict
+		}
+		if follower.AgentManagementID.String != "" {
+			updated = append(updated, follower.AgentManagementID.String)
+		}
+	}
+	return updated, nil
 }
 
 // ReconcilePendingRuntimeSwitches scans active Agents with a persisted pending

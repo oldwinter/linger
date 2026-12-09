@@ -577,4 +577,125 @@ describe("vision-indexer", () => {
     ]);
     expect(degraded.extracted_text).toContain("Visible fallback OCR line");
   });
+
+  it("authenticates managed oMLX local_vlm with Bearer token from omlx-runtime.json and aligns wireID to servedID (#711)", async () => {
+    const expectedKey = "omlx-recall-vlm-secret-711";
+    const servedVlm = "mlx-community/Qwen3.5-VL-4B-4bit";
+    const seenCalls: Array<{
+      path: string;
+      auth: string | undefined;
+      model?: string;
+    }> = [];
+
+    const server = http.createServer((req, res) => {
+      const auth = req.headers.authorization;
+      if (auth !== `Bearer ${expectedKey}`) {
+        seenCalls.push({ path: req.url ?? "", auth });
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Unauthorized" } }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/v1/models") {
+        seenCalls.push({ path: "/v1/models", auth });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [{ id: "whisper-large-v3-asr" }, { id: servedVlm }],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const payload = JSON.parse(
+            Buffer.concat(chunks).toString("utf8") || "{}",
+          ) as { model?: string };
+          seenCalls.push({
+            path: "/v1/chat/completions",
+            auth,
+            model: payload.model,
+          });
+          if (payload.model !== servedVlm) {
+            res.writeHead(404, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { message: "model not found" } }));
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      summary: "Authenticated VLM redline review",
+                      extracted_text: "LingerX Dashboard Redlines",
+                      visual_tags: ["figma", "redlines"],
+                      dominant_colors: ["warm-gray"],
+                      urls: [],
+                    }),
+                  },
+                },
+              ],
+            }),
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    openServers.push(server);
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const dir = tempDirectory();
+    const descriptorPath = path.join(dir, "omlx-runtime.json");
+    writeFileSync(
+      descriptorPath,
+      JSON.stringify({
+        version: 1,
+        base_url: baseUrl,
+        api_key: expectedKey,
+        chat_model: servedVlm,
+      }),
+      { mode: 0o600 },
+    );
+
+    const indexer = new LocalVisionIndexer({
+      descriptorFile: descriptorPath,
+      env: {},
+    });
+
+    // Default :8000 + wireID with "--" resolves to descriptor base_url, Bearer auth, and servedID.
+    const wireResult = await indexer.indexFrame(sampleFrame(), {
+      indexingMode: "local_vlm",
+      localVlmUrl: DEFAULT_SCREEN_RECALL_CONFIG.localVlmUrl,
+      localVlmModelId: "mlx-community--Qwen3.5-VL-4B-4bit",
+      localOcrUrl: null,
+      inferenceTimeoutMs: 5_000,
+    });
+    expect(wireResult.summary).toBe("Authenticated VLM redline review");
+
+    // "auto" also queries /v1/models with Bearer auth and avoids non-chat ASR models.
+    const autoResult = await indexer.indexFrame(sampleFrame(), {
+      indexingMode: "local_vlm",
+      localVlmUrl: `${baseUrl}/v1/chat/completions`,
+      localVlmModelId: "auto",
+      localOcrUrl: null,
+      inferenceTimeoutMs: 5_000,
+    });
+    expect(autoResult.summary).toBe("Authenticated VLM redline review");
+    expect(seenCalls.length).toBeGreaterThanOrEqual(2);
+    for (const call of seenCalls) {
+      expect(call.auth).toBe(`Bearer ${expectedKey}`);
+      if (call.path === "/v1/chat/completions") {
+        expect(call.model).toBe(servedVlm);
+      }
+    }
+  });
 });

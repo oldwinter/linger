@@ -17,7 +17,10 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { ComputerPicker } from "@/features/local-models/computer-picker";
-import { localModelsQueryKey } from "@/features/local-models/local-models-queries";
+import {
+  localModelsQueryKey,
+  type LocalModel,
+} from "@/features/local-models/local-models-queries";
 import { localSwitchTargets } from "@/features/local-models/local-models-rules";
 import { useActiveComputer } from "@/features/settings/use-active-computer";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -52,6 +55,32 @@ interface ModelArenaForgePageContentProps extends ModelArenaForgePageProps {
   readonly inRouter: boolean;
   readonly queryComputerId?: string;
   readonly onSelectQueryComputer?: (computerId: string) => void;
+}
+
+/**
+ * Resolves the OpenAI-compatible inference model identifier for a local model.
+ * Managed oMLX rows expose a sanitized wire ID (`/` replaced with `--`) in
+ * `model.id`, whereas oMLX `/v1/chat/completions` expects the served ID stored
+ * in `pi_model` (after the provider prefix) or `model.name`.
+ */
+export function resolveLocalArenaModelId(
+  model: Pick<LocalModel, "id" | "name" | "pi_model" | "engine">,
+): string {
+  if (model.engine?.toLowerCase() === "omlx") {
+    const piModel = model.pi_model?.trim() ?? "";
+    const slashIndex = piModel.indexOf("/");
+    if (slashIndex > 0) {
+      const served = piModel.slice(slashIndex + 1).trim();
+      if (served.length > 0) {
+        return served;
+      }
+    }
+    const name = model.name?.trim();
+    if (name && name.length > 0) {
+      return name;
+    }
+  }
+  return model.id;
 }
 
 function RouterAwareModelArenaForgePage(props: ModelArenaForgePageProps) {
@@ -153,7 +182,16 @@ function ModelArenaForgePageContent({
   const installedModelIds = useMemo(() => {
     const view = localModelsQuery.data;
     if (!view) return [];
-    return localSwitchTargets(view).map((model) => model.id);
+    const seen = new Set<string>();
+    const resolved: string[] = [];
+    for (const model of localSwitchTargets(view)) {
+      const id = resolveLocalArenaModelId(model);
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        resolved.push(id);
+      }
+    }
+    return resolved;
   }, [localModelsQuery.data]);
 
   const availableModels = availableModelsProp ?? installedModelIds;
