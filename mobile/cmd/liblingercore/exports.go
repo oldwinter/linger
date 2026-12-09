@@ -97,7 +97,7 @@ func (h cHostBridge) CallHost(reqJSON []byte) ([]byte, error) {
 		if resp.ptr != nil {
 			C.free(unsafe.Pointer(resp.ptr))
 		}
-		return nil, nil
+		return nil, errors.New("liblingercore: host bridge returned empty response")
 	}
 	defer C.free(unsafe.Pointer(resp.ptr))
 	if resp.len > C.size_t(maxCABIInputBytes) || resp.len > C.size_t(math.MaxInt32) {

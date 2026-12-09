@@ -35,10 +35,12 @@ class KeystoreSecretStore(context: Context) {
 
         val iv = blob.copyOfRange(1, 1 + GCM_IV_BYTES)
         val ciphertext = blob.copyOfRange(1 + GCM_IV_BYTES, blob.size)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-        cipher.updateAAD(key.toByteArray(StandardCharsets.UTF_8))
-        return runCatching { cipher.doFinal(ciphertext) }.getOrNull()
+        return runCatching {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.updateAAD(key.toByteArray(StandardCharsets.UTF_8))
+            cipher.doFinal(ciphertext)
+        }.getOrNull()
     }
 
     fun set(key: String, value: ByteArray) = synchronized(lock) {

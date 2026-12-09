@@ -71,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.DecisionCardDto
+import dev.oldwinter.lingerx.core.DecisionCommand
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.MessageDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
@@ -314,8 +315,8 @@ fun RoomChatScreen(
                                 card = msg.card,
                                 actorAvatars = detail.actorAvatars,
                                 justNowLabel = justNowLabel,
-                                onSkip = { onDecideCard(msg.card.decisionId, "denied", msg.card.version) },
-                                onAllow = { onDecideCard(msg.card.decisionId, "approved", msg.card.version) },
+                                onSkip = { onDecideCard(msg.card.decisionId, DecisionCommand.DENY, msg.card.version) },
+                                onAllow = { onDecideCard(msg.card.decisionId, DecisionCommand.APPROVE, msg.card.version) },
                                 onFeedback = { approved ->
                                     onShowToast(if (approved) approvedToast else skippedToast, null, null)
                                 },
@@ -904,10 +905,11 @@ fun ApprovalCardBox(
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     var expanded by remember(card.decisionId) { mutableStateOf(defaultExpanded) }
-    val command = remember(card) { card.extractedCommand() }
-    val cwd = remember(card) { card.extractedCwd() }
-    val diff = remember(card) { card.extractedDiff() }
-    val hasDetails = !command.isNullOrBlank() || !diff.isNullOrBlank()
+    val details = remember(card) { card.approvalDetails() }
+    val command = details.command
+    val cwd = details.cwd
+    val diff = details.diff
+    val hasExpandableDetails = details.hasExpandableDetails
     val shape = TownTheme.shapes.card
 
     Column(
@@ -949,6 +951,16 @@ fun ApprovalCardBox(
             }
         }
 
+        if (!details.tool.isNullOrBlank()) {
+            Text(
+                text = stringResource(R.string.chat_approval_tool_label) + " · " + details.tool,
+                style = TownTheme.typography.badge,
+                color = colors.inkMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
         if (!command.isNullOrBlank()) {
             Row(
                 modifier = Modifier
@@ -986,11 +998,11 @@ fun ApprovalCardBox(
             )
         }
 
-        if (hasDetails && !diff.isNullOrBlank()) {
+        if (hasExpandableDetails) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 34.dp)
+                    .heightIn(min = TownTheme.spacing.touchTarget)
                     .clip(RoundedCornerShape(6.dp))
                     .clickable(role = Role.Button) {
                         haptics?.tick()
@@ -1015,7 +1027,45 @@ fun ApprovalCardBox(
             }
 
             AnimatedVisibility(visible = expanded) {
-                UnifiedDiffPlate(diff = diff)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!command.isNullOrBlank() && (command.contains('\n') || command.length > 48)) {
+                        Text(
+                            text = command,
+                            style = TownTheme.typography.code,
+                            color = colors.ink,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.muted)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    }
+                    if (!diff.isNullOrBlank()) {
+                        UnifiedDiffPlate(diff = diff)
+                    }
+                    if (!details.scriptBody.isNullOrBlank()) {
+                        ApprovalScriptPlate(
+                            path = details.scriptPath,
+                            body = details.scriptBody,
+                        )
+                    }
+                    if (!details.rationale.isNullOrBlank()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = stringResource(R.string.chat_approval_rationale_label),
+                                style = TownTheme.typography.badge,
+                                color = colors.inkMuted,
+                            )
+                            Text(
+                                text = details.rationale,
+                                style = TownTheme.typography.meta,
+                                color = colors.ink,
+                                maxLines = 6,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -1112,6 +1162,44 @@ private fun UnifiedDiffPlate(diff: String) {
                     .fillMaxWidth()
                     .background(bg)
                     .padding(horizontal = 10.dp, vertical = 1.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ApprovalScriptPlate(path: String?, body: String?) {
+    val colors = TownTheme.colors
+    val text = body.orEmpty()
+    val lines = remember(text) { text.lines().take(14) }
+    val label = stringResource(R.string.chat_approval_script_label) +
+        if (path.isNullOrBlank()) "" else " · " + path
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(colors.codePlateBg)
+            .padding(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = label,
+            style = TownTheme.typography.badge,
+            color = colors.codePlateMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 10.dp),
+        )
+        lines.forEach { line ->
+            Text(
+                text = line,
+                style = TownTheme.typography.code.copy(fontSize = 10.5.sp, lineHeight = 15.5.sp),
+                color = colors.codePlateInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp),
             )
         }
     }

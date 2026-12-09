@@ -22,6 +22,8 @@
     <string name="common_auto">Auto</string>
     <string name="common_close">Close</string>
     <string name="common_just_now">Just now</string>
+    <string name="common_default_agent">Assistant</string>
+    <string name="common_default_room">Room</string>
 
     <!-- Language autonyms (XML character entities keep values/strings.xml ASCII-only) -->
     <string name="lang_en">EN</string>
@@ -71,6 +73,9 @@
     <string name="chat_send_a11y">Send message</string>
     <string name="chat_approval_pending">Waiting for approval</string>
     <string name="chat_approval_details">View details</string>
+    <string name="chat_approval_tool_label">Tool</string>
+    <string name="chat_approval_script_label">Script</string>
+    <string name="chat_approval_rationale_label">Why</string>
     <string name="chat_approval_allow">Allow</string>
     <string name="chat_approval_skip">Skip</string>
     <string name="chat_approval_approved">Allowed</string>
@@ -93,6 +98,8 @@
     <string name="chat_attach_coming_soon">Coming soon</string>
     <string name="chat_empty_room">Send a message or mention an agent to get started.</string>
     <string name="chat_copy_hint">Copy message</string>
+    <string name="chat_direct_open_failed">Unable to open direct chat</string>
+    <string name="chat_demo_direct_intro">Ready whenever you are. Share a task or question and we will pick it up right away.</string>
 
     <!-- Connect & Pairing screen -->
     <string name="connect_title">Connect your desktop</string>
@@ -100,7 +107,15 @@
     <string name="connect_flash_a11y">Toggle flashlight</string>
     <string name="connect_nearby_heading">Nearby desktop</string>
     <string name="connect_lan_tls">LAN · TLS 1.3</string>
+    <string name="connect_lan_http">LAN · HTTP (Unencrypted)</string>
     <string name="connect_pair_action">Pair</string>
+    <string name="connect_pin_verify_action">Verify host</string>
+    <string name="connect_pin_verifying">Verifying host…</string>
+    <string name="connect_pin_verify_required">Verify the host to pair securely.</string>
+    <string name="connect_pin_confirm_action">Confirm &amp; pair</string>
+    <string name="connect_pin_fingerprint_label">TLS fingerprint</string>
+    <string name="connect_pin_fingerprint_hint">Match this code with the desktop pairing window before confirming.</string>
+    <string name="connect_core_unavailable">Core engine is unavailable on this build. Cannot connect to a real host.</string>
     <string name="connect_pair_code">6-digit pairing code</string>
     <string name="connect_manual_url">Tailscale or manual URL</string>
     <string name="connect_direct_login">Sign in with account</string>
@@ -137,6 +152,10 @@
     <string name="voice_minimized_status">In voice · %1$s</string>
     <string name="voice_demo_user_caption">Walk me through the latest release checks.</string>
     <string name="voice_demo_agent_caption">Checks are green. Ready to merge whenever you say.</string>
+    <string name="voice_demo_user_caption_2">How is the arm64-v8a binary size looking after the NDK bump?</string>
+    <string name="voice_demo_agent_caption_2">Stripped liblingercore.so holds at 8.3 MB with 16 KB page alignment verified.</string>
+    <string name="voice_demo_user_caption_3">Keep watching Studio Mac while I review the Rooms inbox.</string>
+    <string name="voice_demo_agent_caption_3">Copy that. Minimize anytime and I will keep the session warm.</string>
 
     <!-- Live & Terminals -->
     <string name="live_title">Live</string>
@@ -160,12 +179,14 @@
     <string name="work_add_note_hint">Capture a quick note…</string>
     <string name="work_add_note_action">Add</string>
     <string name="work_empty">Nothing here yet</string>
+    <string name="work_sync_failed">Couldn\'t sync that change. Try again.</string>
     <string name="work_status_in_progress">In progress</string>
     <string name="work_status_open">Open</string>
     <string name="work_status_done">Done</string>
     <string name="library_tab_agents">Agents</string>
     <string name="library_tab_docs">Docs</string>
     <string name="library_agent_chat_hint">Open chat</string>
+    <string name="library_doc_default_summary">Workspace document</string>
     <string name="library_empty">Nothing in library yet</string>
 
     <!-- More / Settings -->

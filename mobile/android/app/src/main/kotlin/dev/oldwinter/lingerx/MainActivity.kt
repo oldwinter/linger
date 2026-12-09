@@ -53,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.LingerAppViewModel
@@ -112,7 +113,10 @@ class MainActivity : ComponentActivity() {
             val isConnectCamera = state.route is AppRoute.Connect
 
             LaunchedEffect(osDark) {
-                viewModel.ensureStarted(osIsDark = osDark, startInDemo = true)
+                // Never fall into demo on cold start (#620): an unpaired device
+                // belongs on the Connect screen, and a deep link delivered with
+                // the intent is replayed by ensureStarted once the core is live.
+                viewModel.ensureStarted(osIsDark = osDark, startInDemo = false)
             }
 
             // Keep edge-to-edge transparent system bars synced with Town light/dark
@@ -478,11 +482,15 @@ private fun LingerRootRouter(
                     isDark = isDark,
                     busy = state.busy,
                     errorMessage = state.bannerError,
+                    pinProbe = state.pinProbe,
+                    pinProbeBusy = state.pinProbeBusy,
                     cameraPermissionGranted = cameraGranted,
                     onPairHost = { viewModel.enableDemoAndEnter() },
-                    onPairWithPin = { url, pin, allowHttp ->
-                        viewModel.pairWithPin(url, pin, allowPlainHttp = allowHttp)
+                    onPairWithPin = { url, pin, confirmedFp, allowHttp ->
+                        viewModel.pairWithPin(url, pin, confirmedFp, allowHttp)
                     },
+                    onProbePin = { url, allowHttp -> viewModel.probePin(url, allowHttp) },
+                    onClearPinProbe = { viewModel.clearPinProbe() },
                     onPairWithUri = { uri, allowHttp ->
                         viewModel.pairWithUri(uri, allowHttp)
                     },
@@ -533,7 +541,7 @@ private fun LingerRootRouter(
                     ?: room?.memberPreview?.firstOrNull { it.id == dest.agentId }?.displayName
                     ?: state.libraryScope.agents.firstOrNull { it.actor.id == dest.agentId }?.actor?.displayName
                     ?: room?.directPeer?.displayName
-                    ?: "Scout"
+                    ?: stringResource(R.string.common_default_agent)
                 VoiceScreen(
                     roomName = dest.roomName,
                     agentId = dest.agentId,

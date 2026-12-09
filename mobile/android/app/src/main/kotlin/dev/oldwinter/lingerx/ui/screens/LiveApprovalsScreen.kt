@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.BlockedTerminalDto
+import dev.oldwinter.lingerx.core.DecisionCommand
 import dev.oldwinter.lingerx.core.LiveScopeDto
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
@@ -229,7 +230,7 @@ fun LiveApprovalsScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 36.dp)
+                                    .heightIn(min = TownTheme.spacing.touchTarget)
                                     .clip(RoundedCornerShape(8.dp))
                                     .clickable(role = Role.Button) {
                                         haptics?.tick()
@@ -288,12 +289,12 @@ fun LiveApprovalsScreen(
                                 defaultExpanded = index == 0,
                                 onSkip = {
                                     haptics?.confirm()
-                                    onDecideCard(item.roomId, item.card.decisionId, "denied", item.card.version)
+                                    onDecideCard(item.roomId, item.card.decisionId, DecisionCommand.DENY, item.card.version)
                                     onShowToast(skippedToast)
                                 },
                                 onAllow = {
                                     haptics?.confirm()
-                                    onDecideCard(item.roomId, item.card.decisionId, "approved", item.card.version)
+                                    onDecideCard(item.roomId, item.card.decisionId, DecisionCommand.APPROVE, item.card.version)
                                     onShowToast(approvedToast)
                                 },
                             )

@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.PreviewVoiceMediaController
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
+import dev.oldwinter.lingerx.core.VoiceLiveState
 import dev.oldwinter.lingerx.core.VoiceMediaController
 import dev.oldwinter.lingerx.core.VoicePreparedSessionDto
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
@@ -108,13 +109,23 @@ fun VoiceScreen(
     }
 
     val useLocalizedDemoCaptions = liveState.isDemo || preparedSession?.demo == true || !liveState.connected
+    val userCaptionRes = when (liveState.demoCaptionStep % VoiceLiveState.DEMO_CAPTION_COUNT) {
+        1 -> R.string.voice_demo_user_caption_2
+        2 -> R.string.voice_demo_user_caption_3
+        else -> R.string.voice_demo_user_caption
+    }
+    val agentCaptionRes = when (liveState.demoCaptionStep % VoiceLiveState.DEMO_CAPTION_COUNT) {
+        1 -> R.string.voice_demo_agent_caption_2
+        2 -> R.string.voice_demo_agent_caption_3
+        else -> R.string.voice_demo_agent_caption
+    }
     val userCaption = if (useLocalizedDemoCaptions) {
-        stringResource(R.string.voice_demo_user_caption)
+        stringResource(userCaptionRes)
     } else {
         liveState.previousUserUtterance
     }
     val agentCaption = if (useLocalizedDemoCaptions) {
-        stringResource(R.string.voice_demo_agent_caption)
+        stringResource(agentCaptionRes)
     } else {
         liveState.activeAgentCaption
     }

@@ -727,6 +727,172 @@ func (s *AppStore) ResumeWaitingWorkItem(ctx context.Context, workItemID string,
 	return updated, nil
 }
 
+// TransitionWorkItemState transitions a Work Item's state (e.g. "done" or "open")
+// via TeamHub and updates the local store snapshot + cache.
+func (s *AppStore) TransitionWorkItemState(ctx context.Context, workItemID, nextState string, expectedVersion int64) (api.WorkItem, error) {
+	client := s.Client()
+	if client == nil {
+		err := errors.New(i18n.T("state.err.not_connected"))
+		s.SetTransientError(err.Error())
+		return api.WorkItem{}, err
+	}
+	targetID := strings.TrimSpace(workItemID)
+	targetState := strings.TrimSpace(nextState)
+	if targetID == "" || targetState == "" {
+		return api.WorkItem{}, errors.New("state: work_item_id and state are required")
+	}
+	if expectedVersion <= 0 {
+		s.mu.RLock()
+		for _, wi := range s.workItems {
+			if wi.ID == targetID {
+				expectedVersion = wi.Version
+				break
+			}
+		}
+		s.mu.RUnlock()
+	}
+	updated, err := client.TransitionWorkItemIdempotent(ctx, targetID, targetState, nil, expectedVersion, "")
+	if err != nil {
+		s.SetTransientError(api.PresentError(err))
+		return api.WorkItem{}, err
+	}
+	s.mu.Lock()
+	replaced := false
+	for i := range s.workItems {
+		if s.workItems[i].ID == updated.ID {
+			s.workItems[i] = updated
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		s.workItems = append([]api.WorkItem{updated}, s.workItems...)
+	}
+	s.transientError = ""
+	cs := s.cacheStore
+	s.mu.Unlock()
+	if cs != nil {
+		_ = cs.UpsertWorkItems(ctx, []api.WorkItem{updated})
+	}
+	s.notify()
+	return updated, nil
+}
+
+// ToggleRoutineEnabled enables or disables a Routine via TeamHub and updates the store snapshot.
+func (s *AppStore) ToggleRoutineEnabled(ctx context.Context, routineID string, enabled bool) (api.Routine, error) {
+	client := s.Client()
+	if client == nil {
+		err := errors.New(i18n.T("state.err.not_connected"))
+		s.SetTransientError(err.Error())
+		return api.Routine{}, err
+	}
+	targetID := strings.TrimSpace(routineID)
+	if targetID == "" {
+		return api.Routine{}, errors.New("state: routine_id is required")
+	}
+	var expectedRev int64
+	s.mu.RLock()
+	for _, rt := range s.routines {
+		if rt.ID == targetID {
+			expectedRev = rt.Revision
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if expectedRev < 1 {
+		expectedRev = 1
+	}
+	updated, err := client.UpdateRoutineTyped(ctx, targetID, api.RoutineUpdateInput{
+		ExpectedRevision: expectedRev,
+		Enabled:          &enabled,
+	})
+	if err != nil {
+		s.SetTransientError(api.PresentError(err))
+		return api.Routine{}, err
+	}
+	s.mu.Lock()
+	replaced := false
+	for i := range s.routines {
+		if s.routines[i].ID == updated.ID {
+			s.routines[i] = updated
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		s.routines = append([]api.Routine{updated}, s.routines...)
+	}
+	s.transientError = ""
+	s.mu.Unlock()
+	s.notify()
+	return updated, nil
+}
+
+// AppendTodayPocketNote appends a line to today's Pocket Note on TeamHub and updates local state.
+func (s *AppStore) AppendTodayPocketNote(ctx context.Context, text string) (api.PocketNoteRecord, error) {
+	client := s.Client()
+	if client == nil {
+		err := errors.New(i18n.T("state.err.not_connected"))
+		s.SetTransientError(err.Error())
+		return api.PocketNoteRecord{}, err
+	}
+	entry := strings.TrimSpace(text)
+	if entry == "" {
+		return api.PocketNoteRecord{}, errors.New("state: pocket note text is required")
+	}
+	today := time.Now().Format("2006-01-02")
+	s.mu.RLock()
+	tenantID := s.tenantID
+	var existingBody string
+	for _, n := range s.pocketNotes {
+		if n.NoteDate == today && strings.TrimSpace(n.Body) != "" {
+			existingBody = strings.TrimRight(n.Body, "\n")
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if tenantID == "" {
+		err := errors.New(i18n.T("state.err.not_connected"))
+		s.SetTransientError(err.Error())
+		return api.PocketNoteRecord{}, err
+	}
+	nextBody := entry
+	if existingBody != "" {
+		nextBody = existingBody + "\n" + entry
+	}
+	saved, err := client.PutTodayPocketNoteC2(ctx, tenantID, nextBody)
+	if err != nil {
+		s.SetTransientError(api.PresentError(err))
+		return api.PocketNoteRecord{}, err
+	}
+	noteDate := saved.Date
+	if noteDate == "" {
+		noteDate = today
+	}
+	noteItem := saved.ToPocketNote()
+	noteItem.NoteDate = noteDate
+	s.mu.Lock()
+	replaced := false
+	for i := range s.pocketNotes {
+		if s.pocketNotes[i].NoteDate == noteDate {
+			s.pocketNotes[i] = noteItem
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		s.pocketNotes = append([]api.PocketNote{noteItem}, s.pocketNotes...)
+	}
+	s.transientError = ""
+	cs := s.cacheStore
+	s.mu.Unlock()
+	if cs != nil {
+		_ = cs.UpsertPocketNotes(ctx, tenantID, []api.PocketNote{noteItem})
+	}
+	s.notify()
+	return saved, nil
+}
+
 // ReplyBlockedTerminal sends an inline reply to a blocked herdr-core terminal
 // guarded by if="blocked" (and turn number when numeric) and refreshes the inbox.
 func (s *AppStore) ReplyBlockedTerminal(ctx context.Context, item api.NeedsYouInboxHerdrTerminalItem, text string) error {

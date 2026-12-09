@@ -26,11 +26,19 @@ type MediaFetchResult struct {
 	Cached bool   `json:"cached"`
 }
 
+type mediaKeyLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type mediaCache struct {
-	dir string
-	mu  sync.Mutex
-	// inFlight serializes writes per cache key without holding the global lock on network I/O.
-	locks map[string]*sync.Mutex
+	dir     string
+	clearMu sync.RWMutex
+	gen     uint64
+
+	mu sync.Mutex
+	// locks serializes writes per cache key and reclaims idle entries when refs reaches 0.
+	locks map[string]*mediaKeyLock
 }
 
 func newMediaCache(cacheDir string) *mediaCache {
@@ -40,51 +48,94 @@ func newMediaCache(cacheDir string) *mediaCache {
 	}
 	return &mediaCache{
 		dir:   filepath.Join(base, "media"),
-		locks: map[string]*sync.Mutex{},
+		locks: map[string]*mediaKeyLock{},
 	}
 }
 
-func (m *mediaCache) keyLock(key string) *sync.Mutex {
+func (m *mediaCache) acquireKeyLock(key string) func() {
+	m.mu.Lock()
+	entry, ok := m.locks[key]
+	if !ok {
+		entry = &mediaKeyLock{}
+		m.locks[key] = entry
+	}
+	entry.refs++
+	m.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		m.mu.Lock()
+		entry.refs--
+		if entry.refs <= 0 && m.locks[key] == entry {
+			delete(m.locks, key)
+		}
+		m.mu.Unlock()
+	}
+}
+
+func (m *mediaCache) lockCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	lk, ok := m.locks[key]
-	if !ok {
-		lk = &sync.Mutex{}
-		m.locks[key] = lk
-	}
-	return lk
+	return len(m.locks)
+}
+
+func (m *mediaCache) clear() error {
+	m.clearMu.Lock()
+	defer m.clearMu.Unlock()
+	m.gen++
+	return os.RemoveAll(m.dir)
 }
 
 func (m *mediaCache) fetch(ctx context.Context, client *http.Client, baseEndpoint, rawURL string, forceRefresh bool) (MediaFetchResult, error) {
 	if client == nil {
 		return MediaFetchResult{}, errors.New("corebridge: not connected to a host")
 	}
-	resolved, err := resolveMediaURL(baseEndpoint, rawURL)
+	resolved, baseURL, err := resolveMediaURL(baseEndpoint, rawURL)
 	if err != nil {
 		return MediaFetchResult{}, err
 	}
 	sum := sha256.Sum256([]byte(resolved))
 	key := hex.EncodeToString(sum[:])
 
-	lk := m.keyLock(key)
-	lk.Lock()
-	defer lk.Unlock()
+	unlock := m.acquireKeyLock(key)
+	defer unlock()
 
-	if err := os.MkdirAll(m.dir, 0o700); err != nil {
-		return MediaFetchResult{}, fmt.Errorf("corebridge: create media cache dir: %w", err)
-	}
-	metaPath := filepath.Join(m.dir, key+".mime")
-	if !forceRefresh {
-		if existing, ok := m.findCachedLocked(key, metaPath); ok {
+	metaDir := filepath.Join(m.dir, "meta")
+	metaPath := filepath.Join(metaDir, key+".meta")
+
+	m.clearMu.RLock()
+	startGen := m.gen
+	var prevPath string
+	if existing, ok := m.findCachedLocked(key, metaPath); ok {
+		if !forceRefresh {
+			m.clearMu.RUnlock()
 			return existing, nil
 		}
+		prevPath = existing.Path
+	}
+	m.clearMu.RUnlock()
+
+	fetchClient := *client
+	origRedirect := client.CheckRedirect
+	fetchClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !sameMediaOrigin(baseURL, req.URL) {
+			return errors.New("corebridge: media redirect crosses active host origin")
+		}
+		if origRedirect != nil {
+			return origRedirect(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolved, nil)
 	if err != nil {
 		return MediaFetchResult{}, err
 	}
-	resp, err := client.Do(req)
+	resp, err := fetchClient.Do(req)
 	if err != nil {
 		return MediaFetchResult{}, err
 	}
@@ -102,14 +153,26 @@ func (m *mediaCache) fetch(ctx context.Context, client *http.Client, baseEndpoin
 	}
 	ext := mediaExtension(contentType, resolved)
 	dstPath := filepath.Join(m.dir, key+ext)
-	tmpPath := dstPath + ".tmp"
 
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	m.clearMu.RLock()
+	if m.gen != startGen {
+		m.clearMu.RUnlock()
+		return MediaFetchResult{}, errors.New("corebridge: media cache cleared during fetch")
+	}
+	if err := os.MkdirAll(m.dir, 0o700); err != nil {
+		m.clearMu.RUnlock()
+		return MediaFetchResult{}, fmt.Errorf("corebridge: create media cache dir: %w", err)
+	}
+	tmpFile, err := os.CreateTemp(m.dir, ".tmp-"+key+"-*")
+	m.clearMu.RUnlock()
 	if err != nil {
 		return MediaFetchResult{}, err
 	}
-	written, copyErr := io.Copy(f, io.LimitReader(resp.Body, maxMediaFetchBytes+1))
-	closeErr := f.Close()
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Chmod(0o600)
+
+	written, copyErr := io.Copy(tmpFile, io.LimitReader(resp.Body, maxMediaFetchBytes+1))
+	closeErr := tmpFile.Close()
 	if copyErr != nil {
 		_ = os.Remove(tmpPath)
 		return MediaFetchResult{}, copyErr
@@ -122,11 +185,28 @@ func (m *mediaCache) fetch(ctx context.Context, client *http.Client, baseEndpoin
 		_ = os.Remove(tmpPath)
 		return MediaFetchResult{}, fmt.Errorf("corebridge: media asset exceeds %d bytes", maxMediaFetchBytes)
 	}
+
+	m.clearMu.RLock()
+	defer m.clearMu.RUnlock()
+	if m.gen != startGen {
+		_ = os.Remove(tmpPath)
+		return MediaFetchResult{}, errors.New("corebridge: media cache cleared during fetch")
+	}
+	if err := os.MkdirAll(metaDir, 0o700); err != nil {
+		_ = os.Remove(tmpPath)
+		return MediaFetchResult{}, fmt.Errorf("corebridge: create media meta dir: %w", err)
+	}
 	if err := os.Rename(tmpPath, dstPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return MediaFetchResult{}, err
 	}
-	_ = os.WriteFile(metaPath, []byte(contentType+"\n"+ext), 0o600)
+	if prevPath != "" && prevPath != dstPath {
+		_ = os.Remove(prevPath)
+	}
+	metaTmp := metaPath + ".tmp"
+	if wErr := os.WriteFile(metaTmp, []byte(contentType+"\n"+ext), 0o600); wErr == nil {
+		_ = os.Rename(metaTmp, metaPath)
+	}
 	return MediaFetchResult{
 		Path:   dstPath,
 		Mime:   contentType,
@@ -146,7 +226,13 @@ func (m *mediaCache) findCachedLocked(key, metaPath string) (MediaFetchResult, b
 	}
 	contentType := strings.TrimSpace(lines[0])
 	ext := strings.TrimSpace(lines[1])
+	if !isSafeMediaExt(ext) {
+		return MediaFetchResult{}, false
+	}
 	dstPath := filepath.Join(m.dir, key+ext)
+	if filepath.Dir(dstPath) != filepath.Clean(m.dir) {
+		return MediaFetchResult{}, false
+	}
 	fi, err := os.Stat(dstPath)
 	if err != nil || fi.IsDir() {
 		return MediaFetchResult{}, false
@@ -159,31 +245,74 @@ func (m *mediaCache) findCachedLocked(key, metaPath string) (MediaFetchResult, b
 	}, true
 }
 
-func resolveMediaURL(baseEndpoint, rawURL string) (string, error) {
+func resolveMediaURL(baseEndpoint, rawURL string) (string, *url.URL, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
-		return "", errors.New("corebridge: media url is required")
+		return "", nil, errors.New("corebridge: media url is required")
 	}
+	baseStr := strings.TrimRight(strings.TrimSpace(baseEndpoint), "/")
+	if baseStr == "" {
+		return "", nil, errors.New("corebridge: media fetch requires an active host endpoint")
+	}
+	base, bErr := url.Parse(baseStr + "/")
+	if bErr != nil || !base.IsAbs() || base.Hostname() == "" {
+		return "", nil, errors.New("corebridge: invalid active host endpoint")
+	}
+	baseScheme := strings.ToLower(base.Scheme)
+	if baseScheme != "http" && baseScheme != "https" {
+		return "", nil, fmt.Errorf("corebridge: unsupported active host scheme %q", base.Scheme)
+	}
+
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("corebridge: invalid media url: %w", err)
+		return "", nil, fmt.Errorf("corebridge: invalid media url: %w", err)
 	}
 	if !parsed.IsAbs() {
-		baseStr := strings.TrimRight(strings.TrimSpace(baseEndpoint), "/")
-		if baseStr == "" {
-			return "", errors.New("corebridge: relative media url requires an active host endpoint")
-		}
-		base, bErr := url.Parse(baseStr + "/")
-		if bErr != nil {
-			return "", fmt.Errorf("corebridge: invalid active endpoint: %w", bErr)
-		}
 		parsed = base.ResolveReference(parsed)
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return "", fmt.Errorf("corebridge: unsupported media url scheme %q", parsed.Scheme)
+		return "", nil, fmt.Errorf("corebridge: unsupported media url scheme %q", parsed.Scheme)
 	}
-	return parsed.String(), nil
+	if !sameMediaOrigin(base, parsed) {
+		return "", nil, fmt.Errorf("corebridge: media url %q does not match active host origin", parsed.Host)
+	}
+	return parsed.String(), base, nil
+}
+
+func sameMediaOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	sa := strings.ToLower(a.Scheme)
+	sb := strings.ToLower(b.Scheme)
+	if sa != sb || (sa != "http" && sa != "https") {
+		return false
+	}
+	return strings.EqualFold(a.Hostname(), b.Hostname()) && canonicalURLPort(a) == canonicalURLPort(b)
+}
+
+func canonicalURLPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func isSafeMediaExt(ext string) bool {
+	if len(ext) < 2 || len(ext) > 8 || ext[0] != '.' || ext == ".tmp" || ext == ".meta" {
+		return false
+	}
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
 }
 
 func mediaExtension(contentType, rawURL string) string {
@@ -203,7 +332,7 @@ func mediaExtension(contentType, rawURL string) string {
 	}
 	if u, err := url.Parse(rawURL); err == nil {
 		ext := strings.ToLower(filepath.Ext(u.Path))
-		if len(ext) > 1 && len(ext) <= 8 && !strings.ContainsAny(ext, `/\`) {
+		if isSafeMediaExt(ext) {
 			return ext
 		}
 	}
