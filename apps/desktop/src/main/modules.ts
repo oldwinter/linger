@@ -80,6 +80,7 @@ export interface BusEvents {
   "shortcuts.changed": [];
   "status.changed": [status: { tone: string; label: string }];
   "update.changed": [state: string];
+  "update.progress": [];
   // V2 modular incremental update events.
   "bundle.staged": [appVersion: string, changedModules: readonly string[]];
   "bundle.update_changed": [state: string];

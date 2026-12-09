@@ -243,7 +243,7 @@ describe("Runtime model call routing & cache invariants (ea3b56f13, bb6c94fc8)",
               release: () => {},
               borrow: () => ({ release: () => {} }),
               suspend: () => {},
-              resume: () => {},
+              resume: async () => {},
             }),
           };
 
@@ -374,7 +374,7 @@ describe("Runtime model call routing & cache invariants (ea3b56f13, bb6c94fc8)",
                 release: () => {},
                 borrow: () => ({ release: () => {} }),
                 suspend: () => {},
-                resume: () => {},
+                resume: async () => {},
               }),
             },
             placements: async () => {

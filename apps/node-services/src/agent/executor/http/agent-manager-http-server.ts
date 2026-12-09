@@ -69,6 +69,10 @@ import {
   type ModelCallErrorKind,
 } from "../../../runtime-model-call.js";
 import { answerModelCall, readModelCallRequest } from "./model-call-http.js";
+import {
+  registerVoiceLiveLlmRoute,
+  VOICE_LIVE_LLM_STREAM_PATH,
+} from "./voice-live-llm-http.js";
 
 type ProactiveEventJudgeRequest =
   AgentManagementSchemas["schemas"]["ProactiveEventJudgeRequest"];
@@ -254,6 +258,7 @@ export const createAgentManagerHttpServer = <TRuntimeSettings>(
         "/internal/v1/voice/local-tts/synthesize",
         "/internal/v1/voice/local-tts/stream",
         "/internal/v1/local-mcp-relay/revoke",
+        VOICE_LIVE_LLM_STREAM_PATH,
       ],
       fetch: (request) => app.fetch(request),
       readiness,
@@ -426,6 +431,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   app.use("/internal/v1/voice/local-tts/synthesize", admissionGuard);
   app.use("/internal/v1/voice/local-tts/stream", admissionGuard);
   app.use("/internal/v1/local-mcp-relay/revoke", admissionGuard);
+  app.use(VOICE_LIVE_LLM_STREAM_PATH, admissionGuard);
   const agentLifecycle = new AgentLifecycleCoordinator();
   if (contextViewContent) {
     app.all("/v1/context-content/:token/:kind/:id", (context) =>
@@ -483,6 +489,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
     const revokedCount = localMcpRelay?.revokeByMcpId(mcpServerId) ?? 0;
     return context.json({ revoked_count: revokedCount }, 200);
   });
+  app.use(VOICE_LIVE_LLM_STREAM_PATH, bearerGuard);
 
   const localComputerHandlers = createLocalComputerRouteHandlers({
     localComputerManagement,
@@ -846,6 +853,13 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   registerLocalAsrTranscribeRoute(app, handlers);
   registerLocalTtsSynthesizeRoute(app, handlers);
   registerLocalTtsStreamRoute(app, handlers);
+  registerVoiceLiveLlmRoute(app, {
+    modelCall,
+    readJsonBody,
+    writeError: (context, status, code, message) =>
+      writeProtocolError(context, status, code, message),
+    logEvent: (level, event, fields) => logAgentEvent(level, event, fields),
+  });
   registerLocalComputerTtsRoutes(app, handlers);
   registerLocalComputerModelSourceRoutes(app, handlers);
   registerLocalComputerDownloadSourceRoutes(app, handlers);
@@ -912,6 +926,7 @@ const modelCallFailures: Record<
   invalid_request: [400, "invalid_model_call"],
   // A yielded attempt runs again, so a caller never receives it.
   yielded: [502, "model_call_failed"],
+  session_stale: [409, "session_stale"],
   failed: [502, "model_call_failed"],
 };
 

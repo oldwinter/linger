@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LocalModelsSnapshot } from "@linger/wire-contracts/runner-gateway/types";
+import { Occupancy } from "../../../src/agent/runner-gateway/adaptive-limit.js";
 import {
   CHAIN_NEXT_STEP_MS,
+  CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
   endpointConcurrency,
+  endpointForegroundQuietWindowMs,
   INTERACTIVE_STALL_MS,
   ModelQueue,
   type ModelEndpoint,
@@ -75,6 +78,198 @@ const signal = new AbortController().signal;
 describe("ModelQueue", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  describe("foreground quiet window", () => {
+    const pi: ModelEndpoint = { computerId: "runner-local", runtimeType: "pi" };
+    const quietMs = CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS;
+    const createQueue = (windowMs = () => quietMs) =>
+      new ModelQueue(
+        () => fixed(1),
+        Date.now,
+        undefined,
+        undefined,
+        undefined,
+        windowMs,
+      );
+
+    it("wakes queued maintenance in priority order when the window expires", async () => {
+      const queue = createQueue();
+      const chat = await queue.acquire(pi, run(), signal);
+      const wiki = track(queue.acquire(pi, call("wiki"), signal));
+      const memory = track(queue.acquire(pi, call("memory"), signal));
+      chat.release(done);
+
+      await vi.advanceTimersByTimeAsync(quietMs - 1);
+      expect(memory.value).toBeUndefined();
+      expect(wiki.value).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(memory.value).toBeDefined();
+      expect(wiki.value).toBeUndefined();
+      memory.value!.release(done);
+      await flush();
+      expect(wiki.value).toBeDefined();
+      wiki.value!.release(done);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("keeps the original deadline when an idle endpoint is pruned", async () => {
+      const queue = createQueue();
+      const chat = await queue.acquire(pi, run(), signal);
+      chat.release(done);
+      expect(vi.getTimerCount()).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      const memory = track(queue.acquire(pi, call("memory"), signal));
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(memory.value).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(memory.value).toBeDefined();
+      memory.value!.release(done);
+    });
+
+    it("admits the next chat immediately and refreshes the deadline on release", async () => {
+      const queue = createQueue();
+      const chat = await queue.acquire(pi, run(), signal);
+      const memory = track(queue.acquire(pi, call("memory"), signal));
+      chat.release(done);
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      const next = track(queue.acquire(pi, run("next"), signal));
+      await flush();
+      expect(next.value).toBeDefined();
+      next.value!.release(done);
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(quietMs - 1);
+      expect(memory.value).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(memory.value).toBeDefined();
+      memory.value!.release(done);
+    });
+
+    it("admits compaction, task and document work during the window", async () => {
+      const queue = createQueue();
+      const chat = await queue.acquire(pi, run(), signal);
+      const memory = track(queue.acquire(pi, call("memory"), signal));
+      chat.release(done);
+
+      for (const work of [
+        compaction,
+        { kind: "task", key: "task", priority: runPriorities.task },
+        { kind: "document", key: "document", priority: runPriorities.document },
+      ]) {
+        const next = track(queue.acquire(pi, work, signal));
+        await flush();
+        expect(next.value).toBeDefined();
+        next.value!.release(done);
+      }
+      expect(memory.value).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(quietMs);
+      expect(memory.value).toBeDefined();
+      memory.value!.release(done);
+    });
+
+    it.each(["latency", "batch_tps"] as const)(
+      "waits until expiry to start a %s probe or cohort",
+      async (strategy) => {
+        const queue = new ModelQueue(
+          () => ({ initial: 1, max: 2, strategy }),
+          Date.now,
+          undefined,
+          undefined,
+          undefined,
+          () => quietMs,
+        );
+        for (let i = 0; i < 3; i++) {
+          const sample = await queue.acquire(
+            pi,
+            call("memory", `sample-${i}`),
+            signal,
+          );
+          await vi.advanceTimersByTimeAsync(2_000);
+          queue.observe(pi, callLatency(500));
+          sample.release(done);
+        }
+        const chat = await queue.acquire(pi, run(), signal);
+        const background = { ...call("memory"), batchKey: "memory" };
+        const first = track(queue.acquire(pi, background, signal));
+        const second = track(queue.acquire(pi, background, signal));
+        chat.release(done);
+        await vi.advanceTimersByTimeAsync(quietMs - 1);
+        expect(first.value).toBeUndefined();
+        expect(second.value).toBeUndefined();
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(first.value).toBeDefined();
+        if (strategy === "batch_tps") {
+          // A new cohort measures the confirmed slot before trying two.
+          expect(second.value).toBeUndefined();
+          first.value!.release(done);
+          await flush();
+        } else {
+          expect(second.value).toBeDefined();
+          first.value!.release(done);
+        }
+        expect(second.value).toBeDefined();
+        second.value!.release(done);
+      },
+    );
+
+    it("starts no window when a suspended interactive lease finishes", async () => {
+      const queue = createQueue();
+      const chat = await queue.acquire(pi, run(), signal);
+      chat.suspend();
+      chat.release(done);
+      const memory = track(queue.acquire(pi, call("memory"), signal));
+      await flush();
+      expect(memory.value).toBeDefined();
+      memory.value!.release(done);
+    });
+
+    it.each([false, true])(
+      "clears the window on disconnect with a queued waiter: %s",
+      async (withWaiter) => {
+        const queue = createQueue();
+        const chat = await queue.acquire(pi, run(), signal);
+        chat.release(done);
+        const memory = withWaiter
+          ? track(queue.acquire(pi, call("memory"), signal))
+          : undefined;
+        expect(vi.getTimerCount()).toBe(withWaiter ? 1 : 0);
+
+        const error = new Error("offline");
+        queue.rejectWaiters(pi.computerId, error);
+        expect(vi.getTimerCount()).toBe(0);
+        const reconnected = track(queue.acquire(pi, call("wiki"), signal));
+        await flush();
+        if (memory) expect(memory.error).toBe(error);
+        expect(reconnected.value).toBeDefined();
+        reconnected.value!.release(done);
+      },
+    );
+
+    it.each([false, true])(
+      "clears the window when the endpoint becomes ineligible with a queued waiter: %s",
+      async (withWaiter) => {
+        let windowMs = quietMs;
+        const queue = createQueue(() => windowMs);
+        const chat = await queue.acquire(pi, run(), signal);
+        chat.release(done);
+        const memory = withWaiter
+          ? track(queue.acquire(pi, call("memory"), signal))
+          : undefined;
+        expect(vi.getTimerCount()).toBe(withWaiter ? 1 : 0);
+
+        windowMs = 0;
+        queue.refreshEndpoint(pi);
+        expect(vi.getTimerCount()).toBe(0);
+        const next = memory ?? track(queue.acquire(pi, call("memory"), signal));
+        await flush();
+        expect(next.value).toBeDefined();
+        next.value!.release(done);
+      },
+    );
+  });
 
   it("starts queued units by priority, then arrival, one at a time on a gateway endpoint", async () => {
     const queue = new ModelQueue(() => fixed(1));
@@ -168,44 +363,210 @@ describe("ModelQueue", () => {
     expect(third.value).toBeUndefined();
   });
 
-  it("frees a slot while suspended and avoids double-decrementing if finished while suspended", async () => {
+  it("waits for a place at the hard limit and asks lower-priority work to yield", async () => {
+    const asked = vi.fn();
+    const queue = new ModelQueue(() => fixed(2), Date.now, asked);
+    const occupancy = vi.spyOn(Occupancy.prototype, "record");
+    try {
+      const background = await queue.acquire(codex, call("wiki"), signal);
+      const first = await queue.acquire(codex, run("first"), signal);
+      const replacement = queue.acquire(codex, run("replacement"), signal);
+      first.suspend();
+      first.suspend();
+      const third = await replacement;
+
+      const next = track(queue.acquire(codex, run("next"), signal));
+      asked.mockClear();
+      const resuming = first.resume();
+      const resumed = track(resuming.then(() => true));
+      await flush();
+      expect(resumed.value).toBeUndefined();
+      expect(asked).toHaveBeenCalledWith(codex, runPriorities.chat, 1);
+      expect(occupancy.mock.calls.map(([, active]) => active)).toEqual([
+        1, 2, 1, 2,
+      ]);
+
+      background.release({ outcome: "yielded" });
+      await resuming;
+      await flush();
+      expect(next.value).toBeUndefined();
+
+      first.release(done);
+      await flush();
+      expect(next.value).toBeDefined();
+      next.value!.release(done);
+      third.release(done);
+      expect(occupancy.mock.calls.map(([, active]) => active)).toEqual([
+        1, 2, 1, 2, 1, 2, 1, 2, 1, 0,
+      ]);
+    } finally {
+      occupancy.mockRestore();
+    }
+  });
+
+  it("uses a Run's soft limit until its priority is raised", async () => {
+    const queue = new ModelQueue(() => fixed(2));
+    const priority = new RunPriority(runPriorities.task);
+    const task = await queue.acquire(
+      codex,
+      { kind: "task", key: "task", priority },
+      signal,
+    );
+    const chat = await queue.acquire(codex, run(), signal);
+    task.suspend();
+    const resuming = task.resume();
+    const resumed = track(resuming.then(() => true));
+    await flush();
+    expect(resumed.value).toBeUndefined();
+    priority.raise(runPriorities.chat);
+    await resuming;
+    task.release(done);
+    chat.release(done);
+  });
+
+  it("settles a released lease's pending resume and prunes the idle endpoint", async () => {
     const queue = new ModelQueue(() => fixed(1));
-    const first = await queue.acquire(codex, run("r1"), signal);
-    const second = track(queue.acquire(codex, run("r2"), signal));
-    await flush();
-    expect(second.value).toBeUndefined();
+    const occupancy = vi.spyOn(Occupancy.prototype, "record");
+    try {
+      const first = await queue.acquire(codex, run("first"), signal);
+      const borrower = first.borrow();
+      first.suspend();
+      const holder = await queue.acquire(codex, run("holder"), signal);
+      const controller = new AbortController();
+      const resuming = first.resume(controller.signal);
+      const next = queue.acquire(codex, run("next"), signal);
+      first.release(done);
+      await resuming;
+      controller.abort();
+      await first.resume();
 
-    // Suspending the sole active lease keeps endpoint state alive and admits r2.
+      holder.release(done);
+      (await next).release(done);
+      borrower.release(done);
+      const idleOccupancy = occupancy.mock.contexts.at(-1);
+      expect(occupancy.mock.calls.at(-1)?.[1]).toBe(0);
+
+      const fresh = await queue.acquire(codex, run("fresh"), signal);
+      expect(occupancy.mock.contexts.at(-1)).not.toBe(idleOccupancy);
+      fresh.release(done);
+    } finally {
+      occupancy.mockRestore();
+    }
+  });
+
+  it.each(["suspend", "abort", "disconnect"] as const)(
+    "clears a shared pending resume on %s and lets the lease try again",
+    async (action) => {
+      const queue = new ModelQueue(() => fixed(1));
+      const first = await queue.acquire(codex, run("first"), signal);
+      first.suspend();
+      const holder = await queue.acquire(codex, run("holder"), signal);
+      const stop = new AbortController();
+      const duplicate = new AbortController();
+      const resuming = first.resume(stop.signal);
+      expect(first.resume(duplicate.signal)).toBe(resuming);
+      const resumed = track(resuming.then(() => true));
+      duplicate.abort();
+      await flush();
+      expect(resumed).toEqual({});
+
+      const reason = new Error(action);
+      if (action === "suspend") {
+        first.suspend();
+        await resuming;
+      } else {
+        if (action === "abort") stop.abort(reason);
+        else queue.rejectWaiters(codex.computerId, reason);
+        await expect(resuming).rejects.toBe(reason);
+      }
+
+      holder.release(done);
+      const next = await queue.acquire(codex, run("next"), signal);
+      const retry = first.resume();
+      next.release(done);
+      await retry;
+      first.release(done);
+    },
+  );
+
+  it("rejects an already aborted resume without taking a free place", async () => {
+    const queue = new ModelQueue(() => fixed(1));
+    const first = await queue.acquire(codex, run("first"), signal);
     first.suspend();
-    first.suspend();
-    await flush();
-    expect(second.value).toBeDefined();
-
-    // Releasing r2 opens space for a third waiter; resuming r1 restores its occupancy without blocking.
-    const third = track(queue.acquire(codex, run("r3"), signal));
-    first.resume();
-    first.resume();
-    await flush();
-    expect(third.value).toBeUndefined();
-
-    second.value!.release(done);
-    await flush();
-    expect(third.value).toBeUndefined();
-
+    const reason = new Error("stopped");
+    await expect(first.resume(AbortSignal.abort(reason))).rejects.toBe(reason);
+    const next = await queue.acquire(codex, run("next"), signal);
+    next.release(done);
+    await first.resume();
     first.release(done);
-    await flush();
-    expect(third.value).toBeDefined();
-    third.value!.release(done);
-    await flush();
+  });
 
-    // Finishing while suspended must not underflow active count.
-    const fourth = await queue.acquire(codex, run("r4"), signal);
-    const fifth = track(queue.acquire(codex, run("r5"), signal));
-    fourth.suspend();
-    fourth.release(done);
+  it("rejects a resume if asking the holder to yield throws", async () => {
+    const reason = new Error("yield failed");
+    const asked = vi.fn().mockImplementationOnce(() => {
+      throw reason;
+    });
+    const queue = new ModelQueue(() => fixed(1), Date.now, asked);
+    const first = await queue.acquire(codex, run("first"), signal);
+    first.suspend();
+    const holder = await queue.acquire(codex, call("wiki"), signal);
+    await expect(first.resume()).rejects.toBe(reason);
+
+    holder.release(done);
+    const next = await queue.acquire(codex, run("next"), signal);
+    const retry = first.resume();
+    next.release(done);
+    await retry;
+    first.release(done);
+  });
+
+  it("keeps a resumed lease admitted if a later waiter triggers a yield error", async () => {
+    let now = Date.now();
+    const asked = vi.fn(() => {
+      throw new Error("yield failed");
+    });
+    const queue = new ModelQueue(
+      () => ({ ...fixed(1), fixed: true }),
+      () => now,
+      asked,
+    );
+    const first = await queue.acquire(codex, run("first"), signal);
+    first.suspend();
+    queue.observe(codex, { type: "overload", reason: "rate_limit" });
+    const next = track(queue.acquire(codex, run("next"), signal));
+
+    // Expire the cooldown before its timer runs so resume drives admission.
+    now += 5_000;
+    await expect(first.resume()).resolves.toBeUndefined();
+    expect(asked).toHaveBeenCalledWith(codex, runPriorities.chat, 1);
+    expect(next).toEqual({});
+
+    first.release({ outcome: "operation.completed" });
     await flush();
-    expect(fifth.value).toBeDefined();
-    fifth.value!.release(done);
+    expect(next.value).toBeDefined();
+    next.value!.release(done);
+  });
+
+  it("waits through cooldown and holds the half-open place under the original lease", async () => {
+    const queue = new ModelQueue(() => ({ ...fixed(2), fixed: true }));
+    const first = await queue.acquire(codex, run("first"), signal);
+    first.suspend();
+    queue.observe(codex, { type: "overload", reason: "rate_limit" });
+
+    const resuming = first.resume();
+    const resumed = track(resuming.then(() => true));
+    const next = track(queue.acquire(codex, run("next"), signal));
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(resumed.value).toBeUndefined();
+    expect(next.value).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(resumed.value).toBe(true);
+    expect(next.value).toBeUndefined();
+
+    first.release({ outcome: "operation.completed" });
+    await flush();
+    expect(next.value).toBeDefined();
+    next.value!.release(done);
   });
 
   it("aborts an active background probe and requests yield when a suspended foreground lease resumes", async () => {
@@ -237,7 +598,10 @@ describe("ModelQueue", () => {
       expect(p2.value).toBeDefined();
 
       // Resuming fg must immediately abort the probe and request yield of excess background calls.
-      fg.resume();
+      let fgResumed = false;
+      const fgResumePromise = fg.resume().then(() => {
+        fgResumed = true;
+      });
       const logs = output.mock.calls.map(([line]) => JSON.parse(String(line)));
       expect(logs).toContainEqual(
         expect.objectContaining({
@@ -258,6 +622,8 @@ describe("ModelQueue", () => {
       p1.release(done);
       queue.observe(codex, callLatency(500));
       p2.value!.release(done);
+      await fgResumePromise;
+      expect(fgResumed).toBe(true);
       fg.release(done);
       await flush();
 
@@ -1167,7 +1533,7 @@ describe("ModelQueue limit", () => {
     c1.release(done);
   });
 
-  it("aborts a probe at once when interactive work arrives and asks all extra probing calls to yield", async () => {
+  it("aborts a probe when interactive work resumes and asks the probing calls to yield", async () => {
     let now = 0;
     const asked = vi.fn();
     const queue = new ModelQueue(
@@ -1182,24 +1548,26 @@ describe("ModelQueue limit", () => {
       bg.release(done);
     }
 
+    const chat = await queue.acquire(codex, run("chat"), signal);
+    chat.suspend();
     const p1 = await queue.acquire(codex, call("memory", "p1"), signal);
     const p2 = track(queue.acquire(codex, call("memory", "p2"), signal));
     await flush();
     expect(p2.value).toBeDefined();
 
-    // Interactive chat arrives mid-probe: both probing calls are asked to yield.
-    const chat = track(queue.acquire(codex, run("chat"), signal));
+    const resuming = chat.resume();
+    const resumed = track(resuming.then(() => true));
     await flush();
-    expect(chat.value).toBeUndefined();
+    expect(resumed.value).toBeUndefined();
     expect(asked).toHaveBeenLastCalledWith(codex, runPriorities.chat, 2);
 
     p1.release(done);
     await flush();
-    expect(chat.value).toBeUndefined();
+    expect(resumed.value).toBeUndefined();
     p2.value!.release(done);
     await flush();
-    expect(chat.value).toBeDefined();
-    chat.value!.release(done);
+    expect(resumed.value).toBe(true);
+    chat.release(done);
     await flush();
 
     // Aborting for interactive work sets no ceiling, so background can probe right after.
@@ -1605,7 +1973,7 @@ describe("ModelQueue limit", () => {
     second.value!.release(done);
   });
 
-  it("grows adaptively above probed concurrency 2 and preserves learned limit while another model loads", async () => {
+  it("keeps two verified local slots through background load, slow requests, and overload", async () => {
     const seconds = (n: number) => vi.advanceTimersByTime(n * 1_000);
     const pi: ModelEndpoint = { computerId: "runner-local", runtimeType: "pi" };
     const piModelA = "localmodels-library/qwen3/Qwen3-4B";
@@ -1637,23 +2005,16 @@ describe("ModelQueue limit", () => {
       bg.release(done);
     }
 
-    // Probe 3 starts immediately from initial=2 and promotes confirmed limit to 3.
-    const p1 = await queue.acquire(pi, call("wiki", "p1"), signal);
-    const p2 = track(queue.acquire(pi, call("wiki", "p2"), signal));
-    const p3 = track(queue.acquire(pi, call("wiki", "p3"), signal));
+    const background = await queue.acquire(pi, call("wiki", "b1"), signal);
+    const waiting = new AbortController();
+    const b2 = track(queue.acquire(pi, call("wiki", "b2"), waiting.signal));
+    const b3 = track(queue.acquire(pi, call("wiki", "b3"), waiting.signal));
     await flush();
-    expect(p2.value).toBeDefined();
-    expect(p3.value).toBeDefined();
-    seconds(10);
-    queue.observe(pi, callLatency(520));
-    p1.release(done);
-    queue.observe(pi, callLatency(520));
-    p2.value!.release(done);
-    queue.observe(pi, callLatency(520));
-    p3.value!.release(done);
-    await flush();
+    expect(b2.value).toBeUndefined();
+    expect(b3.value).toBeUndefined();
+    waiting.abort();
+    background.release(done);
 
-    // Loading a second model does not change the range or reset learned concurrency 3.
     snapshot = localModelsSnapshot([
       baseModel({ pi_model: piModelA, state: "loaded", concurrency: 2 }),
       baseModel({
@@ -1666,13 +2027,23 @@ describe("ModelQueue limit", () => {
     queue.refreshEndpoint(pi);
 
     const r1 = await queue.acquire(pi, run("r1"), signal);
-    const r2 = track(queue.acquire(pi, run("r2"), signal));
+    for (let i = 0; i < 3; i++) {
+      seconds(10);
+      queue.observe(pi, latency(500));
+    }
+    const r2 = await queue.acquire(pi, run("r2"), signal);
     const r3 = track(queue.acquire(pi, run("r3"), signal));
     await flush();
-    expect(r2.value).toBeDefined();
-    expect(r3.value).toBeDefined();
+    expect(r3.value).toBeUndefined();
+    for (let i = 0; i < 4; i++) {
+      seconds(10);
+      queue.observe(pi, latency(1_500));
+    }
+    queue.observe(pi, { type: "overload", reason: "rate_limit" });
     r1.release(done);
-    r2.value!.release(done);
+    await flush();
+    expect(r3.value).toBeDefined();
+    r2.release(done);
     r3.value!.release(done);
   });
 
@@ -2434,6 +2805,124 @@ const baseModel = (
   ...overrides,
 });
 
+describe("endpointForegroundQuietWindowMs", () => {
+  const gib = 1024 ** 3;
+  const modelId = "localmodels-lib-qwen3-4b/Qwen3-4B";
+  const models = [{ id: modelId, link: "api" }] as const;
+  const gpuPool = (totalGiB: number, index = 0) => ({
+    id: `gpu:${index}`,
+    kind: "gpu" as const,
+    gpu_index: index,
+    total_bytes: totalGiB * gib,
+    used_bytes: 0,
+    holders: [],
+  });
+  const snapshot = (totalGiB: number): LocalModelsSnapshot => ({
+    ...localModelsSnapshot([
+      baseModel({ pi_model: `localmodels-library/${modelId}`, pool: "gpu:0" }),
+    ]),
+    pools: [gpuPool(totalGiB)],
+  });
+
+  it.each([
+    [8, 20_000],
+    [16, 20_000],
+    [24, 0],
+    [32, 0],
+    [0, 0],
+  ])(
+    "returns the configured window for a loaded model in a %d GiB pool",
+    (totalGiB, expected) => {
+      expect(endpointForegroundQuietWindowMs(models, snapshot(totalGiB))).toBe(
+        expected,
+      );
+    },
+  );
+
+  it("uses the loaded model's own pool over smaller GPUs elsewhere on the host", () => {
+    const library = snapshot(24);
+    library.pools.unshift(gpuPool(8, 1));
+    expect(endpointForegroundQuietWindowMs(models, library)).toBe(0);
+    library.pools[1] = { ...gpuPool(16), id: "unified", kind: "unified" };
+    library.models[0] = { ...library.models[0]!, pool: "unified" };
+    library.pools[0] = gpuPool(24, 1);
+    expect(endpointForegroundQuietWindowMs(models, library)).toBe(20_000);
+  });
+
+  it("falls back to GPU pool or host GPU capacity when placement data is missing", () => {
+    const library = snapshot(8);
+    delete library.models[0]!.pool;
+    expect(endpointForegroundQuietWindowMs(models, library)).toBe(20_000);
+
+    library.pools = [];
+    library.host = {
+      platform: "linux",
+      arch: "x86_64",
+      os_label: "Linux",
+      engine_label: "llama.cpp",
+      ram_total_bytes: 32 * gib,
+      disk_free_bytes: 0,
+      gpus: [
+        { index: 0, name: "GPU 0", total_bytes: 24 * gib, free_bytes: 0 },
+        { index: 1, name: "GPU 1", total_bytes: 16 * gib, free_bytes: 0 },
+      ],
+    };
+    library.models[0]!.pool = "gpu:1";
+    expect(endpointForegroundQuietWindowMs(models, library)).toBe(20_000);
+    library.models[0]!.pool = "gpu:0";
+    expect(endpointForegroundQuietWindowMs(models, library)).toBe(0);
+  });
+
+  it("enables the quiet window from host GPU capacity when the pool reports zero", () => {
+    const library = snapshot(0);
+    library.host = {
+      platform: "linux",
+      arch: "x86_64",
+      os_label: "Linux",
+      engine_label: "llama.cpp",
+      ram_total_bytes: 32 * gib,
+      disk_free_bytes: 0,
+      gpus: [{ index: 0, name: "GPU 0", total_bytes: 16 * gib, free_bytes: 0 }],
+    };
+    expect(endpointForegroundQuietWindowMs(models, library)).toBe(
+      CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+    );
+  });
+
+  it.each([
+    { id: "localmodels-byok/provider/model", link: "api" },
+    { id: modelId, link: "subscription" },
+    { id: "provider/model", link: "api" },
+  ] as const)(
+    "ignores a loaded local model when the default endpoint is $id ($link)",
+    (model) => {
+      expect(
+        endpointForegroundQuietWindowMs(
+          [...models, { ...model, isDefault: true }],
+          snapshot(8),
+        ),
+      ).toBe(0);
+    },
+  );
+
+  it("requires an available snapshot and a loaded model", () => {
+    const library = snapshot(8);
+    expect(endpointForegroundQuietWindowMs(models)).toBe(0);
+    expect(
+      endpointForegroundQuietWindowMs(models, { ...library, available: false }),
+    ).toBe(0);
+    library.models[0]!.state = "loading";
+    expect(endpointForegroundQuietWindowMs(models, library)).toBe(0);
+  });
+
+  it("finds another loaded local model when the default library model is unloaded", () => {
+    const library = snapshot(8);
+    library.models[0]!.state = "idle";
+    library.models.push(baseModel({ id: "other", pool: "gpu:0" }));
+    expect(endpointForegroundQuietWindowMs(models, library)).toBe(20_000);
+  });
+});
+
 describe("endpointConcurrency", () => {
   it("starts high only when every model is on the signed-in account", () => {
     const subscription = { initial: 10, max: 10 };
@@ -2449,17 +2938,28 @@ describe("endpointConcurrency", () => {
     expect(endpointConcurrency(undefined)).toEqual(api);
   });
 
-  it("caps single-slot verified models at 1, allows adaptive growth from 2, and leaves loaded concurrency intact while another model loads", () => {
+  it("pins verified local slots from the catalog or a loaded snapshot", () => {
     const piModel = "localmodels-library/qwen3/Qwen3-4B";
     expect(
       endpointConcurrency([{ id: piModel, link: "api", concurrency: 2 }]),
-    ).toEqual({ initial: 2, max: 8 });
+    ).toEqual({ initial: 2, max: 2, pinned: true });
+    expect(
+      endpointConcurrency([
+        {
+          id: "localmodels-lib-qwen/qwen",
+          link: "api",
+          concurrency: 2,
+          concurrencyFixed: true,
+        },
+        { id: "account", link: "subscription", concurrency: 1 },
+      ]),
+    ).toEqual({ initial: 2, max: 2, pinned: true });
     expect(
       endpointConcurrency([
         { id: piModel, link: "api", concurrency: 2 },
         { id: "other", link: "api", concurrency: 1 },
       ]),
-    ).toEqual({ initial: 1, max: 1 });
+    ).toEqual({ initial: 1, max: 1, pinned: true });
 
     const probingSnapshot = localModelsSnapshot([
       baseModel({
@@ -2502,10 +3002,11 @@ describe("endpointConcurrency", () => {
         ],
         mixedSnapshot,
       ),
-    ).toEqual({ initial: 2, max: 8 });
+    ).toEqual({ initial: 2, max: 2, pinned: true });
     expect(endpointConcurrency(undefined, mixedSnapshot)).toEqual({
       initial: 2,
-      max: 8,
+      max: 2,
+      pinned: true,
     });
 
     const loadedTwoSnapshot = localModelsSnapshot([
@@ -2517,8 +3018,15 @@ describe("endpointConcurrency", () => {
     ]);
     expect(endpointConcurrency(undefined, loadedTwoSnapshot)).toEqual({
       initial: 2,
-      max: 8,
+      max: 2,
+      pinned: true,
     });
+    expect(
+      endpointConcurrency([{ id: piModel, link: "api" }], loadedTwoSnapshot),
+    ).toEqual({ initial: 2, max: 2, pinned: true });
+    expect(
+      endpointConcurrency([{ id: "external", link: "api" }], loadedTwoSnapshot),
+    ).toEqual({ initial: 1, max: 8 });
 
     const legacyLoadedSnapshot = localModelsSnapshot([
       baseModel({
@@ -2567,7 +3075,7 @@ describe("endpointConcurrency", () => {
           concurrencyFixed: true,
         },
       ]),
-    ).toEqual({ initial: 1, max: 1 });
+    ).toEqual({ initial: 1, max: 1, pinned: true });
 
     // Coexisting BYOK at index 0 must not hijack local concurrency when no model is marked isDefault.
     expect(
@@ -2586,7 +3094,7 @@ describe("endpointConcurrency", () => {
           concurrency: 1,
         },
       ]),
-    ).toEqual({ initial: 1, max: 1 });
+    ).toEqual({ initial: 1, max: 1, pinned: true });
 
     // A pure-BYOK catalog without an explicit isDefault still resolves to BYOK concurrency.
     expect(
@@ -2665,7 +3173,7 @@ describe("ModelQueue BYOK scheduling", () => {
     extra3.value!.release(done);
   });
 
-  it("promotes unfixed BYOK concurrency via comparable batch TPS cohorts and aborts on arriving chat", async () => {
+  it("promotes unfixed BYOK concurrency via comparable batch TPS cohorts and aborts on resuming chat", async () => {
     const pi: ModelEndpoint = { computerId: "runner-local", runtimeType: "pi" };
     const yields: number[] = [];
     const queue = new ModelQueue(
@@ -2707,24 +3215,24 @@ describe("ModelQueue BYOK scheduling", () => {
     b2.value!.release(done);
     await flush();
 
-    // Arriving chat during an active trial cohort aborts the cohort without setting a ceiling.
+    const chat = await queue.acquire(pi, run("chat-interrupt"), signal);
+    chat.suspend();
+    // Resuming chat during an active trial cohort aborts the cohort without setting a ceiling.
     const abortA = track(queue.acquire(pi, bgWork("a1"), signal));
     const abortB = track(queue.acquire(pi, bgWork("a2"), signal));
     await flush();
     expect(abortA.value).toBeDefined();
     expect(abortB.value).toBeDefined();
 
-    const chatInterrupt = track(
-      queue.acquire(pi, run("chat-interrupt"), signal),
-    );
+    const chatInterrupt = track(chat.resume().then(() => true));
     await flush();
     expect(chatInterrupt.value).toBeUndefined();
     expect(yields.length).toBeGreaterThan(0);
     abortA.value!.release({ outcome: "canceled" });
     abortB.value!.release({ outcome: "canceled" });
     await flush();
-    expect(chatInterrupt.value).toBeDefined();
-    chatInterrupt.value!.release(done);
+    expect(chatInterrupt.value).toBe(true);
+    chat.release(done);
     await flush();
 
     // Two winning trial cohorts at L=2 (1.6x slower per call: 1600ms each => 125 tok/s, +25%) promote 1 -> 2.

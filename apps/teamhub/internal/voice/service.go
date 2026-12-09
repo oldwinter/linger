@@ -7,6 +7,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -118,6 +119,11 @@ type Service struct {
 	saveMailCanvasDraft func(ctx context.Context, token, connectionID, target, draftID string, built agentconnectedapps.CanvasDraft) (composio.GmailDraft, error)
 	// syncCanvasDraft overrides s.syncVoiceLiveCanvasDraft in unit tests.
 	syncCanvasDraft func(ctx context.Context, session voicelive.Session, request teamhubinternal.VoiceLiveToolCall, documentID string)
+	// memoryRejectsOutputBudgetUntil holds the UnixNano deadline until which
+	// live recall omits output_budget_chars after an older Memory service
+	// rejected it with HTTP 400. Expiring after a TTL lets rolling upgrades
+	// resume sending the budget automatically once Memory is upgraded.
+	memoryRejectsOutputBudgetUntil atomic.Int64
 }
 
 type voiceLiveDocumentLock struct {

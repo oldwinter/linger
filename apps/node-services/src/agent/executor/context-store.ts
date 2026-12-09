@@ -776,6 +776,15 @@ function contextRecord(context: RuntimeContext): ExecutionContextRecord {
       throw new Error("Meta Context is missing trusted Room kind");
   } else if (roomKind !== undefined)
     throw new Error("Room kind is allowed only for a Meta Context");
+  const { task_skills: taskSkills, task_thinking_effort: taskThinkingEffort } =
+    context;
+  if (
+    ref.kind !== "alter_ego" &&
+    (taskSkills !== undefined || taskThinkingEffort !== undefined)
+  )
+    throw new Error(
+      "Task Skills and effort are allowed only for an AlterEgo Context",
+    );
   const sharedTaskScope = contextSharedTaskScope(ref, context);
   const compactionState = contextCompactionState(context.compaction_state);
   return Object.freeze({
@@ -787,6 +796,14 @@ function contextRecord(context: RuntimeContext): ExecutionContextRecord {
     ...(context.forked_from_message_id !== undefined
       ? { forkedFromMessageId: context.forked_from_message_id }
       : {}),
+    ...(taskSkills === undefined
+      ? {}
+      : {
+          taskSkills: Object.freeze(
+            taskSkills.map((skill) => Object.freeze({ ...skill })),
+          ),
+        }),
+    ...(taskThinkingEffort === undefined ? {} : { taskThinkingEffort }),
     ...(context.reasoning_effort_override !== undefined
       ? { reasoningEffortOverride: context.reasoning_effort_override }
       : {}),

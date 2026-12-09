@@ -1662,6 +1662,14 @@ export interface components {
        * @enum {string}
        */
       client?: "web" | "mobile";
+      /**
+       * @description Live voice backend engine selected for this session; absent means xai.
+       * @enum {string}
+       */
+      live_engine?: "xai" | "cascaded";
+      tenant_id?: components["schemas"]["VoiceId"];
+      owner_actor_id?: components["schemas"]["VoiceId"];
+      agent_actor_id?: components["schemas"]["VoiceId"];
     };
     VoiceLiveReply: {
       event_id: components["schemas"]["VoiceId"];
@@ -2170,6 +2178,21 @@ export interface components {
           document_id: components["schemas"]["Id"];
         };
     AgentRuntimeContextKey: string;
+    /** @enum {string} */
+    TaskSkillThinkingEffort:
+      | "none"
+      | "minimal"
+      | "low"
+      | "medium"
+      | "high"
+      | "xhigh"
+      | "max"
+      | "ultra";
+    AgentRuntimeTaskSkill: {
+      name: string;
+      description: string;
+      thinking_effort?: components["schemas"]["TaskSkillThinkingEffort"];
+    };
     AgentRuntimeInt64: string;
     /** @description Trusted identity of the shared Task directory this Context reads or writes. Present for a Room-bound Meta Context (role meta, no task_id) and for an alter_ego Context whose current Task generation is coordinated by a Room-bound Meta Context of the same Agent (role alter_ego, task_id required). The origin Room is that frozen coordinator's Room, never the Task Room. */
     AgentRuntimeSharedTaskScope: {
@@ -2205,6 +2228,10 @@ export interface components {
       side_chat_of_room_id?: components["schemas"]["Id"];
       /** @description Origin Message ID in the parent Direct Room when this Side Chat was forked from a specific Message. Omitted otherwise. */
       forked_from_message_id?: components["schemas"]["Id"];
+      /** @description Skill pointers frozen for an AlterEgo's Task generation. */
+      task_skills?: components["schemas"]["AgentRuntimeTaskSkill"][];
+      /** @description Highest thinking effort declared by the AlterEgo's selected Skills. */
+      task_thinking_effort?: components["schemas"]["TaskSkillThinkingEffort"];
       /** @description Optional per-Side-Chat reasoning effort override applied to Meta Runs in this Room while preserving the Agent's primary model and harness. */
       reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
       /** @enum {string} */

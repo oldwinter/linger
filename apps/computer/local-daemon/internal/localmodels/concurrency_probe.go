@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -30,10 +31,11 @@ const (
 	// probe logic without changing the file schema.
 	concurrencyProbeVersion = uint64(2)
 
-	maxProbedConcurrency = uint64(2)
+	maxProbedConcurrency     = uint64(2)
+	maxLocalModelConcurrency = uint64(64) // Runner Gateway LocalModel.concurrency
 
 	// maxSingleConcurrencyDiscreteGPUBytes caps discrete GPUs at or below 8 GiB
-	// to single-request concurrency in Daemon snapshots and skips probing.
+	// when serving slots are unavailable and skips generation probing.
 	maxSingleConcurrencyDiscreteGPUBytes = uint64(8) << 30
 
 	defaultProbeReadinessTimeout      = 10 * time.Second
@@ -425,6 +427,62 @@ func parseLoopbackBaseURL(raw string) (string, bool) {
 	return parsed.String(), true
 }
 
+func (p *concurrencyProber) readPolyStrataSlots(ctx context.Context, modelID, baseURL string) uint64 {
+	// The managed endpoint is the OpenAI API base, which can already end in /v1.
+	root := strings.TrimSuffix(baseURL, "/v1")
+	var apiKey string
+	if index, ok := readRuntimeIndex(p.toolStateDir); ok {
+		if record, found := matchDiskModelByID(index.models, modelID); found &&
+			strings.TrimSuffix(normalizeEndpointURL(record.BaseURL), "/v1") == normalizeEndpointURL(root) {
+			apiKey = readTelemetryAPIKey(record.APIKeyFile)
+		}
+	}
+	if apiKey == "" {
+		_, apiKey = lookupDeployAuth(p.toolStateDir, modelID, baseURL)
+	}
+	ctx, cancel := context.WithTimeout(ctx, fastPathHealthTimeout)
+	defer cancel()
+	status, err := p.readSlotsJSON(ctx, root+"/v1/status", apiKey)
+	concurrency, _ := status["concurrency"].(map[string]any)
+	if slots, ok := parsePositiveUint64(concurrency["serving"], maxLocalModelConcurrency); ok {
+		return slots
+	}
+	var opErr *net.OpError
+	if ctx.Err() != nil || isConnectionRefused(err) || (errors.As(err, &opErr) && opErr.Op == "dial") {
+		return 0
+	}
+	props, _ := p.readSlotsJSON(ctx, root+"/props", apiKey)
+	return extractLlamaPropsSlots(props, maxLocalModelConcurrency)
+}
+
+func (p *concurrencyProber) readSlotsJSON(ctx context.Context, targetURL, apiKey string) (map[string]any, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeResponseBytes+1))
+	if err != nil || len(raw) > maxProbeResponseBytes {
+		return nil, err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	return doc, nil
+}
+
 type probeChatRequest struct {
 	Model       string             `json:"model"`
 	Messages    []probeChatMessage `json:"messages"`
@@ -751,9 +809,21 @@ func (p *concurrencyProber) runChatCompletion(ctx context.Context, baseURL, mode
 	return elapsed, nil
 }
 
+type probeTarget struct {
+	fp      probeFingerprint
+	baseURL string
+}
+
 type activeProbe struct {
-	fp     probeFingerprint
+	target probeTarget
 	cancel context.CancelFunc
+}
+
+// PolyStrata slot counts belong to a loaded deployment. Zero records an
+// unavailable slot count so an older engine can use the generation fallback.
+type polySlotResult struct {
+	target probeTarget
+	slots  uint64
 }
 
 func discreteGPUTotalBytes(snapshot *wire.LocalModelsSnapshot, poolID string) (uint64, bool) {
@@ -801,29 +871,85 @@ func unifiedPoolTotalBytes(snapshot *wire.LocalModelsSnapshot, model *wire.Local
 	return 0, false
 }
 
-// reconcileProbes caps concurrency to 1 on <=8 GiB discrete GPUs and
-// memory-constrained Apple Silicon unified pools (<=24 GiB safety ceiling),
-// bounds a loaded model's concurrency by effective_posture.slots, honors
-// oMLX/MLX server-side concurrency non-blockingly without running destructive
-// parallel probes, applies cached probe results elsewhere, and overlays
-// state="loading" with concurrency_probing=true while a one-time loopback probe
-// runs for other loaded models whose effective configured concurrency exceeds 1.
-func (l *Library) reconcileProbes(snapshot *wire.LocalModelsSnapshot) {
-	if !snapshot.Available {
+// reconcileProbes prefers the serving slot count from a PolyStrata deployment,
+// caps concurrency on <=8 GiB discrete GPUs and memory-constrained Apple
+// Silicon unified pools (<=24 GiB safety ceiling), honors oMLX/MLX server-side
+// concurrency non-blockingly, and otherwise applies effective posture and the
+// one-time generation probe. Only a pending generation probe holds the loaded
+// publication.
+func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModelsSnapshot) {
+	if !snapshot.Available || ctx.Err() != nil {
 		return
 	}
+	type slotLookup struct {
+		modelID    string
+		target     probeTarget
+		generation uint64
+		slots      uint64
+	}
+	var lookups []slotLookup
+	loadedPoly := make(map[string]probeTarget)
+	l.mu.Lock()
+	for _, model := range snapshot.Models {
+		if l.prober == nil || model.State != "loaded" || model.Endpoint == nil || !isPolyStrataEngine(normalizeEngineName(model.Engine)) {
+			continue
+		}
+		baseURL, ok := parseLoopbackBaseURL(model.Endpoint.BaseURL)
+		if !ok {
+			continue
+		}
+		target := probeTarget{fp: probeFingerprintFor(snapshot.ToolVersion, model), baseURL: baseURL}
+		loadedPoly[model.ID] = target
+		if result, cached := l.polySlots[model.ID]; !cached || result.target != target {
+			l.polySlotGenerations[model.ID]++
+			lookups = append(lookups, slotLookup{
+				modelID: model.ID, target: target, generation: l.polySlotGenerations[model.ID],
+			})
+		}
+	}
+	l.mu.Unlock()
+
+	// The caller serializes status reconciliations with refreshMu. Lifecycle
+	// actions can still invalidate a deployment while the loopback read runs.
+	for i := range lookups {
+		if ctx.Err() != nil || l.ctx.Err() != nil {
+			break
+		}
+		lookup := &lookups[i]
+		lookup.slots = l.prober.readPolyStrataSlots(ctx, lookup.modelID, lookup.target.baseURL)
+	}
+
 	type pendingTarget struct {
-		index       int
+		index int
+		probeTarget
 		model       wire.LocalModel
-		baseURL     string
-		fp          probeFingerprint
 		promptWords int
 	}
 	desired := make(map[string]pendingTarget)
 	loadedFPs := make(map[string]probeFingerprint)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if ctx.Err() != nil || l.closed || (l.ctx != nil && l.ctx.Err() != nil) {
+		return
+	}
+	for _, lookup := range lookups {
+		if generation, ok := l.polySlotGenerations[lookup.modelID]; ok && generation == lookup.generation {
+			l.polySlots[lookup.modelID] = polySlotResult{target: lookup.target, slots: lookup.slots}
+		}
+	}
 	for i := range snapshot.Models {
 		model := &snapshot.Models[i]
 		model.ConcurrencyProbing = nil
+		polyInvalidated := false
+		if target, ok := loadedPoly[model.ID]; ok {
+			result, cached := l.polySlots[model.ID]
+			polyInvalidated = !cached || result.target != target
+			if !polyInvalidated && result.slots > 0 {
+				slots := result.slots
+				model.Concurrency = &slots
+				continue
+			}
+		}
 		if isConcurrencyDisabledDiscreteGPU(snapshot, model.Pool) {
 			if model.State == "loaded" || (model.Concurrency != nil && *model.Concurrency > 1) {
 				one := uint64(1)
@@ -874,7 +1000,9 @@ func (l *Library) reconcileProbes(snapshot *wire.LocalModelsSnapshot) {
 			}
 			continue
 		}
-		if l.prober == nil || model.State != "loaded" || model.Concurrency == nil || *model.Concurrency <= 1 {
+		// A concurrent lifecycle action can invalidate a deployment while
+		// reading slots. Wait for another observation before probing it.
+		if polyInvalidated || l.prober == nil || model.State != "loaded" || model.Concurrency == nil || *model.Concurrency <= 1 {
 			continue
 		}
 		fp := probeFingerprintFor(snapshot.ToolVersion, *model)
@@ -899,10 +1027,24 @@ func (l *Library) reconcileProbes(snapshot *wire.LocalModelsSnapshot) {
 		if unifiedBudget.Constrained24GB {
 			promptWords = min(promptWords, unifiedLightProbePromptWords)
 		}
-		desired[model.ID] = pendingTarget{index: i, model: *model, baseURL: baseURL, fp: fp, promptWords: promptWords}
+		desired[model.ID] = pendingTarget{
+			index:       i,
+			probeTarget: probeTarget{baseURL: baseURL, fp: fp},
+			model:       *model,
+			promptWords: promptWords,
+		}
 	}
 
-	l.mu.Lock()
+	for id, result := range l.polySlots {
+		if target, ok := loadedPoly[id]; !ok || target != result.target {
+			delete(l.polySlots, id)
+		}
+	}
+	for id := range l.polySlotGenerations {
+		if _, ok := loadedPoly[id]; !ok {
+			delete(l.polySlotGenerations, id)
+		}
+	}
 	for id, fp := range l.probeUnknown {
 		if currentFP, ok := loadedFPs[id]; !ok || currentFP != fp {
 			delete(l.probeUnknown, id)
@@ -910,7 +1052,7 @@ func (l *Library) reconcileProbes(snapshot *wire.LocalModelsSnapshot) {
 	}
 	for id, active := range l.probes {
 		target, ok := desired[id]
-		if !ok || active.fp != target.fp {
+		if !ok || active.target != target.probeTarget {
 			active.cancel()
 			delete(l.probes, id)
 		}
@@ -924,13 +1066,12 @@ func (l *Library) reconcileProbes(snapshot *wire.LocalModelsSnapshot) {
 		if l.closed || l.ctx.Err() != nil {
 			continue
 		}
-		configured := *model.Concurrency
 		if _, running := l.probes[id]; !running {
 			l.wg.Add(1)
 			probeCtx, probeCancel := context.WithCancel(l.ctx)
-			probe := &activeProbe{fp: target.fp, cancel: probeCancel}
+			probe := &activeProbe{target: target.probeTarget, cancel: probeCancel}
 			l.probes[id] = probe
-			go l.runConcurrencyProbe(probeCtx, probe, target.model, target.baseURL, configured, target.fp, target.promptWords)
+			go l.runConcurrencyProbe(probeCtx, probe, target.model, target.promptWords)
 		}
 		probing := true
 		model.State = "loading"
@@ -938,43 +1079,31 @@ func (l *Library) reconcileProbes(snapshot *wire.LocalModelsSnapshot) {
 		model.Endpoint = nil
 		model.Concurrency = nil
 	}
-	l.mu.Unlock()
 }
 
-func (l *Library) runConcurrencyProbe(
-	ctx context.Context,
-	probe *activeProbe,
-	model wire.LocalModel,
-	baseURL string,
-	configured uint64,
-	fp probeFingerprint,
-	promptWords int,
-) {
+func (l *Library) runConcurrencyProbe(ctx context.Context, probe *activeProbe, model wire.LocalModel, promptWords int) {
 	defer l.wg.Done()
 	defer probe.cancel()
 	modelID := model.ID
-	detected, measured := l.prober.probeModel(ctx, model, baseURL, configured, promptWords)
-	if ctx.Err() != nil {
+	target := probe.target
+	configured := target.fp.ConfiguredConcurrency
+	detected, measured := l.prober.probeModel(ctx, model, target.baseURL, configured, promptWords)
+	l.mu.Lock()
+	if l.probes[modelID] != probe || ctx.Err() != nil {
+		l.mu.Unlock()
 		return
 	}
+	delete(l.probes, modelID)
 	if measured {
-		l.prober.cache.put(fp, detected, l.now())
-	}
-
-	l.mu.Lock()
-	current := l.probes[modelID]
-	if current == probe {
-		delete(l.probes, modelID)
-		if measured {
-			delete(l.probeUnknown, modelID)
-		} else {
-			l.probeUnknown[modelID] = fp
-		}
+		l.prober.cache.put(target.fp, detected, l.now())
+		delete(l.probeUnknown, modelID)
+	} else {
+		l.probeUnknown[modelID] = target.fp
 	}
 	closed := l.closed
 	l.mu.Unlock()
 
-	if current == probe && !closed && l.ctx.Err() == nil {
+	if !closed && l.ctx.Err() == nil {
 		if measured {
 			slog.Info("local_models.concurrency_probed", "model", modelID, "configured", configured, "detected", detected)
 		} else {
@@ -998,6 +1127,10 @@ func (l *Library) cancelProbeLocked(modelID string) bool {
 		return false
 	}
 	delete(l.probeUnknown, modelID)
+	delete(l.polySlots, modelID)
+	if generation, ok := l.polySlotGenerations[modelID]; ok {
+		l.polySlotGenerations[modelID] = generation + 1
+	}
 	active, ok := l.probes[modelID]
 	if !ok {
 		return false
@@ -1015,4 +1148,6 @@ func (l *Library) cancelAllProbes() {
 		delete(l.probes, id)
 	}
 	clear(l.probeUnknown)
+	clear(l.polySlots)
+	clear(l.polySlotGenerations)
 }

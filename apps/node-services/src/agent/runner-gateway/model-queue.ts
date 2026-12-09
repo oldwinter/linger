@@ -1,4 +1,9 @@
 import {
+  managedPiModelSource,
+  normalizeLocalPiModel,
+  sameLocalPiModel,
+} from "@linger/service-kit/local-pi-model";
+import {
   admissionLimit,
   INTERACTIVE_PRIORITY,
   isBackgroundModelCall,
@@ -49,6 +54,10 @@ export const INTERACTIVE_STALL_MS = 30_000;
  * that turns to other work first; a step already waiting keeps the place. */
 export const CHAIN_NEXT_STEP_MS = 1_000;
 
+/** Cache protection between interactive turns on constrained local models. */
+export const CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS = 20_000;
+export const CONSTRAINED_LOCAL_VRAM_MAX_BYTES = 16 * 1024 ** 3;
+
 /** A Runtime whose every model is on the signed-in account. */
 const SUBSCRIPTION_CONCURRENCY: ConcurrencyRange = { initial: 10, max: 10 };
 /** A Runtime that reaches its models through an API link, or whose models
@@ -92,11 +101,8 @@ function isByokManagedRange(range: ConcurrencyRange): boolean {
   return Boolean(range.fixed) || range.strategy === "batch_tps";
 }
 
-function probedConcurrencyRange(limit: number): ConcurrencyRange {
-  if (limit <= 1) {
-    return { initial: 1, max: 1 };
-  }
-  return { initial: limit, max: Math.max(limit, API_CONCURRENCY.max) };
+function pinnedLocalConcurrency(limit: number): ConcurrencyRange {
+  return { initial: limit, max: limit, pinned: true };
 }
 
 /**
@@ -104,8 +110,8 @@ function probedConcurrencyRange(limit: number): ConcurrencyRange {
  * take it. The signed-in account serves many requests and starts high.
  * BYOK endpoints follow three buckets: pinned manual or trusted private
  * `/props` concurrency (`fixed: true`), or unfixed auto probing (`1..8` via
- * comparable batch TPS). Local library models on Computers supporting
- * concurrency probing keep their verified post-load concurrency behavior.
+ * comparable batch TPS). Verified local library concurrency stays pinned at
+ * the reported slot count.
  */
 export function endpointConcurrency(
   models:
@@ -138,25 +144,87 @@ export function endpointConcurrency(
     }
     return BYOK_AUTO_CONCURRENCY;
   }
+  const localCatalog = models?.filter(
+    (model) =>
+      model.link !== "subscription" &&
+      !isByokModelId(model.id) &&
+      (!model.concurrencyFixed || managedPiModelSource(model.id) === "local"),
+  );
   const explicitConcurrencies =
-    models
-      ?.filter((model) => !isByokModelId(model.id) && !model.concurrencyFixed)
-      .map((model) => model.concurrency)
+    localCatalog
+      ?.map((model) => model.concurrency)
       .filter(isValidConcurrency) ?? [];
   if (explicitConcurrencies.length > 0) {
-    return probedConcurrencyRange(Math.min(...explicitConcurrencies));
+    return pinnedLocalConcurrency(Math.min(...explicitConcurrencies));
   }
   const libraryRows = localModels?.available ? localModels.models : undefined;
-  if (!models?.length && libraryRows?.length) {
+  if (libraryRows?.length) {
+    const modelIds = new Set(
+      localCatalog?.map((model) => normalizeLocalPiModel(model.id)),
+    );
     const loadedConcurrencies = libraryRows
-      .filter((row) => row.state === "loaded")
+      .filter(
+        (row) =>
+          row.state === "loaded" &&
+          (!models?.length ||
+            (row.pi_model &&
+              modelIds.has(normalizeLocalPiModel(row.pi_model)))),
+      )
       .map((row) => row.concurrency)
       .filter(isValidConcurrency);
     if (loadedConcurrencies.length > 0) {
-      return probedConcurrencyRange(Math.min(...loadedConcurrencies));
+      return pinnedLocalConcurrency(Math.min(...loadedConcurrencies));
     }
   }
   return API_CONCURRENCY;
+}
+
+/** Quiet time for a Pi endpoint serving models from the local library. */
+export function endpointForegroundQuietWindowMs(
+  models:
+    | readonly (Pick<LocalComputerModel, "link" | "isDefault"> & {
+        readonly id?: string;
+      })[]
+    | undefined,
+  localModels?: LocalModelsSnapshot,
+): number {
+  const model = models?.find(({ isDefault }) => isDefault) ?? models?.[0];
+  const modelId = model?.id;
+  if (
+    !localModels?.available ||
+    model?.link === "subscription" ||
+    isByokModelId(modelId)
+  ) {
+    return 0;
+  }
+
+  const selected = localModels.models.find((row) =>
+    sameLocalPiModel(row.pi_model, modelId),
+  );
+  if (
+    !selected &&
+    managedPiModelSource(modelId) !== "local" &&
+    !modelId?.startsWith("localmodels-library/")
+  ) {
+    return 0;
+  }
+
+  const rows = selected?.state === "loaded" ? [selected] : localModels.models;
+  return rows.some((row) => {
+    if (row.state !== "loaded") return false;
+    const pool = localModels.pools.find(({ id, kind }) =>
+      row.pool ? id === row.pool : kind === "gpu",
+    );
+    const totalBytes =
+      pool?.total_bytes ||
+      localModels.host?.gpus.find(
+        ({ index }) => !row.pool || row.pool === `gpu:${index}`,
+      )?.total_bytes ||
+      0;
+    return totalBytes > 0 && totalBytes <= CONSTRAINED_LOCAL_VRAM_MAX_BYTES;
+  })
+    ? CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS
+    : 0;
 }
 
 interface Waiter {
@@ -164,8 +232,9 @@ interface Waiter {
   readonly batchKey?: string;
   readonly priority: () => number;
   readonly seq: number;
-  readonly signal: AbortSignal;
+  readonly signal?: AbortSignal;
   readonly chain?: AbortSignal;
+  readonly resumeLeaseId?: symbol;
   readonly onQueuePosition?: (queueAhead: number) => void;
   lastQueueAhead: number;
   readonly admit: (leaseId: symbol) => void;
@@ -257,6 +326,12 @@ export class ModelQueue {
   readonly #limits = new Map<string, AdaptiveLimit>();
   /** Shared BYOK overload cooldown gate per endpoint. */
   readonly #gates = new Map<string, EndpointCooldownGate>();
+  /** A quiet window survives pruning an idle endpoint with no waiters. */
+  readonly #foregroundQuietUntil = new Map<string, number>();
+  readonly #foregroundQuietTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
   #seq = 0;
 
   constructor(
@@ -275,6 +350,9 @@ export class ModelQueue {
     private readonly canYieldBackground: (
       endpoint: ModelEndpoint,
     ) => boolean = () => true,
+    private readonly foregroundQuietWindowMs: (
+      endpoint: ModelEndpoint,
+    ) => number = () => 0,
   ) {}
 
   /** A model request on endpoint finished, whoever holds its place. Pass
@@ -408,6 +486,7 @@ export class ModelQueue {
   ): Promise<ModelLease> {
     signal.throwIfAborted();
     const queuedAt = Date.now();
+    const seq = this.#seq++;
     const state = this.#state(endpoint);
     const { priority } = work;
     // A raise keeps the arrival order within the new priority.
@@ -415,8 +494,7 @@ export class ModelQueue {
       priority instanceof RunPriority
         ? priority.onRaise(() => this.#drain(state))
         : undefined;
-    const value = () =>
-      priority instanceof RunPriority ? priority.value : priority;
+    const value = () => priorityOf(work);
     let stall: ReturnType<typeof setTimeout> | undefined;
     const watchStall = () => {
       stall = setTimeout(() => {
@@ -442,36 +520,23 @@ export class ModelQueue {
     try {
       leaseId = await new Promise<symbol>((resolve, reject) => {
         const onAbort = () => {
-          const index = state.waiting.indexOf(waiter);
-          if (index >= 0) {
-            state.waiting.splice(index, 1);
+          if (this.#removeWaiter(state, waiter)) {
             this.#notifyQueuePositions(state);
           }
-          // The step a place was kept for past its time is gone.
-          const kept = state.kept;
-          if (
-            kept?.timedOut &&
-            !state.waiting.some(
-              (other) => !isWaiterAborted(other) && other.chain === kept.chain,
-            )
-          ) {
-            kept.release();
-            this.#drain(state);
-          }
-          this.#prune(state);
+          if (state.kept?.timedOut) this.#drain(state);
+          else this.#prune(state);
           reject(signal.reason);
         };
         const waiter: Waiter = {
           kind: work.kind,
           ...(work.batchKey ? { batchKey: work.batchKey } : {}),
           priority: value,
-          seq: this.#seq++,
+          seq,
           signal,
           ...(work.chain ? { chain: work.chain } : {}),
           ...(onQueueWait ? { onQueuePosition: onQueueWait } : {}),
           lastQueueAhead: -1,
           admit: (id) => {
-            signal.removeEventListener("abort", onAbort);
             if (waiter.lastQueueAhead > 0) {
               waiter.lastQueueAhead = 0;
               waiter.onQueuePosition?.(0);
@@ -489,7 +554,7 @@ export class ModelQueue {
       clearTimeout(stall);
       unsubscribe?.();
     }
-    return this.#lease(state, work, queuedAt, leaseId);
+    return this.#lease(state, work, queuedAt, seq, leaseId);
   }
 
   /** Waiting work first in line and blocked asks lower work holding places to
@@ -497,9 +562,14 @@ export class ModelQueue {
    * background calls left above its steady-state cap after a probe aborts. */
   recheckInteractiveWait(endpoint: ModelEndpoint): void {
     const state = this.#endpoints.get(endpointKey(endpoint));
-    const next = state?.waiting.find((waiter) => !isWaiterAborted(waiter));
+    if (!state) return;
+    const quietUntil = this.#foregroundQuietUntil.get(state.key);
+    const quiet = quietUntil !== undefined && quietUntil > this.now();
+    const next = state.waiting.find((waiter) =>
+      isWaiterEligible(waiter, quiet),
+    );
     const priority = next?.priority();
-    if (!state || !next || priority === undefined) return;
+    if (!next || priority === undefined) return;
     const confirmed = this.#limit(state.key, endpoint).value;
     const cap = admissionLimit(confirmed, priority);
     if (priority <= INTERACTIVE_PRIORITY) {
@@ -520,6 +590,13 @@ export class ModelQueue {
   /** Re-evaluates the endpoint limit after models or local-model probe state change and wakes waiters. */
   refreshEndpoint(endpoint: ModelEndpoint): void {
     const key = endpointKey(endpoint);
+    const quietUntil = this.#foregroundQuietUntil.get(key);
+    if (
+      quietUntil !== undefined &&
+      (quietUntil <= this.now() || this.foregroundQuietWindowMs(endpoint) <= 0)
+    ) {
+      this.#clearForegroundQuietWindow(key);
+    }
     const state = this.#endpoints.get(key);
     if (state) {
       this.#drain(state);
@@ -535,7 +612,7 @@ export class ModelQueue {
     for (const state of [...this.#endpoints.values()]) {
       if (state.endpoint.computerId !== computerId) continue;
       for (const waiter of state.waiting.splice(0)) {
-        waiter.signal.removeEventListener("abort", waiter.onAbort);
+        waiter.signal?.removeEventListener("abort", waiter.onAbort);
         waiter.reject(error);
       }
       state.kept?.release();
@@ -545,6 +622,11 @@ export class ModelQueue {
     for (const key of [...this.#gates.keys()]) {
       if (key.startsWith(`${computerId}\n`)) {
         this.#clearGate(key);
+      }
+    }
+    for (const key of this.#foregroundQuietUntil.keys()) {
+      if (key.startsWith(`${computerId}\n`)) {
+        this.#clearForegroundQuietWindow(key);
       }
     }
   }
@@ -578,6 +660,7 @@ export class ModelQueue {
       limit.range.initial !== range.initial ||
       limit.range.max !== range.max ||
       Boolean(limit.range.fixed) !== Boolean(range.fixed) ||
+      Boolean(limit.range.pinned) !== Boolean(range.pinned) ||
       (limit.range.strategy ?? "latency") !== (range.strategy ?? "latency")
     ) {
       limit = new AdaptiveLimit(range);
@@ -592,6 +675,7 @@ export class ModelQueue {
     state: EndpointState,
     work: ModelWork,
     queuedAt: number,
+    seq: number,
     leaseId: symbol,
   ): ModelLease {
     const startedAt = Date.now();
@@ -599,6 +683,9 @@ export class ModelQueue {
     let result: ModelLeaseResult | undefined;
     let borrowers = 0;
     let suspended = false;
+    let pendingResume:
+      | { promise: Promise<void>; cancel: () => void }
+      | undefined;
     const finish = () => {
       if (!result || borrowers > 0) return;
       if (suspended) {
@@ -612,7 +699,11 @@ export class ModelQueue {
         this.#releaseHalfOpenLease(state, leaseId, result.outcome);
         this.#releaseBatchCohortLease(state, leaseId, result.outcome);
         this.#releaseProbeWaveLease(state, leaseId);
-        state.occupancy.record(this.now(), state.active);
+        const now = this.now();
+        state.occupancy.record(now, state.active);
+        if (nonBackground && priorityOf(work) <= INTERACTIVE_PRIORITY) {
+          this.#extendForegroundQuietWindow(state, now);
+        }
       }
       logAgentEvent("info", "model_queue.finished", {
         kind: work.kind,
@@ -636,6 +727,9 @@ export class ModelQueue {
       this.#drain(state);
     };
     return {
+      get suspended() {
+        return suspended;
+      },
       borrow() {
         if (result) throw new Error("The model lease was released");
         borrowers++;
@@ -650,7 +744,14 @@ export class ModelQueue {
         };
       },
       suspend: () => {
-        if (result || suspended) return;
+        if (result) return;
+        if (suspended) {
+          if (pendingResume) {
+            pendingResume.cancel();
+            this.#drain(state);
+          }
+          return;
+        }
         suspended = true;
         state.active -= 1;
         state.activeLeases.delete(leaseId);
@@ -670,42 +771,75 @@ export class ModelQueue {
         state.occupancy.record(this.now(), state.active);
         this.#drain(state);
       },
-      resume: () => {
-        if (result || !suspended) return;
-        suspended = false;
-        state.suspended -= 1;
-        state.active += 1;
-        state.activeLeases.add(leaseId);
-        if (nonBackground) {
-          state.activeNonBackground += 1;
-          const limit = this.#limits.get(state.key);
-          if (limit && state.batchCohort) {
-            this.#abortBatchCohort(state, limit);
-          } else if (limit?.probing !== undefined) {
-            this.#abortProbe(state, limit);
-          }
-        }
-        state.occupancy.record(this.now(), state.active);
-        this.#drain(state);
-        if (nonBackground) {
-          const currentPriority =
+      resume: (signal) => {
+        if (result || !suspended) return Promise.resolve();
+        if (pendingResume) return pendingResume.promise;
+        const waitSignal =
+          work.chain && signal
+            ? AbortSignal.any([work.chain, signal])
+            : (signal ?? work.chain);
+        if (waitSignal?.aborted) return Promise.reject(waitSignal.reason);
+
+        let waiter!: Waiter & { cancel: () => void };
+        const promise = new Promise<void>((resolve, reject) => {
+          const unsubscribe =
             work.priority instanceof RunPriority
-              ? work.priority.value
-              : work.priority;
-          const confirmed = this.#limit(state.key, state.endpoint).value;
-          const cap = admissionLimit(confirmed, currentPriority);
-          if (state.active > cap) {
-            this.onInteractiveWait?.(
-              state.endpoint,
-              currentPriority,
-              state.active - cap,
-            );
+              ? work.priority.onRaise(() => this.#drain(state))
+              : undefined;
+          const clear = () => {
+            unsubscribe?.();
+            pendingResume = undefined;
+          };
+          waiter = {
+            kind: work.kind,
+            priority: () => priorityOf(work),
+            seq,
+            signal: waitSignal,
+            chain: work.chain,
+            resumeLeaseId: leaseId,
+            lastQueueAhead: -1,
+            admit: () => {
+              suspended = false;
+              state.suspended -= 1;
+              clear();
+              resolve();
+            },
+            reject: (error) => {
+              clear();
+              reject(error);
+            },
+            onAbort: () => {
+              this.#removeWaiter(state, waiter);
+              waiter.reject(waitSignal?.reason);
+              this.#drain(state);
+            },
+            cancel: () => {
+              this.#removeWaiter(state, waiter);
+              clear();
+              resolve();
+            },
+          };
+          state.waiting.push(waiter);
+          waitSignal?.addEventListener("abort", waiter.onAbort, { once: true });
+        });
+        pendingResume = { promise, cancel: waiter.cancel };
+        try {
+          this.#drain(state);
+        } catch (error) {
+          if (pendingResume?.promise === promise) {
+            this.#removeWaiter(state, waiter);
+            waiter.reject(error);
           }
         }
+        return promise;
       },
-      release(outcome) {
+      release: (outcome) => {
         if (result) return;
         result = outcome;
+        if (pendingResume) {
+          pendingResume.cancel();
+          if (borrowers > 0) this.#drain(state);
+        }
         finish();
       },
     };
@@ -764,12 +898,57 @@ export class ModelQueue {
     state.kept = kept;
   }
 
-  /** The waiter to admit next. While a place is kept for a chain, only that
-   * chain's step or work above its priority is admitted. */
-  #next(state: EndpointState): Waiter | undefined {
-    const first = state.waiting.find((waiter) => !isWaiterAborted(waiter));
+  #extendForegroundQuietWindow(state: EndpointState, now: number): void {
+    const quietMs = this.foregroundQuietWindowMs(state.endpoint);
+    if (quietMs <= 0) return;
+    const until = now + quietMs;
+    if (until <= (this.#foregroundQuietUntil.get(state.key) ?? 0)) return;
+    this.#clearForegroundQuietWindow(state.key);
+    this.#foregroundQuietUntil.set(state.key, until);
+  }
+
+  #clearForegroundQuietWindow(key: string): void {
+    clearTimeout(this.#foregroundQuietTimers.get(key));
+    this.#foregroundQuietTimers.delete(key);
+    this.#foregroundQuietUntil.delete(key);
+  }
+
+  #checkForegroundQuietWindow(state: EndpointState, now: number): boolean {
+    const { key } = state;
+    const until = this.#foregroundQuietUntil.get(key);
+    if (until === undefined) return false;
+    const remainingQuietMs = until - now;
+    if (remainingQuietMs <= 0) {
+      this.#clearForegroundQuietWindow(key);
+      return false;
+    }
+    if (
+      !this.#foregroundQuietTimers.has(key) &&
+      state.waiting.some(
+        (waiter) =>
+          !isWaiterAborted(waiter) && isBackgroundModelCall(waiter.kind),
+      )
+    ) {
+      const timer = setTimeout(() => {
+        this.#foregroundQuietTimers.delete(key);
+        if (until <= this.now()) this.#foregroundQuietUntil.delete(key);
+        const current = this.#endpoints.get(key);
+        if (current) this.#drain(current);
+      }, remainingQuietMs);
+      timer.unref?.();
+      this.#foregroundQuietTimers.set(key, timer);
+    }
+    return true;
+  }
+
+  /** A chain can reserve the next place behind higher-priority work. */
+  #next(state: EndpointState, foregroundQuiet: boolean): Waiter | undefined {
+    const first = state.waiting.find((waiter) =>
+      isWaiterEligible(waiter, foregroundQuiet),
+    );
     const kept = state.kept;
-    if (!kept || !first || first.priority() < kept.priority) return first;
+    if (foregroundQuiet || !kept || !first || first.priority() < kept.priority)
+      return first;
     return state.waiting.find(
       (waiter) => !isWaiterAborted(waiter) && waiter.chain === kept.chain,
     );
@@ -979,8 +1158,16 @@ export class ModelQueue {
     }
   }
 
+  #removeWaiter(state: EndpointState, waiter: Waiter): boolean {
+    waiter.signal?.removeEventListener("abort", waiter.onAbort);
+    const index = state.waiting.indexOf(waiter);
+    if (index < 0) return false;
+    state.waiting.splice(index, 1);
+    return true;
+  }
+
   #admitWaiter(state: EndpointState, next: Waiter, now: number): symbol {
-    const leaseId = Symbol();
+    const leaseId = next.resumeLeaseId ?? Symbol();
     state.active += 1;
     state.activeLeases.add(leaseId);
     if (isBackgroundModelCall(next.kind) && next.batchKey) {
@@ -992,8 +1179,7 @@ export class ModelQueue {
       state.activeNonBackground += 1;
     }
     state.occupancy.record(now, state.active);
-    const index = state.waiting.indexOf(next);
-    if (index >= 0) state.waiting.splice(index, 1);
+    this.#removeWaiter(state, next);
     if (next.chain && next.chain === state.kept?.chain) state.kept.release();
     next.admit(leaseId);
     return leaseId;
@@ -1001,8 +1187,18 @@ export class ModelQueue {
 
   #drain(state: EndpointState): void {
     state.waiting.sort((a, b) => a.priority() - b.priority() || a.seq - b.seq);
+    const kept = state.kept;
+    if (
+      kept?.timedOut &&
+      !state.waiting.some(
+        (waiter) => !isWaiterAborted(waiter) && waiter.chain === kept.chain,
+      )
+    ) {
+      kept.release();
+    }
     const limit = this.#limit(state.key, state.endpoint);
     const now = this.now();
+    const foregroundQuiet = this.#checkForegroundQuietWindow(state, now);
     const gate = isByokManagedRange(limit.range)
       ? this.#gates.get(state.key)
       : undefined;
@@ -1027,7 +1223,7 @@ export class ModelQueue {
           this.#prune(state);
           return;
         }
-        const next = state.waiting.find((waiter) => !isWaiterAborted(waiter));
+        const next = this.#next(state, foregroundQuiet);
         if (next) {
           const cap = admissionLimit(limit.value, next.priority());
           if (state.active < cap) {
@@ -1043,9 +1239,15 @@ export class ModelQueue {
     const eligibleWaiting = state.waiting.filter(
       (waiter) => !isWaiterAborted(waiter),
     );
+    // A resumed lease uses confirmed capacity and stays out of probe samples.
     const backgroundOnly =
+      !foregroundQuiet &&
       state.activeNonBackground === 0 &&
-      !eligibleWaiting.some((waiter) => !isBackgroundModelCall(waiter.kind)) &&
+      !eligibleWaiting.some(
+        (waiter) =>
+          waiter.resumeLeaseId !== undefined ||
+          !isBackgroundModelCall(waiter.kind),
+      ) &&
       this.canYieldBackground(state.endpoint);
     if (limit.range.strategy === "batch_tps") {
       if (!backgroundOnly && state.batchCohort) {
@@ -1159,7 +1361,7 @@ export class ModelQueue {
             continue;
           }
         }
-        const next = this.#next(state);
+        const next = this.#next(state, foregroundQuiet);
         if (!next) break;
         const cap = admissionLimit(limit.value, next.priority());
         if (state.active >= cap) break;
@@ -1206,7 +1408,7 @@ export class ModelQueue {
       state.kept.release();
     }
     while (state.waiting.length > 0) {
-      const next = this.#next(state);
+      const next = this.#next(state, foregroundQuiet);
       if (!next) break;
       const probeAdmitting =
         probing !== undefined &&
@@ -1270,7 +1472,14 @@ export class ModelQueue {
  * its own signal, which aborts a moment after the chain's signal does, so a
  * step of an ended chain counts as gone at once. */
 function isWaiterAborted(waiter: Waiter): boolean {
-  return waiter.signal.aborted || Boolean(waiter.chain?.aborted);
+  return Boolean(waiter.signal?.aborted || waiter.chain?.aborted);
+}
+
+function isWaiterEligible(waiter: Waiter, foregroundQuiet: boolean): boolean {
+  return (
+    !isWaiterAborted(waiter) &&
+    (!foregroundQuiet || !isBackgroundModelCall(waiter.kind))
+  );
 }
 
 function priorityOf(work: ModelWork): number {

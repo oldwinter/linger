@@ -11,6 +11,7 @@ import type {
   ContextCompactionState,
   ExecutionContextRef,
   MetaRoomKind,
+  TaskSkill,
 } from "../executor/context-ref.js";
 import type { CanonicalInboxMessage } from "./inbox-source/types.js";
 import type { AgentInput, RunEvent } from "../executor/provider.js";
@@ -77,6 +78,7 @@ export interface FeatureContextView {
   readonly roomKind?: MetaRoomKind;
   readonly sideChatOfRoomId?: string;
   readonly forkedFromMessageId?: string;
+  readonly taskSkills?: readonly TaskSkill[];
   /** Deployment capabilities from the Agent Runtime configuration. */
   readonly capabilities: readonly AgentCapability[];
   /** Durable periodic compaction cycle progress hydrated from TeamHub Context state. */

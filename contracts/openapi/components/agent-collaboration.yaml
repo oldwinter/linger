@@ -1091,6 +1091,16 @@ components:
           description: >-
             Optional active General Agent actor ID owned by the same Sponsor to execute this Task
             under. Omit (or pass self) to delegate to the calling Agent's own AlterEgo.
+        skills:
+          type: array
+          description: >-
+            Effective Skill names the Task must follow. Duplicates are removed
+            in first-seen order.
+          maxItems: 10
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
     AgentCreateTaskResponse:
       type: object
       description: The created and started delegated Task.

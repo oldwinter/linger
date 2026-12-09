@@ -253,7 +253,7 @@ func TestPropertySharedTaskScopeSameSponsorDelegation(t *testing.T) {
 
 		// Build a coordinators map with an optional entry for this (tenant, task, agent)
 		// plus unrelated tenant/participant distractors.
-		coordinators := make(map[taskCoordinatorKey]taskCoordinatorInfo)
+		coordinators := make(map[taskContextKey]taskContextMetadata)
 		hasEntry := rapid.Bool().Draw(t, "hasCoordEntry")
 		if hasEntry {
 			coordKind := rapid.SampledFrom([]string{
@@ -292,14 +292,14 @@ func TestPropertySharedTaskScopeSameSponsorDelegation(t *testing.T) {
 			keyTenant := rapid.SampledFrom([]string{tenantID, "tenant-other"}).Draw(t, "keyTenant")
 			keyParticipant := rapid.SampledFrom([]string{agentID, "agent-other-participant"}).Draw(t, "keyParticipant")
 
-			coordinators[taskCoordinatorKey{
+			coordinators[taskContextKey{
 				tenantID:           keyTenant,
 				taskID:             taskID,
 				participantAgentID: keyParticipant,
-			}] = taskCoordinatorInfo{
-				contextKey:         coordKey,
-				coordinatorAgentID: infoCoordAgent,
-				sameSponsor:        sameSponsor,
+			}] = taskContextMetadata{
+				coordinatorContextKey: coordKey,
+				coordinatorAgentID:    infoCoordAgent,
+				sameSponsor:           sameSponsor,
 			}
 		}
 
@@ -317,8 +317,8 @@ func TestPropertySharedTaskScopeSameSponsorDelegation(t *testing.T) {
 				}
 			}
 		case "alter_ego":
-			if info, found := coordinators[taskCoordinatorKey{tenantID: tenantID, taskID: ref.TaskID, participantAgentID: ref.AgentID}]; found && info.sameSponsor {
-				if coord, err := DecodeContextKey(info.contextKey); err == nil && coord.Kind == "meta" && coord.RoomID != "" {
+			if info, found := coordinators[taskContextKey{tenantID: tenantID, taskID: ref.TaskID, participantAgentID: ref.AgentID}]; found && info.sameSponsor {
+				if coord, err := DecodeContextKey(info.coordinatorContextKey); err == nil && coord.Kind == "meta" && coord.RoomID != "" {
 					if coord.AgentID == ref.AgentID || (info.coordinatorAgentID != "" && coord.AgentID == info.coordinatorAgentID) {
 						want = &SharedTaskScope{
 							Version:      1,
@@ -333,12 +333,12 @@ func TestPropertySharedTaskScopeSameSponsorDelegation(t *testing.T) {
 			}
 		}
 
-		got := sharedTaskScope(tenantID, ref, coordinators)
+		got := sharedTaskScope(tenantID, ref, coordinators[taskContextKey{tenantID: tenantID, taskID: ref.TaskID, participantAgentID: ref.AgentID}])
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("sharedTaskScope(tenant=%q, ref=%+v) = %+v, want %+v", tenantID, ref, got, want)
 		}
 
-		// When ref is canonically encodable, verify contextFromRowWithCoordinators propagates the exact same scope.
+		// When ref is canonically encodable, verify contextFromRowWithTaskMetadata propagates the exact same scope.
 		var canonicalRef ContextRef
 		switch kind {
 		case "meta":
@@ -373,13 +373,13 @@ func TestPropertySharedTaskScopeSameSponsorDelegation(t *testing.T) {
 			if canonicalRef.Kind == "meta" && canonicalRef.RoomID != "" {
 				row.RoomKind = pgtype.Text{String: "collaboration", Valid: true}
 			}
-			converted, err := contextFromRowWithCoordinators(row, coordinators)
+			converted, err := contextFromRowWithTaskMetadata(row, coordinators)
 			if err != nil {
-				t.Fatalf("contextFromRowWithCoordinators failed: %v", err)
+				t.Fatalf("contextFromRowWithTaskMetadata failed: %v", err)
 			}
-			wantConverted := sharedTaskScope(tenantID, canonicalRef, coordinators)
+			wantConverted := sharedTaskScope(tenantID, canonicalRef, coordinators[taskContextKey{tenantID: tenantID, taskID: canonicalRef.TaskID, participantAgentID: canonicalRef.AgentID}])
 			if !reflect.DeepEqual(converted.SharedTaskScope, wantConverted) {
-				t.Fatalf("contextFromRowWithCoordinators scope = %+v, want %+v", converted.SharedTaskScope, wantConverted)
+				t.Fatalf("contextFromRowWithTaskMetadata scope = %+v, want %+v", converted.SharedTaskScope, wantConverted)
 			}
 		}
 	})

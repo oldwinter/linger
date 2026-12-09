@@ -1,9 +1,9 @@
+import type { MetaRoomKind, TaskSkill } from "../../executor/context-ref.js";
 import type {
   AgentRepresentedHuman,
   AgentSponsorIdentity,
   AgentType,
 } from "../../executor/types.js";
-import type { MetaRoomKind } from "../../executor/context-ref.js";
 import { renderAgentInstructions } from "../../prompt/agent-instructions.js";
 import { renderBehaviorPattern } from "../../prompt/behavior-pattern.js";
 import type { InstructionTier } from "../../prompt/instruction-tier.js";
@@ -12,6 +12,7 @@ import {
   isWindowsShellDialect,
   renderAlterEgoTaskContext,
   renderEnvironmentKnowledgeStatic,
+  renderTaskSkillReminder,
   type ShellDialect,
 } from "../../prompt/environment-knowledge.js";
 import { renderMetaInstructions } from "../../prompt/meta-instructions.js";
@@ -66,6 +67,7 @@ export type ExecutionContextDeveloperInstructionsInput =
           readonly roomId?: never;
           readonly roomKind?: never;
           readonly taskId: string;
+          readonly taskSkills?: readonly TaskSkill[];
         }
       | {
           readonly contextKind: "document";
@@ -144,6 +146,9 @@ export function assembleExecutionContextDeveloperInstructions(
   ];
   if (input.contextKind === "alter_ego") {
     dynamicParts.push(renderAlterEgoTaskContext(input.taskId, compact));
+    if (input.taskSkills?.length) {
+      dynamicParts.push(renderTaskSkillReminder(input.taskSkills));
+    }
     const appSources = renderConnectedAppContextSources(
       input.connectedApps,
       input.connectedAppKeys,

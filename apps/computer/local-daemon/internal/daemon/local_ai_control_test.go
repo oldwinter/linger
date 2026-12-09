@@ -195,6 +195,12 @@ func readPiByokBaseURL(t *testing.T, stateDir string) string {
 
 func writeTestByokState(t *testing.T, stateDir string, creds localmodels.ByokCredentials) {
 	t.Helper()
+	if creds.ThinkingControl == "" {
+		creds.ThinkingControl = "none"
+	}
+	if creds.NativeJSONSchema == "" {
+		creds.NativeJSONSchema = "unsupported"
+	}
 	if err := localmodels.SaveByokCredentials(stateDir, creds); err != nil {
 		t.Fatalf("SaveByokCredentials: %v", err)
 	}

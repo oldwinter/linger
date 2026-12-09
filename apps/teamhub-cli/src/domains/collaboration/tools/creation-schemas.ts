@@ -182,6 +182,17 @@ export const createTaskInputSchema = z
       .describe(
         'Optional active General Agent Actor ID owned by your Sponsor to run this Task under its specialist identity; omit or pass "self" to run under your own AlterEgo.',
       ),
+    skills: z
+      .array(
+        codePointString({
+          description: "Name of a Skill enabled for the calling Agent.",
+          max: 64,
+          nonBlank: true,
+        }),
+      )
+      .max(10)
+      .describe("Effective Skill names the Task must follow, in order.")
+      .optional(),
   })
   .strict()
   .describe(

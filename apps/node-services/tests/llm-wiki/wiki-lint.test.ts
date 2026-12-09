@@ -68,7 +68,7 @@ function makeGateway(options: {
     release: () => {},
     borrow: () => ({ release: () => {} }),
     suspend: () => {},
-    resume: () => {},
+    resume: async () => {},
   };
   const acquireModelCall = vi.fn<RuntimeModelGateway["acquireModelCall"]>(
     async () => lease,

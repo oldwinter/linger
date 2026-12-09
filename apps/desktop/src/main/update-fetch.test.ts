@@ -1002,4 +1002,85 @@ describe("updateFetch", () => {
       localDnsSpy.mockRestore();
     }
   });
+
+  it("forwards Range and If-Range headers across redirects and preserves 206 response headers", async () => {
+    const body = Buffer.from("0123456789abcdef");
+    let seenRange: string | undefined;
+    let seenIfRange: string | undefined;
+    const storage = await serve((request, response) => {
+      seenRange = request.headers.range;
+      const ifRange = request.headers["if-range"];
+      seenIfRange = Array.isArray(ifRange) ? ifRange[0] : ifRange;
+      const slice = body.subarray(6);
+      response.writeHead(206, {
+        "content-length": slice.length,
+        "content-range": `bytes 6-${body.length - 1}/${body.length}`,
+        etag: '"etag-v1"',
+      });
+      response.end(slice);
+    });
+    const releases = await serve((_request, response) => {
+      response.writeHead(302, { location: `${storage}/pkg.tar.gz` });
+      response.end();
+    });
+
+    const response = await updateFetch(new URL(`${releases}/download/pkg`), {
+      headers: { range: "bytes=6-", "if-range": '"etag-v1"' },
+    });
+    expect(seenRange).toBe("bytes=6-");
+    expect(seenIfRange).toBe('"etag-v1"');
+    expect(response.status).toBe(206);
+    expect(response.headers.get("content-range")).toBe("bytes 6-15/16");
+    expect(response.headers.get("etag")).toBe('"etag-v1"');
+    expect(Buffer.from(await response.arrayBuffer()).toString("utf8")).toBe(
+      "6789abcdef",
+    );
+  });
+
+  it("aborts in-flight header waits and body streams when AbortSignal fires", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      updateFetch(new URL("http://127.0.0.1:1/never"), {
+        signal: preAborted.signal,
+      }),
+    ).rejects.toThrow();
+
+    let headerRequestClosed = false;
+    let markRequestReceived!: () => void;
+    const requestReceived = new Promise<void>((resolve) => {
+      markRequestReceived = resolve;
+    });
+    const headerUrl = await serve((request) => {
+      request.once("close", () => {
+        headerRequestClosed = true;
+      });
+      markRequestReceived();
+    });
+    const headerAbort = new AbortController();
+    const pendingHeaders = updateFetch(new URL(`${headerUrl}/hang`), {
+      signal: headerAbort.signal,
+    });
+    await requestReceived;
+    headerAbort.abort();
+    await expect(pendingHeaders).rejects.toThrow();
+    await vi.waitFor(() => expect(headerRequestClosed).toBe(true));
+
+    let markBodyStarted!: () => void;
+    const bodyStarted = new Promise<void>((resolve) => {
+      markBodyStarted = resolve;
+    });
+    const bodyUrl = await serve((_request, response) => {
+      response.writeHead(200, { "content-length": 1_000_000 });
+      response.write(Buffer.alloc(1024, 1), () => markBodyStarted());
+    });
+    const bodyAbort = new AbortController();
+    const response = await updateFetch(new URL(`${bodyUrl}/stream`), {
+      signal: bodyAbort.signal,
+    });
+    await bodyStarted;
+    const reading = slowRead(response);
+    bodyAbort.abort();
+    await expect(reading).rejects.toThrow();
+  });
 });

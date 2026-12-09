@@ -93,6 +93,7 @@ import { messageQuoteText } from "./message-quote";
 import { messagePlainText } from "./message-plain-text";
 import { chatMessages } from "./chat.messages";
 import { sideChatMessages } from "../side-chat/side-chat.messages";
+import { MessageBubble } from "./message-bubble";
 import { MessageCard } from "./message-card";
 import { MessageHtmlFragment } from "./message-html-fragment";
 import { MessageMeetingNotes } from "./message-meeting-notes";
@@ -933,10 +934,32 @@ function ConversationMessageRow({
                   );
                 }
                 const first = index === firstBubbleIndex;
+                const mentionKey =
+                  presentationMentions.length > 0
+                    ? presentationMentions
+                        .map(
+                          (mention) =>
+                            `${mention.id}:${mention.kind}:${mention.display_name}`,
+                        )
+                        .join("\u0001")
+                    : "";
+                const bubbleContentKey = `${run.blocks
+                  .map((block) => block.body)
+                  .join("\n")}\u0000${
+                  documentSegments.length > 0
+                    ? documentSegments
+                        .map(
+                          (segment) =>
+                            documentTitles[segment.document_id] ?? "",
+                        )
+                        .join("\u0001")
+                    : ""
+                }\u0000${mentionKey}`;
                 return (
                   <Fragment key={`run:${index}`}>
-                    <div
+                    <MessageBubble
                       className={cn("room-message-bubble min-w-0", spaced)}
+                      contentKey={bubbleContentKey}
                       data-bot-bubble={botBubble ? "true" : undefined}
                       data-bubble-tone={botBubble?.tone}
                       data-has-reactions={
@@ -946,7 +969,7 @@ function ConversationMessageRow({
                     >
                       {run.blocks.map(renderText)}
                       {index === firstBubbleIndex ? messageActions : null}
-                    </div>
+                    </MessageBubble>
                     {first ? reactionBar : null}
                   </Fragment>
                 );
@@ -1406,6 +1429,7 @@ export function PendingMessageRow({
   actorId,
   actorName,
   directAgentPeer,
+  hasReply = false,
   startsGroup,
   message,
   onCancel,
@@ -1417,6 +1441,8 @@ export function PendingMessageRow({
   actorId?: string;
   actorName: string;
   directAgentPeer?: TeamHubActorRef;
+  /** Reserves the same action-button lane width as committed MessageRow. */
+  hasReply?: boolean;
   startsGroup: boolean;
   message: PendingRoomMessage;
   onCancel: (clientId: string) => Promise<void> | void;
@@ -1451,6 +1477,7 @@ export function PendingMessageRow({
           : "true"
       }
       data-group-start={startsGroup}
+      data-has-reply={hasReply ? "true" : undefined}
     >
       <div className="room-message-avatar">
         {startsGroup ? (
@@ -1477,8 +1504,9 @@ export function PendingMessageRow({
         {message.body ? (
           <div className="room-message-body-line flex min-w-0 items-end">
             <div className="room-message-body-main min-w-0">
-              <div
+              <MessageBubble
                 className="room-message-bubble ml-auto w-fit min-w-0 text-app-ink"
+                contentKey={message.body}
                 data-bot-bubble={botBubble ? "true" : undefined}
                 data-bubble-tone={botBubble?.tone}
                 style={botBubble?.style}
@@ -1492,7 +1520,7 @@ export function PendingMessageRow({
                     onOpenUrl={onOpenUrl}
                   />
                 </div>
-              </div>
+              </MessageBubble>
             </div>
           </div>
         ) : null}

@@ -95,6 +95,12 @@ func InvokePiModel(ctx context.Context, profile Profile, dir, scratchDir, instru
 // json_schema for managed local models such as llama.cpp, oMLX, and MLX, or
 // X-oMLX-Cache-Store: off for one-shot auxiliary calls).
 func InvokePiModelWithExtension(ctx context.Context, profile Profile, dir, scratchDir, instructionsFile, extensionFile, model, prompt, effort string) (outcome Outcome, reportedModel string, err error) {
+	return InvokePiModelStreaming(ctx, profile, dir, scratchDir, instructionsFile, extensionFile, model, prompt, effort, nil)
+}
+
+// InvokePiModelStreaming runs a single tool-free RPC turn on Pi, optionally
+// loading extensionFile and forwarding incremental text chunks to onDelta.
+func InvokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDir, instructionsFile, extensionFile, model, prompt, effort string, onDelta func(string)) (outcome Outcome, reportedModel string, err error) {
 	thinking, err := piThinkingLevel(effort)
 	if err != nil {
 		return Outcome{}, "", err
@@ -191,7 +197,10 @@ func InvokePiModelWithExtension(ctx context.Context, profile Profile, dir, scrat
 		return Outcome{}, "", err
 	}
 	go turn.drive(prompt)
-	for range turn.events {
+	for event := range turn.events {
+		if onDelta != nil && event.Kind == EventText && event.Body != "" {
+			onDelta(event.Body)
+		}
 	}
 	return <-turn.outcome, reportedModel, nil
 }

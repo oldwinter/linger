@@ -160,7 +160,11 @@ describe("voice worker reconcile", () => {
     const { spawned, of, teamHub, service, shutdown, log } = await harness();
     teamHub.keys = { soniox_api_key: SONIOX };
     await service.reconcile();
-    expect(spawned.map(({ worker }) => worker)).toEqual(["asr", "recorder"]);
+    expect(spawned.map(({ worker }) => worker)).toEqual([
+      "asr",
+      "recorder",
+      "live",
+    ]);
     for (const { spec } of spawned) {
       expect(spec.env.SONIOX_API_KEY).toBe(SONIOX);
       expect(spec.env.XAI_API_KEY).toBe("");
@@ -172,15 +176,20 @@ describe("voice worker reconcile", () => {
     expect(spawned.map(({ spec }) => spec.env.VOICE_WORKER_PORT)).toEqual([
       "40001",
       "40002",
+      "40003",
     ]);
     teamHub.keys = { soniox_api_key: SONIOX, xai_api_key: XAI };
     await service.reconcile();
-    expect(of("live")).toHaveLength(1);
-    expect(of("live")[0]!.spec.env).toMatchObject({
+    const oldLive = of("live")[0]!.child;
+    expect(oldLive.kill).toHaveBeenCalledWith("SIGTERM");
+    oldLive.emit("exit", 0, null);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(of("live")).toHaveLength(2);
+    expect(of("live")[1]!.spec.env).toMatchObject({
       XAI_API_KEY: XAI,
-      SONIOX_API_KEY: "",
+      SONIOX_API_KEY: SONIOX,
     });
-    expect(of("live")[0]!.spec.args.join(" ")).not.toContain(XAI);
+    expect(of("live")[1]!.spec.args.join(" ")).not.toContain(XAI);
     expect(JSON.stringify(log.mock.calls)).not.toMatch(/soniox-key|xai-key/);
     await shutdown();
   });
@@ -228,9 +237,9 @@ describe("voice worker reconcile", () => {
 
   it("drains a worker whose key was removed and keeps it stopped after it exits", async () => {
     const { of, teamHub, service, shutdown, route } = await harness({
-      keys: { soniox_api_key: SONIOX, xai_api_key: XAI },
+      keys: { xai_api_key: XAI },
     });
-    teamHub.keys = { soniox_api_key: SONIOX };
+    teamHub.keys = {};
     await service.reconcile();
     const live = of("live")[0]!.child;
     expect(live.kill).toHaveBeenCalledWith("SIGTERM");
@@ -238,7 +247,7 @@ describe("voice worker reconcile", () => {
     await vi.advanceTimersByTimeAsync(120_000);
     expect(of("live")).toHaveLength(1);
     const health = await route.fetch(new Request("http://x/voice/health"));
-    expect(await health.json()).toEqual({ workers: ["asr", "recorder"] });
+    expect(await health.json()).toEqual({ workers: [] });
     await shutdown();
   });
 
@@ -297,7 +306,7 @@ describe("voice worker reconcile", () => {
       teamHub.failure = failure;
       teamHub.keys = {};
       await service.reconcile();
-      expect(spawned).toHaveLength(2);
+      expect(spawned).toHaveLength(3);
       expect(spawned.every(({ child }) => !child.kill.mock.calls.length)).toBe(
         true,
       );
@@ -319,7 +328,7 @@ describe("voice worker reconcile", () => {
     expect(spawned).toHaveLength(0);
     teamHub.failure = undefined;
     await vi.advanceTimersByTimeAsync(VOICE_RECONCILE_POLL_MS);
-    expect(spawned).toHaveLength(2);
+    expect(spawned).toHaveLength(3);
     await shutdown();
   });
 
@@ -648,14 +657,18 @@ describe("voice worker reconcile", () => {
     expect(unmount).toHaveBeenCalledOnce();
   });
 
-  it("starts asr and recorder workers when local_asr_enabled is true without SONIOX_API_KEY", async () => {
+  it("starts asr, recorder, and cascaded live workers when local_asr_enabled is true without SONIOX_API_KEY", async () => {
     const { spawned, of, teamHub, service, shutdown, route } = await harness();
     teamHub.keys = {
       local_asr_enabled: true,
       local_asr_url: "http://127.0.0.1:18771",
     };
     await service.reconcile();
-    expect(spawned.map(({ worker }) => worker)).toEqual(["asr", "recorder"]);
+    expect(spawned.map(({ worker }) => worker)).toEqual([
+      "asr",
+      "recorder",
+      "live",
+    ]);
     expect(of("asr")[0]!.spec.env).toMatchObject({
       SONIOX_API_KEY: "",
       XAI_API_KEY: "",
@@ -673,15 +686,28 @@ describe("voice worker reconcile", () => {
       SONIOX_API_KEY: "",
       XAI_API_KEY: "",
     });
-    expect(of("live")).toHaveLength(0);
+    expect(of("live")).toHaveLength(1);
+    expect(of("live")[0]!.spec.env).toMatchObject({
+      SONIOX_API_KEY: "",
+      XAI_API_KEY: "",
+      VOICE_LOCAL_ASR_URL: "http://127.0.0.1:18771",
+      NODE_SERVICES_INTERNAL_URL: "http://127.0.0.1:4319",
+      NODE_SERVICES_INTERNAL_TOKEN: serviceCredential(
+        "node-services-internal",
+        environment,
+      ),
+    });
     const health = await route.fetch(new Request("http://x/voice/health"));
-    expect(await health.json()).toEqual({ workers: ["asr", "recorder"] });
+    expect(await health.json()).toEqual({
+      workers: ["asr", "recorder", "live"],
+    });
 
-    // Turning off local_asr_enabled without Soniox drains both workers.
+    // Turning off local_asr_enabled without Soniox drains all three workers.
     teamHub.keys = { local_asr_enabled: false };
     await service.reconcile();
     expect(of("asr")[0]!.child.kill).toHaveBeenCalledWith("SIGTERM");
     expect(of("recorder")[0]!.child.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(of("live")[0]!.child.kill).toHaveBeenCalledWith("SIGTERM");
     await shutdown();
   });
 
@@ -689,7 +715,11 @@ describe("voice worker reconcile", () => {
     const { spawned, of, teamHub, service, shutdown } = await harness({
       keys: { soniox_api_key: SONIOX, local_asr_enabled: false },
     });
-    expect(spawned.map(({ worker }) => worker)).toEqual(["asr", "recorder"]);
+    expect(spawned.map(({ worker }) => worker)).toEqual([
+      "asr",
+      "recorder",
+      "live",
+    ]);
 
     teamHub.keys = { soniox_api_key: SONIOX, local_asr_enabled: true };
     await service.reconcile();
@@ -855,7 +885,11 @@ describe("voice worker reconcile", () => {
 
     finishInstall();
     await vi.advanceTimersByTimeAsync(0);
-    expect(spawned.map(({ worker }) => worker)).toEqual(["asr", "recorder"]);
+    expect(spawned.map(({ worker }) => worker)).toEqual([
+      "asr",
+      "recorder",
+      "live",
+    ]);
     expect(await route.readiness!()).toEqual({
       ready: false,
       reason: "voice_worker_reconnecting",
@@ -900,7 +934,11 @@ describe("voice worker reconcile", () => {
 
     shouldFail = false;
     await vi.advanceTimersByTimeAsync(500);
-    expect(spawned.map(({ worker }) => worker)).toEqual(["asr", "recorder"]);
+    expect(spawned.map(({ worker }) => worker)).toEqual([
+      "asr",
+      "recorder",
+      "live",
+    ]);
     expect(await route.readiness!()).toEqual({ ready: true });
     await shutdown();
   });

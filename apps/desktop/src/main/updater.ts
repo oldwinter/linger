@@ -5,12 +5,10 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
-import { once } from "node:events";
 import {
   constants as fsConstants,
   createReadStream,
   type Stats,
-  type WriteStream,
 } from "node:fs";
 import {
   access,
@@ -34,6 +32,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 
+import { renameRetrying } from "@linger/local-installation/fs-retry";
 import type {
   BundleModuleId,
   LocalReleaseDescriptor,
@@ -70,6 +69,11 @@ import {
   sanitizeDiagnosticUrl,
   type UpdateCheckErrorCategory,
 } from "./update-diagnostics.js";
+import {
+  UpdateError,
+  partFilePath,
+  type ShellDownloadProgress,
+} from "./update-download.js";
 import { DEFAULT_UPDATE_IDLE_TIMEOUT_MS, updateFetch } from "./update-fetch.js";
 import { evaluateRollbackEligibility } from "./update-guard-report.js";
 import {
@@ -139,6 +143,8 @@ export type AnnouncedUpdate = Extract<
   UpdateState,
   { kind: "ready" | "available" }
 >;
+
+export { UpdateError, type ShellDownloadProgress };
 
 // How this installation takes a newer release.
 export type UpdateInstall =
@@ -242,6 +248,7 @@ export interface UpdaterOptions {
   readonly spawnRetryDelayMs?: number;
   readonly downloadIdleTimeoutMs?: number;
   readonly downloadRetryCount?: number;
+  readonly downloadMaxAttempts?: number;
   readonly downloadRetryDelayMs?: number;
   readonly progressThrottleMs?: number;
   // Minimum cooldown window between consecutive automatic/forced update
@@ -303,12 +310,13 @@ const RETRY_DELAY_MS = 5 * 60_000;
 export const DEFAULT_UPDATE_COOLDOWN_MS = 10 * 60_000;
 const DOWNLOAD_RETRY_COUNT = 2;
 const DOWNLOAD_RETRY_DELAY_MS = 1_500;
+const MAX_SUB_RANGE_CONTINUES = 1_024;
 const PROGRESS_THROTTLE_MS = 250;
 const SPEED_MIN_SAMPLE_MS = 100;
 const SPEED_EMA_ALPHA = 0.3;
 const RESUMABLE_PART_RE =
-  /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}\.[0-9a-f]{12}\.part$/;
-const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
+  /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}\.[0-9a-f]{12,16}\.part$/;
+const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i;
 const CLEANUP_DELAY_MS = 60_000;
 const POST_BUSY_CLEANUP_DELAY_MS = 5_000;
 export const DEFAULT_IDLE_INSTALL_DEBOUNCE_MS = 10_000;
@@ -332,8 +340,6 @@ const FORBIDDEN_MANIFEST_KEYS = new Set([
   "prototype",
 ]);
 
-export class UpdateError extends Error {}
-
 class DownloadCanceledError extends Error {
   constructor() {
     super("Update download canceled");
@@ -341,6 +347,8 @@ class DownloadCanceledError extends Error {
 }
 
 class DownloadTimeoutError extends Error {}
+
+class TruncatedDownloadError extends UpdateError {}
 
 class DownloadIntegrityError extends UpdateError {}
 
@@ -371,7 +379,12 @@ function isRetryableDownloadError(error: unknown): boolean {
     return false;
   }
   if (error instanceof DownloadHttpStatusError) return error.retryable;
-  if (error instanceof DownloadTimeoutError) return true;
+  if (
+    error instanceof DownloadTimeoutError ||
+    error instanceof TruncatedDownloadError
+  ) {
+    return true;
+  }
   if (error instanceof UpdateError || error instanceof ManifestError) {
     return false;
   }
@@ -383,11 +396,12 @@ function abortReasonToError(signal: AbortSignal): Error {
 }
 
 function resumablePartPath(file: string, pkg: UpdatePackage): string {
-  return `${file}.${pkg.sha256.slice(0, 12)}.part`;
+  return partFilePath(file, pkg);
 }
 
 function parseContentRange(
   header: string | null,
+  fallbackTotal: number,
 ):
   | { readonly start: number; readonly end: number; readonly total: number }
   | undefined {
@@ -396,7 +410,7 @@ function parseContentRange(
   if (!match) return undefined;
   const start = Number(match[1]);
   const end = Number(match[2]);
-  const total = Number(match[3]);
+  const total = match[3] === "*" ? fallbackTotal : Number(match[3]);
   if (
     !Number.isSafeInteger(start) ||
     !Number.isSafeInteger(end) ||
@@ -1711,6 +1725,8 @@ export class UpdaterModule implements Module {
   #checkRunId = 0;
   #lastKnownVersion: string | undefined;
   #prepareAbort: AbortController | undefined;
+  #downloadProgress: ShellDownloadProgress | undefined;
+  #lastProgressPercent = -1;
   #generation = 0;
   #stopped = false;
   #consecutiveCheckFailures = 0;
@@ -1743,9 +1759,6 @@ export class UpdaterModule implements Module {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#stopped = false;
-    if (this.#state.kind === "checking" || this.#state.kind === "downloading") {
-      this.#state = { kind: "idle" };
-    }
     this.#activeCheckAbort?.abort();
     this.#activeCheckAbort = undefined;
     this.#activePartFile = undefined;
@@ -1762,6 +1775,14 @@ export class UpdaterModule implements Module {
     this.#allowPreserveStaged = true;
     this.#preservedStaged = false;
     this.#clearWaitState();
+    this.#checking = undefined;
+    this.#downloadProgress = undefined;
+    this.#lastProgressPercent = -1;
+    if (this.#state.kind === "checking" || this.#state.kind === "downloading") {
+      this.#state = this.#staged
+        ? { kind: "ready", version: this.#staged.version }
+        : { kind: "idle" };
+    }
     if (!this.#cleanupRunning) this.#cleanupOnce = undefined;
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#recordPostRestartRecovery(ctx);
@@ -1857,6 +1878,8 @@ export class UpdaterModule implements Module {
     this.#checkRunId += 1;
     this.#checkAbort?.abort();
     this.#checkAbort = undefined;
+    this.#downloadProgress = undefined;
+    this.#lastProgressPercent = -1;
     this.#prepareAbort?.abort();
     this.#prepareAbort = undefined;
     this.#checking = undefined;
@@ -2151,9 +2174,16 @@ export class UpdaterModule implements Module {
     return this.#state;
   }
 
+  downloadProgress(): ShellDownloadProgress | undefined {
+    return this.#downloadProgress;
+  }
+
   // Fetches and verifies the manifest, then downloads a newer package (unless
   // automatic downloads are turned off, in which case it stays available until
-  // `download()` is invoked). Only one check runs at a time.
+  // `download()` is invoked). Only one check runs at a time. When an update is
+  // already staged (`ready`), a background re-check still inspects the feed so
+  // users who delay restarting jump straight to the newest release without
+  // losing the staged build.
   check(): Promise<void> {
     return this.#runCheck(false, false);
   }
@@ -2511,6 +2541,7 @@ export class UpdaterModule implements Module {
     }
     if (this.#state.kind !== "ready" && this.#state.kind !== "waiting") return;
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+    this.#activeCheckAbort?.abort();
     this.#prepareAbort?.abort();
     this.#clearWaitState();
     this.#setState({ kind: "installing", version });
@@ -3188,10 +3219,10 @@ export class UpdaterModule implements Module {
       0,
       this.#options.progressThrottleMs ?? PROGRESS_THROTTLE_MS,
     );
-    const maxRetries = Math.max(
-      0,
-      this.#options.downloadRetryCount ?? DOWNLOAD_RETRY_COUNT,
-    );
+    const maxRetries =
+      this.#options.downloadMaxAttempts !== undefined
+        ? Math.max(0, Math.floor(this.#options.downloadMaxAttempts) - 1)
+        : Math.max(0, this.#options.downloadRetryCount ?? DOWNLOAD_RETRY_COUNT);
     const defaultRetryDelay = Math.min(
       DOWNLOAD_RETRY_DELAY_MS,
       Math.max(0, this.#options.retryDelayMs ?? DOWNLOAD_RETRY_DELAY_MS),
@@ -3216,17 +3247,41 @@ export class UpdaterModule implements Module {
         !emitDownloadingState ||
         this.#generation !== generation ||
         this.#checkRunId !== runId ||
-        signal?.aborted
+        signal?.aborted ||
+        this.#state.kind !== "downloading" ||
+        this.#state.version !== version
       ) {
         return;
       }
+      const clamped = Math.min(pkg.size, Math.max(0, bytesDownloaded));
+      const prev = this.#downloadProgress;
+      const unchanged =
+        prev?.version === version &&
+        prev.bytesDownloaded === clamped &&
+        prev.bytesTotal === pkg.size;
+      this.#downloadProgress = {
+        version,
+        bytesDownloaded: clamped,
+        bytesTotal: pkg.size,
+      };
+      if (!force && unchanged) {
+        return;
+      }
       const now = Date.now();
-      if (!force && lastEmitAt !== undefined && now - lastEmitAt < throttleMs) {
+      const pct = pkg.size > 0 ? Math.floor((clamped / pkg.size) * 100) : 100;
+      const explicitThrottle = this.#options.progressThrottleMs !== undefined;
+      if (
+        !force &&
+        clamped < pkg.size &&
+        lastEmitAt !== undefined &&
+        now - lastEmitAt < throttleMs &&
+        (explicitThrottle || pct <= this.#lastProgressPercent)
+      ) {
         return;
       }
       if (sampleAt !== undefined) {
         const elapsedMs = now - sampleAt;
-        const deltaBytes = bytesDownloaded - sampleBytes;
+        const deltaBytes = clamped - sampleBytes;
         if (elapsedMs >= SPEED_MIN_SAMPLE_MS && deltaBytes >= 0) {
           const instant = (deltaBytes * 1000) / elapsedMs;
           smoothedSpeed =
@@ -3235,7 +3290,7 @@ export class UpdaterModule implements Module {
               : smoothedSpeed * (1 - SPEED_EMA_ALPHA) +
                 instant * SPEED_EMA_ALPHA;
           sampleAt = now;
-          sampleBytes = bytesDownloaded;
+          sampleBytes = clamped;
         }
       }
       lastEmitAt = now;
@@ -3245,16 +3300,21 @@ export class UpdaterModule implements Module {
         smoothedSpeed >= 1
           ? Math.round(smoothedSpeed)
           : undefined;
-      this.#setState({
+      this.#lastProgressPercent = pct;
+      this.#state = {
         kind: "downloading",
         version,
         progress: {
-          bytesDownloaded: Math.min(pkg.size, Math.max(0, bytesDownloaded)),
+          bytesDownloaded: clamped,
           bytesTotal: pkg.size,
           ...(bytesPerSecond !== undefined ? { bytesPerSecond } : {}),
         },
-      });
+      };
+      this.#ctx?.bus.emit("update.progress");
     };
+
+    const etagState: { strongEtag?: string } = {};
+    let subRangeContinues = 0;
 
     try {
       for (let attempt = 0; ; attempt += 1) {
@@ -3271,24 +3331,41 @@ export class UpdaterModule implements Module {
               : ({ kind: "none" } as const);
             if (existing.kind === "complete") {
               emitProgress(pkg.size, true);
-              await rename(partFile, file);
+              await rm(file, this.#rmOptions()).catch(() => undefined);
+              await renameRetrying(partFile, file, {
+                platform: this.#options.platform as NodeJS.Platform,
+                signal,
+              });
               return;
             }
             const offset = existing.kind === "partial" ? existing.size : 0;
             try {
-              await this.#downloadAttempt(
+              const outcome = await this.#downloadAttempt(
                 url,
                 file,
                 partFile,
                 pkg,
                 offset,
+                etagState,
+                restarts < 2,
                 resetSpeedWindow,
                 emitProgress,
                 signal,
               );
+              if (outcome === "subrange") {
+                if (subRangeContinues < MAX_SUB_RANGE_CONTINUES) {
+                  subRangeContinues += 1;
+                  restarts = Math.max(-1, restarts - 1);
+                  continue;
+                }
+                throw new TruncatedDownloadError(
+                  `Update package download exceeded sub-range limit`,
+                );
+              }
               return;
             } catch (error) {
-              if (error instanceof RestartFromZeroError && restarts < 1) {
+              if (error instanceof RestartFromZeroError && restarts < 2) {
+                etagState.strongEtag = undefined;
                 continue;
               }
               throw error;
@@ -3337,10 +3414,12 @@ export class UpdaterModule implements Module {
     partFile: string,
     pkg: UpdatePackage,
     offset: number,
+    etagState: { strongEtag?: string },
+    canResetCorruptedPart: boolean,
     resetSpeedWindow: (bytesDownloaded: number) => void,
     emitProgress: (bytesDownloaded: number, force: boolean) => void,
     signal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<"done" | "subrange"> {
     const idleTimeoutMs = this.#downloadIdleTimeoutMs();
     const attemptAbort = new AbortController();
     const forwardAbort = (): void => {
@@ -3362,11 +3441,19 @@ export class UpdaterModule implements Module {
 
     let response: Response | undefined;
     let fileHandle: FileHandle | undefined;
-    let sink: WriteStream | undefined;
     try {
+      const requestHeaders: Record<string, string> | undefined =
+        offset > 0
+          ? {
+              range: `bytes=${offset}-`,
+              ...(etagState.strongEtag
+                ? { "if-range": etagState.strongEtag }
+                : {}),
+            }
+          : undefined;
       response = await this.#fetchResponse(url, {
         signal: attemptAbort.signal,
-        ...(offset > 0 ? { headers: { range: `bytes=${offset}-` } } : {}),
+        ...(requestHeaders ? { headers: requestHeaders } : {}),
         idleTimeoutMs,
         onTimeout: () =>
           attemptAbort.abort(
@@ -3377,6 +3464,7 @@ export class UpdaterModule implements Module {
       if (offset > 0 && response.status === 416) {
         await response.body?.cancel().catch(() => undefined);
         await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        etagState.strongEtag = undefined;
         throw new RestartFromZeroError("Range not satisfiable (416)");
       }
 
@@ -3389,22 +3477,32 @@ export class UpdaterModule implements Module {
         );
       }
 
+      const rawEtag = response.headers.get("etag")?.trim();
+      const strongEtag =
+        rawEtag && !rawEtag.startsWith("W/") ? rawEtag : undefined;
+
       await this.#ensureSafeDownloadDirectory();
 
       let startOffset = 0;
+      let append = false;
+      let expectedEnd = pkg.size - 1;
+      let declaredLength: number | undefined;
       let hash = createHash("sha256");
       if (offset > 0 && response.status === 206) {
         const parsedRange = parseContentRange(
           response.headers.get("content-range"),
+          pkg.size,
         );
         if (
           !parsedRange ||
           parsedRange.start !== offset ||
-          parsedRange.end !== pkg.size - 1 ||
+          parsedRange.end < offset ||
+          parsedRange.end >= pkg.size ||
           parsedRange.total !== pkg.size
         ) {
           await response.body.cancel().catch(() => undefined);
           await rm(partFile, this.#rmOptions()).catch(() => undefined);
+          etagState.strongEtag = undefined;
           throw new RestartFromZeroError("Invalid Content-Range header");
         }
         const seeded = await openResumablePartAndSeedHashNoFollow(
@@ -3416,15 +3514,15 @@ export class UpdaterModule implements Module {
         if (!seeded) {
           await response.body.cancel().catch(() => undefined);
           await rm(partFile, this.#rmOptions()).catch(() => undefined);
+          etagState.strongEtag = undefined;
           throw new RestartFromZeroError("Partial file changed before resume");
         }
         fileHandle = seeded.handle;
         hash = seeded.hash;
         startOffset = offset;
-      } else if (offset > 0 && response.status === 200) {
-        // Server ignored Range and returned the full representation.
-        await rm(partFile, this.#rmOptions()).catch(() => undefined);
-        fileHandle = await openExclusivePartNoFollow(partFile);
+        append = true;
+        expectedEnd = parsedRange.end;
+        etagState.strongEtag = strongEtag ?? etagState.strongEtag;
       } else if (offset === 0 && response.status === 206) {
         await response.body.cancel().catch(() => undefined);
         throw new DownloadHttpStatusError(
@@ -3432,34 +3530,97 @@ export class UpdaterModule implements Module {
           false,
         );
       } else {
+        const rawLength = response.headers.get("content-length")?.trim();
+        declaredLength =
+          rawLength && /^\d+$/.test(rawLength) ? Number(rawLength) : undefined;
+        if (declaredLength !== undefined && declaredLength > pkg.size) {
+          await response.body.cancel().catch(() => undefined);
+          throw new DownloadIntegrityError(
+            "Update package is larger than announced",
+          );
+        }
+        if (declaredLength !== undefined && declaredLength !== pkg.size) {
+          await response.body.cancel().catch(() => undefined);
+          throw new DownloadIntegrityError(
+            "Update package does not match its checksum",
+          );
+        }
+        if (offset > 0) {
+          // Server ignored Range and returned the full representation.
+          await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        }
+        etagState.strongEtag = strongEtag;
         fileHandle = await openExclusivePartNoFollow(partFile);
       }
-
-      sink = fileHandle.createWriteStream({ autoClose: true });
-      fileHandle = undefined;
 
       resetSpeedWindow(startOffset);
       emitProgress(startOffset, true);
       armIdleTimer();
-      await this.#verify(
-        Readable.fromWeb(response.body as never),
-        pkg,
-        sink,
-        attemptAbort.signal,
-        {
-          hash,
-          initialBytes: startOffset,
-          onChunk: (receivedBytes) => {
-            armIdleTimer();
-            emitProgress(receivedBytes, false);
-          },
-        },
-      );
+      let received = startOffset;
+      const bodyStream = Readable.fromWeb(response.body as never);
+      for await (const rawChunk of bodyStream) {
+        attemptAbort.signal.throwIfAborted();
+        const chunk = Buffer.isBuffer(rawChunk)
+          ? rawChunk
+          : Buffer.from(rawChunk);
+        if (chunk.length === 0) continue;
+        received += chunk.length;
+        if (received > pkg.size) {
+          throw new DownloadIntegrityError(
+            "Update package is larger than announced",
+          );
+        }
+        let written = 0;
+        while (written < chunk.length) {
+          const { bytesWritten } = await fileHandle.write(
+            chunk,
+            written,
+            chunk.length - written,
+          );
+          written += bytesWritten;
+        }
+        hash.update(chunk);
+        armIdleTimer();
+        emitProgress(received, false);
+      }
       clearTimeout(idleTimer);
       idleTimer = undefined;
-      if (!sink.closed) await once(sink, "close");
-      sink = undefined;
+      await fileHandle.close();
+      fileHandle = undefined;
       signal?.throwIfAborted();
+
+      const verifyOutcome = { received, digestHex: hash.digest("hex") };
+
+      if (verifyOutcome.received < pkg.size) {
+        if (
+          append &&
+          expectedEnd < pkg.size - 1 &&
+          verifyOutcome.received === expectedEnd + 1
+        ) {
+          return "subrange";
+        }
+        if (!append && offset > 0 && declaredLength === undefined) {
+          throw new DownloadIntegrityError(
+            "Update package does not match its checksum",
+          );
+        }
+        throw new TruncatedDownloadError(
+          `Update package download ended early (${verifyOutcome.received}/${pkg.size} bytes)`,
+        );
+      }
+
+      if (!sha256DigestsEqual(verifyOutcome.digestHex, pkg.sha256)) {
+        if (append && canResetCorruptedPart) {
+          etagState.strongEtag = undefined;
+          throw new RestartFromZeroError(
+            "Resumed partial file failed checksum verification",
+          );
+        }
+        throw new DownloadIntegrityError(
+          "Update package does not match its checksum",
+        );
+      }
+
       // Re-open the finished .part file with O_NOFOLLOW and recompute the full
       // on-disk SHA-256 before renaming into place so any pre-resume or
       // concurrent tamper of earlier bytes can never bypass verification.
@@ -3470,17 +3631,19 @@ export class UpdaterModule implements Module {
         attemptAbort.signal,
       );
       signal?.throwIfAborted();
-      await rename(partFile, file);
       emitProgress(pkg.size, true);
+      await rm(file, this.#rmOptions()).catch(() => undefined);
+      await renameRetrying(partFile, file, {
+        platform: this.#options.platform as NodeJS.Platform,
+        signal,
+      });
+      return "done";
     } catch (error) {
       clearTimeout(idleTimer);
       idleTimer = undefined;
       // Ensure the write handle closes before any removal so Windows/POSIX
       // never leave an orphan file created behind `rm()`.
-      if (sink) {
-        if (!sink.destroyed) sink.destroy();
-        if (!sink.closed) await once(sink, "close").catch(() => {});
-      } else if (fileHandle) {
+      if (fileHandle) {
         await fileHandle.close().catch(() => undefined);
         await response?.body?.cancel().catch(() => undefined);
       } else {
@@ -3515,9 +3678,10 @@ export class UpdaterModule implements Module {
     options?: {
       readonly hash?: Hash;
       readonly initialBytes?: number;
+      readonly allowPartial?: boolean;
       readonly onChunk?: (receivedBytes: number) => void;
     },
-  ): Promise<void> {
+  ): Promise<{ readonly received: number; readonly digestHex: string }> {
     const hash = options?.hash ?? createHash("sha256");
     let received = options?.initialBytes ?? 0;
     const onChunk = options?.onChunk;
@@ -3536,13 +3700,16 @@ export class UpdaterModule implements Module {
     }
     if (sink) await pipeline(source, meter, sink, signal ? { signal } : {});
     else for await (const _chunk of meter(source));
+    const digestHex = hash.digest("hex");
     if (
-      received !== pkg.size ||
-      !sha256DigestsEqual(hash.digest("hex"), pkg.sha256)
-    )
+      !options?.allowPartial &&
+      (received !== pkg.size || !sha256DigestsEqual(digestHex, pkg.sha256))
+    ) {
       throw new DownloadIntegrityError(
         "Update package does not match its checksum",
       );
+    }
+    return { received, digestHex };
   }
 
   // Checks the setup program again, since it waited on disk, then starts it
@@ -4630,6 +4797,13 @@ export class UpdaterModule implements Module {
 
   #setState(state: UpdateState): void {
     this.#state = state;
+    if (
+      state.kind !== "downloading" ||
+      this.#downloadProgress?.version !== state.version
+    ) {
+      this.#downloadProgress = undefined;
+      this.#lastProgressPercent = -1;
+    }
     this.#ctx?.bus.emit("update.changed", state.kind);
   }
 }

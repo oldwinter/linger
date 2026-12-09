@@ -12,6 +12,7 @@ import {
   type ExecutionContextRef,
   encodeExecutionContextRef,
   type SharedTaskScope,
+  type TaskThinkingEffort,
 } from "./context-ref.js";
 import {
   type AgentLogger,
@@ -71,6 +72,7 @@ export const isUnconfirmedContextRuntimeCleanup = (error: unknown): boolean =>
 
 export interface ContextRuntimeBackendRequest<TRuntimeSettings> {
   readonly ref: ExecutionContextRef;
+  readonly taskThinkingEffort?: TaskThinkingEffort;
   readonly tenantId: string;
   readonly actorId: string;
   readonly runtimeInstanceKey: string;
@@ -220,6 +222,7 @@ export class ContextActivationError extends Error {
 
 export interface ContextRuntimeActivationRequest<TRuntimeSettings> {
   readonly ref: ExecutionContextRef;
+  readonly taskThinkingEffort?: TaskThinkingEffort;
   /** TeamHub-trusted shared Task directory identity of this Context. */
   readonly sharedTaskScope?: SharedTaskScope;
   /** Initial per-Side-Chat reasoning effort override for pre-run preparation. */
@@ -766,6 +769,9 @@ const activationBackendRequest = <TRuntimeSettings>(
   },
 ): Omit<ContextRuntimeBackendRequest<TRuntimeSettings>, "viewPlan"> => ({
   ref: request.ref,
+  ...(request.taskThinkingEffort === undefined
+    ? {}
+    : { taskThinkingEffort: request.taskThinkingEffort }),
   tenantId: request.tenantId,
   actorId: request.actorId,
   runtimeInstanceKey: activation.runtimeInstanceKey,
