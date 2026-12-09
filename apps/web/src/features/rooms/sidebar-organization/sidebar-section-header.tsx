@@ -3,7 +3,7 @@ import {
   Delete02Icon,
   PencilEdit02Icon,
 } from "@hugeicons/core-free-icons";
-import type { DragEvent } from "react";
+import type { DragEvent, ReactNode } from "react";
 
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
@@ -23,6 +23,7 @@ export function SidebarSectionHeader({
   onToggleCollapse,
   section,
   title,
+  trailing,
 }: {
   dropActive?: boolean;
   onDelete?: () => void;
@@ -33,6 +34,7 @@ export function SidebarSectionHeader({
   onToggleCollapse: () => void;
   section: SidebarSection;
   title: string;
+  trailing?: ReactNode;
 }) {
   const t = useT();
   const { collapsed, kind, summary } = section;
@@ -73,6 +75,8 @@ export function SidebarSectionHeader({
         ) : null}
         <span className="min-w-0 truncate">{title}</span>
       </button>
+
+      {!collapsed && trailing ? trailing : null}
 
       {showCollapsedRunning || showCollapsedUnread ? (
         <span className="flex shrink-0 items-center gap-1">
