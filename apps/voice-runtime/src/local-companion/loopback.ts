@@ -78,7 +78,7 @@ const DANGEROUS_JSON_KEYS: ReadonlySet<string> = new Set([
 ]);
 const BEARER_SECRET_PATTERN = /\bBearer\s+[^\s"',;)]+/giu;
 const JWT_TOKEN_PATTERN =
-  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gu;
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/gu;
 const SENSITIVE_QUERY_PARAM_PATTERN =
   /([?&](?:access_token|token|api_key|apikey|secret|password|key)=)[^&#\s"']+/giu;
 

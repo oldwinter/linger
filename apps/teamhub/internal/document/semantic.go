@@ -175,7 +175,8 @@ func validateSemanticMutationInput(input ApplySemanticMutationInput) (json.RawMe
 	var zero [sha256.Size]byte
 	if input.Principal == nil || input.SourceInvocationID == "" || input.DocumentID == "" ||
 		len(input.SourceInvocationID) > 255 || input.SchemaVersion != "blocknote-semantic-v1" ||
-		len(input.SemanticChange) == 0 || len(input.SemanticChange) > semanticInputLimit(input) {
+		len(input.SemanticChange) == 0 || len(input.SemanticChange) > semanticInputLimit(input) ||
+		!utf8.Valid(input.SemanticChange) {
 		return nil, zero, ErrInvalidInput
 	}
 	var operations []json.RawMessage
@@ -226,6 +227,9 @@ func semanticInputLimit(input ApplySemanticMutationInput) int {
 }
 
 func validateSemanticOperation(value json.RawMessage) error {
+	if !utf8.Valid(value) {
+		return ErrInvalidInput
+	}
 	var discriminator struct {
 		Kind string `json:"kind"`
 	}
@@ -334,6 +338,9 @@ func validateSemanticOperation(value json.RawMessage) error {
 }
 
 func decodeStrictSemanticOperation(value []byte, target any) error {
+	if !utf8.Valid(value) {
+		return ErrInvalidInput
+	}
 	decoder := json.NewDecoder(bytes.NewReader(value))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {

@@ -1416,4 +1416,37 @@ describe("ConnectorOAuth generation-fenced lifecycle [470eed7f0]", () => {
       { numRuns: 10 },
     );
   });
+
+  it("immediately rejects pending prepare() promises when stop() is called mid-listen and recovers cleanly on subsequent prepare()", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 4 }),
+        async (concurrentPrepares) => {
+          const oauth = new ConnectorOAuth();
+          try {
+            const pending = Array.from({ length: concurrentPrepares }, () =>
+              oauth.prepare(() => undefined),
+            );
+            oauth.stop();
+            const settled = await Promise.allSettled(pending);
+            for (const outcome of settled) {
+              expect(outcome.status).toBe("rejected");
+              if (outcome.status === "rejected") {
+                expect(String(outcome.reason)).toContain("stopped");
+              }
+            }
+
+            // A fresh prepare() after aborting mid-listen must bind and succeed.
+            const nextUrl = await oauth.prepare(() => undefined);
+            expect(nextUrl).toMatch(
+              /^http:\/\/127\.0\.0\.1:\d+\/oauth\/connector\/[0-9a-f]{48}$/,
+            );
+          } finally {
+            oauth.stop();
+          }
+        },
+      ),
+      { numRuns: 15 },
+    );
+  });
 });

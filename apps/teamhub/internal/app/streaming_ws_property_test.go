@@ -628,11 +628,34 @@ func TestPropertyRoomTenantCacheBoundedCoalescing(t *testing.T) {
 	})
 
 	t.Run("single_batch_exceeding_maxCachedRoomTenants", func(t *testing.T) {
-		// Confirmed live bug in roomTenantCache.Resolve (handlers_human_events.go:136-143):
-		// clearing c.tenants when len(c.tenants)+len(fetched) > maxCachedRoomTenants still
-		// inserts every entry of fetched, allowing a single Resolve batch with
-		// len(fetched) > maxCachedRoomTenants (e.g. 4097 rooms) to leave len(c.tenants) == 4097.
-		t.Skip("confirmed live bug: roomTenantCache.Resolve overflows maxCachedRoomTenants when a single fetch returns > maxCachedRoomTenants entries")
+		rapid.Check(t, func(rt *rapid.T) {
+			extra := rapid.IntRange(1, 256).Draw(rt, "extra")
+			total := maxCachedRoomTenants + extra
+			rooms := make([]string, total)
+			for i := range total {
+				rooms[i] = fmt.Sprintf("room_overflow_%d", i)
+			}
+			cache := &roomTenantCache{}
+			got, err := cache.Resolve(context.Background(), rooms, func(_ context.Context, missing []string) (map[string]string, error) {
+				out := make(map[string]string, len(missing))
+				for _, id := range missing {
+					out[id] = "tenant_" + id
+				}
+				return out, nil
+			})
+			if err != nil {
+				rt.Fatalf("Resolve failed: %v", err)
+			}
+			if len(got) != total {
+				rt.Fatalf("Resolve returned %d mappings, want %d", len(got), total)
+			}
+			cache.mu.RLock()
+			cached := len(cache.tenants)
+			cache.mu.RUnlock()
+			if cached > maxCachedRoomTenants {
+				rt.Fatalf("cache size %d exceeded maxCachedRoomTenants %d", cached, maxCachedRoomTenants)
+			}
+		})
 	})
 }
 

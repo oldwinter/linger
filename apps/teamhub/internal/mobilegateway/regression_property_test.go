@@ -1020,11 +1020,6 @@ func TestPropertyRelaySPKIPinningAndTLS(t *testing.T) {
 			encoded = strings.ToUpper(hex.EncodeToString(digest))
 		}
 		prefixes := []string{"", "sha256//", "sha256/", "sha256:"}
-		if strings.HasPrefix(encoded, "/") {
-			// Skip the confirmed live bug where "sha256/" + "/..." collides with TrimPrefix("sha256//");
-			// covered separately by TestPropertyRelaySPKIPinsSingleSlashPrefixLeadingSlashBase64.
-			prefixes = []string{"", "sha256//", "sha256:"}
-		}
 		prefix := rapid.SampledFrom(prefixes).Draw(rt, label+"_prefix")
 		padLeft := rapid.SampledFrom([]string{"", " ", "\t"}).Draw(rt, label+"_padl")
 		padRight := rapid.SampledFrom([]string{"", " ", "\n"}).Draw(rt, label+"_padr")
@@ -1149,7 +1144,6 @@ func TestPropertyRelaySPKIPinningAndTLS(t *testing.T) {
 
 // Regression commits: d696855a7
 func TestPropertyRelaySPKIPinsSingleSlashPrefixLeadingSlashBase64(t *testing.T) {
-	t.Skip("confirmed live bug: parseRelaySPKIPins trims sha256// before sha256/, eating the leading '/' of a 44-char base64.StdEncoding SHA-256 digest when digest[0] >= 0xfc")
 	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		digest := rapid.SliceOfN(rapid.Byte(), sha256.Size, sha256.Size).Draw(rt, "digest")
@@ -1158,6 +1152,17 @@ func TestPropertyRelaySPKIPinsSingleSlashPrefixLeadingSlashBase64(t *testing.T) 
 		parsed, err := parseRelaySPKIPins([]string{raw})
 		if err != nil || len(parsed) != 1 || !bytes.Equal(parsed[0], digest) {
 			rt.Fatalf("parseRelaySPKIPins([%q]) = (%v, %v), want %x", raw, parsed, err, digest)
+		}
+		// Stacked prefixes must always be rejected.
+		canonical := base64.RawURLEncoding.EncodeToString(digest)
+		stacked := rapid.SampledFrom([]string{
+			"sha256//sha256/" + canonical,
+			"sha256//sha256:" + canonical,
+			"sha256/sha256:" + canonical,
+			"sha256//sha256/sha256:" + canonical,
+		}).Draw(rt, "stacked")
+		if got, err := parseRelaySPKIPins([]string{stacked}); err == nil {
+			rt.Fatalf("parseRelaySPKIPins accepted stacked prefix %q -> %x", stacked, got)
 		}
 	})
 }

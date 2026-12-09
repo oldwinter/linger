@@ -4,6 +4,7 @@ package config
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -216,7 +217,11 @@ func parseEd25519PrivateKey(raw []byte) (ed25519.PrivateKey, error) {
 		case ed25519.SeedSize:
 			return ed25519.NewKeyFromSeed(decoded), nil
 		case ed25519.PrivateKeySize:
-			return append(ed25519.PrivateKey(nil), decoded...), nil
+			derived := ed25519.NewKeyFromSeed(decoded[:ed25519.SeedSize])
+			if subtle.ConstantTimeCompare(decoded[ed25519.SeedSize:], derived[ed25519.SeedSize:]) != 1 {
+				return nil, fmt.Errorf("invalid Ed25519 private key: public key half does not match seed")
+			}
+			return derived, nil
 		}
 	}
 	return nil, fmt.Errorf("unsupported Ed25519 private key format (expected PKCS#8 PEM, base64url/base64, or hex)")

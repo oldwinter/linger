@@ -21,6 +21,8 @@ import (
 const (
 	localMediaMaxMultipartBytes = 20 << 20
 	localMediaMaxMultipartParts = 32
+	// 16 MiB base64 (~21.33 MiB) plus prompt and JSON envelope overhead.
+	localMediaMaxJSONBytes = 24 << 20
 )
 
 // registerLocalMedia initializes the local multimodal media relay service.
@@ -369,7 +371,17 @@ func (a *App) decodeLocalMediaGenerateRequest(c *gin.Context) (localmedia.Genera
 	}
 
 	var body agentLocalMediaGenerateRequest
-	if !a.decodeAgentRequest(c, &body) {
+	limited := http.MaxBytesReader(c.Writer, c.Request.Body, localMediaMaxJSONBytes)
+	if err := decodeStrictJSON(limited, &body, "request body must contain one JSON object"); err != nil {
+		if a.writeAgentExecutionClaimError(c, err) {
+			return localmedia.GenerateImageRequest{}, false
+		}
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "Reference image exceeds the 16 MiB limit")
+			return localmedia.GenerateImageRequest{}, false
+		}
+		a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidRequest, "Agent request is invalid")
 		return localmedia.GenerateImageRequest{}, false
 	}
 	var refBytes []byte
@@ -381,6 +393,10 @@ func (a *App) decodeLocalMediaGenerateRequest(c *gin.Context) (localmedia.Genera
 		decoded, err := base64.StdEncoding.DecodeString(b64)
 		if err != nil {
 			a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "reference_image_base64 must be valid base64")
+			return localmedia.GenerateImageRequest{}, false
+		}
+		if len(decoded) > localmedia.MaxReferenceImageBytes {
+			a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "Reference image exceeds the 16 MiB limit")
 			return localmedia.GenerateImageRequest{}, false
 		}
 		refBytes = decoded

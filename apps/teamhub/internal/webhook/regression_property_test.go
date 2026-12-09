@@ -194,13 +194,22 @@ func TestPropertyWebhookFilterScalarAndJSONDepthBounds(t *testing.T) {
 	})
 
 	t.Run("valid_where_scalar_rejects_nul_bytes", func(t *testing.T) {
-		t.Skip(`confirmed live bug: validWhereScalar only checks utf8.ValidString and rune length, accepting strings containing NUL bytes ("\x00"), even though webhook_endpoints.filters_json is a PostgreSQL jsonb column that rejects \u0000`)
 		rapid.Check(t, func(t *rapid.T) {
 			prefix := rapid.StringMatching(`[a-z]{0,10}`).Draw(t, "prefix")
 			suffix := rapid.StringMatching(`[a-z]{0,10}`).Draw(t, "suffix")
 			withNul := prefix + "\x00" + suffix
 			if validWhereScalar(withNul) {
 				t.Fatalf("validWhereScalar accepted NUL-bearing string %q", withNul)
+			}
+			if _, err := NormalizeFilterConfig(FilterConfig{
+				Where: []WhereRule{{Path: "event.type", Op: "eq", Value: withNul}},
+			}); err == nil {
+				t.Fatalf("NormalizeFilterConfig accepted eq with NUL-bearing string %q", withNul)
+			}
+			if _, err := NormalizeFilterConfig(FilterConfig{
+				Where: []WhereRule{{Path: "event.type", Op: "in", Values: []any{withNul}}},
+			}); err == nil {
+				t.Fatalf("NormalizeFilterConfig accepted in with NUL-bearing string %q", withNul)
 			}
 		})
 	})

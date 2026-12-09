@@ -425,7 +425,6 @@ func TestPropertyUntrustedEventAuthorizationDowngrade(t *testing.T) {
 	})
 
 	t.Run("webhook_block_containing_event_close_tag_must_not_leak_payload", func(t *testing.T) {
-		t.Skip("confirmed live bug: stripUntrustedEventPreamble runs </event> extraction even when !hasOnceWait and only checks opening <untrusted_webhook_payload>, leaking payload and </untrusted_webhook_payload>")
 		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			attackerToken := "INJECTED_" + rapid.StringMatching(`[A-Z0-9]{6,12}`).Draw(t, "inj")

@@ -9,6 +9,7 @@ type ReturnHandler = (connectedAccountId?: string) => void;
 export class ConnectorOAuth {
   #server?: Server;
   #origin?: Promise<string>;
+  #abortStartup?: (error: Error) => void;
   #generation = 0;
   readonly #pending = new Map<
     string,
@@ -85,27 +86,55 @@ export class ConnectorOAuth {
         );
       });
       this.#server = server;
-      const onStartupError = (error: Error): void => {
+      let settled = false;
+      const cleanupStartup = (): void => {
+        server.off("error", onStartupError);
+        server.off("close", onStartupClose);
+        if (this.#abortStartup === abortStartup) {
+          this.#abortStartup = undefined;
+        }
+        // Prevent late server errors from crashing the process after startup/abort.
+        server.on("error", () => undefined);
+      };
+      const abortStartup = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        cleanupStartup();
         reject(error);
       };
+      const finishStartup = (origin: string): void => {
+        if (settled) return;
+        settled = true;
+        cleanupStartup();
+        resolve(origin);
+      };
+      const onStartupError = (error: Error): void => {
+        abortStartup(error);
+      };
+      const onStartupClose = (): void => {
+        abortStartup(new Error("Connector OAuth callback server was stopped"));
+      };
+      this.#abortStartup = abortStartup;
       server.once("error", onStartupError);
+      server.once("close", onStartupClose);
       server.listen(0, "127.0.0.1", () => {
-        server.off("error", onStartupError);
-        // Prevent late server errors from crashing the process after startup.
-        server.on("error", () => undefined);
         server.unref();
-        if (this.#generation !== generation) {
+        if (settled || this.#generation !== generation) {
           server.close();
           server.closeAllConnections();
-          reject(new Error("Connector OAuth callback server was stopped"));
+          abortStartup(
+            new Error("Connector OAuth callback server was stopped"),
+          );
           return;
         }
         const address = server.address();
         if (address && typeof address !== "string") {
-          resolve(`http://127.0.0.1:${address.port}`);
+          finishStartup(`http://127.0.0.1:${address.port}`);
         } else {
           server.close();
-          reject(new Error("Connector OAuth callback server has no TCP port"));
+          abortStartup(
+            new Error("Connector OAuth callback server has no TCP port"),
+          );
         }
       });
     }).catch((error: unknown) => {
@@ -120,9 +149,12 @@ export class ConnectorOAuth {
   stop(): void {
     this.#generation += 1;
     this.#pending.clear();
+    const abortStartup = this.#abortStartup;
+    this.#abortStartup = undefined;
     const server = this.#server;
     this.#server = undefined;
     this.#origin = undefined;
+    abortStartup?.(new Error("Connector OAuth callback server was stopped"));
     server?.close();
     server?.closeAllConnections();
   }

@@ -512,7 +512,7 @@ describe("voice-runtime local-companion property invariants (f055ff19a, a8b03f40
       );
     });
 
-    it.skip("known live bug (f055ff19a): JWT_TOKEN_PATTERN trailing \\b fails to redact valid base64url JWTs ending with hyphens", () => {
+    it("JWT_TOKEN_PATTERN redacts valid base64url JWTs ending with hyphens (f055ff19a)", () => {
       // Confirmed shrunk counterexample:
       // jwt = "eyJAa0_AA0_A_._-_aA___0_.0-Aa_-----"
       // Because '-' is a non-word character (\W), JWT_TOKEN_PATTERN's trailing \b

@@ -328,10 +328,9 @@ describe("tar AppleDouble filter, entry validation, and stream limits (4f5f8d766
       { numRuns: 24 },
     );
 
-    // Note: Regular-file AppleDouble entries under unsafe parents or with
-    // colons/trailing spaces (e.g., `../._escape`, `dir /._meta`, `._bad:ads`)
-    // currently bypass validateTarEntry because node-tar runs `filter` before
-    // `onReadEntry`; verify they at minimum never write any file to disk.
+    // Regular-file AppleDouble entries under unsafe parents or with
+    // colons/trailing spaces (e.g., `../._escape`, `CON/._meta`, `dir /._meta`,
+    // `._bad:stream`, `._trailspace `) must be rejected before filtering.
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom(
@@ -352,11 +351,9 @@ describe("tar AppleDouble filter, entry validation, and stream limits (4f5f8d766
           await mkdir(dest, { recursive: true });
           await writeFile(archivePath, tarBytes);
 
-          try {
-            await extractArchiveFallback(archivePath, dest, { strip: 0 });
-          } catch {
-            // Rejection is the desired strict behavior once fixed.
-          }
+          await expect(
+            extractArchiveFallback(archivePath, dest, { strip: 0 }),
+          ).rejects.toThrow(/Unsafe tar archive entry rejected/);
           const extracted = await listFilesRecursive(dest);
           expect(
             extracted.every(

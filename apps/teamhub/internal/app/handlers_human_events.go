@@ -137,9 +137,13 @@ func (c *roomTenantCache) Resolve(
 						clear(c.tenants)
 					}
 					for roomID, tenantID := range fetched {
-						if roomID != "" && tenantID != "" {
-							c.tenants[roomID] = tenantID
+						if roomID == "" || tenantID == "" {
+							continue
 						}
+						if _, exists := c.tenants[roomID]; !exists && len(c.tenants) >= maxCachedRoomTenants {
+							break
+						}
+						c.tenants[roomID] = tenantID
 					}
 				}
 				batchFlight.result = fetched

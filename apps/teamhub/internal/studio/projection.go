@@ -50,7 +50,7 @@ var (
 	pemBlockPattern      = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]{1,48}-----.*?-----END [A-Z0-9 ]{1,48}-----`)
 	pemHeaderPattern     = regexp.MustCompile(`-----(?:BEGIN|END) [A-Z0-9 ]{1,48}-----`)
 	credentialURLPattern = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s/@,;'"()\[\]]+:[^\s/@,;'"()\[\]]+@[^\s,;'"()\[\]]+`)
-	jwtPattern           = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b`)
+	jwtPattern           = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}`)
 	homePathPattern      = regexp.MustCompile(`(^|[\s("'\[])~/[^\s,;'"()\[\]]+`)
 	unixPathPattern      = regexp.MustCompile(`/(?:Users|home|var|tmp|opt|etc|private|Applications|Library)(?:/[^\s,;'"()\[\]]+)+`)
 	windowsPathPattern   = regexp.MustCompile(`\b[A-Za-z]:\\[^\s,;'"()\[\]]+`)
@@ -112,9 +112,9 @@ func SanitizeText(raw string, maxRunes int) string {
 	if cleaned == "" {
 		return ""
 	}
+	cleaned = stripBidiAndControlRunes(cleaned)
 	cleaned = pemBlockPattern.ReplaceAllString(cleaned, "[redacted]")
 	cleaned = pemHeaderPattern.ReplaceAllString(cleaned, "[redacted]")
-	cleaned = stripBidiAndControlRunes(cleaned)
 	cleaned = credentialURLPattern.ReplaceAllString(cleaned, "[redacted]")
 	cleaned = jwtPattern.ReplaceAllString(cleaned, "[redacted]")
 	cleaned = homePathPattern.ReplaceAllString(cleaned, "${1}[path]")

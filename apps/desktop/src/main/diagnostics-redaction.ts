@@ -17,7 +17,7 @@ const COOKIE_LINE_RE =
 // HTTP Authorization / Proxy-Authorization headers with any common auth scheme
 // (Bearer, Basic, Token, ApiKey, Key [Fal], Bot, OAuth, Digest, AWS4-HMAC-SHA256, etc.).
 const AUTH_HEADER_RE =
-  /(\b(?:proxy-)?authorization[ \t]*[:=][ \t]*(?:Bearer|Basic|Token|ApiKey|Key|Bot|OAuth|Digest|NTLM|Negotiate|AWS4-HMAC-SHA256|MAC|HOBA|Mutual|SCRAM-SHA-256)[ \t]+)[^\r\n"',}]+/gi;
+  /(\b(?:proxy-)?authorization[ \t]*[:=][ \t]*)(?:Bearer|Basic|Token|ApiKey|Key|Bot|OAuth|Digest|NTLM|Negotiate|AWS4-HMAC-SHA256|MAC|HOBA|Mutual|SCRAM-SHA-256)[ \t]+[^\r\n"',}]+/gi;
 
 // Custom API/session key HTTP headers (e.g. x-api-key, x-fal-key, x-gateway-key, anthropic-api-key).
 const CUSTOM_SECRET_HEADER_RE =
@@ -36,7 +36,7 @@ const URL_PARAM_SECRET_RE =
 
 // Space-separated CLI secret flags (e.g. `--api-key secret`, `--token secret`, `--fal-key secret`).
 const CLI_SECRET_FLAG_RE =
-  /((?:^|[ \t])--[a-z0-9_-]{0,32}(?:api[_-]?key|apikey|fal[_-]?key|gateway[_-]?key|magpie[_-]?key|caller[_-]?key|callerkey|token|password|passwd|passphrase|secret)[ \t]+)(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\s"']+)/gi;
+  /((?:^|[ \t])--[a-z0-9_-]{0,32}(?:api[_-]?key|apikey|fal[_-]?key|gateway[_-]?key|magpie[_-]?key|caller[_-]?key|callerkey|token|password|passwd|passphrase|secret)[ \t]+)(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\s"']+)/gim;
 
 // KV / env secrets not already covered by `@linger/local-installation/redaction`.
 // Skip already-redacted quoted JSON values (`"[REDACTED]"`) so JSON stays valid
@@ -54,7 +54,7 @@ const KNOWN_SECRET_PREFIX_RE =
   /\b(?:sk[-_][A-Za-z0-9_-]{8,}|rk_(?:live|test)_[A-Za-z0-9_-]{10,}|whsec_[A-Za-z0-9_-]{10,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[0-9]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|GOCSPX-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|fal_[A-Za-z0-9_-]{16,}|(?:thk|lng)_[A-Za-z0-9_-]{16,})\b/g;
 
 const JWT_RE =
-  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g;
 
 export function redactDiagnostics(text: string): string {
   let preRedacted = text;
@@ -75,7 +75,6 @@ export function redactDiagnostics(text: string): string {
     .replace(COOKIE_LINE_RE, "$1$2[REDACTED]")
     .replace(AUTH_HEADER_RE, "$1[REDACTED]")
     .replace(CUSTOM_SECRET_HEADER_RE, "$1$2[REDACTED]")
-    .replace(AUTH_SCHEME_RE, "$1 [REDACTED]")
     .replace(URL_USERINFO_RE, "$1[REDACTED]@")
     .replace(URL_PARAM_SECRET_RE, "$1[REDACTED]")
     .replace(CLI_SECRET_FLAG_RE, "$1[REDACTED]")
@@ -83,5 +82,5 @@ export function redactDiagnostics(text: string): string {
     .replace(CAPABILITY_PREFIX_RE, "$1[REDACTED]")
     .replace(KNOWN_SECRET_PREFIX_RE, "[REDACTED]")
     .replace(JWT_RE, "[REDACTED]");
-  return redact(preRedacted);
+  return redact(preRedacted).replace(AUTH_SCHEME_RE, "$1 [REDACTED]");
 }

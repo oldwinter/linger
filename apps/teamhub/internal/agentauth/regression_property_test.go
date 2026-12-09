@@ -563,14 +563,6 @@ func TestPropertyBusinessCapabilityPolicyAndTaintGate(t *testing.T) {
 				rapid.String(),
 			).Draw(t, "action")
 
-			// Skip the confirmed live bug combination (read_only_sweep + ExternalNonOwner + call_herdr_core)
-			// which is isolated in the skipped subtest below.
-			if auth.PolicyMode == agentcredential.PolicyModeReadOnlySweep &&
-				auth.ExternalAttribution.ExternalNonOwner &&
-				action == "call_herdr_core" {
-				return
-			}
-
 			got := businessCapability(auth, action)
 
 			if auth.Principal == nil && got {
@@ -597,7 +589,6 @@ func TestPropertyBusinessCapabilityPolicyAndTaintGate(t *testing.T) {
 	})
 
 	t.Run("read_only_sweep_with_external_non_owner_call_herdr_core", func(t *testing.T) {
-		t.Skip("confirmed live bug: businessCapability returns early on PolicyMode==read_only_sweep && action==call_herdr_core before checking ExternalAttribution.ExternalNonOwner")
 		rapid.Check(t, func(t *rapid.T) {
 			agentType := rapid.SampledFrom([]string{"general", "anotherme"}).Draw(t, "agentType")
 			targetKind := rapid.SampledFrom([]string{"", "room", "look_around"}).Draw(t, "targetKind")

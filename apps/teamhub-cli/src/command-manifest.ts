@@ -76,11 +76,14 @@ export const explicitNonReadOnlyCommandApprovals: Readonly<
 export function resolveCommandApproval(
   definition: Pick<CommandDefinition, "command" | "readOnly" | "approval">,
 ): CommandApproval {
-  return (
-    definition.approval ??
-    explicitNonReadOnlyCommandApprovals[definition.command.join(" ")] ??
-    (definition.readOnly ? "allow" : "judge")
-  );
+  if (definition.approval !== undefined) {
+    return definition.approval;
+  }
+  const key = definition.command.join(" ");
+  if (Object.hasOwn(explicitNonReadOnlyCommandApprovals, key)) {
+    return explicitNonReadOnlyCommandApprovals[key]!;
+  }
+  return definition.readOnly ? "allow" : "judge";
 }
 
 export function commandManifest(): CommandManifest {

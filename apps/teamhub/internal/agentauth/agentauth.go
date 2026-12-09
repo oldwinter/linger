@@ -485,15 +485,12 @@ func businessCapabilityForPolicy(i Authorization, action string, policy ActionPo
 	if i.PolicyMode != "" && !validPolicyMode(i.PolicyMode) {
 		return false
 	}
-	if i.PolicyMode == agentcredential.PolicyModeReadOnlySweep {
-		if action == "call_herdr_core" {
-			return i.Target.Kind != "document"
-		}
-		if !policyReadOnlySweepAllowed(context.Background(), action, policy) {
-			return false
-		}
-	}
 	if i.ExternalAttribution.ExternalNonOwner && policyExternalNonOwnerBlocked(policy) {
+		return false
+	}
+	if i.PolicyMode == agentcredential.PolicyModeReadOnlySweep &&
+		action != "call_herdr_core" &&
+		!policyReadOnlySweepAllowed(context.Background(), action, policy) {
 		return false
 	}
 	if i.ParticipantTaskID != "" && policyTaskContextBlocked(policy) {

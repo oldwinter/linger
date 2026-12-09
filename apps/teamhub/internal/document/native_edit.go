@@ -9,6 +9,9 @@ import (
 // Native edit actions are frozen by admission before Runtime resolves their
 // text and ranges against the same immutable Document state.
 func validateNativeEditOperation(value json.RawMessage) error {
+	if !utf8.Valid(value) {
+		return ErrInvalidInput
+	}
 	var edit struct {
 		Kind          string  `json:"kind"`
 		ParserVersion string  `json:"parser_version"`
