@@ -64,6 +64,7 @@ import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTabItem
 import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
@@ -185,12 +186,15 @@ fun RunWatchScreen(
         TownHairline(color = colors.borderHairline)
 
         val visibleActivities = RunPresentationFold.filter(model.activities, activityFilter)
-        LazyColumn(
+        TownReadableContainer(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            contentPadding = PaddingValues(bottom = 28.dp),
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 28.dp),
+            ) {
             item(key = "status") {
                 Column(
                     modifier = Modifier
@@ -334,6 +338,7 @@ fun RunWatchScreen(
                     )
                     TownHairline(startInset = 16.dp, endInset = 16.dp)
                 }
+            }
             }
         }
     }

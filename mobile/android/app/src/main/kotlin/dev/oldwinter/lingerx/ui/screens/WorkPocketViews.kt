@@ -5,11 +5,13 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -54,6 +56,7 @@ import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTextField
+import dev.oldwinter.lingerx.ui.components.TownVerticalHairline
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 
@@ -89,42 +92,10 @@ internal fun WorkPocketSegment(
         quickLine = ""
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState()),
-    ) {
-        // Quick-add bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            TownTextField(
-                value = quickLine,
-                onValueChange = { quickLine = it },
-                placeholder = stringResource(R.string.work_pocket_quick_add_placeholder),
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { submitQuickLine() }),
-                modifier = Modifier.weight(1f),
-            )
-            TownPrimaryButton(
-                label = stringResource(R.string.work_pocket_quick_add_btn),
-                enabled = quickLine.isNotBlank(),
-                onClick = { submitQuickLine() },
-            )
-        }
-
-        TownHairline(color = colors.borderHairline)
-
+    val todayEditorContent: @Composable (Modifier) -> Unit = { paneMod ->
         // Today's editable scratchpad section
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+            modifier = paneMod.padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             // Header row: Today's title + date + durability status pill
@@ -321,14 +292,12 @@ internal fun WorkPocketSegment(
                 },
             )
         }
+    }
 
-        TownHairline(color = colors.borderHairline)
-
+    val pastHistoryContent: @Composable (Modifier) -> Unit = { paneMod ->
         // Past Days History
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+            modifier = paneMod.padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
@@ -394,9 +363,70 @@ internal fun WorkPocketSegment(
                     }
                 }
             }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+
+    Column(modifier = modifier.fillMaxSize()) {
+        // Quick-add bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TownTextField(
+                value = quickLine,
+                onValueChange = { quickLine = it },
+                placeholder = stringResource(R.string.work_pocket_quick_add_placeholder),
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submitQuickLine() }),
+                modifier = Modifier.weight(1f),
+            )
+            TownPrimaryButton(
+                label = stringResource(R.string.work_pocket_quick_add_btn),
+                enabled = quickLine.isNotBlank(),
+                onClick = { submitQuickLine() },
+            )
         }
 
-        Spacer(Modifier.height(24.dp))
+        TownHairline(color = colors.borderHairline)
+
+        BoxWithConstraints(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            if (maxWidth >= 620.dp) {
+                Row(modifier = Modifier.fillMaxSize()) {
+                    todayEditorContent(
+                        Modifier
+                            .weight(0.54f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState()),
+                    )
+                    TownVerticalHairline(color = colors.borderHairline)
+                    pastHistoryContent(
+                        Modifier
+                            .weight(0.46f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState()),
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    todayEditorContent(Modifier.fillMaxWidth())
+                    TownHairline(color = colors.borderHairline)
+                    pastHistoryContent(Modifier.fillMaxWidth())
+                }
+            }
+        }
     }
 
     // Structure Note Preview Sheet

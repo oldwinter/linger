@@ -27,10 +27,12 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,8 +54,11 @@ import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.theme.TownTheme
+
+private val LocalSettingsDetailShowBack = staticCompositionLocalOf { true }
 
 /**
  * Router hosting the 6 Wave 5 Settings Depth sub-screens with a screen-scoped
@@ -68,6 +73,7 @@ fun SettingsDetailHost(
     onRefreshSettingsScope: () -> Unit,
     onShowToast: (message: String, isError: Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    showBackButton: Boolean = true,
 ) {
     val scope = rememberCoroutineScope()
     val controller = remember(hostKey, nativeCoreActive) {
@@ -80,44 +86,46 @@ fun SettingsDetailHost(
     }
     val ui by controller.state.collectAsState()
 
-    when (section) {
-        SettingsDetailSection.RULES -> SettingsRulesScreen(
-            state = ui.rules,
-            controller = controller,
-            onBack = onBack,
-            modifier = modifier,
-        )
-        SettingsDetailSection.PROFILE -> SettingsProfileScreen(
-            state = ui.profile,
-            controller = controller,
-            onBack = onBack,
-            modifier = modifier,
-        )
-        SettingsDetailSection.INTEGRATIONS -> SettingsIntegrationsScreen(
-            state = ui.integrations,
-            controller = controller,
-            onBack = onBack,
-            modifier = modifier,
-        )
-        SettingsDetailSection.EDGE_AI -> SettingsEdgeAiScreen(
-            state = ui.edge,
-            controller = controller,
-            onBack = onBack,
-            modifier = modifier,
-        )
-        SettingsDetailSection.PRIVACY_ROUTER -> SettingsPrivacyRouterScreen(
-            state = ui.privacy,
-            controller = controller,
-            onBack = onBack,
-            modifier = modifier,
-        )
-        SettingsDetailSection.PUSH_NOTIFICATIONS -> SettingsPushScreen(
-            state = ui.push,
-            controller = controller,
-            onBack = onBack,
-            onShowToast = onShowToast,
-            modifier = modifier,
-        )
+    CompositionLocalProvider(LocalSettingsDetailShowBack provides showBackButton) {
+        when (section) {
+            SettingsDetailSection.RULES -> SettingsRulesScreen(
+                state = ui.rules,
+                controller = controller,
+                onBack = onBack,
+                modifier = modifier,
+            )
+            SettingsDetailSection.PROFILE -> SettingsProfileScreen(
+                state = ui.profile,
+                controller = controller,
+                onBack = onBack,
+                modifier = modifier,
+            )
+            SettingsDetailSection.INTEGRATIONS -> SettingsIntegrationsScreen(
+                state = ui.integrations,
+                controller = controller,
+                onBack = onBack,
+                modifier = modifier,
+            )
+            SettingsDetailSection.EDGE_AI -> SettingsEdgeAiScreen(
+                state = ui.edge,
+                controller = controller,
+                onBack = onBack,
+                modifier = modifier,
+            )
+            SettingsDetailSection.PRIVACY_ROUTER -> SettingsPrivacyRouterScreen(
+                state = ui.privacy,
+                controller = controller,
+                onBack = onBack,
+                modifier = modifier,
+            )
+            SettingsDetailSection.PUSH_NOTIFICATIONS -> SettingsPushScreen(
+                state = ui.push,
+                controller = controller,
+                onBack = onBack,
+                onShowToast = onShowToast,
+                modifier = modifier,
+            )
+        }
     }
 }
 
@@ -135,6 +143,8 @@ internal fun SettingsDepthScaffold(
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val adaptive = TownTheme.adaptive
+    val showBack = LocalSettingsDetailShowBack.current
 
     Column(
         modifier = modifier
@@ -148,18 +158,25 @@ internal fun SettingsDepthScaffold(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.canvas)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(
+                    start = if (showBack) 8.dp else 18.dp,
+                    end = 8.dp,
+                    top = 6.dp,
+                    bottom = 6.dp,
+                ),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            TownCompactIconButton(
-                iconRes = R.drawable.ic_town_back,
-                contentDescription = stringResource(R.string.sdepth_back_a11y),
-                onClick = {
-                    haptics?.tick()
-                    onBack()
-                },
-            )
+            if (showBack) {
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_back,
+                    contentDescription = stringResource(R.string.sdepth_back_a11y),
+                    onClick = {
+                        haptics?.tick()
+                        onBack()
+                    },
+                )
+            }
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(1.dp),
@@ -205,16 +222,23 @@ internal fun SettingsDepthScaffold(
         }
         TownHairline(color = colors.borderHairline)
 
-        Column(
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .verticalScroll(rememberScrollState()),
         ) {
-            content()
-            Spacer(Modifier.height(16.dp))
+            TownReadableContainer {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = adaptive.pageHorizontalPadding, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    content()
+                    Spacer(Modifier.height(16.dp))
+                }
+            }
         }
     }
 }

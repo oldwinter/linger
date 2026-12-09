@@ -203,4 +203,14 @@
     <string name="more_engine_label">核心引擎</string>
     <string name="more_version_label">版本</string>
     <string name="more_refreshed_toast">已刷新</string>
+
+    <!-- Foldable & large-screen adaptive layouts -->
+    <string name="fold_select_room_title">选择一个房间</string>
+    <string name="fold_select_room_body">在左侧选择任意房间，即可查看消息、处理确认卡片或开启实时语音。</string>
+    <string name="fold_select_settings_title">工作区与 AI 设置</string>
+    <string name="fold_select_settings_body">在左侧选择任意设置项，管理规则、个人画像、连接器、端侧 AI、隐私路由或通知。</string>
+    <string name="fold_select_terminal_title">选择一个终端</string>
+    <string name="fold_select_terminal_body">在左侧选择任意终端会话，即可实时查看输出并发送快捷确认键。</string>
+    <string name="fold_nav_host_a11y">连接与主机</string>
+    <string name="fold_nav_search_a11y">全局搜索</string>
 </resources>

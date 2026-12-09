@@ -61,6 +61,7 @@ import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownTextField
@@ -308,28 +309,93 @@ fun PinnedCardsScreen(
             }
 
             else -> {
-                LazyColumn(
+                val adaptive = TownTheme.adaptive
+                val useTwoColumns = adaptive.gridColumns >= 2
+                val groupedRows = remember(visible, useTwoColumns) {
+                    buildList<List<PinnedWidgetDto>> {
+                        if (!useTwoColumns) {
+                            visible.forEach { add(listOf(it)) }
+                        } else {
+                            var pendingSingle: PinnedWidgetDto? = null
+                            for (card in visible) {
+                                val isWide = card.sizePreset.equals(PinnedWidgetSizePreset.WIDE.wire, ignoreCase = true)
+                                if (isWide) {
+                                    pendingSingle?.let {
+                                        add(listOf(it))
+                                        pendingSingle = null
+                                    }
+                                    add(listOf(card))
+                                } else if (pendingSingle == null) {
+                                    pendingSingle = card
+                                } else {
+                                    add(listOf(pendingSingle, card))
+                                    pendingSingle = null
+                                }
+                            }
+                            pendingSingle?.let { add(listOf(it)) }
+                        }
+                    }
+                }
+                TownReadableContainer(
+                    maxWidth = adaptive.wideReadableMaxWidth,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    items(visible, key = { it.id }) { card ->
-                        PinnedWidgetCardView(
-                            card = card,
-                            roomName = roomNamesById[card.sourceRoomId],
-                            onEdit = {
-                                haptics?.tick()
-                                activeSheet = PinnedCardSheet.Edit(card)
-                            },
-                            onJumpToRoom = {
-                                if (card.sourceRoomId.isNotBlank()) {
-                                    haptics?.tick()
-                                    onOpenRoom(card.sourceRoomId)
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            horizontal = adaptive.pageHorizontalPadding,
+                            vertical = 14.dp,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        items(
+                            items = groupedRows,
+                            key = { row -> row.joinToString(":") { it.id } },
+                        ) { row ->
+                            if (row.size == 2) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    row.forEach { card ->
+                                        Box(modifier = Modifier.weight(1f)) {
+                                            PinnedWidgetCardView(
+                                                card = card,
+                                                roomName = roomNamesById[card.sourceRoomId],
+                                                onEdit = {
+                                                    haptics?.tick()
+                                                    activeSheet = PinnedCardSheet.Edit(card)
+                                                },
+                                                onJumpToRoom = {
+                                                    if (card.sourceRoomId.isNotBlank()) {
+                                                        haptics?.tick()
+                                                        onOpenRoom(card.sourceRoomId)
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    }
                                 }
-                            },
-                        )
+                            } else {
+                                val card = row.first()
+                                PinnedWidgetCardView(
+                                    card = card,
+                                    roomName = roomNamesById[card.sourceRoomId],
+                                    onEdit = {
+                                        haptics?.tick()
+                                        activeSheet = PinnedCardSheet.Edit(card)
+                                    },
+                                    onJumpToRoom = {
+                                        if (card.sourceRoomId.isNotBlank()) {
+                                            haptics?.tick()
+                                            onOpenRoom(card.sourceRoomId)
+                                        }
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }

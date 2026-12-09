@@ -77,6 +77,7 @@ fun TownModalSheet(
         onDismissRequest = onDismissRequest,
         modifier = modifier,
         sheetState = sheetState,
+        sheetMaxWidth = TownTheme.adaptive.sheetMaxWidth,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
         containerColor = colors.surface,
         contentColor = colors.ink,

@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -104,6 +105,7 @@ import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
+import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import kotlinx.coroutines.delay
@@ -160,6 +162,7 @@ fun ConnectScreen(
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val adaptive = TownTheme.adaptive
     val context = LocalContext.current
     var flashOn by remember { mutableStateOf(false) }
     var activeSheet by remember { mutableStateOf(ConnectSheetMode.NONE) }
@@ -202,22 +205,13 @@ fun ConnectScreen(
         revokedOnResume = resumedRevoked,
     )
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(colors.viewfinderBot),
-    ) {
-        // Upper 52%: Calm dark camera-first QR viewfinder
+    val viewfinderPane: @Composable (Modifier, Boolean) -> Unit = { paneMod, compactVertical ->
         Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.52f)
-                .align(Alignment.TopCenter)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(colors.viewfinderTop, colors.viewfinderMid, colors.viewfinderBot),
-                    ),
+            modifier = paneMod.background(
+                Brush.verticalGradient(
+                    listOf(colors.viewfinderTop, colors.viewfinderMid, colors.viewfinderBot),
                 ),
+            ),
         ) {
             OptionalCameraPreview(
                 flashEnabled = flashOn,
@@ -295,14 +289,16 @@ fun ConnectScreen(
                     }
                 }
 
-                // Centered calm rounded viewfinder brackets + camera permission / active prompt
-                Box(
+                // Centered calm rounded viewfinder brackets scaled cleanly to available space
+                BoxWithConstraints(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(bottom = 36.dp),
+                        .padding(bottom = if (compactVertical) 32.dp else 14.dp),
                     contentAlignment = Alignment.Center,
                 ) {
+                    val reticleSide = minOf(maxWidth * 0.56f, (maxHeight - 58.dp).coerceAtLeast(108.dp))
+                        .coerceIn(112.dp, 204.dp)
                     Column(
                         modifier = Modifier
                             .clip(RoundedCornerShape(24.dp))
@@ -318,12 +314,12 @@ fun ConnectScreen(
                             )
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (reticleSide < 140.dp) 8.dp else 14.dp),
                     ) {
                         QrViewfinderReticle(
                             bracketColor = colors.viewfinderInk.copy(alpha = 0.90f),
                             showPlaceholderBadge = !isCameraGranted,
-                            modifier = Modifier.size(182.dp),
+                            modifier = Modifier.size(reticleSide),
                         )
 
                         Box(
@@ -361,38 +357,33 @@ fun ConnectScreen(
                 }
             }
         }
+    }
 
-        // Lower 54%: Rising borderless sheet overlapping the viewfinder by ~6% with zero bottom gap
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.54f)
-                .align(Alignment.BottomCenter)
-                .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
-                .background(colors.surface)
-                .navigationBarsPadding(),
-        ) {
+    val pairingPanelContent: @Composable (Modifier, Boolean) -> Unit = { panelMod, showGrabber ->
+        BoxWithConstraints(modifier = panelMod) {
             val minContentHeight = maxHeight
+            val stackAppearanceRows = maxWidth < 396.dp
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .heightIn(min = minContentHeight)
-                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                    .padding(horizontal = 18.dp, vertical = if (showGrabber) 10.dp else 18.dp),
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    // Subtle grabber handle
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .width(34.dp)
-                            .height(3.5.dp)
-                            .clip(CircleShape)
-                            .background(colors.ink.copy(alpha = 0.16f)),
-                    )
-
-                    Spacer(Modifier.height(14.dp))
+                    if (showGrabber) {
+                        // Subtle grabber handle
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterHorizontally)
+                                .width(34.dp)
+                                .height(3.5.dp)
+                                .clip(CircleShape)
+                                .background(colors.ink.copy(alpha = 0.16f)),
+                        )
+                        Spacer(Modifier.height(14.dp))
+                    }
 
                     // Section eyebrow + online status dot
                     Row(
@@ -512,68 +503,225 @@ fun ConnectScreen(
                     Spacer(Modifier.height(10.dp))
                 }
 
-                // Compact aligned inline Appearance & Language switches
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f, fill = false),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                // Compact aligned inline Appearance & Language switches (stack cleanly on narrow covers)
+                val themeSelected = when (themePref) {
+                    "light" -> "light"
+                    "dark" -> "dark"
+                    else -> if (isDark) "dark" else "light"
+                }
+                val langSelected = if (languagePref.startsWith("zh")) "zh-Hans" else "en"
+                if (stackAppearanceRows) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Text(
-                            text = stringResource(R.string.connect_theme_label),
-                            style = TownTheme.typography.badge,
-                            color = colors.inkMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        TownSegmentedPill(
-                            options = listOf(
-                                "light" to stringResource(R.string.connect_theme_light),
-                                "dark" to stringResource(R.string.connect_theme_dark),
-                            ),
-                            selectedKey = when (themePref) {
-                                "light" -> "light"
-                                "dark" -> "dark"
-                                else -> if (isDark) "dark" else "light"
-                            },
-                            onSelect = onSelectTheme,
-                            width = 104.dp,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.connect_theme_label),
+                                style = TownTheme.typography.badge,
+                                color = colors.inkMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            TownSegmentedPill(
+                                options = listOf(
+                                    "light" to stringResource(R.string.connect_theme_light),
+                                    "dark" to stringResource(R.string.connect_theme_dark),
+                                ),
+                                selectedKey = themeSelected,
+                                onSelect = onSelectTheme,
+                                width = 112.dp,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.connect_language_label),
+                                style = TownTheme.typography.badge,
+                                color = colors.inkMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            TownSegmentedPill(
+                                options = listOf(
+                                    "en" to stringResource(R.string.lang_en),
+                                    "zh-Hans" to stringResource(R.string.lang_zh),
+                                ),
+                                selectedKey = langSelected,
+                                onSelect = onSelectLanguage,
+                                width = 112.dp,
+                            )
+                        }
                     }
-
-                    Spacer(Modifier.width(8.dp))
-
+                } else {
                     Row(
-                        modifier = Modifier.weight(1f, fill = false),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text(
-                            text = stringResource(R.string.connect_language_label),
-                            style = TownTheme.typography.badge,
-                            color = colors.inkMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        Row(
                             modifier = Modifier.weight(1f, fill = false),
-                        )
-                        TownSegmentedPill(
-                            options = listOf(
-                                "en" to stringResource(R.string.lang_en),
-                                "zh-Hans" to stringResource(R.string.lang_zh),
-                            ),
-                            selectedKey = if (languagePref.startsWith("zh")) "zh-Hans" else "en",
-                            onSelect = onSelectLanguage,
-                            width = 92.dp,
-                        )
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.connect_theme_label),
+                                style = TownTheme.typography.badge,
+                                color = colors.inkMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            TownSegmentedPill(
+                                options = listOf(
+                                    "light" to stringResource(R.string.connect_theme_light),
+                                    "dark" to stringResource(R.string.connect_theme_dark),
+                                ),
+                                selectedKey = themeSelected,
+                                onSelect = onSelectTheme,
+                                width = 104.dp,
+                            )
+                        }
+
+                        Spacer(Modifier.width(8.dp))
+
+                        Row(
+                            modifier = Modifier.weight(1f, fill = false),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.connect_language_label),
+                                style = TownTheme.typography.badge,
+                                color = colors.inkMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            TownSegmentedPill(
+                                options = listOf(
+                                    "en" to stringResource(R.string.lang_en),
+                                    "zh-Hans" to stringResource(R.string.lang_zh),
+                                ),
+                                selectedKey = langSelected,
+                                onSelect = onSelectLanguage,
+                                width = 92.dp,
+                            )
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    val tabletopTop = adaptive.tabletopTopHeight
+    when {
+        // Tabletop (horizontal half-opened): viewfinder on top angled display, pairing panel on flat bottom deck
+        adaptive.isTabletop && tabletopTop != null -> {
+            TownTabletopLayout(
+                topHalfHeight = tabletopTop,
+                hingeGap = adaptive.tabletopHingeGap,
+                seamColor = colors.viewfinderBot,
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(colors.viewfinderBot),
+                topPane = {
+                    viewfinderPane(Modifier.fillMaxSize(), false)
+                },
+                bottomPane = {
+                    pairingPanelContent(
+                        Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                            .background(colors.surface)
+                            .navigationBarsPadding(),
+                        false,
+                    )
+                },
+            )
+        }
+
+        // Unfolded book / medium / expanded: side-by-side QR viewfinder + framed Town Paper pairing card
+        adaptive.isMediumOrExpanded || adaptive.isBookPosture -> {
+            val splitStart = adaptive.fullWindowSplitStart
+            Row(
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(colors.viewfinderBot),
+            ) {
+                viewfinderPane(
+                    if (splitStart != null) {
+                        Modifier
+                            .width(splitStart)
+                            .fillMaxHeight()
+                    } else {
+                        Modifier
+                            .weight(0.48f)
+                            .fillMaxHeight()
+                    },
+                    false,
+                )
+                if (splitStart != null && adaptive.fullWindowHingeGap > 0.dp) {
+                    Spacer(Modifier.width(adaptive.fullWindowHingeGap))
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(if (splitStart != null) 1f else 0.52f)
+                        .fillMaxHeight()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    pairingPanelContent(
+                        Modifier
+                            .widthIn(max = 460.dp)
+                            .fillMaxWidth()
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(colors.surface)
+                            .border(0.5.dp, colors.borderHairline, RoundedCornerShape(24.dp)),
+                        false,
+                    )
+                }
+            }
+        }
+
+        // Compact phone / cover display: locked Hybrid v2 rising sheet overlapping viewfinder bottom
+        else -> {
+            Box(
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(colors.viewfinderBot),
+            ) {
+                viewfinderPane(
+                    Modifier
+                        .fillMaxWidth()
+                        .fillMaxHeight(0.52f)
+                        .align(Alignment.TopCenter),
+                    true,
+                )
+                pairingPanelContent(
+                    Modifier
+                        .fillMaxWidth()
+                        .fillMaxHeight(0.54f)
+                        .align(Alignment.BottomCenter)
+                        .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
+                        .background(colors.surface)
+                        .navigationBarsPadding(),
+                    true,
+                )
             }
         }
     }

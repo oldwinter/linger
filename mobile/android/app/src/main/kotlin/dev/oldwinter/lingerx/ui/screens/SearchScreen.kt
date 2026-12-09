@@ -61,6 +61,7 @@ import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.theme.TownTheme
@@ -231,12 +232,16 @@ fun SearchScreen(
 
             else -> {
                 val sections = remember(results) { GlobalSearch.group(results.results) }
-                LazyColumn(
+                TownReadableContainer(
+                    maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
-                    contentPadding = PaddingValues(bottom = 24.dp),
                 ) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = 24.dp),
+                    ) {
                     item(key = "banners") { SearchBanners(state = state) }
                     sections.forEach { section ->
                         item(key = "header_${section.group.name}") {
@@ -269,6 +274,7 @@ fun SearchScreen(
                             TownHairline(startInset = 52.dp)
                         }
                     }
+                }
                 }
             }
         }

@@ -164,24 +164,26 @@ fun GlobalUpdateBannerHost(
                     .fillMaxWidth()
                     .background(colors.canvasFlush)
                     .statusBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                    .padding(horizontal = TownTheme.adaptive.pageHorizontalPadding, vertical = 6.dp),
             ) {
-                GlobalUpdateBanner(
-                    state = shown,
-                    onOpenUpdates = onOpenUpdates,
-                    onPrimaryAction = {
-                        if (shown.kind == UpdateBannerKind.READY_TO_INSTALL) {
-                            onInstallUpdate()
-                        } else {
-                            onOpenUpdates()
-                        }
-                    },
-                    onDismiss = {
-                        if (shown.dismissKey !in dismissedList) {
-                            dismissedList = dismissedList + shown.dismissKey
-                        }
-                    },
-                )
+                TownReadableContainer(maxWidth = TownTheme.adaptive.wideReadableMaxWidth) {
+                    GlobalUpdateBanner(
+                        state = shown,
+                        onOpenUpdates = onOpenUpdates,
+                        onPrimaryAction = {
+                            if (shown.kind == UpdateBannerKind.READY_TO_INSTALL) {
+                                onInstallUpdate()
+                            } else {
+                                onOpenUpdates()
+                            }
+                        },
+                        onDismiss = {
+                            if (shown.dismissKey !in dismissedList) {
+                                dismissedList = dismissedList + shown.dismissKey
+                            }
+                        },
+                    )
+                }
             }
         }
     }

@@ -71,6 +71,7 @@ import dev.oldwinter.lingerx.ui.components.TownMarkdown
 import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTabItem
@@ -238,14 +239,20 @@ fun RoomInspectorScreen(
             )
         }
 
-        LazyColumn(
+        TownReadableContainer(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
                 .navigationBarsPadding(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    horizontal = TownTheme.adaptive.pageHorizontalPadding,
+                    vertical = 14.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
             if (!ui.error.isNullOrBlank()) {
                 item(key = "inspector_error") {
                     InspectorErrorBanner(
@@ -342,6 +349,7 @@ fun RoomInspectorScreen(
                         }
                     }
                 }
+            }
             }
         }
     }
