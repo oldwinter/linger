@@ -72,6 +72,7 @@ import dev.oldwinter.lingerx.ui.components.TownBottomBar
 import dev.oldwinter.lingerx.ui.components.TownToastBar
 import dev.oldwinter.lingerx.ui.screens.BiometricLockScreen
 import dev.oldwinter.lingerx.ui.screens.ConnectScreen
+import dev.oldwinter.lingerx.ui.screens.DocumentReaderScreen
 import dev.oldwinter.lingerx.ui.screens.LibraryScreen
 import dev.oldwinter.lingerx.ui.screens.LiveApprovalsScreen
 import dev.oldwinter.lingerx.ui.screens.MoreScreen
@@ -98,6 +99,7 @@ private sealed interface TopLevelDestination {
     data class Voice(val roomId: String, val roomName: String, val agentId: String) : TopLevelDestination
     data class RunWatch(val roomId: String, val runId: String) : TopLevelDestination
     data class Search(val initialQuery: String) : TopLevelDestination
+    data class DocumentReader(val docId: String, val initialTitle: String) : TopLevelDestination
 }
 
 private data class ActiveToastPayload(
@@ -184,7 +186,7 @@ class MainActivity : FragmentActivity() {
                         targetValue = when (state.route) {
                             is AppRoute.Main -> 70.dp
                             is AppRoute.RoomChat -> 106.dp
-                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector -> 20.dp
+                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader -> 20.dp
                         },
                         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
                         label = "toast_bottom_padding",
@@ -213,7 +215,7 @@ class MainActivity : FragmentActivity() {
                                         } else {
                                             colors.canvasFlush
                                         }
-                                        is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector -> colors.canvasFlush
+                                        is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader -> colors.canvasFlush
                                     }
                                     Box(
                                         modifier = Modifier
@@ -441,6 +443,7 @@ private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) 
     )
     is AppRoute.RunWatch -> TopLevelDestination.RunWatch(roomId = roomId, runId = runId)
     is AppRoute.Search -> TopLevelDestination.Search(initialQuery = initialQuery)
+    is AppRoute.DocumentReader -> TopLevelDestination.DocumentReader(docId = docId, initialTitle = initialTitle)
 }
 
 private fun TopLevelDestination.layerZIndex(): Float = when (this) {
@@ -449,6 +452,7 @@ private fun TopLevelDestination.layerZIndex(): Float = when (this) {
     is TopLevelDestination.RoomInspector -> 1.5f
     is TopLevelDestination.RunWatch -> 1.5f
     is TopLevelDestination.Search -> 1f
+    is TopLevelDestination.DocumentReader -> 1.6f
     is TopLevelDestination.Voice -> 2f
     is TopLevelDestination.Connect -> 2f
 }
@@ -500,12 +504,16 @@ private fun LingerRootRouter(
                     )
                 }
 
-                // Horizontal push / pop for Run Watch and Room Inspector
+                // Horizontal push / pop for Run Watch, Room Inspector, and Document Reader
                 to is TopLevelDestination.RunWatch ||
                     from is TopLevelDestination.RunWatch ||
                     to is TopLevelDestination.RoomInspector ||
-                    from is TopLevelDestination.RoomInspector -> {
-                    val forward = to is TopLevelDestination.RunWatch || to is TopLevelDestination.RoomInspector
+                    from is TopLevelDestination.RoomInspector ||
+                    to is TopLevelDestination.DocumentReader ||
+                    from is TopLevelDestination.DocumentReader -> {
+                    val forward = to is TopLevelDestination.RunWatch ||
+                        to is TopLevelDestination.RoomInspector ||
+                        to is TopLevelDestination.DocumentReader
                     ContentTransform(
                         targetContentEnter = slideInHorizontally(
                             animationSpec = tween(durationMillis = 230, easing = FastOutSlowInEasing),
@@ -581,6 +589,7 @@ private fun LingerRootRouter(
                 is TopLevelDestination.Voice -> "voice:${dest.roomId}"
                 is TopLevelDestination.RunWatch -> "run:${dest.runId}"
                 is TopLevelDestination.Search -> "search"
+                is TopLevelDestination.DocumentReader -> "doc:${dest.docId}"
             }
         },
         label = "root_route_transition",
@@ -689,6 +698,7 @@ private fun LingerRootRouter(
                     controller = viewModel.roomAdmin,
                     onBack = { viewModel.navigateBack() },
                     onJumpToMessage = { messageId -> viewModel.openRoom(dest.roomId, focusMessageId = messageId) },
+                    onOpenDocument = { docId, title -> viewModel.openDocument(docId, title) },
                     onShowToast = { msg -> viewModel.showToast(msg) },
                 )
             }
@@ -718,6 +728,18 @@ private fun LingerRootRouter(
                     onBack = { viewModel.navigateBack() },
                     onOpenRoom = { viewModel.openRoom(it) },
                     onOpenWork = { viewModel.selectTab(RootTab.WORK) },
+                    onOpenDocument = { docId, title -> viewModel.openDocument(docId, title) },
+                )
+            }
+
+            is TopLevelDestination.DocumentReader -> {
+                DocumentReaderScreen(
+                    docId = dest.docId,
+                    initialTitle = dest.initialTitle,
+                    controller = viewModel.docs,
+                    onBack = { viewModel.navigateBack() },
+                    onDeleted = { viewModel.navigateBack() },
+                    onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
                 )
             }
 
@@ -818,6 +840,9 @@ private fun LingerRootRouter(
                                     viewModel.openDirectRoomWithAgent(agentId, agentName)
                                 },
                                 onOpenSearch = { viewModel.openSearch(RootTab.LIBRARY) },
+                                docsController = viewModel.docs,
+                                rooms = state.roomsScope.rooms,
+                                onOpenDocument = { docId, title -> viewModel.openDocument(docId, title) },
                             )
 
                             RootTab.MORE -> {

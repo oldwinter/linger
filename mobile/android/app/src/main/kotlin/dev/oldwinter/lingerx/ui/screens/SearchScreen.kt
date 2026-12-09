@@ -80,6 +80,7 @@ fun SearchScreen(
     onOpenRoom: (roomId: String) -> Unit,
     onOpenWork: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenDocument: (docId: String, title: String) -> Unit = { _, _ -> },
     runQuery: suspend (String) -> Result<SearchResultsDto> = GlobalSearch::query,
 ) {
     val colors = TownTheme.colors
@@ -257,6 +258,9 @@ fun SearchScreen(
                                 onClick = when (target) {
                                     is SearchTarget.Room -> {
                                         { onOpenRoom(target.roomId) }
+                                    }
+                                    is SearchTarget.Document -> {
+                                        { onOpenDocument(target.docId, target.title) }
                                     }
                                     SearchTarget.Work -> onOpenWork
                                     SearchTarget.None -> null

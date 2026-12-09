@@ -82,7 +82,8 @@ class RoomsSearchModelsTest {
         assertEquals(SearchTarget.Room("r2"), GlobalSearch.targetOf(SearchHitDto(kind = "room", entityId = "r2")))
         assertEquals(SearchTarget.None, GlobalSearch.targetOf(SearchHitDto(kind = "message", entityId = "m")))
         assertEquals(SearchTarget.Work, GlobalSearch.targetOf(SearchHitDto(kind = "work_item", entityId = "w")))
-        assertEquals(SearchTarget.None, GlobalSearch.targetOf(SearchHitDto(kind = "document", entityId = "d")))
+        assertEquals(SearchTarget.Document("d", "Plan"), GlobalSearch.targetOf(SearchHitDto(kind = "document", entityId = "d", title = "Plan")))
+        assertEquals(SearchTarget.None, GlobalSearch.targetOf(SearchHitDto(kind = "document", entityId = "")))
     }
 
     @Test

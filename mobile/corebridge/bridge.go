@@ -1465,6 +1465,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if data, code, handled, err := r.dispatchRoomAdminAction(ctx, actionType, payload); handled {
 			return data, code, err
 		}
+		if data, code, handled, err := r.dispatchDocsAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
 		return nil, "UNKNOWN_ACTION", fmt.Errorf("corebridge: unknown action %q", actionType)
 	}
 }

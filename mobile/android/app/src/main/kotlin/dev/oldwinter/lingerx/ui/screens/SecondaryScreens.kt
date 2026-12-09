@@ -51,9 +51,11 @@ import dev.oldwinter.lingerx.BuildConfig
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ActorRefDto
 import dev.oldwinter.lingerx.core.CoreScopeDto
+import dev.oldwinter.lingerx.core.DocsController
 import dev.oldwinter.lingerx.core.LibraryDocDto
 import dev.oldwinter.lingerx.core.LibraryScopeDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
+import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.core.WorkItemDto
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
@@ -444,6 +446,9 @@ fun LibraryScreen(
     onOpenAgentChat: (agentId: String, agentName: String) -> Unit,
     onOpenSearch: () -> Unit,
     modifier: Modifier = Modifier,
+    docsController: DocsController? = null,
+    rooms: List<RoomListItemDto> = emptyList(),
+    onOpenDocument: (docId: String, title: String) -> Unit = { _, _ -> },
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -566,6 +571,16 @@ fun LibraryScreen(
                     }
                 }
             }
+        } else if (docsController != null) {
+            LibraryDocsTab(
+                controller = docsController,
+                rooms = rooms,
+                fallbackDocs = docs,
+                onOpenDocument = onOpenDocument,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            )
         } else {
             if (docs.isEmpty()) {
                 LibraryEmptyState(modifier = Modifier.weight(1f).fillMaxWidth())
@@ -583,6 +598,10 @@ fun LibraryScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clickable(role = Role.Button) {
+                                    haptics?.tick()
+                                    onOpenDocument(doc.id, doc.title)
+                                }
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.Top,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),

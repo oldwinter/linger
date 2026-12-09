@@ -48,6 +48,25 @@ object AttachmentImageLoader {
 
     fun cached(url: String, maxSide: Int): ImageBitmap? = memory.get(key(url, maxSide))?.asImageBitmap()
 
+    fun cachedLocalFile(path: String, maxSide: Int): ImageBitmap? =
+        if (path.isBlank()) null else memory.get(key("file:$path", maxSide))?.asImageBitmap()
+
+    suspend fun loadLocalFile(path: String, maxSide: Int): Result<ImageBitmap> =
+        withContext(Dispatchers.IO) {
+            val cleanPath = path.trim()
+            if (cleanPath.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("empty image path"))
+            }
+            val cacheKey = key("file:$cleanPath", maxSide)
+            memory.get(cacheKey)?.let { return@withContext Result.success(it.asImageBitmap()) }
+            runCatching {
+                val bitmap = decodeSampled(cleanPath, maxSide)
+                    ?: error("undecodable local image")
+                memory.put(cacheKey, bitmap)
+                bitmap.asImageBitmap()
+            }
+        }
+
     suspend fun load(url: String, maxSide: Int, forceRefresh: Boolean = false): Result<ImageBitmap> =
         withContext(Dispatchers.IO) {
             if (!forceRefresh) memory.get(key(url, maxSide))?.let { return@withContext Result.success(it.asImageBitmap()) }

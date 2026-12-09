@@ -23,6 +23,7 @@ data class SearchSection(val group: SearchGroup, val hits: List<SearchHitDto>)
 /** Where tapping a search hit navigates. */
 sealed interface SearchTarget {
     data class Room(val roomId: String) : SearchTarget
+    data class Document(val docId: String, val title: String = "") : SearchTarget
     data object Work : SearchTarget
     data object None : SearchTarget
 }
@@ -58,7 +59,10 @@ object GlobalSearch {
                 (roomId ?: hit.entityId.takeIf { hit.kind == "room" && it.isNotBlank() })
                     ?.let { SearchTarget.Room(it) } ?: SearchTarget.None
             SearchGroup.WORK -> SearchTarget.Work
-            SearchGroup.DOCUMENTS, SearchGroup.OTHER -> SearchTarget.None
+            SearchGroup.DOCUMENTS ->
+                hit.entityId.takeIf { it.isNotBlank() }
+                    ?.let { SearchTarget.Document(docId = it, title = hit.title) } ?: SearchTarget.None
+            SearchGroup.OTHER -> SearchTarget.None
         }
     }
 

@@ -97,6 +97,7 @@ fun RoomInspectorScreen(
     onJumpToMessage: (messageId: String) -> Unit,
     onShowToast: (message: String) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenDocument: (docId: String, title: String) -> Unit = { _, _ -> },
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -118,7 +119,6 @@ fun RoomInspectorScreen(
         actorAvatars + inspect?.actorAvatars.orEmpty()
     }
     val copiedToast = stringResource(R.string.common_copied)
-    val readerSoonToast = stringResource(R.string.room_admin_docs_reader_soon)
 
     fun copyText(text: String) {
         if (text.isBlank()) return
@@ -315,7 +315,7 @@ fun RoomInspectorScreen(
                                 onRetry = { controller.loadInspector(roomId, preserveCreatedShare = true) },
                                 onCopyPin = { pin -> copyText(pin.rawMessage) },
                                 onJumpPin = { pin -> onJumpToMessage(pin.id) },
-                                onClickDoc = { onShowToast(readerSoonToast) },
+                                onClickDoc = { doc -> onOpenDocument(doc.id, doc.title) },
                             )
                         }
                     }

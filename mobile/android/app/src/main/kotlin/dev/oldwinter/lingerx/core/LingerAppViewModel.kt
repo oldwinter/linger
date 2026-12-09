@@ -64,6 +64,11 @@ sealed interface AppRoute {
     data class Voice(val roomId: String, val roomName: String, val agentId: String) : AppRoute
     data class RunWatch(val roomId: String, val runId: String, val fromChat: Boolean = false) : AppRoute
     data class Search(val returnTab: RootTab = RootTab.LIBRARY, val initialQuery: String = "") : AppRoute
+    data class DocumentReader(
+        val docId: String,
+        val initialTitle: String = "",
+        val returnRoute: AppRoute? = null,
+    ) : AppRoute
 }
 
 data class MinimizedVoiceCall(
@@ -180,6 +185,15 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         showToast = { message, actionLabel, isError, onAction ->
             showToast(message = message, actionLabel = actionLabel, isError = isError, onAction = onAction)
         },
+        strings = { resId -> appString(resId) },
+    )
+
+    /** Library Docs trees and Document Reader (DocsController.kt). */
+    val docs = DocsController(
+        scope = viewModelScope,
+        isNativeCoreActive = { _uiState.value.nativeCoreActive },
+        refreshScopes = { scopes -> refreshScopes(scopes) },
+        showToast = { message, isError -> showToast(message = message, isError = isError) },
         strings = { resId -> appString(resId) },
     )
 
@@ -735,8 +749,29 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(route = AppRoute.RunWatch(roomId, runId, fromChat)) }
     }
 
+    fun openDocument(docId: String, initialTitle: String = "") {
+        val cleanId = docId.trim()
+        if (cleanId.isEmpty()) return
+        val current = _uiState.value.route
+        val backRoute = if (current is AppRoute.DocumentReader) current.returnRoute else current
+        _uiState.update {
+            it.copy(
+                route = AppRoute.DocumentReader(
+                    docId = cleanId,
+                    initialTitle = initialTitle.trim(),
+                    returnRoute = backRoute,
+                ),
+            )
+        }
+    }
+
     fun navigateBack(): Boolean {
         return when (val route = _uiState.value.route) {
+            is AppRoute.DocumentReader -> {
+                val dest = route.returnRoute ?: AppRoute.Main(RootTab.LIBRARY)
+                _uiState.update { it.copy(route = dest) }
+                true
+            }
             is AppRoute.RunWatch -> {
                 if (route.fromChat) {
                     openRoom(route.roomId)
@@ -1615,6 +1650,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun clearPerHostCaches() {
         voiceController.disconnect()
+        docs.clearCaches()
         clearDemoRuntimeCaches()
         localMessages.clear()
         previousWorkStatuses.clear()
