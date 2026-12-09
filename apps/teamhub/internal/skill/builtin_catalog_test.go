@@ -304,11 +304,22 @@ func TestAnnualWeightScaleEnforcesSafetyAndHostInvariants(t *testing.T) {
 		[]byte("Never auto-send emails"),
 		[]byte("Never auto-delete or modify calendar events"),
 		[]byte("Never auto-fetch `List-Unsubscribe` URLs"),
+		[]byte("Direct Room only for unredacted scales"),
 		[]byte("No `var(--app-*)` variables"),
+		[]byte(`\u003c`),
+		[]byte(`\u0027`),
 	} {
 		if !bytes.Contains(skillDoc, required) {
 			t.Fatalf("annual-weight-scale SKILL.md is missing safety rule %q", required)
 		}
+	}
+	if bytes.Contains(skillDoc, []byte(`<\!--`)) {
+		t.Fatal("annual-weight-scale SKILL.md must not instruct invalid RFC 8259 escape <\\!--")
+	}
+
+	scanRules := readBuiltinFile(t, current, "references/connector-scan-rules.md")
+	if bytes.Contains(scanRules, []byte(`<\!--`)) || !bytes.Contains(scanRules, []byte(`\u003c`)) {
+		t.Fatal("annual-weight-scale connector-scan-rules.md must use valid RFC 8259 Unicode escapes")
 	}
 
 	template := readBuiltinFile(t, current, "references/scale-card-template.html")
@@ -321,6 +332,8 @@ func TestAnnualWeightScaleEnforcesSafetyAndHostInvariants(t *testing.T) {
 		[]byte("outerHTML"),
 		[]byte("fetch("),
 		[]byte("<form"),
+		[]byte("createObjectURL"),
+		[]byte("download:"),
 	} {
 		if bytes.Contains(templateWithoutSvgNS, forbidden) {
 			t.Fatalf("annual-weight-scale template must not contain %q", forbidden)
@@ -330,8 +343,16 @@ func TestAnnualWeightScaleEnforcesSafetyAndHostInvariants(t *testing.T) {
 		[]byte("var(--color-background-primary)"),
 		[]byte("var(--color-text-primary)"),
 		[]byte("var(--chat-card-width, 500px)"),
+		[]byte("padding-right: 84px;"),
 		[]byte("prefers-reduced-motion: reduce"),
+		[]byte("@media (pointer: coarse)"),
+		[]byte("touch-action: pan-y;"),
 		[]byte("HEADROOM_FACTOR = 1.15"),
+		[]byte(`data:image/svg+xml;charset=utf-8,`),
+		[]byte(`execCommand("copy")`),
+		[]byte("cloneNode(true)"),
+		[]byte("nextMeeting:"),
+		[]byte("data-focus-key"),
 	} {
 		if !bytes.Contains(template, required) {
 			t.Fatalf("annual-weight-scale template is missing required contract %q", required)

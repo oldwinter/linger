@@ -115,4 +115,4 @@ Before writing the JSON payload into [Scale card template](references/scale-card
 2. Keep item `name` concise (merchant or meeting series title only, `<= 48` characters) with zero exclamation marks and no raw URLs.
 3. Never include `List-Unsubscribe` URLs or raw tracking links anywhere in the JSON payload or chat card.
 4. Sort `spend.items` and `meetings.items` strictly descending by `annualizedValue`.
-5. Escape any `</` sequence as `<\/` and `<!--` as `<\!--` inside the JSON text before placing it into `<script id="scale-data" type="application/json">`.
+5. Serialize with standard `JSON.stringify`, then apply valid RFC 8259 JSON Unicode escapes before placing the JSON into `<script id="scale-data" type="application/json">`: replace `<` with `\u003c`, `>` with `\u003e`, `&` with `\u0026`, and `'` with `\u0027` (never introduce invalid backslash escapes like escaping `!`, which break `JSON.parse`).
