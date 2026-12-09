@@ -84,6 +84,8 @@ import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.core.RoomParticipation
+import dev.oldwinter.lingerx.core.SkillManifestDto
+import dev.oldwinter.lingerx.core.SkillPickerLogic
 import dev.oldwinter.lingerx.core.isComposerSendEnabled
 import dev.oldwinter.lingerx.core.parseJurySlashTopic
 import dev.oldwinter.lingerx.core.runCoreGateway
@@ -91,11 +93,13 @@ import dev.oldwinter.lingerx.ui.components.ComposerUploadChipRow
 import dev.oldwinter.lingerx.ui.components.DecisionCardView
 import dev.oldwinter.lingerx.ui.components.HtmlFragmentPreviewSheet
 import dev.oldwinter.lingerx.ui.components.HtmlPreviewTarget
+import dev.oldwinter.lingerx.ui.components.InlineSkillSuggestionStrip
 import dev.oldwinter.lingerx.ui.components.JuryRunnerSheet
 import dev.oldwinter.lingerx.ui.components.JurySlashQuickBar
 import dev.oldwinter.lingerx.ui.components.MailCanvasReviewSheet
 import dev.oldwinter.lingerx.ui.components.MessageAttachments
 import dev.oldwinter.lingerx.ui.components.MessageDecisionSurfaces
+import dev.oldwinter.lingerx.ui.components.SkillPickerSheet
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
@@ -118,7 +122,6 @@ import java.time.ZoneId
 import kotlin.math.abs
 
 private val DefaultMentionNames = listOf("Scout", "Deal Modeler", "Research Analyst")
-private val QuickSlashSkills = listOf("/summarize", "/review", "/test")
 
 /**
  * Locked Hybrid v2 Room Chat screen (Arm A — pure Desktop Town faithful):
@@ -153,6 +156,9 @@ fun RoomChatScreen(
     onSendMessageWithUploads: ((text: String, uploadIds: List<String>) -> Unit)? = null,
     onSubmitDecision: ((decisionId: String, submission: DecisionSubmission, onDone: (Boolean, String?) -> Unit) -> Unit)? = null,
     nativeCoreActive: Boolean = false,
+    skillManifests: List<SkillManifestDto> = emptyList(),
+    focusMessageId: String? = null,
+    onOpenInspector: () -> Unit = {},
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -168,6 +174,8 @@ fun RoomChatScreen(
     var webEnabled by remember { mutableStateOf(false) }
     var showOptionsSheet by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
+    var showSkillPicker by remember { mutableStateOf(false) }
+    var skillPickerInitialQuery by remember { mutableStateOf("") }
     var showLeaveConfirm by remember { mutableStateOf(false) }
     var actionTargetMessage by remember(detail.roomId) { mutableStateOf<MessageDto?>(null) }
     var forwardTargetMessage by remember(detail.roomId) { mutableStateOf<MessageDto?>(null) }
@@ -205,9 +213,21 @@ fun RoomChatScreen(
     val leftToastFmt = stringResource(R.string.participation_left_toast)
     val rejoinedToastFmt = stringResource(R.string.participation_rejoined_toast)
     val undoLabel = stringResource(R.string.common_undo)
+    val pinNotLoadedToast = stringResource(R.string.room_admin_pins_not_loaded_toast)
+    var consumedFocusId by remember(detail.roomId) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(detail.messages.size) {
-        if (detail.messages.isNotEmpty()) {
+    LaunchedEffect(detail.messages.size, focusMessageId) {
+        val pendingFocus = focusMessageId?.takeIf { it.isNotBlank() && it != consumedFocusId }
+        if (pendingFocus != null) {
+            val targetIdx = detail.messages.indexOfFirst { it.id == pendingFocus }
+            if (targetIdx >= 0) {
+                consumedFocusId = pendingFocus
+                listState.animateScrollToItem(targetIdx)
+            } else if (detail.messages.isNotEmpty()) {
+                consumedFocusId = pendingFocus
+                onShowToast(pinNotLoadedToast, null, null)
+            }
+        } else if (detail.messages.isNotEmpty()) {
             listState.animateScrollToItem(detail.messages.lastIndex)
         }
     }
@@ -326,33 +346,46 @@ fun RoomChatScreen(
                     onBack()
                 },
             )
-            if (room != null) {
-                TownRoomAvatar(
-                    room = room,
-                    actorAvatars = detail.actorAvatars,
-                    size = 30.dp,
-                    cutoutColor = colors.canvasChat,
-                )
-                Spacer(Modifier.width(10.dp))
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (isThreadView && room == null) {
-                        stringResource(R.string.chat_actions_thread_title)
-                    } else {
-                        room?.name ?: detail.roomId
-                    },
-                    style = TownTheme.typography.subScreenTitle,
-                    color = colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = stringResource(R.string.chat_members_count, memberCount),
-                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                    color = colors.inkMuted,
-                    maxLines = 1,
-                )
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = TownTheme.spacing.touchTarget)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(role = Role.Button) {
+                        haptics?.tick()
+                        onOpenInspector()
+                    }
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (room != null) {
+                    TownRoomAvatar(
+                        room = room,
+                        actorAvatars = detail.actorAvatars,
+                        size = 30.dp,
+                        cutoutColor = colors.canvasChat,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isThreadView && room == null) {
+                            stringResource(R.string.chat_actions_thread_title)
+                        } else {
+                            room?.name ?: detail.roomId
+                        },
+                        style = TownTheme.typography.subScreenTitle,
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = stringResource(R.string.chat_members_count, memberCount),
+                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                        color = colors.inkMuted,
+                        maxLines = 1,
+                    )
+                }
             }
             TownCompactIconButton(
                 iconRes = R.drawable.ic_town_waveform,
@@ -564,6 +597,20 @@ fun RoomChatScreen(
                 },
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
             )
+        } else {
+            InlineSkillSuggestionStrip(
+                draft = draft,
+                skills = skillManifests,
+                onSelectSkill = { skill, activeQuery ->
+                    val updated = SkillPickerLogic.insertSkillIntoDraft(draft, skill, activeQuery)
+                    draft = updated
+                    onDraftChange(updated)
+                },
+                onOpenPicker = { query ->
+                    skillPickerInitialQuery = query
+                    showSkillPicker = true
+                },
+            )
         }
 
         // Desktop-minimal floating composer (16dp radius, single animated voice/send circle)
@@ -596,6 +643,10 @@ fun RoomChatScreen(
             room = room,
             actorAvatars = detail.actorAvatars,
             onDismiss = { showOptionsSheet = false },
+            onOpenInspector = {
+                showOptionsSheet = false
+                onOpenInspector()
+            },
             onStartVoice = {
                 showOptionsSheet = false
                 onStartVoice()
@@ -641,9 +692,20 @@ fun RoomChatScreen(
         ComposerAttachSheet(
             room = room,
             actorAvatars = detail.actorAvatars,
+            skillManifests = skillManifests,
             onDismiss = { showAttachSheet = false },
             onInsertMention = { name -> insertDraftToken("@$name") },
-            onInsertSkill = { skill -> insertDraftToken(skill) },
+            onInsertSkill = { skill ->
+                val updated = SkillPickerLogic.insertSkillIntoDraft(draft, skill)
+                draft = updated
+                onDraftChange(updated)
+                showAttachSheet = false
+            },
+            onOpenSkillPicker = {
+                showAttachSheet = false
+                skillPickerInitialQuery = ""
+                showSkillPicker = true
+            },
             onOpenJury = {
                 showAttachSheet = false
                 juryController.open("")
@@ -782,6 +844,21 @@ fun RoomChatScreen(
             onDismiss = { showJurySheet = false },
         )
     }
+
+    if (showSkillPicker) {
+        SkillPickerSheet(
+            skills = skillManifests,
+            initialQuery = skillPickerInitialQuery,
+            onDismiss = { showSkillPicker = false },
+            onSelectSkill = { skill ->
+                val activeQuery = SkillPickerLogic.findActiveSlashQuery(draft)
+                val updated = SkillPickerLogic.insertSkillIntoDraft(draft, skill, activeQuery)
+                draft = updated
+                onDraftChange(updated)
+                showSkillPicker = false
+            },
+        )
+    }
 }
 
 @Composable
@@ -789,6 +866,7 @@ private fun RoomOptionsSheet(
     room: RoomListItemDto?,
     actorAvatars: Map<String, ResolvedAvatarDto>,
     onDismiss: () -> Unit,
+    onOpenInspector: () -> Unit,
     onStartVoice: () -> Unit,
     onTogglePin: () -> Unit,
     onMarkRead: () -> Unit,
@@ -856,6 +934,11 @@ private fun RoomOptionsSheet(
         }
 
         TownSheetActionRow(
+            iconRes = R.drawable.ic_town_info,
+            label = stringResource(R.string.room_admin_inspector_open_action),
+            onClick = onOpenInspector,
+        )
+        TownSheetActionRow(
             iconRes = R.drawable.ic_town_waveform,
             label = stringResource(R.string.chat_options_voice),
             onClick = onStartVoice,
@@ -890,9 +973,11 @@ private fun RoomOptionsSheet(
 private fun ComposerAttachSheet(
     room: RoomListItemDto?,
     actorAvatars: Map<String, ResolvedAvatarDto>,
+    skillManifests: List<SkillManifestDto>,
     onDismiss: () -> Unit,
     onInsertMention: (String) -> Unit,
-    onInsertSkill: (String) -> Unit,
+    onInsertSkill: (SkillManifestDto) -> Unit,
+    onOpenSkillPicker: () -> Unit,
     onOpenJury: () -> Unit,
     onPickPhoto: () -> Unit,
     onPickFile: () -> Unit,
@@ -967,7 +1052,7 @@ private fun ComposerAttachSheet(
 
         Spacer(Modifier.height(10.dp))
 
-        // Quick /Skill row
+        // Quick /Skill row backed by libraryScope.skillManifests
         Text(
             text = stringResource(R.string.chat_attach_skill),
             style = TownTheme.typography.eyebrow,
@@ -990,9 +1075,9 @@ private fun ComposerAttachSheet(
                     onOpenJury()
                 },
             )
-            QuickSlashSkills.forEach { skill ->
+            skillManifests.take(6).forEach { skill ->
                 QuickInsertChip(
-                    label = skill,
+                    label = SkillPickerLogic.formatSkillToken(skill),
                     isCode = true,
                     onClick = {
                         haptics?.tick()
@@ -1001,6 +1086,11 @@ private fun ComposerAttachSheet(
                 )
             }
         }
+        TownSheetActionRow(
+            iconRes = R.drawable.ic_town_sparkles,
+            label = stringResource(R.string.room_admin_skill_picker_browse, skillManifests.size),
+            onClick = onOpenSkillPicker,
+        )
 
         TownHairline(
             color = colors.dividerInset,

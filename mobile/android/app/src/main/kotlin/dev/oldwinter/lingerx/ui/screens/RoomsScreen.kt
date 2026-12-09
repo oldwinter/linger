@@ -38,6 +38,7 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -68,8 +69,13 @@ import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.PendingDecisionDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
+import dev.oldwinter.lingerx.core.RoomAdminController
+import dev.oldwinter.lingerx.core.RoomCustomSectionDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
+import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RoomParticipation
+import dev.oldwinter.lingerx.core.RoomSectionKind
+import dev.oldwinter.lingerx.core.RoomSectionUi
 import dev.oldwinter.lingerx.core.RoomsScopeDto
 import dev.oldwinter.lingerx.ui.components.AvatarPresence
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
@@ -93,6 +99,7 @@ private enum class RoomsFilter(@param:StringRes val labelRes: Int) {
     WORKING(R.string.rooms_filter_working),
     DIRECT(R.string.rooms_filter_direct),
     GROUPS(R.string.rooms_filter_groups),
+    ARCHIVED(R.string.room_admin_filter_archived),
 }
 
 /**
@@ -124,6 +131,8 @@ fun RoomsScreen(
     onOpenHostConnect: () -> Unit,
     onShowToast: (message: String, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
     modifier: Modifier = Modifier,
+    currentActorId: String? = null,
+    roomAdmin: RoomAdminController? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -132,34 +141,89 @@ fun RoomsScreen(
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var showCreateSheet by remember { mutableStateOf(false) }
-    var actionsTarget by remember { mutableStateOf<RoomListItemDto?>(null) }
+    var actionsTarget by remember { mutableStateOf<Pair<RoomListItemDto, RoomSectionUi?>?>(null) }
     var leaveTarget by remember { mutableStateOf<RoomListItemDto?>(null) }
+    var showOrganizeSheet by remember { mutableStateOf(false) }
+    var moveSectionTarget by remember { mutableStateOf<RoomListItemDto?>(null) }
+    var sectionActionsTarget by remember { mutableStateOf<RoomCustomSectionDto?>(null) }
+    var deleteSectionTarget by remember { mutableStateOf<RoomCustomSectionDto?>(null) }
+    var sectionEditorState by remember { mutableStateOf<Triple<Boolean, String, String>?>(null) } // (isRename, sectionIdOrInitialRoomId, initialName)
+    var archivedExpanded by remember { mutableStateOf(false) }
 
     val pendingRoomIds = remember(scope.pendingDecisions) {
         scope.pendingDecisions.map { it.roomId }.toSet()
     }
-    val unreadCount = remember(scope.rooms) { scope.rooms.count { it.unreadMessageCount > 0L } }
+    val (activeRooms, allArchivedRooms) = remember(scope.rooms) {
+        RoomOrganizationEngine.partitionArchivedRooms(scope.rooms)
+    }
+    val unreadCount = remember(activeRooms) { activeRooms.count { it.unreadMessageCount > 0L } }
 
-    // Preserve server/recency order within pinned & unpinned; never reorder on read/unread toggle.
-    val visibleRooms = remember(scope.rooms, scope.workingRoomIds, pendingRoomIds, filter, searchQuery) {
-        val q = searchQuery.trim().lowercase()
-        scope.rooms
-            .filter { rm ->
-                when (filter) {
-                    RoomsFilter.ALL -> true
-                    RoomsFilter.UNREAD -> rm.unreadMessageCount > 0L
-                    RoomsFilter.WORKING -> scope.workingRoomIds[rm.id] == true || pendingRoomIds.contains(rm.id)
-                    RoomsFilter.DIRECT -> rm.isDirect
-                    RoomsFilter.GROUPS -> rm.isGroup
+    if (filter == RoomsFilter.ARCHIVED && allArchivedRooms.isEmpty()) {
+        filter = RoomsFilter.ALL
+    }
+
+    val filteredActiveRooms = remember(activeRooms, scope.workingRoomIds, scope.runningTasksByRoom, pendingRoomIds, filter, searchQuery) {
+        if (filter == RoomsFilter.ARCHIVED) {
+            emptyList()
+        } else {
+            val q = searchQuery.trim().lowercase()
+            activeRooms
+                .filter { rm ->
+                    when (filter) {
+                        RoomsFilter.ALL -> true
+                        RoomsFilter.UNREAD -> rm.unreadMessageCount > 0L
+                        RoomsFilter.WORKING -> scope.workingRoomIds[rm.id] == true ||
+                            scope.runningTasksByRoom[rm.id].orEmpty().isNotEmpty() ||
+                            pendingRoomIds.contains(rm.id)
+                        RoomsFilter.DIRECT -> rm.isDirect
+                        RoomsFilter.GROUPS -> rm.isGroup
+                        RoomsFilter.ARCHIVED -> false
+                    }
                 }
-            }
-            .filter { rm ->
-                q.isEmpty() ||
-                    rm.name.lowercase().contains(q) ||
+                .filter { rm ->
+                    q.isEmpty() ||
+                        rm.name.lowercase().contains(q) ||
+                        (rm.description?.lowercase()?.contains(q) == true) ||
+                        (rm.latestMessage?.rawMessage?.lowercase()?.contains(q) == true)
+                }
+        }
+    }
+
+    val visibleSections = remember(
+        filteredActiveRooms,
+        scope.organization,
+        scope.workingRoomIds,
+        scope.runningTasksByRoom,
+        pendingRoomIds,
+        filter,
+        searchQuery,
+    ) {
+        RoomOrganizationEngine.buildRoomSections(
+            rooms = filteredActiveRooms,
+            organization = scope.organization,
+            workingRoomIds = scope.workingRoomIds,
+            runningTasksByRoom = scope.runningTasksByRoom,
+            pendingRoomIds = pendingRoomIds,
+            isFiltered = filter != RoomsFilter.ALL || searchQuery.isNotBlank(),
+            filterRunningOnly = filter == RoomsFilter.WORKING,
+        )
+    }
+    val visibleUnpinnedIds = remember(visibleSections) {
+        RoomOrganizationEngine.visibleUnpinnedRoomIds(visibleSections)
+    }
+    val visibleArchivedRooms = remember(allArchivedRooms, filter, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        when {
+            q.isNotEmpty() -> allArchivedRooms.filter { rm ->
+                rm.name.lowercase().contains(q) ||
+                    (rm.description?.lowercase()?.contains(q) == true) ||
                     (rm.latestMessage?.rawMessage?.lowercase()?.contains(q) == true)
             }
-            .sortedWith(compareByDescending<RoomListItemDto> { it.isPinned })
+            filter == RoomsFilter.ALL || filter == RoomsFilter.ARCHIVED -> allArchivedRooms
+            else -> emptyList()
+        }
     }
+    val totalVisibleActive = remember(visibleSections) { visibleSections.sumOf { it.rooms.size } }
 
     val topPending = scope.pendingDecisions.firstOrNull()
     val hostChipLabel = if (isDemo) {
@@ -211,13 +275,19 @@ fun RoomsScreen(
         }
     }
 
-    val filterTabs = RoomsFilter.entries.map { tab ->
-        TownTabItem(
-            key = tab.name,
-            label = stringResource(tab.labelRes),
-            count = if (tab == RoomsFilter.UNREAD && unreadCount > 0) unreadCount else null,
-        )
-    }
+    val filterTabs = RoomsFilter.entries
+        .filter { it != RoomsFilter.ARCHIVED || allArchivedRooms.isNotEmpty() }
+        .map { tab ->
+            TownTabItem(
+                key = tab.name,
+                label = stringResource(tab.labelRes),
+                count = when (tab) {
+                    RoomsFilter.UNREAD -> unreadCount.takeIf { it > 0 }
+                    RoomsFilter.ARCHIVED -> allArchivedRooms.size.takeIf { it > 0 }
+                    else -> null
+                },
+            )
+        }
 
     val pullRefreshState = rememberPullToRefreshState()
 
@@ -308,6 +378,15 @@ fun RoomsScreen(
                         }
                     },
                 )
+                if (roomAdmin != null) {
+                    OrganizeTriggerIconButton(
+                        sortMode = scope.organization.sortMode,
+                        onClick = {
+                            haptics?.tick()
+                            showOrganizeSheet = true
+                        },
+                    )
+                }
                 TownCompactIconButton(
                     iconRes = R.drawable.ic_town_compose,
                     contentDescription = stringResource(R.string.rooms_compose_a11y),
@@ -463,6 +542,13 @@ fun RoomsScreen(
                 TownHairline(color = colors.dividerInset)
             }
 
+            if (roomAdmin != null && filter != RoomsFilter.ARCHIVED) {
+                ActiveSortModeStrip(
+                    sortMode = scope.organization.sortMode,
+                    onReset = { roomAdmin.setSortMode(dev.oldwinter.lingerx.core.RoomSortMode.DEFAULT, emptyList()) },
+                )
+            }
+
             PullToRefreshBox(
                 isRefreshing = isRefreshing,
                 onRefresh = onRefresh,
@@ -484,7 +570,8 @@ fun RoomsScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = if (topPending != null) 74.dp else 16.dp),
                 ) {
-                    if (visibleRooms.isEmpty()) {
+                    val isEmpty = totalVisibleActive == 0 && visibleSections.isEmpty() && visibleArchivedRooms.isEmpty()
+                    if (isEmpty) {
                         item(key = "rooms_empty_state") {
                             Box(
                                 modifier = Modifier
@@ -524,37 +611,110 @@ fun RoomsScreen(
                             }
                         }
                     } else {
-                        itemsIndexed(
-                            items = visibleRooms,
-                            key = { _, item -> item.id },
-                        ) { index, room ->
-                            val isWorking = scope.workingRoomIds[room.id] == true
-                            val hasPending = pendingRoomIds.contains(room.id)
-                            val presence = when {
-                                hasPending -> AvatarPresence.WARNING
-                                isWorking -> AvatarPresence.WORKING
-                                else -> AvatarPresence.NONE
+                        if (filter != RoomsFilter.ARCHIVED) {
+                            visibleSections.forEach { section ->
+                                if (section.showHeader) {
+                                    item(key = "sec_hdr_${section.id}") {
+                                        val customObj = if (section.kind == RoomSectionKind.CUSTOM && roomAdmin != null) {
+                                            scope.organization.customSections.firstOrNull { it.id == section.customSectionId }
+                                        } else {
+                                            null
+                                        }
+                                        RoomSectionHeaderRow(
+                                            section = section,
+                                            onToggleCollapse = {
+                                                roomAdmin?.toggleSectionCollapse(section.id)
+                                            },
+                                            onOpenCustomActions = customObj?.let { sec ->
+                                                { sectionActionsTarget = sec }
+                                            },
+                                        )
+                                    }
+                                }
+                                if (!section.collapsed) {
+                                    if (section.rooms.isEmpty()) {
+                                        item(key = "sec_empty_${section.id}") {
+                                            CustomSectionEmptyHintRow()
+                                        }
+                                    } else {
+                                        itemsIndexed(
+                                            items = section.rooms,
+                                            key = { _, item -> "${section.id}:${item.id}" },
+                                        ) { index, room ->
+                                            val isWorking = scope.workingRoomIds[room.id] == true ||
+                                                scope.runningTasksByRoom[room.id].orEmpty().isNotEmpty()
+                                            val hasPending = pendingRoomIds.contains(room.id)
+                                            val presence = when {
+                                                hasPending -> AvatarPresence.WARNING
+                                                isWorking -> AvatarPresence.WORKING
+                                                else -> AvatarPresence.NONE
+                                            }
+
+                                            Column(modifier = Modifier.animateItem()) {
+                                                SwipeableRoomRow(
+                                                    room = room,
+                                                    actorAvatars = scope.actorAvatars,
+                                                    presence = presence,
+                                                    isWorking = isWorking,
+                                                    justNowLabel = justNowLabel,
+                                                    onClick = { onOpenRoom(room.id) },
+                                                    onLongClick = { latestRoom ->
+                                                        haptics?.confirm()
+                                                        actionsTarget = latestRoom to section
+                                                    },
+                                                    onTogglePin = { latestRoom -> togglePinWithToast(latestRoom) },
+                                                    onToggleUnread = { latestRoom -> toggleUnreadWithToast(latestRoom) },
+                                                    onParticipation = { latestRoom -> requestParticipationChange(latestRoom) },
+                                                )
+
+                                                if (index < section.rooms.lastIndex) {
+                                                    TownHairline(startInset = TownTheme.spacing.roomDividerInset)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
+                        }
 
-                            Column(modifier = Modifier.animateItem()) {
-                                SwipeableRoomRow(
-                                    room = room,
-                                    actorAvatars = scope.actorAvatars,
-                                    presence = presence,
-                                    isWorking = isWorking,
-                                    justNowLabel = justNowLabel,
-                                    onClick = { onOpenRoom(room.id) },
-                                    onLongClick = { latestRoom ->
-                                        haptics?.confirm()
-                                        actionsTarget = latestRoom
-                                    },
-                                    onTogglePin = { latestRoom -> togglePinWithToast(latestRoom) },
-                                    onToggleUnread = { latestRoom -> toggleUnreadWithToast(latestRoom) },
-                                    onParticipation = { latestRoom -> requestParticipationChange(latestRoom) },
-                                )
-
-                                if (index < visibleRooms.lastIndex) {
-                                    TownHairline(startInset = TownTheme.spacing.roomDividerInset)
+                        if (visibleArchivedRooms.isNotEmpty()) {
+                            val showArchivedExpanded = filter == RoomsFilter.ARCHIVED ||
+                                searchQuery.isNotBlank() ||
+                                archivedExpanded
+                            if (filter != RoomsFilter.ARCHIVED) {
+                                item(key = "sec_archived_hdr") {
+                                    ArchivedRoomsHeaderRow(
+                                        count = visibleArchivedRooms.size,
+                                        expanded = showArchivedExpanded,
+                                        onToggle = { archivedExpanded = !archivedExpanded },
+                                    )
+                                }
+                            }
+                            if (showArchivedExpanded) {
+                                itemsIndexed(
+                                    items = visibleArchivedRooms,
+                                    key = { _, item -> "archived:${item.id}" },
+                                ) { index, room ->
+                                    val canRestore = roomAdmin != null &&
+                                        RoomOrganizationEngine.canManageRoomArchive(currentActorId, isDemo, room)
+                                    Column(modifier = Modifier.animateItem()) {
+                                        ArchivedRoomRow(
+                                            room = room,
+                                            actorAvatars = scope.actorAvatars,
+                                            canRestore = canRestore,
+                                            onClick = { onOpenRoom(room.id) },
+                                            onLongClick = {
+                                                haptics?.confirm()
+                                                actionsTarget = room to null
+                                            },
+                                            onRestore = {
+                                                roomAdmin?.setRoomArchive(room.id, room.name, archived = false)
+                                            },
+                                        )
+                                        if (index < visibleArchivedRooms.lastIndex) {
+                                            TownHairline(startInset = TownTheme.spacing.roomDividerInset)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -590,9 +750,16 @@ fun RoomsScreen(
         )
     }
 
-    actionsTarget?.let { target ->
+    actionsTarget?.let { (target, section) ->
         // Act on the freshest copy so the sheet reflects SSE updates while open.
         val latest = scope.rooms.firstOrNull { it.id == target.id } ?: target
+        val currentSecId = RoomOrganizationEngine.findRoomCustomSectionId(scope.organization, latest.id)
+        val (canMoveUp, canMoveDown) = if (roomAdmin != null && !latest.isArchived) {
+            RoomOrganizationEngine.canMoveRoomInSection(latest.id, section, scope.organization.sortMode)
+        } else {
+            false to false
+        }
+        val canArchive = RoomOrganizationEngine.canManageRoomArchive(currentActorId, isDemo, latest)
         RoomRowActionsSheet(
             room = latest,
             onDismiss = { actionsTarget = null },
@@ -608,7 +775,156 @@ fun RoomsScreen(
                 actionsTarget = null
                 requestParticipationChange(latest)
             },
+            onMoveUp = if (canMoveUp && section != null && roomAdmin != null) {
+                {
+                    actionsTarget = null
+                    roomAdmin.moveRoomInSection(latest.id, section, visibleUnpinnedIds, "up")
+                }
+            } else {
+                null
+            },
+            onMoveDown = if (canMoveDown && section != null && roomAdmin != null) {
+                {
+                    actionsTarget = null
+                    roomAdmin.moveRoomInSection(latest.id, section, visibleUnpinnedIds, "down")
+                }
+            } else {
+                null
+            },
+            onMoveToSection = if (roomAdmin != null && !latest.isArchived) {
+                {
+                    actionsTarget = null
+                    moveSectionTarget = latest
+                }
+            } else {
+                null
+            },
+            onRemoveFromSection = if (roomAdmin != null && !currentSecId.isNullOrBlank()) {
+                {
+                    actionsTarget = null
+                    roomAdmin.assignRoomToSection(latest.id, "", null)
+                }
+            } else {
+                null
+            },
+            onToggleArchive = if (canArchive && roomAdmin != null) {
+                {
+                    actionsTarget = null
+                    roomAdmin.setRoomArchive(latest.id, latest.name, archived = !latest.isArchived)
+                }
+            } else {
+                null
+            },
         )
+    }
+
+    if (roomAdmin != null) {
+        val organizeUi by roomAdmin.organize.collectAsState()
+
+        if (showOrganizeSheet) {
+            RoomOrganizeSheet(
+                organization = scope.organization,
+                onDismiss = { showOrganizeSheet = false },
+                onSelectSortMode = { mode ->
+                    roomAdmin.setSortMode(mode, visibleUnpinnedIds)
+                },
+                onCreateSection = {
+                    showOrganizeSheet = false
+                    roomAdmin.clearEditorError()
+                    sectionEditorState = Triple(false, "", "")
+                },
+                onRenameSection = { sec ->
+                    showOrganizeSheet = false
+                    roomAdmin.clearEditorError()
+                    sectionEditorState = Triple(true, sec.id, sec.name)
+                },
+                onDeleteSection = { sec ->
+                    showOrganizeSheet = false
+                    deleteSectionTarget = sec
+                },
+                onMoveSection = { secId, dir ->
+                    roomAdmin.moveCustomSection(secId, dir)
+                },
+            )
+        }
+
+        moveSectionTarget?.let { target ->
+            val currentSecId = RoomOrganizationEngine.findRoomCustomSectionId(scope.organization, target.id)
+            MoveRoomToSectionSheet(
+                room = target,
+                organization = scope.organization,
+                currentSectionId = currentSecId,
+                onDismiss = { moveSectionTarget = null },
+                onSelectSection = { secId, secName ->
+                    moveSectionTarget = null
+                    roomAdmin.assignRoomToSection(target.id, secId, secName)
+                },
+                onCreateSectionForRoom = {
+                    moveSectionTarget = null
+                    roomAdmin.clearEditorError()
+                    sectionEditorState = Triple(false, target.id, "")
+                },
+            )
+        }
+
+        sectionActionsTarget?.let { sec ->
+            val sections = scope.organization.customSections
+            val idx = sections.indexOfFirst { it.id == sec.id }
+            CustomSectionActionsSheet(
+                section = sec,
+                canMoveUp = idx > 0,
+                canMoveDown = idx in 0 until sections.lastIndex,
+                onDismiss = { sectionActionsTarget = null },
+                onRename = {
+                    sectionActionsTarget = null
+                    roomAdmin.clearEditorError()
+                    sectionEditorState = Triple(true, sec.id, sec.name)
+                },
+                onMoveUp = {
+                    sectionActionsTarget = null
+                    roomAdmin.moveCustomSection(sec.id, "up")
+                },
+                onMoveDown = {
+                    sectionActionsTarget = null
+                    roomAdmin.moveCustomSection(sec.id, "down")
+                },
+                onDelete = {
+                    sectionActionsTarget = null
+                    deleteSectionTarget = sec
+                },
+            )
+        }
+
+        sectionEditorState?.let { (isRename, targetId, initialName) ->
+            SectionNameEditorSheet(
+                isRename = isRename,
+                initialName = initialName,
+                organizeUi = organizeUi,
+                onDismiss = {
+                    roomAdmin.clearEditorError()
+                    sectionEditorState = null
+                },
+                onClearError = { roomAdmin.clearEditorError() },
+                onConfirm = { rawName ->
+                    if (isRename) {
+                        roomAdmin.renameSection(targetId, rawName) { sectionEditorState = null }
+                    } else {
+                        roomAdmin.createSection(rawName, initialRoomId = targetId) { sectionEditorState = null }
+                    }
+                },
+            )
+        }
+
+        deleteSectionTarget?.let { sec ->
+            DeleteSectionConfirmSheet(
+                section = sec,
+                onDismiss = { deleteSectionTarget = null },
+                onConfirm = {
+                    deleteSectionTarget = null
+                    roomAdmin.deleteSection(sec.id, sec.name)
+                },
+            )
+        }
     }
 
     leaveTarget?.let { target ->
