@@ -155,7 +155,7 @@ function DirectRoomWorkItemDrawerBridge({
 
   const drawer = (
     <div
-      className="fixed inset-0 z-40 flex justify-end"
+      className="work-item-inspector-backdrop fixed inset-0 z-40 flex justify-end"
       data-testid="direct-room-work-item-drawer-overlay"
     >
       <button
@@ -166,7 +166,7 @@ function DirectRoomWorkItemDrawerBridge({
         tabIndex={-1}
         type="button"
       />
-      <div className="relative z-10 flex h-full w-full max-w-[400px] shadow-xl">
+      <div className="work-item-inspector-panel relative z-10 flex h-full w-full max-w-[400px] shadow-2xl">
         <Suspense fallback={null}>
           <WorkItemDetailDrawer
             currentActorId={currentActorId}

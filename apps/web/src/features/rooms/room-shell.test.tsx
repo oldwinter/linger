@@ -223,19 +223,17 @@ describe("Room shell Account menu", () => {
         screen.queryByRole("dialog", { name: "Search" }),
       ).not.toBeInTheDocument(),
     );
-    const primaryNavigation = await screen.findByRole(
-      "navigation",
-      { name: "Primary navigation" },
+    const topBarSearch = await screen.findByTestId(
+      "topbar-search-button",
+      undefined,
       { timeout: 10_000 },
     );
-    fireEvent.click(
-      within(primaryNavigation).getByRole("button", { name: "Search" }),
-    );
+    fireEvent.click(topBarSearch);
     expect(await screen.findByRole("dialog", { name: "Search" })).toBeVisible();
     expect(screen.getByText("Shell content")).toBeVisible();
   });
 
-  it("opens global search from the persistent primary rail button on non-Room routes", async () => {
+  it("opens global search from the persistent top-bar button on non-Room routes", async () => {
     await renderAccountShell({ initialEntry: "/t/tenant-northstar/apps" });
     await act(async () => {
       await import("@/features/search/global-search-dialog");
