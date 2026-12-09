@@ -145,7 +145,7 @@ export function WikiEvolutionTimeline({
       size="xl"
       title={t(m.evolutionTimelineTitle)}
     >
-      <div className="flex max-h-[70vh] min-h-[20rem] flex-col gap-4 overflow-hidden">
+      <div className="flex max-h-[70vh] min-h-[20rem] flex-col gap-4 overflow-hidden px-5 pt-1 pb-2">
         {versionsQuery.isPending ? (
           <div className="flex flex-1 items-center justify-center gap-2 py-12 text-sm text-app-muted">
             <Spinner size={16} />

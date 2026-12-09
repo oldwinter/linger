@@ -23,7 +23,7 @@ export function AnotherMeArrivedBanner({
   return (
     <aside
       aria-label={t(m.anotherMeArrived)}
-      className="fixed right-6 bottom-6 z-20 flex w-[min(20rem,calc(100vw-2rem))] items-start gap-3 rounded-2xl border border-border bg-card p-3 shadow-lg max-md:top-4 max-md:right-4 max-md:bottom-auto"
+      className="fixed right-6 bottom-6 z-20 flex w-[min(20rem,calc(100vw-2rem))] items-start gap-3 rounded-2xl border border-border bg-card p-3.5 shadow-lg max-md:top-4 max-md:right-4 max-md:bottom-auto"
     >
       <ActorAvatar
         actorId={arrival.actorId}

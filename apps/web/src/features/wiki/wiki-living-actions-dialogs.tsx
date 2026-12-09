@@ -248,7 +248,7 @@ export function WikiAskDialog({
       title={t(m.askDialogTitle)}
     >
       <form
-        className="flex flex-col gap-3"
+        className="flex flex-col gap-3 px-5 pt-1 pb-2"
         id="wiki-ask-form"
         onSubmit={handleSubmit}
       >
@@ -464,7 +464,7 @@ export function WikiDispatchDialog({
       title={t(m.dispatchDialogTitle)}
     >
       <form
-        className="flex flex-col gap-3"
+        className="flex flex-col gap-3 px-5 pt-1 pb-2"
         id="wiki-dispatch-form"
         onSubmit={handleSubmit}
       >

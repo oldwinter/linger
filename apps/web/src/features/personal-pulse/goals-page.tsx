@@ -1124,7 +1124,7 @@ function CreateGoalModal({
       title={t(m.goalModalTitle)}
     >
       <form
-        className="flex flex-col gap-4"
+        className="flex flex-col gap-4 px-5 pt-1 pb-2"
         id="create-goal-form"
         onSubmit={(event) => void handleFormSubmit(event)}
       >
