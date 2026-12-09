@@ -74,6 +74,16 @@ const fixture = async (
       state: () => unknown;
       update: (patch: unknown) => unknown;
     };
+    aboutHost?: {
+      userDataDir: string;
+      logsDir: string;
+      updatesDir: string;
+      localHomeDir?: () => string | undefined;
+      isPackaged?: boolean;
+      revealPath?: (targetPath: string) => Promise<void>;
+      openExternal?: (url: string) => Promise<void>;
+      restartApp?: () => Promise<void>;
+    };
   } = {},
 ) => {
   const permissionCalls: string[] = [];
@@ -295,6 +305,7 @@ const fixture = async (
         artifactFolders,
         piPrewarmer,
         ...(options.changelog ? { changelog: options.changelog } : {}),
+        ...(options.aboutHost ? { aboutHost: options.aboutHost } : {}),
       }),
     ],
     { serverUrl: SERVER, ...options.config },
@@ -1928,5 +1939,117 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
     } finally {
       await host.stop("quit");
     }
+  });
+
+  it("exposes About info, persists update preferences, and gates reveal/open/restart IPC", async () => {
+    const revealPath = vi.fn(async () => undefined);
+    const openExternal = vi.fn(async () => undefined);
+    const restartApp = vi.fn(async () => undefined);
+    const f = await fixture(
+      { ownsWindow: async () => true },
+      {
+        shellVersion: "0.3.12",
+        config: {
+          computerId: "comp_123",
+          installId: "inst_456",
+          updateChannel: "stable",
+        },
+        aboutHost: {
+          userDataDir: "/tmp/linger-user-data",
+          logsDir: "/tmp/linger-user-data/logs",
+          updatesDir: "/tmp/linger-user-data/updates",
+          localHomeDir: () => "/tmp/linger-home",
+          isPackaged: true,
+          revealPath,
+          openExternal,
+          restartApp,
+        },
+      },
+    );
+
+    const initial = await f.invoke(IPC.aboutInfo);
+    expect(initial).toMatchObject({
+      shellVersion: "0.3.12",
+      appVersion: "0.3.12",
+      channel: "stable",
+      autoCheckUpdates: true,
+      updateCheckIntervalMinutes: 60,
+      autoDownloadUpdates: true,
+      autoInstallUpdatesWhenIdle: true,
+      serverMode: "local",
+      computerId: "comp_123",
+      installId: "inst_456",
+      canRestartApp: true,
+      paths: {
+        userData: "/tmp/linger-user-data",
+        configFile: "/tmp/linger-user-data/config.json",
+        logsDir: "/tmp/linger-user-data/logs",
+        updatesDir: "/tmp/linger-user-data/updates",
+        localHome: "/tmp/linger-home",
+      },
+    });
+
+    const updated = await f.invoke(IPC.updateSetPreferences, SERVER, {
+      channel: "daily",
+      autoCheckUpdates: false,
+      updateCheckIntervalMinutes: 360,
+      autoDownloadUpdates: false,
+      autoInstallUpdatesWhenIdle: false,
+      updateMirrorUrl: "https://mirror.example.com",
+    });
+    expect(updated).toMatchObject({
+      channel: "daily",
+      autoCheckUpdates: false,
+      updateCheckIntervalMinutes: 360,
+      autoDownloadUpdates: false,
+      autoInstallUpdatesWhenIdle: false,
+      updateMirrorUrl: "https://mirror.example.com",
+    });
+
+    // Rejects non-HTTPS mirrors and loopback mirrors.
+    await expect(
+      f.invoke(IPC.updateSetPreferences, SERVER, {
+        updateMirrorUrl: "http://mirror.example.com",
+      }),
+    ).rejects.toThrow();
+    await expect(
+      f.invoke(IPC.updateSetPreferences, SERVER, {
+        updateMirrorUrl: "https://127.0.0.1",
+      }),
+    ).rejects.toThrow();
+
+    // Clears mirror cleanly with null.
+    const cleared = await f.invoke(IPC.updateSetPreferences, SERVER, {
+      updateMirrorUrl: null,
+    });
+    expect(cleared).not.toHaveProperty("updateMirrorUrl");
+
+    // Path reveal and external link opening only accept fixed allowlisted enums.
+    await f.invoke(IPC.aboutRevealPath, SERVER, "logs");
+    expect(revealPath).toHaveBeenCalledWith("/tmp/linger-user-data/logs");
+    await expect(
+      f.invoke(IPC.aboutRevealPath, SERVER, "/etc/passwd"),
+    ).rejects.toThrow();
+
+    await f.invoke(IPC.aboutOpenExternal, SERVER, "issues");
+    expect(openExternal).toHaveBeenCalledWith(
+      "https://github.com/oldwinter/linger/issues",
+    );
+    await expect(
+      f.invoke(IPC.aboutOpenExternal, SERVER, "https://evil.example.com"),
+    ).rejects.toThrow();
+
+    await f.invoke(IPC.aboutRestartApp, SERVER);
+    expect(restartApp).toHaveBeenCalledOnce();
+
+    // Cross-origin calls are rejected.
+    expect(() => f.invoke(IPC.aboutInfo, "https://evil.example.com")).toThrow(
+      "Not allowed",
+    );
+    expect(() =>
+      f.invoke(IPC.aboutRestartApp, "https://evil.example.com"),
+    ).toThrow("Not allowed");
+
+    await f.host.stop("quit");
   });
 });

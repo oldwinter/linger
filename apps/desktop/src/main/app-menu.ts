@@ -32,6 +32,7 @@ import type { UpdaterModule } from "./updater.js";
 import type { WindowManagerModule } from "./window-manager.js";
 
 export interface AppMenuActions {
+  readonly openAbout?: () => void;
   readonly openSettings?: () => void;
   readonly openActionCenter?: () => void;
   readonly showMainWindow?: () => void;
@@ -191,7 +192,12 @@ export function buildMacAppMenuTemplate({
     {
       label: appName,
       submenu: [
-        { role: "about", label: t(am.about) },
+        actions.openAbout
+          ? {
+              label: t(am.about),
+              click: () => actions.openAbout?.(),
+            }
+          : { role: "about", label: t(am.about) },
         { type: "separator" },
         {
           label: t(am.settings),
@@ -419,6 +425,10 @@ export class AppMenuModule implements Module {
     }
   }
 
+  #openAbout(): void {
+    this.#navigate("/settings/about");
+  }
+
   #openSettings(): void {
     this.#navigate("/settings");
   }
@@ -456,6 +466,7 @@ export class AppMenuModule implements Module {
           : null
         : DEFAULT_QUICK_NOTE_ACCELERATOR,
       actions: {
+        openAbout: () => this.#openAbout(),
         openSettings: () => this.#openSettings(),
         openActionCenter: () => this.#openActionCenter(),
         showMainWindow: () => this.#showMainWindow(),

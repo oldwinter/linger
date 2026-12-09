@@ -6,6 +6,7 @@ import {
   ArrowRight01Icon,
   EyeIcon,
   Idea01Icon,
+  InformationCircleIcon,
   Key01Icon,
   KeyboardIcon,
   LaptopIcon,
@@ -257,6 +258,14 @@ export function SettingsLayout() {
               />
             </div>
           ) : null}
+
+          <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-auto md:ml-0 md:flex md:flex-col md:items-stretch md:gap-0.5 md:border-t md:border-l-0 md:pt-2.5 md:pl-0">
+            <SettingsLink
+              icon={<Icon icon={InformationCircleIcon} size={14} />}
+              label={t(settingsMessages.about)}
+              to="about"
+            />
+          </div>
         </nav>
       </aside>
       <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">

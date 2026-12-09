@@ -429,6 +429,12 @@ describe("Room shell Account menu", () => {
           "/t/tenant-northstar/settings/general",
         ),
       );
+      act(() => navListener?.("/settings/about"));
+      await waitFor(() =>
+        expect(router.state.location.pathname).toBe(
+          "/t/tenant-northstar/settings/about",
+        ),
+      );
     } finally {
       delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     }

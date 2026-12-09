@@ -57,10 +57,99 @@ export interface DesktopChangelogFeed {
   readonly releases: readonly DesktopChangelogEntry[];
 }
 
+export type DesktopReleaseChannel = "stable" | "daily" | "latest";
+export type DesktopUpdateCheckIntervalMinutes = 60 | 360 | 720 | 1440;
+export type DesktopAboutPathTarget =
+  | "config"
+  | "logs"
+  | "localHome"
+  | "updates";
+export type DesktopAboutLinkTarget = "repo" | "releases" | "issues";
+
+export interface DesktopUpdateDiagnosticsSnapshot {
+  readonly lastCheckedAt?: string;
+  readonly lastSucceededAt?: string;
+  readonly lastChannel?: DesktopReleaseChannel;
+  readonly lastManifestUrl?: string;
+  readonly consecutiveFailures: number;
+  readonly suppressedFailures: number;
+  readonly escalated: boolean;
+  readonly lastError?: string;
+  readonly lastErrorCategory?: string;
+  readonly lastErrorHost?: string;
+  readonly lastHttpStatus?: number;
+  readonly lastUpdateInstall?: {
+    readonly version: string;
+    readonly installedAt: string;
+    readonly forced?: boolean;
+    readonly recoveredAt?: string;
+  };
+}
+
+export interface DesktopAboutInfo {
+  readonly shellVersion: string;
+  readonly appVersion: string;
+  readonly electronVersion: string;
+  readonly nodeVersion: string;
+  readonly chromeVersion: string;
+  readonly platform: "darwin" | "win32" | "linux";
+  readonly arch: string;
+  readonly osRelease: string;
+  readonly isPackaged: boolean;
+  readonly channel: DesktopReleaseChannel;
+  readonly autoCheckUpdates: boolean;
+  readonly updateCheckIntervalMinutes: DesktopUpdateCheckIntervalMinutes;
+  readonly autoDownloadUpdates: boolean;
+  readonly autoInstallUpdatesWhenIdle: boolean;
+  readonly updateFeedUrl: string;
+  readonly defaultUpdateFeedUrl: string;
+  readonly customUpdateFeedUrl?: string;
+  readonly updateFeedFromEnv: boolean;
+  readonly updateMirrorUrl?: string;
+  readonly serverUrl?: string;
+  readonly serverMode: "local" | "remote";
+  readonly computerId?: string;
+  readonly installId?: string;
+  readonly daemonRuntime: string;
+  readonly daemonBridge: string;
+  readonly activeOperations: number;
+  readonly paths: {
+    readonly userData: string;
+    readonly configFile: string;
+    readonly logsDir: string;
+    readonly updatesDir: string;
+    readonly localHome?: string;
+  };
+  readonly updateDiagnostics: DesktopUpdateDiagnosticsSnapshot;
+  readonly rollbackNotice?: {
+    readonly fromVersion: string;
+    readonly toVersion: string;
+    readonly reason: string;
+  };
+  readonly canRestartApp: boolean;
+}
+
+export interface DesktopUpdatePreferencesPatch {
+  readonly channel?: DesktopReleaseChannel;
+  readonly autoCheckUpdates?: boolean;
+  readonly updateCheckIntervalMinutes?: DesktopUpdateCheckIntervalMinutes;
+  readonly autoDownloadUpdates?: boolean;
+  readonly autoInstallUpdatesWhenIdle?: boolean;
+  readonly updateFeedUrl?: string | null;
+  readonly updateMirrorUrl?: string | null;
+}
+
+export interface DesktopAboutApi {
+  getInfo(): Promise<DesktopAboutInfo>;
+  revealPath(target: DesktopAboutPathTarget): Promise<void>;
+  openExternal(target: DesktopAboutLinkTarget): Promise<void>;
+  restartApp(): Promise<void>;
+}
+
 export interface DesktopVersionInfo {
   readonly shellVersion?: string;
   readonly appVersion?: string;
-  readonly channel?: "stable" | "beta" | "canary";
+  readonly channel?: "stable" | "daily" | "latest" | "beta" | "canary";
   readonly lastSeenChangelogVersion?: string;
   readonly rollbackNotice?: {
     readonly fromVersion: string;
@@ -118,7 +207,7 @@ export interface DesktopUpdateRollbackCapability {
 export interface DesktopUpdateGuardReport {
   readonly currentVersion: string;
   readonly shellVersion: string;
-  readonly channel: "stable" | "beta" | "canary";
+  readonly channel: DesktopReleaseChannel | "beta" | "canary";
   readonly upgradedFrom?: string;
   readonly lastSeenChangelogVersion?: string;
   readonly lastInstall?: {
@@ -165,6 +254,8 @@ export type DesktopUpdateState =
       readonly version: string;
       readonly scope?: DesktopUpdateScope;
       readonly action?: DesktopUpdateActionKind;
+      readonly downloadPending?: boolean;
+      readonly packageSize?: number;
       readonly progress?: DesktopUpdateProgress;
     }
   | { readonly kind: "failed"; readonly error: string };
@@ -178,7 +269,11 @@ export interface DesktopUpdateApi {
   cancelWait?(): Promise<void>;
   cancelDownload?(): Promise<void>;
   openDownloadPage?(): Promise<void>;
+  download?(): Promise<void>;
   check(): Promise<void>;
+  setPreferences?(
+    patch: DesktopUpdatePreferencesPatch,
+  ): Promise<DesktopAboutInfo>;
   reloadPage?(): Promise<void>;
   dismissRollbackNotice?(): Promise<void>;
   getChangelog?(): Promise<DesktopChangelogFeed | null>;
@@ -190,6 +285,7 @@ export interface DesktopUpdateApi {
 export interface DesktopShellUpdateHost {
   readonly version?: string;
   readonly update?: DesktopUpdateApi;
+  readonly about?: DesktopAboutApi;
 }
 
 type DesktopShellApi = DesktopShellUpdateHost;

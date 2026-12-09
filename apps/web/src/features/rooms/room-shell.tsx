@@ -637,6 +637,10 @@ function RoomShellContent({
           void navigate(`/t/${encodeURIComponent(tenantId)}/settings/general`);
           return;
         }
+        if (path === "/settings/about") {
+          void navigate(`/t/${encodeURIComponent(tenantId)}/settings/about`);
+          return;
+        }
         const actionCenterTarget = parseDesktopActionCenterPath(path);
         if (actionCenterTarget.matched) {
           if (inert) return;

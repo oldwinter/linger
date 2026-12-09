@@ -1,4 +1,5 @@
 import os from "node:os";
+import path from "node:path";
 
 import { app, dialog, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
 import { LOCAL_MODEL_ID_PATTERN } from "@linger/service-kit/local-model-id";
@@ -7,6 +8,9 @@ import { z } from "zod";
 import {
   IPC,
   type ComputerStatus,
+  type DesktopAboutInfo,
+  type DesktopAboutLinkTarget,
+  type DesktopAboutPathTarget,
   type DesktopSettings,
   type DesktopUpdateState,
   type DesktopVersionInfo,
@@ -22,8 +26,14 @@ import type { ChangelogReader } from "./changelog.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
 import {
   THEME_PREFERENCES,
+  allowLoopbackUpdateFeed,
+  configuredUpdateChannel,
   configuredUpdateFeedUrl,
+  configuredUpdateMirrorUrl,
+  isAutoCheckUpdatesEnabled,
+  isAutoDownloadUpdatesEnabled,
   isAutoInstallUpdatesWhenIdle,
+  isUpdateFeedOverriddenByEnv,
   type WorkspaceGrant,
 } from "./config.js";
 import { ConnectorOAuth } from "./connector-oauth.js";
@@ -57,8 +67,16 @@ import {
   type DesktopPermissionHost,
 } from "./system-permissions.js";
 import type { DesktopTrayHost } from "./tray.js";
-import { DEFAULT_FEED_URL } from "./update-manifest.js";
 import { buildUpdateGuardReport } from "./update-guard-report.js";
+import {
+  CONFIGURED_UPDATE_CHANNELS,
+  DEFAULT_FEED_URL,
+  DESKTOP_RELEASE_CHANNELS,
+  isAllowedUpdateFeedUrl,
+  isValidUpdateMirrorUrl,
+  resolveBundleUpdateChannel,
+  resolveDesktopReleaseChannel,
+} from "./update-manifest.js";
 import {
   cancelDownloadingDesktopUpdate,
   cancelWaitingDesktopUpdate,
@@ -90,6 +108,23 @@ export interface DesktopTailscaleMeshHost {
   state(): TailscaleMeshState;
   runCommand(rawCommand: unknown): Promise<TailscaleMeshState>;
 }
+
+export interface DesktopAboutHost {
+  readonly userDataDir: string;
+  readonly logsDir: string;
+  readonly updatesDir: string;
+  readonly localHomeDir?: () => string | undefined;
+  readonly isPackaged?: boolean;
+  readonly revealPath?: (targetPath: string) => Promise<void>;
+  readonly openExternal?: (url: string) => Promise<void>;
+  readonly restartApp?: () => Promise<void>;
+}
+
+const ABOUT_EXTERNAL_URLS: Record<DesktopAboutLinkTarget, string> = {
+  repo: "https://github.com/oldwinter/linger",
+  releases: "https://github.com/oldwinter/linger/releases",
+  issues: "https://github.com/oldwinter/linger/issues",
+};
 
 const FORBIDDEN_OBJECT_KEYS = new Set([
   "__proto__",
@@ -190,7 +225,58 @@ const pinnedCardUpdateInput = z
 const badgeCountInput = z.number().int().min(0).max(1_000_000);
 const languageInput = z.enum(LANGUAGES);
 const themePreferenceInput = z.enum(THEME_PREFERENCES);
-const channelInput = z.enum(["stable", "beta", "canary"]);
+const channelInput = z.enum(CONFIGURED_UPDATE_CHANNELS);
+const desktopReleaseChannelInput = z.enum(DESKTOP_RELEASE_CHANNELS);
+const updateCheckIntervalMinutesInput = z.union([
+  z.literal(60),
+  z.literal(360),
+  z.literal(720),
+  z.literal(1440),
+]);
+const updateFeedUrlPatchInput = z.union([
+  z.null(),
+  z
+    .string()
+    .trim()
+    .min(1)
+    .max(2048)
+    .refine(noControlChars, "Invalid update feed URL")
+    .refine((raw) => {
+      try {
+        return isAllowedUpdateFeedUrl(new URL(raw), {
+          allowLoopback: allowLoopbackUpdateFeed(),
+        });
+      } catch {
+        return false;
+      }
+    }, "Update feed URL must use https"),
+]);
+const updateMirrorUrlPatchInput = z.union([
+  z.null(),
+  z
+    .string()
+    .trim()
+    .min(1)
+    .max(2048)
+    .refine(noControlChars, "Invalid update mirror URL")
+    .refine(
+      isValidUpdateMirrorUrl,
+      "Update mirror URL must be a public https URL",
+    ),
+]);
+const updatePreferencesPatchInput = z
+  .object({
+    channel: desktopReleaseChannelInput.optional(),
+    autoCheckUpdates: z.boolean().optional(),
+    updateCheckIntervalMinutes: updateCheckIntervalMinutesInput.optional(),
+    autoDownloadUpdates: z.boolean().optional(),
+    autoInstallUpdatesWhenIdle: z.boolean().optional(),
+    updateFeedUrl: updateFeedUrlPatchInput.optional(),
+    updateMirrorUrl: updateMirrorUrlPatchInput.optional(),
+  })
+  .strict();
+const aboutPathTargetInput = z.enum(["config", "logs", "localHome", "updates"]);
+const aboutLinkTargetInput = z.enum(["repo", "releases", "issues"]);
 const changelogVersionInput = z
   .string()
   .trim()
@@ -572,6 +658,7 @@ export class DesktopIpcModule implements Module {
   readonly #mobileCompanion: DesktopMobileCompanionHost | undefined;
   readonly #tailscaleMesh: DesktopTailscaleMeshHost | undefined;
   readonly #pinnedCards: DesktopPinnedCardsHost | undefined;
+  readonly #aboutHost: DesktopAboutHost | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: {
@@ -591,6 +678,7 @@ export class DesktopIpcModule implements Module {
     mobileCompanion?: DesktopMobileCompanionHost;
     tailscaleMesh?: DesktopTailscaleMeshHost;
     pinnedCards?: DesktopPinnedCardsHost;
+    aboutHost?: DesktopAboutHost;
   }) {
     this.#badge = options.badge;
     this.#defaultDisplayName = options.defaultDisplayName;
@@ -608,6 +696,7 @@ export class DesktopIpcModule implements Module {
     this.#mobileCompanion = options.mobileCompanion;
     this.#tailscaleMesh = options.tailscaleMesh;
     this.#pinnedCards = options.pinnedCards;
+    this.#aboutHost = options.aboutHost;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -885,6 +974,108 @@ export class DesktopIpcModule implements Module {
       };
     };
 
+    const resolveAboutPaths = (): DesktopAboutInfo["paths"] => {
+      const userData =
+        this.#aboutHost?.userDataDir ??
+        (typeof app?.getPath === "function" ? app.getPath("userData") : "");
+      const logsDir =
+        this.#aboutHost?.logsDir ??
+        (userData ? path.join(userData, "logs") : "");
+      const updatesDir =
+        this.#aboutHost?.updatesDir ??
+        (userData ? path.join(userData, "updates") : "");
+      const localHome =
+        this.#aboutHost?.localHomeDir?.() ?? localServer?.home ?? undefined;
+      return {
+        userData,
+        configFile: userData ? path.join(userData, "config.json") : "",
+        logsDir,
+        updatesDir,
+        ...(localHome ? { localHome } : {}),
+      };
+    };
+
+    const aboutInfo = async (): Promise<DesktopAboutInfo> => {
+      const cfg = ctx.config.get();
+      const current = await bundleStore?.readCurrent();
+      const notice = orchestrator?.rollbackNotice();
+      const shellVersion =
+        this.#shellVersion ??
+        (typeof app?.getVersion === "function" ? app.getVersion() : "0.0.0");
+      const daemonState = status();
+      const ownsLocal =
+        typeof localServer?.ownsWindow === "function"
+          ? await localServer.ownsWindow().catch(() => Boolean(cfg.localServer))
+          : Boolean(cfg.localServer);
+      const updaterDiag =
+        typeof updater.diagnostics === "function"
+          ? updater.diagnostics()
+          : {
+              consecutiveFailures: 0,
+              suppressedFailures: 0,
+              escalated: false,
+            };
+      const feedFromEnv = isUpdateFeedOverriddenByEnv();
+      const effectiveFeed = configuredUpdateFeedUrl(cfg) ?? DEFAULT_FEED_URL;
+      const mirrorUrl = configuredUpdateMirrorUrl(cfg);
+      const platform: DesktopAboutInfo["platform"] =
+        process.platform === "darwin" ||
+        process.platform === "win32" ||
+        process.platform === "linux"
+          ? process.platform
+          : "linux";
+      return {
+        shellVersion,
+        appVersion: current?.appVersion ?? shellVersion,
+        electronVersion: process.versions.electron ?? "",
+        nodeVersion: process.versions.node ?? "",
+        chromeVersion: process.versions.chrome ?? "",
+        platform,
+        arch: process.arch,
+        osRelease: os.release(),
+        isPackaged: this.#aboutHost?.isPackaged ?? Boolean(app?.isPackaged),
+        channel: resolveDesktopReleaseChannel(configuredUpdateChannel(cfg)),
+        autoCheckUpdates: isAutoCheckUpdatesEnabled(cfg),
+        updateCheckIntervalMinutes: cfg.updateCheckIntervalMinutes ?? 60,
+        autoDownloadUpdates: isAutoDownloadUpdatesEnabled(cfg),
+        autoInstallUpdatesWhenIdle: isAutoInstallUpdatesWhenIdle(cfg),
+        updateFeedUrl: effectiveFeed,
+        defaultUpdateFeedUrl: DEFAULT_FEED_URL,
+        ...(cfg.updateFeedUrl
+          ? { customUpdateFeedUrl: cfg.updateFeedUrl }
+          : {}),
+        updateFeedFromEnv: feedFromEnv,
+        ...(mirrorUrl ? { updateMirrorUrl: mirrorUrl } : {}),
+        ...(cfg.serverUrl ? { serverUrl: cfg.serverUrl } : {}),
+        serverMode: ownsLocal ? "local" : "remote",
+        ...(cfg.computerId ? { computerId: cfg.computerId } : {}),
+        ...(cfg.installId ? { installId: cfg.installId } : {}),
+        daemonRuntime: daemonState.runtime,
+        daemonBridge: daemonState.bridge,
+        activeOperations: daemonState.activeOperations,
+        paths: resolveAboutPaths(),
+        updateDiagnostics: {
+          ...updaterDiag,
+          ...(cfg.lastUpdateInstall
+            ? {
+                lastUpdateInstall: {
+                  version: cfg.lastUpdateInstall.version,
+                  installedAt: cfg.lastUpdateInstall.installedAt,
+                  ...(cfg.lastUpdateInstall.forced !== undefined
+                    ? { forced: cfg.lastUpdateInstall.forced }
+                    : {}),
+                  ...(cfg.lastUpdateInstall.recoveredAt
+                    ? { recoveredAt: cfg.lastUpdateInstall.recoveredAt }
+                    : {}),
+                },
+              }
+            : {}),
+        },
+        ...(notice ? { rollbackNotice: notice } : {}),
+        canRestartApp: typeof this.#aboutHost?.restartApp === "function",
+      };
+    };
+
     handle(IPC.updateState, () => mergedUpdateState());
     handle(IPC.updateInstall, async () => {
       await installDesktopUpdate({
@@ -912,6 +1103,18 @@ export class DesktopIpcModule implements Module {
     handle(IPC.updateOpenDownloadPage, async () => {
       await openDesktopUpdateDownloadPage({ updater, bundleUpdater });
     });
+    handle(IPC.updateDownload, async () => {
+      if (typeof updater.download === "function") {
+        await updater.download();
+        return;
+      }
+      await installDesktopUpdate({
+        updater,
+        orchestrator,
+        bundleUpdater,
+        userInitiated: true,
+      });
+    });
     handle(IPC.updateCheck, async () => {
       await Promise.all([updater.check(), bundleUpdater?.check()]);
     });
@@ -919,8 +1122,61 @@ export class DesktopIpcModule implements Module {
     handle(IPC.updateSetChannel, async (channel) => {
       const parsed = channelInput.parse(channel);
       ctx.config.update({ updateChannel: parsed });
-      void bundleUpdater?.check();
+      updater.onUpdatePreferencesChanged?.({
+        recheck: true,
+        resetPending: true,
+      });
+      if (typeof bundleUpdater?.onPreferencesChanged === "function") {
+        bundleUpdater.onPreferencesChanged({ recheck: true });
+      } else {
+        void bundleUpdater?.check();
+      }
       return versionInfo();
+    });
+    handle(IPC.updateSetPreferences, async (patch) => {
+      const parsed = updatePreferencesPatchInput.parse(patch);
+      const before = ctx.config.get();
+      const nextPatch: Record<string, unknown> = {};
+      if (parsed.channel !== undefined) {
+        nextPatch.updateChannel = parsed.channel;
+      }
+      if (parsed.autoCheckUpdates !== undefined) {
+        nextPatch.autoCheckUpdates = parsed.autoCheckUpdates;
+      }
+      if (parsed.updateCheckIntervalMinutes !== undefined) {
+        nextPatch.updateCheckIntervalMinutes =
+          parsed.updateCheckIntervalMinutes;
+      }
+      if (parsed.autoDownloadUpdates !== undefined) {
+        nextPatch.autoDownloadUpdates = parsed.autoDownloadUpdates;
+      }
+      if (parsed.autoInstallUpdatesWhenIdle !== undefined) {
+        nextPatch.autoInstallUpdatesWhenIdle =
+          parsed.autoInstallUpdatesWhenIdle;
+      }
+      if (parsed.updateFeedUrl !== undefined) {
+        nextPatch.updateFeedUrl = parsed.updateFeedUrl ?? undefined;
+      }
+      if (parsed.updateMirrorUrl !== undefined) {
+        nextPatch.updateMirrorUrl = parsed.updateMirrorUrl ?? undefined;
+      }
+      const updated = ctx.config.update(nextPatch);
+      const sourceChanged =
+        before.updateChannel !== updated.updateChannel ||
+        before.updateFeedUrl !== updated.updateFeedUrl ||
+        before.updateMirrorUrl !== updated.updateMirrorUrl;
+      if (parsed.autoInstallUpdatesWhenIdle !== undefined) {
+        orchestrator?.onAutoInstallPreferenceChanged?.(
+          parsed.autoInstallUpdatesWhenIdle,
+        );
+        sendToWindow(IPC.settingsEvent, settings());
+      }
+      updater.onUpdatePreferencesChanged?.({
+        recheck: sourceChanged,
+        resetPending: sourceChanged,
+      });
+      bundleUpdater?.onPreferencesChanged?.({ recheck: sourceChanged });
+      return aboutInfo();
     });
     handle(IPC.updateReloadPage, () => {
       windows.webContents()?.reloadIgnoringCache();
@@ -933,7 +1189,7 @@ export class DesktopIpcModule implements Module {
       const cfg = ctx.config.get();
       return this.#changelog.getChangelog({
         feedUrl: configuredUpdateFeedUrl(cfg) ?? DEFAULT_FEED_URL,
-        channel: cfg.updateChannel ?? "stable",
+        channel: resolveBundleUpdateChannel(cfg.updateChannel),
       });
     });
     handle(IPC.updateMarkChangelogSeen, async (version) => {
@@ -996,6 +1252,49 @@ export class DesktopIpcModule implements Module {
           message: sanitizeErrorForRenderer(error),
         } as const;
       }
+    });
+    handle(IPC.aboutInfo, () => aboutInfo());
+    handle(IPC.aboutRevealPath, async (rawTarget) => {
+      const target: DesktopAboutPathTarget =
+        aboutPathTargetInput.parse(rawTarget);
+      const paths = resolveAboutPaths();
+      const resolved =
+        target === "config"
+          ? paths.userData
+          : target === "logs"
+            ? paths.logsDir
+            : target === "updates"
+              ? paths.updatesDir
+              : paths.localHome;
+      if (!resolved) {
+        throw new Error("Path is not available on this installation");
+      }
+      if (this.#aboutHost?.revealPath) {
+        await this.#aboutHost.revealPath(resolved);
+        return;
+      }
+      if (typeof shell?.openPath === "function") {
+        const errorText = await shell.openPath(resolved);
+        if (errorText) throw new Error(errorText);
+      }
+    });
+    handle(IPC.aboutOpenExternal, async (rawTarget) => {
+      const target: DesktopAboutLinkTarget =
+        aboutLinkTargetInput.parse(rawTarget);
+      const url = ABOUT_EXTERNAL_URLS[target];
+      if (this.#aboutHost?.openExternal) {
+        await this.#aboutHost.openExternal(url);
+        return;
+      }
+      if (typeof shell?.openExternal === "function") {
+        await shell.openExternal(url);
+      }
+    });
+    handle(IPC.aboutRestartApp, async () => {
+      if (!this.#aboutHost?.restartApp) {
+        throw new Error("Restart is not available in this session");
+      }
+      await this.#aboutHost.restartApp();
     });
 
     const permissions = this.#permissions;

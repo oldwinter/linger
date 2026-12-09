@@ -1,0 +1,87 @@
+name: Desktop Release Channels
+
+# Promotes verified `vX.Y.Z` LingerX Desktop releases onto floating prerelease
+# channel pointers (`desktop-channel-daily`, `desktop-channel-stable`):
+#   - `daily`: daily at 20:00 UTC (04:00 CST), newest complete CI-eligible build.
+#   - `stable`: weekly on Monday 00:00 UTC, newest complete build soaked >= 3 days.
+#   - urgent releases (`**Urgent release:**` in release notes or manual dispatch)
+#     promote immediately after `LingerX Release` finishes.
+#
+# Promotion copies the already-signed `manifest.json` + `manifest.json.sig`
+# verbatim after verifying them against UPDATE_PUBLIC_KEY in update-manifest.ts,
+# so no private signing key is required here.
+
+on:
+  schedule:
+    # Daily pick shortly after 20:00 UTC (04:15 CST).
+    - cron: "15 20 * * *"
+    # Weekly stable pick shortly after Monday 00:00 UTC (08:15 CST).
+    - cron: "15 0 * * 1"
+  workflow_run:
+    workflows: ["LingerX Release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Channel to evaluate or promote
+        type: choice
+        default: all
+        options:
+          - all
+          - daily
+          - stable
+      version:
+        description: Optional explicit version override (e.g. 0.3.12)
+        type: string
+        required: false
+      urgent:
+        description: Mark manual override promotion as urgent
+        type: boolean
+        default: false
+      dry_run:
+        description: Plan and verify signatures without publishing channel pointers
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-release-channels
+  cancel-in-progress: false
+
+jobs:
+  promote-channels:
+    if: >-
+      github.event_name != 'workflow_run'
+      || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Evaluate and promote Desktop release channels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPO: ${{ vars.RELEASE_REPO || github.repository }}
+          INPUT_CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'all' }}
+          INPUT_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
+          INPUT_URGENT: ${{ github.event_name == 'workflow_dispatch' && inputs.urgent || 'false' }}
+          INPUT_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+          args=(promote --repo "$RELEASE_REPO" --channel "$INPUT_CHANNEL")
+          if [ -n "$INPUT_VERSION" ]; then
+            args+=(--version "$INPUT_VERSION")
+          fi
+          if [ "$INPUT_URGENT" = "true" ]; then
+            args+=(--urgent)
+          fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          node scripts/ci/release-channels.mjs "${args[@]}"

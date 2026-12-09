@@ -210,6 +210,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/services",
       "/t/tenant-northstar/settings/system",
+      "/t/tenant-northstar/settings/about",
     ]);
     expect(
       within(settingsNav).queryByRole("link", { name: "Language" }),
@@ -450,6 +451,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/services",
       "/t/tenant-northstar/settings/system",
+      "/t/tenant-northstar/settings/about",
     ]);
     for (const link of links) {
       expect(link).toHaveClass("shrink-0", "whitespace-nowrap");

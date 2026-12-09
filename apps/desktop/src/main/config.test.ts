@@ -50,6 +50,9 @@ describe("ConfigStore", () => {
       preventSleep: false,
       permissionsAsked: [],
       updateChannel: "stable",
+      autoCheckUpdates: true,
+      updateCheckIntervalMinutes: 60,
+      autoDownloadUpdates: true,
       autoInstallUpdatesWhenIdle: true,
     });
     expect(fs.existsSync(file)).toBe(false);
@@ -97,6 +100,9 @@ describe("ConfigStore", () => {
         preventSleep: false,
         permissionsAsked: [],
         updateChannel: "stable",
+        autoCheckUpdates: true,
+        updateCheckIntervalMinutes: 60,
+        autoDownloadUpdates: true,
         autoInstallUpdatesWhenIdle: true,
       });
       expect(fs.readFileSync(file, "utf8")).toBe(damaged);

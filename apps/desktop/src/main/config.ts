@@ -13,6 +13,15 @@ import { z } from "zod";
 import { LANGUAGES } from "../i18n/language.js";
 import { isUploadUrl } from "./diagnostics-upload.js";
 import type { Logger } from "./log.js";
+import {
+  CONFIGURED_UPDATE_CHANNELS,
+  isValidUpdateMirrorUrl,
+  type ConfiguredUpdateChannel,
+} from "./update-manifest.js";
+
+export const UPDATE_CHECK_INTERVAL_MINUTES = [60, 360, 720, 1440] as const;
+export type UpdateCheckIntervalMinutes =
+  (typeof UPDATE_CHECK_INTERVAL_MINUTES)[number];
 
 export const THEME_PREFERENCES = ["system", "light", "dark"] as const;
 export type ThemePreference = (typeof THEME_PREFERENCES)[number];
@@ -106,14 +115,35 @@ const desktopConfig = z.object({
   // already told about and enrolled this computer again for.
   legacyBackup: z.string().optional(),
   // Releases URL of the update feed, for a deployment that publishes its own
-  // releases (update-manifest.ts); GitHub's simplexai-labs/linger when unset.
+  // releases (update-manifest.ts); GitHub's oldwinter/linger when unset.
   // A value that is not a URL is dropped rather than resetting the file.
   updateFeedUrl: z.string().url().optional().catch(undefined),
-  // V2 incremental update channel (stable / beta / canary).
+  // Optional HTTPS mirror prefix for GitHub release downloads (signature and
+  // SHA-256 verification remain mandatory).
+  updateMirrorUrl: z
+    .string()
+    .url()
+    .refine(isValidUpdateMirrorUrl)
+    .optional()
+    .catch(undefined),
+  // Release channel: Desktop shell (`stable` / `daily` / `latest`) plus legacy
+  // V2 bundle channel names (`beta` / `canary`) for backward compatibility.
   updateChannel: z
-    .enum(["stable", "beta", "canary"])
+    .enum(CONFIGURED_UPDATE_CHANNELS)
     .default("stable")
     .catch("stable"),
+  // Periodically check for updates in the background. When false, only manual
+  // "Check for Updates" triggers network checks.
+  autoCheckUpdates: z.boolean().default(true).catch(true),
+  // Periodic background update check interval in minutes (1h / 6h / 12h / 24h).
+  updateCheckIntervalMinutes: z
+    .union([z.literal(60), z.literal(360), z.literal(720), z.literal(1440)])
+    .default(60)
+    .catch(60),
+  // Automatically download newer verified packages in the background. When
+  // false, newer versions appear as available with their size until downloaded
+  // explicitly (useful on metered networks or traffic-billed proxies).
+  autoDownloadUpdates: z.boolean().default(true).catch(true),
   // Automatically apply verified updates once running tasks and voice sessions
   // stay idle past the quiet debounce window.
   autoInstallUpdatesWhenIdle: z.boolean().default(true).catch(true),
@@ -204,6 +234,73 @@ export function allowLoopbackUpdateFeed(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   return env.LINGER_ALLOW_LOOPBACK_TEST_FEED === "1";
+}
+
+/**
+ * Effective update channel from `LINGER_UPDATE_CHANNEL` env override or config.
+ * Kept inside the config boundary so updaters do not read raw `process.env`.
+ */
+export function configuredUpdateChannel(
+  config: Partial<Pick<DesktopConfig, "updateChannel">>,
+  env: NodeJS.ProcessEnv = process.env,
+): ConfiguredUpdateChannel {
+  const fromEnv = env.LINGER_UPDATE_CHANNEL?.trim();
+  if (
+    fromEnv &&
+    (CONFIGURED_UPDATE_CHANNELS as readonly string[]).includes(fromEnv)
+  ) {
+    return fromEnv as ConfiguredUpdateChannel;
+  }
+  return config.updateChannel ?? "stable";
+}
+
+/**
+ * Whether `LINGER_UPDATE_FEED_URL` is overriding the persisted config value.
+ */
+export function isUpdateFeedOverriddenByEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return Boolean(env.LINGER_UPDATE_FEED_URL?.trim());
+}
+
+/**
+ * Optional HTTPS mirror prefix for GitHub release downloads.
+ */
+export function configuredUpdateMirrorUrl(
+  config: Partial<Pick<DesktopConfig, "updateMirrorUrl">>,
+): string | undefined {
+  const candidate = config.updateMirrorUrl?.trim();
+  return candidate && isValidUpdateMirrorUrl(candidate) ? candidate : undefined;
+}
+
+/**
+ * Whether periodic background update checks are enabled. Defaults to true when
+ * omitted on legacy or partial config snapshots.
+ */
+export function isAutoCheckUpdatesEnabled(
+  config: Partial<Pick<DesktopConfig, "autoCheckUpdates">>,
+): boolean {
+  return config.autoCheckUpdates !== false;
+}
+
+/**
+ * Periodic update check interval in milliseconds (defaults to 60 minutes).
+ */
+export function configuredUpdateCheckIntervalMs(
+  config: Partial<Pick<DesktopConfig, "updateCheckIntervalMinutes">>,
+): number {
+  const minutes = config.updateCheckIntervalMinutes ?? 60;
+  return minutes * 60_000;
+}
+
+/**
+ * Whether newer updates download automatically in the background. Defaults to
+ * true when omitted on legacy or partial config snapshots.
+ */
+export function isAutoDownloadUpdatesEnabled(
+  config: Partial<Pick<DesktopConfig, "autoDownloadUpdates">>,
+): boolean {
+  return config.autoDownloadUpdates !== false;
 }
 
 /**

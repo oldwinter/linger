@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1155,6 +1155,29 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         fetch: bundleUpdateFetch,
         log,
       }),
+      aboutHost: {
+        userDataDir: userData,
+        logsDir: path.join(userData, "logs"),
+        updatesDir: path.join(userData, "updates"),
+        localHomeDir: () => localServer.home,
+        isPackaged: app.isPackaged,
+        revealPath: async (targetPath) => {
+          mkdirSync(targetPath, { recursive: true });
+          if (process.platform === "linux") {
+            await openWithXdg(targetPath);
+            return;
+          }
+          const err = await shell.openPath(targetPath);
+          if (err) throw new Error(err);
+        },
+        openExternal: (url) =>
+          process.platform === "linux"
+            ? openWithXdg(url)
+            : shell.openExternal(url),
+        restartApp: async () => {
+          lifecycle.requestRestart();
+        },
+      },
     }),
   ];
   const host = new ModuleHost(modules, { config, log, bus });
