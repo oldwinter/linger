@@ -261,6 +261,38 @@ describe("system proxy", () => {
       source: "system",
     });
     expect(seenUrls.some((url) => url.includes("127.0.0.1"))).toBe(false);
+
+    // Tailscale overlay hosts in directUrls always bypass proxies even when
+    // the OS proxy returns a proxy rule (such as Clash/FlClash).
+    const seenTailscaleUrls: string[] = [];
+    await expect(
+      processProxyEnv(
+        {},
+        async (url) => {
+          seenTailscaleUrls.push(url);
+          return "PROXY 127.0.0.1:7890";
+        },
+        {
+          directUrls: [
+            "ws://100.64.12.34:48220/v1/runner-gateway",
+            "http://mac-mini.tail1234.ts.net:48220",
+          ],
+        },
+      ),
+    ).resolves.toEqual({
+      env: {
+        HTTP_PROXY: "http://127.0.0.1:7890",
+        HTTPS_PROXY: "http://127.0.0.1:7890",
+        NO_PROXY:
+          "localhost,127.0.0.1,::1,100.64.12.34,mac-mini.tail1234.ts.net",
+      },
+      source: "system",
+    });
+    expect(
+      seenTailscaleUrls.some(
+        (url) => url.includes("100.64.12.34") || url.includes("ts.net"),
+      ),
+    ).toBe(false);
   });
 });
 

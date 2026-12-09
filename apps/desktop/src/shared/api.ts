@@ -28,6 +28,26 @@ import type {
   MobileCompanionState,
 } from "./mobile-companion.js";
 import type {
+  DesktopTailscaleMeshApi,
+  TailscaleMeshCommand,
+  TailscaleMeshConfigState,
+  TailscaleMeshInviteState,
+  TailscaleMeshMode,
+  TailscaleMeshState,
+  TailscalePeerView,
+  TailscaleStatusView,
+} from "./tailscale-mesh.js";
+export type {
+  DesktopTailscaleMeshApi,
+  TailscaleMeshCommand,
+  TailscaleMeshConfigState,
+  TailscaleMeshInviteState,
+  TailscaleMeshMode,
+  TailscaleMeshState,
+  TailscalePeerView,
+  TailscaleStatusView,
+};
+import type {
   DesktopPinnedCardOpenRequest,
   DesktopPinnedCardOpenResult,
   DesktopPinnedCardState,
@@ -447,6 +467,8 @@ export interface LingerDesktopApi {
   };
   // Local LAN/Tailscale Mobile Companion pairing and device management bridge.
   readonly mobileCompanion?: DesktopMobileCompanionApi;
+  // Tailscale Hub-and-Spoke multi-device mesh hosting and remote Hub joining.
+  readonly tailscaleMesh?: DesktopTailscaleMeshApi;
   // The tray's Save Diagnostics…: writes the bundle and shows it in its
   // folder. Older apps lack it, so the page shows no entry for it there.
   readonly diagnostics: {
@@ -738,6 +760,9 @@ export const IPC = {
   mobileCompanionStateEvent: "desktop.mobile-companion.state.event",
   mobileCompanionRun: "desktop.mobile-companion.run",
   mobileCompanionOpenWindow: "desktop.mobile-companion.open-window",
+  tailscaleMeshState: "desktop.tailscale-mesh.state",
+  tailscaleMeshStateEvent: "desktop.tailscale-mesh.state.event",
+  tailscaleMeshRun: "desktop.tailscale-mesh.run",
   diagnosticsSave: "diagnostics.save",
   ambientSentinelGetSnapshot: "ambient-sentinel.get-snapshot",
   ambientSentinelUpdateConfig: "ambient-sentinel.update-config",

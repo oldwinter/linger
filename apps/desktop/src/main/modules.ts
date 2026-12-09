@@ -56,6 +56,7 @@ export interface BusEvents {
   // The window could not load the server it shows.
   "local-server.unreachable": [];
   "mobile-companion.changed": [];
+  "tailscale-mesh.changed": [];
   "pinned-cards.changed": [];
   // Screen lock/unlock and aggregated Pocket Handoff live activity updates.
   "pocket-handoff.lock-changed": [payload: { readonly locked: boolean }];

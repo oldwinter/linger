@@ -94,6 +94,7 @@ import {
 import { fileLogger, type Logger } from "./log.js";
 import { macRelaunchEnv, scheduleMacAppRelaunch } from "./macos-relaunch.js";
 import { MacPermissions } from "./mac-permissions.js";
+import { TailscaleMeshModule } from "./mesh/module.js";
 import { MobileCompanionModule } from "./mobile-companion.js";
 import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { parseServerUrl } from "./navigation.js";
@@ -930,6 +931,16 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     showFile: (file) => shell.showItemInFolder(file),
     outbox: path.join(userData, "diagnostics-outbox"),
   });
+  const enrollment = new EnrollmentModule({
+    defaultDisplayName,
+    credentials,
+    daemonIdentityFile: path.join(
+      daemonDirectory,
+      "state",
+      "daemon-identity.json",
+    ),
+    sessionCookie: webSessionCookie,
+  });
   const mobileCompanion = new MobileCompanionModule({
     preload: path.join(here, "../preload/mobile-companion.cjs"),
     userData,
@@ -943,6 +954,47 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     sessionCookie: webSessionCookie,
   });
   mobileCompanionRef.current = mobileCompanion;
+  const tailscaleMesh = new TailscaleMeshModule({
+    defaultHostName: defaultDisplayName,
+    localServer,
+    confirmJoin: async (hubUrl, hostName) => {
+      const parent = windows.window();
+      const targetLabel = hostName ? `${hostName} (${hubUrl})` : hubUrl;
+      const options = {
+        type: "question" as const,
+        buttons: ["Join Hub", "Cancel"],
+        defaultId: 0,
+        cancelId: 1,
+        title: "Join Tailscale Hub",
+        message: `Connect this LingerX device to ${targetLabel}?`,
+        detail:
+          "Your Rooms, Documents, and Wiki will sync with that Hub over Tailscale, and this computer's local Agents will connect to it. Your local LingerX data will be preserved.",
+      };
+      const result = parent
+        ? await dialog.showMessageBox(parent, options)
+        : await dialog.showMessageBox(options);
+      return result.response === 0;
+    },
+    setSessionCookie: async (hubUrl, sessionCookie) => {
+      const secure = new URL(hubUrl).protocol === "https:";
+      await session.defaultSession.cookies.set({
+        url: hubUrl,
+        name: "teamhub_session",
+        value: sessionCookie,
+        path: "/",
+        httpOnly: true,
+        secure,
+        sameSite: "lax",
+      });
+    },
+    triggerEnroll: () => {
+      void enrollment.enroll().catch((error: unknown) => {
+        log.warn("tailscale_mesh.auto_enroll_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    },
+  });
   const pinnedCards = new PinnedCardsModule();
   const modules: Module[] = [
     {
@@ -965,16 +1017,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     herdrCoreBridge,
     ambientSentinel,
     screenRecall,
-    new EnrollmentModule({
-      defaultDisplayName,
-      credentials,
-      daemonIdentityFile: path.join(
-        daemonDirectory,
-        "state",
-        "daemon-identity.json",
-      ),
-      sessionCookie: webSessionCookie,
-    }),
+    enrollment,
     new WorkspaceGrantsModule({
       pickDirectory: async () => {
         const result = await dialog.showOpenDialog({
@@ -990,6 +1033,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     windows,
     localServer,
     mobileCompanion,
+    tailscaleMesh,
     bundleUpdater,
     releaseOrchestrator,
     diagnostics,
@@ -1039,6 +1083,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       screenRecall,
       piPrewarmer,
       mobileCompanion,
+      tailscaleMesh,
       pinnedCards,
       localModelsStorage: new LocalModelsStorage({
         resolveBaseDir: () => daemon.localmodelsBaseDirectory(),

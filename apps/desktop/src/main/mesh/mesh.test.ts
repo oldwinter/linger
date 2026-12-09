@@ -1,0 +1,689 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import net from "node:net";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { ConfigStore } from "../config.js";
+import { EventBus, type ModuleContext } from "../modules.js";
+import {
+  TailscaleMeshGateway,
+  isAllowedMeshPeerIp,
+  rewriteEnrollmentGatewayUrl,
+  rewriteInstallScriptOrigin,
+} from "./gateway.js";
+import {
+  MESH_INVITE_PREFIX,
+  MeshInviteManager,
+  encodeMeshInvite,
+  parseMeshInvite,
+  parseMeshJoinTarget,
+} from "./invite.js";
+import { TailscaleMeshModule } from "./module.js";
+import {
+  buildHubReachableUrls,
+  parseTailscaleStatusJson,
+  probeTailscaleStatus,
+} from "./tailscale-status.js";
+
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    await cleanup().catch(() => undefined);
+  }
+});
+
+describe("Tailscale status parser & probe", () => {
+  it("parses tailscale status --json with self, MagicDNS, and sorted peers", () => {
+    const json = JSON.stringify({
+      BackendState: "Running",
+      CurrentTailnet: { Name: "example.ts.net" },
+      Self: {
+        ID: "self-node",
+        HostName: "mac-mini",
+        DNSName: "mac-mini.tail1234.ts.net.",
+        OS: "macOS",
+        Online: true,
+        TailscaleIPs: ["100.64.10.1", "fd7a:115c:a1e0::1"],
+      },
+      Peer: {
+        peerOff: {
+          ID: "peer-off",
+          HostName: "alpha-win",
+          DNSName: "alpha-win.tail1234.ts.net.",
+          OS: "windows",
+          Online: false,
+          TailscaleIPs: ["100.64.10.3"],
+        },
+        peerOn: {
+          ID: "peer-on",
+          HostName: "macbook-pro",
+          DNSName: "macbook-pro.tail1234.ts.net.",
+          OS: "macOS",
+          Online: true,
+          TailscaleIPs: ["100.64.10.2"],
+        },
+      },
+    });
+
+    const status = parseTailscaleStatusJson(json, ["100.64.10.1"]);
+    expect(status).toEqual({
+      cliAvailable: true,
+      running: true,
+      selfIp: "100.64.10.1",
+      dnsName: "mac-mini.tail1234.ts.net",
+      tailnetName: "example.ts.net",
+      addresses: ["100.64.10.1", "fd7a:115c:a1e0::1"],
+      peers: [
+        {
+          id: "peer-on",
+          hostName: "macbook-pro",
+          dnsName: "macbook-pro.tail1234.ts.net",
+          ip: "100.64.10.2",
+          os: "macOS",
+          online: true,
+          self: false,
+        },
+        {
+          id: "peer-off",
+          hostName: "alpha-win",
+          dnsName: "alpha-win.tail1234.ts.net",
+          ip: "100.64.10.3",
+          os: "windows",
+          online: false,
+          self: false,
+        },
+      ],
+    });
+
+    expect(
+      buildHubReachableUrls({
+        port: 48220,
+        tailscale: status!,
+      }),
+    ).toEqual([
+      "http://mac-mini.tail1234.ts.net:48220",
+      "http://100.64.10.1:48220",
+      "http://[fd7a:115c:a1e0::1]:48220",
+    ]);
+  });
+
+  it("falls back gracefully to interface discovery when tailscale CLI is missing", async () => {
+    const status = await probeTailscaleStatus({
+      discover: () => ({
+        lan: ["192.168.1.20"],
+        tailscale: ["100.80.1.9"],
+        allIps: ["127.0.0.1", "192.168.1.20", "100.80.1.9"],
+      }),
+      runCli: async () => {
+        throw new Error("ENOENT");
+      },
+    });
+
+    expect(status).toEqual({
+      cliAvailable: false,
+      running: true,
+      selfIp: "100.80.1.9",
+      addresses: ["100.80.1.9"],
+      peers: [],
+    });
+  });
+});
+
+describe("MeshInviteManager and invite token parsing", () => {
+  it("encodes, parses, validates, and consumes single-use invites with TTL", () => {
+    let now = 1_700_000_000_000;
+    const manager = new MeshInviteManager({
+      ttlMs: 60_000,
+      now: () => now,
+    });
+
+    const created = manager.create({
+      hubUrl: "http://100.64.12.34:48220",
+      hostName: "Mac Mini",
+    });
+    expect(created.inviteToken.startsWith(MESH_INVITE_PREFIX)).toBe(true);
+
+    const parsed = parseMeshInvite(created.inviteToken);
+    expect(parsed?.hubUrl).toBe("http://100.64.12.34:48220");
+    expect(parsed?.hostName).toBe("Mac Mini");
+
+    // Wrong code fails without consuming.
+    expect(manager.consume("wrong-code")).toBe(false);
+    expect(manager.current()).toBeDefined();
+
+    // Exact code succeeds once and cannot be replayed.
+    expect(manager.consume(parsed!.code)).toBe(true);
+    expect(manager.consume(parsed!.code)).toBe(false);
+    expect(manager.current()).toBeUndefined();
+
+    // Expiry invalidates invites.
+    const second = manager.create({ hubUrl: "http://100.64.12.34:48220" });
+    const secondParsed = parseMeshInvite(second.inviteToken)!;
+    now += 60_001;
+    expect(manager.consume(secondParsed.code)).toBe(false);
+    expect(manager.current()).toBeUndefined();
+  });
+
+  it("parses both invite tokens and direct Tailscale/HTTPS URLs", () => {
+    const inviteToken = encodeMeshInvite({
+      hubUrl: "http://mac-mini.tail1234.ts.net:48220",
+      code: "a".repeat(43),
+      expiresAt: 1_700_000_060_000,
+    });
+    expect(parseMeshJoinTarget(inviteToken)?.kind).toBe("invite");
+    expect(parseMeshJoinTarget("100.64.12.34:48220")).toEqual({
+      kind: "url",
+      hubUrl: "http://100.64.12.34:48220",
+    });
+    expect(parseMeshJoinTarget("mac-mini.tail1234.ts.net:48220")).toEqual({
+      kind: "url",
+      hubUrl: "http://mac-mini.tail1234.ts.net:48220",
+    });
+    expect(parseMeshJoinTarget("https://hub.example.com")).toEqual({
+      kind: "url",
+      hubUrl: "https://hub.example.com",
+    });
+    expect(parseMeshJoinTarget("http://public.example.com")).toBeUndefined();
+  });
+});
+
+describe("TailscaleMeshGateway", () => {
+  it("accepts only Tailscale IPs (and optional loopback) as mesh peers", () => {
+    expect(isAllowedMeshPeerIp("100.64.0.1")).toBe(true);
+    expect(isAllowedMeshPeerIp("::ffff:100.127.255.254")).toBe(true);
+    expect(isAllowedMeshPeerIp("fd7a:115c:a1e0::42")).toBe(true);
+    expect(isAllowedMeshPeerIp("127.0.0.1", true)).toBe(true);
+    expect(isAllowedMeshPeerIp("127.0.0.1", false)).toBe(false);
+    expect(isAllowedMeshPeerIp("192.168.1.50")).toBe(false);
+    expect(isAllowedMeshPeerIp("10.0.0.5")).toBe(false);
+    expect(isAllowedMeshPeerIp("8.8.8.8")).toBe(false);
+  });
+
+  it("rewrites loopback enrollment gateway_url and install script origins", () => {
+    const rewritten = rewriteEnrollmentGatewayUrl(
+      JSON.stringify({
+        computer_id: "computer_2",
+        tenant_id: "tenant_1",
+        gateway_url: "ws://127.0.0.1:4100/v1/runner-gateway",
+        gateway_token: "token_secret",
+      }),
+      "100.64.10.1:48220",
+      "http",
+    );
+    expect(JSON.parse(rewritten).gateway_url).toBe(
+      "ws://100.64.10.1:48220/v1/runner-gateway",
+    );
+
+    const rewrittenHttps = rewriteEnrollmentGatewayUrl(
+      JSON.stringify({
+        gateway_url: "ws://localhost:4100/v1/runner-gateway",
+      }),
+      "mac-mini.tail1234.ts.net",
+      "https",
+    );
+    expect(JSON.parse(rewrittenHttps).gateway_url).toBe(
+      "wss://mac-mini.tail1234.ts.net/v1/runner-gateway",
+    );
+
+    const nonLoopback = JSON.stringify({
+      gateway_url: "wss://external.example.com/v1/runner-gateway",
+    });
+    expect(
+      rewriteEnrollmentGatewayUrl(nonLoopback, "100.64.10.1:48220", "http"),
+    ).toBe(nonLoopback);
+
+    expect(
+      rewriteInstallScriptOrigin(
+        'web_origin="${LINGER_WEB_URL:-http://127.0.0.1:3000}"',
+        "http://127.0.0.1:3000",
+        "http://100.64.10.1:48220",
+      ),
+    ).toBe('web_origin="${LINGER_WEB_URL:-http://100.64.10.1:48220}"');
+  });
+
+  it("proxies HTTP, enrollment rewrite, invite redemption, Origin normalization, and WS upgrades end-to-end", async () => {
+    const observedHeaders: http.IncomingHttpHeaders[] = [];
+    const upstream = http.createServer((req, res) => {
+      observedHeaders.push(req.headers);
+      if (req.url === "/healthz") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (
+        req.method === "POST" &&
+        req.url === "/v0/local-computer-enrollments/enr_1/exchange"
+      ) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            computer_id: "computer_remote",
+            tenant_id: "tenant_1",
+            gateway_url: "ws://127.0.0.1:4199/v1/runner-gateway",
+            gateway_token: "sr1.fake.token",
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ origin: req.headers.origin ?? null }));
+    });
+    upstream.on("upgrade", (req, socket) => {
+      observedHeaders.push(req.headers);
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+      );
+      socket.once("data", (chunk) => {
+        socket.end(Buffer.from(`echo:${chunk.toString("utf8")}`));
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      upstream.listen(0, "127.0.0.1", resolve),
+    );
+    const upstreamPort = (upstream.address() as AddressInfo).port;
+    const upstreamOrigin = `http://127.0.0.1:${upstreamPort}`;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          upstream.closeAllConnections?.();
+          upstream.close(() => resolve());
+        }),
+    );
+
+    const invites = new MeshInviteManager();
+    const gateway = new TailscaleMeshGateway({
+      bindHost: "127.0.0.1",
+      port: 0,
+      hostName: () => "Mac Mini Hub",
+      hostname: "mac-mini",
+      getUpstreamOrigin: () => upstreamOrigin,
+      getAddresses: () => ({
+        lan: ["192.168.1.10"],
+        tailscale: ["100.64.10.1"],
+        allIps: ["127.0.0.1", "192.168.1.10", "100.64.10.1"],
+      }),
+      getTailscaleDnsName: () => "mac-mini.tail1234.ts.net",
+      invites,
+      mintSession: async () => "minted_session_hex_token",
+    });
+
+    const port = await gateway.start();
+    cleanups.push(() => gateway.stop());
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // 1. Health check works.
+    const health = await fetch(`${baseUrl}/__mesh/health`);
+    expect(health.status).toBe(200);
+    expect(await health.json()).toEqual({
+      ok: true,
+      mesh_version: 1,
+      hub_name: "Mac Mini Hub",
+    });
+
+    // 2. Host header allowlist rejects foreign Host (DNS rebinding guard).
+    const badHost = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          path: "/healthz",
+          headers: { host: "evil.example.com" },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(badHost).toBe(403);
+
+    // 3. Single-use invite redemption returns minted session once.
+    const invite = invites.create({ hubUrl: `http://100.64.10.1:${port}` });
+    const code = parseMeshInvite(invite.inviteToken)!.code;
+    const redeemed = await fetch(`${baseUrl}/__mesh/redeem`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    expect(redeemed.status).toBe(200);
+    expect(await redeemed.json()).toEqual({
+      ok: true,
+      session_cookie: "minted_session_hex_token",
+      hub_name: "Mac Mini Hub",
+    });
+    const replayed = await fetch(`${baseUrl}/__mesh/redeem`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    expect(replayed.status).toBe(401);
+
+    // 4. Enrollment exchange rewrites loopback gateway_url to the Hub's Tailscale Host.
+    const exchangeBody = await new Promise<string>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          method: "POST",
+          path: "/v0/local-computer-enrollments/enr_1/exchange",
+          headers: {
+            host: `100.64.10.1:${port}`,
+            "content-type": "application/json",
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+        },
+      );
+      req.on("error", reject);
+      req.end(JSON.stringify({}));
+    });
+    expect(JSON.parse(exchangeBody).gateway_url).toBe(
+      `ws://100.64.10.1:${port}/v1/runner-gateway`,
+    );
+
+    // 5. Same-origin Origin is normalized to upstream; foreign Origin is NOT rewritten.
+    const sameOriginResp = await new Promise<string>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          path: "/v0/test",
+          headers: {
+            host: `mac-mini.tail1234.ts.net:${port}`,
+            origin: `http://mac-mini.tail1234.ts.net:${port}`,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(JSON.parse(sameOriginResp).origin).toBe(upstreamOrigin);
+
+    const foreignOriginResp = await new Promise<string>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          path: "/v0/test",
+          headers: {
+            host: `mac-mini.tail1234.ts.net:${port}`,
+            origin: "https://attacker.example.com",
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(JSON.parse(foreignOriginResp).origin).toBe(
+      "https://attacker.example.com",
+    );
+
+    // 6. WebSocket upgrade (e.g. /v1/runner-gateway) tunnels bidirectionally.
+    const wsReply = await new Promise<string>((resolve, reject) => {
+      const socket = net.connect(port, "127.0.0.1", () => {
+        socket.write(
+          [
+            "GET /v1/runner-gateway HTTP/1.1",
+            `Host: 100.64.10.1:${port}`,
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Version: 13",
+            "",
+            "",
+          ].join("\r\n"),
+        );
+      });
+      let upgraded = false;
+      socket.on("data", (chunk) => {
+        const text = chunk.toString("utf8");
+        if (!upgraded && text.includes("101 Switching Protocols")) {
+          upgraded = true;
+          socket.write("hello-runner");
+          return;
+        }
+        if (text.includes("echo:hello-runner")) {
+          socket.end();
+          resolve(text);
+        }
+      });
+      socket.on("error", reject);
+    });
+    expect(wsReply).toContain("echo:hello-runner");
+  });
+});
+
+describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
+  it("enables Hub, issues invite, joins Spoke with session injection, and switches back to local", async () => {
+    const tmpDir = `${process.cwd()}/.linger-test-mesh-${Date.now()}`;
+    const configFile = `${tmpDir}/config.json`;
+    const config = new ConfigStore(configFile, {
+      serverUrl: "http://127.0.0.1:3000",
+      localServer: true,
+      displayName: "Mac Mini",
+    });
+
+    const bus = new EventBus();
+    const setServerMock = vi.fn((url: string) => {
+      config.update({ serverUrl: url, localServer: false });
+      bus.emit("server.changed", url);
+      return true;
+    });
+    const setSessionCookieMock = vi.fn(async () => undefined);
+    const triggerEnrollMock = vi.fn();
+    const switchToLocalMock = vi.fn(async () => {
+      config.update({
+        serverUrl: "http://127.0.0.1:3000",
+        localServer: true,
+      });
+      return "http://127.0.0.1:3000";
+    });
+
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: (name: string) =>
+        name === "WindowManager" ? { setServer: setServerMock } : undefined,
+    } as unknown as ModuleContext;
+
+    const hubServer = http.createServer((req, res) => {
+      if (req.url === "/healthz") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === "/__mesh/redeem" && req.method === "POST") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            session_cookie: "remote_session_cookie_123",
+            hub_name: "Remote Hub",
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) =>
+      hubServer.listen(0, "127.0.0.1", resolve),
+    );
+    const remotePort = (hubServer.address() as AddressInfo).port;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          hubServer.closeAllConnections?.();
+          hubServer.close(() => resolve());
+        }),
+    );
+
+    const mesh = new TailscaleMeshModule({
+      bindHost: "127.0.0.1",
+      defaultHostName: "Mac Mini",
+      localServer: {
+        home: tmpDir,
+        hasLocalInstance: async () => true,
+        account: async () => ({
+          email: "owner@linger.local",
+          password: "pw",
+          file: `${tmpDir}/account.json`,
+        }),
+        switchToLocalServer: switchToLocalMock,
+      },
+      resolveLocalEndpoints: async () => ({
+        webOrigin: "http://127.0.0.1:3000",
+        teamhubUrl: "http://127.0.0.1:8080",
+        root: tmpDir,
+      }),
+      discoverAddresses: () => ({
+        lan: ["192.168.1.2"],
+        tailscale: ["100.64.0.10"],
+        allIps: ["127.0.0.1", "192.168.1.2", "100.64.0.10"],
+      }),
+      probeTailscale: async () => ({
+        cliAvailable: true,
+        running: true,
+        selfIp: "100.64.0.10",
+        dnsName: "mac-mini.tail1234.ts.net",
+        addresses: ["100.64.0.10"],
+        peers: [],
+      }),
+      setSessionCookie: setSessionCookieMock,
+      triggerEnroll: triggerEnrollMock,
+      allowLoopbackJoin: true,
+    });
+    cleanups.push(async () => {
+      await mesh.stop();
+      const { rm } = await import("node:fs/promises");
+      await rm(tmpDir, { recursive: true, force: true });
+    });
+
+    await mesh.start(ctx);
+
+    // Enable Hub on an ephemeral local port via custom port.
+    const enabled = await mesh.runCommand({
+      op: "config.update",
+      patch: { enabled: true, port: 48229 },
+    });
+    expect(enabled.mode).toBe("local_hub");
+    expect(enabled.hubRunning).toBe(true);
+    expect(enabled.hubListenPort).toBe(48229);
+    expect(enabled.hubUrls[0]).toBe("http://mac-mini.tail1234.ts.net:48229");
+
+    // Generate join invite.
+    const withInvite = await mesh.runCommand({ op: "invite.create" });
+    expect(withInvite.invite?.inviteToken.startsWith(MESH_INVITE_PREFIX)).toBe(
+      true,
+    );
+
+    // Join another remote Hub via invite token.
+    const remoteInvite = encodeMeshInvite({
+      hubUrl: `http://127.0.0.1:${remotePort}`,
+      code: "b".repeat(43),
+      hostName: "Remote Hub",
+      expiresAt: Date.now() + 60_000,
+    });
+    const joined = await mesh.runCommand({
+      op: "hub.join",
+      target: remoteInvite,
+    });
+    expect(setSessionCookieMock).toHaveBeenCalledWith(
+      `http://127.0.0.1:${remotePort}`,
+      "remote_session_cookie_123",
+    );
+    expect(setServerMock).toHaveBeenCalledWith(
+      `http://127.0.0.1:${remotePort}`,
+    );
+    expect(triggerEnrollMock).toHaveBeenCalledOnce();
+    expect(joined.hubRunning).toBe(false);
+
+    // Switch back to local server.
+    await mesh.runCommand({ op: "hub.leaveToLocal" });
+    expect(switchToLocalMock).toHaveBeenCalledOnce();
+  });
+
+  it("refuses non-Tailscale public origins and respects user cancellation on hub.join", async () => {
+    const tmpDir = `${process.cwd()}/.linger-test-mesh-sec-${Date.now()}`;
+    const config = new ConfigStore(`${tmpDir}/config.json`, {
+      serverUrl: "http://127.0.0.1:3000",
+      localServer: true,
+    });
+    const bus = new EventBus();
+    const setServerMock = vi.fn(() => true);
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: (name: string) =>
+        name === "WindowManager" ? { setServer: setServerMock } : undefined,
+    } as unknown as ModuleContext;
+
+    const confirmJoin = vi.fn(async () => false);
+    const mesh = new TailscaleMeshModule({
+      resolveLocalEndpoints: async () => ({
+        webOrigin: "http://127.0.0.1:3000",
+        teamhubUrl: "http://127.0.0.1:8080",
+        root: tmpDir,
+      }),
+      discoverAddresses: () => ({
+        lan: [],
+        tailscale: ["100.64.0.10"],
+        allIps: ["127.0.0.1", "100.64.0.10"],
+      }),
+      probeTailscale: async () => ({
+        cliAvailable: false,
+        running: true,
+        selfIp: "100.64.0.10",
+        addresses: ["100.64.0.10"],
+        peers: [],
+      }),
+      confirmJoin,
+    });
+    cleanups.push(async () => {
+      await mesh.stop();
+      const { rm } = await import("node:fs/promises");
+      await rm(tmpDir, { recursive: true, force: true });
+    });
+
+    await mesh.start(ctx);
+
+    await expect(
+      mesh.runCommand({
+        op: "hub.join",
+        target: "https://attacker.example.com",
+      }),
+    ).rejects.toThrow("Tailscale addresses");
+    expect(confirmJoin).not.toHaveBeenCalled();
+    expect(setServerMock).not.toHaveBeenCalled();
+
+    // Valid Tailscale target cancelled in the native confirmation dialog does not switch.
+    await mesh.runCommand({
+      op: "hub.join",
+      target: "http://100.64.0.99:48220",
+    });
+    expect(confirmJoin).toHaveBeenCalledWith(
+      "http://100.64.0.99:48220",
+      undefined,
+    );
+    expect(setServerMock).not.toHaveBeenCalled();
+  });
+});

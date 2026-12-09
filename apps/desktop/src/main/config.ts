@@ -42,6 +42,13 @@ const mobileCompanionConfig = z.object({
 });
 export type MobileCompanionConfig = z.infer<typeof mobileCompanionConfig>;
 
+const tailscaleMeshConfig = z.object({
+  enabled: z.boolean().default(false),
+  port: z.number().int().min(1024).max(65535).default(48220),
+  customHost: z.string().trim().min(1).max(255).optional(),
+});
+export type TailscaleMeshConfig = z.infer<typeof tailscaleMeshConfig>;
+
 const hudIslandConfig = z.object({
   enabled: z.boolean().default(false),
   anchor: z.enum(["top-center", "bottom-right"]).default("top-center"),
@@ -159,6 +166,7 @@ const desktopConfig = z.object({
     })
     .optional(),
   mobileCompanion: mobileCompanionConfig.optional().catch(undefined),
+  tailscaleMesh: tailscaleMeshConfig.optional().catch(undefined),
   hudIsland: hudIslandConfig.optional().catch(undefined),
   // Global keyboard shortcut preferences; omitted on older configs so the
   // non-conflicting default applies cleanly.

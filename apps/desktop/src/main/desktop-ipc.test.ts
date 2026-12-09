@@ -63,6 +63,10 @@ const fixture = async (
       runCommand: (command: unknown) => Promise<unknown>;
       show: () => void;
     };
+    tailscaleMesh?: {
+      state: () => unknown;
+      runCommand: (command: unknown) => Promise<unknown>;
+    };
     globalShortcut?: {
       state: () => unknown;
       update: (patch: unknown) => unknown;
@@ -268,6 +272,9 @@ const fixture = async (
         ...(options.tray ? { tray: options.tray } : {}),
         ...(options.mobileCompanion
           ? { mobileCompanion: options.mobileCompanion as never }
+          : {}),
+        ...(options.tailscaleMesh
+          ? { tailscaleMesh: options.tailscaleMesh as never }
           : {}),
         artifactFolders,
         piPrewarmer,
@@ -1359,6 +1366,66 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
       IPC.mobileCompanionRun,
       IPC.mobileCompanionOpenWindow,
     ]) {
+      expect(() =>
+        f.invoke(channel, "https://evil.example.com", { op: "refresh" }),
+      ).toThrow("Not allowed");
+      expect(() =>
+        f.invokeSubframe(channel, SERVER, { op: "refresh" }),
+      ).toThrow("Not allowed");
+    }
+    await f.host.stop("quit");
+  });
+
+  it("bridges tailscaleMesh state, commands, and live pushes for main-frame same-origin pages only", async () => {
+    let meshState = {
+      mode: "local_hub",
+      hubRunning: false,
+      hubUrls: ["http://100.64.10.1:48220"],
+      hostName: "Mac Mini",
+      hasLocalInstance: true,
+      tailscale: {
+        cliAvailable: true,
+        running: true,
+        selfIp: "100.64.10.1",
+        addresses: ["100.64.10.1"],
+        peers: [],
+      },
+      config: { enabled: false, port: 48220 },
+      activeConnections: 0,
+    };
+    const tailscaleMesh = {
+      state: vi.fn(() => meshState),
+      runCommand: vi.fn(async (command: unknown) => {
+        if (
+          typeof command === "object" &&
+          command !== null &&
+          (command as { op?: string }).op === "config.update"
+        ) {
+          meshState = { ...meshState, hubRunning: true };
+        }
+        return meshState;
+      }),
+    };
+    const f = await fixture({}, { tailscaleMesh });
+
+    expect(await f.invoke(IPC.tailscaleMeshState)).toEqual(meshState);
+    const updated = await f.invoke(IPC.tailscaleMeshRun, SERVER, {
+      op: "config.update",
+      patch: { enabled: true },
+    });
+    expect(tailscaleMesh.runCommand).toHaveBeenCalledWith({
+      op: "config.update",
+      patch: { enabled: true },
+    });
+    expect(updated).toMatchObject({ hubRunning: true });
+
+    f.bus.emit("tailscale-mesh.changed");
+    expect(f.send).toHaveBeenLastCalledWith(
+      IPC.tailscaleMeshStateEvent,
+      meshState,
+    );
+
+    for (const channel of [IPC.tailscaleMeshState, IPC.tailscaleMeshRun]) {
       expect(() =>
         f.invoke(channel, "https://evil.example.com", { op: "refresh" }),
       ).toThrow("Not allowed");

@@ -3720,6 +3720,26 @@ export class LocalServerModule implements Module {
   }
 
   /**
+   * Switches the app back from a remote server/Hub to this device's installed
+   * local LingerX instance without disturbing local data, resuming services if
+   * they are not already running.
+   */
+  async switchToLocalServer(): Promise<string> {
+    const record = await this.#readRecord();
+    if (!record) {
+      throw new Error("LingerX is not installed on this computer.");
+    }
+    this.#ctx
+      ?.get<WindowManagerModule>("WindowManager")
+      ?.setServer(record.origin, undefined, { reason: "local_ready" });
+    this.#ctx?.config.update({ localServer: true });
+    if (!this.#origin || !sameOrigin(this.#origin, record.origin)) {
+      void this.#resume(record, this.#abort.signal);
+    }
+    return record.origin;
+  }
+
+  /**
    * Suspends automatic unreachable-server recovery (`watch`, `load_failed`,
    * `retry`) while a V2 release transition or rollback owns service lifecycle.
    *

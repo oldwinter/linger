@@ -9,6 +9,7 @@ import {
   normalizeNoProxy,
   parseProxyUrl,
 } from "@linger/local-installation/service-proxy";
+import { isTailscaleHost } from "./companion/network.js";
 
 // The voice websocket the services open; a PAC script is evaluated for it.
 const SONIOX_URL = "wss://stt-rt.soniox.com/transcribe-websocket";
@@ -228,36 +229,45 @@ export async function processProxyEnv(
   if (!proxyUrl) return { env: {}, source: resolved.source };
 
   const extraNoProxy: string[] = [];
-  if (
-    resolved.source === "system" &&
-    resolveProxy &&
-    options?.directUrls?.length
-  ) {
-    const timeoutMs = options.timeoutMs ?? RESOLVE_TIMEOUT_MS;
+  if (options?.directUrls?.length) {
     const targetsByHost = new Map<string, string>();
     for (const raw of options.directUrls) {
       const target = nonLoopbackProxyHost(raw);
-      if (target && !targetsByHost.has(target.host)) {
+      if (!target) continue;
+      // Tailscale overlay traffic must always stay direct even when a local
+      // HTTP/TUN proxy (e.g. Clash/FlClash/Surge) is active on the host.
+      if (isTailscaleHost(target.host)) {
+        extraNoProxy.push(target.host);
+        continue;
+      }
+      if (!targetsByHost.has(target.host)) {
         targetsByHost.set(target.host, target.url);
       }
     }
-    const checks = await Promise.all(
-      [...targetsByHost.entries()].map(async ([host, url]) => {
-        let promise: Promise<string>;
-        try {
-          promise = resolveProxy(url);
-        } catch {
-          return undefined;
-        }
-        const outcome = await awaitBounded(promise, timeoutMs);
-        return outcome.status === "resolved" &&
-          isDirectResolution(outcome.value)
-          ? host
-          : undefined;
-      }),
-    );
-    for (const host of checks) {
-      if (host) extraNoProxy.push(host);
+    if (
+      resolved.source === "system" &&
+      resolveProxy &&
+      targetsByHost.size > 0
+    ) {
+      const timeoutMs = options.timeoutMs ?? RESOLVE_TIMEOUT_MS;
+      const checks = await Promise.all(
+        [...targetsByHost.entries()].map(async ([host, url]) => {
+          let promise: Promise<string>;
+          try {
+            promise = resolveProxy(url);
+          } catch {
+            return undefined;
+          }
+          const outcome = await awaitBounded(promise, timeoutMs);
+          return outcome.status === "resolved" &&
+            isDirectResolution(outcome.value)
+            ? host
+            : undefined;
+        }),
+      );
+      for (const host of checks) {
+        if (host) extraNoProxy.push(host);
+      }
     }
   }
 
