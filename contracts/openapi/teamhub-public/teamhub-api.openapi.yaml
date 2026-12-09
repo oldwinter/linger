@@ -2239,6 +2239,8 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '409':
           $ref: '../components/common.yaml#/components/responses/Conflict'
+  /v0/tenants/{tenantId}/side-chats:
+    $ref: '../paths/room-side-chats.yaml#/tenantCollection'
   /v0/tenants/{tenantId}/messages/search:
     parameters:
       - $ref: '#/components/parameters/TenantId'

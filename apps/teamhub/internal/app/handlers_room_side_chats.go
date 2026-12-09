@@ -22,6 +22,25 @@ func decodeOptionalJSON(c *gin.Context, target any) error {
 	return err
 }
 
+func (a *App) listTenantSideChats(c *gin.Context) {
+	tenantID := c.Param("tenantId")
+	if !a.requireSpace(c, tenantID) {
+		return
+	}
+	params := contractParams[httpapi.ListTenantSideChatsParams](c)
+	includeArchived := params.IncludeArchived != nil && *params.IncludeArchived
+	result, err := a.collaboration.ListTenantSideChats(
+		c.Request.Context(),
+		currentPrincipal(c).Session.AccountID,
+		tenantID,
+		includeArchived,
+	)
+	if a.notFoundOrError(c, "list tenant Side Chats", err) {
+		return
+	}
+	c.JSON(http.StatusOK, result)
+}
+
 func (a *App) listRoomSideChats(c *gin.Context) {
 	params := contractParams[httpapi.ListRoomSideChatsParams](c)
 	includeArchived := params.IncludeArchived != nil && *params.IncludeArchived
