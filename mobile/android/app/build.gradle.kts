@@ -123,6 +123,9 @@ dependencies {
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
 
+    // Biometric / device-credential App Lock.
+    implementation(libs.androidx.biometric)
+
     testImplementation(libs.junit)
 
     // Phase 2 native LiveKit WebRTC SDK hook (replaces server-sdk-go in Go core):

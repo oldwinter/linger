@@ -117,6 +117,7 @@ fun RoomChatScreen(
     onMarkRead: () -> Unit,
     onShowToast: (message: String, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
     modifier: Modifier = Modifier,
+    returnKeySends: Boolean = false,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -362,6 +363,7 @@ fun RoomChatScreen(
         DesktopMinimalComposer(
             draft = draft,
             webEnabled = webEnabled,
+            returnKeySends = returnKeySends,
             onDraftChange = {
                 draft = it
                 onDraftChange(it)
@@ -1209,6 +1211,7 @@ private fun ApprovalScriptPlate(path: String?, body: String?) {
 private fun DesktopMinimalComposer(
     draft: String,
     webEnabled: Boolean,
+    returnKeySends: Boolean,
     onDraftChange: (String) -> Unit,
     onOpenAttach: () -> Unit,
     onToggleWeb: () -> Unit,
@@ -1253,7 +1256,11 @@ private fun DesktopMinimalComposer(
                 textStyle = TownTheme.typography.body.copy(color = colors.ink),
                 cursorBrush = SolidColor(colors.ink),
                 maxLines = 5,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                // Return sends only when the user opted in (prefs.composer_return_sends);
+                // otherwise Return inserts a newline and the send button sends.
+                keyboardOptions = KeyboardOptions(
+                    imeAction = if (returnKeySends) ImeAction.Send else ImeAction.Default,
+                ),
                 keyboardActions = KeyboardActions(
                     onSend = {
                         if (draft.isNotBlank()) {

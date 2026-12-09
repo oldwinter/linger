@@ -135,7 +135,7 @@ class HostBridge(
                         put("primary_abi", abis.firstOrNull() ?: "arm64-v8a")
                         put("supported_abis", buildJsonArray { abis.forEach { add(JsonPrimitive(it)) } })
                         put("can_install_packages", canInstall)
-                        put("can_self_install", false)
+                        put("can_self_install", true)
                         put("cache_dir", appContext.cacheDir.absolutePath)
                     },
                 )
@@ -147,6 +147,24 @@ class HostBridge(
                     ok = true,
                     data = buildJsonObject { put("can_install_packages", canInstall) },
                 )
+            }
+
+            "updater.openUnknownSources" -> {
+                val granted = ApkInstaller.openUnknownSourcesSettings(appContext)
+                HostCallResponseDto(
+                    ok = true,
+                    data = buildJsonObject { put("can_install_packages", granted) },
+                )
+            }
+
+            "updater.installApk" -> {
+                val path = (req.args["path"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                try {
+                    ApkInstaller.install(appContext, path)
+                    HostCallResponseDto(ok = true, data = buildJsonObject { put("launched", true) })
+                } catch (failure: ApkInstaller.InstallFailure) {
+                    HostCallResponseDto(ok = false, code = failure.code, message = failure.message)
+                }
             }
 
             "shell.openUrl" -> {

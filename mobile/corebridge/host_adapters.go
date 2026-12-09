@@ -337,8 +337,27 @@ func (u hostUpdaterPlatform) OpenUnknownSourcesSettings(_ context.Context) (bool
 }
 
 func (u hostUpdaterPlatform) InstallAPK(_ context.Context, apkPath string) error {
-	_, err := invokeHostOp(u.host, "updater.installApk", map[string]any{"path": apkPath}, nil)
-	return err
+	code, err := invokeHostOp(u.host, "updater.installApk", map[string]any{"path": apkPath}, nil)
+	if err == nil {
+		return nil
+	}
+	return &updater.UpdateError{Code: installErrorCode(code), Message: err.Error(), Cause: err}
+}
+
+// installErrorCode maps native installer failure codes (Android ApkInstaller)
+// onto updater error codes so the UI can tell a missing permission or a
+// signature conflict apart from a generic failure.
+func installErrorCode(hostCode string) updater.ErrorCode {
+	switch hostCode {
+	case "PermissionRequired":
+		return updater.ErrCodePermissionRequired
+	case "SignatureConflict":
+		return updater.ErrCodeSignatureConflict
+	case "Unsupported", "UNSUPPORTED":
+		return updater.ErrCodeUnsupported
+	default:
+		return updater.ErrCodeInstallFailed
+	}
 }
 
 func (u hostUpdaterPlatform) OpenURL(rawURL string) error {

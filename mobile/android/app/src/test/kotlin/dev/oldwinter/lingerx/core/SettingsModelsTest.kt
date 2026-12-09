@@ -1,0 +1,169 @@
+package dev.oldwinter.lingerx.core
+
+import dev.oldwinter.lingerx.R
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.serialization.json.decodeFromJsonElement
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class SettingsModelsTest {
+
+    @Test
+    fun `settings scope decodes Go updater and cache keys plus devices`() {
+        // cache.CacheStats, updater.Snapshot and DownloadProgress have no JSON tags in Go.
+        val raw = """
+            {
+              "prefs": {"theme": "dark", "composer_return_sends": true, "biometric_lock": true},
+              "hosts": [{"id": "h1", "name": "Studio", "mode": "relay", "host_public_key": "pk",
+                         "relay_urls": ["wss://relay.example"], "preferred_route": "relay"}],
+              "companion_devices": [
+                {"device_id": "d1", "device_name": "Pixel", "platform": "android", "is_current": true,
+                 "active_connections": 2},
+                {"device_id": "d2", "device_name": "iPad", "platform": "ios"}
+              ],
+              "cache_stats": {"Rooms": 3, "Messages": 40, "Documents": 2, "Outbox": 1},
+              "update": {"Status": "downloading", "CurrentVersion": "0.4.0", "CanSelfInstall": true,
+                         "Release": {"version": "0.5.0", "tag_name": "v0.5.0"},
+                         "Progress": {"DownloadedBytes": 512, "TotalBytes": 1024, "Percent": 50},
+                         "LastCheckedAt": "0001-01-01T00:00:00Z", "ErrorCode": ""}
+            }
+        """.trimIndent()
+        val scope = CoreBridgeJson.decodeFromString<SettingsScopeDto>(raw)
+
+        assertTrue(scope.prefs.composerReturnSends)
+        assertTrue(scope.prefs.biometricLock)
+        assertEquals(2, scope.companionDevices.size)
+        assertTrue(scope.companionDevices[0].isCurrent)
+        assertFalse(scope.companionDevices[1].isCurrent)
+        assertEquals(46L, scope.cacheStats.totalRows)
+        assertEquals(40L, scope.cacheStats.messages)
+        assertEquals(UpdatePhase.DOWNLOADING, scope.update.phase())
+        assertEquals("0.5.0", scope.update.release?.version)
+        assertEquals(0.5f, scope.update.progress.fraction()!!, 0.0001f)
+        assertTrue(scope.hosts.single().hasRelayConfig())
+        assertEquals(RoutePreference.RELAY, scope.hosts.single().effectivePreferredRoute())
+    }
+
+    @Test
+    fun `missing settings fields fall back to safe defaults`() {
+        val scope = CoreBridgeJson.decodeFromString<SettingsScopeDto>("{}")
+        assertTrue(scope.companionDevices.isEmpty())
+        assertEquals(0L, scope.cacheStats.totalRows)
+        assertEquals(UpdatePhase.UNSUPPORTED, scope.update.phase())
+    }
+
+    @Test
+    fun `updater phase requires self install support`() {
+        assertEquals(UpdatePhase.UNSUPPORTED, UpdaterSnapshotDto(status = "available").phase())
+        assertEquals(UpdatePhase.AVAILABLE, UpdaterSnapshotDto(status = "available", canSelfInstall = true).phase())
+        assertEquals(
+            UpdatePhase.PERMISSION_NEEDED,
+            UpdaterSnapshotDto(status = "permission_needed", canSelfInstall = true).phase(),
+        )
+        assertEquals(UpdatePhase.IDLE, UpdaterSnapshotDto(status = "something_new", canSelfInstall = true).phase())
+    }
+
+    @Test
+    fun `download fraction handles unknown totals`() {
+        assertNull(DownloadProgressDto(downloadedBytes = 10, totalBytes = 0, percent = -1).fraction())
+        assertEquals(0.25f, DownloadProgressDto(downloadedBytes = 25, totalBytes = 100, percent = -1).fraction()!!, 0.0001f)
+    }
+
+    @Test
+    fun `route options only appear when a host has a non LAN route`() {
+        val lanOnly = HostProfileDto(id = "h", mode = "companion")
+        assertTrue(lanOnly.routeOptions().isEmpty())
+        assertFalse(lanOnly.hasRelayConfig())
+
+        val tailscale = lanOnly.copy(tailscaleUrl = "https://studio.ts.net")
+        assertEquals(listOf("auto", "lan", "tailscale"), tailscale.routeOptions())
+
+        // A relay URL without the pinned host key is not usable (config.HasRelayConfig).
+        val relayNoKey = lanOnly.copy(relayUrl = "wss://relay")
+        assertFalse(relayNoKey.hasRelayConfig())
+
+        val relay = lanOnly.copy(hostPublicKey = "pk", lanNoiseUrls = listOf("tcp://192.168.1.2:48211"))
+        assertEquals(listOf("auto", "lan", "relay"), relay.routeOptions())
+        assertEquals(RoutePreference.AUTO, relay.copy(preferredRoute = "bogus").effectivePreferredRoute())
+        assertEquals(RoutePreference.LAN, relay.copy(preferredRoute = " LAN ").effectivePreferredRoute())
+    }
+
+    @Test
+    fun `token rotation is companion only`() {
+        assertTrue(HostProfileDto(mode = "companion").canRotateToken())
+        assertFalse(HostProfileDto(mode = "relay").canRotateToken())
+        assertFalse(HostProfileDto(mode = "direct").canRotateToken())
+    }
+
+    @Test
+    fun `relay QR payloads route to relay pairing`() {
+        assertTrue(QrDecodeResultDto(found = true, isPairingUri = true, mode = "relay").isRelayPairing())
+        assertFalse(QrDecodeResultDto(found = true, isPairingUri = true, mode = "companion").isRelayPairing())
+        assertFalse(QrDecodeResultDto(found = true, isPairingUri = false, mode = "relay").isRelayPairing())
+    }
+
+    @Test
+    fun `byte sizes format compactly`() {
+        assertEquals("512 B", formatByteSize(512))
+        assertEquals("1.5 KB", formatByteSize(1536))
+        assertEquals("12.0 MB", formatByteSize(12L * 1024 * 1024))
+    }
+
+    @Test
+    fun `apk installer only accepts apks inside the updates cache`() {
+        val root = File("/data/cache/linger-core/updates").path
+        assertTrue(ApkInstaller.isInsideUpdatesDir(root, "$root/lingerx-0.5.0-arm64.apk"))
+        assertFalse(ApkInstaller.isInsideUpdatesDir(root, "$root/notes.txt"))
+        assertFalse(ApkInstaller.isInsideUpdatesDir(root, "/data/cache/linger-core/updates-evil/x.apk"))
+        assertFalse(ApkInstaller.isInsideUpdatesDir(root, "/sdcard/Download/x.apk"))
+    }
+
+    @Test
+    fun `preview mode applies preference changes locally without dispatching`() {
+        var state = LingerUiState(
+            nativeCoreActive = false,
+            settingsScope = SettingsScopeDto(
+                hosts = listOf(HostProfileDto(id = "h1", hostPublicKey = "pk", relayUrl = "wss://r")),
+            ),
+        )
+        val messages = mutableListOf<Pair<String, Boolean>>()
+        val dispatched = mutableListOf<String>()
+        val controller = SettingsController(
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            currentState = { state },
+            updateState = { transform -> state = transform(state) },
+            refresh = {},
+            showMessage = { msg, isError -> messages += msg to isError },
+            strings = { resId -> if (resId == R.string.settings_core_unavailable) "unavailable" else "other" },
+            onHostSwitched = {},
+            onSignedOut = {},
+            dispatch = { type, _ ->
+                dispatched += type
+                ActionResponseDto(ok = true)
+            },
+        )
+
+        controller.setComposerReturnSends(true)
+        controller.setPreferredRoute(state.settingsScope.hosts.single(), RoutePreference.RELAY)
+        controller.clearCache()
+
+        assertTrue(state.core.composerReturnSends)
+        assertTrue(state.settingsScope.prefs.composerReturnSends)
+        assertEquals(RoutePreference.RELAY, state.settingsScope.hosts.single().preferredRoute)
+        assertTrue(dispatched.isEmpty())
+        assertEquals(listOf("unavailable" to true), messages)
+    }
+
+    @Test
+    fun `diagnostics scope decodes report text`() {
+        val el = CoreBridgeJson.parseToJsonElement("""{"text":"LingerX diag","cache_stats":{"Rooms":1}}""")
+        val dto = CoreBridgeJson.decodeFromJsonElement<DiagnosticsScopeDto>(el)
+        assertEquals("LingerX diag", dto.text)
+        assertEquals(1L, dto.cacheStats.rooms)
+    }
+}

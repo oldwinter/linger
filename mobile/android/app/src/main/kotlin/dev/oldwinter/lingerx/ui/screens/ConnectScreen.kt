@@ -90,6 +90,7 @@ import dev.oldwinter.lingerx.core.PairProbeDto
 import dev.oldwinter.lingerx.core.QrDecodeResultDto
 import dev.oldwinter.lingerx.core.QrFrameSampler
 import dev.oldwinter.lingerx.core.QrScanCooldown
+import dev.oldwinter.lingerx.core.isRelayPairing
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
@@ -140,6 +141,7 @@ fun ConnectScreen(
     onProbePin: (baseUrl: String, allowPlainHttp: Boolean) -> Unit = { _, _ -> },
     onClearPinProbe: () -> Unit = {},
     onPairWithUri: (uri: String, allowPlainHttp: Boolean) -> Unit,
+    onPairWithRelayUri: (uri: String) -> Unit = { uri -> onPairWithUri(uri, false) },
     onDirectLogin: (url: String, email: String, password: String, allowPlainHttp: Boolean) -> Unit,
     onSelectTheme: (String) -> Unit,
     onSelectLanguage: (String) -> Unit,
@@ -154,6 +156,7 @@ fun ConnectScreen(
     var flashOn by remember { mutableStateOf(false) }
     var activeSheet by remember { mutableStateOf(ConnectSheetMode.NONE) }
     var selectedPinHost by remember { mutableStateOf(discovered.firstOrNull()) }
+    var autoProbePin by remember { mutableStateOf(false) }
     var scanNotice by remember { mutableStateOf(QrScanNotice.NONE) }
     var scanNoticeSeq by remember { mutableStateOf(0) }
 
@@ -197,7 +200,11 @@ fun ConnectScreen(
                         haptics?.confirm()
                         scanNotice = QrScanNotice.DETECTED
                         scanNoticeSeq += 1
-                        onPairWithUri(decoded.text, false)
+                        if (decoded.isRelayPairing()) {
+                            onPairWithRelayUri(decoded.text)
+                        } else {
+                            onPairWithUri(decoded.text, false)
+                        }
                     } else if (decoded.found) {
                         haptics?.tick()
                         scanNotice = QrScanNotice.UNRECOGNIZED
@@ -380,7 +387,11 @@ fun ConnectScreen(
                                         .background(colors.successDot),
                                 )
                                 Text(
-                                    text = stringResource(R.string.status_online),
+                                    text = if (discovered.size > 1) {
+                                        stringResource(R.string.settings_connect_nearby_count, discovered.size)
+                                    } else {
+                                        stringResource(R.string.status_online)
+                                    },
                                     style = TownTheme.typography.badge,
                                     color = colors.successText,
                                 )
@@ -390,102 +401,27 @@ fun ConnectScreen(
 
                     Spacer(Modifier.height(8.dp))
 
-                    // Single clean nearby desktop row
-                    if (primaryHost != null) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(colors.muted)
-                                .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(colors.surface),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                TownIcon(
-                                    resId = R.drawable.ic_town_cpu,
-                                    contentDescription = null,
-                                    size = 20.dp,
-                                    tint = colors.ink,
-                                )
-                            }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = primaryHost.name.ifBlank { primaryHost.host },
-                                    style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
-                                    color = colors.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    // Never claim TLS for a plain-HTTP host (#622).
-                                    text = stringResource(
-                                        if (primaryHost.tls) R.string.connect_lan_tls else R.string.connect_lan_http,
-                                    ),
-                                    style = TownTheme.typography.meta,
-                                    color = colors.inkMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-
-                            // 44dp accessible touch target around the crisp Pair pill
-                            Box(
-                                modifier = Modifier
-                                    .heightIn(min = TownTheme.spacing.touchTarget)
-                                    .clip(CircleShape)
-                                    .clickable(enabled = !busy, role = Role.Button) {
+                    // Every mDNS-discovered desktop; tapping one prefills and probes PIN pairing.
+                    if (discovered.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            discovered.forEach { found ->
+                                DiscoveredHostRow(
+                                    host = found,
+                                    busy = busy,
+                                    onPair = {
                                         haptics?.confirm()
-                                        selectedPinHost = primaryHost
+                                        selectedPinHost = found
                                         if (
-                                            primaryHost.hostId == "host_studio_mac" &&
-                                            primaryHost.tlsFingerprint?.startsWith("DEMO-") == true
+                                            found.hostId == "host_studio_mac" &&
+                                            found.tlsFingerprint?.startsWith("DEMO-") == true
                                         ) {
-                                            onPairHost(primaryHost)
+                                            onPairHost(found)
                                         } else {
+                                            autoProbePin = true
                                             activeSheet = ConnectSheetMode.PIN
                                         }
-                                    }
-                                    .padding(horizontal = 4.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .height(34.dp)
-                                        .clip(CircleShape)
-                                        .background(if (busy) colors.ink.copy(alpha = 0.80f) else colors.ink)
-                                        .padding(horizontal = 15.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    if (busy) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(14.dp),
-                                            strokeWidth = 1.8.dp,
-                                            color = colors.onPrimary,
-                                        )
-                                        Text(
-                                            text = stringResource(R.string.connect_pairing_busy),
-                                            style = TownTheme.typography.button,
-                                            color = colors.onPrimary,
-                                            maxLines = 1,
-                                        )
-                                    } else {
-                                        Text(
-                                            text = stringResource(R.string.connect_pair_action),
-                                            style = TownTheme.typography.button,
-                                            color = colors.onPrimary,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
+                                    },
+                                )
                             }
                         }
                     } else {
@@ -517,6 +453,7 @@ fun ConnectScreen(
                         trailingHint = "PIN",
                         onClick = {
                             selectedPinHost = primaryHost
+                            autoProbePin = false
                             activeSheet = ConnectSheetMode.PIN
                         },
                     )
@@ -617,6 +554,7 @@ fun ConnectScreen(
         ConnectSheetMode.PIN -> {
             PinPairSheet(
                 defaultUrl = selectedPinHost?.baseUrl.orEmpty().ifBlank { "https://192.168.1.42:48210" },
+                autoProbe = autoProbePin && !selectedPinHost?.baseUrl.isNullOrBlank(),
                 busy = busy,
                 probe = pinProbe,
                 probeBusy = pinProbeBusy,
@@ -931,6 +869,97 @@ private fun OptionalCameraPreview(
 }
 
 @Composable
+private fun DiscoveredHostRow(
+    host: DiscoveredHostDto,
+    busy: Boolean,
+    onPair: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.muted)
+            .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.surface),
+            contentAlignment = Alignment.Center,
+        ) {
+            TownIcon(
+                resId = R.drawable.ic_town_cpu,
+                contentDescription = null,
+                size = 20.dp,
+                tint = colors.ink,
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = host.name.ifBlank { host.host },
+                style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                // Never claim TLS for a plain-HTTP host (#622).
+                text = buildString {
+                    append(stringResource(if (host.tls) R.string.connect_lan_tls else R.string.connect_lan_http))
+                    if (!host.pairingOpen) {
+                        append(" · ")
+                        append(stringResource(R.string.settings_connect_pairing_closed))
+                    }
+                },
+                style = TownTheme.typography.meta,
+                color = colors.inkMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        // 44dp accessible touch target around the crisp Pair pill
+        Box(
+            modifier = Modifier
+                .heightIn(min = TownTheme.spacing.touchTarget)
+                .clip(CircleShape)
+                .clickable(enabled = !busy, role = Role.Button, onClick = onPair)
+                .padding(horizontal = 4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                modifier = Modifier
+                    .height(34.dp)
+                    .clip(CircleShape)
+                    .background(if (busy) colors.ink.copy(alpha = 0.80f) else colors.ink)
+                    .padding(horizontal = 15.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 1.8.dp,
+                        color = colors.onPrimary,
+                    )
+                }
+                Text(
+                    text = stringResource(if (busy) R.string.connect_pairing_busy else R.string.connect_pair_action),
+                    style = TownTheme.typography.button,
+                    color = colors.onPrimary,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ConnectActionRow(
     iconRes: Int,
     label: String,
@@ -1044,6 +1073,7 @@ private fun AllowHttpToggleRow(
 @Composable
 private fun PinPairSheet(
     defaultUrl: String,
+    autoProbe: Boolean,
     busy: Boolean,
     probe: PairProbeDto?,
     probeBusy: Boolean,
@@ -1064,6 +1094,15 @@ private fun PinPairSheet(
     val needsProbe = !isPlainHttp && verified == null
     val plainHttpAllowed = !isPlainHttp || allowHttp
     val canSubmit = url.isNotBlank() && pin.length == 6 && !busy && !needsProbe && plainHttpAllowed
+
+    // A discovered desktop already supplied the address, so verify it right away.
+    LaunchedEffect(Unit) {
+        val target = url.trim()
+        if (autoProbe && target.isNotEmpty() && !target.lowercase().startsWith("http://")) {
+            probedUrl = target
+            onProbe(target, false)
+        }
+    }
 
     TownModalSheet(
         onDismissRequest = onDismiss,

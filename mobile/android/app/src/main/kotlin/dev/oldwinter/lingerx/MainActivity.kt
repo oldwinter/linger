@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -55,7 +54,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.fragment.app.FragmentActivity
 import dev.oldwinter.lingerx.core.AppRoute
+import dev.oldwinter.lingerx.core.BiometricLock
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
@@ -63,6 +64,7 @@ import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
 import dev.oldwinter.lingerx.ui.components.TownToastBar
+import dev.oldwinter.lingerx.ui.screens.BiometricLockScreen
 import dev.oldwinter.lingerx.ui.screens.ConnectScreen
 import dev.oldwinter.lingerx.ui.screens.LibraryScreen
 import dev.oldwinter.lingerx.ui.screens.LiveApprovalsScreen
@@ -89,10 +91,12 @@ private data class ActiveToastPayload(
     val onDismiss: () -> Unit,
 )
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private val viewModel: LingerAppViewModel by viewModels()
     private var cameraGranted by mutableStateOf(false)
+    private var biometricAvailable by mutableStateOf(false)
+    private var unlocking = false
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -232,6 +236,7 @@ class MainActivity : ComponentActivity() {
                                     viewModel = viewModel,
                                     isDark = isDark,
                                     cameraGranted = cameraGranted,
+                                    biometricAvailable = biometricAvailable,
                                     onRequestCameraPermission = {
                                         cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                     },
@@ -271,6 +276,18 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         }
+
+                        // App Lock cover: the Go core sets biometric_locked on cold start
+                        // and on suspend while prefs.biometric_lock is on.
+                        val locked = state.core.biometricLocked && state.core.prefs.biometricLock
+                        val lockTitle = stringResource(R.string.settings_lock_title)
+                        val lockSubtitle = stringResource(R.string.settings_lock_subtitle)
+                        LaunchedEffect(locked) {
+                            if (locked) promptUnlock(lockTitle, lockSubtitle)
+                        }
+                        if (locked) {
+                            BiometricLockScreen(onUnlock = { promptUnlock(lockTitle, lockSubtitle) })
+                        }
                     }
                 }
             }
@@ -285,7 +302,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        biometricAvailable = BiometricLock.isAvailable(this)
         viewModel.setSuspended(false)
+    }
+
+    private fun promptUnlock(title: String, subtitle: String) {
+        if (unlocking) return
+        unlocking = true
+        BiometricLock.prompt(this, title, subtitle) { success ->
+            unlocking = false
+            if (success) viewModel.settings.reportBiometricLocked(false)
+        }
     }
 
     override fun onStop() {
@@ -385,6 +412,7 @@ private fun LingerRootRouter(
     viewModel: LingerAppViewModel,
     isDark: Boolean,
     cameraGranted: Boolean,
+    biometricAvailable: Boolean,
     onRequestCameraPermission: () -> Unit,
 ) {
     var lastMainTab by remember { mutableStateOf(RootTab.ROOMS) }
@@ -494,6 +522,7 @@ private fun LingerRootRouter(
                     onPairWithUri = { uri, allowHttp ->
                         viewModel.pairWithUri(uri, allowHttp)
                     },
+                    onPairWithRelayUri = { uri -> viewModel.pairWithUri(uri, relay = true) },
                     onDirectLogin = { url, email, pass, allowHttp ->
                         viewModel.loginDirect(url, email, pass, allowHttp)
                     },
@@ -525,6 +554,7 @@ private fun LingerRootRouter(
                     },
                     onTogglePin = { pinned -> viewModel.toggleRoomPin(dest.roomId, pinned) },
                     onMarkRead = { viewModel.markRoomRead(dest.roomId) },
+                    returnKeySends = state.core.composerReturnSends || state.core.prefs.composerReturnSends,
                     onShowToast = { msg, actionLabel, onAction ->
                         viewModel.showToast(
                             message = msg,
@@ -622,17 +652,24 @@ private fun LingerRootRouter(
                                 },
                             )
 
-                            RootTab.MORE -> MoreScreen(
-                                core = state.core,
-                                nativeCoreActive = state.nativeCoreActive,
-                                onSelectTheme = { viewModel.setThemePreference(it) },
-                                onSelectLanguage = { viewModel.setLanguagePreference(it) },
-                                onToggleHaptics = { viewModel.setHapticsEnabled(it) },
-                                onRefresh = { viewModel.refreshAll() },
-                                onOpenConnect = { viewModel.openConnect() },
-                                onDisconnect = { viewModel.disconnectHost() },
-                                onShowToast = { viewModel.showToast(it) },
-                            )
+                            RootTab.MORE -> {
+                                val settingsUi by viewModel.settings.ui.collectAsState()
+                                MoreScreen(
+                                    core = state.core,
+                                    settings = state.settingsScope,
+                                    settingsUi = settingsUi,
+                                    controller = viewModel.settings,
+                                    nativeCoreActive = state.nativeCoreActive,
+                                    biometricAvailable = biometricAvailable,
+                                    onSelectTheme = { viewModel.setThemePreference(it) },
+                                    onSelectLanguage = { viewModel.setLanguagePreference(it) },
+                                    onToggleHaptics = { viewModel.setHapticsEnabled(it) },
+                                    onRefresh = { viewModel.refreshAll() },
+                                    onOpenConnect = { viewModel.openConnect() },
+                                    onDisconnect = { viewModel.disconnectHost() },
+                                    onShowToast = { viewModel.showToast(it) },
+                                )
+                            }
                         }
                     }
 
