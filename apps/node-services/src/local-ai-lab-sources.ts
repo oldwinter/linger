@@ -1,3 +1,4 @@
+import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -81,28 +82,48 @@ function stripOptionalQuotes(value: string): string {
   return trimmed;
 }
 
+function resolveMaxDocuments(
+  requested: number | undefined,
+  fallback: number,
+): number {
+  if (requested === undefined || !Number.isFinite(requested)) {
+    return fallback;
+  }
+  const truncated = Math.trunc(requested);
+  if (truncated < 1) {
+    return fallback;
+  }
+  return truncated;
+}
+
 function parseMarkdownFrontmatter(raw: string): {
   readonly title?: string;
   readonly tags: readonly string[];
   readonly body: string;
 } {
   const normalized = raw.replaceAll("\r\n", "\n");
-  if (!normalized.startsWith("---\n")) {
+  const lines = normalized.split("\n");
+  if (!/^---[ \t]*$/u.test(lines[0] ?? "")) {
     return { tags: [], body: normalized };
   }
-  const closingIdx = normalized.indexOf("\n---", 4);
-  if (closingIdx < 0) {
+  let closingLineIdx = -1;
+  for (let i = 1; i < lines.length; i += 1) {
+    if (/^---[ \t]*$/u.test(lines[i] ?? "")) {
+      closingLineIdx = i;
+      break;
+    }
+  }
+  if (closingLineIdx < 0) {
     return { tags: [], body: normalized };
   }
-  const headerBlock = normalized.slice(4, closingIdx);
-  const afterFence = normalized.slice(closingIdx + 4);
-  const body = afterFence.startsWith("\n") ? afterFence.slice(1) : afterFence;
+  const headerLines = lines.slice(1, closingLineIdx);
+  const body = lines.slice(closingLineIdx + 1).join("\n");
 
   let title: string | undefined;
   const tags: string[] = [];
   let readingTagList = false;
 
-  for (const rawLine of headerBlock.split("\n")) {
+  for (const rawLine of headerLines) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
 
@@ -186,9 +207,123 @@ async function readSafeSubdirEntries(
   }
 }
 
+async function resolveConfinedDirectory(
+  realRoot: string,
+  baseDir: string,
+  relativeSegments: readonly string[],
+): Promise<string | null> {
+  let current = baseDir;
+  for (const segment of relativeSegments) {
+    if (
+      !segment ||
+      segment === "." ||
+      segment === ".." ||
+      segment.includes("/") ||
+      segment.includes("\\")
+    ) {
+      return null;
+    }
+    const nextPath = path.join(current, segment);
+    if (!isConfinedWithin(realRoot, nextPath)) return null;
+    let stat: Awaited<ReturnType<typeof fs.lstat>>;
+    try {
+      stat = await fs.lstat(nextPath);
+    } catch {
+      return null;
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return null;
+    let realNext: string;
+    try {
+      realNext = await fs.realpath(nextPath);
+    } catch {
+      return null;
+    }
+    if (!isConfinedWithin(realRoot, realNext)) return null;
+    current = realNext;
+  }
+  return current;
+}
+
+async function readConfinedMarkdownFile(
+  realRoot: string,
+  realFolderPath: string,
+  fileName: string,
+): Promise<{
+  readonly content: string;
+  readonly mtime: Date;
+  readonly mtimeMs: number;
+} | null> {
+  if (
+    !fileName ||
+    fileName === "." ||
+    fileName === ".." ||
+    fileName.includes("/") ||
+    fileName.includes("\\")
+  ) {
+    return null;
+  }
+  const filePath = path.join(realFolderPath, fileName);
+  if (!isConfinedWithin(realRoot, filePath)) return null;
+  let fileStat: Awaited<ReturnType<typeof fs.lstat>>;
+  try {
+    fileStat = await fs.lstat(filePath);
+  } catch {
+    return null;
+  }
+  if (
+    fileStat.isSymbolicLink() ||
+    !fileStat.isFile() ||
+    fileStat.size <= 0 ||
+    fileStat.size > MAX_SOURCE_FILE_BYTES
+  ) {
+    return null;
+  }
+  let realFilePath: string;
+  try {
+    realFilePath = await fs.realpath(filePath);
+  } catch {
+    return null;
+  }
+  if (
+    !isConfinedWithin(realRoot, realFilePath) ||
+    !isConfinedWithin(realFolderPath, realFilePath)
+  ) {
+    return null;
+  }
+
+  const noFollowFlag = Number.isInteger(fsConstants.O_NOFOLLOW)
+    ? fsConstants.O_NOFOLLOW
+    : 0;
+  let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+  try {
+    handle = await fs.open(realFilePath, fsConstants.O_RDONLY | noFollowFlag);
+    const handleStat = await handle.stat();
+    if (
+      !handleStat.isFile() ||
+      handleStat.size <= 0 ||
+      handleStat.size > MAX_SOURCE_FILE_BYTES
+    ) {
+      return null;
+    }
+    const content = await handle.readFile("utf8");
+    return {
+      content,
+      mtime: handleStat.mtime,
+      mtimeMs: handleStat.mtimeMs,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (handle) {
+      await handle.close().catch(() => undefined);
+    }
+  }
+}
+
 async function scanLocalMemoryWikiDocuments(
   memoryContextRoot: string,
-  maxDocuments: number,
+  requestedMaxDocuments: number | undefined,
+  defaultMaxDocuments: number,
 ): Promise<readonly DiscoveredLocalMarkdownDoc[]> {
   const trimmedRoot = memoryContextRoot.trim();
   if (!trimmedRoot) return [];
@@ -203,47 +338,47 @@ async function scanLocalMemoryWikiDocuments(
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     return [];
   }
+  let realRoot: string;
+  try {
+    realRoot = await fs.realpath(resolvedRoot);
+  } catch {
+    return [];
+  }
 
-  const agentDirs = (await readSafeSubdirEntries(resolvedRoot))
-    .filter((name) => !name.startsWith("."))
-    .slice(0, MAX_AGENT_WORKSPACES);
+  const candidateAgentDirs = (await readSafeSubdirEntries(realRoot)).filter(
+    (name) => !name.startsWith("."),
+  );
 
   const discovered: DiscoveredLocalMarkdownDoc[] = [];
   const seenContentKeys = new Set<string>();
+  let activeWorkspacesScanned = 0;
 
-  for (const agentDirName of agentDirs) {
-    const agentPath = path.join(resolvedRoot, agentDirName);
-    if (!isConfinedWithin(resolvedRoot, agentPath)) continue;
-    let agentStat: Awaited<ReturnType<typeof fs.lstat>>;
-    try {
-      agentStat = await fs.lstat(agentPath);
-    } catch {
-      continue;
-    }
-    if (agentStat.isSymbolicLink() || !agentStat.isDirectory()) continue;
+  for (const agentDirName of candidateAgentDirs) {
+    if (activeWorkspacesScanned >= MAX_AGENT_WORKSPACES) break;
 
-    const memoryDir = path.join(agentPath, "memory");
-    if (!isConfinedWithin(resolvedRoot, memoryDir)) continue;
-    let memoryStat: Awaited<ReturnType<typeof fs.lstat>>;
-    try {
-      memoryStat = await fs.lstat(memoryDir);
-    } catch {
-      continue;
-    }
-    if (memoryStat.isSymbolicLink() || !memoryStat.isDirectory()) continue;
+    const realAgentPath = await resolveConfinedDirectory(realRoot, realRoot, [
+      agentDirName,
+    ]);
+    if (!realAgentPath) continue;
+
+    const realMemoryDir = await resolveConfinedDirectory(
+      realRoot,
+      realAgentPath,
+      ["memory"],
+    );
+    if (!realMemoryDir) continue;
+
+    activeWorkspacesScanned += 1;
 
     for (const folder of WIKI_SOURCE_FOLDERS) {
-      const folderPath = path.join(memoryDir, folder.relativeDir);
-      if (!isConfinedWithin(resolvedRoot, folderPath)) continue;
-      let folderStat: Awaited<ReturnType<typeof fs.lstat>>;
-      try {
-        folderStat = await fs.lstat(folderPath);
-      } catch {
-        continue;
-      }
-      if (folderStat.isSymbolicLink() || !folderStat.isDirectory()) continue;
+      const realFolderPath = await resolveConfinedDirectory(
+        realRoot,
+        realMemoryDir,
+        folder.relativeDir.split("/"),
+      );
+      if (!realFolderPath) continue;
 
-      const fileNames = await readSafeSubdirEntries(folderPath);
+      const fileNames = await readSafeSubdirEntries(realFolderPath);
       for (const fileName of fileNames) {
         if (
           fileName.startsWith(".") ||
@@ -252,31 +387,14 @@ async function scanLocalMemoryWikiDocuments(
         ) {
           continue;
         }
-        const filePath = path.join(folderPath, fileName);
-        if (!isConfinedWithin(resolvedRoot, filePath)) continue;
-        let fileStat: Awaited<ReturnType<typeof fs.lstat>>;
-        try {
-          fileStat = await fs.lstat(filePath);
-        } catch {
-          continue;
-        }
-        if (
-          fileStat.isSymbolicLink() ||
-          !fileStat.isFile() ||
-          fileStat.size <= 0 ||
-          fileStat.size > MAX_SOURCE_FILE_BYTES
-        ) {
-          continue;
-        }
+        const loaded = await readConfinedMarkdownFile(
+          realRoot,
+          realFolderPath,
+          fileName,
+        );
+        if (!loaded) continue;
 
-        let rawContent: string;
-        try {
-          rawContent = await fs.readFile(filePath, "utf8");
-        } catch {
-          continue;
-        }
-
-        const parsed = parseMarkdownFrontmatter(rawContent);
+        const parsed = parseMarkdownFrontmatter(loaded.content);
         const body = parsed.body.trim().slice(0, MAX_CONTENT_CHARS);
         if (body.length === 0) continue;
 
@@ -292,7 +410,8 @@ async function scanLocalMemoryWikiDocuments(
         const tags = Array.from(
           new Set([folder.category, ...parsed.tags]),
         ).slice(0, MAX_TAGS);
-        const id = `wiki_${folder.category}_${sha256Hex(relativeUnderMemory).slice(0, 12)}`;
+        const workspaceRelativePath = `${agentDirName}/${relativeUnderMemory}`;
+        const id = `wiki_${folder.category}_${sha256Hex(workspaceRelativePath).slice(0, 12)}`;
 
         discovered.push({
           id,
@@ -301,9 +420,9 @@ async function scanLocalMemoryWikiDocuments(
           content: body,
           tags,
           existingLinks: extractExistingLinks(body),
-          updatedAt: fileStat.mtime.toISOString(),
-          mtimeMs: fileStat.mtimeMs,
-          sortKey: relativeUnderMemory,
+          updatedAt: loaded.mtime.toISOString(),
+          mtimeMs: loaded.mtimeMs,
+          sortKey: workspaceRelativePath,
           dedupeKey,
         });
       }
@@ -315,7 +434,7 @@ async function scanLocalMemoryWikiDocuments(
     return left.sortKey.localeCompare(right.sortKey, "en");
   });
 
-  const limit = Math.max(1, Math.trunc(maxDocuments));
+  const limit = resolveMaxDocuments(requestedMaxDocuments, defaultMaxDocuments);
   return discovered.slice(0, limit);
 }
 
@@ -329,7 +448,8 @@ export async function loadLocalWikiDocumentsForSelfRefine(
 ): Promise<readonly SelfRefineDocument[]> {
   const docs = await scanLocalMemoryWikiDocuments(
     memoryContextRoot,
-    options?.maxDocuments ?? DEFAULT_SELF_REFINE_LIMIT,
+    options?.maxDocuments,
+    DEFAULT_SELF_REFINE_LIMIT,
   );
   return docs.map((doc) => ({
     id: doc.id,
@@ -352,7 +472,8 @@ export async function loadLocalWikiExcerptsForLoraForge(
 ): Promise<readonly WikiExcerptSource[]> {
   const docs = await scanLocalMemoryWikiDocuments(
     memoryContextRoot,
-    options?.maxDocuments ?? DEFAULT_LORA_WIKI_LIMIT,
+    options?.maxDocuments,
+    DEFAULT_LORA_WIKI_LIMIT,
   );
   return docs.map((doc) => ({
     id: doc.id,
