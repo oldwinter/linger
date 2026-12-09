@@ -7,24 +7,6 @@ import kotlinx.serialization.Serializable
 const val MAX_ATTACHMENT_UPLOAD_BYTES: Long = 25L * 1024L * 1024L
 
 @Serializable
-data class CurrentIdentityDto(
-    val actors: List<ActorDto> = emptyList(),
-)
-
-/** Resolves the signed-in human actor ID for the active tenant (used for reaction toggles). */
-fun CoreScopeDto.currentActorId(): String {
-    val actors = identity?.actors.orEmpty()
-    val tid = tenantId.orEmpty()
-    val matched = if (tid.isNotBlank()) {
-        actors.firstOrNull { it.tenantId == tid }
-    } else {
-        null
-    } ?: actors.firstOrNull()
-    if (matched != null && matched.id.isNotBlank()) return matched.id
-    return if (demoMode) "act_alex" else ""
-}
-
-@Serializable
 data class MessageReactionDto(
     @SerialName("reaction_id") val reactionId: String = "",
     @SerialName("actor_ids") val actorIds: List<String> = emptyList(),

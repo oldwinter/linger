@@ -61,7 +61,6 @@ import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RootTab
-import dev.oldwinter.lingerx.core.currentActorId
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
 import dev.oldwinter.lingerx.ui.components.TownToastBar
@@ -602,6 +601,11 @@ private fun LingerRootRouter(
                     onDecideCard = { decisionId, decision, version ->
                         viewModel.decideCard(dest.roomId, decisionId, decision, version)
                     },
+                    onSubmitDecision = { decisionId, submission, onDone ->
+                        viewModel.submitDecision(dest.roomId, decisionId, submission, onDone)
+                    },
+                    currentActorId = state.core.currentActorId(),
+                    nativeCoreActive = state.nativeCoreActive,
                     onTogglePin = { pinned -> viewModel.toggleRoomPin(dest.roomId, pinned) },
                     onSetParticipation = { status -> viewModel.setRoomParticipation(dest.roomId, status) },
                     onMarkRead = { viewModel.markRoomRead(dest.roomId) },
@@ -609,7 +613,6 @@ private fun LingerRootRouter(
                     returnKeySends = state.core.composerReturnSends || state.core.prefs.composerReturnSends,
                     chatActions = viewModel.chatActions,
                     rooms = state.roomsScope.rooms,
-                    currentActorId = state.core.currentActorId(),
                     parentRoomId = dest.parentRoomId,
                     parentRoomName = dest.parentRoomName,
                     onOpenThread = { threadRoomId ->
@@ -728,6 +731,10 @@ private fun LingerRootRouter(
                                 onDecideCard = { roomId, decId, decision, version ->
                                     viewModel.decideCard(roomId, decId, decision, version)
                                 },
+                                onSubmitDecision = { roomId, decId, submission, onDone ->
+                                    viewModel.submitDecision(roomId, decId, submission, onDone)
+                                },
+                                currentActorId = state.core.currentActorId(),
                                 onReplyTerminal = { term, text -> viewModel.replyBlockedTerminal(term, text) },
                                 onWatchRun = { roomId, runId -> viewModel.openRunWatch(roomId, runId) },
                                 roomNames = state.roomsScope.rooms.associate { it.id to it.name },
