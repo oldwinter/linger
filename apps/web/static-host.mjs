@@ -474,6 +474,7 @@ export function serviceProxyRoutes(environment) {
     "/v0": environment.TEAMHUB_BASE_URL,
     "/api/agent": environment.TEAMHUB_BASE_URL,
     "/api/v1": environment.TEAMHUB_BASE_URL,
+    "/internal/v1/agent-run-tokens/exchange": environment.TEAMHUB_BASE_URL,
     "/v1/voice-companion": environment.TEAMHUB_BASE_URL,
     "/document-collaboration": environment.TEAMHUB_DOCUMENT_RUNTIME_URL,
     "/install": agentService,
@@ -493,18 +494,23 @@ export function createServiceProxy(routes) {
       ([prefix]) => pathname === prefix || pathname.startsWith(`${prefix}/`),
     )?.[1];
   };
-  const forward = (request, target) =>
-    httpRequest({
-      headers: {
-        ...request.headers,
-        host: target.host,
-        "x-forwarded-for": request.socket.remoteAddress ?? "",
-      },
+  const forward = (request, target) => {
+    const headers = {
+      ...request.headers,
+      host: target.host,
+      "x-forwarded-for": request.socket.remoteAddress ?? "",
+    };
+    if (!headers["x-forwarded-host"] && request.headers.host) {
+      headers["x-forwarded-host"] = request.headers.host;
+    }
+    return httpRequest({
+      headers,
       hostname: target.hostname,
       method: request.method,
       path: request.url,
       port: target.port,
     });
+  };
   return {
     request(request, response) {
       const target = targetFor(request.url);

@@ -24,6 +24,7 @@ export declare function serviceProxyRoutes(
   "/v0": string | undefined;
   "/api/agent": string | undefined;
   "/api/v1": string | undefined;
+  "/internal/v1/agent-run-tokens/exchange": string | undefined;
   "/v1/voice-companion": string | undefined;
   "/document-collaboration": string | undefined;
   "/install": string | undefined;
