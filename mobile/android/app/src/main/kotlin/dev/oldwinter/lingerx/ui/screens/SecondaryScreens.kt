@@ -30,8 +30,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,6 +57,7 @@ import dev.oldwinter.lingerx.core.CoreScopeDto
 import dev.oldwinter.lingerx.core.LibraryDocDto
 import dev.oldwinter.lingerx.core.LibraryScopeDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
+import dev.oldwinter.lingerx.core.WikiMemoryController
 import dev.oldwinter.lingerx.core.WorkItemDto
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
@@ -444,11 +448,18 @@ fun LibraryScreen(
     onOpenAgentChat: (agentId: String, agentName: String) -> Unit,
     onOpenSearch: () -> Unit,
     modifier: Modifier = Modifier,
+    wikiMemoryController: WikiMemoryController? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     var activeTab by rememberSaveable { mutableStateOf("agents") }
     val justNowLabel = stringResource(R.string.common_just_now)
+    val fallbackScope = rememberCoroutineScope()
+    val effectiveWikiMemory = wikiMemoryController ?: remember(fallbackScope) {
+        WikiMemoryController(scope = fallbackScope, isNativeCoreActive = { false })
+    }
+    val wikiUi by effectiveWikiMemory.wiki.collectAsState()
+    val memoryUi by effectiveWikiMemory.memory.collectAsState()
 
     val tabs = listOf(
         TownTabItem(
@@ -460,6 +471,16 @@ fun LibraryScreen(
             key = "docs",
             label = stringResource(R.string.library_tab_docs),
             count = docs.size,
+        ),
+        TownTabItem(
+            key = "wiki",
+            label = stringResource(R.string.wiki_tab_label),
+            count = wikiUi.pageCount.takeIf { it > 0 },
+        ),
+        TownTabItem(
+            key = "memory",
+            label = stringResource(R.string.memory_tab_label),
+            count = memoryUi.items.size.takeIf { it > 0 },
         ),
     )
 
@@ -502,7 +523,17 @@ fun LibraryScreen(
             onSelect = { activeTab = it },
         )
 
-        if (activeTab == "agents") {
+        if (activeTab == "wiki") {
+            LibraryWikiTab(
+                controller = effectiveWikiMemory,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
+        } else if (activeTab == "memory") {
+            LibraryMemoryTab(
+                controller = effectiveWikiMemory,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
+        } else if (activeTab == "agents") {
             if (scope.agents.isEmpty()) {
                 LibraryEmptyState(modifier = Modifier.weight(1f).fillMaxWidth())
             } else {

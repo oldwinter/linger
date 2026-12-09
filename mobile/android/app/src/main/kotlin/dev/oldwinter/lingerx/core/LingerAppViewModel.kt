@@ -183,6 +183,14 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         strings = { resId -> appString(resId) },
     )
 
+    /** Library Personal Wiki & Memory journals / Voice Capture controller (WikiMemoryController.kt). */
+    val wikiMemory = WikiMemoryController(
+        scope = viewModelScope,
+        isNativeCoreActive = { _uiState.value.nativeCoreActive },
+        showToast = { message, isError -> showToast(message, isError = isError) },
+        strings = { resId -> appString(resId) },
+    )
+
     private fun seedLocalDemoCaches(seed: LingerUiState) {
         val msgsByRoom = defaultPreviewMessages()
         localMessages.clear()
@@ -1615,6 +1623,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun clearPerHostCaches() {
         voiceController.disconnect()
+        wikiMemory.reset()
         clearDemoRuntimeCaches()
         localMessages.clear()
         previousWorkStatuses.clear()

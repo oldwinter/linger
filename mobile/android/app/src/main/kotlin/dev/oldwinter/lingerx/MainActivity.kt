@@ -818,6 +818,7 @@ private fun LingerRootRouter(
                                     viewModel.openDirectRoomWithAgent(agentId, agentName)
                                 },
                                 onOpenSearch = { viewModel.openSearch(RootTab.LIBRARY) },
+                                wikiMemoryController = viewModel.wikiMemory,
                             )
 
                             RootTab.MORE -> {

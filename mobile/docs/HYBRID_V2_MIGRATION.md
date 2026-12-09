@@ -56,8 +56,8 @@ Legend: core action ✓ means it already exists in `corebridge`; **new** means i
 | Pocket Notes Structure Note and Send to Another Me                               | `screens/work/pocket.go`    | **new** (edge model + `GetAnotherMe`)                                                                       | Pending |
 | Document trees (My, Shared, Room)                                                | `screens/library/docs.go`   | **new** (`GetMyDocumentTreeTyped`, `GetMySharedDocumentTreeTyped`, `ListRoomDocuments`)                     | Pending |
 | Document reader (Markdown, code, image, HTML), versions, comments, share, upload | `screens/library/docs.go`   | **new**                                                                                                     | Pending |
-| Personal Wiki graph and page detail                                              | `screens/library/wiki.go`   | **new** (`GetPersonalWikiGraphData`, `GetPersonalWikiPreview`)                                              | Pending |
-| Memory journals, voice capture transcript, question-to-task                      | `screens/library/memory.go` | **new** (`ListPersonalMemoryC2`, voice capture endpoints)                                                   | Pending |
+| Personal Wiki graph and page detail                                              | `screens/library/wiki.go`   | `wiki.load`, `wiki.refresh`, `wiki.page` ✓ (`GetPersonalWikiGraphData`, `GetPersonalWikiPreview`)           | Ported  |
+| Memory journals, voice capture transcript, question-to-task                      | `screens/library/memory.go` | `memory.list`, `memory.entry`, `memory.capture.{get,transcript,stop,retry,ask,sendQuestionTask,audio}` ✓   | Ported  |
 
 ## Wave 4: Operations
 
