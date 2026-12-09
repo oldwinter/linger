@@ -1,13 +1,15 @@
 import {
+  ArrowDown01Icon,
   Delete02Icon,
   PlusSignIcon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { StatusPill } from "@/components/ui/status-pill";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
@@ -18,7 +20,9 @@ import type {
   TeamHubExternalConnectionWritePolicy,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import {
   externalConnectionAgentAccessQueryKey,
@@ -57,10 +61,11 @@ export function AppManageDialog({
     useState<TeamHubExternalConnection | null>(null);
   // Without a Composio key, Connect opens the key dialog on top of this one.
   const connectFlow = useConnectAppFlow();
-  const established = establishedExternalConnections(connections);
+  const safeConnections = Array.isArray(connections) ? connections : [];
+  const established = establishedExternalConnections(safeConnections);
   // Accounts that need reconnecting or confirming stay listed so the Human
   // can repair them.
-  const rows = connections.filter(
+  const rows = safeConnections.filter(
     (connection) =>
       externalConnectionEstablished(connection) ||
       externalConnectionUnconfirmed(connection) ||
@@ -77,10 +82,9 @@ export function AppManageDialog({
     canConnect &&
     (!checksFeishuSetup ||
       (!setup.isFetching && !setup.isPending && !setupError && !failedConnect));
-  const supportsAutoReminders = app.capabilities.includes(
-    "proactive_reminders",
-  );
-  const supportsAgentTools = app.capabilities.includes("agent_tools");
+  const capabilities = Array.isArray(app.capabilities) ? app.capabilities : [];
+  const supportsAutoReminders = capabilities.includes("proactive_reminders");
+  const supportsAgentTools = capabilities.includes("agent_tools");
 
   return (
     <>
@@ -329,6 +333,33 @@ function ConnectionRow({
   );
 }
 
+const KNOWN_WRITE_POLICIES = new Set<string>([
+  "auto",
+  "always_allow",
+  "always_ask",
+]);
+
+function isKnownWritePolicy(
+  value: string | null | undefined,
+): value is TeamHubExternalConnectionWritePolicy {
+  return typeof value === "string" && KNOWN_WRITE_POLICIES.has(value);
+}
+
+function writePolicyLabel(
+  policy: TeamHubExternalConnectionWritePolicy,
+  t: Translate,
+): string {
+  switch (policy) {
+    case "always_allow":
+      return t(m.writePolicyAlwaysAllow);
+    case "always_ask":
+      return t(m.writePolicyAlwaysAsk);
+    case "auto":
+    default:
+      return t(m.writePolicyAuto);
+  }
+}
+
 function ConnectionWritePolicies({
   connection,
 }: {
@@ -337,8 +368,14 @@ function ConnectionWritePolicies({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const t = useT();
+  const panelId = useId();
   const [expanded, setExpanded] = useState(false);
   const [appliedToAll, setAppliedToAll] = useState(false);
+  const [pendingApplyAllPolicy, setPendingApplyAllPolicy] =
+    useState<TeamHubExternalConnectionWritePolicy | null>(null);
+  const [applyConfirmError, setApplyConfirmError] = useState<string | null>(
+    null,
+  );
   const access = useQuery({
     ...externalConnectionAgentAccessQueryOptions(client, connection.id),
     enabled: expanded,
@@ -354,12 +391,20 @@ function ConnectionWritePolicies({
       client.setExternalConnectionDefaultWritePolicy(connection.id, policy, {
         applyToExisting,
       }),
+    onError: (error, variables) => {
+      if (variables.applyToExisting) {
+        setApplyConfirmError(errorMessage(error, t(m.connectionActionFailed)));
+      }
+    },
     onMutate: () => {
       setAppliedToAll(false);
+      setApplyConfirmError(null);
     },
     onSuccess: async (_data, variables) => {
       if (variables.applyToExisting) {
         setAppliedToAll(true);
+        setPendingApplyAllPolicy(null);
+        setApplyConfirmError(null);
       }
       await Promise.all([
         queryClient.invalidateQueries({
@@ -399,28 +444,40 @@ function ConnectionWritePolicies({
       });
     },
   });
-  const grantedAgents = (access.data?.agents ?? []).filter(
-    (item) => item.granted,
-  );
-  const defaultPolicy: TeamHubExternalConnectionWritePolicy =
-    updateDefault.isPending
-      ? updateDefault.variables.policy
-      : (connection.default_write_policy ?? "auto");
+  const grantedAgents = (
+    Array.isArray(access.data?.agents) ? access.data.agents : []
+  ).filter((item) => item.granted);
+  const rawDefaultPolicy: string = updateDefault.isPending
+    ? updateDefault.variables.policy
+    : (connection.default_write_policy ?? "auto");
+  const hasKnownDefaultPolicy = isKnownWritePolicy(rawDefaultPolicy);
   const isMutating = updateDefault.isPending || update.isPending;
   const account = connection.identity_label ?? connection.provider;
 
   return (
     <div className="basis-full pt-2">
       <button
+        aria-controls={panelId}
         aria-expanded={expanded}
-        className="text-xs font-medium text-muted-foreground hover:text-foreground"
+        className="inline-flex min-h-10 w-full items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/35 px-3 py-1.5 text-left text-xs font-medium text-foreground transition-colors hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
         onClick={() => setExpanded((current) => !current)}
         type="button"
       >
-        {t(m.writePermissions)}
+        <span>{t(m.writePermissions)}</span>
+        <Icon
+          className={cn(
+            "shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none",
+            expanded && "rotate-180",
+          )}
+          icon={ArrowDown01Icon}
+          size={14}
+        />
       </button>
       {expanded ? (
-        <div className="mt-2 flex flex-col gap-2.5 rounded-lg border border-border/70 p-2.5">
+        <div
+          className="mt-2 flex flex-col gap-2.5 rounded-lg border border-border/70 p-2.5"
+          id={panelId}
+        >
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-foreground">
@@ -430,15 +487,23 @@ function ConnectionWritePolicies({
                 aria-label={t(m.defaultWritePolicyFor, { account })}
                 className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:opacity-50"
                 disabled={isMutating}
-                onChange={(event) =>
+                onChange={(event) => {
+                  const next = event.target.value;
+                  if (!isKnownWritePolicy(next)) return;
+                  setPendingApplyAllPolicy(null);
+                  setApplyConfirmError(null);
                   updateDefault.mutate({
                     applyToExisting: false,
-                    policy: event.target
-                      .value as TeamHubExternalConnectionWritePolicy,
-                  })
-                }
-                value={defaultPolicy}
+                    policy: next,
+                  });
+                }}
+                value={rawDefaultPolicy}
               >
+                {!hasKnownDefaultPolicy ? (
+                  <option disabled value={rawDefaultPolicy}>
+                    {t(m.writePolicyUnknown, { policy: rawDefaultPolicy })}
+                  </option>
+                ) : null}
                 <option value="auto">{t(m.writePolicyAuto)}</option>
                 <option value="always_allow">
                   {t(m.writePolicyAlwaysAllow)}
@@ -453,13 +518,12 @@ function ConnectionWritePolicies({
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <Button
                   data-voice-risk="confirm"
-                  disabled={isMutating}
-                  onClick={() =>
-                    updateDefault.mutate({
-                      applyToExisting: true,
-                      policy: defaultPolicy,
-                    })
-                  }
+                  disabled={isMutating || !hasKnownDefaultPolicy}
+                  onClick={() => {
+                    if (!isKnownWritePolicy(rawDefaultPolicy)) return;
+                    setApplyConfirmError(null);
+                    setPendingApplyAllPolicy(rawDefaultPolicy);
+                  }}
                   size="compact"
                   tone="secondary"
                 >
@@ -477,7 +541,7 @@ function ConnectionWritePolicies({
                 ) : null}
               </div>
             ) : null}
-            {updateDefault.error ? (
+            {updateDefault.error && !pendingApplyAllPolicy ? (
               <p className="text-xs text-app-danger" role="alert">
                 {errorMessage(updateDefault.error, t(m.connectionActionFailed))}
               </p>
@@ -506,39 +570,49 @@ function ConnectionWritePolicies({
                 <span className="text-[11px] font-medium text-muted-foreground">
                   {t(m.authorizedAgents)}
                 </span>
-                {grantedAgents.map((agent) => (
-                  <div
-                    className="flex items-center justify-between gap-2"
-                    key={agent.agent_actor_id}
-                  >
-                    <span className="truncate text-xs font-medium text-foreground">
-                      {agent.agent_display_name}
-                    </span>
-                    <select
-                      aria-label={t(m.writePolicyForAgent, {
-                        agent: agent.agent_display_name,
-                      })}
-                      className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:opacity-50"
-                      disabled={isMutating}
-                      onChange={(event) =>
-                        update.mutate({
-                          agentActorId: agent.agent_actor_id,
-                          writePolicy: event.target
-                            .value as TeamHubExternalConnectionWritePolicy,
-                        })
-                      }
-                      value={agent.write_policy ?? "auto"}
+                {grantedAgents.map((agent) => {
+                  const agentPolicy: string = agent.write_policy ?? "auto";
+                  const hasKnownAgentPolicy = isKnownWritePolicy(agentPolicy);
+                  return (
+                    <div
+                      className="flex items-center justify-between gap-2"
+                      key={agent.agent_actor_id}
                     >
-                      <option value="auto">{t(m.writePolicyAuto)}</option>
-                      <option value="always_allow">
-                        {t(m.writePolicyAlwaysAllow)}
-                      </option>
-                      <option value="always_ask">
-                        {t(m.writePolicyAlwaysAsk)}
-                      </option>
-                    </select>
-                  </div>
-                ))}
+                      <span className="truncate text-xs font-medium text-foreground">
+                        {agent.agent_display_name}
+                      </span>
+                      <select
+                        aria-label={t(m.writePolicyForAgent, {
+                          agent: agent.agent_display_name,
+                        })}
+                        className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:opacity-50"
+                        disabled={isMutating}
+                        onChange={(event) => {
+                          const next = event.target.value;
+                          if (!isKnownWritePolicy(next)) return;
+                          update.mutate({
+                            agentActorId: agent.agent_actor_id,
+                            writePolicy: next,
+                          });
+                        }}
+                        value={agentPolicy}
+                      >
+                        {!hasKnownAgentPolicy ? (
+                          <option disabled value={agentPolicy}>
+                            {t(m.writePolicyUnknown, { policy: agentPolicy })}
+                          </option>
+                        ) : null}
+                        <option value="auto">{t(m.writePolicyAuto)}</option>
+                        <option value="always_allow">
+                          {t(m.writePolicyAlwaysAllow)}
+                        </option>
+                        <option value="always_ask">
+                          {t(m.writePolicyAlwaysAsk)}
+                        </option>
+                      </select>
+                    </div>
+                  );
+                })}
               </>
             )}
             {update.error ? (
@@ -548,6 +622,40 @@ function ConnectionWritePolicies({
             ) : null}
           </div>
         </div>
+      ) : null}
+      {pendingApplyAllPolicy ? (
+        <ConfirmDialog
+          confirmLabel={t(m.applyPolicyConfirmAction)}
+          confirmTone={
+            pendingApplyAllPolicy === "always_allow" ? "danger" : "primary"
+          }
+          description={
+            pendingApplyAllPolicy === "always_allow"
+              ? t(m.applyPolicyAlwaysAllowConfirmDescription, {
+                  account,
+                  count: grantedAgents.length,
+                })
+              : t(m.applyPolicyConfirmDescription, {
+                  account,
+                  count: grantedAgents.length,
+                  policy: writePolicyLabel(pendingApplyAllPolicy, t),
+                })
+          }
+          error={applyConfirmError}
+          onCancel={() => {
+            setApplyConfirmError(null);
+            setPendingApplyAllPolicy(null);
+          }}
+          onConfirm={() => {
+            setApplyConfirmError(null);
+            updateDefault.mutate({
+              applyToExisting: true,
+              policy: pendingApplyAllPolicy,
+            });
+          }}
+          pending={updateDefault.isPending}
+          title={t(m.applyPolicyConfirmTitle)}
+        />
       ) : null}
     </div>
   );

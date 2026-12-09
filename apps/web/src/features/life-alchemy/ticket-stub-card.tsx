@@ -124,12 +124,10 @@ function localizeTicketSubtitle(
       notes: s.pocket_notes ?? 0,
     });
   }
-  if (
-    /^\d+ fragments distilled from \d+ recorded days\.$/u.test(ticket.subtitle)
-  ) {
-    return t(m.subtitleDefault, { days: s.active_days, total });
+  if (/^\d+ fragments distilled from \d+ recorded days\.$/u.test(subtitle)) {
+    return t(m.subtitleDefault, { days: s.active_days ?? 0, total });
   }
-  return ticket.subtitle;
+  return subtitle;
 }
 
 function localizeSampleHighlightText(
@@ -149,13 +147,12 @@ function localizeSampleFlippedNote(
   ticket: LifeTicket,
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
-  if (
-    ticket.is_sample &&
-    ticket.flipped_note.startsWith("Example back-of-stub reflection.")
-  ) {
+  const note =
+    typeof ticket.flipped_note === "string" ? ticket.flipped_note : "";
+  if (ticket.is_sample && note.startsWith("Example back-of-stub reflection.")) {
     return t(m.sampleFlippedNote);
   }
-  return ticket.flipped_note;
+  return note;
 }
 
 export function TicketStubCard({

@@ -55,12 +55,12 @@ describe("AuthenticatedRouteLoading", () => {
   });
 
   it.each([
-    ["/t/tenant-northstar/library", false],
-    ["/t/tenant-northstar/library/wiki", false],
+    ["/t/tenant-northstar/library", true],
+    ["/t/tenant-northstar/library/wiki", true],
     ["/t/tenant-northstar/library/meetings/meeting-1", true],
     ["/t/library-co/library/meetings/meeting-1", true],
   ])(
-    "draws the Library sidebar for %s only where the page has one",
+    "draws the Library sidebar skeleton for %s to match the persistent sidebar layout",
     (pathname, sidebar) => {
       render(<AuthenticatedRouteLoading pathname={pathname} rooms={[]} />);
 

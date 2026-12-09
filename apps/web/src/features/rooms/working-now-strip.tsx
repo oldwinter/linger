@@ -14,16 +14,25 @@ import {
   type FocusEvent,
 } from "react";
 import { createPortal } from "react-dom";
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { dispatchOpenActionCenter } from "./action-center/action-center-events";
 import type { ActionCenterTab } from "./action-center/action-center-summary";
 import { roomListMessages as m } from "./room-list.messages";
-import type { TenantRunningTask } from "./use-room-activity";
+import {
+  openFailedRunActivityTab,
+  RuntimeFailureDiagnosticsDetails,
+} from "./runtime-status/failure-diagnostics-card";
+import { runtimeStatusMessages } from "./runtime-status/runtime-status.messages";
+import type {
+  TenantFailedRoomRun,
+  TenantRunningTask,
+} from "./use-room-activity";
 import {
   formatTaskElapsed,
   type FinishedRun,
@@ -32,6 +41,7 @@ import {
 
 const MAX_BADGE_PREVIEW_TASKS = 5;
 const POPOVER_WIDTH_PX = 288;
+const FAILURE_POPOVER_WIDTH_PX = 320;
 const POPOVER_GAP_PX = 8;
 const POPOVER_VIEWPORT_MARGIN_PX = 12;
 const HOVER_CLOSE_DELAY_MS = 120;
@@ -44,6 +54,7 @@ interface PopoverCoords {
 function computePreviewCoords(
   trigger: HTMLElement,
   measured?: { height: number; width: number },
+  defaultWidth = POPOVER_WIDTH_PX,
 ): PopoverCoords {
   const rect = trigger.getBoundingClientRect();
   const viewportWidth =
@@ -54,7 +65,7 @@ function computePreviewCoords(
     160,
     viewportWidth - POPOVER_VIEWPORT_MARGIN_PX * 2,
   );
-  const popoverWidth = Math.min(measured?.width || POPOVER_WIDTH_PX, maxWidth);
+  const popoverWidth = Math.min(measured?.width || defaultWidth, maxWidth);
   const maxHeight = Math.max(
     120,
     viewportHeight - POPOVER_VIEWPORT_MARGIN_PX * 2,
@@ -62,6 +73,7 @@ function computePreviewCoords(
   const popoverHeight = Math.min(measured?.height || 240, maxHeight);
   const preferRight = rect.right + POPOVER_GAP_PX;
   const fitsRight =
+    preferRight >= POPOVER_VIEWPORT_MARGIN_PX &&
     preferRight + popoverWidth + POPOVER_VIEWPORT_MARGIN_PX <= viewportWidth;
   const left = fitsRight
     ? preferRight
@@ -324,6 +336,251 @@ export function RoomRunningTasksBadge({
             </div>,
             // Stay inside an open top-layer <dialog> (mobile drawer) so the
             // popover is never painted behind it or made inert.
+            portalContainer?.isConnected ? portalContainer : document.body,
+          )
+        : null}
+    </>
+  );
+}
+
+/**
+ * Interactive red failure indicator for a sidebar Room row whose latest Agent
+ * Run failed. Hovering, focusing, or clicking opens a portal diagnostic card
+ * with the structured failure reason, machine code, redacted detail, timestamp,
+ * last step, copyable diagnostics, and a direct jump to the Run's Activity log.
+ */
+export function RoomFailureBadge({
+  accountId,
+  failedRun,
+  onNavigate,
+  roomName,
+  tenantId,
+}: {
+  accountId?: string;
+  failedRun: TenantFailedRoomRun;
+  onNavigate?: () => void;
+  roomName: string;
+  tenantId: string;
+}) {
+  const t = useT();
+  const navigate = useNavigate();
+  const popoverId = useId();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const [coords, setCoords] = useState<PopoverCoords | null>(null);
+  const [portalContainer, setPortalContainer] = useState<Element | null>(null);
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  const syncPosition = useCallback(() => {
+    if (!triggerRef.current) return;
+    const measured = popoverRef.current?.getBoundingClientRect();
+    setCoords(
+      computePreviewCoords(
+        triggerRef.current,
+        measured
+          ? { height: measured.height, width: measured.width }
+          : undefined,
+        FAILURE_POPOVER_WIDTH_PX,
+      ),
+    );
+    setPortalContainer(
+      triggerRef.current.closest("dialog[open]") ?? document.body,
+    );
+  }, []);
+
+  const openPreview = useCallback(() => {
+    clearCloseTimer();
+    syncPosition();
+    setOpen(true);
+  }, [clearCloseTimer, syncPosition]);
+
+  const scheduleClose = useCallback(() => {
+    if (pinned) return;
+    clearCloseTimer();
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      setOpen(false);
+    }, HOVER_CLOSE_DELAY_MS);
+  }, [clearCloseTimer, pinned]);
+
+  const closeAll = useCallback(() => {
+    clearCloseTimer();
+    setPinned(false);
+    setOpen(false);
+  }, [clearCloseTimer]);
+
+  useEffect(() => clearCloseTimer, [clearCloseTimer]);
+
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current || !popoverRef.current) return;
+    const { height, width } = popoverRef.current.getBoundingClientRect();
+    const next = computePreviewCoords(
+      triggerRef.current,
+      { height, width },
+      FAILURE_POPOVER_WIDTH_PX,
+    );
+    setCoords((current) =>
+      current && current.left === next.left && current.top === next.top
+        ? current
+        : next,
+    );
+  }, [open, failedRun.run_id]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        closeAll();
+      }
+    };
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        (triggerRef.current?.contains(target) ||
+          popoverRef.current?.contains(target))
+      ) {
+        return;
+      }
+      closeAll();
+    };
+    const handleResize = () => syncPosition();
+    const handleScroll = (event: Event) => {
+      if (
+        event.target instanceof Node &&
+        popoverRef.current?.contains(event.target)
+      ) {
+        return;
+      }
+      closeAll();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("resize", handleResize);
+    window.addEventListener("scroll", handleScroll, {
+      capture: true,
+      passive: true,
+    });
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("resize", handleResize);
+      window.removeEventListener("scroll", handleScroll, true);
+    };
+  }, [open, closeAll, syncPosition]);
+
+  const handleBlur = (event: FocusEvent<HTMLElement>) => {
+    if (pinned) return;
+    const nextTarget = event.relatedTarget;
+    if (
+      nextTarget instanceof Node &&
+      (triggerRef.current?.contains(nextTarget) ||
+        popoverRef.current?.contains(nextTarget))
+    ) {
+      return;
+    }
+    setOpen(false);
+  };
+
+  const handleViewLogs = () => {
+    closeAll();
+    if (accountId) {
+      openFailedRunActivityTab({ accountId, failedRun, tenantId });
+    }
+    onNavigate?.();
+    void navigate(
+      `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(failedRun.room_id)}/chat`,
+    );
+  };
+
+  return (
+    <>
+      <button
+        aria-controls={open ? popoverId : undefined}
+        aria-expanded={open}
+        aria-label={t(runtimeStatusMessages.failurePopoverAria, {
+          name: roomName,
+        })}
+        className="flex size-5 shrink-0 items-center justify-center rounded-full text-app-danger transition-colors hover:bg-(--app-status-danger-surface) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        data-testid="room-failure-badge"
+        onBlur={handleBlur}
+        onClick={(event) => {
+          event.stopPropagation();
+          if (open && pinned) {
+            closeAll();
+          } else {
+            setPinned(true);
+            openPreview();
+          }
+        }}
+        onFocus={openPreview}
+        onMouseEnter={openPreview}
+        onMouseLeave={scheduleClose}
+        ref={triggerRef}
+        title={t(m.lastRunFailed)}
+        type="button"
+      >
+        <Icon icon={AlertCircleIcon} size={14} />
+      </button>
+      {open && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              aria-label={t(runtimeStatusMessages.failurePopoverTitle)}
+              className="workspace-scrollbar fixed z-50 max-h-[calc(100dvh-24px)] w-80 max-w-[calc(100vw-24px)] overflow-y-auto rounded-xl border border-border bg-popover p-3 text-foreground shadow-lg"
+              data-testid="room-failure-popover"
+              id={popoverId}
+              onBlur={handleBlur}
+              onMouseEnter={clearCloseTimer}
+              onMouseLeave={scheduleClose}
+              ref={popoverRef}
+              role="dialog"
+              style={
+                coords ? { left: coords.left, top: coords.top } : undefined
+              }
+            >
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-app-danger">
+                  <Icon className="shrink-0" icon={AlertCircleIcon} size={14} />
+                  <span className="truncate">
+                    {t(runtimeStatusMessages.failurePopoverTitle)}
+                  </span>
+                </div>
+                <button
+                  aria-label={t(commonMessages.close)}
+                  className="flex size-5 shrink-0 items-center justify-center rounded-sm text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  data-voice-close
+                  onClick={closeAll}
+                  type="button"
+                >
+                  <Icon icon={Cancel01Icon} size={12} />
+                </button>
+              </div>
+              <RuntimeFailureDiagnosticsDetails
+                agentDisplayName={failedRun.agent_display_name}
+                attemptCount={failedRun.attempt_count}
+                compact
+                failedAt={failedRun.failed_at}
+                failure={failedRun.failure}
+                latestActivity={failedRun.latest_activity}
+                onViewLogs={handleViewLogs}
+                roomId={failedRun.room_id}
+                roomName={roomName}
+                runId={failedRun.run_id}
+                statusRoomId={failedRun.status_room_id}
+                statusRoomName={failedRun.status_room_name}
+                visibilityKind={failedRun.visibility_kind}
+                visibilityTitle={failedRun.visibility_title}
+              />
+            </div>,
             portalContainer?.isConnected ? portalContainer : document.body,
           )
         : null}

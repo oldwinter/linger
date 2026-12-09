@@ -26,6 +26,7 @@ func (s *Service) RoomRunStatuses(ctx context.Context, accountID, roomID string)
 			RunID: row.RunID, RoomID: roomID, RunStatus: row.Status, Replied: row.Replied,
 			AgentActorID: row.AgentActorID, AgentKind: row.AgentKind, AgentDisplayName: row.AgentDisplayName,
 			EventOrdinal: row.EventOrdinal, StopReason: row.StopReason,
+			AttemptCount: agentruntimestate.OptionalAttemptCount(row.AttemptCount), FinishedAt: row.FinishedAt, Terminal: row.Terminal,
 			VisibilityKind: row.VisibilityKind, QueueAhead: agentruntimestate.OptionalQueueAhead(row.QueueAhead), VisibilityTitle: row.VisibilityTitle,
 			CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 		}))
@@ -52,6 +53,7 @@ func (s *Service) RuntimePresentationRuns(ctx context.Context, accountID, roomID
 			RunID: row.RunID, RoomID: roomID, RunStatus: row.Status, Replied: row.Replied,
 			AgentActorID: row.AgentActorID, AgentKind: row.AgentKind, AgentDisplayName: row.AgentDisplayName,
 			EventOrdinal: row.EventOrdinal, StopReason: row.StopReason,
+			AttemptCount: agentruntimestate.OptionalAttemptCount(row.AttemptCount), FinishedAt: row.FinishedAt, Terminal: row.Terminal,
 			VisibilityKind: row.VisibilityKind, QueueAhead: agentruntimestate.OptionalQueueAhead(row.QueueAhead), VisibilityTitle: row.VisibilityTitle,
 			CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 		}))

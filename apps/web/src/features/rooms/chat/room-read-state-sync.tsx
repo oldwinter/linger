@@ -2,9 +2,16 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useRef } from "react";
 
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubRoomPage } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubRoomPage,
+  TeamHubSideChatList,
+} from "@/features/teamhub/teamhub-types";
 
 import { tenantRoomsQueryKey } from "../room-queries";
+import {
+  roomSideChatsQueryRoot,
+  tenantSideChatsQueryKey,
+} from "../side-chat/side-chat-queries";
 import { createRoomReadStateAdvancer } from "./room-read-state-advancer";
 
 export function RoomReadStateSync({
@@ -71,6 +78,41 @@ export function RoomReadStateSync({
             }),
           };
         });
+        const sideChatsKey = tenantSideChatsQueryKey(tenantId);
+        let matchedSideChatParentId: string | undefined;
+        let sideChatExact = false;
+        queryClient.setQueryData<TeamHubSideChatList>(
+          sideChatsKey,
+          (current) => {
+            if (!current) return current;
+            let changed = false;
+            const nextItems = current.items.map((item) => {
+              if (item.id !== roomId) return item;
+              matchedSideChatParentId = item.side_chat_of_room_id;
+              const latestSeq = item.latest_message?.room_seq ?? 0;
+              if (readThroughRoomSeq >= latestSeq) {
+                sideChatExact = true;
+                if (item.unread_message_count === 0) return item;
+                changed = true;
+                return { ...item, unread_message_count: 0 };
+              }
+              return item;
+            });
+            return changed ? { ...current, items: nextItems } : current;
+          },
+        );
+        if (matchedSideChatParentId) {
+          void queryClient.invalidateQueries({
+            queryKey: roomSideChatsQueryRoot(tenantId, matchedSideChatParentId),
+          });
+          if (!sideChatExact) {
+            void queryClient.invalidateQueries({
+              exact: true,
+              queryKey: sideChatsKey,
+            });
+          }
+          return;
+        }
         if (exact) return;
         await queryClient.invalidateQueries({
           exact: true,

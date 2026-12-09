@@ -6,31 +6,45 @@ import {
   useMemo,
   useRef,
   useState,
+  type DragEvent,
+  type MouseEvent,
   type ReactNode,
   type Ref,
 } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { createPortal } from "react-dom";
-import { Link, useLocation, useParams } from "react-router";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
 
 import {
-  Activity01Icon,
+  ArrowDown01Icon,
+  ArrowLeft02Icon,
+  ArrowRight02Icon,
+  ArrowUp01Icon,
   BookOpen01Icon,
-  Building02Icon,
-  CheckListIcon,
-  HeadphonesIcon,
+  ChartRelationshipIcon,
+  CrosshairIcon,
+  KanbanIcon,
   LibrariesIcon,
-  Message01Icon,
-  Plug01Icon,
+  ListViewIcon,
+  MoreHorizontalIcon,
+  PinIcon,
   Search01Icon,
+  Settings01Icon,
   SidebarLeft01Icon,
   SidebarLeftIcon,
+  ViewOffIcon,
 } from "@hugeicons/core-free-icons";
 import { isDesktopShell, useDesktopListCollapsed } from "@/app/desktop-shell";
+import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { BrandMark } from "@/components/ui/brand-mark";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { NavigationDrawer } from "@/components/ui/navigation-drawer";
-import { useRoomListWidth } from "@/components/ui/use-sidebar-width";
+import {
+  useRoomListWidth,
+  useSecondarySidebarCollapsed,
+  writeSecondarySidebarCollapsed,
+} from "@/components/ui/use-sidebar-width";
+import { libraryMessages } from "@/features/library/library.messages";
 import { searchShortcutLabel } from "@/features/search/search-shortcut";
 import { useT } from "@/i18n/use-translation";
 import {
@@ -43,6 +57,7 @@ import type {
   TeamHubTenant,
 } from "@/features/teamhub/teamhub-types";
 import { dashboardPath } from "@/features/work-items/work-item-routes";
+import { workItemsViewMessages } from "@/features/work-items/work-items-view.messages";
 
 import {
   OPEN_ACTION_CENTER_EVENT,
@@ -63,6 +78,30 @@ import {
   useChatListToggleFocusBridge,
   useChatListToggleShortcut,
 } from "./chat-list-toggle-focus-bridge";
+import { PRIMARY_NAV_PRESENTATION } from "./primary-navigation/primary-nav-icons";
+import {
+  resolveContextualRailTools,
+  type ContextualViewSwitchId,
+} from "./primary-navigation/contextual-rail-tools";
+import {
+  getPrimaryNavDefinition,
+  getPrimaryNavPlacement,
+  isPrimaryNavItemId,
+  movePrimaryNavItemByOffset,
+  reorderPrimaryNavItem,
+  resolvePrimaryNavZones,
+  setPrimaryNavItemPlacement,
+  type PrimaryNavItemId,
+  type PrimaryNavPlacement,
+} from "./primary-navigation/primary-nav-registry";
+import { usePrimaryNavPreferences } from "./primary-navigation/primary-nav-storage";
+import { dispatchRevealCurrent } from "./primary-navigation/shell-navigation-bridge";
+import {
+  historyBackShortcutLabel,
+  historyForwardShortcutLabel,
+  useHistoryNavigationShortcuts,
+  useNavigationHistory,
+} from "./primary-navigation/use-navigation-history";
 import { roomListMessages } from "./room-list.messages";
 import { navigationMessages } from "./room-navigation.messages";
 import { useRoomActivity } from "./use-room-activity";
@@ -78,9 +117,21 @@ const ActionCenterDrawer = lazy(async () => ({
     .ActionCenterDrawer,
 }));
 
+const PrimaryNavCustomizerDialog = lazy(async () => ({
+  default: (await import("./primary-navigation/primary-nav-customizer-dialog"))
+    .PrimaryNavCustomizerDialog,
+}));
+
 /** Matches --app-emphasized-duration in globals.css. */
 const RAIL_TOGGLE_MS = 200;
 const SECONDARY_NAV_TRANSITION_MS = 200;
+const RAIL_DRAG_MIME = "application/x-linger-primary-nav-id";
+
+interface RailDropTarget {
+  position: "before" | "after";
+  targetId: PrimaryNavItemId;
+  zone: Exclude<PrimaryNavPlacement, "hidden">;
+}
 
 export function RoomNavigation({
   accountId,
@@ -103,8 +154,9 @@ export function RoomNavigation({
   pendingPathname,
   rooms,
   tenant,
+  webTopBarHost,
 }: {
-  /** Scopes the away recap's dismissal to this Account in this Tenant. */
+  /** Scopes the away recap's dismissal and rail layout to this Account in this Tenant. */
   accountId?: string;
   accountMenu?: ReactNode;
   actionCenterOpen?: boolean;
@@ -130,11 +182,30 @@ export function RoomNavigation({
   pendingPathname?: string;
   rooms: TeamHubRoomListItem[];
   tenant: TeamHubTenant;
+  /** Unified top bar container in browser mode for sidebar toggle + Back/Forward. */
+  webTopBarHost?: HTMLElement | null;
 }) {
   const location = useLocation();
+  const navigate = useNavigate();
   const t = useT();
   const spaceName = t(navigationMessages.space, { name: username });
   const [expanded, setExpanded] = useState(false);
+  const [customizerOpen, setCustomizerOpen] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{
+    itemId: PrimaryNavItemId;
+    point: { x: number; y: number };
+  } | null>(null);
+  const [draggingId, setDraggingId] = useState<PrimaryNavItemId | null>(null);
+  const [dropTarget, setDropTarget] = useState<RailDropTarget | null>(null);
+  const [utilityZoneDragOver, setUtilityZoneDragOver] = useState(false);
+  const draggingIdRef = useRef<PrimaryNavItemId | null>(null);
+
+  const {
+    preferences: navPreferences,
+    resetPreferences: resetNavPreferences,
+    updatePreferences: updateNavPreferences,
+  } = usePrimaryNavPreferences(accountId);
+
   const [uncontrolledActionCenter, setUncontrolledActionCenter] = useState<{
     open: boolean;
     seq: number;
@@ -195,10 +266,17 @@ export function RoomNavigation({
     const timer = setTimeout(() => setRailToggling(false), RAIL_TOGGLE_MS + 80);
     return () => clearTimeout(timer);
   }, [railToggling, expanded]);
-  // The desktop app lets the Chat list beside the rail collapse.
+  // Both Desktop and Web (when mounted in RoomShell) allow collapsing the
+  // active module's secondary sidebar from one consistent top-bar toggle.
   const desktopShell = isDesktopShell();
   const navigationWidth = useRoomListWidth(tenant.id);
   const [listCollapsed, setListCollapsed] = useDesktopListCollapsed(tenant.id);
+  const [librarySidebarCollapsed, setLibrarySidebarCollapsed] =
+    useSecondarySidebarCollapsed(tenant.id, "library");
+  const [wikiSidebarCollapsed, setWikiSidebarCollapsed] =
+    useSecondarySidebarCollapsed(tenant.id, "wiki");
+  const [dashboardSidebarCollapsed, setDashboardSidebarCollapsed] =
+    useSecondarySidebarCollapsed(tenant.id, "dashboard");
   const { roomId, documentId } = useParams();
   const { client } = useTeamHubRuntime();
   const identity = useQuery({
@@ -219,12 +297,11 @@ export function RoomNavigation({
   const roomNavigationVisible = effectivePathname.startsWith(
     `${tenantPrefix}/rooms`,
   );
+  const canCollapseRoomList = desktopShell || Boolean(webTopBarHost);
   const effectiveListCollapsed =
-    (desktopShell && listCollapsed) || autoListCollapsed;
+    (canCollapseRoomList && listCollapsed) || autoListCollapsed;
   const secondaryNavigationVisible =
     roomNavigationVisible && !effectiveListCollapsed;
-  const showChatListToggle =
-    roomNavigationVisible && (desktopShell || autoListCollapsed);
   const [secondaryMounted, setSecondaryMounted] = useState(
     secondaryNavigationVisible,
   );
@@ -284,20 +361,6 @@ export function RoomNavigation({
     secondaryMounted,
     secondaryNavigationVisible,
   ]);
-  const handleToggleChatList = useCallback(() => {
-    if (secondaryNavigationVisible) {
-      if (desktopShell) setListCollapsed(true);
-      return;
-    }
-    if (desktopShell && listCollapsed) setListCollapsed(false);
-    onExpandAutoCollapsedList?.();
-  }, [
-    desktopShell,
-    listCollapsed,
-    onExpandAutoCollapsedList,
-    secondaryNavigationVisible,
-    setListCollapsed,
-  ]);
   const mobilePrimaryOnly = mobileOpen && !secondaryNavigationVisible;
   const railExpanded = expanded || mobilePrimaryOnly;
   const wikiVisible =
@@ -319,14 +382,170 @@ export function RoomNavigation({
   const studioVisible =
     effectivePathname === `${tenantPrefix}/studio` ||
     effectivePathname.startsWith(`${tenantPrefix}/studio/`);
+  const momentsVisible =
+    effectivePathname === `${tenantPrefix}/moments` ||
+    effectivePathname.startsWith(`${tenantPrefix}/moments/`);
+  const ideasVisible =
+    effectivePathname === `${tenantPrefix}/ideas` ||
+    effectivePathname.startsWith(`${tenantPrefix}/ideas/`);
+  const goalsVisible =
+    effectivePathname === `${tenantPrefix}/goals` ||
+    effectivePathname.startsWith(`${tenantPrefix}/goals/`);
+  const connectorsVisible = effectivePathname === `${tenantPrefix}/apps`;
   const workspaceVisible =
     !wikiVisible &&
     (effectivePathname.startsWith(`${tenantPrefix}/library`) ||
       effectivePathname.startsWith(`${tenantPrefix}/documents/`));
+
+  const activeRouteItemId: PrimaryNavItemId | null = roomNavigationVisible
+    ? "messages"
+    : workspaceVisible
+      ? "library"
+      : momentsVisible
+        ? "moments"
+        : ideasVisible
+          ? "ideas"
+          : goalsVisible
+            ? "goals"
+            : wikiVisible
+              ? "wiki"
+              : dashboardVisible
+                ? "dashboard"
+                : briefingVisible
+                  ? "briefing"
+                  : studioVisible
+                    ? "studio"
+                    : connectorsVisible
+                      ? "connectors"
+                      : null;
+
+  const activeSidebarModule:
+    | "messages"
+    | "library"
+    | "wiki"
+    | "dashboard"
+    | null =
+    activeRouteItemId === "messages" ||
+    activeRouteItemId === "library" ||
+    activeRouteItemId === "wiki" ||
+    activeRouteItemId === "dashboard"
+      ? activeRouteItemId
+      : null;
+
+  const activeSidebarOpen =
+    activeSidebarModule === "messages"
+      ? secondaryNavigationVisible
+      : activeSidebarModule === "library"
+        ? !librarySidebarCollapsed
+        : activeSidebarModule === "wiki"
+          ? !wikiSidebarCollapsed
+          : activeSidebarModule === "dashboard"
+            ? !dashboardSidebarCollapsed
+            : false;
+
+  const showUnifiedSidebarToggle =
+    activeSidebarModule !== null &&
+    (desktopShell ||
+      Boolean(webTopBarHost) ||
+      (activeSidebarModule === "messages" && autoListCollapsed));
+
+  const handleToggleActiveSidebar = useCallback(() => {
+    switch (activeSidebarModule) {
+      case "messages": {
+        if (secondaryNavigationVisible) {
+          if (canCollapseRoomList) setListCollapsed(true);
+          return;
+        }
+        if (canCollapseRoomList && listCollapsed) setListCollapsed(false);
+        onExpandAutoCollapsedList?.();
+        return;
+      }
+      case "library":
+        setLibrarySidebarCollapsed(!librarySidebarCollapsed);
+        return;
+      case "wiki":
+        setWikiSidebarCollapsed(!wikiSidebarCollapsed);
+        return;
+      case "dashboard":
+        setDashboardSidebarCollapsed(!dashboardSidebarCollapsed);
+        return;
+      case null:
+        return;
+    }
+  }, [
+    activeSidebarModule,
+    canCollapseRoomList,
+    dashboardSidebarCollapsed,
+    librarySidebarCollapsed,
+    listCollapsed,
+    onExpandAutoCollapsedList,
+    secondaryNavigationVisible,
+    setDashboardSidebarCollapsed,
+    setLibrarySidebarCollapsed,
+    setListCollapsed,
+    setWikiSidebarCollapsed,
+    wikiSidebarCollapsed,
+  ]);
+
+  const navHistory = useNavigationHistory();
+  useHistoryNavigationShortcuts({
+    ...navHistory,
+    enabled: desktopShell || Boolean(webTopBarHost),
+  });
+
+  const contextualTools = useMemo(
+    () =>
+      resolveContextualRailTools({
+        activeRoomId: effectiveRoomId,
+        activeRouteItemId,
+        documentId,
+        pathname: effectivePathname,
+        search: location.search,
+        tenantId: tenant.id,
+      }),
+    [
+      activeRouteItemId,
+      documentId,
+      effectivePathname,
+      effectiveRoomId,
+      location.search,
+      tenant.id,
+    ],
+  );
+
+  const handleRevealCurrent = useCallback(() => {
+    const reveal = contextualTools.reveal;
+    if (!reveal) return;
+    onCloseMobile();
+    if (reveal.scope === "messages") {
+      if (canCollapseRoomList && listCollapsed) setListCollapsed(false);
+      onExpandAutoCollapsedList?.();
+    } else if (reveal.scope === "library") {
+      writeSecondarySidebarCollapsed(tenant.id, "library", false);
+    } else if (reveal.scope === "wiki") {
+      writeSecondarySidebarCollapsed(tenant.id, "wiki", false);
+    }
+    dispatchRevealCurrent(reveal.scope);
+  }, [
+    canCollapseRoomList,
+    contextualTools.reveal,
+    listCollapsed,
+    onCloseMobile,
+    onExpandAutoCollapsedList,
+    setListCollapsed,
+    tenant.id,
+  ]);
+
+  const navZones = useMemo(
+    () => resolvePrimaryNavZones(navPreferences, activeRouteItemId),
+    [activeRouteItemId, navPreferences],
+  );
+
   // Stay subscribed across every signed-in route so the primary rail badge
   // never goes blind outside /rooms, throttling slightly while off /rooms.
   const {
     failedRoomIds,
+    failedRoomsByRoomId,
     isHealthy: activityHealthy,
     runningRoomIds,
     runningTasks,
@@ -339,12 +558,20 @@ export function RoomNavigation({
     () =>
       computeActionCenterSummary({
         failedRoomIds,
+        failedRoomsByRoomId,
         inbox: normalizeNeedsYouInbox(needsYouInbox.data),
         rooms,
         runningRoomIds,
         runningTasks,
       }),
-    [failedRoomIds, needsYouInbox.data, rooms, runningRoomIds, runningTasks],
+    [
+      failedRoomIds,
+      failedRoomsByRoomId,
+      needsYouInbox.data,
+      rooms,
+      runningRoomIds,
+      runningTasks,
+    ],
   );
   const recentlyCompleted = useRecentlyCompletedTasks({
     activityHealthy,
@@ -354,46 +581,584 @@ export function RoomNavigation({
   });
   const chatListToggleRef = useRef<HTMLButtonElement>(null);
   const chatListToggleAnchorRef = useRef<HTMLSpanElement>(null);
+  const usesDesktopOverlayHost = desktopShell && Boolean(chatListToggleHost);
   useChatListToggleFocusBridge({
     anchorRef: chatListToggleAnchorRef,
-    enabled: Boolean(showChatListToggle && chatListToggleHost),
+    enabled: Boolean(showUnifiedSidebarToggle && usesDesktopOverlayHost),
     toggleRef: chatListToggleRef,
   });
-  useChatListToggleShortcut(handleToggleChatList, {
-    enabled: showChatListToggle,
+  useChatListToggleShortcut(handleToggleActiveSidebar, {
+    enabled: showUnifiedSidebarToggle,
     toggleRef: chatListToggleRef,
   });
   const chatListShortcut = chatListToggleShortcutLabel();
-  const chatListToggle = showChatListToggle ? (
-    <button
-      aria-expanded={secondaryNavigationVisible}
-      aria-keyshortcuts="Control+\ Meta+\"
-      aria-label={t(
-        secondaryNavigationVisible
-          ? roomListMessages.hideChatList
-          : navigationMessages.showChatList,
-      )}
-      className={`chat-list-persistent-toggle hidden size-8 shrink-0 items-center justify-center rounded-lg md:flex ${
-        secondaryNavigationVisible
-          ? "bg-card text-foreground shadow-outline hover:bg-muted"
-          : "bg-transparent text-app-muted hover:bg-app-hover hover:text-app-ink"
-      }`}
-      data-testid="chat-list-toggle"
-      data-voice-close={secondaryNavigationVisible || undefined}
-      onClick={handleToggleChatList}
-      ref={chatListToggleRef}
-      tabIndex={chatListToggleHost ? -1 : undefined}
-      title={t(
-        secondaryNavigationVisible
-          ? roomListMessages.hideChatListShortcut
-          : navigationMessages.showChatListShortcut,
-        { shortcut: chatListShortcut },
-      )}
-      type="button"
+  const backShortcut = historyBackShortcutLabel();
+  const forwardShortcut = historyForwardShortcutLabel();
+
+  const routeTargetFor = useCallback(
+    (id: PrimaryNavItemId): string | null => {
+      switch (id) {
+        case "messages":
+          return roomId
+            ? `/t/${tenant.id}/rooms/${roomId}/chat`
+            : `/t/${tenant.id}/rooms`;
+        case "library":
+          return `/t/${tenant.id}/library`;
+        case "moments":
+          return `/t/${tenant.id}/moments`;
+        case "ideas":
+          return `/t/${tenant.id}/ideas`;
+        case "goals":
+          return `/t/${tenant.id}/goals`;
+        case "wiki":
+          return `/t/${tenant.id}/library/wiki`;
+        case "dashboard":
+          return dashboardPath(tenant.id);
+        case "briefing":
+          return `/t/${tenant.id}/briefing`;
+        case "studio":
+          return `/t/${tenant.id}/studio`;
+        case "connectors":
+          return `/t/${tenant.id}/apps`;
+        case "action-center":
+          return null;
+      }
+    },
+    [roomId, tenant.id],
+  );
+
+  const toggleActionCenter = useCallback(() => {
+    if (actionCenterOpen) {
+      closeActionCenter();
+    } else {
+      openActionCenter();
+    }
+  }, [actionCenterOpen, closeActionCenter, openActionCenter]);
+
+  const clearRailDrag = useCallback(() => {
+    draggingIdRef.current = null;
+    setDraggingId(null);
+    setDropTarget(null);
+    setUtilityZoneDragOver(false);
+  }, []);
+
+  const resolveDraggedItemId = useCallback(
+    (event: DragEvent<HTMLElement>): PrimaryNavItemId | null => {
+      if (draggingIdRef.current) return draggingIdRef.current;
+      const raw =
+        event.dataTransfer?.getData(RAIL_DRAG_MIME) ||
+        event.dataTransfer?.getData("text/plain") ||
+        "";
+      return isPrimaryNavItemId(raw) ? raw : null;
+    },
+    [],
+  );
+
+  const handleItemDragStart = useCallback(
+    (event: DragEvent<HTMLElement>, id: PrimaryNavItemId) => {
+      draggingIdRef.current = id;
+      setDraggingId(id);
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        if (typeof event.dataTransfer.setData === "function") {
+          event.dataTransfer.setData(RAIL_DRAG_MIME, id);
+          event.dataTransfer.setData("text/plain", id);
+        }
+      }
+    },
+    [],
+  );
+
+  const handleItemDragOver = useCallback(
+    (
+      event: DragEvent<HTMLElement>,
+      targetId: PrimaryNavItemId,
+      zone: Exclude<PrimaryNavPlacement, "hidden">,
+    ) => {
+      const sourceId = resolveDraggedItemId(event);
+      if (!sourceId || sourceId === targetId) return;
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = "move";
+      }
+      const rect = event.currentTarget.getBoundingClientRect();
+      const position =
+        event.clientY - rect.top < rect.height / 2 ? "before" : "after";
+      setDropTarget((current) =>
+        current?.targetId === targetId &&
+        current.position === position &&
+        current.zone === zone
+          ? current
+          : { targetId, position, zone },
+      );
+      setUtilityZoneDragOver(false);
+    },
+    [resolveDraggedItemId],
+  );
+
+  const handleItemDrop = useCallback(
+    (
+      event: DragEvent<HTMLElement>,
+      targetId: PrimaryNavItemId,
+      zone: Exclude<PrimaryNavPlacement, "hidden">,
+    ) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const sourceId = resolveDraggedItemId(event);
+      const position =
+        dropTarget?.targetId === targetId ? dropTarget.position : "before";
+      clearRailDrag();
+      if (!sourceId || sourceId === targetId) return;
+      updateNavPreferences((current) =>
+        reorderPrimaryNavItem(current, {
+          sourceId,
+          targetId,
+          position,
+          targetPlacement: zone,
+        }),
+      );
+    },
+    [clearRailDrag, dropTarget, resolveDraggedItemId, updateNavPreferences],
+  );
+
+  const handleZoneContainerDrop = useCallback(
+    (
+      event: DragEvent<HTMLElement>,
+      zone: Exclude<PrimaryNavPlacement, "hidden">,
+    ) => {
+      event.preventDefault();
+      const sourceId = resolveDraggedItemId(event);
+      clearRailDrag();
+      if (!sourceId) return;
+      updateNavPreferences((current) =>
+        setPrimaryNavItemPlacement(current, sourceId, zone),
+      );
+    },
+    [clearRailDrag, resolveDraggedItemId, updateNavPreferences],
+  );
+
+  const handleItemContextMenu = useCallback(
+    (event: MouseEvent<HTMLElement>, itemId: PrimaryNavItemId) => {
+      event.preventDefault();
+      event.stopPropagation();
+      setContextMenu({
+        itemId,
+        point: { x: event.clientX, y: event.clientY },
+      });
+    },
+    [],
+  );
+
+  const actionCenterInMore = navZones.hiddenItems.includes("action-center");
+  const moreMenuItems = useMemo<ActionMenuItem[]>(() => {
+    const items: ActionMenuItem[] = navZones.hiddenItems.map((id) => {
+      const presentation = PRIMARY_NAV_PRESENTATION[id];
+      const label = t(presentation.label);
+      if (id === "action-center") {
+        const badgeText =
+          actionCenterSummary.needsYouCount > 99
+            ? "99+"
+            : String(actionCenterSummary.needsYouCount);
+        const passiveDotTone =
+          runningTasks.length > 0 ? "bg-app-success" : "bg-app-info";
+        return {
+          icon: <Icon icon={presentation.icon} size={16} />,
+          label,
+          onSelect: () => toggleActionCenter(),
+          trailing:
+            actionCenterSummary.needsYouCount > 0 ? (
+              <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-(--app-unread) px-1 text-2xs leading-none font-semibold text-(--app-unread-foreground) tabular-nums">
+                {badgeText}
+              </span>
+            ) : actionCenterSummary.runningCount > 0 ? (
+              <span
+                className={`inline-block size-2 rounded-full motion-safe:animate-pulse ${passiveDotTone}`}
+              />
+            ) : undefined,
+        };
+      }
+      const target = routeTargetFor(id);
+      const isCurrent = activeRouteItemId === id;
+      return {
+        icon: <Icon icon={presentation.icon} size={16} />,
+        label,
+        onSelect: () => {
+          onCloseMobile();
+          if (target) void navigate(target);
+        },
+        trailing: isCurrent ? (
+          <span
+            aria-hidden="true"
+            className="inline-block size-1.5 rounded-full bg-foreground"
+          />
+        ) : undefined,
+      };
+    });
+
+    items.push({
+      icon: <Icon icon={Settings01Icon} size={16} />,
+      label: t(navigationMessages.customizeNavigation),
+      onSelect: () => setCustomizerOpen(true),
+      separatorBefore: items.length > 0,
+    });
+    return items;
+  }, [
+    actionCenterSummary.needsYouCount,
+    actionCenterSummary.runningCount,
+    activeRouteItemId,
+    navZones.hiddenItems,
+    navigate,
+    onCloseMobile,
+    routeTargetFor,
+    runningTasks.length,
+    t,
+    toggleActionCenter,
+  ]);
+
+  const contextMenuItems = useMemo<ActionMenuItem[]>(() => {
+    if (!contextMenu) return [];
+    const { itemId } = contextMenu;
+    const def = getPrimaryNavDefinition(itemId);
+    const placement = getPrimaryNavPlacement(navPreferences, itemId);
+    const peers =
+      placement === "primary"
+        ? navZones.primaryItems
+        : placement === "utility"
+          ? navZones.utilityItems
+          : navZones.hiddenItems;
+    const index = peers.indexOf(itemId);
+
+    const actions: ActionMenuItem[] = [];
+    if (placement !== "hidden") {
+      actions.push(
+        {
+          disabled: index <= 0,
+          icon: <Icon icon={ArrowUp01Icon} size={15} />,
+          label: t(navigationMessages.moveUp),
+          onSelect: () =>
+            updateNavPreferences((current) =>
+              movePrimaryNavItemByOffset(current, itemId, -1),
+            ),
+        },
+        {
+          disabled: index < 0 || index >= peers.length - 1,
+          icon: <Icon icon={ArrowDown01Icon} size={15} />,
+          label: t(navigationMessages.moveDown),
+          onSelect: () =>
+            updateNavPreferences((current) =>
+              movePrimaryNavItemByOffset(current, itemId, 1),
+            ),
+        },
+      );
+    }
+
+    if (placement !== "primary") {
+      actions.push({
+        icon: <Icon icon={PinIcon} size={15} />,
+        label: t(navigationMessages.moveToMain),
+        onSelect: () =>
+          updateNavPreferences((current) =>
+            setPrimaryNavItemPlacement(current, itemId, "primary"),
+          ),
+        separatorBefore: actions.length > 0,
+      });
+    }
+    if (placement !== "utility") {
+      actions.push({
+        icon: <Icon icon={ArrowDown01Icon} size={15} />,
+        label: t(navigationMessages.moveToBottom),
+        onSelect: () =>
+          updateNavPreferences((current) =>
+            setPrimaryNavItemPlacement(current, itemId, "utility"),
+          ),
+        separatorBefore: placement === "primary" && actions.length > 0,
+      });
+    }
+    if (!def.lockedVisible && placement !== "hidden") {
+      actions.push({
+        icon: <Icon icon={ViewOffIcon} size={15} />,
+        label: t(navigationMessages.hideInMore),
+        onSelect: () =>
+          updateNavPreferences((current) =>
+            setPrimaryNavItemPlacement(current, itemId, "hidden"),
+          ),
+      });
+    }
+    actions.push({
+      icon: <Icon icon={Settings01Icon} size={15} />,
+      label: t(navigationMessages.customizeNavigation),
+      onSelect: () => setCustomizerOpen(true),
+      separatorBefore: true,
+    });
+    return actions;
+  }, [
+    contextMenu,
+    navPreferences,
+    navZones.hiddenItems,
+    navZones.primaryItems,
+    navZones.utilityItems,
+    t,
+    updateNavPreferences,
+  ]);
+
+  const renderRailItem = (
+    id: PrimaryNavItemId,
+    zone: Exclude<PrimaryNavPlacement, "hidden">,
+    options: { temporary?: boolean } = {},
+  ) => {
+    const presentation = PRIMARY_NAV_PRESENTATION[id];
+    const label = t(presentation.label);
+    const dropPosition =
+      !options.temporary &&
+      dropTarget?.targetId === id &&
+      dropTarget.zone === zone
+        ? dropTarget.position
+        : undefined;
+    const isDragging = !options.temporary && draggingId === id;
+
+    if (id === "action-center") {
+      return (
+        <RailActionCenterButton
+          active={actionCenterOpen}
+          dragging={isDragging}
+          dropPosition={dropPosition}
+          expanded={railExpanded}
+          hasBackgroundTasks={runningTasks.length > 0}
+          key={id}
+          needsYouCount={actionCenterSummary.needsYouCount}
+          onClick={toggleActionCenter}
+          onContextMenu={(event) => handleItemContextMenu(event, id)}
+          onDragEnd={clearRailDrag}
+          onDragOver={(event) => handleItemDragOver(event, id, zone)}
+          onDragStart={(event) => handleItemDragStart(event, id)}
+          onDrop={(event) => handleItemDrop(event, id, zone)}
+          ref={actionCenterButtonRef}
+          runningCount={actionCenterSummary.runningCount}
+        />
+      );
+    }
+
+    const to = routeTargetFor(id) ?? `/t/${tenant.id}/rooms`;
+    return (
+      <RailLink
+        active={activeRouteItemId === id}
+        dragging={isDragging}
+        dropPosition={dropPosition}
+        draggable={!options.temporary}
+        icon={<RoomRailGlyph icon={presentation.icon} />}
+        itemId={id}
+        key={options.temporary ? `temp:${id}` : id}
+        label={label}
+        onContextMenu={(event) => handleItemContextMenu(event, id)}
+        onDragEnd={options.temporary ? undefined : clearRailDrag}
+        onDragOver={
+          options.temporary
+            ? undefined
+            : (event) => handleItemDragOver(event, id, zone)
+        }
+        onDragStart={
+          options.temporary
+            ? undefined
+            : (event) => handleItemDragStart(event, id)
+        }
+        onDrop={
+          options.temporary
+            ? undefined
+            : (event) => handleItemDrop(event, id, zone)
+        }
+        onNavigate={onCloseMobile}
+        temporary={options.temporary}
+        to={to}
+      />
+    );
+  };
+
+  const moreAriaLabel =
+    actionCenterInMore &&
+    actionCenterSummary.needsYouCount > 0 &&
+    actionCenterSummary.runningCount > 0
+      ? t(navigationMessages.moreNeedsYouAndRunning, {
+          count: actionCenterSummary.needsYouCount,
+          running: actionCenterSummary.runningCount,
+        })
+      : actionCenterInMore && actionCenterSummary.needsYouCount > 0
+        ? t(navigationMessages.moreWithCount, {
+            count: actionCenterSummary.needsYouCount,
+          })
+        : actionCenterInMore && actionCenterSummary.runningCount > 0
+          ? t(navigationMessages.moreRunning, {
+              count: actionCenterSummary.runningCount,
+            })
+          : t(navigationMessages.more);
+
+  const moreBadgeText =
+    actionCenterSummary.needsYouCount > 99
+      ? "99+"
+      : String(actionCenterSummary.needsYouCount);
+  const morePassiveDotTone =
+    runningTasks.length > 0 ? "bg-app-success" : "bg-app-info";
+
+  const sidebarToggleCopy = useMemo(() => {
+    switch (activeSidebarModule) {
+      case "messages":
+        return activeSidebarOpen
+          ? {
+              ariaLabel: t(roomListMessages.hideChatList),
+              title: t(roomListMessages.hideChatListShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            }
+          : {
+              ariaLabel: t(navigationMessages.showChatList),
+              title: t(navigationMessages.showChatListShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            };
+      case "library":
+        return activeSidebarOpen
+          ? {
+              ariaLabel: t(libraryMessages.hideLibrarySidebar),
+              title: t(navigationMessages.hideSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            }
+          : {
+              ariaLabel: t(libraryMessages.showLibrarySidebar),
+              title: t(navigationMessages.showSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            };
+      case "wiki":
+        return activeSidebarOpen
+          ? {
+              ariaLabel: t(libraryMessages.hideWikiSidebar),
+              title: t(navigationMessages.hideSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            }
+          : {
+              ariaLabel: t(libraryMessages.showWikiSidebar),
+              title: t(navigationMessages.showSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            };
+      case "dashboard":
+        return activeSidebarOpen
+          ? {
+              ariaLabel: t(workItemsViewMessages.hideDashboardSidebar),
+              title: t(navigationMessages.hideSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            }
+          : {
+              ariaLabel: t(workItemsViewMessages.showDashboardSidebar),
+              title: t(navigationMessages.showSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            };
+      case null:
+        return null;
+    }
+  }, [activeSidebarModule, activeSidebarOpen, chatListShortcut, t]);
+
+  const renderInWebTopBar = !desktopShell && Boolean(webTopBarHost);
+
+  const unifiedSidebarToggle =
+    showUnifiedSidebarToggle && sidebarToggleCopy ? (
+      <button
+        aria-expanded={activeSidebarOpen}
+        aria-keyshortcuts="Control+\ Meta+\"
+        aria-label={sidebarToggleCopy.ariaLabel}
+        className={
+          renderInWebTopBar
+            ? `inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                activeSidebarOpen
+                  ? "bg-muted/70 text-foreground hover:bg-app-hover"
+                  : "text-app-muted hover:bg-app-hover hover:text-app-ink"
+              }`
+            : `chat-list-persistent-toggle hidden size-8 shrink-0 items-center justify-center rounded-lg md:flex ${
+                activeSidebarOpen
+                  ? "bg-card text-foreground shadow-outline hover:bg-muted"
+                  : "bg-transparent text-app-muted hover:bg-app-hover hover:text-app-ink"
+              }`
+        }
+        data-sidebar-module={activeSidebarModule ?? undefined}
+        data-testid={
+          activeSidebarModule === "messages"
+            ? "chat-list-toggle"
+            : "secondary-sidebar-toggle"
+        }
+        data-unified-sidebar-toggle=""
+        data-voice-close={activeSidebarOpen || undefined}
+        onClick={handleToggleActiveSidebar}
+        ref={chatListToggleRef}
+        tabIndex={usesDesktopOverlayHost ? -1 : undefined}
+        title={sidebarToggleCopy.title}
+        type="button"
+      >
+        <SidebarLeftVisibilityIcon open={activeSidebarOpen} />
+      </button>
+    ) : null;
+
+  const historyButtons = (
+    <div
+      className={
+        renderInWebTopBar
+          ? "inline-flex items-center gap-0.5"
+          : "desktop-history-controls hidden items-center gap-0.5 md:flex"
+      }
+      data-has-sidebar-toggle={showUnifiedSidebarToggle ? "true" : undefined}
+      data-testid="shell-history-controls"
     >
-      <SidebarLeftVisibilityIcon open={secondaryNavigationVisible} />
-    </button>
-  ) : null;
+      <button
+        aria-keyshortcuts="Meta+[ Control+["
+        aria-label={t(navigationMessages.historyBack)}
+        className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-35"
+        data-testid="nav-history-back"
+        disabled={!navHistory.canGoBack}
+        onClick={navHistory.goBack}
+        tabIndex={usesDesktopOverlayHost ? -1 : undefined}
+        title={t(navigationMessages.historyBackShortcut, {
+          shortcut: backShortcut,
+        })}
+        type="button"
+      >
+        <Icon icon={ArrowLeft02Icon} size={15} />
+      </button>
+      <button
+        aria-keyshortcuts="Meta+] Control+]"
+        aria-label={t(navigationMessages.historyForward)}
+        className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-35"
+        data-testid="nav-history-forward"
+        disabled={!navHistory.canGoForward}
+        onClick={navHistory.goForward}
+        tabIndex={usesDesktopOverlayHost ? -1 : undefined}
+        title={t(navigationMessages.historyForwardShortcut, {
+          shortcut: forwardShortcut,
+        })}
+        type="button"
+      >
+        <Icon icon={ArrowRight02Icon} size={15} />
+      </button>
+    </div>
+  );
+
+  const revealLabel =
+    contextualTools.reveal?.scope === "messages"
+      ? t(navigationMessages.revealCurrentMessages)
+      : contextualTools.reveal?.scope === "library"
+        ? t(navigationMessages.revealCurrentLibrary)
+        : contextualTools.reveal?.scope === "wiki"
+          ? t(navigationMessages.revealCurrentWiki)
+          : t(navigationMessages.revealCurrent);
+
+  const viewSwitchPresentation = contextualTools.viewSwitch
+    ? contextualViewSwitchPresentation(contextualTools.viewSwitch.id, t)
+    : null;
+  const hasContextualTools = Boolean(
+    contextualTools.reveal || viewSwitchPresentation,
+  );
+
   return (
     <NavigationDrawer
       ariaLabel={t(navigationMessages.roomNavigation)}
@@ -407,9 +1172,11 @@ export function RoomNavigation({
         data-animating={railToggling || undefined}
         data-expanded={railExpanded}
         data-secondary-navigation={secondaryNavigationVisible || undefined}
-        // The Library sidebar continues this rail as its secondary column,
-        // so the rail draws no boundary of its own there, as beside Message.
-        data-workspace-adjoined={workspaceVisible || wikiVisible || undefined}
+        // Library, Wiki, and Dashboard continue this rail with their own
+        // secondary column, so the rail draws no seam of its own beside them.
+        data-workspace-adjoined={
+          workspaceVisible || wikiVisible || dashboardVisible || undefined
+        }
         className={`app-navigation fixed inset-y-0 left-0 z-40 flex shrink-0 max-w-[calc(100vw-60px)] bg-card transition-[transform,visibility] md:relative md:visible md:w-auto md:max-w-none md:translate-x-0 ${
           railExpanded
             ? secondaryNavigationVisible
@@ -473,89 +1240,196 @@ export function RoomNavigation({
               </button>
             )}
           </div>
-          <div className="primary-navigation-items min-h-0 flex-1">
-            <RailLink
-              active={roomNavigationVisible}
-              icon={<RoomRailGlyph icon={Message01Icon} />}
-              label={t(navigationMessages.messages)}
-              onNavigate={onCloseMobile}
-              to={
-                roomId
-                  ? `/t/${tenant.id}/rooms/${roomId}/chat`
-                  : `/t/${tenant.id}/rooms`
-              }
-            />
-            <RailLink
-              active={workspaceVisible}
-              icon={<RoomRailGlyph icon={LibrariesIcon} />}
-              label={t(navigationMessages.library)}
-              onNavigate={onCloseMobile}
-              to={`/t/${tenant.id}/library`}
-            />
-            <RailLink
-              active={wikiVisible}
-              icon={<RoomRailGlyph icon={BookOpen01Icon} />}
-              label={t(navigationMessages.wiki)}
-              onNavigate={onCloseMobile}
-              to={`/t/${tenant.id}/library/wiki`}
-            />
-            <RailLink
-              active={dashboardVisible}
-              icon={<RoomRailGlyph icon={CheckListIcon} />}
-              label={t(navigationMessages.dashboard)}
-              onNavigate={onCloseMobile}
-              to={dashboardPath(tenant.id)}
-            />
-            <RailLink
-              active={briefingVisible}
-              icon={<RoomRailGlyph icon={HeadphonesIcon} />}
-              label={t(navigationMessages.briefing)}
-              onNavigate={onCloseMobile}
-              to={`/t/${tenant.id}/briefing`}
-            />
-            <RailLink
-              active={studioVisible}
-              icon={<RoomRailGlyph icon={Building02Icon} />}
-              label={t(navigationMessages.studio)}
-              onNavigate={onCloseMobile}
-              to={`/t/${tenant.id}/studio`}
-            />
-            <RailLink
-              active={effectivePathname === `/t/${tenant.id}/apps`}
-              icon={<RoomRailGlyph icon={Plug01Icon} />}
-              label={t(navigationMessages.connectors)}
-              onNavigate={onCloseMobile}
-              to={`/t/${tenant.id}/apps`}
-            />
-            <RailActionCenterButton
-              active={actionCenterOpen}
-              expanded={railExpanded}
-              hasBackgroundTasks={runningTasks.length > 0}
-              needsYouCount={actionCenterSummary.needsYouCount}
-              onClick={() => {
-                if (actionCenterOpen) {
-                  closeActionCenter();
-                } else {
-                  openActionCenter();
+          <div className="primary-navigation-items flex min-h-0 flex-1 flex-col">
+            <div className="primary-navigation-search-slot shrink-0">
+              <RailSearchButton
+                expanded={railExpanded}
+                onClick={() => {
+                  onOpenSearch?.();
+                  onCloseMobile();
+                }}
+              />
+            </div>
+            <div aria-hidden="true" className="primary-navigation-divider" />
+            <div
+              className="primary-navigation-main-zone flex min-h-0 flex-1 flex-col"
+              data-rail-zone="primary"
+              onDragOver={(event) => {
+                if (!resolveDraggedItemId(event)) return;
+                event.preventDefault();
+                if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+              }}
+              onDrop={(event) => {
+                if (event.defaultPrevented) return;
+                handleZoneContainerDrop(event, "primary");
+              }}
+            >
+              {navZones.primaryItems.map((id) => renderRailItem(id, "primary"))}
+              {navZones.temporaryActiveItem
+                ? renderRailItem(navZones.temporaryActiveItem, "primary", {
+                    temporary: true,
+                  })
+                : null}
+              <ActionMenu
+                buttonClassName="room-rail-link relative flex cursor-pointer select-none items-center text-app-muted"
+                items={moreMenuItems}
+                label={moreAriaLabel}
+                placement="right-start"
+                trigger={
+                  <>
+                    <RoomRailGlyph icon={MoreHorizontalIcon} />
+                    <span className="primary-navigation-label truncate">
+                      {t(navigationMessages.more)}
+                    </span>
+                    {actionCenterInMore &&
+                    actionCenterSummary.needsYouCount > 0 ? (
+                      <span
+                        aria-hidden="true"
+                        className={
+                          railExpanded
+                            ? "ml-auto mr-2 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-(--app-unread) px-1 text-2xs leading-none font-medium text-(--app-unread-foreground) tabular-nums"
+                            : "room-rail-badge pointer-events-none absolute top-0.5 right-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-(--app-unread) px-1 text-2xs leading-none font-semibold text-(--app-unread-foreground) tabular-nums"
+                        }
+                        data-testid="more-urgent-badge"
+                      >
+                        {moreBadgeText}
+                      </span>
+                    ) : actionCenterInMore &&
+                      actionCenterSummary.runningCount > 0 ? (
+                      <span
+                        aria-hidden="true"
+                        className={
+                          railExpanded
+                            ? `ml-auto mr-2.5 size-2 shrink-0 rounded-full motion-safe:animate-pulse ${morePassiveDotTone}`
+                            : `room-rail-badge pointer-events-none absolute top-1.5 right-1.5 size-2 rounded-full motion-safe:animate-pulse ${morePassiveDotTone}`
+                        }
+                        data-testid="more-running-dot"
+                      />
+                    ) : null}
+                  </>
                 }
-              }}
-              ref={actionCenterButtonRef}
-              runningCount={actionCenterSummary.runningCount}
-            />
-            <RailSearchButton
-              expanded={railExpanded}
-              onClick={() => {
-                onOpenSearch?.();
-                onCloseMobile();
-              }}
-            />
+              />
+            </div>
+            {hasContextualTools ? (
+              <>
+                <div
+                  aria-hidden="true"
+                  className="primary-navigation-divider"
+                />
+                <div
+                  aria-label={t(navigationMessages.contextualTools)}
+                  className="primary-navigation-contextual-zone shrink-0"
+                  data-rail-zone="contextual"
+                  data-testid="rail-contextual-tools"
+                  role="group"
+                >
+                  {contextualTools.reveal ? (
+                    <button
+                      aria-label={revealLabel}
+                      className="room-rail-link flex cursor-pointer select-none items-center text-app-muted"
+                      data-testid="rail-reveal-current"
+                      onClick={handleRevealCurrent}
+                      title={revealLabel}
+                      type="button"
+                    >
+                      <RoomRailGlyph icon={CrosshairIcon} />
+                      <span className="primary-navigation-label truncate">
+                        {revealLabel}
+                      </span>
+                    </button>
+                  ) : null}
+                  {contextualTools.viewSwitch && viewSwitchPresentation ? (
+                    <button
+                      aria-label={viewSwitchPresentation.label}
+                      className="room-rail-link flex cursor-pointer select-none items-center text-app-muted"
+                      data-testid="rail-contextual-view-switch"
+                      onClick={() => {
+                        onCloseMobile();
+                        void navigate(contextualTools.viewSwitch!.to);
+                      }}
+                      title={viewSwitchPresentation.label}
+                      type="button"
+                    >
+                      <RoomRailGlyph icon={viewSwitchPresentation.icon} />
+                      <span className="primary-navigation-label truncate">
+                        {viewSwitchPresentation.label}
+                      </span>
+                    </button>
+                  ) : null}
+                </div>
+              </>
+            ) : null}
+            {navZones.utilityItems.length > 0 || draggingId ? (
+              <>
+                <div
+                  aria-hidden="true"
+                  className="primary-navigation-divider"
+                />
+                <div
+                  className="primary-navigation-utility-zone shrink-0"
+                  data-drop-zone-active={utilityZoneDragOver || undefined}
+                  data-rail-zone="utility"
+                  onDragLeave={(event) => {
+                    if (
+                      !event.currentTarget.contains(
+                        event.relatedTarget as Node | null,
+                      )
+                    ) {
+                      setUtilityZoneDragOver(false);
+                    }
+                  }}
+                  onDragOver={(event) => {
+                    if (!resolveDraggedItemId(event)) return;
+                    event.preventDefault();
+                    if (event.dataTransfer)
+                      event.dataTransfer.dropEffect = "move";
+                    setUtilityZoneDragOver(true);
+                  }}
+                  onDrop={(event) => {
+                    if (event.defaultPrevented) return;
+                    handleZoneContainerDrop(event, "utility");
+                  }}
+                >
+                  {navZones.utilityItems.map((id) =>
+                    renderRailItem(id, "utility"),
+                  )}
+                </div>
+              </>
+            ) : null}
           </div>
+          {contextMenu ? (
+            <ActionMenu
+              anchorPoint={contextMenu.point}
+              buttonClassName="sr-only"
+              items={contextMenuItems}
+              label={t(navigationMessages.itemActions, {
+                name: t(PRIMARY_NAV_PRESENTATION[contextMenu.itemId].label),
+              })}
+              onOpenChange={(open) => {
+                if (!open) setContextMenu(null);
+              }}
+              open
+              placement="right-start"
+              trigger={null}
+            />
+          ) : null}
+          {customizerOpen ? (
+            <Suspense fallback={null}>
+              <PrimaryNavCustomizerDialog
+                onChange={updateNavPreferences}
+                onClose={() => setCustomizerOpen(false)}
+                onReset={resetNavPreferences}
+                preferences={navPreferences}
+              />
+            </Suspense>
+          ) : null}
           {actionCenterOpen ? (
             <Suspense fallback={null}>
               <ActionCenterDrawer
                 accountId={accountId}
                 currentActorId={actorId}
                 failedRoomIds={failedRoomIds}
+                failedRoomsByRoomId={failedRoomsByRoomId}
                 onClose={closeActionCenter}
                 onNavigate={onCloseMobile}
                 onTaskCanceled={recentlyCompleted.markIgnoredTask}
@@ -612,6 +1486,7 @@ export function RoomNavigation({
                 onOpenSearch={onOpenSearch}
                 rooms={rooms}
                 failedRoomIds={failedRoomIds}
+                failedRoomsByRoomId={failedRoomsByRoomId}
                 runningCount={actionCenterSummary.runningCount}
                 runningRoomIds={runningRoomIds}
                 runningTasks={runningTasks}
@@ -633,15 +1508,73 @@ export function RoomNavigation({
           />
         ) : null}
         {/* Keep the toggle last in DOM order (or portaled into the shell's
-            trailing overlay) so no subsequent drag region can swallow hits. */}
-        {chatListToggle
-          ? chatListToggleHost
-            ? createPortal(chatListToggle, chatListToggleHost)
-            : chatListToggle
-          : null}
+            trailing overlay / web topbar) so no subsequent drag region can
+            swallow hits on Desktop and Web stays aligned to one topbar. */}
+        {renderInWebTopBar && webTopBarHost
+          ? createPortal(
+              <>
+                {unifiedSidebarToggle}
+                {unifiedSidebarToggle ? (
+                  <span
+                    aria-hidden="true"
+                    className="h-3.5 w-px shrink-0 bg-border/80"
+                  />
+                ) : null}
+                {historyButtons}
+              </>,
+              webTopBarHost,
+            )
+          : desktopShell && chatListToggleHost
+            ? createPortal(
+                <>
+                  {unifiedSidebarToggle}
+                  {historyButtons}
+                </>,
+                chatListToggleHost,
+              )
+            : unifiedSidebarToggle
+              ? chatListToggleHost
+                ? createPortal(unifiedSidebarToggle, chatListToggleHost)
+                : unifiedSidebarToggle
+              : null}
       </aside>
     </NavigationDrawer>
   );
+}
+
+function contextualViewSwitchPresentation(
+  id: ContextualViewSwitchId,
+  t: ReturnType<typeof useT>,
+): { readonly icon: IconSvgElement; readonly label: string } {
+  switch (id) {
+    case "task-board":
+      return { icon: KanbanIcon, label: t(navigationMessages.openTaskBoard) };
+    case "dashboard-list":
+      return {
+        icon: ListViewIcon,
+        label: t(navigationMessages.switchToListView),
+      };
+    case "dashboard-board":
+      return {
+        icon: KanbanIcon,
+        label: t(navigationMessages.switchToBoardView),
+      };
+    case "wiki-graph":
+      return {
+        icon: ChartRelationshipIcon,
+        label: t(navigationMessages.openKnowledgeGraph),
+      };
+    case "wiki-pages":
+      return {
+        icon: BookOpen01Icon,
+        label: t(navigationMessages.openWikiPages),
+      };
+    case "library-overview":
+      return {
+        icon: LibrariesIcon,
+        label: t(navigationMessages.openLibraryOverview),
+      };
+  }
 }
 
 function SidebarLeftVisibilityIcon({ open }: { open: boolean }) {
@@ -670,15 +1603,35 @@ function RoomRailGlyph({ icon }: { icon: IconSvgElement }) {
 
 function RailLink({
   active,
+  draggable = false,
+  dragging = false,
+  dropPosition,
   icon,
+  itemId,
   label,
+  onContextMenu,
+  onDragEnd,
+  onDragOver,
+  onDragStart,
+  onDrop,
   onNavigate,
+  temporary = false,
   to,
 }: {
   active: boolean;
+  draggable?: boolean;
+  dragging?: boolean;
+  dropPosition?: "before" | "after";
   icon: ReactNode;
+  itemId: PrimaryNavItemId;
   label: string;
+  onContextMenu?: (event: MouseEvent<HTMLAnchorElement>) => void;
+  onDragEnd?: () => void;
+  onDragOver?: (event: DragEvent<HTMLAnchorElement>) => void;
+  onDragStart?: (event: DragEvent<HTMLAnchorElement>) => void;
+  onDrop?: (event: DragEvent<HTMLAnchorElement>) => void;
   onNavigate: () => void;
+  temporary?: boolean;
   to: string;
 }) {
   return (
@@ -687,8 +1640,17 @@ function RailLink({
       aria-label={label}
       className={`room-rail-link flex select-none items-center ${
         active ? "text-app-ink" : "text-app-muted"
-      }`}
+      } ${dragging ? "opacity-50" : ""}`}
+      data-drop-position={dropPosition}
+      data-rail-item={itemId}
+      data-temporary-active={temporary || undefined}
+      draggable={draggable}
       onClick={onNavigate}
+      onContextMenu={onContextMenu}
+      onDragEnd={onDragEnd}
+      onDragOver={onDragOver}
+      onDragStart={onDragStart}
+      onDrop={onDrop}
       title={label}
       to={to}
     >
@@ -700,18 +1662,32 @@ function RailLink({
 
 function RailActionCenterButton({
   active,
+  dragging = false,
+  dropPosition,
   expanded,
   hasBackgroundTasks,
   needsYouCount,
   onClick,
+  onContextMenu,
+  onDragEnd,
+  onDragOver,
+  onDragStart,
+  onDrop,
   ref,
   runningCount,
 }: {
   active: boolean;
+  dragging?: boolean;
+  dropPosition?: "before" | "after";
   expanded: boolean;
   hasBackgroundTasks: boolean;
   needsYouCount: number;
   onClick: () => void;
+  onContextMenu?: (event: MouseEvent<HTMLButtonElement>) => void;
+  onDragEnd?: () => void;
+  onDragOver?: (event: DragEvent<HTMLButtonElement>) => void;
+  onDragStart?: (event: DragEvent<HTMLButtonElement>) => void;
+  onDrop?: (event: DragEvent<HTMLButtonElement>) => void;
   ref?: Ref<HTMLButtonElement>;
   runningCount: number;
 }) {
@@ -737,13 +1713,21 @@ function RailActionCenterButton({
       aria-label={ariaLabel}
       className={`room-rail-link relative flex cursor-pointer select-none items-center ${
         active ? "text-app-ink" : "text-app-muted"
-      }`}
+      } ${dragging ? "opacity-50" : ""}`}
+      data-drop-position={dropPosition}
+      data-rail-item="action-center"
+      draggable
       onClick={onClick}
+      onContextMenu={onContextMenu}
+      onDragEnd={onDragEnd}
+      onDragOver={onDragOver}
+      onDragStart={onDragStart}
+      onDrop={onDrop}
       ref={ref}
       title={ariaLabel}
       type="button"
     >
-      <RoomRailGlyph icon={Activity01Icon} />
+      <RoomRailGlyph icon={PRIMARY_NAV_PRESENTATION["action-center"].icon} />
       <span className="primary-navigation-label truncate">{label}</span>
       {needsYouCount > 0 ? (
         <span

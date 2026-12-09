@@ -25,13 +25,20 @@ const (
 	// DefaultRuntimeHomeMaxDirsPerProvider caps idle runtime-home directories
 	// retained per provider when LRU pruning runs. Active (locked) homes are
 	// never evicted even when active concurrency exceeds this threshold.
-	DefaultRuntimeHomeMaxDirsPerProvider = 16
+	// Sized for multi-Agent / multi-Room workspaces so daemon restarts do not
+	// evict active sessions; recently used homes within RecentProtectAge are
+	// additionally protected from count-only eviction while under MaxBytes.
+	DefaultRuntimeHomeMaxDirsPerProvider = 128
 	// DefaultRuntimeHomeMaxBytesPerProvider caps regular-file bytes retained
 	// per provider (2 GiB) for unlocked runtime-home directories.
 	DefaultRuntimeHomeMaxBytesPerProvider int64 = 2 << 30
 	// DefaultRuntimeHomeMaxIdleAge evicts unlocked runtime homes older than
 	// 7 days beyond DefaultRuntimeHomeMinKeepPerProvider.
 	DefaultRuntimeHomeMaxIdleAge = 7 * 24 * time.Hour
+	// DefaultRuntimeHomeRecentProtectAge shields recently active runtime homes
+	// (used within the last 24 hours) from count-only MaxDirsPerProvider
+	// eviction while total provider bytes stay within MaxBytesPerProvider.
+	DefaultRuntimeHomeRecentProtectAge = 24 * time.Hour
 	// DefaultRuntimeHomeMinKeepPerProvider preserves at least this many most
 	// recently used homes per provider against age and byte-budget eviction
 	// (still bounded by MaxDirsPerProvider when explicitly smaller).
@@ -285,23 +292,20 @@ func claimRuntimeHomePathWithCreate(homePath string, create bool) (*RuntimeHome,
 			return &RuntimeHome{Path: homePath, lock: lock, claimPath: homePath}, nil
 		}
 
-		if create && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, errStaleRuntimeHomeLock) || (runtime.GOOS == "windows" && errors.Is(err, fs.ErrPermission))) {
-			if sleepBackoff() {
-				continue
-			}
-		}
-		if create && errors.Is(err, os.ErrExist) {
-			// Check whether another process only held .runtime_lock briefly to
-			// inspect or rename homePath away during eviction rather than
-			// running a live Operation.
+		if create {
+			// If another process evicted/renamed homePath while AcquireLock opened
+			// and fstat'd .runtime_lock (e.g., Nlink dropped to 0 before fstat),
+			// retry claiming a freshly created homePath.
 			dirAfter, statErr := os.Lstat(homePath)
 			if errors.Is(statErr, fs.ErrNotExist) || (dirBefore != nil && statErr == nil && !os.SameFile(dirBefore, dirAfter)) {
 				if time.Now().Before(deadline) {
 					continue
 				}
 			}
-			if sleepBackoff() {
-				continue
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errStaleRuntimeHomeLock) || errors.Is(err, os.ErrExist) || (runtime.GOOS == "windows" && errors.Is(err, fs.ErrPermission)) {
+				if sleepBackoff() {
+					continue
+				}
 			}
 		}
 
@@ -532,9 +536,14 @@ type RuntimeHomePruneOptions struct {
 	// MaxIdleAge evicts unlocked runtime homes whose last-used time is older
 	// than Now() - MaxIdleAge. Values <= 0 disable age eviction.
 	MaxIdleAge time.Duration
+	// RecentProtectAge shields unlocked runtime homes used within
+	// Now() - RecentProtectAge from MaxDirsPerProvider count-only eviction
+	// while the provider remains within MaxBytesPerProvider and MaxIdleAge.
+	// Values <= 0 disable recent-activity protection beyond MaxDirsPerProvider.
+	RecentProtectAge time.Duration
 	// MinKeepPerProvider preserves at least this many most-recently-used homes
 	// per provider against MaxIdleAge and MaxBytesPerProvider (MaxDirsPerProvider
-	// still takes precedence when positive and smaller).
+	// still takes precedence when positive and smaller and outside RecentProtectAge).
 	MinKeepPerProvider int
 	// DryRun computes statistics and planned evictions without deleting files.
 	DryRun bool
@@ -553,6 +562,7 @@ func DefaultRuntimeHomePruneOptions() RuntimeHomePruneOptions {
 		MaxDirsPerProvider:  DefaultRuntimeHomeMaxDirsPerProvider,
 		MaxBytesPerProvider: DefaultRuntimeHomeMaxBytesPerProvider,
 		MaxIdleAge:          DefaultRuntimeHomeMaxIdleAge,
+		RecentProtectAge:    DefaultRuntimeHomeRecentProtectAge,
 		MinKeepPerProvider:  DefaultRuntimeHomeMinKeepPerProvider,
 	}
 }
@@ -730,6 +740,7 @@ func runtimeHomeLastUsed(homePath string, dirInfo fs.FileInfo) time.Time {
 		runtimeHomeLockFile,
 		runtimeHomeResidentLockFile,
 		"acp.log",
+		"sessions",
 		filepath.Join("gemini", "antigravity-cli", antigravityOAuthTokenFile),
 		filepath.Join("gemini", "antigravity-cli", antigravityAuthSourceFile),
 	} {
@@ -895,13 +906,15 @@ func pruneProviderRuntimeHomes(
 	}
 	var evict []runtimeHomeCandidate
 	for _, c := range idle {
+		age := now.Sub(c.lastUsed)
+		recentProtected := opts.RecentProtectAge > 0 && age <= opts.RecentProtectAge
 		switch {
-		case opts.MaxDirsPerProvider > 0 && keptDirs >= opts.MaxDirsPerProvider:
+		case opts.MaxDirsPerProvider > 0 && keptDirs >= opts.MaxDirsPerProvider && !recentProtected:
 			evict = append(evict, c)
 		case opts.MinKeepPerProvider > 0 && keptDirs < opts.MinKeepPerProvider:
 			keptDirs++
 			keptBytes += c.bytes
-		case opts.MaxIdleAge > 0 && now.Sub(c.lastUsed) > opts.MaxIdleAge:
+		case opts.MaxIdleAge > 0 && age > opts.MaxIdleAge:
 			evict = append(evict, c)
 		case opts.MaxBytesPerProvider > 0 && keptBytes+c.bytes > opts.MaxBytesPerProvider:
 			evict = append(evict, c)

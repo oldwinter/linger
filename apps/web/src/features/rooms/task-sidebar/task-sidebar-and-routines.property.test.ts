@@ -219,20 +219,24 @@ describe("describeCronExpression parser safety and canonical weekday ordering [f
     );
   });
 
-  // Discovered live bug: CRON_DOW_BY_TOKEN in routine-cadence.ts is a plain object literal
-  // indexed without Object.hasOwn, so Object.prototype keys like "constructor", "toString",
-  // "valueOf", or "__proto__" return truthy functions instead of rejecting the dow field,
-  // causing parseCronWeekdays to return [] and describeCronExpression to emit a non-null
-  // string with empty days instead of null.
-  it.skip("known live bug [ff21d182c]: rejects Object.prototype keys in cron dow field", () => {
+  it("rejects Object.prototype keys in cron dow field", () => {
     fc.assert(
       fc.property(
-        fc.constantFrom("constructor", "toString", "valueOf", "__proto__"),
+        fc.constantFrom(
+          "constructor",
+          "toString",
+          "valueOf",
+          "__proto__",
+          "hasOwnProperty",
+        ),
         (protoKey) => {
           expect(describeCronExpression(`0 9 * * ${protoKey}`)).toBeNull();
+          expect(describeCronExpression(`0 9 * * ${protoKey}-fri`)).toBeNull();
+          expect(describeCronExpression(`0 9 * * mon-${protoKey}`)).toBeNull();
+          expect(describeCronExpression(`0 9 * * mon,${protoKey}`)).toBeNull();
         },
       ),
-      { numRuns: 10 },
+      { numRuns: 20 },
     );
   });
 });

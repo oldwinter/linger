@@ -3,17 +3,18 @@ import {
   ArrowRight01Icon,
   ComputerIcon,
   Moon02Icon,
+  SidebarLeftIcon,
   Sun02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { lazy, Suspense, useId, useState } from "react";
 import { Link, useParams } from "react-router";
 
 import { useDesktopLocalWorkspaceState } from "@/app/desktop-shell";
 import { useTheme, type ThemePreference } from "@/app/theme";
 import { themeMessages } from "@/app/theme.messages";
-import { buttonClassName } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -22,6 +23,8 @@ import {
   syncDesktopLocalAccountPassword,
 } from "@/features/auth/desktop-local-account";
 import { DesktopPreventSleep } from "@/features/local-computer/desktop-prevent-sleep";
+import { usePrimaryNavPreferences } from "@/features/rooms/primary-navigation/primary-nav-storage";
+import { navigationMessages } from "@/features/rooms/room-navigation.messages";
 import {
   teamHubIdentityQueryKey,
   teamHubIdentityQueryOptions,
@@ -50,9 +53,14 @@ import { ChangeAccountDialog } from "./change-account-dialog";
 import { ChangeDisplayNameDialog } from "./change-display-name-dialog";
 import { ChangePasswordDialog } from "./change-password-dialog";
 import { DesktopNotificationsSettings } from "./desktop-notifications-settings";
-import { DesktopUpdatesSettings } from "./desktop-updates-settings";
 import { SettingsPageHeading } from "./settings-page-heading";
 import { settingsMessages } from "./settings.messages";
+
+const PrimaryNavCustomizerDialog = lazy(async () => ({
+  default: (
+    await import("@/features/rooms/primary-navigation/primary-nav-customizer-dialog")
+  ).PrimaryNavCustomizerDialog,
+}));
 
 const THEME_OPTIONS = [
   { value: "system", label: themeMessages.system, icon: ComputerIcon },
@@ -235,9 +243,9 @@ export function AccountSettingsPage() {
 
       <AppearanceSettings />
 
-      <DesktopNotificationsSettings accountId={accountId} />
+      <PrimaryNavigationSettings accountId={accountId} />
 
-      <DesktopUpdatesSettings />
+      <DesktopNotificationsSettings accountId={accountId} />
 
       <BrowserPreferencesSettings />
 
@@ -377,6 +385,55 @@ function AppearanceSettings() {
           })}
         </div>
       </div>
+    </section>
+  );
+}
+
+function PrimaryNavigationSettings({ accountId }: { accountId?: string }) {
+  const t = useT();
+  const headingId = useId();
+  const [open, setOpen] = useState(false);
+  const { preferences, resetPreferences, updatePreferences } =
+    usePrimaryNavPreferences(accountId);
+
+  return (
+    <section
+      aria-labelledby={headingId}
+      className="rounded-2xl border border-border bg-background p-6"
+    >
+      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+        <div className="flex min-w-0 items-start gap-3">
+          <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
+            <Icon icon={SidebarLeftIcon} size={18} />
+          </span>
+          <div className="min-w-0">
+            <h2 className="text-sm font-medium text-foreground" id={headingId}>
+              {t(navigationMessages.customizeNavigationSettingsTitle)}
+            </h2>
+            <p className="mt-1 text-sm text-muted-foreground">
+              {t(navigationMessages.customizeNavigationSettingsDescription)}
+            </p>
+          </div>
+        </div>
+        <Button
+          className="self-start sm:self-center"
+          onClick={() => setOpen(true)}
+          size="compact"
+          tone="secondary"
+        >
+          {t(navigationMessages.customizeNavigationButton)}
+        </Button>
+      </div>
+      {open ? (
+        <Suspense fallback={null}>
+          <PrimaryNavCustomizerDialog
+            onChange={updatePreferences}
+            onClose={() => setOpen(false)}
+            onReset={resetPreferences}
+            preferences={preferences}
+          />
+        </Suspense>
+      ) : null}
     </section>
   );
 }

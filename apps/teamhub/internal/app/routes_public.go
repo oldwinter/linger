@@ -329,6 +329,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPut, "/v0/tenants/:tenantId/sidebar-organization", nil, session, a.putRoomSidebarOrganization),
 		route(http.MethodGet, "/v0/tenants/:tenantId/rooms", httpapi.ListRoomsParams{}, session, a.listRooms),
 		route(http.MethodPost, "/v0/tenants/:tenantId/rooms", nil, session, a.createRoom),
+		route(http.MethodGet, "/v0/tenants/:tenantId/side-chats", httpapi.ListTenantSideChatsParams{}, session, a.listTenantSideChats),
 		route(http.MethodGet, "/v0/tenants/:tenantId/skill-manifests", httpapi.ListSkillManifestsParams{}, session, a.listSkillManifests),
 		route(http.MethodGet, "/v0/tenants/:tenantId/voice-media-policy", nil, session, a.getVoiceMediaPolicy),
 		route(http.MethodGet, "/v0/tenants/:tenantId/voice-settings", nil, session, a.getVoiceSettings),
@@ -464,5 +465,18 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPatch, "/v0/tenants/:tenantId/life-alchemy/tickets/:ticketId", nil, session, a.updateLifeAlchemyTicket),
 		route(http.MethodPost, "/v0/tenants/:tenantId/life-alchemy/flashback/action", nil, session, a.recordLifeAlchemyFlashbackAction),
 		route(http.MethodPost, "/v0/tenants/:tenantId/life-alchemy/undercurrents/:experimentId/action", nil, session, a.applyLifeAlchemyUndercurrentAction),
+		// Personal Pulse: Moments editorial edition, Ideas desk, and Host-Verified Goals.
+		route(http.MethodGet, "/v0/tenants/:tenantId/personal-pulse/moments", httpapi.GetPersonalMomentsEditionParams{}, session, a.getPersonalMomentsEdition),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/moments/feedback", nil, session, a.recordPersonalMomentFeedback),
+		route(http.MethodGet, "/v0/tenants/:tenantId/personal-pulse/ideas", httpapi.ListPersonalIdeasParams{}, session, a.listPersonalIdeas),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/ideas", nil, session, a.createPersonalIdea),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/ideas/distill", nil, session, a.distillPersonalIdeas),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/personal-pulse/ideas/:ideaId", nil, session, a.updatePersonalIdea),
+		route(http.MethodDelete, "/v0/tenants/:tenantId/personal-pulse/ideas/:ideaId", nil, session, a.deletePersonalIdea),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/ideas/:ideaId/promote", nil, session, a.promotePersonalIdeaToGoal),
+		route(http.MethodGet, "/v0/tenants/:tenantId/personal-pulse/goals", httpapi.ListPersonalGoalsParams{}, session, a.listPersonalGoals),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/goals", nil, session, a.createPersonalGoal),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/personal-pulse/goals/:goalId", nil, session, a.updatePersonalGoal),
+		route(http.MethodDelete, "/v0/tenants/:tenantId/personal-pulse/goals/:goalId", nil, session, a.deletePersonalGoal),
 	}
 }

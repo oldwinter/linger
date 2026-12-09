@@ -5750,6 +5750,294 @@ func (e PairedPhoneStatus) Valid() bool {
 	}
 }
 
+// Defines values for PersonalGoalCadence.
+const (
+	PersonalGoalCadenceDaily    PersonalGoalCadence = "daily"
+	PersonalGoalCadenceManual   PersonalGoalCadence = "manual"
+	PersonalGoalCadenceOnChange PersonalGoalCadence = "on_change"
+	PersonalGoalCadenceWeekly   PersonalGoalCadence = "weekly"
+)
+
+// Valid indicates whether the value is a known member of the PersonalGoalCadence enum.
+func (e PersonalGoalCadence) Valid() bool {
+	switch e {
+	case PersonalGoalCadenceDaily:
+		return true
+	case PersonalGoalCadenceManual:
+		return true
+	case PersonalGoalCadenceOnChange:
+		return true
+	case PersonalGoalCadenceWeekly:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalGoalCheckpointKind.
+const (
+	PersonalGoalCheckpointLocalEvidence PersonalGoalCheckpointKind = "local_evidence"
+	PersonalGoalCheckpointManual        PersonalGoalCheckpointKind = "manual"
+	PersonalGoalCheckpointWorkItem      PersonalGoalCheckpointKind = "work_item"
+)
+
+// Valid indicates whether the value is a known member of the PersonalGoalCheckpointKind enum.
+func (e PersonalGoalCheckpointKind) Valid() bool {
+	switch e {
+	case PersonalGoalCheckpointLocalEvidence:
+		return true
+	case PersonalGoalCheckpointManual:
+		return true
+	case PersonalGoalCheckpointWorkItem:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalGoalHealth.
+const (
+	PersonalGoalHealthAchieved     PersonalGoalHealth = "achieved"
+	PersonalGoalHealthDrifting     PersonalGoalHealth = "drifting"
+	PersonalGoalHealthOnTrack      PersonalGoalHealth = "on_track"
+	PersonalGoalHealthPaused       PersonalGoalHealth = "paused"
+	PersonalGoalHealthWaitingOnYou PersonalGoalHealth = "waiting_on_you"
+)
+
+// Valid indicates whether the value is a known member of the PersonalGoalHealth enum.
+func (e PersonalGoalHealth) Valid() bool {
+	switch e {
+	case PersonalGoalHealthAchieved:
+		return true
+	case PersonalGoalHealthDrifting:
+		return true
+	case PersonalGoalHealthOnTrack:
+		return true
+	case PersonalGoalHealthPaused:
+		return true
+	case PersonalGoalHealthWaitingOnYou:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalGoalStatus.
+const (
+	PersonalGoalStatusAchieved PersonalGoalStatus = "achieved"
+	PersonalGoalStatusActive   PersonalGoalStatus = "active"
+	PersonalGoalStatusArchived PersonalGoalStatus = "archived"
+	PersonalGoalStatusPaused   PersonalGoalStatus = "paused"
+)
+
+// Valid indicates whether the value is a known member of the PersonalGoalStatus enum.
+func (e PersonalGoalStatus) Valid() bool {
+	switch e {
+	case PersonalGoalStatusAchieved:
+		return true
+	case PersonalGoalStatusActive:
+		return true
+	case PersonalGoalStatusArchived:
+		return true
+	case PersonalGoalStatusPaused:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalIdeaOriginKind.
+const (
+	PersonalIdeaOriginLocalPattern  PersonalIdeaOriginKind = "local_pattern"
+	PersonalIdeaOriginManual        PersonalIdeaOriginKind = "manual"
+	PersonalIdeaOriginMeeting       PersonalIdeaOriginKind = "meeting"
+	PersonalIdeaOriginPocketNote    PersonalIdeaOriginKind = "pocket_note"
+	PersonalIdeaOriginUndercurrent  PersonalIdeaOriginKind = "undercurrent"
+	PersonalIdeaOriginUnmetPromise  PersonalIdeaOriginKind = "unmet_promise"
+	PersonalIdeaOriginWikiCollision PersonalIdeaOriginKind = "wiki_collision"
+)
+
+// Valid indicates whether the value is a known member of the PersonalIdeaOriginKind enum.
+func (e PersonalIdeaOriginKind) Valid() bool {
+	switch e {
+	case PersonalIdeaOriginLocalPattern:
+		return true
+	case PersonalIdeaOriginManual:
+		return true
+	case PersonalIdeaOriginMeeting:
+		return true
+	case PersonalIdeaOriginPocketNote:
+		return true
+	case PersonalIdeaOriginUndercurrent:
+		return true
+	case PersonalIdeaOriginUnmetPromise:
+		return true
+	case PersonalIdeaOriginWikiCollision:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalIdeaStatus.
+const (
+	PersonalIdeaStatusDismissed  PersonalIdeaStatus = "dismissed"
+	PersonalIdeaStatusFresh      PersonalIdeaStatus = "fresh"
+	PersonalIdeaStatusIncubating PersonalIdeaStatus = "incubating"
+	PersonalIdeaStatusPromoted   PersonalIdeaStatus = "promoted"
+)
+
+// Valid indicates whether the value is a known member of the PersonalIdeaStatus enum.
+func (e PersonalIdeaStatus) Valid() bool {
+	switch e {
+	case PersonalIdeaStatusDismissed:
+		return true
+	case PersonalIdeaStatusFresh:
+		return true
+	case PersonalIdeaStatusIncubating:
+		return true
+	case PersonalIdeaStatusPromoted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalMomentCategory.
+const (
+	PersonalMomentCategoryAgentWork   PersonalMomentCategory = "agent_work"
+	PersonalMomentCategoryGoalProof   PersonalMomentCategory = "goal_proof"
+	PersonalMomentCategoryNeedsYou    PersonalMomentCategory = "needs_you"
+	PersonalMomentCategoryReflections PersonalMomentCategory = "reflections"
+)
+
+// Valid indicates whether the value is a known member of the PersonalMomentCategory enum.
+func (e PersonalMomentCategory) Valid() bool {
+	switch e {
+	case PersonalMomentCategoryAgentWork:
+		return true
+	case PersonalMomentCategoryGoalProof:
+		return true
+	case PersonalMomentCategoryNeedsYou:
+		return true
+	case PersonalMomentCategoryReflections:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalMomentFeedbackAction.
+const (
+	PersonalMomentFeedbackAcknowledge   PersonalMomentFeedbackAction = "acknowledge"
+	PersonalMomentFeedbackFollowUpLater PersonalMomentFeedbackAction = "follow_up_later"
+	PersonalMomentFeedbackKeepNote      PersonalMomentFeedbackAction = "keep_note"
+	PersonalMomentFeedbackStaySilent    PersonalMomentFeedbackAction = "stay_silent"
+	PersonalMomentFeedbackTellSooner    PersonalMomentFeedbackAction = "tell_sooner"
+)
+
+// Valid indicates whether the value is a known member of the PersonalMomentFeedbackAction enum.
+func (e PersonalMomentFeedbackAction) Valid() bool {
+	switch e {
+	case PersonalMomentFeedbackAcknowledge:
+		return true
+	case PersonalMomentFeedbackFollowUpLater:
+		return true
+	case PersonalMomentFeedbackKeepNote:
+		return true
+	case PersonalMomentFeedbackStaySilent:
+		return true
+	case PersonalMomentFeedbackTellSooner:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalMomentKind.
+const (
+	PersonalMomentKindDreamingRule     PersonalMomentKind = "dreaming_rule"
+	PersonalMomentKindGoalCheckpoint   PersonalMomentKind = "goal_checkpoint"
+	PersonalMomentKindGoalDrift        PersonalMomentKind = "goal_drift"
+	PersonalMomentKindIdeaSpark        PersonalMomentKind = "idea_spark"
+	PersonalMomentKindMeetingDigest    PersonalMomentKind = "meeting_digest"
+	PersonalMomentKindPocketReflection PersonalMomentKind = "pocket_reflection"
+	PersonalMomentKindUndercurrent     PersonalMomentKind = "undercurrent"
+	PersonalMomentKindWorkCompleted    PersonalMomentKind = "work_completed"
+	PersonalMomentKindWorkRunning      PersonalMomentKind = "work_running"
+)
+
+// Valid indicates whether the value is a known member of the PersonalMomentKind enum.
+func (e PersonalMomentKind) Valid() bool {
+	switch e {
+	case PersonalMomentKindDreamingRule:
+		return true
+	case PersonalMomentKindGoalCheckpoint:
+		return true
+	case PersonalMomentKindGoalDrift:
+		return true
+	case PersonalMomentKindIdeaSpark:
+		return true
+	case PersonalMomentKindMeetingDigest:
+		return true
+	case PersonalMomentKindPocketReflection:
+		return true
+	case PersonalMomentKindUndercurrent:
+		return true
+	case PersonalMomentKindWorkCompleted:
+		return true
+	case PersonalMomentKindWorkRunning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalMomentsEditionSlot.
+const (
+	PersonalMomentsEditionEvening PersonalMomentsEditionSlot = "evening"
+	PersonalMomentsEditionLate    PersonalMomentsEditionSlot = "late"
+	PersonalMomentsEditionMidday  PersonalMomentsEditionSlot = "midday"
+	PersonalMomentsEditionMorning PersonalMomentsEditionSlot = "morning"
+)
+
+// Valid indicates whether the value is a known member of the PersonalMomentsEditionSlot enum.
+func (e PersonalMomentsEditionSlot) Valid() bool {
+	switch e {
+	case PersonalMomentsEditionEvening:
+		return true
+	case PersonalMomentsEditionLate:
+		return true
+	case PersonalMomentsEditionMidday:
+		return true
+	case PersonalMomentsEditionMorning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalMomentsFocusPriorityKind.
+const (
+	PersonalFocusKindGoal     PersonalMomentsFocusPriorityKind = "goal"
+	PersonalFocusKindIdea     PersonalMomentsFocusPriorityKind = "idea"
+	PersonalFocusKindWorkItem PersonalMomentsFocusPriorityKind = "work_item"
+)
+
+// Valid indicates whether the value is a known member of the PersonalMomentsFocusPriorityKind enum.
+func (e PersonalMomentsFocusPriorityKind) Valid() bool {
+	switch e {
+	case PersonalFocusKindGoal:
+		return true
+	case PersonalFocusKindIdea:
+		return true
+	case PersonalFocusKindWorkItem:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PersonalProfileGenerationDecision.
 const (
 	PersonalProfileGenerationDecisionConfirmed PersonalProfileGenerationDecision = "confirmed"
@@ -7957,16 +8245,16 @@ func (e UnifiedDocumentFromBindingKind) Valid() bool {
 
 // Defines values for UnifiedDocumentStatus.
 const (
-	Active  UnifiedDocumentStatus = "active"
-	Trashed UnifiedDocumentStatus = "trashed"
+	UnifiedDocumentStatusActive  UnifiedDocumentStatus = "active"
+	UnifiedDocumentStatusTrashed UnifiedDocumentStatus = "trashed"
 )
 
 // Valid indicates whether the value is a known member of the UnifiedDocumentStatus enum.
 func (e UnifiedDocumentStatus) Valid() bool {
 	switch e {
-	case Active:
+	case UnifiedDocumentStatusActive:
 		return true
-	case Trashed:
+	case UnifiedDocumentStatusTrashed:
 		return true
 	default:
 		return false
@@ -9170,6 +9458,87 @@ func (e ListAgentLookAroundSuggestionsParamsStatus) Valid() bool {
 	case ListAgentLookAroundSuggestionsParamsStatusPromoted:
 		return true
 	case ListAgentLookAroundSuggestionsParamsStatusSnoozed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ListPersonalGoalsParamsStatus.
+const (
+	ListPersonalGoalsParamsStatusAchieved ListPersonalGoalsParamsStatus = "achieved"
+	ListPersonalGoalsParamsStatusActive   ListPersonalGoalsParamsStatus = "active"
+	ListPersonalGoalsParamsStatusAll      ListPersonalGoalsParamsStatus = "all"
+	ListPersonalGoalsParamsStatusArchived ListPersonalGoalsParamsStatus = "archived"
+	ListPersonalGoalsParamsStatusPaused   ListPersonalGoalsParamsStatus = "paused"
+)
+
+// Valid indicates whether the value is a known member of the ListPersonalGoalsParamsStatus enum.
+func (e ListPersonalGoalsParamsStatus) Valid() bool {
+	switch e {
+	case ListPersonalGoalsParamsStatusAchieved:
+		return true
+	case ListPersonalGoalsParamsStatusActive:
+		return true
+	case ListPersonalGoalsParamsStatusAll:
+		return true
+	case ListPersonalGoalsParamsStatusArchived:
+		return true
+	case ListPersonalGoalsParamsStatusPaused:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ListPersonalIdeasParamsStatus.
+const (
+	ListPersonalIdeasParamsStatusAll        ListPersonalIdeasParamsStatus = "all"
+	ListPersonalIdeasParamsStatusDismissed  ListPersonalIdeasParamsStatus = "dismissed"
+	ListPersonalIdeasParamsStatusFresh      ListPersonalIdeasParamsStatus = "fresh"
+	ListPersonalIdeasParamsStatusIncubating ListPersonalIdeasParamsStatus = "incubating"
+	ListPersonalIdeasParamsStatusPromoted   ListPersonalIdeasParamsStatus = "promoted"
+)
+
+// Valid indicates whether the value is a known member of the ListPersonalIdeasParamsStatus enum.
+func (e ListPersonalIdeasParamsStatus) Valid() bool {
+	switch e {
+	case ListPersonalIdeasParamsStatusAll:
+		return true
+	case ListPersonalIdeasParamsStatusDismissed:
+		return true
+	case ListPersonalIdeasParamsStatusFresh:
+		return true
+	case ListPersonalIdeasParamsStatusIncubating:
+		return true
+	case ListPersonalIdeasParamsStatusPromoted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for GetPersonalMomentsEditionParamsCategory.
+const (
+	GetPersonalMomentsEditionParamsCategoryAgentWork   GetPersonalMomentsEditionParamsCategory = "agent_work"
+	GetPersonalMomentsEditionParamsCategoryAll         GetPersonalMomentsEditionParamsCategory = "all"
+	GetPersonalMomentsEditionParamsCategoryGoalProof   GetPersonalMomentsEditionParamsCategory = "goal_proof"
+	GetPersonalMomentsEditionParamsCategoryNeedsYou    GetPersonalMomentsEditionParamsCategory = "needs_you"
+	GetPersonalMomentsEditionParamsCategoryReflections GetPersonalMomentsEditionParamsCategory = "reflections"
+)
+
+// Valid indicates whether the value is a known member of the GetPersonalMomentsEditionParamsCategory enum.
+func (e GetPersonalMomentsEditionParamsCategory) Valid() bool {
+	switch e {
+	case GetPersonalMomentsEditionParamsCategoryAgentWork:
+		return true
+	case GetPersonalMomentsEditionParamsCategoryAll:
+		return true
+	case GetPersonalMomentsEditionParamsCategoryGoalProof:
+		return true
+	case GetPersonalMomentsEditionParamsCategoryNeedsYou:
+		return true
+	case GetPersonalMomentsEditionParamsCategoryReflections:
 		return true
 	default:
 		return false
@@ -10923,6 +11292,30 @@ type CreateMobileRelayNodeRequest struct {
 	Url string `json:"url"`
 }
 
+// CreatePersonalGoalRequest defines model for CreatePersonalGoalRequest.
+type CreatePersonalGoalRequest struct {
+	Boundaries     *PersonalGoalBoundaries        `json:"boundaries,omitempty"`
+	Cadence        *PersonalGoalCadence           `json:"cadence,omitempty"`
+	Checkpoints    *[]PersonalGoalCheckpointInput `json:"checkpoints,omitempty"`
+	ContractLocked *bool                          `json:"contract_locked,omitempty"`
+	Outcome        *string                        `json:"outcome,omitempty"`
+	TargetDate     *string                        `json:"target_date,omitempty"`
+	Title          string                         `json:"title"`
+}
+
+// CreatePersonalIdeaRequest defines model for CreatePersonalIdeaRequest.
+type CreatePersonalIdeaRequest struct {
+	Evidence *[]PersonalIdeaEvidenceItem `json:"evidence,omitempty"`
+
+	// OriginKind Local context source that sparked an Idea.
+	OriginKind         *PersonalIdeaOriginKind `json:"origin_kind,omitempty"`
+	SuggestedFirstStep *string                 `json:"suggested_first_step,omitempty"`
+	Summary            *string                 `json:"summary,omitempty"`
+	Tags               *[]string               `json:"tags,omitempty"`
+	Title              string                  `json:"title"`
+	WhyNow             *string                 `json:"why_now,omitempty"`
+}
+
 // CreatePinnedWidgetRequest defines model for CreatePinnedWidgetRequest.
 type CreatePinnedWidgetRequest struct {
 	DesktopPinned *bool  `json:"desktop_pinned,omitempty"`
@@ -11199,6 +11592,17 @@ type DiscordChannelKind string
 // DiscordChannelList defines model for DiscordChannelList.
 type DiscordChannelList struct {
 	Channels []DiscordChannel `json:"channels"`
+}
+
+// DistillPersonalIdeasResponse defines model for DistillPersonalIdeasResponse.
+type DistillPersonalIdeasResponse struct {
+	Counts       PersonalIdeaCounts `json:"counts"`
+	CreatedCount int                `json:"created_count"`
+	Items        []PersonalIdea     `json:"items"`
+
+	// LastDistilledAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastDistilledAt *Timestamp `json:"last_distilled_at,omitempty"`
+	ScannedSources  []string   `json:"scanned_sources"`
 }
 
 // Document defines model for Document.
@@ -15950,6 +16354,190 @@ type PasswordChangeRequest struct {
 	NewPassword *string `json:"new_password,omitempty"`
 }
 
+// PersonalGoal defines model for PersonalGoal.
+type PersonalGoal struct {
+	Boundaries  PersonalGoalBoundaries   `json:"boundaries"`
+	Cadence     PersonalGoalCadence      `json:"cadence"`
+	Checkpoints []PersonalGoalCheckpoint `json:"checkpoints"`
+
+	// ContractLocked When true, acceptance criteria are host-locked; agents cannot edit or weaken checkpoints.
+	ContractLocked bool `json:"contract_locked"`
+
+	// ContractLockedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ContractLockedAt *Timestamp `json:"contract_locked_at,omitempty"`
+	ContractRevision int        `json:"contract_revision"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp          `json:"created_at"`
+	Health    PersonalGoalHealth `json:"health"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// LastCheckinAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastCheckinAt     *Timestamp `json:"last_checkin_at,omitempty"`
+	LinkedWorkItemIds []Id       `json:"linked_work_item_ids"`
+	Outcome           string     `json:"outcome"`
+
+	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OwnerActorId    Id  `json:"owner_actor_id"`
+	ProgressPercent int `json:"progress_percent"`
+
+	// SourceIdeaId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceIdeaId *Id                `json:"source_idea_id,omitempty"`
+	Status       PersonalGoalStatus `json:"status"`
+	TargetDate   *string            `json:"target_date,omitempty"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id     `json:"tenant_id"`
+	Title    string `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// PersonalGoalBoundaries defines model for PersonalGoalBoundaries.
+type PersonalGoalBoundaries struct {
+	BudgetCap   *string `json:"budget_cap,omitempty"`
+	Notes       *string `json:"notes,omitempty"`
+	QuietHours  *string `json:"quiet_hours,omitempty"`
+	WritePolicy *string `json:"write_policy,omitempty"`
+}
+
+// PersonalGoalCadence defines model for PersonalGoalCadence.
+type PersonalGoalCadence string
+
+// PersonalGoalCheckpoint defines model for PersonalGoalCheckpoint.
+type PersonalGoalCheckpoint struct {
+	// EvidenceDigest Host-computed SHA-256 prefix over verified evidence text so completion stays auditable.
+	EvidenceDigest *string                    `json:"evidence_digest,omitempty"`
+	EvidenceNote   *string                    `json:"evidence_note,omitempty"`
+	Id             string                     `json:"id"`
+	Kind           PersonalGoalCheckpointKind `json:"kind"`
+	Title          string                     `json:"title"`
+	Verified       bool                       `json:"verified"`
+
+	// VerifiedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	VerifiedAt *Timestamp `json:"verified_at,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
+}
+
+// PersonalGoalCheckpointInput defines model for PersonalGoalCheckpointInput.
+type PersonalGoalCheckpointInput struct {
+	EvidenceNote *string                     `json:"evidence_note,omitempty"`
+	Id           *string                     `json:"id,omitempty"`
+	Kind         *PersonalGoalCheckpointKind `json:"kind,omitempty"`
+	Title        string                      `json:"title"`
+	Verified     *bool                       `json:"verified,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
+}
+
+// PersonalGoalCheckpointKind defines model for PersonalGoalCheckpointKind.
+type PersonalGoalCheckpointKind string
+
+// PersonalGoalCheckpointVerificationInput defines model for PersonalGoalCheckpointVerificationInput.
+type PersonalGoalCheckpointVerificationInput struct {
+	CheckpointId string  `json:"checkpoint_id"`
+	EvidenceNote *string `json:"evidence_note,omitempty"`
+	Verified     bool    `json:"verified"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
+}
+
+// PersonalGoalHealth defines model for PersonalGoalHealth.
+type PersonalGoalHealth string
+
+// PersonalGoalListResponse defines model for PersonalGoalListResponse.
+type PersonalGoalListResponse struct {
+	Items   []PersonalGoal      `json:"items"`
+	Summary PersonalGoalSummary `json:"summary"`
+}
+
+// PersonalGoalStatus defines model for PersonalGoalStatus.
+type PersonalGoalStatus string
+
+// PersonalGoalSummary defines model for PersonalGoalSummary.
+type PersonalGoalSummary struct {
+	Achieved            int `json:"achieved"`
+	Active              int `json:"active"`
+	LockedContracts     int `json:"locked_contracts"`
+	TotalCheckpoints    int `json:"total_checkpoints"`
+	VerifiedCheckpoints int `json:"verified_checkpoints"`
+}
+
+// PersonalIdea defines model for PersonalIdea.
+type PersonalIdea struct {
+	Confidence int `json:"confidence"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp                  `json:"created_at"`
+	Evidence  []PersonalIdeaEvidenceItem `json:"evidence"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id            Id      `json:"id"`
+	LastRunRoomId *string `json:"last_run_room_id,omitempty"`
+
+	// OriginKind Local context source that sparked an Idea.
+	OriginKind PersonalIdeaOriginKind `json:"origin_kind"`
+
+	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OwnerActorId Id `json:"owner_actor_id"`
+
+	// PromotedGoalId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	PromotedGoalId *Id     `json:"promoted_goal_id,omitempty"`
+	SourceKey      *string `json:"source_key,omitempty"`
+
+	// Status Lifecycle state of an Idea card.
+	Status             PersonalIdeaStatus `json:"status"`
+	SuggestedFirstStep string             `json:"suggested_first_step"`
+	Summary            string             `json:"summary"`
+	Tags               []string           `json:"tags"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id     `json:"tenant_id"`
+	Title    string `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+	WhyNow    string    `json:"why_now"`
+}
+
+// PersonalIdeaCounts defines model for PersonalIdeaCounts.
+type PersonalIdeaCounts struct {
+	Dismissed  int `json:"dismissed"`
+	Fresh      int `json:"fresh"`
+	Incubating int `json:"incubating"`
+	Promoted   int `json:"promoted"`
+}
+
+// PersonalIdeaEvidenceItem defines model for PersonalIdeaEvidenceItem.
+type PersonalIdeaEvidenceItem struct {
+	Date  *string `json:"date,omitempty"`
+	Kind  string  `json:"kind"`
+	Label string  `json:"label"`
+	Ref   *string `json:"ref,omitempty"`
+}
+
+// PersonalIdeaListResponse defines model for PersonalIdeaListResponse.
+type PersonalIdeaListResponse struct {
+	Counts PersonalIdeaCounts `json:"counts"`
+	Items  []PersonalIdea     `json:"items"`
+
+	// LastDistilledAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastDistilledAt *Timestamp `json:"last_distilled_at,omitempty"`
+}
+
+// PersonalIdeaOriginKind Local context source that sparked an Idea.
+type PersonalIdeaOriginKind string
+
+// PersonalIdeaStatus Lifecycle state of an Idea card.
+type PersonalIdeaStatus string
+
 // PersonalInsight defines model for PersonalInsight.
 type PersonalInsight struct {
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
@@ -15973,6 +16561,112 @@ type PersonalInsightGeneration struct {
 type PersonalInsightList struct {
 	Items            []PersonalInsight          `json:"items"`
 	LatestGeneration *PersonalInsightGeneration `json:"latest_generation,omitempty"`
+}
+
+// PersonalMomentCategory defines model for PersonalMomentCategory.
+type PersonalMomentCategory string
+
+// PersonalMomentFeedbackAction defines model for PersonalMomentFeedbackAction.
+type PersonalMomentFeedbackAction string
+
+// PersonalMomentFeedbackRequest defines model for PersonalMomentFeedbackRequest.
+type PersonalMomentFeedbackRequest struct {
+	Action       PersonalMomentFeedbackAction `json:"action"`
+	MomentKey    string                       `json:"moment_key"`
+	Note         *string                      `json:"note,omitempty"`
+	SubjectTitle *string                      `json:"subject_title,omitempty"`
+}
+
+// PersonalMomentFeedbackResponse defines model for PersonalMomentFeedbackResponse.
+type PersonalMomentFeedbackResponse struct {
+	Action            PersonalMomentFeedbackAction `json:"action"`
+	AppliedRuleId     *string                      `json:"applied_rule_id,omitempty"`
+	AppliedRuleText   *string                      `json:"applied_rule_text,omitempty"`
+	MomentKey         string                       `json:"moment_key"`
+	SavedToPocketNote bool                         `json:"saved_to_pocket_note"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// PersonalMomentItem defines model for PersonalMomentItem.
+type PersonalMomentItem struct {
+	Category       PersonalMomentCategory        `json:"category"`
+	FeedbackAction *PersonalMomentFeedbackAction `json:"feedback_action,omitempty"`
+	FeedbackRuleId *string                       `json:"feedback_rule_id,omitempty"`
+	Key            string                        `json:"key"`
+	Kind           PersonalMomentKind            `json:"kind"`
+	Proof          *PersonalMomentProof          `json:"proof,omitempty"`
+	RoutePath      *string                       `json:"route_path,omitempty"`
+	SourceLabel    string                        `json:"source_label"`
+	SourceRef      *string                       `json:"source_ref,omitempty"`
+	Summary        string                        `json:"summary"`
+
+	// Timestamp UTC timestamp in RFC 3339 format with an explicit offset.
+	Timestamp Timestamp `json:"timestamp"`
+	Title     string    `json:"title"`
+}
+
+// PersonalMomentKind defines model for PersonalMomentKind.
+type PersonalMomentKind string
+
+// PersonalMomentProof defines model for PersonalMomentProof.
+type PersonalMomentProof struct {
+	Detail *string `json:"detail,omitempty"`
+	Digest *string `json:"digest,omitempty"`
+	Label  string  `json:"label"`
+	Status string  `json:"status"`
+}
+
+// PersonalMomentsDreamingRule defines model for PersonalMomentsDreamingRule.
+type PersonalMomentsDreamingRule struct {
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt *Timestamp `json:"created_at,omitempty"`
+	Id        string     `json:"id"`
+	Source    string     `json:"source"`
+	Status    string     `json:"status"`
+	Text      string     `json:"text"`
+}
+
+// PersonalMomentsEditionResponse defines model for PersonalMomentsEditionResponse.
+type PersonalMomentsEditionResponse struct {
+	DreamingRules   []PersonalMomentsDreamingRule  `json:"dreaming_rules"`
+	EditionSlot     PersonalMomentsEditionSlot     `json:"edition_slot"`
+	FocusPriorities []PersonalMomentsFocusPriority `json:"focus_priorities"`
+
+	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	GeneratedAt      Timestamp              `json:"generated_at"`
+	Headline         string                 `json:"headline"`
+	Metrics          PersonalMomentsMetrics `json:"metrics"`
+	Moments          []PersonalMomentItem   `json:"moments"`
+	ReferenceDay     string                 `json:"reference_day"`
+	SummaryNarration string                 `json:"summary_narration"`
+}
+
+// PersonalMomentsEditionSlot defines model for PersonalMomentsEditionSlot.
+type PersonalMomentsEditionSlot string
+
+// PersonalMomentsFocusPriority defines model for PersonalMomentsFocusPriority.
+type PersonalMomentsFocusPriority struct {
+	Kind        PersonalMomentsFocusPriorityKind `json:"kind"`
+	Rank        int                              `json:"rank"`
+	RoutePath   *string                          `json:"route_path,omitempty"`
+	StatusLabel string                           `json:"status_label"`
+	Subtitle    string                           `json:"subtitle"`
+	Title       string                           `json:"title"`
+}
+
+// PersonalMomentsFocusPriorityKind defines model for PersonalMomentsFocusPriority.Kind.
+type PersonalMomentsFocusPriorityKind string
+
+// PersonalMomentsMetrics defines model for PersonalMomentsMetrics.
+type PersonalMomentsMetrics struct {
+	ActiveGoals          int `json:"active_goals"`
+	ActiveProactiveRules int `json:"active_proactive_rules"`
+	CompletedWorkItems   int `json:"completed_work_items"`
+	FreshIdeas           int `json:"fresh_ideas"`
+	LockedContracts      int `json:"locked_contracts"`
+	VerifiedCheckpoints  int `json:"verified_checkpoints"`
 }
 
 // PersonalProfile defines model for PersonalProfile.
@@ -16750,6 +17444,23 @@ type ProfileSetupDecisionView struct {
 	MoreApps *[]string `json:"more_apps,omitempty"`
 }
 
+// PromotePersonalIdeaRequest defines model for PromotePersonalIdeaRequest.
+type PromotePersonalIdeaRequest struct {
+	Boundaries     *PersonalGoalBoundaries        `json:"boundaries,omitempty"`
+	Cadence        *PersonalGoalCadence           `json:"cadence,omitempty"`
+	Checkpoints    *[]PersonalGoalCheckpointInput `json:"checkpoints,omitempty"`
+	ContractLocked *bool                          `json:"contract_locked,omitempty"`
+	Outcome        *string                        `json:"outcome,omitempty"`
+	TargetDate     *string                        `json:"target_date,omitempty"`
+	Title          *string                        `json:"title,omitempty"`
+}
+
+// PromotePersonalIdeaResponse defines model for PromotePersonalIdeaResponse.
+type PromotePersonalIdeaResponse struct {
+	Goal PersonalGoal `json:"goal"`
+	Idea PersonalIdea `json:"idea"`
+}
+
 // ProviderKeyDecisionView The view of a provider_key decision: the deployment has no Composio API key, which every Connected App needs. app_key names the app the Agent wanted, when its command said. Saving a key answers it configured.
 type ProviderKeyDecisionView struct {
 	AppKey *string `json:"app_key,omitempty"`
@@ -17263,11 +17974,20 @@ type RoomRunRedeliverResultStatus string
 type RoomRunStatus struct {
 	Agent RoomRunStatusAgentRef `json:"agent"`
 
+	// AttemptCount Number of execution attempts recorded for this Run.
+	AttemptCount *int32 `json:"attempt_count,omitempty"`
+
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt Timestamp `json:"created_at"`
 
 	// EventOrdinal Ordinal of the Run's last committed Runtime presentation event; 0 before the first. It only grows, so clients use it to deduplicate and to fetch newer events.
 	EventOrdinal int64 `json:"event_ordinal"`
+
+	// Failure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
+	Failure *AgentRuntimeExecutionFailure `json:"failure,omitempty"`
+
+	// FinishedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	FinishedAt *Timestamp `json:"finished_at,omitempty"`
 
 	// QueueAhead Optional count of active or queued runs ahead of a starting Run waiting to run.
 	QueueAhead *int32 `json:"queue_ahead,omitempty"`
@@ -18696,6 +19416,44 @@ type TenantAgentUpdateRequest struct {
 	Runtime *AgentRuntimeConfig `json:"runtime,omitempty"`
 }
 
+// TenantFailedRoomRun defines model for TenantFailedRoomRun.
+type TenantFailedRoomRun struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId     Id     `json:"agent_actor_id"`
+	AgentDisplayName string `json:"agent_display_name"`
+	AttemptCount     int32  `json:"attempt_count"`
+
+	// EventOrdinal Ordinal of the Run's last committed public Runtime presentation event; 0 when no presentation events were recorded.
+	EventOrdinal int64 `json:"event_ordinal"`
+
+	// FailedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	FailedAt Timestamp `json:"failed_at"`
+
+	// Failure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
+	Failure *AgentRuntimeExecutionFailure `json:"failure,omitempty"`
+
+	// LatestActivity Latest public activity, thinking, or plan step summary recorded before the Run failed, omitted when none was recorded.
+	LatestActivity *string `json:"latest_activity,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId Id `json:"room_id"`
+
+	// RunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RunId Id `json:"run_id"`
+
+	// StatusRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	StatusRoomId *Id `json:"status_room_id,omitempty"`
+
+	// StatusRoomName Display name of the Thread when status_room_id differs from room_id.
+	StatusRoomName *string `json:"status_room_name,omitempty"`
+
+	// VisibilityKind Presentation classification for a Room Run status dock: foreground for active human chat or human-steered work, starting while queued or cold-starting before provider readiness, and background_* for quiet special wakes.
+	VisibilityKind *RoomRunVisibilityKind `json:"visibility_kind,omitempty"`
+
+	// VisibilityTitle Optional context label for background visibility kinds, such as the Task title for a background_callback Run.
+	VisibilityTitle *string `json:"visibility_title,omitempty"`
+}
+
 // TenantList defines model for TenantList.
 type TenantList struct {
 	Items []Tenant `json:"items"`
@@ -18731,6 +19489,9 @@ type TenantQuickAskResponse struct {
 type TenantRoomActivity struct {
 	// FailedRoomIds Room IDs whose latest visible Local Run in the last 7 days is failed and that have no running Local Run. An empty array means no visible Room has a current failed run.
 	FailedRoomIds []string `json:"failed_room_ids"`
+
+	// FailedRooms Structured details for each failed Room in failed_room_ids (latest failed Local Run in the last 7 days with no running Local Run). Optional for backward compatibility with older clients.
+	FailedRooms *[]TenantFailedRoomRun `json:"failed_rooms,omitempty"`
 
 	// RunningRoomIds Room IDs with at least one visible active (queued or running) Local Run in an active Room Agent membership that has not replied (see RoomRunStatus.replied). Work in a Thread counts for its parent Room. An empty array means no visible Room is working.
 	RunningRoomIds []string `json:"running_room_ids"`
@@ -18846,6 +19607,41 @@ type UpdateLifeTicketRequest struct {
 // UpdateMobileRelayNodeRequest defines model for UpdateMobileRelayNodeRequest.
 type UpdateMobileRelayNodeRequest struct {
 	Enabled bool `json:"enabled"`
+}
+
+// UpdatePersonalGoalRequest defines model for UpdatePersonalGoalRequest.
+type UpdatePersonalGoalRequest struct {
+	Boundaries               *PersonalGoalBoundaries                  `json:"boundaries,omitempty"`
+	Cadence                  *PersonalGoalCadence                     `json:"cadence,omitempty"`
+	CheckpointVerification   *PersonalGoalCheckpointVerificationInput `json:"checkpoint_verification,omitempty"`
+	Checkpoints              *[]PersonalGoalCheckpointInput           `json:"checkpoints,omitempty"`
+	ContractLocked           *bool                                    `json:"contract_locked,omitempty"`
+	ExpectedContractRevision *int                                     `json:"expected_contract_revision,omitempty"`
+	Health                   *PersonalGoalHealth                      `json:"health,omitempty"`
+
+	// LinkWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	LinkWorkItemId *Id                 `json:"link_work_item_id,omitempty"`
+	Outcome        *string             `json:"outcome,omitempty"`
+	RecordCheckin  *bool               `json:"record_checkin,omitempty"`
+	Status         *PersonalGoalStatus `json:"status,omitempty"`
+	TargetDate     *string             `json:"target_date,omitempty"`
+	Title          *string             `json:"title,omitempty"`
+
+	// UnlinkWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	UnlinkWorkItemId *Id `json:"unlink_work_item_id,omitempty"`
+}
+
+// UpdatePersonalIdeaRequest defines model for UpdatePersonalIdeaRequest.
+type UpdatePersonalIdeaRequest struct {
+	LastRunRoomId *string `json:"last_run_room_id,omitempty"`
+
+	// Status Lifecycle state of an Idea card.
+	Status             *PersonalIdeaStatus `json:"status,omitempty"`
+	SuggestedFirstStep *string             `json:"suggested_first_step,omitempty"`
+	Summary            *string             `json:"summary,omitempty"`
+	Tags               *[]string           `json:"tags,omitempty"`
+	Title              *string             `json:"title,omitempty"`
+	WhyNow             *string             `json:"why_now,omitempty"`
 }
 
 // UpdatePinnedWidgetRequest defines model for UpdatePinnedWidgetRequest.
@@ -20829,6 +21625,31 @@ type SearchTenantMessagesParams struct {
 	RoomId *string `form:"room_id,omitempty" json:"room_id,omitempty"`
 }
 
+// ListPersonalGoalsParams defines parameters for ListPersonalGoals.
+type ListPersonalGoalsParams struct {
+	Status *ListPersonalGoalsParamsStatus `form:"status,omitempty" json:"status,omitempty"`
+}
+
+// ListPersonalGoalsParamsStatus defines parameters for ListPersonalGoals.
+type ListPersonalGoalsParamsStatus string
+
+// ListPersonalIdeasParams defines parameters for ListPersonalIdeas.
+type ListPersonalIdeasParams struct {
+	Status *ListPersonalIdeasParamsStatus `form:"status,omitempty" json:"status,omitempty"`
+}
+
+// ListPersonalIdeasParamsStatus defines parameters for ListPersonalIdeas.
+type ListPersonalIdeasParamsStatus string
+
+// GetPersonalMomentsEditionParams defines parameters for GetPersonalMomentsEdition.
+type GetPersonalMomentsEditionParams struct {
+	Category *GetPersonalMomentsEditionParamsCategory `form:"category,omitempty" json:"category,omitempty"`
+	Day      *string                                  `form:"day,omitempty" json:"day,omitempty"`
+}
+
+// GetPersonalMomentsEditionParamsCategory defines parameters for GetPersonalMomentsEdition.
+type GetPersonalMomentsEditionParamsCategory string
+
 // ListPersonalWikiAnnotationsParams defines parameters for ListPersonalWikiAnnotations.
 type ListPersonalWikiAnnotationsParams struct {
 	PageKey *string `form:"page_key,omitempty" json:"page_key,omitempty"`
@@ -20879,6 +21700,11 @@ type SearchPersonalWikiParams struct {
 type ListRoomsParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
 	Limit  *Limit  `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// ListTenantSideChatsParams defines parameters for ListTenantSideChats.
+type ListTenantSideChatsParams struct {
+	IncludeArchived *bool `form:"include_archived,omitempty" json:"include_archived,omitempty"`
 }
 
 // ListSkillManifestsParams defines parameters for ListSkillManifests.
@@ -21532,6 +22358,24 @@ type CreatePersonalProfileGenerationJSONRequestBody = PersonalProfileGenerationC
 
 // ReplacePersonalProfileJSONRequestBody defines body for ReplacePersonalProfile for application/json ContentType.
 type ReplacePersonalProfileJSONRequestBody = PersonalProfileReplaceRequest
+
+// CreatePersonalGoalJSONRequestBody defines body for CreatePersonalGoal for application/json ContentType.
+type CreatePersonalGoalJSONRequestBody = CreatePersonalGoalRequest
+
+// UpdatePersonalGoalJSONRequestBody defines body for UpdatePersonalGoal for application/json ContentType.
+type UpdatePersonalGoalJSONRequestBody = UpdatePersonalGoalRequest
+
+// CreatePersonalIdeaJSONRequestBody defines body for CreatePersonalIdea for application/json ContentType.
+type CreatePersonalIdeaJSONRequestBody = CreatePersonalIdeaRequest
+
+// UpdatePersonalIdeaJSONRequestBody defines body for UpdatePersonalIdea for application/json ContentType.
+type UpdatePersonalIdeaJSONRequestBody = UpdatePersonalIdeaRequest
+
+// PromotePersonalIdeaToGoalJSONRequestBody defines body for PromotePersonalIdeaToGoal for application/json ContentType.
+type PromotePersonalIdeaToGoalJSONRequestBody = PromotePersonalIdeaRequest
+
+// RecordPersonalMomentFeedbackJSONRequestBody defines body for RecordPersonalMomentFeedback for application/json ContentType.
+type RecordPersonalMomentFeedbackJSONRequestBody = PersonalMomentFeedbackRequest
 
 // CreatePersonalWikiAnnotationJSONRequestBody defines body for CreatePersonalWikiAnnotation for application/json ContentType.
 type CreatePersonalWikiAnnotationJSONRequestBody = CreateWikiPageAnnotationRequest

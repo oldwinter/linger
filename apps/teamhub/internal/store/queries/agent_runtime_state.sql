@@ -1642,7 +1642,7 @@ FOR NO KEY UPDATE;
 -- A Run with a status Room, with the Context facts its events and its
 -- agent_run.status_changed Room Event need.
 SELECT run.run_id,run.context_key,run.status,run.status_room_id::text AS status_room_id,
-       run.created_at,run.updated_at,
+       run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,
        context.tenant_id,context.agent_actor_id,context.task_id,
        actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
@@ -1758,9 +1758,11 @@ FROM agent_runtime_status_events
 WHERE local_run_id=sqlc.arg(local_run_id)::text;
 
 -- name: ListVisibleRoomRunStatusesForAccount :many
--- Unfinished Runs shown in the Room, and failed or canceled ones for a day
--- until the same Agent has a newer Run there. Succeeded Runs leave.
-SELECT run.run_id,run.status,run.created_at,run.updated_at,
+-- Unfinished Runs shown in the Room, canceled ones for a day, and failed ones
+-- for 7 days (matching sidebar failed-room retention, including early-failed
+-- Meta Runs whose status_room_id was never set) until the same Agent has a
+-- newer Run there. Succeeded Runs leave.
+SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,
        context.agent_actor_id,actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=run.run_id),0)::bigint AS event_ordinal,
@@ -1775,8 +1777,12 @@ JOIN actors caller ON caller.tenant_id=room.tenant_id
 JOIN active_room_members membership
   ON membership.room_id=collaboration_membership_room_id(room.id) AND membership.actor_id=caller.id
  AND room_actor_participating(room.id,caller.id)
-JOIN agent_local_runs run ON run.status_room_id=room.id
-JOIN agent_execution_contexts context ON context.context_key=run.context_key AND context.tenant_id=room.tenant_id
+JOIN agent_execution_contexts context ON context.tenant_id=room.tenant_id
+JOIN agent_local_runs run ON run.context_key=context.context_key
+ AND (
+   run.status_room_id=room.id
+   OR (run.status='failed' AND run.status_room_id IS NULL AND context.context_kind='meta' AND context.room_id=room.id)
+ )
 JOIN actors actor ON actor.id=context.agent_actor_id AND actor.tenant_id=context.tenant_id
 WHERE room.id=sqlc.arg(room_id)::text
   AND room.deleted_at IS NULL
@@ -1788,18 +1794,26 @@ WHERE room.id=sqlc.arg(room_id)::text
       AND agent_member.membership_epoch_id=context.membership_epoch_id
   ))
   AND (run.status IN ('queued','running')
-    OR (run.status IN ('failed','canceled')
+    OR (run.status='canceled'
       AND run.finished_at>clock_timestamp()-interval '24 hours'
       AND NOT EXISTS (
         SELECT 1 FROM agent_local_runs newer
         JOIN agent_execution_contexts newer_context ON newer_context.context_key=newer.context_key
         WHERE newer.status_room_id=run.status_room_id
           AND newer_context.agent_actor_id=context.agent_actor_id
+          AND (newer.created_at,newer.run_id)>(run.created_at,run.run_id)))
+    OR (run.status='failed'
+      AND run.finished_at>clock_timestamp()-interval '7 days'
+      AND NOT EXISTS (
+        SELECT 1 FROM agent_local_runs newer
+        JOIN agent_execution_contexts newer_context ON newer_context.context_key=newer.context_key
+        WHERE COALESCE(newer.status_room_id, CASE WHEN newer_context.context_kind='meta' THEN newer_context.room_id END)=COALESCE(run.status_room_id, context.room_id)
+          AND newer_context.agent_actor_id=context.agent_actor_id
           AND (newer.created_at,newer.run_id)>(run.created_at,run.run_id))))
 ORDER BY run.created_at,run.run_id;
 
 -- name: GetRoomRunStatusForAccount :one
-SELECT run.run_id,run.context_key,run.status,run.created_at,run.updated_at,
+SELECT run.run_id,run.context_key,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,
        context.tenant_id,context.agent_actor_id,context.task_id,
        actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
@@ -1815,17 +1829,22 @@ JOIN actors caller ON caller.tenant_id=room.tenant_id
 JOIN active_room_members membership
   ON membership.room_id=collaboration_membership_room_id(room.id) AND membership.actor_id=caller.id
  AND room_actor_participating(room.id,caller.id)
-JOIN agent_local_runs run ON run.status_room_id=room.id
+JOIN agent_local_runs run ON run.run_id=sqlc.arg(run_id)::text
 JOIN agent_execution_contexts context ON context.context_key=run.context_key AND context.tenant_id=room.tenant_id
 JOIN actors actor ON actor.id=context.agent_actor_id AND actor.tenant_id=context.tenant_id
-WHERE room.id=sqlc.arg(room_id)::text AND run.run_id=sqlc.arg(run_id)::text;
+WHERE room.id=sqlc.arg(room_id)::text
+  AND (
+    run.status_room_id=room.id
+    OR (run.status_room_id IS NULL AND context.context_kind='meta' AND context.room_id=room.id)
+  );
 
 -- name: ListRuntimePresentationRunsForAccountByRoom :many
 -- At most 100 Runs shown in the Room: unfinished ones first, then finished
 -- ones whose sources or published Messages are among the given Messages.
--- With a Run ID, only that Run in any state.
+-- With a Run ID, only that Run in any state (including early-failed Meta Runs
+-- without a status_room_id).
 WITH latest AS (
-  SELECT run.run_id,run.status,run.created_at,run.updated_at,
+  SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,
          context.tenant_id,context.agent_actor_id,
          COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
          coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
@@ -1837,8 +1856,12 @@ WITH latest AS (
   JOIN active_room_members membership
     ON membership.room_id=collaboration_membership_room_id(room.id) AND membership.actor_id=caller.id
    AND room_actor_participating(room.id,caller.id)
-  JOIN agent_local_runs run ON run.status_room_id=room.id
-  JOIN agent_execution_contexts context ON context.context_key=run.context_key AND context.tenant_id=room.tenant_id
+  JOIN agent_execution_contexts context ON context.tenant_id=room.tenant_id
+  JOIN agent_local_runs run ON run.context_key=context.context_key
+   AND (
+     run.status_room_id=room.id
+     OR (sqlc.arg(run_id)::text<>'' AND run.status_room_id IS NULL AND context.context_kind='meta' AND context.room_id=room.id)
+   )
   WHERE room.id=sqlc.arg(room_id)::text
     AND (sqlc.arg(run_id)::text='' OR run.run_id=sqlc.arg(run_id)::text)
     AND (
@@ -1869,7 +1892,7 @@ WITH latest AS (
   ORDER BY (run.status IN ('queued','running')) DESC,run.created_at DESC,run.run_id DESC
   LIMIT 100
 )
-SELECT latest.run_id,latest.status,latest.created_at,latest.updated_at,latest.agent_actor_id,latest.stop_reason,
+SELECT latest.run_id,latest.status,latest.created_at,latest.updated_at,latest.finished_at,latest.attempt_count,latest.terminal,latest.agent_actor_id,latest.stop_reason,
        actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=latest.run_id),0)::bigint AS event_ordinal,

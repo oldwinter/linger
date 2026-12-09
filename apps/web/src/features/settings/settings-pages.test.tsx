@@ -210,6 +210,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/services",
       "/t/tenant-northstar/settings/system",
+      "/t/tenant-northstar/settings/about",
     ]);
     expect(
       within(settingsNav).queryByRole("link", { name: "Language" }),
@@ -450,6 +451,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/services",
       "/t/tenant-northstar/settings/system",
+      "/t/tenant-northstar/settings/about",
     ]);
     for (const link of links) {
       expect(link).toHaveClass("shrink-0", "whitespace-nowrap");
@@ -594,6 +596,7 @@ describe("Browser preferences", () => {
     "room-mention-mute.v1:account-a",
     "room-snooze.v1:account-a",
     "room-unread-filter.v1:account-a",
+    "primary-navigation.v1:account-a",
     "room-sidebar-organization.v1:account-a",
     "desktop-notification-pause.v1:account-a",
     "global-search-recent.v2:tenant-a",
@@ -621,6 +624,7 @@ describe("Browser preferences", () => {
       "Room mention snoozes and mutes",
       "Snoozed Rooms",
       "Room list filter",
+      "Left navigation order and visibility",
       "Room list order and sections",
       "Desktop notification pause",
       "Recent searches",

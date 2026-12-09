@@ -1,0 +1,866 @@
+components:
+  schemas:
+    PersonalIdeaOriginKind:
+      type: string
+      enum:
+        [
+          manual,
+          wiki_collision,
+          local_pattern,
+          pocket_note,
+          unmet_promise,
+          undercurrent,
+          meeting,
+        ]
+      x-enum-varnames:
+        - PersonalIdeaOriginManual
+        - PersonalIdeaOriginWikiCollision
+        - PersonalIdeaOriginLocalPattern
+        - PersonalIdeaOriginPocketNote
+        - PersonalIdeaOriginUnmetPromise
+        - PersonalIdeaOriginUndercurrent
+        - PersonalIdeaOriginMeeting
+      description: Local context source that sparked an Idea.
+
+    PersonalIdeaStatus:
+      type: string
+      enum: [fresh, incubating, promoted, dismissed]
+      x-enum-varnames:
+        - PersonalIdeaStatusFresh
+        - PersonalIdeaStatusIncubating
+        - PersonalIdeaStatusPromoted
+        - PersonalIdeaStatusDismissed
+      description: Lifecycle state of an Idea card.
+
+    PersonalIdeaEvidenceItem:
+      type: object
+      additionalProperties: false
+      required: [label, kind]
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 160
+        kind:
+          type: string
+          minLength: 1
+          maxLength: 40
+        ref:
+          type: string
+          maxLength: 160
+        date:
+          type: string
+          maxLength: 32
+
+    PersonalIdea:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - tenant_id
+        - owner_actor_id
+        - origin_kind
+        - status
+        - title
+        - summary
+        - why_now
+        - suggested_first_step
+        - evidence
+        - tags
+        - confidence
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        owner_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source_key:
+          type: string
+          maxLength: 160
+        origin_kind:
+          $ref: "#/components/schemas/PersonalIdeaOriginKind"
+        status:
+          $ref: "#/components/schemas/PersonalIdeaStatus"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 140
+        summary:
+          type: string
+          maxLength: 600
+        why_now:
+          type: string
+          maxLength: 400
+        suggested_first_step:
+          type: string
+          maxLength: 320
+        evidence:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/PersonalIdeaEvidenceItem"
+        tags:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            minLength: 1
+            maxLength: 32
+        confidence:
+          type: integer
+          minimum: 0
+          maximum: 100
+        promoted_goal_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        last_run_room_id:
+          type: string
+          maxLength: 128
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    PersonalIdeaCounts:
+      type: object
+      additionalProperties: false
+      required: [fresh, incubating, promoted, dismissed]
+      properties:
+        fresh:
+          type: integer
+          minimum: 0
+        incubating:
+          type: integer
+          minimum: 0
+        promoted:
+          type: integer
+          minimum: 0
+        dismissed:
+          type: integer
+          minimum: 0
+
+    PersonalIdeaListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, counts]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/PersonalIdea"
+        counts:
+          $ref: "#/components/schemas/PersonalIdeaCounts"
+        last_distilled_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    CreatePersonalIdeaRequest:
+      type: object
+      additionalProperties: false
+      required: [title]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 140
+        summary:
+          type: string
+          maxLength: 600
+        why_now:
+          type: string
+          maxLength: 400
+        suggested_first_step:
+          type: string
+          maxLength: 320
+        origin_kind:
+          $ref: "#/components/schemas/PersonalIdeaOriginKind"
+        tags:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            minLength: 1
+            maxLength: 32
+        evidence:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/PersonalIdeaEvidenceItem"
+
+    UpdatePersonalIdeaRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        status:
+          $ref: "#/components/schemas/PersonalIdeaStatus"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 140
+        summary:
+          type: string
+          maxLength: 600
+        why_now:
+          type: string
+          maxLength: 400
+        suggested_first_step:
+          type: string
+          maxLength: 320
+        tags:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            minLength: 1
+            maxLength: 32
+        last_run_room_id:
+          type: string
+          maxLength: 128
+
+    DistillPersonalIdeasResponse:
+      type: object
+      additionalProperties: false
+      required: [created_count, items, counts, scanned_sources]
+      properties:
+        created_count:
+          type: integer
+          minimum: 0
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/PersonalIdea"
+        counts:
+          $ref: "#/components/schemas/PersonalIdeaCounts"
+        scanned_sources:
+          type: array
+          items:
+            type: string
+        last_distilled_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    PersonalGoalStatus:
+      type: string
+      enum: [active, paused, achieved, archived]
+      x-enum-varnames:
+        - PersonalGoalStatusActive
+        - PersonalGoalStatusPaused
+        - PersonalGoalStatusAchieved
+        - PersonalGoalStatusArchived
+
+    PersonalGoalHealth:
+      type: string
+      enum: [on_track, drifting, waiting_on_you, achieved, paused]
+      x-enum-varnames:
+        - PersonalGoalHealthOnTrack
+        - PersonalGoalHealthDrifting
+        - PersonalGoalHealthWaitingOnYou
+        - PersonalGoalHealthAchieved
+        - PersonalGoalHealthPaused
+
+    PersonalGoalCadence:
+      type: string
+      enum: [daily, weekly, on_change, manual]
+      x-enum-varnames:
+        - PersonalGoalCadenceDaily
+        - PersonalGoalCadenceWeekly
+        - PersonalGoalCadenceOnChange
+        - PersonalGoalCadenceManual
+
+    PersonalGoalCheckpointKind:
+      type: string
+      enum: [manual, work_item, local_evidence]
+      x-enum-varnames:
+        - PersonalGoalCheckpointManual
+        - PersonalGoalCheckpointWorkItem
+        - PersonalGoalCheckpointLocalEvidence
+
+    PersonalGoalCheckpoint:
+      type: object
+      additionalProperties: false
+      required: [id, title, kind, verified]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        title:
+          type: string
+          minLength: 1
+          maxLength: 180
+        kind:
+          $ref: "#/components/schemas/PersonalGoalCheckpointKind"
+        verified:
+          type: boolean
+        verified_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        evidence_note:
+          type: string
+          maxLength: 320
+        evidence_digest:
+          type: string
+          maxLength: 64
+          description: Host-computed SHA-256 prefix over verified evidence text so completion stays auditable.
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+
+    PersonalGoalCheckpointInput:
+      type: object
+      additionalProperties: false
+      required: [title]
+      properties:
+        id:
+          type: string
+          maxLength: 64
+        title:
+          type: string
+          minLength: 1
+          maxLength: 180
+        kind:
+          $ref: "#/components/schemas/PersonalGoalCheckpointKind"
+        verified:
+          type: boolean
+        evidence_note:
+          type: string
+          maxLength: 320
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+
+    PersonalGoalCheckpointVerificationInput:
+      type: object
+      additionalProperties: false
+      required: [checkpoint_id, verified]
+      properties:
+        checkpoint_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        verified:
+          type: boolean
+        evidence_note:
+          type: string
+          maxLength: 320
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+
+    PersonalGoalBoundaries:
+      type: object
+      additionalProperties: false
+      properties:
+        write_policy:
+          type: string
+          maxLength: 120
+        budget_cap:
+          type: string
+          maxLength: 120
+        quiet_hours:
+          type: string
+          maxLength: 80
+        notes:
+          type: string
+          maxLength: 400
+
+    PersonalGoal:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - tenant_id
+        - owner_actor_id
+        - title
+        - outcome
+        - status
+        - health
+        - cadence
+        - contract_locked
+        - contract_revision
+        - checkpoints
+        - boundaries
+        - linked_work_item_ids
+        - progress_percent
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        owner_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source_idea_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 140
+        outcome:
+          type: string
+          maxLength: 800
+        status:
+          $ref: "#/components/schemas/PersonalGoalStatus"
+        health:
+          $ref: "#/components/schemas/PersonalGoalHealth"
+        cadence:
+          $ref: "#/components/schemas/PersonalGoalCadence"
+        target_date:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        contract_locked:
+          type: boolean
+          description: When true, acceptance criteria are host-locked; agents cannot edit or weaken checkpoints.
+        contract_revision:
+          type: integer
+          minimum: 1
+        contract_locked_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        checkpoints:
+          type: array
+          maxItems: 24
+          items:
+            $ref: "#/components/schemas/PersonalGoalCheckpoint"
+        boundaries:
+          $ref: "#/components/schemas/PersonalGoalBoundaries"
+        linked_work_item_ids:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        progress_percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+        last_checkin_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    PersonalGoalSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - active
+        - achieved
+        - locked_contracts
+        - total_checkpoints
+        - verified_checkpoints
+      properties:
+        active:
+          type: integer
+          minimum: 0
+        achieved:
+          type: integer
+          minimum: 0
+        locked_contracts:
+          type: integer
+          minimum: 0
+        total_checkpoints:
+          type: integer
+          minimum: 0
+        verified_checkpoints:
+          type: integer
+          minimum: 0
+
+    PersonalGoalListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, summary]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/PersonalGoal"
+        summary:
+          $ref: "#/components/schemas/PersonalGoalSummary"
+
+    CreatePersonalGoalRequest:
+      type: object
+      additionalProperties: false
+      required: [title]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 140
+        outcome:
+          type: string
+          maxLength: 800
+        cadence:
+          $ref: "#/components/schemas/PersonalGoalCadence"
+        target_date:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        contract_locked:
+          type: boolean
+        checkpoints:
+          type: array
+          maxItems: 24
+          items:
+            $ref: "#/components/schemas/PersonalGoalCheckpointInput"
+        boundaries:
+          $ref: "#/components/schemas/PersonalGoalBoundaries"
+
+    UpdatePersonalGoalRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 140
+        outcome:
+          type: string
+          maxLength: 800
+        status:
+          $ref: "#/components/schemas/PersonalGoalStatus"
+        health:
+          $ref: "#/components/schemas/PersonalGoalHealth"
+        cadence:
+          $ref: "#/components/schemas/PersonalGoalCadence"
+        target_date:
+          type: string
+          pattern: "^$|^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        contract_locked:
+          type: boolean
+        expected_contract_revision:
+          type: integer
+          minimum: 1
+        checkpoints:
+          type: array
+          maxItems: 24
+          items:
+            $ref: "#/components/schemas/PersonalGoalCheckpointInput"
+        checkpoint_verification:
+          $ref: "#/components/schemas/PersonalGoalCheckpointVerificationInput"
+        boundaries:
+          $ref: "#/components/schemas/PersonalGoalBoundaries"
+        link_work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        unlink_work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        record_checkin:
+          type: boolean
+
+    PromotePersonalIdeaRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 140
+        outcome:
+          type: string
+          maxLength: 800
+        cadence:
+          $ref: "#/components/schemas/PersonalGoalCadence"
+        target_date:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        contract_locked:
+          type: boolean
+        checkpoints:
+          type: array
+          maxItems: 24
+          items:
+            $ref: "#/components/schemas/PersonalGoalCheckpointInput"
+        boundaries:
+          $ref: "#/components/schemas/PersonalGoalBoundaries"
+
+    PromotePersonalIdeaResponse:
+      type: object
+      additionalProperties: false
+      required: [idea, goal]
+      properties:
+        idea:
+          $ref: "#/components/schemas/PersonalIdea"
+        goal:
+          $ref: "#/components/schemas/PersonalGoal"
+
+    PersonalMomentCategory:
+      type: string
+      enum: [agent_work, goal_proof, needs_you, reflections]
+      x-enum-varnames:
+        - PersonalMomentCategoryAgentWork
+        - PersonalMomentCategoryGoalProof
+        - PersonalMomentCategoryNeedsYou
+        - PersonalMomentCategoryReflections
+
+    PersonalMomentKind:
+      type: string
+      enum:
+        [
+          work_completed,
+          work_running,
+          goal_checkpoint,
+          goal_drift,
+          dreaming_rule,
+          idea_spark,
+          meeting_digest,
+          pocket_reflection,
+          undercurrent,
+        ]
+      x-enum-varnames:
+        - PersonalMomentKindWorkCompleted
+        - PersonalMomentKindWorkRunning
+        - PersonalMomentKindGoalCheckpoint
+        - PersonalMomentKindGoalDrift
+        - PersonalMomentKindDreamingRule
+        - PersonalMomentKindIdeaSpark
+        - PersonalMomentKindMeetingDigest
+        - PersonalMomentKindPocketReflection
+        - PersonalMomentKindUndercurrent
+
+    PersonalMomentFeedbackAction:
+      type: string
+      enum: [tell_sooner, follow_up_later, stay_silent, keep_note, acknowledge]
+      x-enum-varnames:
+        - PersonalMomentFeedbackTellSooner
+        - PersonalMomentFeedbackFollowUpLater
+        - PersonalMomentFeedbackStaySilent
+        - PersonalMomentFeedbackKeepNote
+        - PersonalMomentFeedbackAcknowledge
+
+    PersonalMomentsEditionSlot:
+      type: string
+      enum: [morning, midday, evening, late]
+      x-enum-varnames:
+        - PersonalMomentsEditionMorning
+        - PersonalMomentsEditionMidday
+        - PersonalMomentsEditionEvening
+        - PersonalMomentsEditionLate
+
+    PersonalMomentProof:
+      type: object
+      additionalProperties: false
+      required: [label, status]
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        status:
+          type: string
+          minLength: 1
+          maxLength: 40
+        digest:
+          type: string
+          maxLength: 64
+        detail:
+          type: string
+          maxLength: 320
+
+    PersonalMomentItem:
+      type: object
+      additionalProperties: false
+      required:
+        - key
+        - category
+        - kind
+        - title
+        - summary
+        - timestamp
+        - source_label
+      properties:
+        key:
+          type: string
+          minLength: 1
+          maxLength: 160
+        category:
+          $ref: "#/components/schemas/PersonalMomentCategory"
+        kind:
+          $ref: "#/components/schemas/PersonalMomentKind"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 160
+        summary:
+          type: string
+          maxLength: 480
+        timestamp:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        source_label:
+          type: string
+          minLength: 1
+          maxLength: 64
+        source_ref:
+          type: string
+          maxLength: 160
+        route_path:
+          type: string
+          maxLength: 240
+        proof:
+          $ref: "#/components/schemas/PersonalMomentProof"
+        feedback_action:
+          $ref: "#/components/schemas/PersonalMomentFeedbackAction"
+        feedback_rule_id:
+          type: string
+          maxLength: 128
+
+    PersonalMomentsFocusPriority:
+      type: object
+      additionalProperties: false
+      required: [rank, kind, title, subtitle, status_label]
+      properties:
+        rank:
+          type: integer
+          minimum: 1
+          maximum: 3
+        kind:
+          type: string
+          enum: [goal, work_item, idea]
+          x-enum-varnames:
+            - PersonalFocusKindGoal
+            - PersonalFocusKindWorkItem
+            - PersonalFocusKindIdea
+        title:
+          type: string
+          minLength: 1
+          maxLength: 140
+        subtitle:
+          type: string
+          maxLength: 200
+        status_label:
+          type: string
+          maxLength: 48
+        route_path:
+          type: string
+          maxLength: 240
+
+    PersonalMomentsDreamingRule:
+      type: object
+      additionalProperties: false
+      required: [id, text, status, source]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        text:
+          type: string
+          minLength: 1
+          maxLength: 240
+        status:
+          type: string
+          minLength: 1
+          maxLength: 32
+        source:
+          type: string
+          minLength: 1
+          maxLength: 32
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    PersonalMomentsMetrics:
+      type: object
+      additionalProperties: false
+      required:
+        - active_goals
+        - locked_contracts
+        - verified_checkpoints
+        - fresh_ideas
+        - completed_work_items
+        - active_proactive_rules
+      properties:
+        active_goals:
+          type: integer
+          minimum: 0
+        locked_contracts:
+          type: integer
+          minimum: 0
+        verified_checkpoints:
+          type: integer
+          minimum: 0
+        fresh_ideas:
+          type: integer
+          minimum: 0
+        completed_work_items:
+          type: integer
+          minimum: 0
+        active_proactive_rules:
+          type: integer
+          minimum: 0
+
+    PersonalMomentsEditionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - edition_slot
+        - reference_day
+        - generated_at
+        - headline
+        - summary_narration
+        - metrics
+        - focus_priorities
+        - moments
+        - dreaming_rules
+      properties:
+        edition_slot:
+          $ref: "#/components/schemas/PersonalMomentsEditionSlot"
+        reference_day:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        generated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        headline:
+          type: string
+          maxLength: 200
+        summary_narration:
+          type: string
+          maxLength: 1200
+        metrics:
+          $ref: "#/components/schemas/PersonalMomentsMetrics"
+        focus_priorities:
+          type: array
+          maxItems: 3
+          items:
+            $ref: "#/components/schemas/PersonalMomentsFocusPriority"
+        moments:
+          type: array
+          items:
+            $ref: "#/components/schemas/PersonalMomentItem"
+        dreaming_rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/PersonalMomentsDreamingRule"
+
+    PersonalMomentFeedbackRequest:
+      type: object
+      additionalProperties: false
+      required: [moment_key, action]
+      properties:
+        moment_key:
+          type: string
+          minLength: 1
+          maxLength: 160
+        action:
+          $ref: "#/components/schemas/PersonalMomentFeedbackAction"
+        subject_title:
+          type: string
+          maxLength: 160
+        note:
+          type: string
+          maxLength: 240
+
+    PersonalMomentFeedbackResponse:
+      type: object
+      additionalProperties: false
+      required: [moment_key, action, saved_to_pocket_note, updated_at]
+      properties:
+        moment_key:
+          type: string
+          minLength: 1
+          maxLength: 160
+        action:
+          $ref: "#/components/schemas/PersonalMomentFeedbackAction"
+        applied_rule_id:
+          type: string
+          maxLength: 128
+        applied_rule_text:
+          type: string
+          maxLength: 240
+        saved_to_pocket_note:
+          type: boolean
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"

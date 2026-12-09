@@ -741,7 +741,6 @@ func (s *AntigravityCredentialSwitcher) Switch(
 		return result, ErrAntigravityCredentialVerifyFailed
 	}
 
-	bumpAntigravitySwitchGeneration()
 	result := AntigravityCredentialSwitchResult{
 		StorageMode:   mode,
 		Account:       targetSummary,

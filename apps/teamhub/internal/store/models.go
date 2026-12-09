@@ -1699,6 +1699,48 @@ type PairedPhone struct {
 	LiveActivityUpdatedAt pgtype.Timestamptz `json:"live_activity_updated_at"`
 }
 
+type PersonalGoal struct {
+	ID                    string             `json:"id"`
+	TenantID              string             `json:"tenant_id"`
+	OwnerActorID          string             `json:"owner_actor_id"`
+	SourceIdeaID          pgtype.Text        `json:"source_idea_id"`
+	Title                 string             `json:"title"`
+	Outcome               string             `json:"outcome"`
+	Status                string             `json:"status"`
+	Health                string             `json:"health"`
+	Cadence               string             `json:"cadence"`
+	TargetDate            pgtype.Date        `json:"target_date"`
+	ContractLocked        bool               `json:"contract_locked"`
+	ContractRevision      int32              `json:"contract_revision"`
+	ContractLockedAt      pgtype.Timestamptz `json:"contract_locked_at"`
+	CheckpointsJson       []byte             `json:"checkpoints_json"`
+	BoundariesJson        []byte             `json:"boundaries_json"`
+	LinkedWorkItemIdsJson []byte             `json:"linked_work_item_ids_json"`
+	LastCheckinAt         pgtype.Timestamptz `json:"last_checkin_at"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+}
+
+type PersonalIdea struct {
+	ID                 string             `json:"id"`
+	TenantID           string             `json:"tenant_id"`
+	OwnerActorID       string             `json:"owner_actor_id"`
+	SourceKey          string             `json:"source_key"`
+	OriginKind         string             `json:"origin_kind"`
+	Status             string             `json:"status"`
+	Title              string             `json:"title"`
+	Summary            string             `json:"summary"`
+	WhyNow             string             `json:"why_now"`
+	SuggestedFirstStep string             `json:"suggested_first_step"`
+	EvidenceJson       []byte             `json:"evidence_json"`
+	TagsJson           []byte             `json:"tags_json"`
+	Confidence         int32              `json:"confidence"`
+	PromotedGoalID     pgtype.Text        `json:"promoted_goal_id"`
+	LastRunRoomID      string             `json:"last_run_room_id"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+}
+
 type PersonalInsight struct {
 	ID                 string             `json:"id"`
 	TenantID           string             `json:"tenant_id"`
@@ -1714,6 +1756,17 @@ type PersonalInsight struct {
 	DismissedAt        pgtype.Timestamptz `json:"dismissed_at"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+}
+
+type PersonalMomentFeedback struct {
+	TenantID      string             `json:"tenant_id"`
+	OwnerActorID  string             `json:"owner_actor_id"`
+	MomentKey     string             `json:"moment_key"`
+	Action        string             `json:"action"`
+	Note          string             `json:"note"`
+	AppliedRuleID string             `json:"applied_rule_id"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 }
 
 type PersonalProfileActivitySyncState struct {

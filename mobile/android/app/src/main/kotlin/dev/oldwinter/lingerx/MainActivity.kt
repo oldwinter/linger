@@ -3,11 +3,13 @@ package dev.oldwinter.lingerx
 import android.Manifest
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.AssetManager
 import android.content.res.Configuration
 import android.content.res.Resources
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
+import androidx.core.content.ContextCompat
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivityResultRegistryOwner
@@ -139,8 +141,16 @@ class MainActivity : FragmentActivity() {
         cameraGranted = granted
     }
 
+    private fun refreshCameraPermission() {
+        cameraGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        refreshCameraPermission()
         enableEdgeToEdge()
         PushBridgeHost.ensureChannels(this)
         handleIncomingIntent(intent)
@@ -364,6 +374,13 @@ class MainActivity : FragmentActivity() {
             unlocking = false
             if (success) viewModel.settings.reportBiometricLocked(false)
         }
+    }
+
+    override fun onResume() {
+        // Re-check CAMERA permission on every resume so Android 11+ one-time
+        // permission revocations and System Settings grants take effect immediately.
+        refreshCameraPermission()
+        super.onResume()
     }
 
     override fun onStop() {
@@ -666,6 +683,7 @@ private fun LingerRootRouter(
                     pinProbe = state.pinProbe,
                     pinProbeBusy = state.pinProbeBusy,
                     cameraPermissionGranted = cameraGranted,
+                    isActiveDestination = state.route is AppRoute.Connect,
                     onPairHost = { viewModel.enableDemoAndEnter() },
                     onPairWithPin = { url, pin, confirmedFp, allowHttp ->
                         viewModel.pairWithPin(url, pin, confirmedFp, allowHttp)

@@ -26,6 +26,10 @@ import {
   hasRoomUnreadFilter,
 } from "@/features/rooms/room-unread-filter";
 import {
+  clearPrimaryNavPreferences,
+  hasPrimaryNavPreferences,
+} from "@/features/rooms/primary-navigation/primary-nav-storage";
+import {
   clearRoomSidebarOrganization,
   hasRoomSidebarOrganization,
 } from "@/features/rooms/sidebar-organization/sidebar-organization-storage";
@@ -82,6 +86,12 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasRoomUnreadFilter,
     label: "Room list filter",
     module: "features/rooms/room-unread-filter.ts",
+  },
+  {
+    clear: clearPrimaryNavPreferences,
+    hasAnything: hasPrimaryNavPreferences,
+    label: "Left navigation order and visibility",
+    module: "features/rooms/primary-navigation/primary-nav-storage.ts",
   },
   {
     clear: clearRoomSidebarOrganization,

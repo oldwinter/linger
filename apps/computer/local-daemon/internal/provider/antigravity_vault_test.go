@@ -559,3 +559,446 @@ func TestAntigravityVaultBucketedAutoFailoverAndExecutorIntegration(t *testing.T
 		t.Fatalf("expected 3p failover to switch back to Alice (%s), got switched=%t acct=%+v err=%v", aliceAcct.ID, didSwitch, switchedTo, err)
 	}
 }
+
+func TestAntigravityVaultKeychainRestartPreservesActiveAndBlocksRemove(t *testing.T) {
+	vaultDir := filepath.Join(t.TempDir(), AntigravityVaultDirname)
+	aliceCred := makeFakeAntigravityCredentialJSON(t, "ya29.restart-a", "1//ref-restart-a", makeFakeIDToken(t, map[string]any{
+		"sub":   "sub-restart-a",
+		"email": "alice@restart.test",
+		"name":  "Alice",
+	}))
+	bobCred := makeFakeAntigravityCredentialJSON(t, "ya29.restart-b", "1//ref-restart-b", makeFakeIDToken(t, map[string]any{
+		"sub":   "sub-restart-b",
+		"email": "bob@restart.test",
+		"name":  "Bob",
+	}))
+
+	// Simulate macOS Keychain with 1-second mdat resolution where multiple saves
+	// and switches occur within the same second (same persistent metadata revision).
+	store := newFakeAntigravityStore(localworkspace.AntigravityStorageKeychain, aliceCred)
+	var fixedRevision atomic.Value
+	fixedRevision.Store("rev-keychain-same-second-20261209120000Z")
+	store.SetExternalPayload(aliceCred, fixedRevision.Load().(string))
+	sameSecondProbe := func(_ map[string]string) (localworkspace.AntigravityCredentialStorageMode, string, bool) {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return store.mode, fixedRevision.Load().(string), store.present
+	}
+	sameSecondRev := func(_ map[string]string) string {
+		return fixedRevision.Load().(string)
+	}
+	writeCount := func() int {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return store.writeCalls
+	}
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	newVaultInstance := func() *AntigravityVault {
+		t.Helper()
+		switcher := NewAntigravityAccountSwitcher(AntigravityAccountSwitcherOptions{
+			ResolveStore:   func(_ map[string]string) (localworkspace.AntigravityCredentialStore, error) { return store, nil },
+			Revision:       sameSecondRev,
+			EvictResidents: func() error { return nil },
+		})
+		v, err := NewAntigravityVault(AntigravityVaultOptions{
+			Dir:      vaultDir,
+			Switcher: switcher,
+			Probe:    sameSecondProbe,
+			Now:      func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewAntigravityVault: %v", err)
+		}
+		return v
+	}
+
+	vault1 := newVaultInstance()
+	aliceSnap, err := vault1.SaveCurrent(context.Background(), nil, "Account A")
+	if err != nil {
+		t.Fatalf("SaveCurrent(A): %v", err)
+	}
+	aliceID := aliceSnap.TargetAccountID
+
+	store.SetExternalPayload(bobCred, fixedRevision.Load().(string))
+	bobSnap, err := vault1.SaveCurrent(context.Background(), nil, "Account B")
+	if err != nil {
+		t.Fatalf("SaveCurrent(B): %v", err)
+	}
+	bobID := bobSnap.TargetAccountID
+
+	// Switch A -> B within the same second so both accounts have been switched.
+	if _, err := vault1.Select(context.Background(), nil, aliceID, ""); err != nil {
+		t.Fatalf("Select(A): %v", err)
+	}
+	if _, err := vault1.Select(context.Background(), nil, bobID, ""); err != nil {
+		t.Fatalf("Select(B): %v", err)
+	}
+
+	// Simulate Daemon restart with a brand-new Vault instance loaded from disk.
+	vault2 := newVaultInstance()
+	readsBefore := store.ReadCount()
+	writesBefore := writeCount()
+
+	listAfterRestart, err := vault2.List(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("vault2.List: %v", err)
+	}
+	if store.ReadCount() != readsBefore {
+		t.Fatalf("expected zero Keychain reads on List after restart, delta=%d", store.ReadCount()-readsBefore)
+	}
+	if !listAfterRestart.CurrentAccount.Present || !listAfterRestart.CurrentAccount.Saved || listAfterRestart.CurrentAccount.AccountID != bobID {
+		t.Fatalf("expected active account B (%s) after restart, got %+v", bobID, listAfterRestart.CurrentAccount)
+	}
+	for _, acct := range listAfterRestart.Accounts {
+		wantActive := acct.ID == bobID
+		if acct.IsActive != wantActive {
+			t.Fatalf("account %s IsActive=%v, want %v", acct.ID, acct.IsActive, wantActive)
+		}
+	}
+
+	// Removing active account B after restart must strictly fail with ErrAntigravityVaultAccountActive.
+	if _, err := vault2.Remove(context.Background(), nil, bobID); !errors.Is(err, ErrAntigravityVaultAccountActive) {
+		t.Fatalf("vault2.Remove(active B) err = %v, want ErrAntigravityVaultAccountActive", err)
+	}
+
+	// ActiveOrSelectHealthyForBucket must recognize healthy active B without switching.
+	picked, switched, ok := vault2.ActiveOrSelectHealthyForBucket(context.Background(), nil, AntigravityQuotaBucketGemini)
+	if !ok || switched || picked.ID != bobID {
+		t.Fatalf("ActiveOrSelectHealthyForBucket after restart = (%s, switched=%v, ok=%v), want (%s, false, true)", picked.ID, switched, ok, bobID)
+	}
+	if gotWrites := writeCount(); gotWrites != writesBefore {
+		t.Fatalf("unexpected Keychain write during ActiveOrSelectHealthyForBucket after restart: writes %d -> %d", writesBefore, gotWrites)
+	}
+
+	// Verify Executor preserves ResumeSessionID when running on healthy active B after restart.
+	var seenResumeID string
+	exec := Executor{
+		AntigravityVault: vault2,
+		Now:              func() time.Time { return now },
+		NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+			return fakeFailoverRuntime{
+				onStart: func(_ context.Context, _ string, spec native.RunSpec) (*native.Run, error) {
+					seenResumeID = spec.ResumeID
+					events := make(chan native.Event)
+					outcome := make(chan native.Outcome, 1)
+					close(events)
+					outcome <- native.Outcome{Status: "completed", Output: "resumed-ok"}
+					close(outcome)
+					return &native.Run{Events: events, Outcome: outcome}, nil
+				},
+			}, nil
+		},
+	}
+	runExec, err := exec.Start(context.Background(), OperationSpec{
+		OperationKind:    "run.start",
+		Provider:         "antigravity",
+		ExecutablePath:   "/usr/local/bin/agy",
+		WorkingDirectory: t.TempDir(),
+		Model:            "gemini-2.5-pro",
+		ResumeSessionID:  "sess-preserve-after-restart",
+		Prompt:           "continue",
+	}, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatalf("Executor.Start: %v", err)
+	}
+	res := <-runExec.Result
+	if res.Status != "completed" || seenResumeID != "sess-preserve-after-restart" {
+		t.Fatalf("res=%+v seenResumeID=%q, want completed with preserved ResumeSessionID", res, seenResumeID)
+	}
+
+	// External Keychain update changes revision -> List detects unsaved external login.
+	fixedRevision.Store("rev-keychain-external-20261209120500Z")
+	externalList, err := vault2.List(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("vault2.List(external): %v", err)
+	}
+	if !externalList.CurrentAccount.Present || externalList.CurrentAccount.Saved {
+		t.Fatalf("expected external login detected as Present=true Saved=false, got %+v", externalList.CurrentAccount)
+	}
+}
+
+func TestAntigravityVaultOIDCEnrichedAccountFileStoreMatchingAndKeyHashPreservation(t *testing.T) {
+	vaultDir := filepath.Join(t.TempDir(), AntigravityVaultDirname)
+	bobAccess1 := "ya29.oidc-bob-access-v1"
+	bobAccess2 := "ya29.oidc-bob-access-v2-refreshed"
+	bobRefresh := "1//oidc-bob-refresh-stable"
+	bobCredV1 := makeFakeAntigravityCredentialJSON(t, bobAccess1, bobRefresh, "")
+	bobCredV2 := makeFakeAntigravityCredentialJSON(t, bobAccess2, bobRefresh, "")
+
+	aliceCred := makeFakeAntigravityCredentialJSON(t, "ya29.oidc-alice", "1//oidc-alice-ref", makeFakeIDToken(t, map[string]any{
+		"sub":   "sub-alice-file-store",
+		"email": "alice@file-store.test",
+		"name":  "Alice File",
+	}))
+
+	wantBobSubHash := localworkspace.ComputeAntigravityAccountKeyHash("sub-oidc-bob", "bob@oidc.test", bobCredV1)
+	rawBobSummary, err := localworkspace.ParseAntigravityNativeCredential(bobCredV1)
+	if err != nil {
+		t.Fatalf("ParseAntigravityNativeCredential(bob): %v", err)
+	}
+	if rawBobSummary.AccountKeyHash == wantBobSubHash {
+		t.Fatalf("expected raw refresh hash to differ from OIDC sub hash")
+	}
+
+	store := newFakeAntigravityStore(localworkspace.AntigravityStorageFileStore, bobCredV1)
+	switcher := NewAntigravityAccountSwitcher(AntigravityAccountSwitcherOptions{
+		ResolveStore:   func(_ map[string]string) (localworkspace.AntigravityCredentialStore, error) { return store, nil },
+		Revision:       store.Revision,
+		EvictResidents: func() error { return nil },
+	})
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	var allowOIDC atomic.Bool
+	allowOIDC.Store(true)
+	vault, err := NewAntigravityVault(AntigravityVaultOptions{
+		Dir:      vaultDir,
+		Switcher: switcher,
+		Probe:    store.Probe,
+		FetchUserInfo: func(_ context.Context, token string) (AntigravityUserInfo, error) {
+			if !allowOIDC.Load() {
+				return AntigravityUserInfo{}, errors.New("offline")
+			}
+			if token == bobAccess1 || token == bobAccess2 {
+				return AntigravityUserInfo{
+					Subject: "sub-oidc-bob",
+					Email:   "bob@oidc.test",
+					Name:    "Bob OIDC",
+				}, nil
+			}
+			return AntigravityUserInfo{}, errors.New("unexpected token")
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewAntigravityVault: %v", err)
+	}
+
+	// 1. SaveCurrent enriches Bob via OIDC userinfo under file_store mode.
+	saveBob, err := vault.SaveCurrent(context.Background(), nil, "")
+	if err != nil {
+		t.Fatalf("SaveCurrent(Bob): %v", err)
+	}
+	bobID := saveBob.TargetAccountID
+	if saveBob.Accounts[0].AccountKeyHash != wantBobSubHash {
+		t.Fatalf("saved Bob AccountKeyHash = %q, want OIDC sub hash %q", saveBob.Accounts[0].AccountKeyHash, wantBobSubHash)
+	}
+
+	// 2. Immediate List under file_store reads unenriched liveSummary and must still match Bob!
+	listSnap, err := vault.List(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("List after OIDC save: %v", err)
+	}
+	if !listSnap.CurrentAccount.Saved || listSnap.CurrentAccount.AccountID != bobID ||
+		listSnap.CurrentAccount.Email != "bob@oidc.test" || listSnap.CurrentAccount.Subject != "sub-oidc-bob" ||
+		listSnap.CurrentAccount.AccountKeyHash != wantBobSubHash {
+		t.Fatalf("List CurrentAccount mismatch for OIDC file_store account: %+v", listSnap.CurrentAccount)
+	}
+	if len(listSnap.Accounts) != 1 || !listSnap.Accounts[0].IsActive {
+		t.Fatalf("expected Bob IsActive=true, got %+v", listSnap.Accounts)
+	}
+
+	// 3. Immediate Remove(bobID) must strictly fail with ErrAntigravityVaultAccountActive.
+	if _, err := vault.Remove(context.Background(), nil, bobID); !errors.Is(err, ErrAntigravityVaultAccountActive) {
+		t.Fatalf("Remove(active OIDC Bob) err = %v, want ErrAntigravityVaultAccountActive", err)
+	}
+
+	// 4. Native OAuth access_token refresh changes PayloadDigest & revision while keeping refresh_token:
+	// List and Remove must still match Bob via RawKeyHash.
+	store.SetExternalPayload(bobCredV2, "rev-bob-refreshed-access")
+	listRefreshed, err := vault.List(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("List after access_token refresh: %v", err)
+	}
+	if !listRefreshed.CurrentAccount.Saved || listRefreshed.CurrentAccount.AccountID != bobID || !listRefreshed.Accounts[0].IsActive {
+		t.Fatalf("expected Bob still matched after access_token refresh, got %+v", listRefreshed)
+	}
+	if _, err := vault.Remove(context.Background(), nil, bobID); !errors.Is(err, ErrAntigravityVaultAccountActive) {
+		t.Fatalf("Remove(refreshed OIDC Bob) err = %v, want ErrAntigravityVaultAccountActive", err)
+	}
+
+	// 5. Offline re-save deduplicates into Bob and preserves OIDC Subject/Email/AccountKeyHash.
+	allowOIDC.Store(false)
+	offlineResave, err := vault.SaveCurrent(context.Background(), nil, "")
+	if err != nil {
+		t.Fatalf("offline SaveCurrent(Bob): %v", err)
+	}
+	if offlineResave.Deduplicated == nil || !*offlineResave.Deduplicated || offlineResave.TargetAccountID != bobID {
+		t.Fatalf("expected offline re-save to deduplicate into %s, got %+v", bobID, offlineResave)
+	}
+	if offlineResave.Accounts[0].AccountKeyHash != wantBobSubHash || offlineResave.Accounts[0].Subject != "sub-oidc-bob" {
+		t.Fatalf("offline re-save clobbered OIDC identity: %+v", offlineResave.Accounts[0])
+	}
+
+	// 6. Save Alice, select Alice, then select Bob back: selectUnderSwitchLock must NOT overwrite Bob's sub hash!
+	store.SetExternalPayload(aliceCred, "rev-alice")
+	aliceSnap, err := vault.SaveCurrent(context.Background(), nil, "")
+	if err != nil {
+		t.Fatalf("SaveCurrent(Alice): %v", err)
+	}
+	if _, err := vault.Select(context.Background(), nil, aliceSnap.TargetAccountID, ""); err != nil {
+		t.Fatalf("Select(Alice): %v", err)
+	}
+	selBob, err := vault.Select(context.Background(), nil, bobID, "")
+	if err != nil {
+		t.Fatalf("Select(Bob): %v", err)
+	}
+	if selBob.CurrentAccount.AccountKeyHash != wantBobSubHash {
+		t.Fatalf("Select(Bob) CurrentAccount.AccountKeyHash = %q, want %q", selBob.CurrentAccount.AccountKeyHash, wantBobSubHash)
+	}
+	var gotBob AntigravityVaultAccount
+	for _, acct := range selBob.Accounts {
+		if acct.ID == bobID {
+			gotBob = acct
+		}
+	}
+	if gotBob.AccountKeyHash != wantBobSubHash || !gotBob.IsActive {
+		t.Fatalf("Select(Bob) clobbered AccountKeyHash or lost active state: %+v", gotBob)
+	}
+
+	// 7. Legacy accounts.json without raw_key_hash/payload_digest still matches active OIDC account via revision fallback.
+	metaPath := filepath.Join(vaultDir, antigravityVaultMetadataFilename)
+	rawMeta, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatalf("read accounts.json: %v", err)
+	}
+	var legacy persistedAntigravityVault
+	if err := json.Unmarshal(rawMeta, &legacy); err != nil {
+		t.Fatalf("unmarshal accounts.json: %v", err)
+	}
+	legacy.Active.RawKeyHash = ""
+	legacy.Active.PayloadDigest = ""
+	for i := range legacy.Accounts {
+		legacy.Accounts[i].RawKeyHash = ""
+		legacy.Accounts[i].PayloadDigest = ""
+	}
+	strippedBytes, err := json.MarshalIndent(legacy, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal legacy accounts.json: %v", err)
+	}
+	if err := os.WriteFile(metaPath, strippedBytes, 0o600); err != nil {
+		t.Fatalf("write legacy accounts.json: %v", err)
+	}
+	legacyVault, err := NewAntigravityVault(AntigravityVaultOptions{
+		Dir:      vaultDir,
+		Switcher: switcher,
+		Probe:    store.Probe,
+		Now:      func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewAntigravityVault(legacy): %v", err)
+	}
+	legacyList, err := legacyVault.List(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("legacyVault.List: %v", err)
+	}
+	if !legacyList.CurrentAccount.Saved || legacyList.CurrentAccount.AccountID != bobID {
+		t.Fatalf("expected legacy revision fallback to match Bob (%s), got %+v", bobID, legacyList.CurrentAccount)
+	}
+	if _, err := legacyVault.Remove(context.Background(), nil, bobID); !errors.Is(err, ErrAntigravityVaultAccountActive) {
+		t.Fatalf("legacyVault.Remove(Bob) err = %v, want ErrAntigravityVaultAccountActive", err)
+	}
+}
+
+func TestAntigravityVaultSaveCurrentRollbackOnMetadataWriteFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink loop metadata injection is Unix-specific")
+	}
+
+	vaultDir := filepath.Join(t.TempDir(), AntigravityVaultDirname)
+	if err := os.MkdirAll(vaultDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	aliceCredV1 := makeFakeAntigravityCredentialJSON(t, "ya29.rollback-a-v1", "1//ref-rb-a", makeFakeIDToken(t, map[string]any{
+		"sub":   "sub-rb-a",
+		"email": "alice@rollback.test",
+		"name":  "Alice V1",
+	}))
+	aliceCredV2 := makeFakeAntigravityCredentialJSON(t, "ya29.rollback-a-v2", "1//ref-rb-a", makeFakeIDToken(t, map[string]any{
+		"sub":   "sub-rb-a",
+		"email": "alice@rollback.test",
+		"name":  "Alice V2",
+	}))
+
+	store := newFakeAntigravityStore(localworkspace.AntigravityStorageKeychain, aliceCredV1)
+	switcher := NewAntigravityAccountSwitcher(AntigravityAccountSwitcherOptions{
+		ResolveStore:   func(_ map[string]string) (localworkspace.AntigravityCredentialStore, error) { return store, nil },
+		Revision:       store.Revision,
+		EvictResidents: func() error { return nil },
+	})
+	vault, err := NewAntigravityVault(AntigravityVaultOptions{
+		Dir:      vaultDir,
+		Switcher: switcher,
+		Probe:    store.Probe,
+	})
+	if err != nil {
+		t.Fatalf("NewAntigravityVault: %v", err)
+	}
+
+	// 1. Inject metadata write failure on brand-new account save: must roll back both
+	// v.accounts/v.active AND remove the newly written credential file.
+	metaPath := filepath.Join(vaultDir, antigravityVaultMetadataFilename)
+	if err := os.Symlink(metaPath, metaPath); err != nil {
+		t.Fatalf("create symlink loop: %v", err)
+	}
+	if _, saveErr := vault.SaveCurrent(context.Background(), nil, "Phantom Account"); saveErr == nil {
+		t.Fatal("expected SaveCurrent to fail when accounts.json is unwritable")
+	}
+
+	listAfterFail, err := vault.List(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("List after failed SaveCurrent: %v", err)
+	}
+	if len(listAfterFail.Accounts) != 0 || listAfterFail.CurrentAccount.Saved || listAfterFail.CurrentAccount.AccountID != "" {
+		t.Fatalf("phantom account leaked into memory after SaveCurrent failure: %+v", listAfterFail)
+	}
+	entries, err := os.ReadDir(filepath.Join(vaultDir, antigravityVaultCredentialsDirname))
+	if err == nil && len(entries) != 0 {
+		t.Fatalf("expected zero leftover credential files after failed SaveCurrent, got %d", len(entries))
+	}
+
+	// 2. Fix accounts.json and save Alice V1 cleanly.
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatalf("remove broken symlink: %v", err)
+	}
+	savedV1, err := vault.SaveCurrent(context.Background(), nil, "Alice V1")
+	if err != nil {
+		t.Fatalf("SaveCurrent(Alice V1): %v", err)
+	}
+	aliceID := savedV1.TargetAccountID
+
+	// 3. Inject metadata write failure on deduplicated overwrite (Alice V2):
+	// must roll back in-memory metadata AND restore Alice V1 credential file!
+	store.SetExternalPayload(aliceCredV2, "rev-alice-v2")
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatalf("remove accounts.json before fault injection: %v", err)
+	}
+	if err := os.Symlink(metaPath, metaPath); err != nil {
+		t.Fatalf("create symlink loop for overwrite test: %v", err)
+	}
+	if _, saveErr := vault.SaveCurrent(context.Background(), nil, "Alice V2 Broken"); saveErr == nil {
+		t.Fatal("expected deduplicated SaveCurrent to fail when accounts.json is unwritable")
+	}
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatalf("remove broken symlink after overwrite test: %v", err)
+	}
+
+	listAfterOverwriteFail, err := vault.List(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("List after failed overwrite: %v", err)
+	}
+	if len(listAfterOverwriteFail.Accounts) != 1 || listAfterOverwriteFail.Accounts[0].DisplayName != "Alice V1" {
+		t.Fatalf("expected Alice V1 metadata rolled back after overwrite failure, got %+v", listAfterOverwriteFail.Accounts)
+	}
+	credOnDisk, err := os.ReadFile(filepath.Join(vaultDir, antigravityVaultCredentialsDirname, aliceID+".json"))
+	if err != nil {
+		t.Fatalf("existing Alice credential missing after failed overwrite: %v", err)
+	}
+	if !bytes.Equal(bytes.TrimSpace(credOnDisk), bytes.TrimSpace(aliceCredV1)) {
+		t.Fatalf("existing Alice credential was not restored on rollback: got %q want %q", credOnDisk, aliceCredV1)
+	}
+	if _, err := vault.Select(context.Background(), nil, aliceID, ""); err != nil {
+		t.Fatalf("Select(Alice) after rolled-back overwrite failed: %v", err)
+	}
+}

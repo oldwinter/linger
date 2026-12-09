@@ -89,7 +89,7 @@ export function LoraForgePanel({
   const runSandboxMutation = useRunSandboxMutation(client);
   const rateSandboxMutation = useRateSandboxMutation(client);
 
-  const [datasetFormat, setDatasetFormat] = useState<DatasetFormat>("dpo");
+  const [datasetFormat, setDatasetFormat] = useState<DatasetFormat>("sft");
   const [sourceWiki, setSourceWiki] = useState(true);
   const [sourcePocket, setSourcePocket] = useState(true);
   const [sourceRules, setSourceRules] = useState(true);
@@ -450,26 +450,32 @@ export function LoraForgePanel({
             </div>
             <div className="mt-2 flex flex-wrap gap-1.5 text-xs text-muted-foreground">
               <StatusPill tone="neutral">
-                {t(m.forgeScrubApiKeys, { count: dataset.byCategory.api_key })}
+                {t(m.forgeScrubApiKeys, {
+                  count: dataset.byCategory?.api_key ?? 0,
+                })}
               </StatusPill>
               <StatusPill tone="neutral">
                 {t(m.forgeScrubPrivateKeys, {
-                  count: dataset.byCategory.private_key,
+                  count: dataset.byCategory?.private_key ?? 0,
                 })}
               </StatusPill>
               <StatusPill tone="neutral">
-                {t(m.forgeScrubJwts, { count: dataset.byCategory.jwt })}
+                {t(m.forgeScrubJwts, { count: dataset.byCategory?.jwt ?? 0 })}
               </StatusPill>
               <StatusPill tone="neutral">
                 {t(m.forgeScrubCredentials, {
-                  count: dataset.byCategory.credential,
+                  count: dataset.byCategory?.credential ?? 0,
                 })}
               </StatusPill>
               <StatusPill tone="neutral">
-                {t(m.forgeScrubEmails, { count: dataset.byCategory.email })}
+                {t(m.forgeScrubEmails, {
+                  count: dataset.byCategory?.email ?? 0,
+                })}
               </StatusPill>
               <StatusPill tone="neutral">
-                {t(m.forgeScrubPhones, { count: dataset.byCategory.phone })}
+                {t(m.forgeScrubPhones, {
+                  count: dataset.byCategory?.phone ?? 0,
+                })}
               </StatusPill>
             </div>
           </div>
@@ -627,8 +633,15 @@ export function LoraForgePanel({
                     {t(m.forgeAdapterMeta, {
                       version: adapter.version,
                       backend: adapter.backend,
-                      loss: adapter.finalTrainLoss.toFixed(3),
-                      trainCount: adapter.trainCount,
+                      loss:
+                        typeof adapter.finalTrainLoss === "number" &&
+                        Number.isFinite(adapter.finalTrainLoss)
+                          ? adapter.finalTrainLoss.toFixed(3)
+                          : "—",
+                      trainCount:
+                        adapter.trainCount ??
+                        adapter.datasetProvenance?.trainCount ??
+                        0,
                     })}
                   </p>
                 </div>

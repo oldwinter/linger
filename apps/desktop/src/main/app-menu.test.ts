@@ -23,6 +23,7 @@ describe("buildMacAppMenuTemplate", () => {
     const actions = {
       checkForUpdates: vi.fn(),
       installUpdate: vi.fn(),
+      openAbout: vi.fn(),
       openSettings: vi.fn(),
       openActionCenter: vi.fn(),
       showMainWindow: vi.fn(),
@@ -54,6 +55,11 @@ describe("buildMacAppMenuTemplate", () => {
     expect(allLabels).not.toContain("Learn More");
 
     const appSubmenu = submenuOf(template, 0);
+    const aboutItem = appSubmenu.find((item) => item.label === "About LingerX");
+    expect(aboutItem).toBeDefined();
+    aboutItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(actions.openAbout).toHaveBeenCalledOnce();
+
     const settingsItem = appSubmenu.find((item) => item.label === "Settings…");
     expect(settingsItem?.accelerator).toBe("CommandOrControl+,");
     settingsItem?.click?.(undefined as never, undefined, undefined as never);

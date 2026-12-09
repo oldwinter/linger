@@ -825,7 +825,10 @@ function ComputerModels({
     !status && hasOwnedSource && !offline && source.isPending;
   const gatewayView = localGateway.data;
   const gatewaySupported = Boolean(
-    hasOwnedSource && gatewayView?.supported !== false && gatewayView?.status,
+    hasOwnedSource &&
+    gatewayView &&
+    gatewayView.supported !== false &&
+    (gatewayView.status || !gatewayView.online),
   );
   const promoteGatewayBanner = Boolean(
     hasOwnedSource && shouldPromoteMagpieBanner(gatewayView),

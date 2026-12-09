@@ -97,6 +97,14 @@ export type AttachDesktopSocket = (
   options?: AttachDesktopSocketOptions,
 ) => Promise<DaemonChild | undefined>;
 
+export interface DaemonAttachTelemetry {
+  readonly attached: boolean;
+  readonly detachedDaemonsKept: number;
+  readonly keptActiveOperations: number;
+  readonly pendingBinaryRotation: boolean;
+  readonly recordedAt?: string;
+}
+
 interface HostDriver {
   readonly socket: string;
   start(ctx: ModuleContext): Promise<void>;
@@ -1000,6 +1008,12 @@ export class ComputerDaemonModule implements Module {
   // Set when attached to a live Daemon whose binary/version differs from this
   // Desktop shell; cleared once rotated to the new binary at idle.
   #pendingBinaryRotation = false;
+  #lastAttachTelemetry: DaemonAttachTelemetry = {
+    attached: false,
+    detachedDaemonsKept: 0,
+    keptActiveOperations: 0,
+    pendingBinaryRotation: false,
+  };
   #expectedDaemonExecutable: string | undefined;
   #expectedAppVersion: string | undefined;
   #expectedBinarySha256Override:
@@ -1026,6 +1040,15 @@ export class ComputerDaemonModule implements Module {
   // reach zero before smoothly rotating to the new binary.
   pendingBinaryRotation(): boolean {
     return this.#pendingBinaryRotation;
+  }
+
+  // Sanitized aggregate telemetry from the latest detached daemon re-attach.
+  // Exposes only counts and booleans, never PIDs, stdout, env vars, or paths.
+  getLastAttachTelemetry(): DaemonAttachTelemetry {
+    return {
+      ...this.#lastAttachTelemetry,
+      pendingBinaryRotation: this.#pendingBinaryRotation,
+    };
   }
 
   // Where the Go daemon stores its control socket / named pipe discovery
@@ -1599,6 +1622,22 @@ export class ComputerDaemonModule implements Module {
       });
       this.#requestRestart(true);
     }
+    const keptActiveOperations = Math.max(
+      0,
+      Math.trunc(
+        typeof firstStatus.active_operations === "number" &&
+          Number.isFinite(firstStatus.active_operations)
+          ? firstStatus.active_operations
+          : this.#running,
+      ),
+    );
+    this.#lastAttachTelemetry = {
+      attached: true,
+      detachedDaemonsKept: 1,
+      keptActiveOperations,
+      pendingBinaryRotation: this.#pendingBinaryRotation,
+      recordedAt: new Date().toISOString(),
+    };
     return { outcome: "attached", child: attached };
   }
 

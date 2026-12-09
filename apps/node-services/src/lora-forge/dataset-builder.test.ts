@@ -65,6 +65,111 @@ describe("scrubSensitiveText", () => {
     expect(scrubbed.byCategory.private_key).toBe(1);
     expect(scrubbed.totalRedactions).toBe(11);
   });
+
+  it("redacts JSON/single-quoted keys, quoted values with spaces/commas/semicolons/escaped quotes, and Token/Basic auth headers", () => {
+    const samples: readonly { readonly raw: string; readonly leak: string }[] =
+      [
+        {
+          raw: '{"api_key": "prod_live_secret_987654321"}',
+          leak: "prod_live_secret_987654321",
+        },
+        {
+          raw: '{"password": "MyDbPassword!2026"}',
+          leak: "MyDbPassword!2026",
+        },
+        {
+          raw: '{"db_password": "NestedDbPassword!2026"}',
+          leak: "NestedDbPassword!2026",
+        },
+        {
+          raw: "{'access_token': 'tok_real_secret_abcdef'}",
+          leak: "tok_real_secret_abcdef",
+        },
+        {
+          raw: 'CLIENT_SECRET="my secret with spaces 123"',
+          leak: "my secret with spaces 123",
+        },
+        {
+          raw: 'PASSWORD="part1,part2_secret99"',
+          leak: "part1,part2_secret99",
+        },
+        {
+          raw: 'PASSWORD="part1;part2_secret99"',
+          leak: "part1;part2_secret99",
+        },
+        {
+          raw: 'PASSWORD="escaped\\"quote\\"secret99"',
+          leak: 'escaped\\"quote\\"secret99',
+        },
+        {
+          raw: "CLIENT_SECRET='single\\'quoted, with; spaces'",
+          leak: "single\\'quoted, with; spaces",
+        },
+        {
+          raw: "Authorization: Token gh_custom_token_987654321",
+          leak: "gh_custom_token_987654321",
+        },
+        {
+          raw: "Authorization: Basic dXNlcjpwYXNzMTIz",
+          leak: "dXNlcjpwYXNzMTIz",
+        },
+        {
+          raw: '{"Authorization": "Token gh_json_token_987654321"}',
+          leak: "gh_json_token_987654321",
+        },
+        {
+          raw: 'PASSWORD="[REDACTED_CREDENTIAL]spoofed_real_secret_42"',
+          leak: "spoofed_real_secret_42",
+        },
+      ];
+
+    for (const sample of samples) {
+      const first = scrubSensitiveText(sample.raw);
+      expect(first.totalRedactions).toBeGreaterThanOrEqual(1);
+      expect(first.byCategory.credential).toBeGreaterThanOrEqual(1);
+      expect(first.text).not.toContain(sample.leak);
+
+      // Scrubbing must be strictly idempotent on a second pass.
+      const second = scrubSensitiveText(first.text);
+      expect(second.text).toBe(first.text);
+      expect(second.totalRedactions).toBe(0);
+    }
+
+    // Structured provider tokens and JWTs inside JSON/Authorization fields are
+    // scrubbed once without double-counting and remain idempotent.
+    const structuredWrapped = [
+      '{"api_key": "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"}',
+      "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+    ].join("\n");
+    const structuredFirst = scrubSensitiveText(structuredWrapped);
+    expect(structuredFirst.text).not.toContain("sk-proj-");
+    expect(structuredFirst.text).not.toContain("eyJhbGciOiJIUzI1NiIs");
+    expect(structuredFirst.byCategory.api_key).toBe(1);
+    expect(structuredFirst.byCategory.jwt).toBe(1);
+    expect(structuredFirst.byCategory.credential).toBe(0);
+    const structuredSecond = scrubSensitiveText(structuredFirst.text);
+    expect(structuredSecond.text).toBe(structuredFirst.text);
+    expect(structuredSecond.totalRedactions).toBe(0);
+
+    // Normal technical prose and empty placeholder values remain untouched.
+    const safeProse = [
+      "The password policy requires quarterly rotation.",
+      'JSON schema field "api_key" is optional in offline mode.',
+      'Default test fixture: {"password": "", "access_token": "null"}.',
+      "Authorization checks run on TeamHub before connected-app writes.",
+      "Authorization: see docs/auth.md for details.",
+    ].join("\n");
+    const safeResult = scrubSensitiveText(safeProse);
+    expect(safeResult.totalRedactions).toBe(0);
+    expect(safeResult.text).toBe(safeProse);
+
+    // Unclosed quote and escaped-quote ReDoS probes must complete linearly.
+    const t0 = performance.now();
+    scrubSensitiveText(`PASSWORD="${"a".repeat(20_000)}`);
+    scrubSensitiveText(`PASSWORD="${'\\"'.repeat(10_000)}`);
+    scrubSensitiveText(`${'"api_key": "'.repeat(2_000)}`);
+    expect(performance.now() - t0).toBeLessThan(200);
+  });
 });
 
 describe("buildPersonalDataset", () => {
@@ -348,5 +453,54 @@ describe("buildPersonalDataset", () => {
         },
       }),
     ).rejects.toThrow(/exceeds limit/i);
+  });
+
+  it("never writes JSON, quoted, space/comma, or Token auth credentials in plaintext to train.jsonl", async () => {
+    const rootDir = await makeTempDir();
+    const outDir = path.join(rootDir, "json-secrets-scrubbed");
+
+    const built = await buildPersonalDataset({
+      outputDir: outDir,
+      allowedRootDir: rootDir,
+      format: "sft",
+      evalRatio: 0,
+      splitSeed: "seed-scrub-json",
+      logger: silentLogger(),
+      sources: {
+        wikiExcerpts: [
+          {
+            id: "w-json-creds",
+            title: "Deployment Snippets",
+            content: [
+              '{"api_key": "prod_live_secret_987654321", "password": "MyDbPassword!2026"}',
+              "{'access_token': 'tok_real_secret_abcdef'}",
+              'CLIENT_SECRET="my secret with spaces 123"',
+              'PASSWORD="part1,part2_secret99"',
+              "Authorization: Token gh_custom_token_987654321",
+            ].join("\n"),
+            tags: ["ops"],
+          },
+        ],
+      },
+    });
+
+    const trainText = await fs.readFile(built.manifest.trainPath, "utf8");
+    expect(built.manifest.scrubSummary.totalRedactions).toBeGreaterThanOrEqual(
+      6,
+    );
+    expect(
+      built.manifest.scrubSummary.byCategory.credential,
+    ).toBeGreaterThanOrEqual(6);
+    for (const leakedSecret of [
+      "prod_live_secret_987654321",
+      "MyDbPassword!2026",
+      "tok_real_secret_abcdef",
+      "my secret with spaces 123",
+      "part1,part2_secret99",
+      "gh_custom_token_987654321",
+    ]) {
+      expect(trainText).not.toContain(leakedSecret);
+    }
+    expect(trainText).toContain("[REDACTED_CREDENTIAL]");
   });
 });

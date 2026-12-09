@@ -695,4 +695,24 @@ describe("ActionMenu", () => {
     expect(third).toHaveFocus();
     expect(first).not.toHaveFocus();
   });
+
+  it("closes a click-opened menu on document Escape even when focus leaves the menu", () => {
+    render(
+      <ActionMenu
+        items={[{ label: "Bot FM" }, { label: "Live Studio" }]}
+        label="More"
+      />,
+    );
+    const trigger = screen.getByRole("button", { name: "More" });
+    fireEvent.click(trigger);
+    expect(screen.getByRole("menu", { name: "More" })).toBeVisible();
+
+    // Simulate focus falling back to document.body (e.g. after window blur or
+    // clicking a non-focusable scrim/region) and pressing Escape.
+    (document.activeElement as HTMLElement | null)?.blur();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    expect(screen.queryByRole("menu", { name: "More" })).toBeNull();
+    expect(trigger).toHaveFocus();
+  });
 });

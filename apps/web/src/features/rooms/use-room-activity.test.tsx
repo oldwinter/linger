@@ -17,6 +17,7 @@ import { tenantRoomActivityQueryKey } from "./room-queries";
 import {
   groupRunningTasksByRoom,
   useRoomActivity,
+  type TenantFailedRoomRun,
   type TenantRunningTask,
 } from "./use-room-activity";
 
@@ -29,9 +30,11 @@ function activitySnapshot(
   runningRoomIds: readonly string[] = [],
   failedRoomIds: readonly string[] = [],
   runningTasks: readonly TenantRunningTask[] = [],
+  failedRooms?: readonly TenantFailedRoomRun[],
 ) {
   return {
     failed_room_ids: [...failedRoomIds],
+    ...(failedRooms ? { failed_rooms: [...failedRooms] } : {}),
     running_room_ids: [...runningRoomIds],
     running_tasks: [...runningTasks],
   };
@@ -219,5 +222,57 @@ describe("Room activity batch polling", () => {
     const deduped = groupRunningTasksByRoom([delegatedTask, delegatedTask]);
     expect(deduped.get("room-another-me")).toHaveLength(1);
     expect(deduped.get("room-specialist-dm")).toHaveLength(1);
+  });
+
+  it("indexes failedRooms by both parent room_id and thread status_room_id while excluding running rooms", async () => {
+    const failedThreadRun: TenantFailedRoomRun = {
+      agent_actor_id: "actor-evolver",
+      agent_display_name: "Linger Evolver",
+      attempt_count: 2,
+      event_ordinal: 4,
+      failed_at: "2026-12-09T11:20:00Z",
+      failure: {
+        code: "model_service_error",
+        detail: "HTTP 502 upstream gateway error",
+        runtime_type: "codex",
+      },
+      latest_activity: "Checking PR #731",
+      room_id: "room-evolver",
+      run_id: "run-failed-thread",
+      status_room_id: "thread-731",
+      status_room_name: "PR #731",
+    };
+    const suppressedByRunning: TenantFailedRoomRun = {
+      agent_actor_id: "actor-linger",
+      agent_display_name: "Linger",
+      attempt_count: 1,
+      event_ordinal: 1,
+      failed_at: "2026-12-09T11:19:00Z",
+      room_id: "room-running",
+      run_id: "run-old-failed",
+    };
+    const { read, wrapper } = setup();
+    read.mockReturnValue(
+      activitySnapshot(
+        ["room-running"],
+        ["room-running", "room-evolver"],
+        [],
+        [suppressedByRunning, failedThreadRun],
+      ),
+    );
+    const { result } = renderHook(() => useRoomActivity("tenant-a", true), {
+      wrapper,
+    });
+    await waitFor(() =>
+      expect(result.current.failedRoomIds).toEqual(["room-evolver"]),
+    );
+    expect(result.current.failedRooms).toEqual([failedThreadRun]);
+    expect(result.current.failedRoomsByRoomId.get("room-evolver")).toEqual(
+      failedThreadRun,
+    );
+    expect(result.current.failedRoomsByRoomId.get("thread-731")).toEqual(
+      failedThreadRun,
+    );
+    expect(result.current.failedRoomsByRoomId.has("room-running")).toBe(false);
   });
 });

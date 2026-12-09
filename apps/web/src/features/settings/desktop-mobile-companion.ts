@@ -130,11 +130,13 @@ export function computeCompanionReachableUrls(
   const seen = new Set<string>();
   const urls: string[] = [];
   for (const host of hosts) {
-    if (!host || seen.has(host)) continue;
-    seen.add(host);
+    if (!host) continue;
     const formatted =
       host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-    urls.push(`${scheme}://${formatted}:${String(port)}`);
+    const url = `${scheme}://${formatted}:${String(port)}`;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    urls.push(url);
   }
   return urls;
 }

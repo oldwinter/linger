@@ -48,6 +48,7 @@ type Runtime struct {
 
 	mu         sync.RWMutex
 	closed     bool
+	inflight   sync.WaitGroup
 	systemDark bool
 	osLocale   string
 	httpClient *http.Client
@@ -222,8 +223,12 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 	if !cfg.DemoMode {
 		rt.store.StartPushBridge()
 		if cfg.AutoConnect {
-			if ah, ok := cfgStore.ActiveHost(); ok {
+			if ah, ok := cfgStore.ActiveHost(); ok && rt.beginOp() {
 				go func(hostID string) {
+					defer rt.inflight.Done()
+					if baseCtx.Err() != nil {
+						return
+					}
 					_ = rt.store.ConnectHost(baseCtx, hostID)
 				}(ah.ID)
 			}
@@ -231,6 +236,17 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 	}
 
 	return rt, nil
+}
+
+func (r *Runtime) beginOp() bool {
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return false
+	}
+	r.inflight.Add(1)
+	r.mu.RUnlock()
+	return true
 }
 
 // Stop gracefully shuts down all goroutines, streams, timers, and storage handles.
@@ -244,6 +260,7 @@ func (r *Runtime) Stop() error {
 		r.mu.Unlock()
 
 		r.baseCancel()
+		r.inflight.Wait()
 		if r.coalescer != nil {
 			r.coalescer.Close()
 		}
@@ -271,12 +288,10 @@ func (r *Runtime) emitEvent(ev EventEnvelope) {
 	if r == nil || r.host == nil {
 		return
 	}
-	r.mu.RLock()
-	closed := r.closed
-	r.mu.RUnlock()
-	if closed {
+	if !r.beginOp() {
 		return
 	}
+	defer r.inflight.Done()
 	if raw := marshalEvent(ev); len(raw) > 0 {
 		r.host.OnEvent(raw)
 	}
@@ -288,12 +303,10 @@ func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
 	if r == nil {
 		return r.encodeActionErr("", "NOT_STARTED", "corebridge runtime is nil"), errors.New("corebridge: runtime is nil")
 	}
-	r.mu.RLock()
-	closed := r.closed
-	r.mu.RUnlock()
-	if closed {
+	if !r.beginOp() {
 		return r.encodeActionErr("", "STOPPED", "corebridge runtime is stopped"), errors.New("corebridge: runtime is stopped")
 	}
+	defer r.inflight.Done()
 
 	var req ActionRequest
 	if err := json.Unmarshal(actionJSON, &req); err != nil {
@@ -1499,6 +1512,10 @@ func (r *Runtime) Snapshot(scopeJSON []byte) ([]byte, error) {
 	if r == nil {
 		return r.encodeSnapshotErr("NOT_STARTED", "corebridge runtime is nil"), errors.New("corebridge: runtime is nil")
 	}
+	if !r.beginOp() {
+		return r.encodeSnapshotErr("STOPPED", "corebridge runtime is stopped"), errors.New("corebridge: runtime is stopped")
+	}
+	defer r.inflight.Done()
 	var req SnapshotRequest
 	if len(strings.TrimSpace(string(scopeJSON))) > 0 {
 		if err := json.Unmarshal(scopeJSON, &req); err != nil {

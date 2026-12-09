@@ -5,10 +5,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.SystemClock
+import android.util.Log
 import android.util.Size as AndroidSize
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview as CameraXPreview
+import androidx.camera.core.UseCase
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -82,8 +84,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.CameraUseCaseOwnership
 import dev.oldwinter.lingerx.core.DiscoveredHostDto
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.PairProbeDto
@@ -91,6 +96,8 @@ import dev.oldwinter.lingerx.core.QrDecodeResultDto
 import dev.oldwinter.lingerx.core.QrFrameSampler
 import dev.oldwinter.lingerx.core.QrScanCooldown
 import dev.oldwinter.lingerx.core.isRelayPairing
+import dev.oldwinter.lingerx.core.resolveEffectiveCameraPermission
+import dev.oldwinter.lingerx.core.runQrAnalyzerFrameSafely
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
@@ -136,6 +143,7 @@ fun ConnectScreen(
     pinProbe: PairProbeDto? = null,
     pinProbeBusy: Boolean = false,
     cameraPermissionGranted: Boolean = false,
+    isActiveDestination: Boolean = true,
     onPairHost: (DiscoveredHostDto) -> Unit,
     onPairWithPin: (baseUrl: String, pin: String, confirmedFp: String, allowPlainHttp: Boolean) -> Unit,
     onProbePin: (baseUrl: String, allowPlainHttp: Boolean) -> Unit = { _, _ -> },
@@ -168,10 +176,31 @@ fun ConnectScreen(
     }
 
     val primaryHost = discovered.firstOrNull()
-    val isCameraGranted = remember(context, cameraPermissionGranted) {
-        cameraPermissionGranted ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var osCameraGranted by remember(context) {
+        mutableStateOf(hasCameraPermission(context))
     }
+    var resumedRevoked by remember(cameraPermissionGranted) {
+        mutableStateOf(false)
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val grantedNow = hasCameraPermission(context)
+                osCameraGranted = grantedNow
+                resumedRevoked = !grantedNow
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+    val isCameraGranted = resolveEffectiveCameraPermission(
+        hostGranted = cameraPermissionGranted,
+        osGranted = osCameraGranted,
+        revokedOnResume = resumedRevoked,
+    )
 
     Box(
         modifier = modifier
@@ -193,7 +222,8 @@ fun ConnectScreen(
             OptionalCameraPreview(
                 flashEnabled = flashOn,
                 cameraGranted = isCameraGranted,
-                scanningEnabled = !busy && activeSheet == ConnectSheetMode.NONE && onDecodeQrFrame != null,
+                active = isActiveDestination,
+                scanningEnabled = isActiveDestination && !busy && activeSheet == ConnectSheetMode.NONE && onDecodeQrFrame != null,
                 onDecodeQrFrame = onDecodeQrFrame,
                 onQrResult = { decoded ->
                     if (decoded.isPairingUri && decoded.text.isNotBlank()) {
@@ -735,6 +765,12 @@ private fun QrViewfinderReticle(
     }
 }
 
+private fun hasCameraPermission(context: Context): Boolean =
+    runCatching {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
+
 /**
  * Optional CameraX PreviewView + offline ImageAnalysis QR scanner that activates
  * only when CAMERA permission is granted and degrades silently to the calm dark
@@ -744,6 +780,7 @@ private fun QrViewfinderReticle(
 private fun OptionalCameraPreview(
     flashEnabled: Boolean,
     cameraGranted: Boolean,
+    active: Boolean,
     scanningEnabled: Boolean,
     onDecodeQrFrame: ((width: Int, height: Int, luma: ByteArray) -> QrDecodeResultDto?)?,
     onQrResult: (QrDecodeResultDto) -> Unit,
@@ -754,7 +791,9 @@ private fun OptionalCameraPreview(
     val lifecycleOwner = LocalLifecycleOwner.current
     var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var activeCamera by remember { mutableStateOf<androidx.camera.core.Camera?>(null) }
+    val ownership = remember { CameraUseCaseOwnership<UseCase>() }
     val disposed = remember { AtomicBoolean(false) }
+    val activeRef = remember { AtomicBoolean(active) }
     val scanningRef = remember { AtomicBoolean(scanningEnabled) }
     val decodeRef = remember { AtomicReference(onDecodeQrFrame) }
     val latestOnQrResult by rememberUpdatedState(onQrResult)
@@ -766,6 +805,7 @@ private fun OptionalCameraPreview(
     }
 
     SideEffect {
+        activeRef.set(active)
         scanningRef.set(scanningEnabled)
         decodeRef.set(onDecodeQrFrame)
     }
@@ -779,8 +819,19 @@ private fun OptionalCameraPreview(
         disposed.set(false)
         onDispose {
             disposed.set(true)
+            activeRef.set(false)
             scanningRef.set(false)
-            runCatching { cameraProvider?.unbindAll() }
+            val provider = cameraProvider
+            val ownedUseCases = ownership.takeOwned()
+            activeCamera = null
+            ownedUseCases.filterIsInstance<ImageAnalysis>().forEach { analysis ->
+                runCatching { analysis.clearAnalyzer() }
+            }
+            if (provider != null && ownedUseCases.isNotEmpty()) {
+                // Unbind only this preview instance's use cases so a transitioning exit
+                // animation never tears down a newly recreated ConnectScreen preview.
+                runCatching { provider.unbind(*ownedUseCases.toTypedArray()) }
+            }
             analysisExecutor.shutdown()
         }
     }
@@ -794,10 +845,10 @@ private fun OptionalCameraPreview(
                 val future = ProcessCameraProvider.getInstance(ctx)
                 future.addListener(
                     {
-                        if (disposed.get()) return@addListener
+                        if (disposed.get() || !activeRef.get()) return@addListener
                         runCatching {
                             val provider = future.get()
-                            if (disposed.get()) return@addListener
+                            if (disposed.get() || !activeRef.get()) return@addListener
                             cameraProvider = provider
                             val selector = when {
                                 runCatching { provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) }.getOrDefault(true) ->
@@ -823,42 +874,57 @@ private fun OptionalCameraPreview(
                                 .setResolutionSelector(resolutionSelector)
                                 .build()
                             analysis.setAnalyzer(analysisExecutor) { imageProxy ->
-                                try {
-                                    if (disposed.get() || !scanningRef.get()) return@setAnalyzer
-                                    val decoder = decodeRef.get() ?: return@setAnalyzer
+                                runQrAnalyzerFrameSafely(
+                                    onError = { err ->
+                                        Log.w("LingerQrScanner", "QR frame analysis failed", err)
+                                    },
+                                    closeImage = { imageProxy.close() },
+                                ) {
+                                    if (disposed.get() || !scanningRef.get()) return@runQrAnalyzerFrameSafely
+                                    val decoder = decodeRef.get() ?: return@runQrAnalyzerFrameSafely
                                     val nowMs = SystemClock.elapsedRealtime()
-                                    if (!cooldown.tryAcquireFrameSlot(nowMs)) return@setAnalyzer
-                                    val plane = imageProxy.planes.firstOrNull() ?: return@setAnalyzer
+                                    if (!cooldown.tryAcquireFrameSlot(nowMs)) return@runQrAnalyzerFrameSafely
+                                    val plane = imageProxy.planes.firstOrNull() ?: return@runQrAnalyzerFrameSafely
                                     val sampled = QrFrameSampler.packAndDownscaleLuma(
                                         width = imageProxy.width,
                                         height = imageProxy.height,
                                         rowStride = plane.rowStride,
                                         pixelStride = plane.pixelStride,
                                         buffer = plane.buffer,
-                                    ) ?: return@setAnalyzer
+                                    ) ?: return@runQrAnalyzerFrameSafely
                                     val result = decoder(sampled.width, sampled.height, sampled.luma)
-                                        ?: return@setAnalyzer
-                                    if (!result.found) return@setAnalyzer
+                                        ?: return@runQrAnalyzerFrameSafely
+                                    if (!result.found) return@runQrAnalyzerFrameSafely
                                     val dedupKey = result.text.ifBlank { result.error ?: "invalid" }
                                     if (!cooldown.shouldEmitPayload(dedupKey, SystemClock.elapsedRealtime())) {
-                                        return@setAnalyzer
+                                        return@runQrAnalyzerFrameSafely
                                     }
                                     mainExecutor.execute {
                                         if (!disposed.get() && scanningRef.get()) {
                                             latestOnQrResult(result)
                                         }
                                     }
-                                } finally {
-                                    imageProxy.close()
                                 }
                             }
+                            val previousOwned = ownership.takeOwned()
+                            if (previousOwned.isNotEmpty()) {
+                                runCatching { provider.unbind(*previousOwned.toTypedArray()) }
+                            }
                             provider.unbindAll()
-                            activeCamera = provider.bindToLifecycle(
-                                lifecycleOwner,
-                                selector,
-                                preview,
-                                analysis,
-                            )
+                            try {
+                                val bound = provider.bindToLifecycle(
+                                    lifecycleOwner,
+                                    selector,
+                                    preview,
+                                    analysis,
+                                )
+                                ownership.recordBound(listOf(preview, analysis))
+                                activeCamera = bound
+                            } catch (bindErr: Throwable) {
+                                runCatching { analysis.clearAnalyzer() }
+                                runCatching { provider.unbind(preview, analysis) }
+                                throw bindErr
+                            }
                         }
                     },
                     mainExecutor,

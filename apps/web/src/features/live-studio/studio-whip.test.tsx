@@ -1,17 +1,25 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { LiveStudioPage } from "./live-studio-page";
 import {
   buildWhipNudgePayload,
   resolveWhipTargetRoom,
+  WHIP_BUBBLE_DURATION_MS,
 } from "./studio-whip-nudge";
 import type {
   LiveStudioAgentEntry,
@@ -228,6 +236,40 @@ describe("Live Studio Supervisor Whip resolution and payload", () => {
       kind: "ready",
       roomId: "room-dm-panther",
     });
+
+    // Working / look_around / error Agent in an archived Room with NO active DM must return no_room (never message archived Room).
+    const workingArchivedNoDm = resolveWhipTargetRoom(
+      makeAgent({
+        actor_id: "actor-archived",
+        display_name: "ArchivedAgent",
+        room_id: "room-archived",
+        state: "working",
+      }),
+      rooms,
+    );
+    expect(workingArchivedNoDm).toEqual({ kind: "no_room" });
+
+    const lookAroundArchivedNoDm = resolveWhipTargetRoom(
+      makeAgent({
+        actor_id: "actor-archived",
+        display_name: "ArchivedAgent",
+        room_id: "room-archived",
+        state: "look_around",
+      }),
+      rooms,
+    );
+    expect(lookAroundArchivedNoDm).toEqual({ kind: "no_room" });
+
+    const errorArchivedNoDm = resolveWhipTargetRoom(
+      makeAgent({
+        actor_id: "actor-archived",
+        display_name: "ArchivedAgent",
+        room_id: "room-archived",
+        state: "error",
+      }),
+      rooms,
+    );
+    expect(errorArchivedNoDm).toEqual({ kind: "no_room" });
   });
 
   it("wakes idle and done agents only via their non-archived Direct Room", () => {
@@ -547,5 +589,143 @@ describe("Live Studio Supervisor Whip UI & real nudge integration", () => {
     expect(window.localStorage.getItem("linger.live-studio.whip-sound")).toBe(
       "on",
     );
+  });
+
+  it("keeps Whip Mode active when Escape closes the open approval drawer and exits on the next Escape (#721)", async () => {
+    const { runtime } = setupRuntimeWithRooms();
+    renderStudio(runtime);
+
+    const floor = await screen.findByTestId("live-studio-floor");
+    const toggleBtn = screen.getByTestId("studio-whip-mode-toggle");
+
+    fireEvent.click(toggleBtn);
+    expect(floor).toHaveAttribute("data-whip-mode", "true");
+
+    // Clicking a needs_you desk in Whip Mode opens the approval drawer
+    fireEvent.click(screen.getByTestId("studio-desk-actor-needs-you"));
+    expect(
+      await screen.findByTestId("live-studio-approval-drawer"),
+    ).toBeVisible();
+
+    // First Escape closes only the drawer, keeping Whip Mode active
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("live-studio-approval-drawer")).toBeNull();
+    });
+    expect(floor).toHaveAttribute("data-whip-mode", "true");
+
+    // Second Escape exits Whip Mode cleanly
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(floor).toHaveAttribute("data-whip-mode", "false");
+  });
+
+  it("clears late error bubbles after slow failures even when combo clicks occurred in flight (#721)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let rejectPost!: (err: Error) => void;
+    const postPromise = new Promise<never>((_resolve, reject) => {
+      rejectPost = reject;
+    });
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () =>
+        makeWhipSnapshot(),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", () =>
+        makeEmptyTimelapse(),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+        items: [
+          makeRoom({
+            id: "room-group-1",
+            kind: "room",
+            name: "Launch War Room",
+            tenant_id: runtime.seed.tenant.id,
+          }),
+        ],
+        page: { has_more: false },
+      }))
+      .on("POST", "/v0/rooms/{roomId}/messages", () => postPromise);
+
+    renderStudio(runtime);
+    const quickWhipBtn = await screen.findByTestId(
+      "studio-desk-whip-actor-working",
+    );
+
+    vi.useFakeTimers();
+    try {
+      // Initial click fires slow POST
+      fireEvent.click(quickWhipBtn);
+      expect(
+        screen.getByTestId("studio-whip-bubble-actor-working"),
+      ).toBeVisible();
+
+      // Combo click while POST is still in flight increments crackSeq
+      await act(async () => {
+        vi.advanceTimersByTime(1_000);
+      });
+      fireEvent.click(quickWhipBtn);
+      expect(
+        screen.getByTestId("studio-whip-bubble-actor-working"),
+      ).toHaveTextContent(/fast as I can/i);
+
+      // Advance past initial bubble duration so the combo bubble disappears
+      await act(async () => {
+        vi.advanceTimersByTime(WHIP_BUBBLE_DURATION_MS + 100);
+      });
+      expect(
+        screen.queryByTestId("studio-whip-bubble-actor-working"),
+      ).toBeNull();
+
+      // Now the slow POST rejects -> late failure bubble appears
+      await act(async () => {
+        rejectPost(new Error("timeout"));
+        await Promise.resolve();
+      });
+      expect(
+        screen.getByTestId("studio-whip-bubble-actor-working"),
+      ).toHaveTextContent(/Could not send nudge/i);
+
+      // Bubble must clear automatically after WHIP_BUBBLE_DURATION_MS
+      await act(async () => {
+        vi.advanceTimersByTime(WHIP_BUBBLE_DURATION_MS + 100);
+      });
+      expect(
+        screen.queryByTestId("studio-whip-bubble-actor-working"),
+      ).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reserves bottom clearance on desk cards and top clearance under the studio bar, and translates zh-CN whipBadgeSteered cleanly (#721)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () => ({
+        ...makeWhipSnapshot(),
+        agents: [
+          makeAgent({
+            activity_label: "Repeated tool timeout",
+            actor_id: "actor-smoke",
+            display_name: "SmokeRunner",
+            error_streak: 4,
+            room_id: "room-ci",
+            state: "error",
+          }),
+        ],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", () =>
+        makeEmptyTimelapse(),
+      );
+
+    renderStudio(runtime);
+
+    const desk = await screen.findByTestId("studio-desk-actor-smoke");
+    const topBar = screen.getByTestId("live-studio-top-bar");
+    const quickWhipBtn = screen.getByTestId("studio-desk-whip-actor-smoke");
+
+    expect(desk).toHaveClass("pb-12");
+    expect(quickWhipBtn).toHaveClass("bottom-1.5");
+    expect(topBar).toHaveClass("mb-14");
+    expect(zhCN.liveStudio.whipBadgeSteered).not.toContain("Steer");
   });
 });

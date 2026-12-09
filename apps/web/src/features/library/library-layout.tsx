@@ -1,5 +1,6 @@
+import { SidebarLeftIcon } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Outlet, useLocation, useNavigate, useParams } from "react-router";
 
 import {
@@ -8,7 +9,10 @@ import {
 } from "./library-queries";
 import { DesktopBarSlot } from "@/app/desktop-frame";
 import { isDesktopShell } from "@/app/desktop-shell";
+import { Icon } from "@/components/ui/icon";
 import { NavigationDrawer } from "@/components/ui/navigation-drawer";
+import { useSecondarySidebarCollapsed } from "@/components/ui/use-sidebar-width";
+import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { documentQueryOptions } from "@/features/rooms/room-queries";
 import { RouteContentBoundary } from "@/features/rooms/route-content-boundary";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
@@ -20,13 +24,13 @@ import { libraryFolderBackPath } from "./library-folder-back";
 import { MyDocumentsTree } from "./library-documents-page";
 import { sectionHasSidebar, workspaceSection } from "./library-section";
 import { LibrarySidebar } from "./library-sidebar";
+import { libraryMessages as m } from "./library.messages";
 import { librarySubpagesMessages as subpages } from "./library-subpages.messages";
 import { WORKSPACE_TREE_ID, WorkspaceTreeContext } from "./workspace-tree";
 
 /**
- * The Workspace home and the Wiki pages are for finding a page and show no
- * sidebar. Once a Document or Memory page is open, the sidebar is for moving between
- * them and outlives each page, so moving only replaces the content beside it.
+ * Library home, Wiki, Documents, and Meetings share one persistent secondary
+ * sidebar that outlives individual page switches, matching Messages' split shell.
  */
 export function LibraryLayout() {
   const { client } = useTeamHubRuntime();
@@ -72,6 +76,36 @@ export function LibraryLayout() {
       openDocument.data.from.some(
         (source) => source.binding_kind === "wiki_page",
       ));
+  const isWikiSidebar = section === "wiki" || holdsWikiPage;
+  const hasUnifiedToggle = useHasUnifiedSidebarToggle();
+  const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] =
+    useSecondarySidebarCollapsed(tenantId, isWikiSidebar ? "wiki" : "library");
+  const sidebarVisible = hasList && (!desktopSidebarCollapsed || treeOpen);
+
+  useEffect(() => {
+    if (!hasList || hasUnifiedToggle) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (
+        !(event.metaKey || event.ctrlKey) ||
+        event.altKey ||
+        event.shiftKey ||
+        event.isComposing ||
+        event.key !== "\\"
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setDesktopSidebarCollapsed(!desktopSidebarCollapsed);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    desktopSidebarCollapsed,
+    hasList,
+    hasUnifiedToggle,
+    setDesktopSidebarCollapsed,
+  ]);
+
   const sharedTree = useQuery({
     enabled: hasList && !holdsWikiPage && documentId !== undefined,
     queryFn: () =>
@@ -103,7 +137,7 @@ export function LibraryLayout() {
         <div className="library-layout flex min-h-0 flex-1 flex-col overflow-hidden bg-app-surface">
           {isDesktopShell() ? <div className="library-desktop-bar" /> : null}
           <div className="library-layout-body relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
-            {hasList ? (
+            {sidebarVisible ? (
               <NavigationDrawer
                 ariaLabel={t(subpages.libraryPagesTitle)}
                 closeLabel={t(subpages.closeLibraryPages)}
@@ -125,6 +159,7 @@ export function LibraryLayout() {
                   holdsOpenFile={holdsWikiPage ? "wiki" : null}
                   id={WORKSPACE_TREE_ID}
                   mobileOpen={treeOpen}
+                  onCollapse={() => setDesktopSidebarCollapsed(true)}
                   onMobileClose={() => setTreeOpenAt(null)}
                   onNavigate={(to) => void navigate(to)}
                   tenantId={tenantId}
@@ -147,6 +182,22 @@ export function LibraryLayout() {
                   />
                 </LibrarySidebar>
               </NavigationDrawer>
+            ) : hasList && !hasUnifiedToggle ? (
+              <button
+                aria-expanded={false}
+                aria-label={t(
+                  isWikiSidebar ? m.showWikiSidebar : m.showLibrarySidebar,
+                )}
+                className="absolute top-3 left-3 z-20 hidden size-8 items-center justify-center rounded-lg border border-border bg-card text-app-muted shadow-xs transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus sm:inline-flex"
+                data-testid="expand-library-sidebar"
+                onClick={() => setDesktopSidebarCollapsed(false)}
+                title={t(
+                  isWikiSidebar ? m.showWikiSidebar : m.showLibrarySidebar,
+                )}
+                type="button"
+              >
+                <Icon icon={SidebarLeftIcon} size={16} />
+              </button>
             ) : null}
             {content}
           </div>

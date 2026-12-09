@@ -552,6 +552,170 @@ func (q *Queries) ListSideChatsForDirectRoom(ctx context.Context, arg ListSideCh
 	return items, nil
 }
 
+const listSideChatsForTenantAccount = `-- name: ListSideChatsForTenantAccount :many
+SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_id,
+       sc.name AS title,
+       coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
+       sc.created_at, sc.updated_at, sc.archived_at,
+       (
+         EXISTS (
+           SELECT 1
+           FROM agent_local_runs run
+           JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+           JOIN active_room_members agent_member
+             ON agent_member.room_id = ctx.room_id
+            AND agent_member.actor_id = ctx.agent_actor_id
+            AND agent_member.membership_epoch_id = ctx.membership_epoch_id
+           LEFT JOIN agent_registrations registration
+             ON registration.actor_id = ctx.agent_actor_id
+            AND registration.tenant_id = ctx.tenant_id
+           LEFT JOIN local_computers computer
+             ON computer.computer_id = registration.computer_id
+            AND computer.removed_at IS NULL
+           WHERE ctx.context_kind = 'meta'
+             AND ctx.room_id = sc.id
+             AND ctx.tenant_id = sc.tenant_id
+             AND run.status_room_id IS NOT NULL
+             AND NOT agent_local_run_replied(run.run_id)
+             AND (
+               run.status = 'running'
+               OR (
+                 run.status = 'queued'
+                 AND (
+                   coalesce(registration.computer_id, '') = ''
+                   OR computer.status = 'online'
+                 )
+               )
+             )
+         )
+       )::boolean AS is_running,
+       (
+         SELECT count(*)
+         FROM room_events message_event
+         JOIN messages unread_message
+           ON unread_message.id = message_event.resource_id
+          AND unread_message.room_id = message_event.room_id
+         WHERE message_event.room_id = sc.id
+           AND message_event.event_type = 'message.created'
+           AND unread_message.message_kind = 'conversation'
+           AND message_event.room_seq > coalesce(state.read_through_room_seq, 0)
+           AND message_event.actor_id <> caller.id
+       )::bigint AS unread_message_count,
+       (latest.message_id IS NOT NULL)::boolean AS latest_message_present,
+       coalesce(latest.message_id, '')::text AS latest_message_id,
+       coalesce(latest.message_room_seq, 0)::bigint AS latest_message_room_seq,
+       coalesce(latest.raw_message, '')::text AS latest_message_raw_message,
+       latest.message_created_at AS latest_message_created_at,
+       coalesce(latest.author_id, '')::text AS latest_message_author_id,
+       coalesce(latest.author_kind, '')::text AS latest_message_author_kind,
+       coalesce(latest.author_display_name, '')::text AS latest_message_author_display_name
+FROM rooms sc
+JOIN rooms parent
+  ON parent.id = sc.side_chat_of_room_id
+ AND parent.tenant_id = sc.tenant_id
+ AND parent.deleted_at IS NULL
+ AND parent.deletion_started_at IS NULL
+JOIN actors caller
+  ON caller.id = parent.direct_human_actor_id
+ AND caller.tenant_id = parent.tenant_id
+ AND caller.account_id = $1::text
+ AND caller.kind = 'human'
+JOIN active_room_members membership
+  ON membership.room_id = sc.id
+ AND membership.actor_id = caller.id
+LEFT JOIN room_member_states state
+  ON state.room_id = sc.id
+ AND state.actor_id = caller.id
+LEFT JOIN LATERAL (
+    SELECT message.id AS message_id, event.room_seq AS message_room_seq,
+           message.body AS raw_message, message.created_at AS message_created_at,
+           author.id AS author_id, author.kind AS author_kind, author.display_name AS author_display_name
+    FROM room_events event
+    JOIN messages message ON message.id = event.resource_id AND message.room_id = event.room_id
+    JOIN actors author ON author.id = message.author_actor_id AND author.tenant_id = message.tenant_id
+    WHERE event.room_id = sc.id
+      AND event.event_type = 'message.created'
+      AND message.message_kind = 'conversation'
+      AND message.card_context_message_id IS NULL
+    ORDER BY event.room_seq DESC
+    LIMIT 1
+) latest ON true
+WHERE sc.tenant_id = $2::text
+  AND sc.side_chat_of_room_id IS NOT NULL
+  AND sc.deleted_at IS NULL
+  AND sc.deletion_started_at IS NULL
+  AND ($3::boolean OR (sc.archived_at IS NULL AND parent.archived_at IS NULL))
+ORDER BY (sc.archived_at IS NULL) DESC,
+         COALESCE(latest.message_created_at, sc.updated_at) DESC,
+         sc.id DESC
+`
+
+type ListSideChatsForTenantAccountParams struct {
+	AccountID       string `json:"account_id"`
+	TenantID        string `json:"tenant_id"`
+	IncludeArchived bool   `json:"include_archived"`
+}
+
+type ListSideChatsForTenantAccountRow struct {
+	ID                             string             `json:"id"`
+	TenantID                       string             `json:"tenant_id"`
+	SideChatOfRoomID               string             `json:"side_chat_of_room_id"`
+	Title                          string             `json:"title"`
+	ForkedFromMessageID            string             `json:"forked_from_message_id"`
+	CreatedAt                      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                      pgtype.Timestamptz `json:"updated_at"`
+	ArchivedAt                     pgtype.Timestamptz `json:"archived_at"`
+	IsRunning                      bool               `json:"is_running"`
+	UnreadMessageCount             int64              `json:"unread_message_count"`
+	LatestMessagePresent           bool               `json:"latest_message_present"`
+	LatestMessageID                string             `json:"latest_message_id"`
+	LatestMessageRoomSeq           int64              `json:"latest_message_room_seq"`
+	LatestMessageRawMessage        string             `json:"latest_message_raw_message"`
+	LatestMessageCreatedAt         pgtype.Timestamptz `json:"latest_message_created_at"`
+	LatestMessageAuthorID          string             `json:"latest_message_author_id"`
+	LatestMessageAuthorKind        string             `json:"latest_message_author_kind"`
+	LatestMessageAuthorDisplayName string             `json:"latest_message_author_display_name"`
+}
+
+func (q *Queries) ListSideChatsForTenantAccount(ctx context.Context, arg ListSideChatsForTenantAccountParams) ([]ListSideChatsForTenantAccountRow, error) {
+	rows, err := q.db.Query(ctx, listSideChatsForTenantAccount, arg.AccountID, arg.TenantID, arg.IncludeArchived)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSideChatsForTenantAccountRow{}
+	for rows.Next() {
+		var i ListSideChatsForTenantAccountRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.SideChatOfRoomID,
+			&i.Title,
+			&i.ForkedFromMessageID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.ArchivedAt,
+			&i.IsRunning,
+			&i.UnreadMessageCount,
+			&i.LatestMessagePresent,
+			&i.LatestMessageID,
+			&i.LatestMessageRoomSeq,
+			&i.LatestMessageRawMessage,
+			&i.LatestMessageCreatedAt,
+			&i.LatestMessageAuthorID,
+			&i.LatestMessageAuthorKind,
+			&i.LatestMessageAuthorDisplayName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markSideChatRoom = `-- name: MarkSideChatRoom :one
 UPDATE rooms
 SET side_chat_of_room_id = $1::text,

@@ -9,25 +9,88 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagereaction"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
-const maxTenantRunningTaskSummaryRunes = 160
+const (
+	maxTenantRunningTaskSummaryRunes = 160
+	maxTenantFailedRoomActivityRunes = 300
+	maxTenantFailedRoomNameRunes     = 500
+	maxTenantFailedRoomVisTitleRunes = 500
+)
 
-func normalizeTenantRunningTaskSummary(raw string) string {
+func normalizeBoundedSingleLine(raw string, maxRunes int) string {
 	fields := strings.Fields(raw)
 	if len(fields) == 0 {
 		return ""
 	}
 	collapsed := strings.Join(fields, " ")
 	runes := []rune(collapsed)
-	if len(runes) <= maxTenantRunningTaskSummaryRunes {
+	if len(runes) <= maxRunes {
 		return collapsed
 	}
-	return string(runes[:maxTenantRunningTaskSummaryRunes-1]) + "…"
+	return string(runes[:maxRunes-1]) + "…"
+}
+
+func normalizeTenantRunningTaskSummary(raw string) string {
+	return normalizeBoundedSingleLine(raw, maxTenantRunningTaskSummaryRunes)
+}
+
+func tenantFailedRoomModels(rows []store.ListFailedRoomRunsForTenantAccountRow, exclude []string) ([]string, []httpapi.TenantFailedRoomRun) {
+	skip := make(map[string]struct{}, len(exclude))
+	for _, id := range exclude {
+		skip[id] = struct{}{}
+	}
+	ids := make([]string, 0, len(rows))
+	items := make([]httpapi.TenantFailedRoomRun, 0, len(rows))
+	for _, row := range rows {
+		if _, excluded := skip[row.RoomID]; excluded {
+			continue
+		}
+		ids = append(ids, row.RoomID)
+		attemptCount := row.AttemptCount
+		if attemptCount < 0 {
+			attemptCount = 0
+		}
+		eventOrdinal := row.EventOrdinal
+		if eventOrdinal < 0 {
+			eventOrdinal = 0
+		}
+		item := httpapi.TenantFailedRoomRun{
+			RoomId:           row.RoomID,
+			RunId:            row.RunID,
+			AgentActorId:     row.AgentActorID,
+			AgentDisplayName: row.AgentDisplayName,
+			FailedAt:         row.FailedAt.Time,
+			AttemptCount:     attemptCount,
+			EventOrdinal:     eventOrdinal,
+		}
+		if statusRoomID := strings.TrimSpace(row.StatusRoomID); statusRoomID != "" {
+			item.StatusRoomId = &statusRoomID
+		}
+		if statusRoomName := normalizeBoundedSingleLine(row.StatusRoomName, maxTenantFailedRoomNameRunes); statusRoomName != "" {
+			item.StatusRoomName = &statusRoomName
+		}
+		if kind := strings.TrimSpace(row.VisibilityKind); kind != "" {
+			visKind := httpapi.RoomRunVisibilityKind(kind)
+			item.VisibilityKind = &visKind
+		}
+		if title := normalizeBoundedSingleLine(row.VisibilityTitle, maxTenantFailedRoomVisTitleRunes); title != "" {
+			item.VisibilityTitle = &title
+		}
+		if failure := agentruntimestate.PublicRuntimeFailureModel(agentruntimestate.ExtractPublicRuntimeFailure(row.Terminal)); failure != nil {
+			item.Failure = failure
+		}
+		if activity := normalizeBoundedSingleLine(row.LatestActivity, maxTenantFailedRoomActivityRunes); activity != "" {
+			item.LatestActivity = &activity
+		}
+		items = append(items, item)
+	}
+	return ids, items
 }
 
 func tenantRunningTaskStatus(raw string) httpapi.TenantRunningTaskStatus {
@@ -66,27 +129,6 @@ func tenantRunningTaskModels(rows []store.ListTenantRunningTasksRow) []httpapi.T
 		items = append(items, item)
 	}
 	return items
-}
-
-func subtractRoomIDs(ids, exclude []string) []string {
-	if len(ids) == 0 || len(exclude) == 0 {
-		if ids == nil {
-			return []string{}
-		}
-		return ids
-	}
-	skip := make(map[string]struct{}, len(exclude))
-	for _, id := range exclude {
-		skip[id] = struct{}{}
-	}
-	kept := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if _, found := skip[id]; found {
-			continue
-		}
-		kept = append(kept, id)
-	}
-	return kept
 }
 
 type roomEventEnvelope struct {
@@ -182,7 +224,7 @@ func (s *Service) TenantRoomActivity(ctx context.Context, accountID, tenantID st
 	if err != nil {
 		return httpapi.TenantRoomActivity{}, internal("load Room activity", err)
 	}
-	failedIDs, err := s.queries.ListFailedRoomIDsForTenantAccount(ctx, store.ListFailedRoomIDsForTenantAccountParams{TenantID: tenantID, AccountID: accountID})
+	failedRows, err := s.queries.ListFailedRoomRunsForTenantAccount(ctx, store.ListFailedRoomRunsForTenantAccountParams{TenantID: tenantID, AccountID: accountID})
 	if err != nil {
 		return httpapi.TenantRoomActivity{}, internal("load failed Room activity", err)
 	}
@@ -190,10 +232,12 @@ func (s *Service) TenantRoomActivity(ctx context.Context, accountID, tenantID st
 	if err != nil {
 		return httpapi.TenantRoomActivity{}, internal("load running Tasks activity", err)
 	}
+	failedIDs, failedRooms := tenantFailedRoomModels(failedRows, workingIDs)
 	runningTasks := tenantRunningTaskModels(taskRows)
 	return httpapi.TenantRoomActivity{
 		RunningRoomIds: workingIDs,
-		FailedRoomIds:  subtractRoomIDs(failedIDs, workingIDs),
+		FailedRoomIds:  failedIDs,
+		FailedRooms:    &failedRooms,
 		RunningTasks:   &runningTasks,
 	}, nil
 }

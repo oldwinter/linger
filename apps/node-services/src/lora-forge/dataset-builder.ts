@@ -204,7 +204,13 @@ const SCRUB_RULES: readonly ScrubRule[] = [
   {
     category: "credential",
     pattern:
-      /\b(?:authorization[ \t]*:[ \t]*bearer[ \t]+[A-Za-z0-9._~+/=-]{8,512}|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|password|passwd|secret[_-]?key)[ \t]*[:=][ \t]*["']?[^\s"',;]{6,256}["']?)/giu,
+      /(?:"(?:proxy[_-])?authorization"|'(?:proxy[_-])?authorization'|\b(?:proxy[_-])?authorization\b["']?)[ \t]*[:=][ \t]*(?:"(?:bearer|token|basic|api[_-]?key)[ \t]+(?!\[REDACTED_[A-Z_]+\]")(?:\\[^\r\n]|[^"\\\r\n]){6,512}"|'(?:bearer|token|basic|api[_-]?key)[ \t]+(?!\[REDACTED_[A-Z_]+\]')(?:\\[^\r\n]|[^'\\\r\n]){6,512}'|(?:bearer|token|basic|api[_-]?key)[ \t]+(?!\[REDACTED_[A-Z_]+\](?:$|[\s"',;]))[^\s"',;]{6,512})/giu,
+    replacement: "[REDACTED_CREDENTIAL]",
+  },
+  {
+    category: "credential",
+    pattern:
+      /(?:"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|password|passwd|secret[_-]?key)"|'(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|password|passwd|secret[_-]?key)'|(?<![A-Za-z0-9])(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|password|passwd|secret[_-]?key)(?![A-Za-z0-9])["']?)[ \t]*[:=][ \t]*(?:"(?!\[REDACTED_[A-Z_]+\]")(?:\\[^\r\n]|[^"\\\r\n]){6,256}"|'(?!\[REDACTED_[A-Z_]+\]')(?:\\[^\r\n]|[^'\\\r\n]){6,256}'|(?!\[REDACTED_[A-Z_]+\](?:$|[\s"',;]))[^\s"',;]{6,256})/giu,
     replacement: "[REDACTED_CREDENTIAL]",
   },
   {

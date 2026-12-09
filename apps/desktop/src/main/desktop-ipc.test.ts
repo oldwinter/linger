@@ -1,9 +1,12 @@
+import { tmpdir } from "node:os";
+import path from "node:path";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { IPC, type DesktopChangelogFeed } from "../shared/api.js";
 import type { BundleUpdaterState } from "./bundle-updater.js";
 import type { ChangelogReader } from "./changelog.js";
-import type { DesktopConfig } from "./config.js";
+import { ConfigStore, type DesktopConfig } from "./config.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import type { UpdateState } from "./updater.js";
 
@@ -34,7 +37,7 @@ vi.mock("electron", () => ({
 
 const { DesktopIpcModule } = await import("./desktop-ipc.js");
 const { LanguageModule } = await import("./language.js");
-const { EventBus } = await import("./modules.js");
+const { EventBus, ModuleHost } = await import("./modules.js");
 const { stubModule, testHost } = await import("./test-support.js");
 
 const SERVER = "http://localhost:3000";
@@ -70,6 +73,16 @@ const fixture = async (
     globalShortcut?: {
       state: () => unknown;
       update: (patch: unknown) => unknown;
+    };
+    aboutHost?: {
+      userDataDir: string;
+      logsDir: string;
+      updatesDir: string;
+      localHomeDir?: () => string | undefined;
+      isPackaged?: boolean;
+      revealPath?: (targetPath: string) => Promise<void>;
+      openExternal?: (url: string) => Promise<void>;
+      restartApp?: () => Promise<void>;
     };
   } = {},
 ) => {
@@ -110,6 +123,12 @@ const fixture = async (
     cancelDownload: vi.fn(async () => {}),
     openDownloadPage: vi.fn(async () => {}),
     check: vi.fn(async () => {}),
+    rollbackToPreviousVersion: vi.fn(async () => ({
+      ok: true as const,
+      fromVersion: "0.4.0",
+      toVersion: "0.3.9",
+      scope: "web" as const,
+    })),
     onAutoInstallPreferenceChanged: vi.fn(),
   };
   let bundleState: BundleUpdaterState = { kind: "idle" };
@@ -148,6 +167,13 @@ const fixture = async (
     connection: () => "online",
     state: () => "ready",
     running: () => 0,
+    getLastAttachTelemetry: () => ({
+      attached: true,
+      detachedDaemonsKept: 1,
+      keptActiveOperations: 2,
+      pendingBinaryRotation: false,
+      recordedAt: "2026-12-09T01:00:00Z",
+    }),
   };
   const driverUpdater = {
     capabilities: vi.fn(() => ({
@@ -279,6 +305,7 @@ const fixture = async (
         artifactFolders,
         piPrewarmer,
         ...(options.changelog ? { changelog: options.changelog } : {}),
+        ...(options.aboutHost ? { aboutHost: options.aboutHost } : {}),
       }),
     ],
     { serverUrl: SERVER, ...options.config },
@@ -1263,6 +1290,84 @@ describe("DesktopIpcModule changelog", () => {
     expect(getChangelog).not.toHaveBeenCalled();
     await f.host.stop("quit");
   });
+
+  it("serves redacted update:get-guard-report and enforces Lock 1 & Lock 4 boundaries on update:rollback-to-version", async () => {
+    const f = await fixture(
+      {},
+      {
+        shellVersion: "0.4.0",
+        config: {
+          updateChannel: "stable",
+          lastSeenChangelogVersion: "0.3.9",
+          lastUpdateInstall: {
+            version: "0.4.0",
+            previousVersion: "0.3.9",
+            installedAt: "2026-12-09T00:00:00Z",
+            recoveredAt: "2026-12-09T00:00:10Z",
+            forced: false,
+            interruptedRuns: 1,
+            mode: "backend",
+          },
+        },
+      },
+    );
+
+    const report = (await f.invoke(IPC.updateGetGuardReport)) as {
+      currentVersion: string;
+      upgradedFrom?: string;
+      daemonTelemetry: {
+        attached: boolean;
+        keptActiveOperations: number;
+        autoResumedTasks: number;
+      };
+      rollback: { available: boolean; rollbackSafe: boolean };
+    };
+    expect(report.currentVersion).toBe("0.4.0");
+    expect(report.upgradedFrom).toBe("0.3.9");
+    expect(report.daemonTelemetry).toMatchObject({
+      attached: true,
+      keptActiveOperations: 2,
+      autoResumedTasks: 1,
+    });
+
+    // Lock 1: Rejects any renderer-supplied version or filesystem path argument.
+    await expect(
+      f.invoke(IPC.updateRollbackToVersion, SERVER, "0.3.8"),
+    ).rejects.toThrow("Rollback arguments are not allowed");
+    await expect(
+      f.invoke(IPC.updateRollbackToVersion, SERVER, {
+        version: "0.3.8",
+        path: "/tmp/evil",
+      }),
+    ).rejects.toThrow("Rollback arguments are not allowed");
+    expect(f.updater.rollbackToPreviousVersion).not.toHaveBeenCalled();
+
+    // Lock 4: Rejects cross-origin and subframe callers.
+    expect(() =>
+      f.invoke(IPC.updateGetGuardReport, "https://evil.example.com"),
+    ).toThrow("Not allowed");
+    expect(() =>
+      f.invoke(IPC.updateRollbackToVersion, "https://evil.example.com"),
+    ).toThrow("Not allowed");
+    expect(() => f.invokeSubframe(IPC.updateRollbackToVersion, SERVER)).toThrow(
+      "Not allowed",
+    );
+    expect(f.updater.rollbackToPreviousVersion).not.toHaveBeenCalled();
+
+    // Zero-arg trusted main-frame invocation succeeds.
+    const rollbackRes = await f.invoke(IPC.updateRollbackToVersion);
+    expect(rollbackRes).toEqual({
+      ok: true,
+      fromVersion: "0.4.0",
+      toVersion: "0.3.9",
+      scope: "web",
+    });
+    expect(
+      f.updater.rollbackToPreviousVersion,
+    ).toHaveBeenCalledExactlyOnceWith();
+
+    await f.host.stop("quit");
+  });
 });
 
 describe("DesktopIpcModule voiceWindow", () => {
@@ -1741,5 +1846,210 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
     expect(send).not.toHaveBeenCalled();
 
     await host.stop("quit");
+  });
+
+  it("redacts sensitive tokens in ipc.rollback_failed logs", async () => {
+    const warnLogs: Array<{ event: string; fields?: Record<string, unknown> }> =
+      [];
+    const bus = new EventBus();
+    const webContents = {
+      send: vi.fn(),
+      mainFrame: { origin: SERVER },
+      getURL: () => `${SERVER}/rooms/main`,
+      isDestroyed: () => false,
+    };
+    const host = new ModuleHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        stubModule("Enrollment"),
+        Object.assign(stubModule("PowerGuard"), {
+          alwaysOn: () => false,
+          active: () => false,
+          setAlwaysOn: vi.fn(),
+        }),
+        Object.assign(stubModule("ComputerDaemon"), {
+          connection: () => "online",
+          state: () => "ready",
+          running: () => 0,
+        }),
+        Object.assign(stubModule("Diagnostics"), {
+          save: vi.fn(async () => "/tmp/diag.zip"),
+        }),
+        Object.assign(stubModule("WindowManager"), {
+          webContents: () => webContents,
+          show: vi.fn(),
+        }),
+        stubModule("WorkspaceGrants"),
+        stubModule("Tray"),
+        Object.assign(stubModule("Updater"), {
+          state: () => ({ kind: "idle" }),
+          install: vi.fn(),
+          check: vi.fn(),
+          rollbackToPreviousVersion: vi.fn(async () => {
+            throw new Error(
+              "rollback boom Authorization: Bearer super_secret_rollback_token",
+            );
+          }),
+        }),
+        Object.assign(stubModule("LocalServer"), {
+          ownsWindow: vi.fn(async () => true),
+          servesWindow: vi.fn(async () => true),
+        }),
+        new DesktopIpcModule({ defaultDisplayName: "Desk" }),
+      ],
+      {
+        config: new ConfigStore(
+          path.join(tmpdir(), `linger-ipc-redaction-${Date.now()}.json`),
+          { serverUrl: SERVER },
+        ),
+        log: {
+          info: () => {},
+          warn: (event: string, fields?: Record<string, unknown>) => {
+            warnLogs.push({ event, fields });
+          },
+          error: () => {},
+        },
+        bus,
+      },
+    );
+    await host.start();
+    const invoke = (channel: string, ...args: unknown[]) =>
+      handlers.get(channel)!(
+        { sender: webContents, senderFrame: webContents.mainFrame },
+        ...args,
+      );
+    try {
+      const result = (await invoke(IPC.updateRollbackToVersion)) as {
+        ok: boolean;
+        code?: string;
+        message?: string;
+      };
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe("rollback_failed");
+      expect(result.message).not.toContain("super_secret_rollback_token");
+      const warn = warnLogs.find(
+        (entry) => entry.event === "ipc.rollback_failed",
+      );
+      expect(warn).toBeDefined();
+      expect(String(warn?.fields?.error)).not.toContain(
+        "super_secret_rollback_token",
+      );
+      expect(String(warn?.fields?.error)).toContain("[REDACTED]");
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("exposes About info, persists update preferences, and gates reveal/open/restart IPC", async () => {
+    const revealPath = vi.fn(async () => undefined);
+    const openExternal = vi.fn(async () => undefined);
+    const restartApp = vi.fn(async () => undefined);
+    const f = await fixture(
+      { ownsWindow: async () => true },
+      {
+        shellVersion: "0.3.12",
+        config: {
+          computerId: "comp_123",
+          installId: "inst_456",
+          updateChannel: "stable",
+        },
+        aboutHost: {
+          userDataDir: "/tmp/linger-user-data",
+          logsDir: "/tmp/linger-user-data/logs",
+          updatesDir: "/tmp/linger-user-data/updates",
+          localHomeDir: () => "/tmp/linger-home",
+          isPackaged: true,
+          revealPath,
+          openExternal,
+          restartApp,
+        },
+      },
+    );
+
+    const initial = await f.invoke(IPC.aboutInfo);
+    expect(initial).toMatchObject({
+      shellVersion: "0.3.12",
+      appVersion: "0.3.12",
+      channel: "stable",
+      autoCheckUpdates: true,
+      updateCheckIntervalMinutes: 60,
+      autoDownloadUpdates: true,
+      autoInstallUpdatesWhenIdle: true,
+      serverMode: "local",
+      computerId: "comp_123",
+      installId: "inst_456",
+      canRestartApp: true,
+      paths: {
+        userData: "/tmp/linger-user-data",
+        configFile: "/tmp/linger-user-data/config.json",
+        logsDir: "/tmp/linger-user-data/logs",
+        updatesDir: "/tmp/linger-user-data/updates",
+        localHome: "/tmp/linger-home",
+      },
+    });
+
+    const updated = await f.invoke(IPC.updateSetPreferences, SERVER, {
+      channel: "daily",
+      autoCheckUpdates: false,
+      updateCheckIntervalMinutes: 360,
+      autoDownloadUpdates: false,
+      autoInstallUpdatesWhenIdle: false,
+      updateMirrorUrl: "https://mirror.example.com",
+    });
+    expect(updated).toMatchObject({
+      channel: "daily",
+      autoCheckUpdates: false,
+      updateCheckIntervalMinutes: 360,
+      autoDownloadUpdates: false,
+      autoInstallUpdatesWhenIdle: false,
+      updateMirrorUrl: "https://mirror.example.com",
+    });
+
+    // Rejects non-HTTPS mirrors and loopback mirrors.
+    await expect(
+      f.invoke(IPC.updateSetPreferences, SERVER, {
+        updateMirrorUrl: "http://mirror.example.com",
+      }),
+    ).rejects.toThrow();
+    await expect(
+      f.invoke(IPC.updateSetPreferences, SERVER, {
+        updateMirrorUrl: "https://127.0.0.1",
+      }),
+    ).rejects.toThrow();
+
+    // Clears mirror cleanly with null.
+    const cleared = await f.invoke(IPC.updateSetPreferences, SERVER, {
+      updateMirrorUrl: null,
+    });
+    expect(cleared).not.toHaveProperty("updateMirrorUrl");
+
+    // Path reveal and external link opening only accept fixed allowlisted enums.
+    await f.invoke(IPC.aboutRevealPath, SERVER, "logs");
+    expect(revealPath).toHaveBeenCalledWith("/tmp/linger-user-data/logs");
+    await expect(
+      f.invoke(IPC.aboutRevealPath, SERVER, "/etc/passwd"),
+    ).rejects.toThrow();
+
+    await f.invoke(IPC.aboutOpenExternal, SERVER, "issues");
+    expect(openExternal).toHaveBeenCalledWith(
+      "https://github.com/oldwinter/linger/issues",
+    );
+    await expect(
+      f.invoke(IPC.aboutOpenExternal, SERVER, "https://evil.example.com"),
+    ).rejects.toThrow();
+
+    await f.invoke(IPC.aboutRestartApp, SERVER);
+    expect(restartApp).toHaveBeenCalledOnce();
+
+    // Cross-origin calls are rejected.
+    expect(() => f.invoke(IPC.aboutInfo, "https://evil.example.com")).toThrow(
+      "Not allowed",
+    );
+    expect(() =>
+      f.invoke(IPC.aboutRestartApp, "https://evil.example.com"),
+    ).toThrow("Not allowed");
+
+    await f.host.stop("quit");
   });
 });

@@ -342,4 +342,34 @@ describe("local-gateway-queries helpers", () => {
       ),
     ).toBe(true);
   });
+
+  it("handles null probe safely in deriveMagpieCardState and shouldPromoteMagpieBanner (#720)", () => {
+    const disabledNullProbe = makeView(
+      {},
+      { enabled: false, probe: null as never },
+    );
+    const enabledNullProbe = makeView(
+      {},
+      { enabled: true, probe: null as never },
+    );
+
+    expect(
+      deriveMagpieCardState({
+        computerOffline: false,
+        isSwitching: false,
+        view: disabledNullProbe,
+        waitingHandshake: false,
+      }),
+    ).toBe("stopped");
+    expect(
+      deriveMagpieCardState({
+        computerOffline: false,
+        isSwitching: false,
+        view: enabledNullProbe,
+        waitingHandshake: false,
+      }),
+    ).toBe("offline");
+    expect(shouldPromoteMagpieBanner(disabledNullProbe)).toBe(false);
+    expect(shouldPromoteMagpieBanner(enabledNullProbe)).toBe(true);
+  });
 });

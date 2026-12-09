@@ -262,10 +262,11 @@ func TestAntigravitySelfHealsUnknownOrUnreadableRetainedSession(t *testing.T) {
 					starts = append(starts, ev)
 				}
 			}
-			// Early-started run emits a single turn-started event before self-healing;
-			// outcome.SessionID carries the replacement session ID.
-			if len(starts) != 1 || starts[0].SessionID != "moved-session" {
-				t.Fatalf("starts=%+v, want single early start on moved-session", starts)
+			// Turn-started must be emitted only after session/resume, session/load,
+			// or stale-session fallback session/new settles the authoritative ID, so
+			// scheduler_yield cancellation persists the replacement session ID (#700).
+			if len(starts) != 1 || starts[0].SessionID != "fake-session" {
+				t.Fatalf("starts=%+v, want single turn-started carrying replacement fake-session", starts)
 			}
 			requests := h.requests(t)
 			if len(requests["session/load"]) != 1 || len(requests["session/new"]) != 1 || len(requests["session/prompt"]) != 1 {
@@ -702,7 +703,7 @@ func TestAntigravityRunCommandMapsToSharedCommandShape(t *testing.T) {
 	}
 }
 
-func TestAntigravityStartsAResumedRunBeforeTheSessionLoads(t *testing.T) {
+func TestAntigravityResumedRunDefersTurnStartedUntilSessionResolvesAndCancelsCleanly(t *testing.T) {
 	h := newAgyHarness(t, "load-hang", nil)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -711,15 +712,15 @@ func TestAntigravityStartsAResumedRunBeforeTheSessionLoads(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case started := <-run.Events:
-		if started.Kind != EventStatus || started.TurnID == "" || started.SessionID != "earlier-session" {
-			t.Fatalf("first event=%+v", started)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the Run did not start while its session was loading")
+	case ev := <-run.Events:
+		t.Fatalf("resumed run emitted premature event before session resolved: %+v", ev)
+	case <-time.After(150 * time.Millisecond):
 	}
 	cancel()
-	drainAgy(t, run)
+	events, outcome := drainAgy(t, run)
+	if len(events) != 0 || outcome.Status != statusAborted || !outcome.ExitConfirmed {
+		t.Fatalf("events=%+v outcome=%+v, want clean abort with zero premature turn-started events", events, outcome)
+	}
 }
 
 func TestAntigravitySelfHealsWhenResumedSessionReplaysNoPrompts(t *testing.T) {
@@ -2804,4 +2805,178 @@ func TestAntigravityModelIDValidationAndFriendlyErrors(t *testing.T) {
 			t.Fatalf("unknownModelMsg leaked raw code: %q", unknownModelMsg)
 		}
 	})
+}
+
+const agySelfHealCancelFakeEnv = "LINGER_FAKE_AGY_SELF_HEAL_CANCEL"
+
+func init() {
+	if os.Getenv(agySelfHealCancelFakeEnv) == "1" {
+		os.Exit(agySelfHealCancelFakeMain())
+	}
+}
+
+func agySelfHealCancelFakeMain() int {
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(make([]byte, 0, 64<<10), 4<<20)
+	out := bufio.NewWriter(os.Stdout)
+	writeFrame := func(frame any) {
+		raw, _ := json.Marshal(frame)
+		_, _ = out.Write(raw)
+		_ = out.WriteByte('\n')
+		_ = out.Flush()
+	}
+	for in.Scan() {
+		var msg struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal(in.Bytes(), &msg) != nil {
+			continue
+		}
+		switch msg.Method {
+		case "initialize":
+			writeFrame(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"result": map[string]any{
+					"protocolVersion": 1,
+					"agentCapabilities": map[string]any{
+						"loadSession": true,
+						"sessionCapabilities": map[string]any{
+							"resume": map[string]any{},
+							"list":   map[string]any{},
+						},
+					},
+				},
+			})
+		case "session/resume":
+			writeFrame(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"error": map[string]any{
+					"code":    -32603,
+					"message": "Failed to read session stale-pruned-session-01; retry, or load it with session/load",
+				},
+			})
+		case "session/load":
+			writeFrame(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"error": map[string]any{
+					"code":    -32603,
+					"message": "session could not be loaded",
+				},
+			})
+		case "session/new":
+			writeFrame(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"result":  agyFakeSession("healed-cancel-session-99"),
+			})
+		case "session/prompt":
+			writeFrame(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": "healed-cancel-session-99",
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "working on replacement session"},
+					},
+				},
+			})
+			// Hold the turn open until session/cancel or stdin close (simulating scheduler_yield).
+			for in.Scan() {
+				var cancelMsg struct {
+					Method string `json:"method"`
+				}
+				if json.Unmarshal(in.Bytes(), &cancelMsg) == nil && cancelMsg.Method == "session/cancel" {
+					writeFrame(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      msg.ID,
+						"result":  map[string]any{"stopReason": "cancelled"},
+					})
+					return 0
+				}
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+func TestAntigravityDroppedStaleSessionPersistsNewIDOnSchedulerYieldCancel(t *testing.T) {
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	logger := slog.New(slog.NewTextHandler(&lockedTestWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	rt := newAntigravityRuntime(Profile{
+		Program: program,
+		Env: map[string]string{
+			agySelfHealCancelFakeEnv: "1",
+			"HOME":                   dir,
+		},
+		Logger: logger,
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	run, err := rt.Start(ctx, "continue workitem", RunSpec{
+		Dir:               dir,
+		ResumeID:          "stale-pruned-session-01",
+		ResumeRequired:    true,
+		ExposeTurnStarted: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var starts []Event
+	sawText := false
+	deadline := time.After(10 * time.Second)
+	for !sawText {
+		select {
+		case ev, ok := <-run.Events:
+			if !ok {
+				t.Fatal("events closed before text arrived")
+			}
+			if ev.Kind == EventStatus && ev.TurnID != "" {
+				starts = append(starts, ev)
+			}
+			if ev.Kind == EventText && strings.Contains(ev.Body, "working on replacement session") {
+				sawText = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for replacement session run.started and text")
+		}
+	}
+
+	// Simulate scheduler_yield cancelling the turn after native work started.
+	cancel()
+	for ev := range run.Events {
+		if ev.Kind == EventStatus && ev.TurnID != "" {
+			starts = append(starts, ev)
+		}
+	}
+	outcome := <-run.Outcome
+
+	if len(starts) != 1 || starts[0].SessionID != "healed-cancel-session-99" {
+		t.Fatalf("run.started events = %+v, want single start carrying healed-cancel-session-99", starts)
+	}
+	if outcome.Status != statusAborted || outcome.SessionID != "healed-cancel-session-99" || !outcome.ExitConfirmed {
+		t.Fatalf("outcome = %+v, want aborted with healed-cancel-session-99 and ExitConfirmed=true", outcome)
+	}
+	logMu.Lock()
+	gotLog := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(gotLog, "antigravity.session.dropped_stale_created_new") ||
+		!strings.Contains(gotLog, "stale_session_id=stale-pruned-session-01") ||
+		!strings.Contains(gotLog, "new_session_id=healed-cancel-session-99") {
+		t.Fatalf("expected structured dropped_stale_created_new log, got:\n%s", gotLog)
+	}
 }

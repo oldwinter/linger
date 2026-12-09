@@ -84,6 +84,7 @@ import {
 import { registerVoiceShell } from "./chat/voice-mode/voice-shell-registry";
 import { RoomNavigation } from "./room-navigation";
 import { navigationMessages } from "./room-navigation.messages";
+import { UnifiedSidebarToggleContext } from "./primary-navigation/shell-navigation-bridge";
 import { roomSurfaceMessages } from "./room-surface.messages";
 import {
   AuthenticatedRouteLoading,
@@ -136,6 +137,10 @@ const MeetingCarryBar = lazy(async () => ({
 }));
 const AnotherMeArrivedBanner = lazy(async () => ({
   default: (await import("./another-me-arrived-banner")).AnotherMeArrivedBanner,
+}));
+const AmbientStatusBar = lazy(async () => ({
+  default: (await import("./primary-navigation/ambient-status-bar"))
+    .AmbientStatusBar,
 }));
 
 const EMPTY_ROOMS: TeamHubRoomListItem[] = [];
@@ -354,6 +359,7 @@ function RoomShellReady({
           }
           anotherMeActorId={anotherMe?.agent_actor_id}
           anotherMeRoomId={anotherMe?.room_id}
+          showStatusBar={!gateBlocking && !navigationPending}
           tenantId={tenantId}
         />
         {arrived.arrival && anotherMeRoomId ? (
@@ -438,6 +444,7 @@ function RoomShellContent({
   anotherMeRoomId,
   navigationStatus,
   rooms,
+  showStatusBar,
   tenantId,
 }: {
   actionCenterOpen: boolean;
@@ -452,6 +459,7 @@ function RoomShellContent({
   anotherMeRoomId?: string;
   rooms: TeamHubRoomListItem[];
   navigationStatus?: ReactNode;
+  showStatusBar: boolean;
   tenantId: string;
 }) {
   const { client } = useTeamHubRuntime();
@@ -486,6 +494,7 @@ function RoomShellContent({
   );
   const [chatListToggleHost, setChatListToggleHost] =
     useState<HTMLElement | null>(null);
+  const [webTopBarHost, setWebTopBarHost] = useState<HTMLElement | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [createRoomOpen, setCreateRoomOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -628,6 +637,10 @@ function RoomShellContent({
           void navigate(`/t/${encodeURIComponent(tenantId)}/settings/general`);
           return;
         }
+        if (path === "/settings/about") {
+          void navigate(`/t/${encodeURIComponent(tenantId)}/settings/about`);
+          return;
+        }
         const actionCenterTarget = parseDesktopActionCenterPath(path);
         if (actionCenterTarget.matched) {
           if (inert) return;
@@ -714,195 +727,219 @@ function RoomShellContent({
 
   return (
     <ActorAvatarImageProvider identity={safeIdentity} tenantId={tenantId}>
-      <OpenMobileNavigationContext value={openMobileNavigation}>
-        {/* Inside the avatar provider so the window can show Another Me. */}
-        <RecordingWindowHost tenantId={tenantId} />
-        <Suspense fallback={null}>
-          <PocketNoteHost accountId={safeIdentity.account.id} />
-        </Suspense>
-        <VoiceModeWindowHost
-          anotherMeActorId={anotherMeActorId}
-          currentActorId={currentActorId}
-        />
-        <div
-          className="app-shell relative flex h-dvh min-h-0 overflow-hidden bg-app-canvas text-app-ink"
-          inert={inert}
-        >
-          <RoomNavigation
-            accountId={safeIdentity.account.id}
-            actionCenterOpen={actionCenterOpen}
-            actionCenterTabRequest={actionCenterTabRequest}
-            autoListCollapsed={autoListCollapsed}
-            chatListToggleHost={chatListToggleHost}
-            username={spaceOwnerNameFor(safeIdentity, tenantId)}
-            accountMenu={
-              <>
-                <DesktopUpdateEntry />
-                <AccountMenu
-                  hideUpdateDot={hasDesktopUpdateBridge()}
-                  identity={safeIdentity}
-                  tenantId={tenantId}
-                  isPending={logout.isPending}
-                  onLogout={logout.mutate}
-                  onNavigate={() => setMobileNavigationOpen(false)}
-                  onOpenChange={setAccountMenuOpen}
-                  onOpenSettings={() =>
-                    void navigate(`/t/${tenantId}/settings/general`)
-                  }
-                  open={accountMenuOpen}
-                  settingsOpen={settingsOpen}
-                />
-              </>
-            }
-            mobileOpen={mobileNavigationOpen}
-            onActionCenterOpenChange={onActionCenterOpenChange}
-            onCloseMobile={() => setMobileNavigationOpen(false)}
-            onCreateRoom={() => setCreateRoomOpen(true)}
-            onExpandAutoCollapsedList={() => setAutoListCollapsed(false)}
-            onOpenActionCenter={onOpenActionCenter}
-            onOpenJump={openJumpDialog}
-            onOpenSearch={openGlobalSearch}
-            pendingPathname={navigation.location?.pathname}
-            rooms={rooms}
-            anotherMeRoomId={anotherMeRoomId}
-            navigationStatus={navigationStatus}
-            tenant={tenant}
+      <UnifiedSidebarToggleContext value={true}>
+        <OpenMobileNavigationContext value={openMobileNavigation}>
+          {/* Inside the avatar provider so the window can show Another Me. */}
+          <RecordingWindowHost tenantId={tenantId} />
+          <Suspense fallback={null}>
+            <PocketNoteHost accountId={safeIdentity.account.id} />
+          </Suspense>
+          <VoiceModeWindowHost
+            anotherMeActorId={anotherMeActorId}
+            currentActorId={currentActorId}
           />
-          <div className="app-work-surface flex min-w-0 flex-1 flex-col">
-            {/* A Room puts this menu button in its own header, so narrow
-              screens keep one top bar there. */}
-            {roomOpen ? null : (
-              <div className="flex h-(--app-header-height) shrink-0 items-center gap-3 bg-app-sidebar px-3 md:hidden">
-                <MobileNavigationButton />
-                <span className="truncate text-sm font-medium">
-                  {t(navigationMessages.space, {
-                    name: spaceOwnerNameFor(identity, tenantId),
-                  })}
-                </span>
-              </div>
-            )}
-            {/* Pages without their own header row put their title in this bar
-              on the desktop window frame; Room and Library hide it. Keep it
-              pinned above shell banners so top window dragging never shifts down. */}
-            {desktopShell ? (
-              <div className="desktop-frame-bar">
-                <div className="flex min-w-0 flex-1" ref={setFrameTitleSlot} />
-              </div>
-            ) : null}
-            <div className="app-page-card flex min-h-0 min-w-0 flex-1 flex-col">
-              {onConnectComputer ? (
+          <div
+            className="app-shell relative flex h-dvh min-h-0 flex-col overflow-hidden bg-app-canvas text-app-ink"
+            inert={inert}
+          >
+            <div className="app-shell-body relative flex min-h-0 flex-1 overflow-hidden">
+              <RoomNavigation
+                accountId={safeIdentity.account.id}
+                actionCenterOpen={actionCenterOpen}
+                actionCenterTabRequest={actionCenterTabRequest}
+                autoListCollapsed={autoListCollapsed}
+                chatListToggleHost={chatListToggleHost}
+                username={spaceOwnerNameFor(safeIdentity, tenantId)}
+                accountMenu={
+                  <>
+                    <DesktopUpdateEntry />
+                    <AccountMenu
+                      hideUpdateDot={hasDesktopUpdateBridge()}
+                      identity={safeIdentity}
+                      tenantId={tenantId}
+                      isPending={logout.isPending}
+                      onLogout={logout.mutate}
+                      onNavigate={() => setMobileNavigationOpen(false)}
+                      onOpenChange={setAccountMenuOpen}
+                      onOpenSettings={() =>
+                        void navigate(`/t/${tenantId}/settings/general`)
+                      }
+                      open={accountMenuOpen}
+                      settingsOpen={settingsOpen}
+                    />
+                  </>
+                }
+                mobileOpen={mobileNavigationOpen}
+                onActionCenterOpenChange={onActionCenterOpenChange}
+                onCloseMobile={() => setMobileNavigationOpen(false)}
+                onCreateRoom={() => setCreateRoomOpen(true)}
+                onExpandAutoCollapsedList={() => setAutoListCollapsed(false)}
+                onOpenActionCenter={onOpenActionCenter}
+                onOpenJump={openJumpDialog}
+                onOpenSearch={openGlobalSearch}
+                pendingPathname={navigation.location?.pathname}
+                rooms={rooms}
+                anotherMeRoomId={anotherMeRoomId}
+                navigationStatus={navigationStatus}
+                tenant={tenant}
+                webTopBarHost={desktopShell ? null : webTopBarHost}
+              />
+              {!desktopShell ? (
                 <div
-                  className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"
-                  role="status"
-                >
-                  <span>{t(roomSurfaceMessages.readOnlyModeBanner)}</span>
-                  <Button
-                    onClick={onConnectComputer}
-                    size="compact"
-                    tone="secondary"
-                  >
-                    {t(roomSurfaceMessages.connectComputer)}
-                  </Button>
-                </div>
+                  className="app-web-topbar hidden items-center gap-1.5 border-b border-border/70 bg-app-surface/95 px-2.5 md:flex"
+                  data-testid="shell-topbar"
+                  ref={setWebTopBarHost}
+                />
               ) : null}
-              {logout.error ? (
-                <div
-                  className="flex shrink-0 items-center gap-3 px-4 py-3 text-sm text-app-danger"
-                  role="alert"
-                >
-                  <span>{t(authMessages.logoutUnconfirmed)}</span>
-                  <Button
-                    data-voice-risk="never"
-                    loading={logout.isPending}
-                    onClick={logout.mutate}
-                    tone="ghost"
-                  >
-                    {logout.isPending
-                      ? t(roomSurfaceMessages.loggingOut)
-                      : t(roomSurfaceMessages.retryLogout)}
-                  </Button>
-                </div>
-              ) : null}
-              <DesktopBarSlot value={frameTitleSlot}>
-                {changingPage ? (
-                  <AuthenticatedRouteLoading
-                    pathname={loadingPathname}
-                    rooms={rooms}
-                  />
-                ) : (
-                  <Suspense
-                    fallback={
+              <div className="app-work-surface flex min-w-0 flex-1 flex-col">
+                {/* A Room puts this menu button in its own header, so narrow
+                  screens keep one top bar there. */}
+                {roomOpen ? null : (
+                  <div className="flex h-(--app-header-height) shrink-0 items-center gap-3 bg-app-sidebar px-3 md:hidden">
+                    <MobileNavigationButton />
+                    <span className="truncate text-sm font-medium">
+                      {t(navigationMessages.space, {
+                        name: spaceOwnerNameFor(identity, tenantId),
+                      })}
+                    </span>
+                  </div>
+                )}
+                {/* Pages without their own header row put their title in this bar
+                  on the desktop window frame; Room and Library hide it. Keep it
+                  pinned above shell banners so top window dragging never shifts down. */}
+                {desktopShell ? (
+                  <div className="desktop-frame-bar">
+                    <div
+                      className="flex min-w-0 flex-1"
+                      ref={setFrameTitleSlot}
+                    />
+                  </div>
+                ) : null}
+                <div className="app-page-card flex min-h-0 min-w-0 flex-1 flex-col">
+                  {onConnectComputer ? (
+                    <div
+                      className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"
+                      role="status"
+                    >
+                      <span>{t(roomSurfaceMessages.readOnlyModeBanner)}</span>
+                      <Button
+                        onClick={onConnectComputer}
+                        size="compact"
+                        tone="secondary"
+                      >
+                        {t(roomSurfaceMessages.connectComputer)}
+                      </Button>
+                    </div>
+                  ) : null}
+                  {logout.error ? (
+                    <div
+                      className="flex shrink-0 items-center gap-3 px-4 py-3 text-sm text-app-danger"
+                      role="alert"
+                    >
+                      <span>{t(authMessages.logoutUnconfirmed)}</span>
+                      <Button
+                        data-voice-risk="never"
+                        loading={logout.isPending}
+                        onClick={logout.mutate}
+                        tone="ghost"
+                      >
+                        {logout.isPending
+                          ? t(roomSurfaceMessages.loggingOut)
+                          : t(roomSurfaceMessages.retryLogout)}
+                      </Button>
+                    </div>
+                  ) : null}
+                  <DesktopBarSlot value={frameTitleSlot}>
+                    {changingPage ? (
                       <AuthenticatedRouteLoading
                         pathname={loadingPathname}
                         rooms={rooms}
                       />
-                    }
-                    key={routeLayoutKey(location.pathname)}
-                  >
-                    <Outlet context={shellOutletContext} />
+                    ) : (
+                      <Suspense
+                        fallback={
+                          <AuthenticatedRouteLoading
+                            pathname={loadingPathname}
+                            rooms={rooms}
+                          />
+                        }
+                        key={routeLayoutKey(location.pathname)}
+                      >
+                        <Outlet context={shellOutletContext} />
+                      </Suspense>
+                    )}
+                  </DesktopBarSlot>
+                </div>
+                {carriedMeeting ? (
+                  <Suspense fallback={null}>
+                    <MeetingCarryBar key={carriedMeeting.meetingId} />
                   </Suspense>
-                )}
-              </DesktopBarSlot>
+                ) : null}
+                <BotFmMiniBar
+                  needsYouCount={needsYouCount}
+                  rooms={rooms}
+                  tenantId={tenantId}
+                />
+              </div>
             </div>
-            {carriedMeeting ? (
+            {showStatusBar ? (
               <Suspense fallback={null}>
-                <MeetingCarryBar key={carriedMeeting.meetingId} />
+                <AmbientStatusBar
+                  onOpenActionCenter={onOpenActionCenter}
+                  rooms={rooms}
+                  tenantId={tenantId}
+                />
               </Suspense>
             ) : null}
-            <BotFmMiniBar
-              needsYouCount={needsYouCount}
-              rooms={rooms}
-              tenantId={tenantId}
+            {/* Mount persistent inset top-bar controls after the work surface so
+                Electron/Chromium draggable regions (evaluated strictly in DOM
+                order, ignoring z-index) never cover them with a later drag bar,
+                while staying inside .app-shell to inherit inert and maximized
+                panel visibility rules. */}
+            <div
+              className="app-shell-top-controls pointer-events-none absolute inset-0 z-40"
+              ref={setChatListToggleHost}
             />
+            {newRoomId ? (
+              <Suspense fallback={null}>
+                <RoomAddMembersDialog
+                  key={newRoomId}
+                  tenantId={tenantId}
+                  roomId={newRoomId}
+                  onClose={() => {
+                    const state = { ...location.state };
+                    delete state.newRoomId;
+                    void navigate(location.pathname + location.search, {
+                      replace: true,
+                      state,
+                    });
+                  }}
+                />
+              </Suspense>
+            ) : null}
+            {createRoomOpen ? (
+              <Suspense fallback={null}>
+                <RoomCreator
+                  onClose={() => setCreateRoomOpen(false)}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
+            {searchOpen ? (
+              <Suspense fallback={null}>
+                <GlobalSearchDialog
+                  key={`${searchRoom?.id ?? "global"}:${searchMode}`}
+                  initialMode={searchMode}
+                  initialQuery={searchQuery}
+                  onClose={closeGlobalSearch}
+                  room={searchRoom}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
           </div>
-          {/* Mount persistent inset top-bar controls after the work surface so
-              Electron/Chromium draggable regions (evaluated strictly in DOM
-              order, ignoring z-index) never cover them with a later drag bar,
-              while staying inside .app-shell to inherit inert and maximized
-              panel visibility rules. */}
-          <div
-            className="app-shell-top-controls pointer-events-none absolute inset-0 z-40"
-            ref={setChatListToggleHost}
-          />
-          {newRoomId ? (
-            <Suspense fallback={null}>
-              <RoomAddMembersDialog
-                key={newRoomId}
-                tenantId={tenantId}
-                roomId={newRoomId}
-                onClose={() => {
-                  const state = { ...location.state };
-                  delete state.newRoomId;
-                  void navigate(location.pathname + location.search, {
-                    replace: true,
-                    state,
-                  });
-                }}
-              />
-            </Suspense>
-          ) : null}
-          {createRoomOpen ? (
-            <Suspense fallback={null}>
-              <RoomCreator
-                onClose={() => setCreateRoomOpen(false)}
-                tenantId={tenantId}
-              />
-            </Suspense>
-          ) : null}
-          {searchOpen ? (
-            <Suspense fallback={null}>
-              <GlobalSearchDialog
-                key={`${searchRoom?.id ?? "global"}:${searchMode}`}
-                initialMode={searchMode}
-                initialQuery={searchQuery}
-                onClose={closeGlobalSearch}
-                room={searchRoom}
-                tenantId={tenantId}
-              />
-            </Suspense>
-          ) : null}
-        </div>
-      </OpenMobileNavigationContext>
+        </OpenMobileNavigationContext>
+      </UnifiedSidebarToggleContext>
     </ActorAvatarImageProvider>
   );
 }

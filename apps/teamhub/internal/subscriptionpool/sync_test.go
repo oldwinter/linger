@@ -156,3 +156,172 @@ func TestReconcileProfileTelemetryStateConflictResolution(t *testing.T) {
 		t.Fatalf("expected expired cooldown to recover to ready, got %+v", mergedRecovered)
 	}
 }
+
+func TestReconcileProfileTelemetryStateBucketRecoveryAndClockSkewConsistency(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	// 1. Single-bucket early clear (existing ready + active gemini bucket -> ready + empty buckets)
+	// must signal recoveredToReady so waiting tasks wake immediately.
+	futureGemini := now.Add(5 * time.Minute)
+	existingSingleBucket := store.LocalComputerSubscriptionAccount{
+		ID:              "sub_agy_1",
+		Runtime:         "antigravity",
+		Enabled:         true,
+		Status:          StatusReady,
+		BucketCooldowns: encodeBucketCooldownsJSON(map[string]time.Time{"gemini": futureGemini}),
+		LastError:       "gemini quota reached",
+		UpdatedAt:       pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+	}
+	clearedSingle := reconcileProfileTelemetryState(existingSingleBucket, ProfileRuntimeTelemetry{
+		ID:         "sub_agy_1",
+		Runtime:    "antigravity",
+		Status:     StatusReady,
+		ObservedAt: &now,
+	}, &now, now)
+	if !clearedSingle.changed || clearedSingle.status != StatusReady || !clearedSingle.recoveredToReady || string(clearedSingle.bucketCooldownsJSON) != "{}" {
+		t.Fatalf("single-bucket early clear should wake tasks: %+v (buckets=%s)", clearedSingle, string(clearedSingle.bucketCooldownsJSON))
+	}
+
+	// 2. Single-bucket natural expiry (stored gemini timestamp <= now, cleared in telemetry)
+	// must also mark changed=true, clear stored JSON, and signal recoveredToReady=true.
+	expiredSingleExisting := existingSingleBucket
+	expiredSingleExisting.BucketCooldowns = encodeBucketCooldownsJSON(map[string]time.Time{"gemini": now.Add(-2 * time.Second)})
+	expiredSingle := reconcileProfileTelemetryState(expiredSingleExisting, ProfileRuntimeTelemetry{
+		ID:         "sub_agy_1",
+		Runtime:    "antigravity",
+		Status:     StatusReady,
+		ObservedAt: &now,
+	}, &now, now)
+	if !expiredSingle.changed || expiredSingle.status != StatusReady || !expiredSingle.recoveredToReady || string(expiredSingle.bucketCooldownsJSON) != "{}" {
+		t.Fatalf("single-bucket natural expiry should persist clear and wake tasks: %+v (buckets=%s)", expiredSingle, string(expiredSingle.bucketCooldownsJSON))
+	}
+
+	// 3. Extending the same cooling bucket must NOT emit a spurious recovery wake.
+	extendedSingle := reconcileProfileTelemetryState(existingSingleBucket, ProfileRuntimeTelemetry{
+		ID:              "sub_agy_1",
+		Runtime:         "antigravity",
+		Status:          StatusReady,
+		BucketCooldowns: map[string]time.Time{"gemini": now.Add(15 * time.Minute)},
+		LastError:       "gemini still limited",
+		ObservedAt:      &now,
+	}, &now, now)
+	if extendedSingle.recoveredToReady {
+		t.Fatalf("extending cooling bucket unexpectedly set recoveredToReady=true: %+v", extendedSingle)
+	}
+
+	// 4. Escalating from single-bucket gemini cooldown to whole-account "all" cooldown
+	// must NOT emit a recovery wake.
+	escalatedAll := reconcileProfileTelemetryState(existingSingleBucket, ProfileRuntimeTelemetry{
+		ID:              "sub_agy_1",
+		Runtime:         "antigravity",
+		Status:          StatusRateLimited,
+		BucketCooldowns: map[string]time.Time{"all": now.Add(time.Hour)},
+		LastError:       "all buckets limited",
+		ObservedAt:      &now,
+	}, &now, now)
+	if escalatedAll.status != StatusRateLimited || !escalatedAll.cooldownUntil.Valid || escalatedAll.recoveredToReady {
+		t.Fatalf("escalating to all bucket produced unexpected state: %+v", escalatedAll)
+	}
+
+	// 5. Clock skew: reported status=rate_limited with cooldown_until <= now, but
+	// bucket_cooldowns still holds an active future "all" bucket -> must remain
+	// rate_limited and align cooldown_until to the active "all" bucket deadline.
+	pastCooldown := now.Add(-15 * time.Second)
+	futureAll := now.Add(10 * time.Minute)
+	skewAll := reconcileProfileTelemetryState(store.LocalComputerSubscriptionAccount{
+		ID:        "sub_agy_skew",
+		Runtime:   "antigravity",
+		Enabled:   true,
+		Status:    StatusReady,
+		UpdatedAt: pgtype.Timestamptz{Time: now.Add(-time.Hour), Valid: true},
+	}, ProfileRuntimeTelemetry{
+		ID:              "sub_agy_skew",
+		Runtime:         "antigravity",
+		Status:          StatusRateLimited,
+		CooldownUntil:   &pastCooldown,
+		BucketCooldowns: map[string]time.Time{"all": futureAll},
+		LastError:       "clock skewed all-bucket limit",
+		ObservedAt:      &now,
+	}, &now, now)
+	if skewAll.status != StatusRateLimited || !skewAll.cooldownUntil.Valid || !skewAll.cooldownUntil.Time.UTC().Equal(futureAll) || skewAll.recoveredToReady {
+		t.Fatalf("clock-skewed active all bucket downgraded to inconsistent state: %+v (buckets=%s)", skewAll, string(skewAll.bucketCooldownsJSON))
+	}
+
+	// 6. Clock skew with both gemini and 3p active in future -> remains rate_limited
+	// with cooldown_until set to the earliest of the two active buckets.
+	future3P := now.Add(20 * time.Minute)
+	skewBoth := reconcileProfileTelemetryState(store.LocalComputerSubscriptionAccount{
+		ID:        "sub_agy_skew_both",
+		Runtime:   "antigravity",
+		Enabled:   true,
+		Status:    StatusReady,
+		UpdatedAt: pgtype.Timestamptz{Time: now.Add(-time.Hour), Valid: true},
+	}, ProfileRuntimeTelemetry{
+		ID:            "sub_agy_skew_both",
+		Runtime:       "antigravity",
+		Status:        StatusRateLimited,
+		CooldownUntil: &pastCooldown,
+		BucketCooldowns: map[string]time.Time{
+			"gemini": futureGemini,
+			"3p":     future3P,
+		},
+		LastError:  "both buckets limited",
+		ObservedAt: &now,
+	}, &now, now)
+	if skewBoth.status != StatusRateLimited || !skewBoth.cooldownUntil.Valid || !skewBoth.cooldownUntil.Time.UTC().Equal(futureGemini) || skewBoth.recoveredToReady {
+		t.Fatalf("clock-skewed dual-bucket limit produced inconsistent state: %+v", skewBoth)
+	}
+
+	// 7. Contradictory ready + active future "all" bucket normalizes to rate_limited.
+	readyWithAll := reconcileProfileTelemetryState(store.LocalComputerSubscriptionAccount{
+		ID:        "sub_agy_ready_all",
+		Runtime:   "antigravity",
+		Enabled:   true,
+		Status:    StatusReady,
+		UpdatedAt: pgtype.Timestamptz{Time: now.Add(-time.Hour), Valid: true},
+	}, ProfileRuntimeTelemetry{
+		ID:              "sub_agy_ready_all",
+		Runtime:         "antigravity",
+		Status:          StatusReady,
+		BucketCooldowns: map[string]time.Time{"all": futureAll},
+		LastError:       "all bucket active",
+		ObservedAt:      &now,
+	}, &now, now)
+	if readyWithAll.status != StatusRateLimited || !readyWithAll.cooldownUntil.Valid || !readyWithAll.cooldownUntil.Time.UTC().Equal(futureAll) {
+		t.Fatalf("ready status with active all bucket was not normalized: %+v", readyWithAll)
+	}
+
+	// 8. When one of two buckets expires during clock skew (3p expired, gemini still active),
+	// profile transitions to ready with nil cooldown_until, retains gemini bucket, and wakes tasks.
+	partialRecovery := reconcileProfileTelemetryState(store.LocalComputerSubscriptionAccount{
+		ID:            "sub_agy_partial",
+		Runtime:       "antigravity",
+		Enabled:       true,
+		Status:        StatusRateLimited,
+		CooldownUntil: pgtype.Timestamptz{Time: pastCooldown, Valid: true},
+		BucketCooldowns: encodeBucketCooldownsJSON(map[string]time.Time{
+			"gemini": futureGemini,
+			"3p":     pastCooldown,
+		}),
+		UpdatedAt: pgtype.Timestamptz{Time: now.Add(-time.Hour), Valid: true},
+	}, ProfileRuntimeTelemetry{
+		ID:            "sub_agy_partial",
+		Runtime:       "antigravity",
+		Status:        StatusRateLimited,
+		CooldownUntil: &pastCooldown,
+		BucketCooldowns: map[string]time.Time{
+			"gemini": futureGemini,
+			"3p":     pastCooldown,
+		},
+		LastError:  "gemini still cooling",
+		ObservedAt: &now,
+	}, &now, now)
+	if partialRecovery.status != StatusReady || partialRecovery.cooldownUntil.Valid || !partialRecovery.recoveredToReady {
+		t.Fatalf("expected partial bucket recovery to transition to ready and wake tasks: %+v", partialRecovery)
+	}
+	parsedRemaining := parseActiveBucketCooldownsJSON(partialRecovery.bucketCooldownsJSON, now)
+	if len(parsedRemaining) != 1 || !parsedRemaining["gemini"].Equal(futureGemini) {
+		t.Fatalf("expected only gemini bucket remaining, got %+v", parsedRemaining)
+	}
+}

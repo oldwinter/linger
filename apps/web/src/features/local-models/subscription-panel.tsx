@@ -360,11 +360,15 @@ export function SubscriptionPanel({
     !isSwitching &&
     (agentScope !== "selected" || validSelectedActorIds.length > 0);
 
-  function buildRequestPayload(): ModelSourceSwitchRequest | null {
+  function buildRequestPayload(
+    overrideOnBusy?: ModelSourceOnBusy | null,
+  ): ModelSourceSwitchRequest | null {
     if (!selectedRuntime) return null;
+    const effectiveOnBusy =
+      overrideOnBusy === undefined ? onBusy : overrideOnBusy;
     return {
       mode: "subscription",
-      on_busy: onBusy,
+      ...(effectiveOnBusy ? { on_busy: effectiveOnBusy } : {}),
       runtime: selectedRuntime,
       ...(selectedModelId ? { model: selectedModelId } : {}),
       ...(selectedEffort ? { reasoning_effort: selectedEffort } : {}),
@@ -385,7 +389,13 @@ export function SubscriptionPanel({
       setConfirmTerminateOpen(true);
       return;
     }
-    const payload = buildRequestPayload();
+    // Never fire an unconfirmed terminate when the cached agent list shows 0
+    // busy agents or failed to load: omit on_busy so TeamHub defaults to reject
+    // and any newly busy run triggers the live confirmation modal instead of
+    // being silently killed.
+    const payload = buildRequestPayload(
+      onBusy === "terminate" ? null : undefined,
+    );
     if (payload) switcher.request(payload);
   }
 

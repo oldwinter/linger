@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -153,7 +154,12 @@ func (r *claudeRuntime) Start(ctx context.Context, prompt string, spec RunSpec) 
 	if err := claudeResidents.stopKey(root, logger, spec.Readiness); err != nil {
 		return nil, err
 	}
-	run, err := r.spawn(ctx, runCtx, runCancel, prompt, spec, launch, logger)
+	var run *Run
+	if spec.ResumeID != "" && !spec.PrepareOnly {
+		run, err = r.spawnWithStaleSessionFallback(ctx, runCtx, runCancel, prompt, spec, launch, logger)
+	} else {
+		run, err = r.spawn(ctx, runCtx, runCancel, prompt, spec, launch, logger)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -254,6 +260,142 @@ func (r *claudeRuntime) spawn(callerCtx, runCtx context.Context, runCancel conte
 	go turn.watch()
 	go turn.submitFresh(launch.initialize)
 	return turn.run(), nil
+}
+
+const claudeSessionNotFoundMarker = "no conversation found with session id"
+
+func claudeErrorIndicatesSessionNotFound(errText string) bool {
+	return strings.Contains(strings.ToLower(errText), claudeSessionNotFoundMarker)
+}
+
+func claudeShouldSelfHealStaleSession(spec RunSpec, outcome Outcome, turnConfirmed bool) bool {
+	if spec.ResumeID == "" || spec.PrepareOnly || turnConfirmed {
+		return false
+	}
+	if outcome.Status != statusFailed || !outcome.ExitConfirmed || outcome.SessionID != "" {
+		return false
+	}
+	return claudeErrorIndicatesSessionNotFound(outcome.Error)
+}
+
+// spawnWithStaleSessionFallback launches a resumed Claude session and, if the
+// CLI rejects the resume before any turn starts with "No conversation found
+// with session ID", drops the stale session ID and retries once with a fresh
+// session UUID (matching Antigravity self-healing).
+func (r *claudeRuntime) spawnWithStaleSessionFallback(callerCtx, budgetCtx context.Context, budgetCancel context.CancelFunc, prompt string, spec RunSpec, launch claudeLaunch, logger *slog.Logger) (*Run, error) {
+	attempt1Ctx, attempt1Cancel := context.WithCancel(budgetCtx)
+	firstRun, err := r.spawn(callerCtx, attempt1Ctx, attempt1Cancel, prompt, spec, launch, logger)
+	if err != nil {
+		attempt1Cancel()
+		return nil, err
+	}
+	events := make(chan Event, claudeEventBuffer)
+	outcomes := make(chan Outcome, 1)
+	var activeMu sync.Mutex
+	active := firstRun
+	steer := func(ctx context.Context, request SteerRequest) (SteerAck, error) {
+		activeMu.Lock()
+		current := active
+		activeMu.Unlock()
+		if current == nil || current.Steer == nil {
+			return SteerAck{}, claudeNotApplied(request.ExpectedTurnID, request.ExpectedTurnID)
+		}
+		return current.Steer(ctx, request)
+	}
+	emit := func(ev Event) {
+		select {
+		case events <- ev:
+			return
+		default:
+		}
+		select {
+		case events <- ev:
+		case <-budgetCtx.Done():
+		}
+	}
+	go func() {
+		defer close(outcomes)
+		defer close(events)
+		defer budgetCancel()
+		defer attempt1Cancel()
+
+		turnConfirmed := false
+		for ev := range firstRun.Events {
+			if ev.Kind != EventLog {
+				turnConfirmed = true
+			}
+			emit(ev)
+		}
+		outcome1, ok := <-firstRun.Outcome
+		if !ok {
+			return
+		}
+		if budgetCtx.Err() != nil || !claudeShouldSelfHealStaleSession(spec, outcome1, turnConfirmed) {
+			outcomes <- outcome1
+			return
+		}
+
+		staleSessionID := spec.ResumeID
+		newSessionID := uuid.NewString()
+		logger.Warn("claude.session.dropped_stale_created_new",
+			"provider", "claude",
+			"stale_session_id", staleSessionID,
+			"new_session_id", newSessionID,
+			"reason", "session_not_found",
+			"detail", "dropped stale session -> created new",
+		)
+		if launch.root != "" && claudeCanonicalUUID(staleSessionID) {
+			claudeMarkerWrites.Lock()
+			_ = os.Remove(claudeMarkerPath(launch.root, staleSessionID))
+			claudeMarkerWrites.Unlock()
+		}
+
+		retrySpec := spec
+		retrySpec.ResumeID = ""
+		retrySpec.ResumeRequired = false
+		retrySpec.AssignSessionID = newSessionID
+
+		retryShaped, retryLaunchArgs := claudeBuildArgv(logger, retrySpec)
+		retryLaunch := launch
+		retryLaunch.launchArgs = retryLaunchArgs
+		retryLaunch.identity = claudeIdentity(retrySpec)
+		if retryLaunch.shape != nil {
+			shapeCopy := *retryLaunch.shape
+			shapeCopy.args = retryShaped
+			retryLaunch.shape = &shapeCopy
+		}
+
+		retryRun, spawnErr := r.spawn(callerCtx, budgetCtx, budgetCancel, prompt, retrySpec, retryLaunch, logger)
+		if spawnErr != nil {
+			outcomes <- Outcome{
+				Status:        statusFailed,
+				Error:         fmt.Sprintf("Claude fallback new session after stale session %s failed to start: %v", staleSessionID, spawnErr),
+				PublicDetail:  "Claude could not start a new session after the previous session expired",
+				ExitConfirmed: true,
+				ElapsedMs:     outcome1.ElapsedMs,
+			}
+			return
+		}
+		activeMu.Lock()
+		active = retryRun
+		activeMu.Unlock()
+
+		for ev := range retryRun.Events {
+			if ev.Kind == EventStatus && ev.TurnID != "" && ev.SessionID == "" {
+				ev.SessionID = newSessionID
+			}
+			emit(ev)
+		}
+		outcome2, ok := <-retryRun.Outcome
+		if !ok {
+			return
+		}
+		if outcome2.Status == statusCompleted && outcome2.SessionID == "" {
+			outcome2.SessionID = newSessionID
+		}
+		outcomes <- outcome2
+	}()
+	return &Run{Events: events, Outcome: outcomes, Steer: steer}, nil
 }
 
 // claudeOpenFront starts a resident MCP front bound to the run's targets

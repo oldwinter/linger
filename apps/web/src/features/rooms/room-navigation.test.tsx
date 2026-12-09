@@ -152,11 +152,11 @@ describe("Room navigation", () => {
     ).toEqual([
       "Messages",
       "Library",
+      "Moments",
+      "Ideas",
+      "Goals",
       "Wiki",
       "Dashboard",
-      "Bot FM & Briefing",
-      "Live Studio",
-      "Connectors",
     ]);
     expect(
       within(navigation).getByRole("button", { name: "Pocket Notes" }),
@@ -246,11 +246,11 @@ describe("Room navigation", () => {
       ).toEqual([
         "Messages",
         "Library",
+        "Moments",
+        "Ideas",
+        "Goals",
         "Wiki",
         "Dashboard",
-        "Bot FM & Briefing",
-        "Live Studio",
-        "Connectors",
       ]);
       const toolbar = await screen.findByRole("toolbar", {
         name: "Message actions",
@@ -520,16 +520,20 @@ describe("Room navigation", () => {
     for (const label of [
       "Messages",
       "Library",
+      "Moments",
+      "Ideas",
+      "Goals",
       "Wiki",
       "Dashboard",
-      "Bot FM & Briefing",
-      "Live Studio",
-      "Connectors",
     ]) {
       const link = screen.getByRole("link", { name: label });
       expect(link).toHaveAttribute("title", label);
       expect(link.querySelector("svg.room-rail-glyph")).not.toBeNull();
     }
+    const moreTrigger = within(
+      screen.getByRole("navigation", { name: "Primary navigation" }),
+    ).getByRole("button", { name: "More" });
+    expect(moreTrigger.querySelector("svg.room-rail-glyph")).not.toBeNull();
   });
 
   it("keeps Members inside the shared primary navigation", async () => {
@@ -643,6 +647,9 @@ describe("Room navigation", () => {
   });
 
   it.each([
+    ["/moments", "Moments"],
+    ["/ideas", "Ideas"],
+    ["/goals", "Goals"],
     ["/work-items/wi-1", "Dashboard"],
     ["/studio", "Live Studio"],
     ["/wiki-preview", "Wiki"],
@@ -1168,6 +1175,141 @@ describe("Room navigation", () => {
       ).not.toHaveAttribute("aria-current", "page");
     },
   );
+
+  it("tucks non-core destinations into More, anchors hidden routes temporarily, and lets users customize order and placement", async () => {
+    window.localStorage.clear();
+    const fixture = await navigationFixture();
+    renderNavigation(fixture, new QueryClient());
+
+    const primary = screen.getByRole("navigation", {
+      name: "Primary navigation",
+    });
+
+    // Default main rail shows core destinations while secondary apps sit in More.
+    expect(
+      within(primary)
+        .getAllByRole("link")
+        .map((link) => link.getAttribute("aria-label")),
+    ).toEqual([
+      "Messages",
+      "Library",
+      "Moments",
+      "Ideas",
+      "Goals",
+      "Wiki",
+      "Dashboard",
+    ]);
+
+    fireEvent.click(within(primary).getByRole("button", { name: "More" }));
+    const moreMenu = screen.getByRole("menu", { name: "More" });
+    expect(
+      within(moreMenu).getByRole("menuitem", { name: "Bot FM & Briefing" }),
+    ).toBeVisible();
+    expect(
+      within(moreMenu).getByRole("menuitem", { name: "Live Studio" }),
+    ).toBeVisible();
+    expect(
+      within(moreMenu).getByRole("menuitem", { name: "Connectors" }),
+    ).toBeVisible();
+
+    // Navigating to a hidden route temporarily pins an active pill in the rail.
+    fireEvent.click(
+      within(moreMenu).getByRole("menuitem", { name: "Live Studio" }),
+    );
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      `/t/${fixture.tenant.id}/studio`,
+    );
+    const temporaryStudioLink = within(primary).getByRole("link", {
+      name: "Live Studio",
+    });
+    expect(temporaryStudioLink).toHaveAttribute("aria-current", "page");
+    expect(temporaryStudioLink).toHaveAttribute(
+      "data-temporary-active",
+      "true",
+    );
+
+    // Context menu hides a non-core destination from Main into More.
+    fireEvent.contextMenu(within(primary).getByRole("link", { name: "Wiki" }));
+    const contextMenu = screen.getByRole("menu", {
+      name: "Wiki navigation actions",
+    });
+    fireEvent.click(
+      within(contextMenu).getByRole("menuitem", { name: "Hide in More" }),
+    );
+    expect(within(primary).queryByRole("link", { name: "Wiki" })).toBeNull();
+
+    // Customizer dialog pins Live Studio to Main, moves Action center into More,
+    // keeps Messages locked visible, and resets back to default.
+    fireEvent.click(within(primary).getByRole("button", { name: "More" }));
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "More" })).getByRole("menuitem", {
+        name: "Customize navigation…",
+      }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Customize left navigation",
+    });
+
+    const messagesGroup = within(dialog).getByRole("group", {
+      name: "Position for Messages",
+    });
+    expect(
+      within(messagesGroup).getByRole("button", { name: "More" }),
+    ).toBeDisabled();
+
+    const studioGroup = within(dialog).getByRole("group", {
+      name: "Position for Live Studio",
+    });
+    fireEvent.click(within(studioGroup).getByRole("button", { name: "Main" }));
+
+    const actionCenterGroup = within(dialog).getByRole("group", {
+      name: "Position for Action center",
+    });
+    fireEvent.click(
+      within(actionCenterGroup).getByRole("button", { name: "More" }),
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+
+    expect(
+      within(primary).getByRole("link", { name: "Live Studio" }),
+    ).not.toHaveAttribute("data-temporary-active");
+    // Urgent unread mention badge bubbles up onto More while Action center is hidden.
+    expect(within(primary).getByTestId("more-urgent-badge")).toHaveTextContent(
+      "1",
+    );
+
+    // Reopen customizer and reset to defaults.
+    fireEvent.click(within(primary).getByRole("button", { name: /^More/ }));
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: /^More/ })).getByRole(
+        "menuitem",
+        { name: "Customize navigation…" },
+      ),
+    );
+    const resetDialog = await screen.findByRole("dialog", {
+      name: "Customize left navigation",
+    });
+    fireEvent.click(
+      within(resetDialog).getByRole("button", { name: "Reset to default" }),
+    );
+    fireEvent.click(within(resetDialog).getByRole("button", { name: "Done" }));
+
+    expect(
+      within(primary)
+        .getAllByRole("link")
+        .map((link) => link.getAttribute("aria-label")),
+    ).toEqual([
+      "Messages",
+      "Library",
+      "Moments",
+      "Ideas",
+      "Goals",
+      "Wiki",
+      "Dashboard",
+      "Live Studio",
+    ]);
+    window.localStorage.clear();
+  });
 });
 
 async function navigationFixture() {
@@ -1235,7 +1377,11 @@ function renderNavigation(
             <Route element={navigation} path="/t/:tenantId/wiki-preview" />
             <Route element={navigation} path="/t/:tenantId/dashboard/*" />
             <Route element={navigation} path="/t/:tenantId/work-items/*" />
+            <Route element={navigation} path="/t/:tenantId/briefing" />
             <Route element={navigation} path="/t/:tenantId/studio" />
+            <Route element={navigation} path="/t/:tenantId/moments" />
+            <Route element={navigation} path="/t/:tenantId/ideas" />
+            <Route element={navigation} path="/t/:tenantId/goals" />
             <Route element={navigation} path="/t/:tenantId/apps" />
             <Route element={navigation} path="/t/:tenantId/computers" />
             <Route element={navigation} path="/t/:tenantId/settings/*" />

@@ -516,18 +516,32 @@ function summarizeUsage(usageObj) {
   return totals;
 }
 
-function extractActivityContent(payload) {
+export function extractActivityContent(payload) {
   if (!payload || typeof payload !== "object") {
     return "";
   }
-  const blocks = Array.isArray(payload.content) ? payload.content : [];
   const texts = [];
-  for (const block of blocks) {
-    if (!block || typeof block !== "object") {
-      continue;
+  if (typeof payload.content === "string" && payload.content.trim()) {
+    texts.push(payload.content.trim());
+  } else {
+    const blocks = Array.isArray(payload.content) ? payload.content : [];
+    for (const block of blocks) {
+      if (!block || typeof block !== "object") {
+        continue;
+      }
+      if (typeof block.content === "string" && block.content.trim()) {
+        texts.push(block.content.trim());
+      } else if (typeof block.text === "string" && block.text.trim()) {
+        texts.push(block.text.trim());
+      }
     }
-    if (typeof block.content === "string" && block.content.trim()) {
-      texts.push(block.content.trim());
+  }
+  if (texts.length === 0) {
+    for (const key of ["detail", "error", "message", "stderr", "output"]) {
+      if (typeof payload[key] === "string" && payload[key].trim()) {
+        texts.push(payload[key].trim());
+        break;
+      }
     }
   }
   return texts.join("\n");
@@ -535,6 +549,9 @@ function extractActivityContent(payload) {
 
 export function classifyToolFailureSignature(toolTitle, toolKind, errorText) {
   const text = String(errorText ?? "");
+  if (!text.trim()) {
+    return `${toolTitle}:${toolKind || "tool"}:empty_failure`;
+  }
   if (/must be an absolute path|path is not absolute/i.test(text)) {
     return `${toolTitle}:relative_path_rejected`;
   }
@@ -543,6 +560,13 @@ export function classifyToolFailureSignature(toolTitle, toolKind, errorText) {
   }
   if (/Unknown JSON field:/i.test(text)) {
     return "gh_cli:unknown_json_field";
+  }
+  if (
+    /accepts at most \d+ arg|requires at least \d+ arg|accepts \d+ arg\(s\), received|unknown flag:|unknown shorthand flag/i.test(
+      text,
+    )
+  ) {
+    return "cli:arg_count_or_flag_error";
   }
   if (/syntax error near unexpected token/i.test(text)) {
     return "shell:unquoted_path_or_syntax_error";
@@ -568,6 +592,23 @@ export function classifyToolFailureSignature(toolTitle, toolKind, errorText) {
   }
   if (/unknown tool:/i.test(text)) {
     return "tool_call:unknown_tool_name";
+  }
+  if (
+    /target not found|does not appear in|multiple occurrences|did not match any/i.test(
+      text,
+    )
+  ) {
+    return "edit_file:target_mismatch";
+  }
+  if (/is a directory|EISDIR|binary file/i.test(text)) {
+    return `${toolTitle}:directory_or_binary_rejected`;
+  }
+  if (
+    /fatal:\s+(?:not a git repository|ambiguous argument|bad revision|pathspec)/i.test(
+      text,
+    )
+  ) {
+    return "git:command_failed";
   }
   if (/not found|No such file or directory|ENOENT/i.test(text)) {
     return `${toolTitle}:path_or_binary_not_found`;
@@ -626,7 +667,7 @@ export function renderTeamHubRunToHarness2(
       const kind = payload.kind || "";
       const inputStr = extractActivityContent(payload);
       if (ev.activity_id) {
-        startedMap.set(ev.activity_id, { title, kind });
+        startedMap.set(ev.activity_id, { title, kind, lastDetail: "" });
       }
       const label = kind && kind !== title ? `${title}(${kind})` : title;
       lines.push(
@@ -635,10 +676,30 @@ export function renderTeamHubRunToHarness2(
       continue;
     }
 
+    if (type === "activity.updated") {
+      const detail = extractActivityContent(payload);
+      if (detail && ev.activity_id) {
+        const prev = startedMap.get(ev.activity_id);
+        if (prev) {
+          prev.lastDetail = detail;
+        } else {
+          startedMap.set(ev.activity_id, {
+            title: "tool",
+            kind: "",
+            lastDetail: detail,
+          });
+        }
+      }
+      continue;
+    }
+
     if (type === "activity.finished") {
       const failed = ev.outcome === "failed";
+      const prev = ev.activity_id ? startedMap.get(ev.activity_id) : null;
       const outputStr =
-        extractActivityContent(payload) || (failed ? "(failed)" : "(ok)");
+        extractActivityContent(payload) ||
+        (failed && prev?.lastDetail ? prev.lastDetail : "") ||
+        (failed ? "(failed)" : "(ok)");
       lines.push(
         `[OBSERVATION${failed ? " ERROR" : ""}] ${clipText(outputStr, obsTrunc)}`,
       );
@@ -1828,7 +1889,22 @@ export async function extractTrajectories(options = {}) {
           activityMeta.set(ev.activity_id, {
             title: payloadClean?.title || "tool",
             kind: payloadClean?.kind || "",
+            lastDetail: "",
           });
+        }
+      } else if (ev.event_type === "activity.updated") {
+        const detail = extractActivityContent(payloadClean);
+        if (detail && ev.activity_id) {
+          const existing = activityMeta.get(ev.activity_id);
+          if (existing) {
+            existing.lastDetail = detail;
+          } else {
+            activityMeta.set(ev.activity_id, {
+              title: "tool",
+              kind: "",
+              lastDetail: detail,
+            });
+          }
         }
       } else if (
         ev.event_type === "activity.finished" &&
@@ -1838,8 +1914,10 @@ export async function extractTrajectories(options = {}) {
         const meta = activityMeta.get(ev.activity_id) ?? {
           title: "tool",
           kind: "",
+          lastDetail: "",
         };
-        const errText = extractActivityContent(payloadClean);
+        const errText =
+          extractActivityContent(payloadClean) || meta.lastDetail || "";
         failureSignatures.push({
           signature: classifyToolFailureSignature(
             meta.title,

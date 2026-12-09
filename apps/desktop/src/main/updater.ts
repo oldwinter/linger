@@ -34,13 +34,30 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 
+import type {
+  BundleModuleId,
+  LocalReleaseDescriptor,
+} from "@linger/local-installation/release-descriptor";
+
+import type {
+  DesktopRollbackResult,
+  DesktopRollbackUnavailableReason,
+  UpdateScope,
+} from "../shared/api.js";
+import type { BundleStoreModule } from "./bundle-store.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
 import {
   allowLoopbackUpdateFeed,
+  configuredUpdateChannel,
+  configuredUpdateCheckIntervalMs,
   configuredUpdateFeedUrl,
+  configuredUpdateMirrorUrl,
+  isAutoCheckUpdatesEnabled,
+  isAutoDownloadUpdatesEnabled,
   isAutoInstallUpdatesWhenIdle,
 } from "./config.js";
 import { redactDiagnostics } from "./diagnostics-redaction.js";
+import type { HealthWatchdogModule } from "./health-watchdog.js";
 import { resolveIsolatedExecutableSpawn } from "./isolated-spawn.js";
 import { unpackArchive } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
@@ -50,21 +67,26 @@ import {
   classifyUpdateCheckError,
   formatEscalatedCheckDiagnostic,
   sanitizeDiagnosticUrl,
+  type UpdateCheckErrorCategory,
 } from "./update-diagnostics.js";
 import { DEFAULT_UPDATE_IDLE_TIMEOUT_MS, updateFetch } from "./update-fetch.js";
+import { evaluateRollbackEligibility } from "./update-guard-report.js";
 import {
   DEFAULT_FEED_URL,
   ManifestError,
   UPDATE_PUBLIC_KEY,
+  applyUpdateMirrorUrl,
   archivePackageFor,
   compareVersions,
-  feedUrls,
+  desktopFeedUrls,
   isAllowedUpdateFeedUrl,
   isValidVersion,
   packageFor,
   packageUrl,
   releasePageUrl,
+  resolveDesktopReleaseChannel,
   verifyManifest,
+  type DesktopReleaseChannel,
   type UpdatePackage,
 } from "./update-manifest.js";
 
@@ -86,14 +108,31 @@ export type UpdateState =
   // Restart was chosen while tasks ran; it happens once they finish.
   | { readonly kind: "waiting"; readonly version: string }
   | { readonly kind: "installing"; readonly version: string }
-  // A newer release this installation cannot apply itself; `url` is its
-  // release page.
+  // A newer release that is either waiting for manual download
+  // (`downloadPending: true`, when auto-download is off) or must be downloaded
+  // by hand on platforms without in-place self-update; `url` is its release page.
   | {
       readonly kind: "available";
       readonly version: string;
       readonly url: string;
+      readonly downloadPending?: boolean;
+      readonly packageSize?: number;
     }
   | { readonly kind: "failed"; readonly error: string };
+
+export interface UpdaterDiagnostics {
+  readonly lastCheckedAt?: string;
+  readonly lastSucceededAt?: string;
+  readonly lastChannel?: DesktopReleaseChannel;
+  readonly lastManifestUrl?: string;
+  readonly consecutiveFailures: number;
+  readonly suppressedFailures: number;
+  readonly escalated: boolean;
+  readonly lastError?: string;
+  readonly lastErrorCategory?: UpdateCheckErrorCategory;
+  readonly lastErrorHost?: string;
+  readonly lastHttpStatus?: number;
+}
 
 export type AnnouncedUpdate = Extract<
   UpdateState,
@@ -120,6 +159,22 @@ export interface InstallUpdateOptions {
   readonly force?: boolean;
   /** True when explicitly triggered by the user clicking an update action. */
   readonly userInitiated?: boolean;
+}
+
+export interface UpdateRollbackHooks {
+  readonly activatePreviousRelease: (
+    previous: LocalReleaseDescriptor,
+    changedModules: readonly BundleModuleId[],
+  ) => Promise<void>;
+  readonly isTransitioning?: () => boolean;
+  readonly getBundleUpdaterState?: () => { readonly kind: string } | undefined;
+  readonly getOrchestratorState?: () => { readonly kind: string } | undefined;
+  readonly stopWatchdogObservation?: () => void;
+  readonly onRollbackComplete?: (info: {
+    readonly fromVersion: string;
+    readonly toVersion: string;
+    readonly scope: UpdateScope;
+  }) => Promise<void> | void;
 }
 
 export interface UpdaterOptions {
@@ -193,6 +248,8 @@ export interface UpdaterOptions {
   readonly updateCooldownMs?: number;
   readonly failureEscalationThreshold?: number;
   readonly now?: () => number;
+  // Verified 1-click previous-version rollback hooks wired from the desktop host.
+  readonly rollback?: UpdateRollbackHooks;
 }
 
 export interface SetupProcess {
@@ -1624,6 +1681,13 @@ export class UpdaterModule implements Module {
   #lastCheckFailure: string | undefined;
   #escalatedCheckFailure: string | undefined;
   #suppressedCheckFailures = 0;
+  #lastCheckedAt: string | undefined;
+  #lastSucceededAt: string | undefined;
+  #lastCheckedChannel: DesktopReleaseChannel | undefined;
+  #lastManifestUrl: string | undefined;
+  #lastErrorCategory: UpdateCheckErrorCategory | undefined;
+  #lastErrorHost: string | undefined;
+  #lastHttpStatus: number | undefined;
   #allowPreserveStaged = true;
   #preservedStaged = false;
   readonly #activePaths = new Set<string>();
@@ -1634,6 +1698,7 @@ export class UpdaterModule implements Module {
   #idleDebounceTimer: NodeJS.Timeout | undefined;
   #waitingSource: "auto" | "manual" | undefined;
   #cooldownTimer: NodeJS.Timeout | undefined;
+  #rollingBack: Promise<DesktopRollbackResult> | undefined;
 
   constructor(options: UpdaterOptions) {
     this.#options = options;
@@ -1684,21 +1749,6 @@ export class UpdaterModule implements Module {
         );
       }),
     );
-    const schedule = (delay: number): void => {
-      if (this.#generation !== generation) return;
-      this.#timer = setTimeout(() => {
-        if (this.#generation !== generation) return;
-        void this.#runCheck(true).finally(() => {
-          if (this.#generation !== generation) return;
-          schedule(
-            this.#state.kind === "failed" || this.#consecutiveCheckFailures > 0
-              ? this.#nextRetryDelayMs()
-              : (this.#options.checkIntervalMs ?? CHECK_INTERVAL_MS),
-          );
-        });
-      }, delay);
-      this.#timer.unref?.();
-    };
     const baseDelay = this.#options.checkDelayMs ?? CHECK_DELAY_MS;
     const remainingCooldown = this.#remainingCooldownMs();
     const initialDelay = Math.max(baseDelay, remainingCooldown);
@@ -1711,7 +1761,49 @@ export class UpdaterModule implements Module {
         cooldown_ms: this.#cooldownMs(),
       });
     }
-    schedule(initialDelay);
+    if (isAutoCheckUpdatesEnabled(ctx.config.get())) {
+      this.#scheduleNextCheck(generation, initialDelay);
+    }
+  }
+
+  #effectiveCheckIntervalMs(): number {
+    if (this.#options.checkIntervalMs !== undefined) {
+      return this.#options.checkIntervalMs;
+    }
+    return this.#ctx
+      ? configuredUpdateCheckIntervalMs(this.#ctx.config.get())
+      : CHECK_INTERVAL_MS;
+  }
+
+  #scheduleNextCheck(generation: number, delay: number): void {
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    if (
+      this.#stopped ||
+      this.#generation !== generation ||
+      !this.#options.install ||
+      !this.#ctx ||
+      !isAutoCheckUpdatesEnabled(this.#ctx.config.get())
+    ) {
+      return;
+    }
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined;
+      if (this.#generation !== generation || this.#stopped) return;
+      if (!this.#ctx || !isAutoCheckUpdatesEnabled(this.#ctx.config.get())) {
+        return;
+      }
+      void this.#runCheck(true).finally(() => {
+        if (this.#generation !== generation || this.#stopped) return;
+        this.#scheduleNextCheck(
+          generation,
+          this.#state.kind === "failed" || this.#consecutiveCheckFailures > 0
+            ? this.#nextRetryDelayMs()
+            : this.#effectiveCheckIntervalMs(),
+        );
+      });
+    }, delay);
+    this.#timer.unref?.();
   }
 
   async stop(): Promise<void> {
@@ -1955,19 +2047,88 @@ export class UpdaterModule implements Module {
     }
   }
 
+  // Reacts live when the user updates channel, auto-check, interval, download,
+  // feed, mirror, or idle-install preferences in Settings › About.
+  onUpdatePreferencesChanged(
+    options: {
+      readonly recheck?: boolean;
+      readonly resetPending?: boolean;
+    } = {},
+  ): void {
+    if (this.#stopped || !this.#ctx) return;
+    const cfg = this.#ctx.config.get();
+    this.onAutoInstallPreferenceChanged(isAutoInstallUpdatesWhenIdle(cfg));
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    if (isAutoCheckUpdatesEnabled(cfg) && this.#options.install) {
+      this.#scheduleNextCheck(
+        this.#generation,
+        this.#effectiveCheckIntervalMs(),
+      );
+    }
+    if (options.resetPending) {
+      const current = this.#state;
+      if (
+        current.kind === "available" ||
+        current.kind === "failed" ||
+        current.kind === "ready" ||
+        current.kind === "waiting"
+      ) {
+        this.#clearWaitState();
+        this.#staged = undefined;
+        this.#announced.clear();
+        this.#setState({ kind: "idle" });
+      }
+    }
+    if (options.recheck && this.#options.install) {
+      void this.check();
+    }
+  }
+
+  diagnostics(): UpdaterDiagnostics {
+    return {
+      ...(this.#lastCheckedAt ? { lastCheckedAt: this.#lastCheckedAt } : {}),
+      ...(this.#lastSucceededAt
+        ? { lastSucceededAt: this.#lastSucceededAt }
+        : {}),
+      ...(this.#lastCheckedChannel
+        ? { lastChannel: this.#lastCheckedChannel }
+        : {}),
+      ...(this.#lastManifestUrl
+        ? { lastManifestUrl: this.#lastManifestUrl }
+        : {}),
+      consecutiveFailures: this.#consecutiveCheckFailures,
+      suppressedFailures: this.#suppressedCheckFailures,
+      escalated: this.#escalatedCheckFailure !== undefined,
+      ...(this.#lastCheckFailure ? { lastError: this.#lastCheckFailure } : {}),
+      ...(this.#lastErrorCategory
+        ? { lastErrorCategory: this.#lastErrorCategory }
+        : {}),
+      ...(this.#lastErrorHost ? { lastErrorHost: this.#lastErrorHost } : {}),
+      ...(this.#lastHttpStatus !== undefined
+        ? { lastHttpStatus: this.#lastHttpStatus }
+        : {}),
+    };
+  }
+
   state(): UpdateState {
     return this.#state;
   }
 
-  // Fetches and verifies the manifest, then downloads a newer package. Only
-  // one check runs at a time. When an update is already staged (`ready`), a
-  // background re-check still inspects the feed so users who delay restarting
-  // jump straight to the newest release without losing the staged build.
+  // Fetches and verifies the manifest, then downloads a newer package (unless
+  // automatic downloads are turned off, in which case it stays available until
+  // `download()` is invoked). Only one check runs at a time.
   check(): Promise<void> {
-    return this.#runCheck(false);
+    return this.#runCheck(false, false);
   }
 
-  #runCheck(background: boolean): Promise<void> {
+  // Explicitly downloads and stages an available update (used when automatic
+  // background downloads are disabled).
+  download(): Promise<void> {
+    return this.#runCheck(false, true);
+  }
+
+  #runCheck(background: boolean, forceDownload = false): Promise<void> {
     if (!this.#options.install || this.#stopped) return Promise.resolve();
     if (this.#checking) return this.#checking;
     const state = this.#state;
@@ -1977,7 +2138,7 @@ export class UpdaterModule implements Module {
       state.kind === "available" ||
       state.kind === "ready";
     if (!settled) return Promise.resolve();
-    const pending = this.#check(background).finally(() => {
+    const pending = this.#check(background, forceDownload).finally(() => {
       if (this.#checking === pending) this.#checking = undefined;
     });
     this.#checking = pending;
@@ -2018,14 +2179,28 @@ export class UpdaterModule implements Module {
     return this.#lastKnownVersion;
   }
 
+  isRollingBack(): boolean {
+    return this.#rollingBack !== undefined;
+  }
+
   // "Restart to Update" or "Download". With tasks or voice active, the restart
   // waits for them unless `options.force` is set, in which case running tasks
   // are stopped first and the update installs immediately (subject to the
   // post-install cooldown window unless explicitly triggered by the user).
   async install(options?: InstallUpdateOptions): Promise<void> {
     if (this.#stopped || !this.#ctx) return;
+    if (this.#rollingBack) {
+      this.#ctx.log.warn("update.install_blocked_by_rollback", {
+        state: this.#state.kind,
+      });
+      return;
+    }
     const state = this.#state;
     if (state.kind === "available") {
+      if (state.downloadPending) {
+        await this.download();
+        return;
+      }
       await this.#options.openExternal(state.url);
       return;
     }
@@ -2096,8 +2271,208 @@ export class UpdaterModule implements Module {
     await this.#executeInstall(version, force);
   }
 
+  /**
+   * Executes a 4-lock verified rollback strictly to the locally stored
+   * `BundleStore` `previous.json` release:
+   *   - Lock 1: Rejects any renderer-supplied arguments; targets only the
+   *     verified local `previous.json` descriptor and re-checks bundle hashes.
+   *   - Lock 2: Requires strict `compat.rollbackSafe === true` and matching
+   *     `dbSchemaEpoch` across active and previous releases.
+   *   - Lock 3: Returns only redacted DTOs/messages without leaking host paths.
+   *   - Lock 4: Rejects concurrent updates, write fences, active operations, or
+   *     active voice sessions; activates services before promoting `current.json`.
+   */
+  rollbackToPreviousVersion(
+    ...unexpectedArgs: readonly unknown[]
+  ): Promise<DesktopRollbackResult> {
+    if (unexpectedArgs.some((arg) => arg !== undefined)) {
+      this.#ctx?.log.warn("update.rollback_rejected_arguments", {
+        arg_count: unexpectedArgs.length,
+      });
+      return Promise.resolve({
+        ok: false,
+        code: "invalid_request",
+        message:
+          "Rollback target is fixed to the locally verified previous release.",
+      });
+    }
+    if (this.#rollingBack) return this.#rollingBack;
+    const run = this.#executeRollbackToPreviousVersion().finally(() => {
+      if (this.#rollingBack === run) this.#rollingBack = undefined;
+    });
+    this.#rollingBack = run;
+    return run;
+  }
+
+  async #executeRollbackToPreviousVersion(): Promise<DesktopRollbackResult> {
+    const ctx = this.#ctx;
+    if (this.#stopped || !ctx) {
+      return {
+        ok: false,
+        code: "not_available",
+        message: "Updater is not ready for version rollback.",
+      };
+    }
+
+    let bundleStore: BundleStoreModule | undefined;
+    try {
+      bundleStore = ctx.get<BundleStoreModule>("BundleStore");
+    } catch {
+      bundleStore = undefined;
+    }
+
+    const runtime = ctx.get<ComputerDaemonModule>("ComputerDaemon");
+    const activeOperations = this.#activeWorkCount(runtime);
+    const voiceIdle = this.#options.isVoiceIdle
+      ? await Promise.resolve(this.#options.isVoiceIdle())
+          .then(Boolean)
+          .catch(() => false)
+      : true;
+
+    const eligibility = await evaluateRollbackEligibility({
+      bundleStore,
+      shellVersion: this.#options.version,
+      updaterState: this.#state,
+      bundleUpdaterState: this.#options.rollback?.getBundleUpdaterState?.(),
+      orchestratorState: this.#options.rollback?.getOrchestratorState?.(),
+      orchestratorTransitioning:
+        this.#options.rollback?.isTransitioning?.() ?? false,
+      activeOperations,
+      voiceIdle,
+    });
+
+    if (!eligibility.eligible) {
+      const code = eligibility.capability.reason ?? "not_available";
+      ctx.log.warn("update.rollback_blocked", {
+        reason: code,
+        ...(eligibility.capability.targetVersion
+          ? { target_version: eligibility.capability.targetVersion }
+          : {}),
+      });
+      return {
+        ok: false,
+        code,
+        message: rollbackUnavailableMessage(code),
+        ...(eligibility.capability.manualRecoveryHint
+          ? { manualRecoveryHint: eligibility.capability.manualRecoveryHint }
+          : {}),
+      };
+    }
+
+    if (!bundleStore || !this.#options.rollback) {
+      return {
+        ok: false,
+        code: "not_available",
+        message: "Version rollback is not available in this installation.",
+      };
+    }
+
+    const { currentRelease, previousRelease } = eligibility;
+    const changedModules: BundleModuleId[] = [];
+    for (const mod of ["web", "backend"] as const) {
+      if (
+        currentRelease.modules[mod].sha256 !==
+        previousRelease.modules[mod].sha256
+      ) {
+        changedModules.push(mod);
+      }
+    }
+    const nodeDepsChanged =
+      currentRelease.infra.nodeDeps !== previousRelease.infra.nodeDeps;
+    if (nodeDepsChanged && !changedModules.includes("backend")) {
+      changedModules.push("backend");
+    }
+    if (changedModules.length === 0) {
+      changedModules.push("web", "backend");
+    }
+    const onlyWeb =
+      !nodeDepsChanged &&
+      changedModules.length === 1 &&
+      changedModules[0] === "web";
+    const scope: UpdateScope = onlyWeb ? "web" : "backend";
+
+    ctx.log.info("update.manual_rollback_starting", {
+      from_version: currentRelease.appVersion,
+      to_version: previousRelease.appVersion,
+      scope,
+      changed_modules: changedModules,
+    });
+
+    try {
+      // Stop any active post-commit HealthWatchdog observation window BEFORE
+      // switching services so watchdog probes cannot misinterpret the manual
+      // rollback restart as a crash or denylist the restored version.
+      this.#options.rollback.stopWatchdogObservation?.();
+      try {
+        ctx.get<HealthWatchdogModule>("HealthWatchdog").stopObservation();
+      } catch {
+        // HealthWatchdog is optional in minimal test harnesses.
+      }
+      await this.#options.rollback.activatePreviousRelease(
+        previousRelease,
+        changedModules,
+      );
+      await bundleStore.rollbackToPrevious(
+        currentRelease.appVersion,
+        "healthcheck",
+        "User-initiated verified version rollback",
+        { skipDenylist: true },
+      );
+      const nowIso = new Date(this.#now()).toISOString();
+      ctx.config.update({
+        lastUpdateInstall: {
+          version: previousRelease.appVersion,
+          previousVersion: currentRelease.appVersion,
+          installedAt: nowIso,
+          forced: false,
+          recoveredAt: nowIso,
+          mode: scope,
+        },
+        lastSeenChangelogVersion: previousRelease.appVersion,
+      });
+      ctx.log.info("update.manual_rollback_completed", {
+        from_version: currentRelease.appVersion,
+        to_version: previousRelease.appVersion,
+        scope,
+      });
+      ctx.bus.emit("update.changed", this.#state.kind);
+      await this.#options.rollback.onRollbackComplete?.({
+        fromVersion: currentRelease.appVersion,
+        toVersion: previousRelease.appVersion,
+        scope,
+      });
+      return {
+        ok: true,
+        fromVersion: currentRelease.appVersion,
+        toVersion: previousRelease.appVersion,
+        scope,
+      };
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      const message = redactDiagnostics(raw);
+      ctx.log.warn("update.manual_rollback_failed", {
+        from_version: currentRelease.appVersion,
+        to_version: previousRelease.appVersion,
+        error: message,
+      });
+      return {
+        ok: false,
+        code: "rollback_failed",
+        message:
+          "Could not restore the previous version. Local data remains unchanged.",
+      };
+    }
+  }
+
   async #executeInstall(version: string, force: boolean): Promise<void> {
     if (this.#stopped || !this.#ctx) return;
+    if (this.#rollingBack) {
+      this.#ctx.log.warn("update.install_blocked_by_rollback", {
+        version,
+        forced: force,
+      });
+      return;
+    }
     if (this.#state.kind !== "ready" && this.#state.kind !== "waiting") return;
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
     this.#prepareAbort?.abort();
@@ -2156,7 +2531,7 @@ export class UpdaterModule implements Module {
     }
   }
 
-  async #check(background: boolean): Promise<void> {
+  async #check(background: boolean, forceDownload = false): Promise<void> {
     const generation = this.#generation;
     const runId = ++this.#checkRunId;
     const parentSignal = this.#checkAbort?.signal;
@@ -2174,11 +2549,17 @@ export class UpdaterModule implements Module {
       !signal.aborted;
     const ctx = this.#ctx!;
     const install = this.#options.install!;
-    const feed = ctx.config.get().updateFeedUrl ?? DEFAULT_FEED_URL;
+    const cfg = ctx.config.get();
+    const feed = configuredUpdateFeedUrl(cfg) ?? DEFAULT_FEED_URL;
+    const channel = resolveDesktopReleaseChannel(configuredUpdateChannel(cfg));
+    const mirror = configuredUpdateMirrorUrl(cfg);
     const sanitizedFeed = sanitizeDiagnosticUrl(feed);
+    this.#lastCheckedAt = new Date(this.#now()).toISOString();
+    this.#lastCheckedChannel = channel;
     ctx.log.info("update.check_started", {
       feed: sanitizedFeed?.url ?? feed,
       ...(sanitizedFeed?.host ? { host: sanitizedFeed.host } : {}),
+      channel,
       current_version: this.#options.version,
     });
     let priorStaged = this.#state.kind === "ready" ? this.#staged : undefined;
@@ -2201,21 +2582,32 @@ export class UpdaterModule implements Module {
     let manifestTargetUrl: URL | undefined;
     try {
       const feedUrl = new URL(feed);
-      if (!isAllowedUpdateFeedUrl(feedUrl))
+      if (
+        !isAllowedUpdateFeedUrl(feedUrl, {
+          allowLoopback: allowLoopbackUpdateFeed(),
+        })
+      )
         throw new UpdateError("The update feed must use https");
-      const urls = feedUrls(feed);
+      const rawUrls = desktopFeedUrls(feed, channel);
+      const urls = {
+        manifest: applyUpdateMirrorUrl(rawUrls.manifest, mirror),
+        signature: applyUpdateMirrorUrl(rawUrls.signature, mirror),
+      };
       manifestTargetUrl = urls.manifest;
+      this.#lastManifestUrl =
+        sanitizeDiagnosticUrl(urls.manifest)?.url ?? urls.manifest.toString();
       const [bytes, signature] = await Promise.all([
         this.#get(urls.manifest, MAX_MANIFEST_BYTES, signal),
         this.#get(urls.signature, MAX_SIGNATURE_BYTES, signal),
       ]);
       if (!isCurrent() || installTookOver()) return;
-      // The newest release was published without a manifest: nothing to
-      // offer until one is. Keep an already verified staged update intact so a
-      // transient upload gap does not discard a ready restart.
+      // The channel pointer or release was published without a manifest:
+      // nothing to offer until one is. Keep an already verified staged update
+      // intact so a transient upload gap does not discard a ready restart.
       if (!bytes || !signature) {
         this.#clearCheckFailures();
-        ctx.log.info("update.no_manifest", { feed });
+        this.#lastSucceededAt = new Date(this.#now()).toISOString();
+        ctx.log.info("update.no_manifest", { feed, channel });
         if (keepPriorReady() && (await this.#stagedExists(priorStaged!))) {
           return;
         }
@@ -2258,6 +2650,7 @@ export class UpdaterModule implements Module {
           compareVersions(manifest.version, priorStaged.version) <= 0
         ) {
           this.#clearCheckFailures();
+          this.#lastSucceededAt = new Date(this.#now()).toISOString();
           return;
         }
       }
@@ -2268,6 +2661,7 @@ export class UpdaterModule implements Module {
         this.#lastKnownVersion = undefined;
         this.#allowPreserveStaged = false;
         this.#clearCheckFailures();
+        this.#lastSucceededAt = new Date(this.#now()).toISOString();
         this.#setState({ kind: "idle" });
         if (this.#preservedStaged) {
           this.#preservedStaged = false;
@@ -2279,15 +2673,17 @@ export class UpdaterModule implements Module {
       this.#lastKnownVersion = version;
       if (install.kind === "download") {
         this.#clearCheckFailures();
+        this.#lastSucceededAt = new Date(this.#now()).toISOString();
         const url = releasePageUrl(feed, version);
         if (
           this.#state.kind === "available" &&
           this.#state.version === version &&
-          this.#state.url === url
+          this.#state.url === url &&
+          !this.#state.downloadPending
         ) {
           return;
         }
-        ctx.log.info("update.available", { version });
+        ctx.log.info("update.available", { version, channel });
         this.#announce({
           kind: "available",
           version,
@@ -2328,6 +2724,32 @@ export class UpdaterModule implements Module {
             };
           }
         }
+        if (!staged && !forceDownload && !isAutoDownloadUpdatesEnabled(cfg)) {
+          this.#clearCheckFailures();
+          this.#lastSucceededAt = new Date(this.#now()).toISOString();
+          const url = releasePageUrl(feed, version);
+          if (
+            this.#state.kind === "available" &&
+            this.#state.version === version &&
+            this.#state.downloadPending === true &&
+            this.#state.packageSize === selectedPkg.size
+          ) {
+            return;
+          }
+          ctx.log.info("update.available_manual_download", {
+            version,
+            channel,
+            bytes_total: selectedPkg.size,
+          });
+          this.#announce({
+            kind: "available",
+            version,
+            url,
+            downloadPending: true,
+            packageSize: selectedPkg.size,
+          });
+          return;
+        }
         if (!staged) {
           let file = path.join(
             this.#options.downloadDirectory,
@@ -2349,7 +2771,10 @@ export class UpdaterModule implements Module {
           // partial files are swept.
           trackCheckPath(file);
           trackCheckPath(partFile);
-          const pkgDownloadUrl = packageUrl(feed, version, selectedPkg.file);
+          const pkgDownloadUrl = applyUpdateMirrorUrl(
+            packageUrl(feed, version, selectedPkg.file),
+            mirror,
+          );
           const sanitizedPkgUrl = sanitizeDiagnosticUrl(pkgDownloadUrl);
           const downloadStartedAt = this.#now();
           ctx.log.info("update.download_started", {
@@ -2471,6 +2896,7 @@ export class UpdaterModule implements Module {
         for (const untrack of checkActiveUntrackers) untrack();
       }
       this.#clearCheckFailures();
+      this.#lastSucceededAt = new Date(this.#now()).toISOString();
       ctx.log.info(
         "update.ready",
         replaced
@@ -3969,11 +4395,7 @@ export class UpdaterModule implements Module {
 
   #nextRetryDelayMs(): number {
     const base = this.#options.retryDelayMs ?? RETRY_DELAY_MS;
-    const cap = Math.max(
-      0,
-      base,
-      this.#options.checkIntervalMs ?? CHECK_INTERVAL_MS,
-    );
+    const cap = Math.max(0, base, this.#effectiveCheckIntervalMs());
     if (base <= 0) return 0;
     const exponent = Math.min(
       Math.max(0, this.#consecutiveCheckFailures - 1),
@@ -4011,12 +4433,19 @@ export class UpdaterModule implements Module {
     forced: boolean,
     interruptedRuns: number,
   ): void {
+    const previousVersion = isValidVersion(this.#options.version)
+      ? this.#options.version
+      : undefined;
     this.#ctx?.config.update({
       lastUpdateInstall: {
         version,
+        ...(previousVersion && previousVersion !== version
+          ? { previousVersion }
+          : {}),
         installedAt: new Date(this.#now()).toISOString(),
         forced,
         ...(interruptedRuns > 0 ? { interruptedRuns } : {}),
+        mode: "shell",
       },
     });
   }
@@ -4087,6 +4516,9 @@ export class UpdaterModule implements Module {
     this.#lastCheckFailure = undefined;
     this.#escalatedCheckFailure = undefined;
     this.#suppressedCheckFailures = 0;
+    this.#lastErrorCategory = undefined;
+    this.#lastErrorHost = undefined;
+    this.#lastHttpStatus = undefined;
   }
 
   // Deduplicates repeated identical check errors so an offline or blocked
@@ -4102,6 +4534,9 @@ export class UpdaterModule implements Module {
         : diag.message;
     const message = redactDiagnostics(rawMessage);
     this.#consecutiveCheckFailures += 1;
+    this.#lastErrorCategory = diag.errorCategory;
+    this.#lastErrorHost = diag.host;
+    this.#lastHttpStatus = diag.httpStatus;
     const retryMs = this.#nextRetryDelayMs();
     const threshold = this.#escalationThreshold();
     const baseFields: Record<string, unknown> = {
@@ -4188,4 +4623,29 @@ export function updateInstallFor(
       return { kind: "windows-setup", installDir };
   }
   return { kind: "download" };
+}
+
+function rollbackUnavailableMessage(
+  code: DesktopRollbackUnavailableReason,
+): string {
+  switch (code) {
+    case "no_previous_release":
+      return "No verified previous version is available on this computer.";
+    case "rollback_unsafe":
+      return "This release includes schema changes that cannot be rolled back automatically.";
+    case "schema_incompatible":
+      return "Database schema version does not match the previous release.";
+    case "shell_incompatible":
+      return "The previous release is not compatible with the current desktop shell.";
+    case "bundle_integrity_failed":
+      return "The cached previous release failed integrity verification.";
+    case "previous_denylisted":
+      return "The previous release failed startup checks and cannot be restored.";
+    case "update_in_progress":
+      return "Finish or cancel the active update before rolling back.";
+    case "active_operations":
+      return "Wait for running tasks and voice sessions to finish before rolling back.";
+    case "not_available":
+      return "Version rollback is not available in this installation.";
+  }
 }

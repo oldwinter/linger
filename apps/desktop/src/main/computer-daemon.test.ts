@@ -2724,4 +2724,93 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("records sanitized aggregate attach telemetry via getLastAttachTelemetry() without leaking paths or secrets", async () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "linger-attach-tel-"));
+    try {
+      const config = new ConfigStore(path.join(directory, "config.json"));
+      config.update({
+        computerId: "computer-1",
+        tenantId: "tenant-1",
+        displayName: "Studio Mac",
+        workspaceGrants: [],
+      });
+      const credentials = new CredentialStore(
+        path.join(directory, "cred.json"),
+      );
+      credentials.write({
+        computerId: "computer-1",
+        token: "secret-token-never-exposed-0123456789abcdef",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+      });
+      const ctx: ModuleContext = {
+        config,
+        bus: new EventBus(),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("unused");
+        },
+      };
+      const attached = new FakeSocketChild("attached-daemon", {});
+      const spawned: FakeSocketChild[] = [];
+      const daemon = new ComputerDaemonModule({
+        spawn: (configFile, env, launchOptions) => {
+          const child = new FakeSocketChild(configFile, env, launchOptions);
+          spawned.push(child);
+          return child;
+        },
+        credentials,
+        directory,
+        env: { HOME: "/Users/me", SECRET_KEY: "super-secret" },
+        detachedSocket: true,
+        platform: "darwin",
+        expectedAppVersion: "0.4.0",
+        attachSocket: async () => {
+          setImmediate(() =>
+            attached.status("connected", 3, 0, {
+              pid: 5511,
+              computer_id: "computer-1",
+              app_version: "0.3.9",
+              executable_path: "/Users/me/private/daemon",
+            }),
+          );
+          return attached;
+        },
+      });
+
+      expect(daemon.getLastAttachTelemetry()).toEqual({
+        attached: false,
+        detachedDaemonsKept: 0,
+        keptActiveOperations: 0,
+        pendingBinaryRotation: false,
+      });
+
+      await daemon.start(ctx);
+
+      await vi.waitFor(() =>
+        expect(daemon.getLastAttachTelemetry().attached).toBe(true),
+      );
+      const telemetry = daemon.getLastAttachTelemetry();
+      expect(telemetry).toMatchObject({
+        attached: true,
+        detachedDaemonsKept: 1,
+        keptActiveOperations: 3,
+        pendingBinaryRotation: true,
+      });
+      expect(telemetry.recordedAt).toBeTruthy();
+      const serialized = JSON.stringify(telemetry);
+      expect(serialized).not.toContain("5511");
+      expect(serialized).not.toContain("/Users/me");
+      expect(serialized).not.toContain("secret-token");
+      expect(serialized).not.toContain("super-secret");
+
+      // Idle completion rotates binary and clears pendingBinaryRotation in telemetry.
+      attached.status("connected", 0, 0, { computer_id: "computer-1" });
+      await vi.waitFor(() => expect(spawned).toHaveLength(1));
+      expect(daemon.getLastAttachTelemetry().pendingBinaryRotation).toBe(false);
+      await daemon.stop("quit");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });

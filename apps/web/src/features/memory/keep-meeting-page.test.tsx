@@ -13,6 +13,7 @@ import type {
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+import { keepMeetingFileName } from "./keep-meeting";
 import { KeepMeetingPage } from "./keep-meeting-page";
 
 const meeting: TeamHubMemoryEntry = {
@@ -106,6 +107,12 @@ it("renders a scrollable error state with Back to meetings and Retry", async () 
   expect(
     await screen.findByText("We decided to ship on Friday."),
   ).toBeVisible();
+});
+
+it("preserves CJK characters in exported meeting filenames", () => {
+  const cjkTitle = "\u4ea7\u54c1\u8bc4\u5ba1 2026 Q1";
+  expect(keepMeetingFileName(cjkTitle)).toBe(`${cjkTitle}.md`);
+  expect(keepMeetingFileName("   ///   ")).toBe("Meeting.md");
 });
 
 function OpenedDocument() {

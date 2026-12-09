@@ -177,6 +177,9 @@ export type DesktopPermissionStep =
   | { readonly action: "relaunch"; readonly subject: "linger" };
 
 export type UpdateChannel = "stable" | "beta" | "canary";
+export type DesktopReleaseChannel = "stable" | "daily" | "latest";
+export type ConfiguredUpdateChannel = DesktopReleaseChannel | UpdateChannel;
+export type UpdateCheckIntervalMinutes = 60 | 360 | 720 | 1440;
 export type UpdateScope = "shell" | "backend" | "web";
 export type UpdateActionKind =
   | "reload-page"
@@ -194,11 +197,25 @@ export type DesktopChangelogIcon =
   | "layout"
   | "plug";
 
+export type DesktopChangelogModule =
+  | "rooms"
+  | "wiki"
+  | "studio"
+  | "briefing"
+  | "models"
+  | "voice"
+  | "shortcuts"
+  | "settings"
+  | "apps"
+  | "computers";
+
 export interface DesktopChangelogHighlight {
   readonly icon: DesktopChangelogIcon;
   readonly title: string;
   readonly summary: string;
   readonly image?: string;
+  readonly module?: DesktopChangelogModule;
+  readonly actionPath?: string;
 }
 
 export interface DesktopChangelogLocaleBlock {
@@ -223,13 +240,176 @@ export interface DesktopChangelogFeed {
 export interface DesktopVersionInfo {
   readonly shellVersion: string;
   readonly appVersion: string;
-  readonly channel: UpdateChannel;
+  readonly channel: ConfiguredUpdateChannel;
   readonly lastSeenChangelogVersion?: string;
   readonly rollbackNotice?: {
     readonly fromVersion: string;
     readonly toVersion: string;
     readonly reason: string;
   };
+}
+
+export interface DesktopUpdateAttachTelemetry {
+  readonly attached: boolean;
+  readonly detachedDaemonsKept: number;
+  readonly keptActiveOperations: number;
+  readonly pendingBinaryRotation: boolean;
+  readonly autoResumedTasks: number;
+  readonly recordedAt?: string;
+}
+
+export interface DesktopUpdateRollbackHistoryItem {
+  readonly timestamp: string;
+  readonly failedVersion: string;
+  readonly restoredVersion: string;
+  readonly stage: "migrate" | "healthcheck" | "crash-watchdog";
+  readonly changedModules: readonly ("web" | "backend")[];
+  readonly failedServices: readonly string[];
+  readonly reason: string;
+  readonly rollbackSafe: boolean;
+  readonly dbBackupAvailable: boolean;
+  readonly dbRestored: boolean;
+  readonly manualRecoveryRequired: boolean;
+  readonly denylisted: boolean;
+}
+
+export type DesktopRollbackUnavailableReason =
+  | "no_previous_release"
+  | "rollback_unsafe"
+  | "schema_incompatible"
+  | "shell_incompatible"
+  | "bundle_integrity_failed"
+  | "previous_denylisted"
+  | "update_in_progress"
+  | "active_operations"
+  | "not_available";
+
+export interface DesktopUpdateRollbackCapability {
+  readonly available: boolean;
+  readonly rollbackSafe: boolean;
+  readonly targetVersion?: string;
+  readonly currentDbSchemaEpoch?: number;
+  readonly targetDbSchemaEpoch?: number;
+  readonly bundleVerified: boolean;
+  readonly reason?: DesktopRollbackUnavailableReason;
+  readonly manualRecoveryHint?: string;
+}
+
+export interface DesktopUpdateGuardReport {
+  readonly currentVersion: string;
+  readonly shellVersion: string;
+  readonly channel: ConfiguredUpdateChannel;
+  readonly upgradedFrom?: string;
+  readonly lastSeenChangelogVersion?: string;
+  readonly lastInstall?: {
+    readonly version: string;
+    readonly previousVersion?: string;
+    readonly installedAt: string;
+    readonly recoveredAt?: string;
+    readonly forced: boolean;
+    readonly interruptedRuns: number;
+    readonly mode?: UpdateScope;
+  };
+  readonly daemonTelemetry: DesktopUpdateAttachTelemetry;
+  readonly rollback: DesktopUpdateRollbackCapability;
+  readonly history: readonly DesktopUpdateRollbackHistoryItem[];
+}
+
+export type DesktopRollbackResult =
+  | {
+      readonly ok: true;
+      readonly fromVersion: string;
+      readonly toVersion: string;
+      readonly scope: UpdateScope;
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | DesktopRollbackUnavailableReason
+        | "invalid_request"
+        | "rollback_failed";
+      readonly message: string;
+      readonly manualRecoveryHint?: string;
+    };
+
+export type DesktopAboutPathTarget =
+  | "config"
+  | "logs"
+  | "localHome"
+  | "updates";
+export type DesktopAboutLinkTarget = "repo" | "releases" | "issues";
+
+export interface DesktopUpdateDiagnosticsSnapshot {
+  readonly lastCheckedAt?: string;
+  readonly lastSucceededAt?: string;
+  readonly lastChannel?: DesktopReleaseChannel;
+  readonly lastManifestUrl?: string;
+  readonly consecutiveFailures: number;
+  readonly suppressedFailures: number;
+  readonly escalated: boolean;
+  readonly lastError?: string;
+  readonly lastErrorCategory?: string;
+  readonly lastErrorHost?: string;
+  readonly lastHttpStatus?: number;
+  readonly lastUpdateInstall?: {
+    readonly version: string;
+    readonly installedAt: string;
+    readonly forced?: boolean;
+    readonly recoveredAt?: string;
+  };
+}
+
+export interface DesktopAboutInfo {
+  readonly shellVersion: string;
+  readonly appVersion: string;
+  readonly electronVersion: string;
+  readonly nodeVersion: string;
+  readonly chromeVersion: string;
+  readonly platform: "darwin" | "win32" | "linux";
+  readonly arch: string;
+  readonly osRelease: string;
+  readonly isPackaged: boolean;
+  readonly channel: DesktopReleaseChannel;
+  readonly autoCheckUpdates: boolean;
+  readonly updateCheckIntervalMinutes: UpdateCheckIntervalMinutes;
+  readonly autoDownloadUpdates: boolean;
+  readonly autoInstallUpdatesWhenIdle: boolean;
+  readonly updateFeedUrl: string;
+  readonly defaultUpdateFeedUrl: string;
+  readonly customUpdateFeedUrl?: string;
+  readonly updateFeedFromEnv: boolean;
+  readonly updateMirrorUrl?: string;
+  readonly serverUrl?: string;
+  readonly serverMode: "local" | "remote";
+  readonly computerId?: string;
+  readonly installId?: string;
+  readonly daemonRuntime: RuntimeState;
+  readonly daemonBridge: string;
+  readonly activeOperations: number;
+  readonly paths: {
+    readonly userData: string;
+    readonly configFile: string;
+    readonly logsDir: string;
+    readonly updatesDir: string;
+    readonly localHome?: string;
+  };
+  readonly updateDiagnostics: DesktopUpdateDiagnosticsSnapshot;
+  readonly rollbackNotice?: {
+    readonly fromVersion: string;
+    readonly toVersion: string;
+    readonly reason: string;
+  };
+  readonly canRestartApp: boolean;
+}
+
+export interface DesktopUpdatePreferencesPatch {
+  readonly channel?: DesktopReleaseChannel;
+  readonly autoCheckUpdates?: boolean;
+  readonly updateCheckIntervalMinutes?: UpdateCheckIntervalMinutes;
+  readonly autoDownloadUpdates?: boolean;
+  readonly autoInstallUpdatesWhenIdle?: boolean;
+  readonly updateFeedUrl?: string | null;
+  readonly updateMirrorUrl?: string | null;
 }
 
 // The updater's progress as the page sees it; the same states the tray shows.
@@ -246,6 +426,8 @@ export type DesktopUpdateState =
       readonly version: string;
       readonly scope?: UpdateScope;
       readonly action?: UpdateActionKind;
+      readonly downloadPending?: boolean;
+      readonly packageSize?: number;
       readonly progress?: {
         readonly bytesDownloaded: number;
         readonly bytesTotal: number;
@@ -390,16 +572,31 @@ export interface LingerDesktopApi {
     cancelDownload?(): Promise<void>;
     // Open the validated release download page in the system browser.
     openDownloadPage?(): Promise<void>;
+    // Download an available update when automatic downloads are turned off.
+    download?(): Promise<void>;
     // Try Again after a failure.
     check(): Promise<void>;
     // V2 modular incremental update controls.
     getInfo?(): Promise<DesktopVersionInfo>;
-    setChannel?(channel: UpdateChannel): Promise<DesktopVersionInfo>;
+    setChannel?(channel: ConfiguredUpdateChannel): Promise<DesktopVersionInfo>;
+    setPreferences?(
+      patch: DesktopUpdatePreferencesPatch,
+    ): Promise<DesktopAboutInfo>;
     reloadPage?(): Promise<void>;
     dismissRollbackNotice?(): Promise<void>;
     // Structured bilingual release notes feed and What's New read tracking.
     getChangelog?(): Promise<DesktopChangelogFeed | null>;
     markChangelogSeen?(version: string): Promise<DesktopVersionInfo>;
+    // Post-upgrade guard report & verified 1-click previous-version rollback.
+    getGuardReport?(): Promise<DesktopUpdateGuardReport>;
+    rollbackToPreviousVersion?(): Promise<DesktopRollbackResult>;
+  };
+  // Advanced runtime info, paths, links, and update controls for Settings › About.
+  readonly about?: {
+    getInfo(): Promise<DesktopAboutInfo>;
+    revealPath(target: DesktopAboutPathTarget): Promise<void>;
+    openExternal(target: DesktopAboutLinkTarget): Promise<void>;
+    restartApp(): Promise<void>;
   };
   readonly connectorOAuth: {
     prepare(): Promise<string>;
@@ -733,13 +930,21 @@ export const IPC = {
   updateCancelWait: "update.cancel-wait",
   updateCancelDownload: "update.cancel-download",
   updateOpenDownloadPage: "update.open-download-page",
+  updateDownload: "update.download",
   updateCheck: "update.check",
   updateInfo: "update.info",
   updateSetChannel: "update.set-channel",
+  updateSetPreferences: "update.set-preferences",
   updateReloadPage: "update.reload-page",
   updateDismissRollback: "update.dismiss-rollback",
   updateChangelog: "update.changelog",
   updateMarkChangelogSeen: "update.mark-changelog-seen",
+  updateGetGuardReport: "update:get-guard-report",
+  updateRollbackToVersion: "update:rollback-to-version",
+  aboutInfo: "about.info",
+  aboutRevealPath: "about.reveal-path",
+  aboutOpenExternal: "about.open-external",
+  aboutRestartApp: "about.restart-app",
   connectorOAuthPrepare: "connector-oauth.prepare",
   connectorOAuthReturn: "connector-oauth.return",
   previewFrameRefused: "preview.frame-refused",

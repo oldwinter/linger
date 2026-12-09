@@ -115,6 +115,14 @@ function parseCronInt(
     : undefined;
 }
 
+function cronWeekdayToken(
+  token: string,
+): (typeof WEEKDAYS)[number] | undefined {
+  return Object.hasOwn(CRON_DOW_BY_TOKEN, token)
+    ? CRON_DOW_BY_TOKEN[token]
+    : undefined;
+}
+
 function parseCronWeekdays(
   dowField: string,
 ): (typeof WEEKDAYS)[number][] | undefined {
@@ -127,8 +135,8 @@ function parseCronWeekdays(
       if (!startRaw || !endRaw || trimmed.split("-").length !== 2) {
         return undefined;
       }
-      const startDay = CRON_DOW_BY_TOKEN[startRaw];
-      const endDay = CRON_DOW_BY_TOKEN[endRaw];
+      const startDay = cronWeekdayToken(startRaw);
+      const endDay = cronWeekdayToken(endRaw);
       if (!startDay || !endDay) return undefined;
       const startIdx = WEEKDAYS.indexOf(startDay);
       const endIdx = WEEKDAYS.indexOf(endDay);
@@ -137,7 +145,7 @@ function parseCronWeekdays(
         days.add(WEEKDAYS[i]!);
       }
     } else {
-      const day = CRON_DOW_BY_TOKEN[trimmed];
+      const day = cronWeekdayToken(trimmed);
       if (!day) return undefined;
       days.add(day);
     }
