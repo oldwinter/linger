@@ -9,12 +9,18 @@ rcodesign for the signature Apple silicon requires.
 
     python3 packaging/mac/package.py [--arch arm64 --arch x64]
         [--rcodesign PATH] [--out DIR] [--update-archive]
-        [--developer-id P12 --developer-id-password FILE [--notary-key JSON]]
+        [--developer-id P12 --developer-id-password FILE [--notary-key JSON]
+         | --self-signed-cert P12 --self-signed-password FILE]
 
-Without --developer-id the app gets an ad-hoc signature and macOS asks the
-user to confirm the first launch. --developer-id signs the app, its helpers
-and the DMG with that Developer ID Application certificate, with the hardened
-runtime and entitlements.plist. --notary-key, the App Store Connect
+Without --developer-id or --self-signed-cert the app gets an ad-hoc signature
+and macOS asks the user to confirm the first launch and resets TCC permissions
+on every build. --self-signed-cert signs the app and its helpers with a
+persistent self-signed Code Signing certificate (without hardened runtime so
+non-Apple Team ID library validation does not reject bundled frameworks) so
+macOS TCC preserves permissions across updates on machines that use the fork.
+--developer-id signs the app, its helpers and the DMG with that Developer ID
+Application certificate, with the hardened runtime and entitlements.plist.
+--notary-key, the App Store Connect
 API key from `rcodesign encode-app-store-connect-api-key`, notarizes and
 staples Linger.app (`Contents/CodeResources`) before building the DMG, then
 signs, notarizes, and staples the DMG in a second Apple submission so both the
@@ -452,20 +458,43 @@ class Signing:
     """How the app and the DMG are signed; renaming the executables
     invalidated Electron's own signature."""
 
-    def __init__(self, rcodesign, developer_id=None, password_file=None, notary_key=None):
+    def __init__(
+        self,
+        rcodesign,
+        developer_id=None,
+        password_file=None,
+        notary_key=None,
+        self_signed_cert=None,
+        self_signed_password=None,
+    ):
         if (developer_id is None) != (password_file is None):
             sys.exit("--developer-id and --developer-id-password go together")
+        if (self_signed_cert is None) != (self_signed_password is None):
+            sys.exit("--self-signed-cert and --self-signed-password go together")
+        if developer_id and self_signed_cert:
+            sys.exit("--developer-id and --self-signed-cert are mutually exclusive")
         if notary_key and not developer_id:
             sys.exit("--notary-key needs --developer-id: Apple notarizes only Developer ID signatures")
         self.rcodesign = rcodesign
         self.developer_id = developer_id
         self.password_file = password_file
         self.notary_key = notary_key
+        self.self_signed_cert = self_signed_cert
+        self.self_signed_password = self_signed_password
 
     def _identity(self):
-        if not self.developer_id:
-            return []
-        return ["--p12-file", self.developer_id, "--p12-password-file", self.password_file]
+        if self.developer_id:
+            return ["--p12-file", self.developer_id, "--p12-password-file", self.password_file]
+        if self.self_signed_cert:
+            return [
+                "--p12-file",
+                self.self_signed_cert,
+                "--p12-password-file",
+                self.self_signed_password,
+                "--timestamp-url",
+                "none",
+            ]
+        return []
 
     def app_args(self, app, shallow=False):
         # rcodesign applies these per path. The bundled Node.js gets the
@@ -721,8 +750,17 @@ def main():
     parser.add_argument("--developer-id", help="Developer ID Application certificate and key (.p12)")
     parser.add_argument("--developer-id-password", help="file holding the .p12 password")
     parser.add_argument("--notary-key", help="App Store Connect API key (JSON) for notarization")
+    parser.add_argument("--self-signed-cert", help="persistent self-signed Code Signing certificate and key (.p12)")
+    parser.add_argument("--self-signed-password", help="file holding the self-signed .p12 password")
     args = parser.parse_args()
-    signing = Signing(args.rcodesign, args.developer_id, args.developer_id_password, args.notary_key)
+    signing = Signing(
+        args.rcodesign,
+        args.developer_id,
+        args.developer_id_password,
+        args.notary_key,
+        self_signed_cert=args.self_signed_cert,
+        self_signed_password=args.self_signed_password,
+    )
     with open(os.path.join(DESKTOP, "package.json")) as source:
         package = json.load(source)
     version = package["version"]

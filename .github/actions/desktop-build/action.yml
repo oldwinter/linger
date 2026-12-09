@@ -26,6 +26,12 @@ inputs:
   macos-notary-key-json:
     description: App Store Connect API key JSON for macOS notarization.
     default: ""
+  macos-self-signed-p12-base64:
+    description: Optional base64-encoded persistent self-signed macOS Code Signing .p12 certificate (used when Developer ID is unset).
+    default: ""
+  macos-self-signed-password:
+    description: Password for the persistent self-signed macOS Code Signing .p12 certificate.
+    default: ""
   macos-window-share-bin:
     description: Precompiled macOS linger-window-share Mach-O helper to bundle beside linger-computer-daemon.
     default: ""
@@ -212,6 +218,8 @@ runs:
         MACOS_DEVELOPER_ID_P12_BASE64: ${{ inputs.macos-developer-id-p12-base64 }}
         MACOS_DEVELOPER_ID_PASSWORD: ${{ inputs.macos-developer-id-password }}
         MACOS_NOTARY_KEY_JSON: ${{ inputs.macos-notary-key-json }}
+        MACOS_SELF_SIGNED_P12_BASE64: ${{ inputs.macos-self-signed-p12-base64 }}
+        MACOS_SELF_SIGNED_PASSWORD: ${{ inputs.macos-self-signed-password }}
         WINDOWS_SIGNING_P12_BASE64: ${{ inputs.windows-signing-p12-base64 }}
         WINDOWS_SIGNING_PASSWORD: ${{ inputs.windows-signing-password }}
         TARGET: ${{ inputs.target }}
@@ -229,6 +237,15 @@ runs:
             printf '%s' "$MACOS_NOTARY_KEY_JSON" >"$keys/notary.json"
             echo "MACOS_NOTARY_KEY=$keys/notary.json" >>"$GITHUB_ENV"
           fi
+        elif [ "$TARGET" = darwin-arm64 ] && [ -n "$MACOS_SELF_SIGNED_P12_BASE64" ]; then
+          if [ -z "$MACOS_SELF_SIGNED_PASSWORD" ]; then
+            echo "::error::MACOS_SELF_SIGNED_PASSWORD is required when MACOS_SELF_SIGNED_P12_BASE64 is set."
+            exit 1
+          fi
+          base64 -d <<<"$MACOS_SELF_SIGNED_P12_BASE64" >"$keys/self-signed.p12"
+          printf '%s' "$MACOS_SELF_SIGNED_PASSWORD" >"$keys/self-signed.password"
+          echo "MACOS_SELF_SIGNED_P12=$keys/self-signed.p12" >>"$GITHUB_ENV"
+          echo "MACOS_SELF_SIGNED_PASSWORD_FILE=$keys/self-signed.password" >>"$GITHUB_ENV"
         fi
         if [ "$TARGET" = win32-x64 ] && [ -n "$WINDOWS_SIGNING_P12_BASE64" ]; then
           base64 -d <<<"$WINDOWS_SIGNING_P12_BASE64" >"$keys/authenticode.p12"
