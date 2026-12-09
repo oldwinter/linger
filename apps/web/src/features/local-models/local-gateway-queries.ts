@@ -292,16 +292,18 @@ export function deriveMagpieCardState({
   if (isSwitching) {
     return "switching";
   }
+  const probeReady = Boolean(status.probe?.ready);
+  const probeCode = status.probe?.code;
   if (status.enabled) {
-    return status.probe.ready ? "taken_over" : "offline";
+    return probeReady ? "taken_over" : "offline";
   }
-  if (status.probe.ready) {
+  if (probeReady) {
     return "ready";
   }
   if (waitingHandshake) {
     return "waiting_handshake";
   }
-  if (status.probe.code === "not_installed") {
+  if (probeCode === "not_installed") {
     return "not_installed";
   }
   return "stopped";
@@ -319,5 +321,5 @@ export function shouldPromoteMagpieBanner(
   if (!view || view.supported === false || !view.status) {
     return false;
   }
-  return view.status.enabled || view.status.probe.ready;
+  return Boolean(view.status.enabled || view.status.probe?.ready);
 }

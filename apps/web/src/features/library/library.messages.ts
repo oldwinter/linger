@@ -115,6 +115,7 @@ export const libraryMessages = defineMessages("library", {
   librarySidebar: "Library sidebar",
   wikiSidebar: "Wiki sidebar",
   librarySidebarViews: "Library sections",
+  librarySidebarFiles: "Files",
   hideLibrarySidebar: "Hide Library sidebar",
   showLibrarySidebar: "Show Library sidebar",
   hideWikiSidebar: "Hide Wiki sidebar",

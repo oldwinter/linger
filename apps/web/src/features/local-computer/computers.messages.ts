@@ -124,6 +124,18 @@ export const computersMessages = defineMessages("computers", {
   runInPowerShellWindows: "Run in PowerShell on this Windows computer.",
   thisComputerBadge: "This computer",
   whatThisMacCanDo: "What this Mac can do",
+  whatThisMacCanDoHint:
+    "Screen Recording, Accessibility, microphone, files, and app updates",
+  permissionsAllSet: "All set",
+  permissionsNeedsAttention: {
+    one: "{count} needed",
+    other: "{count} needed",
+  },
+  permissionsRelaunchNeeded: "Relaunch needed",
+  permissionsProgressSummary: "{granted}/{total} granted",
+  permissionsPendingChip: "Mac permissions",
+  permissionsPendingChipHint:
+    "Some macOS permissions need attention for screen, input, or voice tasks.",
   liveDiagnostics: "Live diagnostics",
   diagnosticBridge: "Bridge",
   diagnosticRuntime: "Runtime",
@@ -159,16 +171,83 @@ export const computersMessages = defineMessages("computers", {
   backToComputer: "Back to the computer",
   permissionAccessibility: "Accessibility",
   permissionScreenRecording: "Screen Recording",
+  permissionMicrophone: "Microphone",
+  permissionAutomation: "Automation (System Events)",
+  permissionFolders: "Protected folders",
+  permissionFullDisk: "Full Disk Access",
+  permissionAppManagement: "App Management",
+  descScreenRecording:
+    "Capture window views, window sharing, and Screen Recall snapshots.",
+  descAccessibility:
+    "Read window controls and perform keyboard or pointer actions.",
+  descAutomation:
+    "Inspect the active app context and control Mac apps via System Events.",
+  descMicrophone: "Use the microphone for voice chats and meeting recordings.",
+  descFolders: "Read and organize files in Downloads, Documents, and Desktop.",
+  descFullDisk:
+    "Access protected locations without repeated per-folder macOS prompts.",
+  descAppManagement:
+    "Allow LingerX to replace its app bundle in /Applications during updates.",
+  descCuaScreenRecording:
+    "Let the standalone CuaDriver helper see windows during Computer use tasks.",
+  descCuaAccessibility:
+    "Let the standalone CuaDriver helper inspect and drive Mac windows.",
+  canDoSectionControl: "Screen & desktop control",
+  canDoSectionVoiceAndFiles: "Voice & files",
+  canDoSectionUpdates: "App updates",
+  canDoSectionComputerUse: "Computer use helper (CuaDriver)",
+  canDoSectionComputerUseHint:
+    "Used when Computer use runs through the standalone CuaDriver helper instead of LingerX itself.",
+  canDoSectionBoundaries: "In-app access on this Mac",
+  canDoSectionBoundariesHint:
+    "Folders and desktop apps you explicitly granted inside LingerX.",
+  canDoWorkspaceFoldersLabel: "Workspace folders",
+  canDoWorkspaceFoldersNone: "No folders granted yet",
+  canDoWorkspaceFoldersSummary: {
+    one: "{count} folder granted",
+    other: "{count} folders granted",
+  },
+  canDoDesktopAppsLabel: "Allowed desktop apps",
+  canDoDesktopAppsNone: "No permanent desktop app grants",
+  canDoDesktopAppsSummary: {
+    one: "{count} app always allowed",
+    other: "{count} apps always allowed",
+  },
+  canDoManageInComputer: "Manage in Computer",
   subjectComputerUse: "Computer use",
   subjectLinger: "LingerX",
   permissionDenied: "Not allowed",
   permissionGranted: "Granted",
   permissionNotDetermined: "Not requested yet",
   permissionUnknown: "Unknown",
+  permissionManageInSettings: "Manage in Settings",
+  permissionOptionalBadge: "Optional",
+  permissionRelaunchState: "Relaunch to apply",
   permissionFallbackGrant: "the grant",
   actionRelaunchPermission: "Relaunch so {permission} applies",
   actionPromptPermission: "Ask macOS for {permission}",
   actionOpenSettingsPermission: "Open Settings for {permission}",
+  actionRequest: "Request",
+  actionRelaunchLinger: "Relaunch LingerX",
+  actionRelaunchDriver: "Relaunch driver",
+  actionOpenSettingsShort: "Open Settings",
+  actionViewInSettings: "Settings",
+  recheckPermissions: "Re-check",
+  recheckingPermissions: "Checking…",
+  signingStableDeveloperId:
+    "Signed with Developer ID · macOS permissions persist across updates.",
+  signingStableSelfSigned:
+    "Signed with persistent certificate ({authority}) · macOS permissions persist across updates.",
+  signingAdhocTitle:
+    "Ad-hoc signed build — macOS permissions may reset after full app updates",
+  signingAdhocBody:
+    "macOS binds ad-hoc grants to a single build hash. If a toggle in System Settings looks on but still shows as not allowed here, select LingerX, click “−” to remove it, then add it again.",
+  relaunchBannerTitle:
+    "Relaunch LingerX to apply your new Screen Recording grant",
+  relaunchBannerBody:
+    "macOS only activates Screen Recording permissions after the app restarts.",
+  remoteMacPermissionsNote:
+    "Viewing remotely — buttons open prompts and System Settings on {name}.",
 
   // AI apps and their state, as other pages list them too.
   descriptionClaude: "Anthropic's coding agent",

@@ -293,6 +293,37 @@ describe("system proxy", () => {
         (url) => url.includes("100.64.12.34") || url.includes("ts.net"),
       ),
     ).toBe(false);
+
+    // Private LAN hosts (RFC 1918 and .local mDNS) also bypass proxies even
+    // when the OS proxy returns a proxy rule (such as Clash/FlClash).
+    const seenLanUrls: string[] = [];
+    await expect(
+      processProxyEnv(
+        {},
+        async (url) => {
+          seenLanUrls.push(url);
+          return "PROXY 127.0.0.1:7890";
+        },
+        {
+          directUrls: [
+            "ws://192.168.1.20:48220/v1/runner-gateway",
+            "http://mac-mini.local:48220",
+          ],
+        },
+      ),
+    ).resolves.toEqual({
+      env: {
+        HTTP_PROXY: "http://127.0.0.1:7890",
+        HTTPS_PROXY: "http://127.0.0.1:7890",
+        NO_PROXY: "localhost,127.0.0.1,::1,192.168.1.20,mac-mini.local",
+      },
+      source: "system",
+    });
+    expect(
+      seenLanUrls.some(
+        (url) => url.includes("192.168.1.20") || url.includes("mac-mini.local"),
+      ),
+    ).toBe(false);
   });
 });
 

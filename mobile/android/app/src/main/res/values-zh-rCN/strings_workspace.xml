@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- More screen entry -->
+    <string name="workspace_more_section">桌面工具</string>
+    <string name="workspace_more_entry_title">工作区</string>
+    <string name="workspace_more_entry_subtitle">浏览桌面文件与 Git 差异</string>
+
+    <!-- Workspace explorer header & tabs -->
+    <string name="workspace_title">工作区</string>
+    <string name="workspace_back_a11y">返回</string>
+    <string name="workspace_refresh_a11y">刷新工作区</string>
+    <string name="workspace_count_subtitle">%1$d 个工作区</string>
+    <string name="workspace_demo_badge">演示</string>
+    <string name="workspace_tab_files">文件</string>
+    <string name="workspace_tab_git">Git</string>
+    <string name="workspace_loading">正在加载工作区...</string>
+
+    <!-- Empty & access states -->
+    <string name="workspace_empty_connect_title">请先配对桌面端</string>
+    <string name="workspace_empty_connect_body">连接 LingerX 桌面伴侣网关后，即可只读浏览工作区文件与 Git 差异。</string>
+    <string name="workspace_empty_connect_cta">前往配对</string>
+    <string name="workspace_unavailable_companion_title">需要伴侣网关模式</string>
+    <string name="workspace_unavailable_companion_body">工作区浏览与 Git 差异查看仅在配对 LingerX 桌面伴侣网关时可用。</string>
+    <string name="workspace_unavailable_title">工作区暂不可用</string>
+    <string name="workspace_unavailable_body">当前主机尚未开放伴侣工作区接口，请更新 LingerX 桌面端或刷新重试。</string>
+    <string name="workspace_empty_none_title">暂无可查看的工作区</string>
+    <string name="workspace_empty_none_body">请在桌面端打开本地终端会话，或通过 --workspace 参数只读暴露仓库目录。</string>
+
+    <!-- Files browser -->
+    <string name="workspace_files_search_placeholder">按文件名筛选...</string>
+    <string name="workspace_files_up_dir">返回上级目录</string>
+    <string name="workspace_files_folder_kind">文件夹</string>
+    <string name="workspace_files_restricted_badge">已保护</string>
+    <string name="workspace_files_restricted_notice">%1$s 已被伴侣网关敏感密钥保护策略拦截。</string>
+    <string name="workspace_files_truncated_banner">仅展示前 %1$d 项（已启用安全数量上限）。</string>
+    <string name="workspace_files_empty_title">未找到文件</string>
+    <string name="workspace_files_empty_body">该目录为空，或没有文件匹配你的筛选条件。</string>
+    <string name="workspace_files_loading">正在加载文件...</string>
+
+    <!-- File reader -->
+    <string name="workspace_file_loading">正在加载文件...</string>
+    <string name="workspace_file_readonly_badge">只读</string>
+    <string name="workspace_file_lines_count">%1$d 行</string>
+    <string name="workspace_file_copy_content">复制全文</string>
+    <string name="workspace_file_copy_path">复制路径</string>
+    <string name="workspace_file_copied_content_toast">已复制文件内容</string>
+    <string name="workspace_file_copied_path_toast">已复制文件路径</string>
+    <string name="workspace_file_md_preview">预览</string>
+    <string name="workspace_file_md_source">源码</string>
+    <string name="workspace_file_wrap_on">自动换行</string>
+    <string name="workspace_file_wrap_off">横向滚动</string>
+    <string name="workspace_file_truncated_banner">文件内容已按 256 KB 安全上限截断预览。</string>
+    <string name="workspace_file_binary_title">二进制文件</string>
+    <string name="workspace_file_binary_body">只读文本查看器不支持预览二进制文件。</string>
+    <string name="workspace_file_filter_placeholder">在文件内按关键词筛选行...</string>
+    <string name="workspace_file_filter_matches">共 %1$d 行匹配</string>
+    <string name="workspace_file_filter_no_matches">没有匹配当前筛选条件的内容行。</string>
+    <string name="workspace_file_empty_body">该文件为空。</string>
+    <string name="workspace_file_sensitive_error">该文件已被伴侣网关敏感密钥保护策略拦截。</string>
+
+    <!-- Git overview & changes -->
+    <string name="workspace_git_loading">正在加载 Git 状态...</string>
+    <string name="workspace_git_not_repo_title">非 Git 仓库</string>
+    <string name="workspace_git_not_repo_body">该目录不包含 Git 信息，请切换至“文件”浏览只读内容。</string>
+    <string name="workspace_git_browse_files_cta">浏览文件</string>
+    <string name="workspace_git_detached">游离 HEAD</string>
+    <string name="workspace_git_clean">工作区干净</string>
+    <string name="workspace_git_dirty_count">%1$d 项变更</string>
+    <string name="workspace_git_ahead">领先 %1$d</string>
+    <string name="workspace_git_behind">落后 %1$d</string>
+    <string name="workspace_git_subtab_changes">变更</string>
+    <string name="workspace_git_subtab_commits">提交</string>
+    <string name="workspace_git_mode_unstaged">未暂存</string>
+    <string name="workspace_git_mode_staged">已暂存</string>
+    <string name="workspace_git_mode_unstaged_count">未暂存 (%1$d)</string>
+    <string name="workspace_git_mode_staged_count">已暂存 (%1$d)</string>
+    <string name="workspace_git_view_full_diff">查看完整统一 Diff</string>
+    <string name="workspace_git_clean_title">没有未提交更改</string>
+    <string name="workspace_git_clean_body">当前工作区处于干净状态，暂无变更文件。</string>
+    <string name="workspace_git_no_unstaged_title">暂无未暂存变更</string>
+    <string name="workspace_git_no_unstaged_body">当前所有改动均已暂存，可切换至“已暂存”查看。</string>
+    <string name="workspace_git_no_staged_title">暂无已暂存变更</string>
+    <string name="workspace_git_no_staged_body">暂存区为空，可切换至“未暂存”查看工作区变更。</string>
+    <string name="workspace_git_switch_staged_cta">查看已暂存</string>
+    <string name="workspace_git_switch_unstaged_cta">查看未暂存</string>
+    <string name="workspace_git_changed_files_header">变更文件 (%1$d)</string>
+    <string name="workspace_git_renamed_from">重命名自 %1$s</string>
+    <string name="workspace_git_open_diff_a11y">查看 %1$s 的差异</string>
+
+    <!-- Unified diff viewer -->
+    <string name="workspace_diff_full_title">完整 Diff</string>
+    <string name="workspace_diff_plate_label">统一 Diff</string>
+    <string name="workspace_diff_loading">正在加载差异...</string>
+    <string name="workspace_diff_truncated_banner">差异内容已按 256 KB 安全上限截断显示。</string>
+    <string name="workspace_diff_empty">当前模式下暂无差异片段。</string>
+    <string name="workspace_diff_copy">复制 Diff</string>
+    <string name="workspace_diff_copied_toast">已复制差异内容</string>
+
+    <!-- Commits -->
+    <string name="workspace_commits_header">最近提交 (%1$d)</string>
+    <string name="workspace_commits_empty_title">暂无提交记录</string>
+    <string name="workspace_commits_empty_body">当前工作区尚未产生 Git 提交历史。</string>
+    <string name="workspace_rel_just_now">刚刚</string>
+    <string name="workspace_rel_minutes">%1$d 分钟前</string>
+    <string name="workspace_rel_hours">%1$d 小时前</string>
+    <string name="workspace_rel_days">%1$d 天前</string>
+
+    <!-- Errors & notices -->
+    <string name="workspace_err_generic">请求失败，请点击刷新重试。</string>
+    <string name="workspace_dismiss_a11y">关闭提示</string>
+</resources>

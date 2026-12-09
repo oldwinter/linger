@@ -13,7 +13,7 @@ import {
   TAKEOVER_TICK_INTERVAL_MS,
 } from "./constants.js";
 import {
-  isDebuggableUrl,
+  isDebuggableTab,
   type OwnedTab,
   showGlobalBadge,
   showGlobalTakeoverBadge,
@@ -231,28 +231,23 @@ export class ConnectionBroker {
     if (urlError) {
       throw new Error(urlError);
     }
+    if (this.#registry.isReserved(connectTabId)) {
+      throw new Error("This tab already has a connection in progress");
+    }
     const pending: PendingConnection = {
       grantId: options.grantId,
       cancelled: false,
     };
     this.#pending.add(pending);
     await this.#registry.reserve(connectTabId);
-    await this.#groups.ungroup(connectTabId);
-    let channel: RelayChannel;
     try {
-      channel = await this.#openChannel(relayUrl);
+      await this.#groups.ungroup(connectTabId);
+      const channel = await this.#openChannel(relayUrl);
       pending.channel = channel;
       if (pending.cancelled) {
         channel.close("Grant revoked");
         throw new Error("Grant was revoked during connection");
       }
-    } catch (error) {
-      this.#pending.delete(pending);
-      throw error;
-    } finally {
-      this.#registry.unreserve(connectTabId);
-    }
-    try {
       return await this.#attachSession(
         channel,
         options,
@@ -269,8 +264,10 @@ export class ConnectionBroker {
           );
         },
         true,
+        connectTabId,
       );
     } finally {
+      this.#registry.unreserve(connectTabId);
       this.#pending.delete(pending);
     }
   }
@@ -598,6 +595,7 @@ export class ConnectionBroker {
     options: ClientSessionOptions,
     acquireInitialTab: (signal: AbortSignal) => Promise<ChromeTab>,
     createdByExtension: boolean,
+    reservedTabId?: number,
   ): Promise<string> {
     if (channel.closed) {
       throw new Error("Relay channel closed before session attached");
@@ -621,7 +619,6 @@ export class ConnectionBroker {
       const closeExtensionTabs = this.#revokedSessions.delete(session);
       const ownedTabs = this.#registry.ownedTabsOf(session);
       this.#takeovers.delete(sessionId);
-      this.#takeoverLocks.delete(sessionId);
       session.setPausedForTakeover(false);
       this.#sessions.delete(sessionId);
       this.#syncTakeoverTicker();
@@ -653,6 +650,7 @@ export class ConnectionBroker {
       this.#registry.claim(tab, session, {
         announce: true,
         createdByExtension,
+        allowReserved: reservedTabId !== undefined && tab.id === reservedTabId,
       });
       session.didInitialize();
       if (
@@ -723,7 +721,7 @@ export class ConnectionBroker {
     if (signal?.aborted) {
       throw new Error("Session closed while waiting for debuggable tab");
     }
-    if (isDebuggableUrl(initial.url)) {
+    if (isDebuggableTab(initial)) {
       return initial;
     }
     return await new Promise<ChromeTab>((resolve, reject) => {
@@ -749,7 +747,7 @@ export class ConnectionBroker {
         tab: ChromeTab,
       ): void => {
         if (updatedTabId !== tabId) return;
-        if (isDebuggableUrl(tab.url)) {
+        if (isDebuggableTab(tab)) {
           finish(tab);
         }
       };
@@ -760,7 +758,7 @@ export class ConnectionBroker {
       const timer = setTimeout(() => {
         fail(
           new Error(
-            `Connect tab did not leave restricted URL (${initial.url ?? "unknown"}) in time`,
+            `Connect tab did not leave restricted URL (${initial.pendingUrl ?? initial.url ?? "unknown"}) in time`,
           ),
         );
       }, timeoutMs);
@@ -777,7 +775,7 @@ export class ConnectionBroker {
       void this.#api.tabs
         .get(tabId)
         .then((current) => {
-          if (isDebuggableUrl(current.url)) {
+          if (isDebuggableTab(current)) {
             finish(current);
           }
         })

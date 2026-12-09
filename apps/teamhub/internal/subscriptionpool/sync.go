@@ -430,7 +430,8 @@ func reconcileProfileTelemetryState(
 	status := existing.Status
 	cooldown := existing.CooldownUntil
 	lastError := existing.LastError
-	existingBuckets := parseActiveBucketCooldownsJSON(existing.BucketCooldowns, now)
+	storedExistingBuckets := parseStoredBucketCooldownsJSON(existing.BucketCooldowns)
+	existingBuckets := filterFutureBucketCooldowns(storedExistingBuckets, now)
 	buckets := existingBuckets
 
 	reportedStatus := normalizeTelemetryStatus(reported.Status)
@@ -458,32 +459,58 @@ func reconcileProfileTelemetryState(
 		if !keepManualReset {
 			buckets = reportedActiveBuckets
 			switch reportedStatus {
-			case StatusRateLimited:
-				if reported.CooldownUntil != nil && !reported.CooldownUntil.UTC().After(now) {
-					status = StatusReady
-					cooldown = pgtype.Timestamptz{}
-					lastError = ""
-				} else {
-					status = StatusRateLimited
-					if reported.CooldownUntil != nil {
-						cooldown = pgtype.Timestamptz{Time: reported.CooldownUntil.UTC(), Valid: true}
-					} else {
-						cooldown = pgtype.Timestamptz{}
-					}
-					lastError = truncateLastError(reported.LastError)
-				}
 			case StatusAuthExpired:
 				status = StatusAuthExpired
 				cooldown = pgtype.Timestamptz{}
 				buckets = nil
 				lastError = truncateLastError(reported.LastError)
-			case StatusReady:
-				status = StatusReady
-				cooldown = pgtype.Timestamptz{}
-				if len(buckets) == 0 {
-					lastError = ""
-				} else {
+			case StatusRateLimited, StatusReady:
+				// Reconcile status and cooldown_until against active future
+				// bucket cooldowns so clock skew between Daemon and TeamHub
+				// cannot leave a profile as "ready" with an active "all" bucket
+				// or with both primary Antigravity buckets cooling down.
+				allUntil, hasAll := buckets["all"]
+				geminiUntil, hasGemini := buckets["gemini"]
+				threePUntil, has3P := buckets["3p"]
+				switch {
+				case hasAll:
+					status = StatusRateLimited
+					effectiveUntil := allUntil.UTC()
+					if reportedStatus == StatusRateLimited && reported.CooldownUntil != nil && reported.CooldownUntil.UTC().After(effectiveUntil) {
+						effectiveUntil = reported.CooldownUntil.UTC()
+					}
+					cooldown = pgtype.Timestamptz{Time: effectiveUntil, Valid: true}
 					lastError = truncateLastError(reported.LastError)
+				case hasGemini && has3P:
+					earliest := geminiUntil.UTC()
+					if threePUntil.Before(earliest) {
+						earliest = threePUntil.UTC()
+					}
+					status = StatusRateLimited
+					cooldown = pgtype.Timestamptz{Time: earliest, Valid: true}
+					lastError = truncateLastError(reported.LastError)
+				case len(buckets) > 0:
+					status = StatusReady
+					cooldown = pgtype.Timestamptz{}
+					lastError = truncateLastError(reported.LastError)
+				case reportedStatus == StatusRateLimited:
+					if reported.CooldownUntil != nil && !reported.CooldownUntil.UTC().After(now) {
+						status = StatusReady
+						cooldown = pgtype.Timestamptz{}
+						lastError = ""
+					} else {
+						status = StatusRateLimited
+						if reported.CooldownUntil != nil {
+							cooldown = pgtype.Timestamptz{Time: reported.CooldownUntil.UTC(), Valid: true}
+						} else {
+							cooldown = pgtype.Timestamptz{}
+						}
+						lastError = truncateLastError(reported.LastError)
+					}
+				default:
+					status = StatusReady
+					cooldown = pgtype.Timestamptz{}
+					lastError = ""
 				}
 			}
 		}
@@ -514,7 +541,7 @@ func reconcileProfileTelemetryState(
 	bucketsJSON := encodeBucketCooldownsJSON(buckets)
 	changed := status != existing.Status ||
 		!sameTimestamptz(cooldown, existing.CooldownUntil) ||
-		!sameBucketCooldownMaps(buckets, existingBuckets) ||
+		!sameBucketCooldownMaps(buckets, storedExistingBuckets) ||
 		lastError != existing.LastError ||
 		inputTokens != existing.InputTokens ||
 		outputTokens != existing.OutputTokens ||
@@ -523,7 +550,16 @@ func reconcileProfileTelemetryState(
 		!sameTimestamptz(windowResetAt, existing.WindowResetAt) ||
 		!sameTimestamptz(usageUpdatedAt, existing.UsageUpdatedAt)
 
-	recoveredToReady := existing.Enabled && existing.Status != StatusReady && status == StatusReady
+	bucketRecovered := false
+	for bucket := range storedExistingBuckets {
+		if _, stillCooling := buckets[bucket]; !stillCooling {
+			bucketRecovered = true
+			break
+		}
+	}
+	recoveredToReady := existing.Enabled &&
+		status == StatusReady &&
+		(existing.Status != StatusReady || bucketRecovered)
 
 	return mergedTelemetryState{
 		status:              status,
@@ -833,6 +869,32 @@ func ParseBucketCooldownsStringMap(raw map[string]string) map[string]time.Time {
 		if ts := parseOptionalRFC3339(tsRaw); ts != nil {
 			out[key] = ts.UTC()
 		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parseStoredBucketCooldownsJSON(raw []byte) map[string]time.Time {
+	if len(raw) == 0 {
+		return nil
+	}
+	var parsed map[string]string
+	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Time, len(parsed))
+	for bucket, tsRaw := range parsed {
+		key := strings.ToLower(strings.TrimSpace(bucket))
+		if key == "" {
+			continue
+		}
+		ts := parseOptionalRFC3339(tsRaw)
+		if ts == nil {
+			continue
+		}
+		out[key] = ts.UTC()
 	}
 	if len(out) == 0 {
 		return nil

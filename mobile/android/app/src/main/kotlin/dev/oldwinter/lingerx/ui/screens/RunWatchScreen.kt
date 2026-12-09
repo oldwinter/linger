@@ -1,0 +1,624 @@
+package dev.oldwinter.lingerx.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.ActionResponseDto
+import dev.oldwinter.lingerx.core.AgentRuntimePlanStepDto
+import dev.oldwinter.lingerx.core.ElapsedSpan
+import dev.oldwinter.lingerx.core.ResolvedAvatarDto
+import dev.oldwinter.lingerx.core.RoomRunStatusDto
+import dev.oldwinter.lingerx.core.RunActivity
+import dev.oldwinter.lingerx.core.RunActivityFilter
+import dev.oldwinter.lingerx.core.RunElapsed
+import dev.oldwinter.lingerx.core.RunPresentationFold
+import dev.oldwinter.lingerx.core.RunStatus
+import dev.oldwinter.lingerx.core.RunTone
+import dev.oldwinter.lingerx.core.RunWatchController
+import dev.oldwinter.lingerx.core.runCoreGateway
+import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
+import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownHairline
+import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
+import dev.oldwinter.lingerx.ui.components.TownTabItem
+import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
+import dev.oldwinter.lingerx.ui.theme.TownTheme
+import dev.oldwinter.lingerx.ui.theme.tabular
+import kotlinx.coroutines.flow.Flow
+import java.time.Instant
+
+/**
+ * Live Run Watch: streamed presentation output, Execution Plan checklist,
+ * expandable Tool and Activity timeline, Stop Run with confirmation, and
+ * Redeliver Unconfirmed Inputs. Flush Town Paper list grammar on canvasFlush.
+ */
+@Composable
+fun RunWatchScreen(
+    roomId: String,
+    runId: String,
+    runMeta: RoomRunStatusDto?,
+    roomName: String,
+    agentAvatar: ResolvedAvatarDto?,
+    nativeCoreActive: Boolean,
+    dirtyScopes: Flow<List<String>>,
+    onBack: () -> Unit,
+    onShowToast: (message: String, isError: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val scope = rememberCoroutineScope()
+    val controller = remember(roomId, runId, nativeCoreActive) {
+        RunWatchController(scope, roomId, runId, runCoreGateway(nativeCoreActive))
+    }
+    val state by controller.state.collectAsState()
+
+    LaunchedEffect(controller) {
+        controller.open()
+        dirtyScopes.collect { controller.onDirty(it) }
+    }
+
+    val model = remember(state.events, runMeta) { RunPresentationFold.fold(state.events, runMeta) }
+    var showStopSheet by remember { mutableStateOf(false) }
+    var activityFilter by rememberSaveable { mutableStateOf(RunActivityFilter.ALL) }
+    val expanded = remember(runId) { mutableStateMapOf<String, Boolean>() }
+
+    val stopRequestedToast = stringResource(R.string.runwatch_stop_requested_toast)
+    val redeliveredToast = stringResource(R.string.runwatch_redelivered_toast)
+    fun report(resp: ActionResponseDto, okMessage: String) {
+        if (resp.ok) {
+            onShowToast(okMessage, false)
+        } else {
+            resp.message?.takeIf { it.isNotBlank() }?.let { onShowToast(it, true) }
+        }
+    }
+
+    val agentName = runMeta?.agent?.displayName?.takeIf { it.isNotBlank() }
+        ?: stringResource(R.string.runwatch_title)
+    val elapsed = runMeta?.let { elapsedLabel(it.createdAt) }
+        ?: stringResource(R.string.runwatch_live)
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.canvasFlush),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(start = 4.dp, end = 6.dp, top = 4.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TownCompactIconButton(
+                iconRes = R.drawable.ic_town_back,
+                contentDescription = stringResource(R.string.runwatch_back_a11y),
+                onClick = {
+                    haptics?.tick()
+                    onBack()
+                },
+            )
+            TownAgentAvatar(
+                resolved = agentAvatar,
+                fallbackSeed = runMeta?.agent?.id?.ifBlank { agentName } ?: agentName,
+                contentDescription = agentName,
+                size = 30.dp,
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = agentName,
+                    style = TownTheme.typography.subScreenTitle,
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = listOfNotNull(
+                        roomName.takeIf { it.isNotBlank() },
+                        stringResource(R.string.runwatch_header_meta, runId.takeLast(8), elapsed),
+                    ).joinToString(" \u00B7 "),
+                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                    color = colors.inkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            TownBadge(
+                label = runStatusLabel(model.statusKey),
+                dotColor = runToneColor(model.tone),
+            )
+            TownCompactIconButton(
+                iconRes = R.drawable.ic_town_refresh,
+                contentDescription = stringResource(R.string.runwatch_sync_a11y),
+                onClick = {
+                    haptics?.tick()
+                    controller.sync()
+                },
+            )
+        }
+        TownHairline(color = colors.borderHairline)
+
+        val visibleActivities = RunPresentationFold.filter(model.activities, activityFilter)
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(bottom = 28.dp),
+        ) {
+            item(key = "status") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (model.statusDetail.isNotBlank()) {
+                        Text(
+                            text = model.statusDetail,
+                            style = TownTheme.typography.body,
+                            color = colors.inkSecondary,
+                        )
+                    }
+                    if (model.failureCode.isNotBlank()) {
+                        Text(
+                            text = stringResource(R.string.runwatch_failure, model.failureCode),
+                            style = TownTheme.typography.meta,
+                            color = colors.danger,
+                        )
+                    }
+                    if (model.isLive) {
+                        TownDestructiveButton(
+                            label = stringResource(R.string.runwatch_stop_run),
+                            onClick = { showStopSheet = true },
+                            loading = state.stopping,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (model.unconfirmedCount > 0) {
+                        TownSecondaryButton(
+                            label = stringResource(R.string.runwatch_redeliver),
+                            onClick = { controller.redeliver { report(it, redeliveredToast) } },
+                            loading = state.redelivering,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                TownHairline(startInset = 16.dp, endInset = 16.dp)
+            }
+
+            if (model.planSteps.isNotEmpty()) {
+                item(key = "plan") {
+                    RunSection(title = stringResource(R.string.runwatch_plan_title)) {
+                        if (model.planExplanation.isNotBlank()) {
+                            Text(
+                                text = model.planExplanation,
+                                style = TownTheme.typography.meta,
+                                color = colors.inkMuted,
+                            )
+                        }
+                        model.planSteps.forEach { PlanStepRow(it) }
+                    }
+                    TownHairline(startInset = 16.dp, endInset = 16.dp)
+                }
+            }
+
+            if (model.outputText.isNotBlank()) {
+                item(key = "output") {
+                    RunSection(title = stringResource(R.string.runwatch_output_title)) {
+                        SelectionContainer {
+                            Text(
+                                text = model.outputText,
+                                style = TownTheme.typography.body,
+                                color = colors.ink,
+                            )
+                        }
+                    }
+                    TownHairline(startInset = 16.dp, endInset = 16.dp)
+                }
+            }
+
+            item(key = "activities_header") {
+                val allExpanded = model.activities.isNotEmpty() && model.activities.all { expanded[it.id] == true }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 4.dp, top = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.runwatch_activities_title).uppercase(),
+                        style = TownTheme.typography.eyebrow,
+                        color = colors.inkMuted,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (model.activities.isNotEmpty()) {
+                        Text(
+                            text = stringResource(
+                                if (allExpanded) R.string.runwatch_collapse_all else R.string.runwatch_expand_all,
+                            ),
+                            style = TownTheme.typography.badge,
+                            color = colors.inkSecondary,
+                            modifier = Modifier
+                                .heightIn(min = TownTheme.spacing.touchTarget)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(role = Role.Button) {
+                                    haptics?.tick()
+                                    model.activities.forEach { expanded[it.id] = !allExpanded }
+                                }
+                                .padding(horizontal = 12.dp, vertical = 14.dp),
+                        )
+                    }
+                }
+                if (model.activities.isNotEmpty()) {
+                    TownUnderlineTabs(
+                        tabs = listOf(
+                            TownTabItem(RunActivityFilter.ALL.name, stringResource(R.string.runwatch_filter_all), model.activities.size),
+                            TownTabItem(
+                                RunActivityFilter.RUNNING.name,
+                                stringResource(R.string.runwatch_filter_running),
+                                model.activities.count { it.isRunning },
+                            ),
+                            TownTabItem(
+                                RunActivityFilter.FAILED.name,
+                                stringResource(R.string.runwatch_filter_failed),
+                                model.activities.count { it.isFailed },
+                            ),
+                        ),
+                        selectedKey = activityFilter.name,
+                        onSelect = { activityFilter = RunActivityFilter.valueOf(it) },
+                    )
+                }
+            }
+
+            when {
+                model.activities.isEmpty() -> item(key = "activities_empty") {
+                    RunEmptyLine(stringResource(R.string.runwatch_activities_empty))
+                }
+                visibleActivities.isEmpty() -> item(key = "activities_filter_empty") {
+                    RunEmptyLine(stringResource(R.string.runwatch_filter_empty))
+                }
+                else -> items(items = visibleActivities, key = { "act_${it.id}" }) { act ->
+                    ActivityRow(
+                        activity = act,
+                        expanded = expanded[act.id] == true,
+                        onToggle = {
+                            haptics?.tick()
+                            expanded[act.id] = expanded[act.id] != true
+                        },
+                    )
+                    TownHairline(startInset = 16.dp, endInset = 16.dp)
+                }
+            }
+        }
+    }
+
+    if (showStopSheet) {
+        RunStopConfirmSheet(
+            body = stringResource(R.string.runwatch_stop_body),
+            onDismiss = { showStopSheet = false },
+            onConfirm = {
+                showStopSheet = false
+                controller.stopRun { report(it, stopRequestedToast) }
+            },
+        )
+    }
+}
+
+/** Shared Stop Run / Cancel Task confirmation sheet (destructive confirm fires a haptic). */
+@Composable
+fun RunStopConfirmSheet(
+    body: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+    title: String = stringResource(R.string.runwatch_stop_title),
+    confirmLabel: String = stringResource(R.string.runwatch_stop_now),
+) {
+    TownModalSheet(
+        onDismissRequest = onDismiss,
+        title = title,
+    ) {
+        Text(
+            text = body,
+            style = TownTheme.typography.body,
+            color = TownTheme.colors.inkSecondary,
+            modifier = Modifier.padding(bottom = 16.dp),
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            TownDestructiveButton(
+                label = confirmLabel,
+                onClick = onConfirm,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            TownSecondaryButton(
+                label = stringResource(R.string.runwatch_keep_running),
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+/**
+ * Quiet one-line Room Chat banner for the room's active (or just aborted) run.
+ * Renders nothing when the room has no such run.
+ */
+@Composable
+fun RunWatchChatBanner(
+    runs: List<RoomRunStatusDto>,
+    onOpenRunWatch: (runId: String) -> Unit,
+) {
+    val run = RunPresentationFold.bannerRun(runs) ?: return
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val name = run.agent.displayName.ifBlank { stringResource(R.string.common_default_agent) }
+    val active = run.isActive
+    val elapsed = elapsedLabel(run.createdAt)
+    val message = if (active) {
+        if (elapsed != null) {
+            stringResource(R.string.runwatch_banner_working, name, elapsed)
+        } else {
+            "$name \u00B7 ${runStatusLabel("working")}"
+        }
+    } else {
+        stringResource(R.string.runwatch_banner_stopped, name)
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .clickable(role = Role.Button) {
+                haptics?.tick()
+                onOpenRunWatch(run.runId)
+            }
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(if (active) colors.infoDot else colors.warn),
+        )
+        Text(
+            text = message,
+            style = TownTheme.typography.meta,
+            color = colors.inkSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = stringResource(if (active) R.string.runwatch_banner_watch else R.string.runwatch_banner_view),
+            style = TownTheme.typography.badge,
+            color = colors.ink,
+            maxLines = 1,
+        )
+        TownIcon(
+            resId = R.drawable.ic_town_chevron_right,
+            contentDescription = null,
+            size = 12.dp,
+            tint = colors.inkMuted,
+        )
+    }
+    TownHairline(color = colors.borderHairline)
+}
+
+@Composable
+private fun RunSection(title: String, content: @Composable () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = title.uppercase(),
+            style = TownTheme.typography.eyebrow,
+            color = TownTheme.colors.inkMuted,
+        )
+        content()
+    }
+}
+
+@Composable
+private fun RunEmptyLine(text: String) {
+    Text(
+        text = text,
+        style = TownTheme.typography.meta,
+        color = TownTheme.colors.inkMuted,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+    )
+}
+
+@Composable
+private fun PlanStepRow(step: AgentRuntimePlanStepDto) {
+    val colors = TownTheme.colors
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        when (step.status) {
+            "completed" -> TownIcon(
+                resId = R.drawable.ic_town_check,
+                contentDescription = runStatusLabel(RunStatus.COMPLETED),
+                size = 16.dp,
+                tint = colors.successDot,
+            )
+            "in_progress" -> Box(
+                modifier = Modifier.size(16.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(colors.infoDot),
+                )
+            }
+            else -> Box(
+                modifier = Modifier
+                    .size(14.dp)
+                    .border(1.dp, colors.inkSubtle, CircleShape),
+            )
+        }
+        Text(
+            text = step.content,
+            style = TownTheme.typography.body.copy(
+                fontWeight = if (step.status == "in_progress") FontWeight.SemiBold else FontWeight.Normal,
+            ),
+            color = if (step.status == "completed") colors.inkMuted else colors.ink,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun ActivityRow(
+    activity: RunActivity,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    val (label, dot) = when {
+        activity.isRunning -> runStatusLabel("running") to colors.infoDot
+        activity.isSucceeded -> runStatusLabel(activity.outcome) to colors.successDot
+        else -> runStatusLabel(activity.outcome) to colors.dangerDot
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .clickable(role = Role.Button, onClick = onToggle)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TownIcon(
+                resId = if (expanded) R.drawable.ic_town_chevron_down else R.drawable.ic_town_chevron_right,
+                contentDescription = null,
+                size = 13.dp,
+                tint = colors.inkMuted,
+            )
+            Text(
+                text = activity.title.ifBlank { activity.kind },
+                style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.Medium),
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            TownBadge(label = label, dotColor = dot)
+        }
+        if (activity.detail.isNotBlank()) {
+            Text(
+                text = activity.detail,
+                style = TownTheme.typography.meta,
+                color = colors.inkMuted,
+                maxLines = if (expanded) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 21.dp),
+            )
+        }
+        AnimatedVisibility(visible = expanded) {
+            Column(
+                modifier = Modifier.padding(start = 21.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                activity.blocks.map { it.displayText }.filter { it.isNotBlank() }.forEach { text ->
+                    SelectionContainer {
+                        Text(
+                            text = text,
+                            style = TownTheme.typography.code.copy(fontSize = 11.sp, lineHeight = 16.sp),
+                            color = colors.codePlateInk,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.codePlateBg)
+                                .border(0.75.dp, colors.codePlateBorder, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 11.dp, vertical = 9.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun runStatusLabel(key: String): String = when (key) {
+    "working" -> stringResource(R.string.runwatch_status_working)
+    RunStatus.ACTIVE -> stringResource(R.string.runwatch_status_active)
+    "running" -> stringResource(R.string.runwatch_status_running)
+    RunStatus.COMPLETED -> stringResource(R.string.runwatch_status_completed)
+    "succeeded" -> stringResource(R.string.runwatch_status_succeeded)
+    RunStatus.ABORTED -> stringResource(R.string.runwatch_status_aborted)
+    "stopped" -> stringResource(R.string.runwatch_status_stopped)
+    "failed", "error" -> stringResource(R.string.runwatch_status_failed)
+    else -> key.replace('_', ' ').replaceFirstChar { it.uppercase() }
+}
+
+@Composable
+fun runToneColor(tone: RunTone): Color = when (tone) {
+    RunTone.INFO -> TownTheme.colors.infoDot
+    RunTone.SUCCESS -> TownTheme.colors.successDot
+    RunTone.WARNING -> TownTheme.colors.warn
+    RunTone.DANGER -> TownTheme.colors.dangerDot
+}
+
+@Composable
+fun elapsedLabel(startIso: String): String? = when (val span = RunElapsed.since(startIso, Instant.now())) {
+    is ElapsedSpan.Seconds -> stringResource(R.string.runwatch_elapsed_seconds, span.seconds.toInt())
+    is ElapsedSpan.Minutes -> stringResource(R.string.runwatch_elapsed_minutes, span.minutes.toInt())
+    is ElapsedSpan.Hours -> stringResource(R.string.runwatch_elapsed_hours, span.hours.toInt(), span.minutes.toInt())
+    null -> null
+}

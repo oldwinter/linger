@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 const maxRuntimeFailureDetailRunes = 500
@@ -83,4 +85,51 @@ func hasControlChar(value string) bool {
 		}
 	}
 	return false
+}
+
+// ExtractPublicRuntimeFailure returns the strictly validated public failure
+// recorded on a failed Run terminal, or nil when absent or invalid. Raw
+// terminal.error text is never surfaced through this helper.
+func ExtractPublicRuntimeFailure(raw json.RawMessage) *PublicRuntimeFailure {
+	if len(raw) == 0 {
+		return nil
+	}
+	failure, err := terminalRuntimeFailure(raw)
+	if err != nil {
+		return nil
+	}
+	return failure
+}
+
+// PublicRuntimeFailureModel converts a validated PublicRuntimeFailure into its
+// public OpenAPI schema model.
+func PublicRuntimeFailureModel(failure *PublicRuntimeFailure) *httpapi.AgentRuntimeExecutionFailure {
+	if failure == nil {
+		return nil
+	}
+	model := &httpapi.AgentRuntimeExecutionFailure{
+		Code: httpapi.AgentRuntimeExecutionFailureCode(failure.Code),
+	}
+	if failure.RuntimeType != "" {
+		rt := httpapi.LocalRuntimeType(failure.RuntimeType)
+		model.RuntimeType = &rt
+	}
+	if failure.RuntimeVersion != "" {
+		v := failure.RuntimeVersion
+		model.RuntimeVersion = &v
+	}
+	if failure.Detail != "" {
+		d := failure.Detail
+		model.Detail = &d
+	}
+	if failure.QuotaResetsAt != "" {
+		if parsed, err := time.Parse(time.RFC3339, failure.QuotaResetsAt); err == nil {
+			model.QuotaResetsAt = &parsed
+		}
+	}
+	if failure.ProfileID != "" {
+		p := failure.ProfileID
+		model.ProfileId = &p
+	}
+	return model
 }

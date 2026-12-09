@@ -1706,6 +1706,7 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on("GET", "/v0/rooms/{roomId}/background-tasks", () => ({ items: [] }))
     .on("GET", "/v0/rooms/{roomId}/side-chats", () => ({ items: [] }))
+    .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({ items: [] }))
     .on("GET", "/v0/rooms/{roomId}/queued-messages", () => ({ items: [] }))
     .on(
       "POST",
@@ -1790,6 +1791,42 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
       "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/app-grants",
       () => ({ items: [] }),
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/permissions",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        const platform = computer?.platform ?? "linux";
+        return {
+          host: "desktop",
+          platform,
+          subjects:
+            platform === "darwin"
+              ? [
+                  {
+                    permissions: [
+                      {
+                        id: "screen_recording",
+                        prompt: "available",
+                        relaunch_required: false,
+                        state: "granted",
+                      },
+                      {
+                        id: "accessibility",
+                        prompt: "available",
+                        relaunch_required: false,
+                        state: "granted",
+                      },
+                    ],
+                    subject: "linger",
+                  },
+                ]
+              : [],
+        };
+      },
     )
     .on(
       "DELETE",

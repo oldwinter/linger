@@ -8,13 +8,36 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { tenantRoomActivityQueryKey } from "./room-queries";
 
 export type TenantRunningTask = components["schemas"]["TenantRunningTask"];
+export type TenantFailedRoomRun = components["schemas"]["TenantFailedRoomRun"];
 
 const emptyRoomIds: readonly string[] = [];
+const emptyFailedRooms: readonly TenantFailedRoomRun[] = [];
+const emptyFailedRoomsByRoomId: ReadonlyMap<string, TenantFailedRoomRun> =
+  new Map();
 const emptyRunningTasks: readonly TenantRunningTask[] = [];
 const emptyRunningTasksByRoom: ReadonlyMap<
   string,
   readonly TenantRunningTask[]
 > = new Map();
+
+/**
+ * Indexes failed Rooms by both their visible parent `room_id` and (when
+ * different) their Thread `status_room_id`, so both parent Room rows and child
+ * Thread rows can surface rich failure diagnostics.
+ */
+export function indexFailedRoomsById(
+  failedRooms: readonly TenantFailedRoomRun[],
+): ReadonlyMap<string, TenantFailedRoomRun> {
+  if (failedRooms.length === 0) return emptyFailedRoomsByRoomId;
+  const indexed = new Map<string, TenantFailedRoomRun>();
+  for (const failed of failedRooms) {
+    indexed.set(failed.room_id, failed);
+    if (failed.status_room_id && failed.status_room_id !== failed.room_id) {
+      indexed.set(failed.status_room_id, failed);
+    }
+  }
+  return indexed;
+}
 
 /**
  * Indexes running background Tasks by every Room row that should reflect them
@@ -93,6 +116,9 @@ export function useRoomActivity(
   const rawFailedRoomIds = healthy
     ? (activity.data?.failed_room_ids ?? emptyRoomIds)
     : emptyRoomIds;
+  const rawFailedRooms = healthy
+    ? (activity.data?.failed_rooms ?? emptyFailedRooms)
+    : emptyFailedRooms;
   const runningTasks = healthy
     ? (activity.data?.running_tasks ?? emptyRunningTasks)
     : emptyRunningTasks;
@@ -104,6 +130,18 @@ export function useRoomActivity(
     return rawFailedRoomIds.filter((roomId) => !runningRooms.has(roomId));
   }, [rawFailedRoomIds, runningRoomIds]);
 
+  const failedRooms = useMemo(() => {
+    if (rawFailedRooms.length === 0) return emptyFailedRooms;
+    if (runningRoomIds.length === 0) return rawFailedRooms;
+    const runningRooms = new Set(runningRoomIds);
+    return rawFailedRooms.filter((item) => !runningRooms.has(item.room_id));
+  }, [rawFailedRooms, runningRoomIds]);
+
+  const failedRoomsByRoomId = useMemo(
+    () => indexFailedRoomsById(failedRooms),
+    [failedRooms],
+  );
+
   const runningTasksByRoom = useMemo(
     () => groupRunningTasksByRoom(runningTasks),
     [runningTasks],
@@ -111,6 +149,8 @@ export function useRoomActivity(
 
   return {
     failedRoomIds,
+    failedRooms,
+    failedRoomsByRoomId,
     isHealthy: healthy,
     runningRoomIds,
     runningTasks,

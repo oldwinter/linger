@@ -171,6 +171,7 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["GET", "/v0/tenants/:/agents"],
   ["PATCH", "/v0/tenants/:/agents/:"],
   ["DELETE", "/v0/tenants/:/agents/:"],
+  ["PUT", "/v0/tenants/:/agents/:/avatar"],
   ["GET", "/v0/tenants/:/agents/:/avatar-image"],
   ["GET", "/v0/tenants/:/agents/:/skill-bindings"],
   ["PUT", "/v0/tenants/:/agents/:/skill-bindings/:"],

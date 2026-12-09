@@ -155,6 +155,8 @@ type storedAntigravityVaultAccount struct {
 	Subject         string                                          `json:"subject,omitempty"`
 	AuthMethod      string                                          `json:"auth_method,omitempty"`
 	AccountKeyHash  string                                          `json:"account_key_hash"`
+	RawKeyHash      string                                          `json:"raw_key_hash,omitempty"`
+	PayloadDigest   string                                          `json:"payload_digest,omitempty"`
 	StorageMode     localworkspace.AntigravityCredentialStorageMode `json:"storage_mode"`
 	LastRevision    string                                          `json:"last_revision,omitempty"`
 	Priority        int                                             `json:"priority"`
@@ -176,6 +178,8 @@ type storedAntigravityActiveCache struct {
 	Subject        string                                          `json:"subject,omitempty"`
 	AuthMethod     string                                          `json:"auth_method,omitempty"`
 	AccountKeyHash string                                          `json:"account_key_hash,omitempty"`
+	RawKeyHash     string                                          `json:"raw_key_hash,omitempty"`
+	PayloadDigest  string                                          `json:"payload_digest,omitempty"`
 	StorageMode    localworkspace.AntigravityCredentialStorageMode `json:"storage_mode,omitempty"`
 }
 
@@ -563,7 +567,10 @@ func (v *AntigravityVault) SaveCurrent(
 		return AntigravityVaultSnapshot{}, ErrAntigravityVaultNotSignedIn
 	}
 	rawBytes := cred.RawBytes()
-	summary := cred.Summary
+	rawSummary := cred.Summary
+	rawKeyHash := rawSummary.AccountKeyHash
+	payloadDigest := rawSummary.PayloadDigest
+	summary := rawSummary
 	storageMode := normalizeAntigravityStorageMode(cred.StorageMode)
 
 	// Best-effort Google OIDC userinfo fallback when id_token lacks email or sub.
@@ -597,17 +604,27 @@ func (v *AntigravityVault) SaveCurrent(
 	}
 
 	v.mu.Lock()
+	prevAccounts := cloneStoredVaultAccounts(v.accounts)
+	prevActive := v.active
 	now := v.currentTime()
 	v.clearExpiredCooldownsLocked(now)
 
-	matchIdx := v.findMatchingAccountIndexLocked(summary)
+	matchIdx := v.findMatchingAccountIndexWithRawLocked(summary, rawKeyHash)
 	deduplicated := matchIdx >= 0
 	var targetID string
+	var prevCredBytes []byte
+	var hadPrevCred bool
 
 	if deduplicated {
 		existing := &v.accounts[matchIdx]
 		targetID = existing.ID
+		if existingRaw, readErr := v.readCredentialLocked(targetID); readErr == nil && len(existingRaw) > 0 {
+			prevCredBytes = existingRaw
+			hadPrevCred = true
+		}
 		if err := v.writeCredentialLocked(targetID, rawBytes); err != nil {
+			v.accounts = prevAccounts
+			v.active = prevActive
 			v.mu.Unlock()
 			return AntigravityVaultSnapshot{}, err
 		}
@@ -620,8 +637,16 @@ func (v *AntigravityVault) SaveCurrent(
 		if summary.AuthMethod != "" {
 			existing.AuthMethod = summary.AuthMethod
 		}
-		if summary.AccountKeyHash != "" {
+		if canonicalHash := localworkspace.ComputeAntigravityAccountKeyHash(existing.Subject, existing.Email, rawBytes); canonicalHash != "" {
+			existing.AccountKeyHash = canonicalHash
+		} else if summary.AccountKeyHash != "" {
 			existing.AccountKeyHash = summary.AccountKeyHash
+		}
+		if rawKeyHash != "" {
+			existing.RawKeyHash = rawKeyHash
+		}
+		if payloadDigest != "" {
+			existing.PayloadDigest = payloadDigest
 		}
 		if requestedLabel != "" {
 			existing.DisplayName = requestedLabel
@@ -636,18 +661,25 @@ func (v *AntigravityVault) SaveCurrent(
 			reconcileVaultAccountStatusLocked(existing, now)
 		}
 		existing.UpdatedAt = now
+		v.clearConflictingRevisionLocked(targetID, revision)
 	} else {
 		if len(v.accounts) >= antigravityVaultMaxAccounts {
+			v.accounts = prevAccounts
+			v.active = prevActive
 			v.mu.Unlock()
 			return AntigravityVaultSnapshot{}, ErrAntigravityVaultFull
 		}
 		generatedID, genErr := newAntigravityVaultAccountID()
 		if genErr != nil {
+			v.accounts = prevAccounts
+			v.active = prevActive
 			v.mu.Unlock()
 			return AntigravityVaultSnapshot{}, genErr
 		}
 		targetID = generatedID
 		if err := v.writeCredentialLocked(targetID, rawBytes); err != nil {
+			v.accounts = prevAccounts
+			v.active = prevActive
 			v.mu.Unlock()
 			return AntigravityVaultSnapshot{}, err
 		}
@@ -672,6 +704,8 @@ func (v *AntigravityVault) SaveCurrent(
 			Subject:        summary.Subject,
 			AuthMethod:     summary.AuthMethod,
 			AccountKeyHash: summary.AccountKeyHash,
+			RawKeyHash:     rawKeyHash,
+			PayloadDigest:  payloadDigest,
 			StorageMode:    storageMode,
 			LastRevision:   revision,
 			Priority:       priority,
@@ -680,27 +714,46 @@ func (v *AntigravityVault) SaveCurrent(
 			CreatedAt:      now,
 			UpdatedAt:      now,
 		})
+		v.clearConflictingRevisionLocked(targetID, revision)
 		v.sortLocked()
 	}
 
+	targetIdx := v.indexByIDLocked(targetID)
+	targetAcct := v.accounts[targetIdx]
 	v.active = storedAntigravityActiveCache{
 		Revision:       revision,
 		AccountID:      targetID,
-		Email:          summary.Email,
+		Email:          targetAcct.Email,
 		DisplayName:    v.displayNameByIDLocked(targetID, summary.DisplayName),
-		Subject:        summary.Subject,
-		AuthMethod:     summary.AuthMethod,
-		AccountKeyHash: summary.AccountKeyHash,
+		Subject:        targetAcct.Subject,
+		AuthMethod:     targetAcct.AuthMethod,
+		AccountKeyHash: targetAcct.AccountKeyHash,
+		RawKeyHash:     targetAcct.RawKeyHash,
+		PayloadDigest:  targetAcct.PayloadDigest,
 		StorageMode:    storageMode,
 	}
 	if err := v.saveMetadataLocked(); err != nil {
+		v.accounts = prevAccounts
+		v.active = prevActive
 		if !deduplicated {
 			v.deleteCredentialLocked(targetID)
+		} else if hadPrevCred {
+			_ = v.writeCredentialLocked(targetID, prevCredBytes)
 		}
 		v.mu.Unlock()
 		return AntigravityVaultSnapshot{}, err
 	}
-	snap := v.buildSnapshotLocked(storageMode, revision, true, &summary)
+	snapSummary := summary
+	if targetAcct.Email != "" {
+		snapSummary.Email = targetAcct.Email
+	}
+	if targetAcct.Subject != "" {
+		snapSummary.Subject = targetAcct.Subject
+	}
+	if targetAcct.AccountKeyHash != "" {
+		snapSummary.AccountKeyHash = targetAcct.AccountKeyHash
+	}
+	snap := v.buildSnapshotLocked(storageMode, revision, true, &snapSummary)
 	snap.TargetAccountID = targetID
 	snap.Deduplicated = &deduplicated
 	cb := v.onChange
@@ -710,7 +763,7 @@ func (v *AntigravityVault) SaveCurrent(
 		"account_id", targetID,
 		"deduplicated", deduplicated,
 		"storage_mode", string(storageMode),
-		"account_key_hash", shortVaultDigest(summary.AccountKeyHash),
+		"account_key_hash", shortVaultDigest(targetAcct.AccountKeyHash),
 	)
 	if cb != nil {
 		cb(snap)
@@ -783,7 +836,16 @@ func (v *AntigravityVault) selectUnderSwitchLock(
 		if currentCred, present, readErr := v.switcher.ReadCurrent(ctx, resolvedEnv); readErr == nil && present && currentCred != nil {
 			if storedAccountMatchesSummary(*outgoingMeta, currentCred.Summary) {
 				v.mu.Lock()
-				_ = v.writeCredentialLocked(outgoingMeta.ID, currentCred.RawBytes())
+				if writeErr := v.writeCredentialLocked(outgoingMeta.ID, currentCred.RawBytes()); writeErr == nil {
+					if outIdx := v.indexByIDLocked(outgoingMeta.ID); outIdx >= 0 {
+						if currentCred.Summary.PayloadDigest != "" {
+							v.accounts[outIdx].PayloadDigest = currentCred.Summary.PayloadDigest
+						}
+						if v.accounts[outIdx].RawKeyHash == "" && currentCred.Summary.AccountKeyHash != "" {
+							v.accounts[outIdx].RawKeyHash = currentCred.Summary.AccountKeyHash
+						}
+					}
+				}
 				v.mu.Unlock()
 			}
 		}
@@ -822,9 +884,18 @@ func (v *AntigravityVault) selectUnderSwitchLock(
 			acct.Subject = switchResult.Account.Subject
 		}
 		if switchResult.Account.AccountKeyHash != "" {
+			acct.RawKeyHash = switchResult.Account.AccountKeyHash
+		}
+		if switchResult.Account.PayloadDigest != "" {
+			acct.PayloadDigest = switchResult.Account.PayloadDigest
+		}
+		if canonicalHash := localworkspace.ComputeAntigravityAccountKeyHash(acct.Subject, acct.Email, targetPayload); canonicalHash != "" {
+			acct.AccountKeyHash = canonicalHash
+		} else if acct.AccountKeyHash == "" && switchResult.Account.AccountKeyHash != "" {
 			acct.AccountKeyHash = switchResult.Account.AccountKeyHash
 		}
 		acct.UpdatedAt = now
+		v.clearConflictingRevisionLocked(targetID, revision)
 		targetMeta = cloneStoredVaultAccount(*acct)
 	}
 	v.active = storedAntigravityActiveCache{
@@ -835,6 +906,8 @@ func (v *AntigravityVault) selectUnderSwitchLock(
 		Subject:        firstNonEmptyVaultString(targetMeta.Subject, switchResult.Account.Subject),
 		AuthMethod:     firstNonEmptyVaultString(targetMeta.AuthMethod, switchResult.Account.AuthMethod),
 		AccountKeyHash: firstNonEmptyVaultString(targetMeta.AccountKeyHash, switchResult.Account.AccountKeyHash),
+		RawKeyHash:     firstNonEmptyVaultString(targetMeta.RawKeyHash, switchResult.Account.AccountKeyHash),
+		PayloadDigest:  firstNonEmptyVaultString(targetMeta.PayloadDigest, switchResult.Account.PayloadDigest),
 		StorageMode:    storageMode,
 	}
 	saveErr := v.saveMetadataLocked()
@@ -845,7 +918,7 @@ func (v *AntigravityVault) selectUnderSwitchLock(
 	if summary.Subject == "" {
 		summary.Subject = targetMeta.Subject
 	}
-	if summary.AccountKeyHash == "" {
+	if targetMeta.AccountKeyHash != "" {
 		summary.AccountKeyHash = targetMeta.AccountKeyHash
 	}
 	snap := v.buildSnapshotLocked(storageMode, revision, true, &summary)
@@ -937,6 +1010,7 @@ func (v *AntigravityVault) Update(
 	}
 	updated.UpdatedAt = now
 	prev := cloneStoredVaultAccount(v.accounts[idx])
+	prevActive := v.active
 	v.accounts[idx] = updated
 	if v.active.AccountID == targetID {
 		v.active.DisplayName = updated.DisplayName
@@ -947,6 +1021,7 @@ func (v *AntigravityVault) Update(
 			v.accounts[rollbackIdx] = prev
 			v.sortLocked()
 		}
+		v.active = prevActive
 		v.mu.Unlock()
 		return AntigravityVaultSnapshot{}, err
 	}
@@ -1134,6 +1209,7 @@ func (v *AntigravityVault) ResetCooldown(
 		return AntigravityVaultSnapshot{}, ErrAntigravityVaultNotFound
 	}
 	now := v.currentTime()
+	prev := cloneStoredVaultAccount(v.accounts[idx])
 	acct := &v.accounts[idx]
 	acct.CooldownUntil = nil
 	acct.BucketCooldowns = nil
@@ -1145,6 +1221,7 @@ func (v *AntigravityVault) ResetCooldown(
 	}
 	acct.UpdatedAt = now
 	if err := v.saveMetadataLocked(); err != nil {
+		v.accounts[idx] = prev
 		v.mu.Unlock()
 		return AntigravityVaultSnapshot{}, err
 	}
@@ -1310,6 +1387,7 @@ func (v *AntigravityVault) MarkRateLimitedForBucket(
 	}
 	resetsUTC := clampQuotaReset(resetsAt, now)
 	normBucket := normalizeQuotaBucket("antigravity", bucket)
+	prev := cloneStoredVaultAccount(v.accounts[idx])
 	acct := &v.accounts[idx]
 	if acct.BucketCooldowns == nil {
 		acct.BucketCooldowns = make(map[string]time.Time, 2)
@@ -1324,6 +1402,7 @@ func (v *AntigravityVault) MarkRateLimitedForBucket(
 
 	fallback := v.hasHealthyCandidateForBucketLocked(normBucket, now, acct.ID)
 	if err := v.saveMetadataLocked(); err != nil {
+		v.accounts[idx] = prev
 		v.mu.Unlock()
 		return AntigravityVaultAccount{}, false, err
 	}
@@ -1359,6 +1438,7 @@ func (v *AntigravityVault) MarkAuthExpired(accountID, rawError string) (Antigrav
 		v.mu.Unlock()
 		return AntigravityVaultAccount{}, false, ErrAntigravityVaultNotFound
 	}
+	prev := cloneStoredVaultAccount(v.accounts[idx])
 	acct := &v.accounts[idx]
 	acct.Status = SubscriptionProfileStatusAuthExpired
 	acct.CooldownUntil = nil
@@ -1368,6 +1448,7 @@ func (v *AntigravityVault) MarkAuthExpired(accountID, rawError string) (Antigrav
 
 	fallback := v.hasHealthyCandidateForBucketLocked(AntigravityQuotaBucketAll, now, acct.ID)
 	if err := v.saveMetadataLocked(); err != nil {
+		v.accounts[idx] = prev
 		v.mu.Unlock()
 		return AntigravityVaultAccount{}, false, err
 	}
@@ -1411,6 +1492,7 @@ func (v *AntigravityVault) RecordUsage(accountID string, usageByModel map[string
 		return AntigravityVaultAccount{}, ErrAntigravityVaultNotFound
 	}
 	now := v.currentTime()
+	prev := cloneStoredVaultAccount(v.accounts[idx])
 	acct := &v.accounts[idx]
 	acct.Usage.InputTokens += delta.InputTokens
 	acct.Usage.OutputTokens += delta.OutputTokens
@@ -1419,6 +1501,7 @@ func (v *AntigravityVault) RecordUsage(accountID string, usageByModel map[string
 	acct.Usage.UpdatedAt = &now
 	acct.UpdatedAt = now
 	if err := v.saveMetadataLocked(); err != nil {
+		v.accounts[idx] = prev
 		v.mu.Unlock()
 		return AntigravityVaultAccount{}, err
 	}
@@ -1495,6 +1578,25 @@ func (v *AntigravityVault) resolveActiveLocked(
 	if !present {
 		return "", current
 	}
+	fillFromAccount := func(acct storedAntigravityVaultAccount) (string, AntigravityVaultCurrentAccount) {
+		current.Saved = true
+		current.AccountID = acct.ID
+		current.DisplayName = acct.DisplayName
+		if current.Email == "" {
+			current.Email = acct.Email
+		}
+		if current.Subject == "" {
+			current.Subject = acct.Subject
+		}
+		if current.AuthMethod == "" {
+			current.AuthMethod = acct.AuthMethod
+		}
+		if acct.AccountKeyHash != "" {
+			current.AccountKeyHash = acct.AccountKeyHash
+		}
+		return acct.ID, current
+	}
+
 	if liveSummary != nil {
 		current.Email = liveSummary.Email
 		current.DisplayName = liveSummary.DisplayName
@@ -1502,68 +1604,71 @@ func (v *AntigravityVault) resolveActiveLocked(
 		current.AuthMethod = liveSummary.AuthMethod
 		current.AccountKeyHash = liveSummary.AccountKeyHash
 		if idx := v.findMatchingAccountIndexLocked(*liveSummary); idx >= 0 {
-			acct := v.accounts[idx]
-			current.Saved = true
-			current.AccountID = acct.ID
-			current.DisplayName = acct.DisplayName
-			if current.Email == "" {
-				current.Email = acct.Email
+			return fillFromAccount(v.accounts[idx])
+		}
+		// Fall back to persisted active revision / account LastRevision when an
+		// OIDC-enriched account lacks RawKeyHash/PayloadDigest (for example
+		// metadata saved before raw fingerprints were recorded) and the live
+		// summary does not contradict the matched account.
+		if revision != "" && v.active.Revision == revision && v.active.AccountID != "" {
+			if idx := v.indexByIDLocked(v.active.AccountID); idx >= 0 {
+				acct := v.accounts[idx]
+				if summaryCompatibleWithStoredAccount(acct, *liveSummary) {
+					return fillFromAccount(acct)
+				}
 			}
-			if current.Subject == "" {
-				current.Subject = acct.Subject
+		}
+		if revision != "" {
+			for _, acct := range v.accounts {
+				if acct.LastRevision == revision && summaryCompatibleWithStoredAccount(acct, *liveSummary) {
+					return fillFromAccount(acct)
+				}
 			}
-			if current.AuthMethod == "" {
-				current.AuthMethod = acct.AuthMethod
-			}
-			return acct.ID, current
 		}
 		return "", current
 	}
 
-	// Zero-prompt macOS Keychain matching via revision fingerprint cache.
-	if revision != "" && v.active.Revision == revision {
-		current.Email = v.active.Email
-		current.DisplayName = v.active.DisplayName
-		current.Subject = v.active.Subject
-		current.AuthMethod = v.active.AuthMethod
-		current.AccountKeyHash = v.active.AccountKeyHash
-		if v.active.AccountID != "" {
-			if idx := v.indexByIDLocked(v.active.AccountID); idx >= 0 {
-				acct := v.accounts[idx]
-				current.Saved = true
-				current.AccountID = acct.ID
-				current.DisplayName = acct.DisplayName
-				if current.Email == "" {
-					current.Email = acct.Email
-				}
-				if current.Subject == "" {
-					current.Subject = acct.Subject
-				}
-				if current.AuthMethod == "" {
-					current.AuthMethod = acct.AuthMethod
-				}
-				if current.AccountKeyHash == "" {
-					current.AccountKeyHash = acct.AccountKeyHash
-				}
-				return acct.ID, current
+	// Zero-prompt macOS Keychain matching via persisted active_account_id,
+	// stable revision fingerprint, and write payload digest linkage.
+	if revision != "" && v.active.Revision == revision && v.active.AccountID != "" {
+		if idx := v.indexByIDLocked(v.active.AccountID); idx >= 0 {
+			acct := v.accounts[idx]
+			if v.active.PayloadDigest == "" || acct.PayloadDigest == "" || v.active.PayloadDigest == acct.PayloadDigest {
+				current.Email = v.active.Email
+				current.DisplayName = v.active.DisplayName
+				current.Subject = v.active.Subject
+				current.AuthMethod = v.active.AuthMethod
+				current.AccountKeyHash = v.active.AccountKeyHash
+				return fillFromAccount(acct)
 			}
 		}
 	}
 	if revision != "" {
 		for _, acct := range v.accounts {
 			if acct.LastRevision == revision {
-				current.Saved = true
-				current.AccountID = acct.ID
-				current.Email = acct.Email
-				current.DisplayName = acct.DisplayName
-				current.Subject = acct.Subject
-				current.AuthMethod = acct.AuthMethod
-				current.AccountKeyHash = acct.AccountKeyHash
-				return acct.ID, current
+				return fillFromAccount(acct)
 			}
 		}
 	}
+	if revision != "" && v.active.Revision == revision {
+		current.Email = v.active.Email
+		current.DisplayName = v.active.DisplayName
+		current.Subject = v.active.Subject
+		current.AuthMethod = v.active.AuthMethod
+		current.AccountKeyHash = v.active.AccountKeyHash
+	}
 	return "", current
+}
+
+func (v *AntigravityVault) clearConflictingRevisionLocked(activeID, revision string) {
+	if revision == "" {
+		return
+	}
+	for i := range v.accounts {
+		if v.accounts[i].ID != activeID && v.accounts[i].LastRevision == revision {
+			v.accounts[i].LastRevision = ""
+		}
+	}
 }
 
 func (v *AntigravityVault) buildSnapshotLocked(
@@ -1587,6 +1692,10 @@ func (v *AntigravityVault) buildSnapshotLocked(
 }
 
 func (v *AntigravityVault) findMatchingAccountIndexLocked(summary localworkspace.AntigravityAccountSummary) int {
+	return v.findMatchingAccountIndexWithRawLocked(summary, "")
+}
+
+func (v *AntigravityVault) findMatchingAccountIndexWithRawLocked(summary localworkspace.AntigravityAccountSummary, rawKeyHash string) int {
 	if summary.Subject != "" {
 		for i, acct := range v.accounts {
 			if acct.Subject != "" && acct.Subject == summary.Subject {
@@ -1596,19 +1705,71 @@ func (v *AntigravityVault) findMatchingAccountIndexLocked(summary localworkspace
 	}
 	if summary.Email != "" {
 		for i, acct := range v.accounts {
-			if acct.Email != "" && strings.EqualFold(acct.Email, summary.Email) {
+			if acct.Email != "" && strings.EqualFold(acct.Email, summary.Email) &&
+				(acct.Subject == "" || summary.Subject == "" || acct.Subject == summary.Subject) {
 				return i
 			}
 		}
 	}
 	if summary.AccountKeyHash != "" {
 		for i, acct := range v.accounts {
-			if acct.AccountKeyHash != "" && acct.AccountKeyHash == summary.AccountKeyHash {
+			if acct.AccountKeyHash != "" && acct.AccountKeyHash == summary.AccountKeyHash &&
+				summaryIdentityCompatible(acct, summary) {
+				return i
+			}
+		}
+		for i, acct := range v.accounts {
+			if acct.RawKeyHash != "" && acct.RawKeyHash == summary.AccountKeyHash &&
+				summaryIdentityCompatible(acct, summary) {
+				return i
+			}
+		}
+	}
+	if rawKeyHash != "" && rawKeyHash != summary.AccountKeyHash {
+		for i, acct := range v.accounts {
+			if ((acct.RawKeyHash != "" && acct.RawKeyHash == rawKeyHash) ||
+				(acct.AccountKeyHash != "" && acct.AccountKeyHash == rawKeyHash)) &&
+				summaryIdentityCompatible(acct, summary) {
+				return i
+			}
+		}
+	}
+	if summary.PayloadDigest != "" {
+		for i, acct := range v.accounts {
+			if acct.PayloadDigest != "" && acct.PayloadDigest == summary.PayloadDigest &&
+				summaryIdentityCompatible(acct, summary) {
 				return i
 			}
 		}
 	}
 	return -1
+}
+
+func summaryIdentityCompatible(acct storedAntigravityVaultAccount, summary localworkspace.AntigravityAccountSummary) bool {
+	if acct.Subject != "" && summary.Subject != "" && acct.Subject != summary.Subject {
+		return false
+	}
+	if acct.Email != "" && summary.Email != "" && !strings.EqualFold(acct.Email, summary.Email) {
+		return false
+	}
+	return true
+}
+
+func summaryCompatibleWithStoredAccount(acct storedAntigravityVaultAccount, summary localworkspace.AntigravityAccountSummary) bool {
+	if !summaryIdentityCompatible(acct, summary) {
+		return false
+	}
+	if acct.RawKeyHash != "" && summary.AccountKeyHash != "" &&
+		acct.RawKeyHash != summary.AccountKeyHash &&
+		acct.AccountKeyHash != summary.AccountKeyHash {
+		return false
+	}
+	if acct.PayloadDigest != "" && summary.PayloadDigest != "" &&
+		acct.PayloadDigest != summary.PayloadDigest &&
+		acct.RawKeyHash == "" {
+		return false
+	}
+	return true
 }
 
 func (v *AntigravityVault) displayNameByIDLocked(id, fallback string) string {
@@ -1625,8 +1786,16 @@ func storedAccountMatchesSummary(acct storedAntigravityVaultAccount, summary loc
 	if acct.Email != "" && summary.Email != "" {
 		return strings.EqualFold(acct.Email, summary.Email)
 	}
-	if acct.AccountKeyHash != "" && summary.AccountKeyHash != "" {
-		return acct.AccountKeyHash == summary.AccountKeyHash
+	if summary.AccountKeyHash != "" {
+		if acct.AccountKeyHash != "" && acct.AccountKeyHash == summary.AccountKeyHash {
+			return true
+		}
+		if acct.RawKeyHash != "" && acct.RawKeyHash == summary.AccountKeyHash {
+			return true
+		}
+	}
+	if acct.PayloadDigest != "" && summary.PayloadDigest != "" && acct.PayloadDigest == summary.PayloadDigest {
+		return true
 	}
 	return false
 }
@@ -1696,6 +1865,14 @@ func publicVaultAccount(src storedAntigravityVaultAccount, isActive bool) Antigr
 		dst.Usage.UpdatedAt = &t
 	}
 	return dst
+}
+
+func cloneStoredVaultAccounts(src []storedAntigravityVaultAccount) []storedAntigravityVaultAccount {
+	out := make([]storedAntigravityVaultAccount, len(src))
+	for i := range src {
+		out[i] = cloneStoredVaultAccount(src[i])
+	}
+	return out
 }
 
 func cloneStoredVaultAccount(src storedAntigravityVaultAccount) storedAntigravityVaultAccount {

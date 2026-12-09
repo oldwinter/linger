@@ -113,8 +113,19 @@ export interface DesktopSettings {
 }
 
 export const DEFAULT_QUICK_NOTE_ACCELERATOR = "CommandOrControl+Alt+Shift+N";
+export const DEFAULT_QUICK_PANEL_ACCELERATOR = "CommandOrControl+Alt+Space";
+export const DEFAULT_QUICK_ASK_REASONING_EFFORT = "low";
 
-export interface DesktopQuickNoteShortcutState {
+const REASONING_EFFORT_PREFERENCE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$/u;
+
+/** Validates a Quick Ask reasoning effort preference: `"default"` (follow
+ * Another Me) or a valid runtime reasoning effort token. */
+export function isValidReasoningEffortPreference(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed === "default" || REASONING_EFFORT_PREFERENCE_RE.test(trimmed);
+}
+
+export interface DesktopGlobalShortcutBindingState {
   readonly enabled: boolean;
   readonly accelerator: string;
   readonly defaultAccelerator: string;
@@ -122,10 +133,21 @@ export interface DesktopQuickNoteShortcutState {
   readonly conflict: boolean;
 }
 
-export interface DesktopQuickNoteShortcutPatch {
+export interface DesktopGlobalShortcutBindingPatch {
   readonly enabled?: boolean;
   // Pass null to reset the accelerator back to the non-conflicting default.
   readonly accelerator?: string | null;
+}
+
+export interface DesktopQuickNoteShortcutState extends DesktopGlobalShortcutBindingState {
+  readonly quickPanel: DesktopGlobalShortcutBindingState;
+  readonly quickAskReasoningEffort: string;
+}
+
+export interface DesktopQuickNoteShortcutPatch extends DesktopGlobalShortcutBindingPatch {
+  readonly quickPanel?: DesktopGlobalShortcutBindingPatch;
+  // Pass "default" or null to follow Another Me's primary reasoning effort.
+  readonly quickAskReasoningEffort?: string | null;
 }
 
 export interface DesktopPocketNoteUpdateEvent {
@@ -160,6 +182,49 @@ export type DesktopPermissionId =
   | "accessibility"
   | "microphone";
 
+export type DesktopExtendedPermissionId =
+  | DesktopPermissionId
+  | "automation"
+  | "folders"
+  | "full_disk"
+  | "app_management";
+
+export type DesktopPromptablePermissionId =
+  | DesktopPermissionId
+  | "automation"
+  | "folders";
+
+export type DesktopPermissionStateValue =
+  | "granted"
+  | "denied"
+  | "not_determined"
+  | "unknown";
+
+export type DesktopSigningMode =
+  | "developer-id"
+  | "self-signed"
+  | "adhoc"
+  | "unknown";
+
+export interface DesktopSigningInfo {
+  readonly mode: DesktopSigningMode;
+  readonly stableIdentity: boolean;
+  readonly authority?: string;
+  readonly teamIdentifier?: string;
+}
+
+export interface DesktopPermissionOverviewEntry {
+  readonly id: DesktopExtendedPermissionId;
+  readonly state: DesktopPermissionStateValue;
+  readonly prompt: "available" | "settings_only";
+  readonly relaunch_required: boolean;
+}
+
+export interface DesktopPermissionOverview {
+  readonly signing: DesktopSigningInfo;
+  readonly permissions: readonly DesktopPermissionOverviewEntry[];
+}
+
 // A permission step this app takes on its own Mac. Linger is this app, so
 // every step for it runs here; CuaDriver's own prompt and restart belong to
 // the daemon, so only its System Settings pane opens from here.
@@ -167,16 +232,19 @@ export type DesktopPermissionStep =
   | {
       readonly action: "prompt";
       readonly subject: "linger";
-      readonly permission: DesktopPermissionId;
+      readonly permission: DesktopPromptablePermissionId;
     }
   | {
       readonly action: "open_settings";
       readonly subject: "linger" | "computer_use";
-      readonly permission: DesktopPermissionId;
+      readonly permission: DesktopExtendedPermissionId;
     }
   | { readonly action: "relaunch"; readonly subject: "linger" };
 
 export type UpdateChannel = "stable" | "beta" | "canary";
+export type DesktopReleaseChannel = "stable" | "daily" | "latest";
+export type ConfiguredUpdateChannel = DesktopReleaseChannel | UpdateChannel;
+export type UpdateCheckIntervalMinutes = 60 | 360 | 720 | 1440;
 export type UpdateScope = "shell" | "backend" | "web";
 export type UpdateActionKind =
   | "reload-page"
@@ -237,7 +305,7 @@ export interface DesktopChangelogFeed {
 export interface DesktopVersionInfo {
   readonly shellVersion: string;
   readonly appVersion: string;
-  readonly channel: UpdateChannel;
+  readonly channel: ConfiguredUpdateChannel;
   readonly lastSeenChangelogVersion?: string;
   readonly rollbackNotice?: {
     readonly fromVersion: string;
@@ -295,7 +363,7 @@ export interface DesktopUpdateRollbackCapability {
 export interface DesktopUpdateGuardReport {
   readonly currentVersion: string;
   readonly shellVersion: string;
-  readonly channel: UpdateChannel;
+  readonly channel: ConfiguredUpdateChannel;
   readonly upgradedFrom?: string;
   readonly lastSeenChangelogVersion?: string;
   readonly lastInstall?: {
@@ -329,6 +397,86 @@ export type DesktopRollbackResult =
       readonly manualRecoveryHint?: string;
     };
 
+export type DesktopAboutPathTarget =
+  | "config"
+  | "logs"
+  | "localHome"
+  | "updates";
+export type DesktopAboutLinkTarget = "repo" | "releases" | "issues";
+
+export interface DesktopUpdateDiagnosticsSnapshot {
+  readonly lastCheckedAt?: string;
+  readonly lastSucceededAt?: string;
+  readonly lastChannel?: DesktopReleaseChannel;
+  readonly lastManifestUrl?: string;
+  readonly consecutiveFailures: number;
+  readonly suppressedFailures: number;
+  readonly escalated: boolean;
+  readonly lastError?: string;
+  readonly lastErrorCategory?: string;
+  readonly lastErrorHost?: string;
+  readonly lastHttpStatus?: number;
+  readonly lastUpdateInstall?: {
+    readonly version: string;
+    readonly installedAt: string;
+    readonly forced?: boolean;
+    readonly recoveredAt?: string;
+  };
+}
+
+export interface DesktopAboutInfo {
+  readonly shellVersion: string;
+  readonly appVersion: string;
+  readonly electronVersion: string;
+  readonly nodeVersion: string;
+  readonly chromeVersion: string;
+  readonly platform: "darwin" | "win32" | "linux";
+  readonly arch: string;
+  readonly osRelease: string;
+  readonly isPackaged: boolean;
+  readonly channel: DesktopReleaseChannel;
+  readonly autoCheckUpdates: boolean;
+  readonly updateCheckIntervalMinutes: UpdateCheckIntervalMinutes;
+  readonly autoDownloadUpdates: boolean;
+  readonly autoInstallUpdatesWhenIdle: boolean;
+  readonly updateFeedUrl: string;
+  readonly defaultUpdateFeedUrl: string;
+  readonly customUpdateFeedUrl?: string;
+  readonly updateFeedFromEnv: boolean;
+  readonly updateMirrorUrl?: string;
+  readonly serverUrl?: string;
+  readonly serverMode: "local" | "remote";
+  readonly computerId?: string;
+  readonly installId?: string;
+  readonly daemonRuntime: RuntimeState;
+  readonly daemonBridge: string;
+  readonly activeOperations: number;
+  readonly paths: {
+    readonly userData: string;
+    readonly configFile: string;
+    readonly logsDir: string;
+    readonly updatesDir: string;
+    readonly localHome?: string;
+  };
+  readonly updateDiagnostics: DesktopUpdateDiagnosticsSnapshot;
+  readonly rollbackNotice?: {
+    readonly fromVersion: string;
+    readonly toVersion: string;
+    readonly reason: string;
+  };
+  readonly canRestartApp: boolean;
+}
+
+export interface DesktopUpdatePreferencesPatch {
+  readonly channel?: DesktopReleaseChannel;
+  readonly autoCheckUpdates?: boolean;
+  readonly updateCheckIntervalMinutes?: UpdateCheckIntervalMinutes;
+  readonly autoDownloadUpdates?: boolean;
+  readonly autoInstallUpdatesWhenIdle?: boolean;
+  readonly updateFeedUrl?: string | null;
+  readonly updateMirrorUrl?: string | null;
+}
+
 // The updater's progress as the page sees it; the same states the tray shows.
 export type DesktopUpdateState =
   | { readonly kind: "idle" }
@@ -343,6 +491,8 @@ export type DesktopUpdateState =
       readonly version: string;
       readonly scope?: UpdateScope;
       readonly action?: UpdateActionKind;
+      readonly downloadPending?: boolean;
+      readonly packageSize?: number;
       readonly progress?: {
         readonly bytesDownloaded: number;
         readonly bytesTotal: number;
@@ -487,11 +637,16 @@ export interface LingerDesktopApi {
     cancelDownload?(): Promise<void>;
     // Open the validated release download page in the system browser.
     openDownloadPage?(): Promise<void>;
+    // Download an available update when automatic downloads are turned off.
+    download?(): Promise<void>;
     // Try Again after a failure.
     check(): Promise<void>;
     // V2 modular incremental update controls.
     getInfo?(): Promise<DesktopVersionInfo>;
-    setChannel?(channel: UpdateChannel): Promise<DesktopVersionInfo>;
+    setChannel?(channel: ConfiguredUpdateChannel): Promise<DesktopVersionInfo>;
+    setPreferences?(
+      patch: DesktopUpdatePreferencesPatch,
+    ): Promise<DesktopAboutInfo>;
     reloadPage?(): Promise<void>;
     dismissRollbackNotice?(): Promise<void>;
     // Structured bilingual release notes feed and What's New read tracking.
@@ -500,6 +655,13 @@ export interface LingerDesktopApi {
     // Post-upgrade guard report & verified 1-click previous-version rollback.
     getGuardReport?(): Promise<DesktopUpdateGuardReport>;
     rollbackToPreviousVersion?(): Promise<DesktopRollbackResult>;
+  };
+  // Advanced runtime info, paths, links, and update controls for Settings › About.
+  readonly about?: {
+    getInfo(): Promise<DesktopAboutInfo>;
+    revealPath(target: DesktopAboutPathTarget): Promise<void>;
+    openExternal(target: DesktopAboutLinkTarget): Promise<void>;
+    restartApp(): Promise<void>;
   };
   readonly connectorOAuth: {
     prepare(): Promise<string>;
@@ -577,6 +739,7 @@ export interface LingerDesktopApi {
   // macOS only.
   readonly permissions?: {
     act(step: DesktopPermissionStep): Promise<void>;
+    getOverview?(): Promise<DesktopPermissionOverview>;
   };
   // Native NVIDIA driver update helpers (Windows / Linux). Older desktop apps
   // lack it, so the page falls back to direct browser links and copyable steps.
@@ -805,6 +968,7 @@ export const IPC = {
   pocketNoteUpdated: "pocket-note.updated",
   notificationsBadge: "notifications.badge",
   permissionAct: "permission.act",
+  permissionOverview: "permission.overview",
   driverUpdateCapabilities: "driver-update.capabilities",
   driverUpdateOpenNvidiaApp: "driver-update.open-nvidia-app",
   driverUpdateOpenDownload: "driver-update.open-download",
@@ -833,15 +997,21 @@ export const IPC = {
   updateCancelWait: "update.cancel-wait",
   updateCancelDownload: "update.cancel-download",
   updateOpenDownloadPage: "update.open-download-page",
+  updateDownload: "update.download",
   updateCheck: "update.check",
   updateInfo: "update.info",
   updateSetChannel: "update.set-channel",
+  updateSetPreferences: "update.set-preferences",
   updateReloadPage: "update.reload-page",
   updateDismissRollback: "update.dismiss-rollback",
   updateChangelog: "update.changelog",
   updateMarkChangelogSeen: "update.mark-changelog-seen",
   updateGetGuardReport: "update:get-guard-report",
   updateRollbackToVersion: "update:rollback-to-version",
+  aboutInfo: "about.info",
+  aboutRevealPath: "about.reveal-path",
+  aboutOpenExternal: "about.open-external",
+  aboutRestartApp: "about.restart-app",
   connectorOAuthPrepare: "connector-oauth.prepare",
   connectorOAuthReturn: "connector-oauth.return",
   previewFrameRefused: "preview.frame-refused",

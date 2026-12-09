@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Live Voice real WebRTC states -->
+    <string name="voice_live_status_connecting">正在连接…</string>
+    <string name="voice_live_status_reconnecting">正在重连…</string>
+    <string name="voice_live_status_permission">需要麦克风权限</string>
+    <string name="voice_live_status_policy_blocked">暂不可用</string>
+    <string name="voice_live_status_error">连接异常</string>
+    <string name="voice_live_status_you_speaking">你正在发言</string>
+    <string name="voice_live_captions_waiting">开始说话后，实时字幕会显示在这里。</string>
+    <string name="voice_live_captions_connecting">正在连接麦克风和语音房间…</string>
+    <string name="voice_live_captions_reconnecting">正在重新连接语音房间…</string>
+
+    <!-- Runtime microphone permission recovery -->
+    <string name="voice_live_perm_title">需要麦克风权限</string>
+    <string name="voice_live_perm_body">允许 LingerX 使用麦克风以进行实时语音对话。</string>
+    <string name="voice_live_perm_allow">允许麦克风</string>
+    <string name="voice_live_perm_denied_title">麦克风权限未开启</string>
+    <string name="voice_live_perm_denied_body">麦克风访问已关闭。请在系统设置中开启权限或重试。</string>
+    <string name="voice_live_perm_open_settings">打开设置</string>
+
+    <!-- Voice Media Policy blocked states -->
+    <string name="voice_live_policy_title">实时语音暂不可用</string>
+    <string name="voice_live_policy_unavailable">此主机未启用语音媒体服务。</string>
+    <string name="voice_live_policy_live_disabled">此工作区的语音策略已关闭实时双向语音。</string>
+    <string name="voice_live_policy_xai_missing">实时语音需要在集成设置中配置 xAI API 密钥。</string>
+    <string name="voice_live_policy_soniox_missing">语音听写需要在集成设置中配置 Soniox API 密钥。</string>
+    <string name="voice_live_policy_no_room_agent">请先为此房间添加可用智能体，再开启实时语音。</string>
+    <string name="voice_live_policy_blocked_generic">当前工作区语音策略限制了实时语音。</string>
+
+    <!-- Voice connection errors -->
+    <string name="voice_live_err_title">语音连接中断</string>
+    <string name="voice_live_err_not_connected">请先连接主机，再开启实时语音。</string>
+    <string name="voice_live_err_loopback">主机返回了本机回环 LiveKit 地址，移动设备无法访问，请在主机端配置 LIVEKIT_PUBLIC_URL。</string>
+    <string name="voice_live_err_invalid_endpoint">语音服务返回了无效的 LiveKit 连接地址。</string>
+    <string name="voice_live_err_missing_credentials">语音会话缺少房间地址或访问令牌。</string>
+    <string name="voice_live_err_connect_failed">无法连接到语音房间。</string>
+    <string name="voice_live_err_connection_lost">语音连接已断开。</string>
+    <string name="voice_live_err_runtime_disconnected">语音运行时已从房间断开。</string>
+    <string name="voice_live_err_generic">语音会话发生异常。</string>
+    <string name="voice_live_switch_to_chat">返回文字聊天</string>
+    <string name="voice_live_interrupted_suffix">（已打断）</string>
+
+    <!-- Global in-app update banner -->
+    <string name="update_banner_available">LingerX v%1$s 已发布</string>
+    <string name="update_banner_downloading">正在下载 v%1$s</string>
+    <string name="update_banner_downloading_pct">正在下载 v%1$s · %2$d%%</string>
+    <string name="update_banner_verifying">正在校验 v%1$s…</string>
+    <string name="update_banner_permission">请允许安装应用以完成 v%1$s 更新</string>
+    <string name="update_banner_ready">LingerX v%1$s 已准备就绪</string>
+    <string name="update_banner_action_update">更新</string>
+    <string name="update_banner_action_install">安装</string>
+    <string name="update_banner_action_view">查看</string>
+    <string name="update_banner_later">稍后</string>
+    <string name="update_banner_dismiss_a11y">关闭更新提示</string>
+</resources>

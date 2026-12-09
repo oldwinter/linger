@@ -233,6 +233,7 @@ type App struct {
 	pinnedWidgets              pinnedWidgetService
 	agentPackagePreview        agentPackagePreviewService
 	lifeAlchemy                lifeAlchemyService
+	personalPulse              personalPulseService
 	wikiSyncStoreOverride      wikiSyncStore
 	wikiCorrectionSinkOverride WikiCorrectionSink
 	agentMessages              *agentmessages.Service
@@ -764,6 +765,7 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	a.registerAgentPackages()
 	a.registerPinnedWidgets()
 	a.registerLifeAlchemy()
+	a.registerPersonalPulse()
 	runtimeState.OnLocalComputerOnline(a.agents.EnsureAnotherMe)
 	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineGoogleDirect)
 	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineInterruptResume)

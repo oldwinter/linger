@@ -38,6 +38,7 @@ import { Button, buttonClassName } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { useSecondarySidebarCollapsed } from "@/components/ui/use-sidebar-width";
+import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { cn } from "@/lib/cn";
 import {
   teamHubIdentityQueryOptions,
@@ -813,12 +814,14 @@ function WorkItemsLoadedView({
     { count: orderedItems.length, id: "all", label: t(vm.scopeAll) },
   ];
   const detailDrawerOpen = Boolean(focusedWorkItem && !peekWorkItem);
+  const hasUnifiedToggle = useHasUnifiedSidebarToggle();
   const [sidebarCollapsed, setSidebarCollapsed] = useSecondarySidebarCollapsed(
     tenantId,
     "dashboard",
   );
 
   useEffect(() => {
+    if (hasUnifiedToggle) return;
     function onKeyDown(event: KeyboardEvent) {
       if (
         !(event.metaKey || event.ctrlKey) ||
@@ -834,7 +837,7 @@ function WorkItemsLoadedView({
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [setSidebarCollapsed, sidebarCollapsed]);
+  }, [hasUnifiedToggle, setSidebarCollapsed, sidebarCollapsed]);
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden bg-app-surface">
@@ -859,7 +862,7 @@ function WorkItemsLoadedView({
           {/* Row 1: Title + count + scope segmented tabs on left; View toggle + Export + New issue on right. */}
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-3">
-              {sidebarCollapsed ? (
+              {sidebarCollapsed && !hasUnifiedToggle ? (
                 <button
                   aria-expanded={false}
                   aria-label={t(vm.showDashboardSidebar)}

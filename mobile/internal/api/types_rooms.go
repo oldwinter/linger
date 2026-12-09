@@ -112,10 +112,12 @@ type MessageAttachment struct {
 
 // MessageSegment is one structured text, mention, or inline html_fragment segment of a Message.
 type MessageSegment struct {
-	Type    string    `json:"type"`
-	Content string    `json:"content"`
-	HTML    string    `json:"html,omitempty"`
-	Actor   *ActorRef `json:"actor,omitempty"`
+	Type       string    `json:"type"`
+	Content    string    `json:"content"`
+	HTML       string    `json:"html,omitempty"`
+	Actor      *ActorRef `json:"actor,omitempty"`
+	TargetType string    `json:"target_type,omitempty"`
+	Target     string    `json:"target,omitempty"`
 }
 
 // MessageReaction represents grouped emoji reactions on a Message.

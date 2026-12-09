@@ -1,0 +1,348 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type {
+  AirlockAuditEvent,
+  PendingAirlockDecision,
+  PrivacyRouterClient,
+} from "@/features/privacy-router/api";
+import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
+
+import {
+  AgentMessageAirlockReceiptBadge,
+  BackendAirlockEventsList,
+  ComposerHighRiskSendGuard,
+  RoomAirlockDecisionBanner,
+} from "./airlock-room-feedback";
+import { previewAirlockRedaction } from "./redaction-preview";
+import { useRoomAirlockReceiptAttribution } from "./use-room-airlock-receipts";
+import {
+  purgeVolatileAirlockMessages,
+  recordVolatileAirlockRunReceipt,
+} from "./volatile-airlock-store";
+
+function wrap(ui: ReactNode) {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  });
+  return <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>;
+}
+
+function makeAgentMessage(id: string): TeamHubMessage {
+  return {
+    id,
+    room_id: "room_1",
+    room_seq: 10,
+    tenant_id: "tenant_1",
+    created_at: "2026-12-09T12:00:00Z",
+    message_kind: "conversation",
+    author: {
+      id: "agent_1",
+      tenant_id: "tenant_1",
+      kind: "agent",
+      display_name: "Codex",
+    },
+    raw_message: "Done.",
+    segments: [],
+    attachments: [],
+  };
+}
+
+afterEach(() => {
+  purgeVolatileAirlockMessages();
+});
+
+describe("Airlock room feedback & receipts", () => {
+  it("renders a quiet agent reply receipt badge and expands secret-free category details", () => {
+    const { container, rerender } = render(
+      <AgentMessageAirlockReceiptBadge messageId="msg_agent_1" />,
+    );
+    expect(container.firstChild).toBeNull();
+
+    recordVolatileAirlockRunReceipt({
+      messageId: "msg_agent_1",
+      roomId: "room_1",
+      totalMasked: 3,
+      totalRehydrated: 2,
+      requestCount: 2,
+      entityCounts: { API_KEY: 2, INTERNAL_IP: 1 },
+    });
+
+    rerender(<AgentMessageAirlockReceiptBadge messageId="msg_agent_1" />);
+
+    const toggle = screen.getByRole("button", {
+      name: /Toggle local proxy protection details/i,
+    });
+    expect(toggle).toHaveTextContent(
+      /Protected 3 items before cloud send & restored locally/i,
+    );
+    expect(screen.queryByText(/API Keys ×2/i)).not.toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(screen.getByText(/API Keys ×2/i)).toBeInTheDocument();
+    expect(screen.getByText(/Internal IPs ×1/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Verified by local proxy \(2 requests\)/i),
+    ).toBeInTheDocument();
+  });
+
+  it("attributes new backend proxy events to newly arrived agent replies without tagging historical messages", () => {
+    function Harness({
+      agentWorking,
+      messages,
+      recentEvents,
+      roomId = "room_1",
+    }: {
+      readonly agentWorking: boolean;
+      readonly messages: readonly TeamHubMessage[];
+      readonly recentEvents: readonly AirlockAuditEvent[] | undefined;
+      readonly roomId?: string;
+    }) {
+      useRoomAirlockReceiptAttribution({
+        agentWorking,
+        orderedMessages: messages,
+        recentEvents,
+        roomId,
+      });
+      return (
+        <div>
+          {messages.map((msg) => (
+            <AgentMessageAirlockReceiptBadge key={msg.id} messageId={msg.id} />
+          ))}
+        </div>
+      );
+    }
+
+    const oldMessage = makeAgentMessage("msg_old");
+    const historicalEvent: AirlockAuditEvent = {
+      id: "ev_hist_1",
+      timestamp: "2026-12-09T11:50:00Z",
+      action: "pseudonymize",
+      endpoint: "/v1/messages",
+      total_masked: 4,
+      rehydrated_count: 4,
+      entity_counts: { EMAIL: 4 },
+    };
+
+    const { rerender } = render(
+      <Harness
+        agentWorking={false}
+        messages={[oldMessage]}
+        recentEvents={[historicalEvent]}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", {
+        name: /Toggle local proxy protection details/i,
+      }),
+    ).not.toBeInTheDocument();
+
+    // New backend masking event arrives while agent is running (e.g. tool read .env).
+    const toolEvent: AirlockAuditEvent = {
+      id: "ev_new_1",
+      timestamp: "2026-12-09T12:01:00Z",
+      action: "pseudonymize",
+      endpoint: "/v1/messages",
+      total_masked: 2,
+      rehydrated_count: 1,
+      entity_counts: { API_KEY: 1, INTERNAL_IP: 1 },
+    };
+    rerender(
+      <Harness
+        agentWorking
+        messages={[oldMessage]}
+        recentEvents={[toolEvent, historicalEvent]}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", {
+        name: /Toggle local proxy protection details/i,
+      }),
+    ).not.toBeInTheDocument();
+
+    // Agent reply arrives -> buffered backend receipt attaches immediately.
+    const newReply = makeAgentMessage("msg_new_reply");
+    rerender(
+      <Harness
+        agentWorking={false}
+        messages={[oldMessage, newReply]}
+        recentEvents={[toolEvent, historicalEvent]}
+      />,
+    );
+
+    const toggle = screen.getByRole("button", {
+      name: /Toggle local proxy protection details/i,
+    });
+    expect(toggle).toHaveTextContent(
+      /Protected 2 items before cloud send & restored locally/i,
+    );
+  });
+
+  it("renders ComposerHighRiskSendGuard with mask-and-send, edit, and send-original actions", () => {
+    const pem =
+      "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----";
+    const preview = previewAirlockRedaction(`Please check:\n${pem}`, {
+      policyMode: "standard",
+      blockCategories: ["PRIVATE_KEY"],
+    });
+    const onMaskAndSend = vi.fn();
+    const onEditDraft = vi.fn();
+    const onSendOriginal = vi.fn();
+
+    render(
+      <ComposerHighRiskSendGuard
+        channel={{ kind: "protected", via: "byok" }}
+        onEditDraft={onEditDraft}
+        onMaskAndSend={onMaskAndSend}
+        onSendOriginal={onSendOriginal}
+        preview={preview}
+      />,
+    );
+
+    expect(
+      screen.getByText(/Paused before sending · 1 high-risk item detected/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Private Keys ×1/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Mask & send/i }));
+    expect(onMaskAndSend).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /Back to edit/i }));
+    expect(onEditDraft).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Send original anyway/i }),
+    );
+    expect(onSendOriginal).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles in-flight seamless resume vs timed-out auto-resume in RoomAirlockDecisionBanner", async () => {
+    const submitDecision = vi.fn().mockResolvedValue(undefined);
+    const onAutoResume = vi.fn().mockResolvedValue(undefined);
+    const client: PrivacyRouterClient = {
+      getOverview: vi.fn(),
+      updatePrivacyPolicy: vi.fn(),
+      updateGlossary: vi.fn(),
+      purgeSessionVault: vi.fn(),
+      submitDecision,
+      updateRoutingPolicy: vi.fn(),
+      setReferenceModel: vi.fn(),
+    };
+
+    const inFlightDecision: PendingAirlockDecision = {
+      decision_id: "dec_live_1",
+      session_id: "sess_1",
+      endpoint: "/v1/messages",
+      reason: "blocked_category:PRIVATE_KEY",
+      entity_counts: { PRIVATE_KEY: 1 },
+      choices: ["pseudonymize_and_send", "fallback_local", "abort"],
+      in_flight: true,
+      created_at: "2026-12-09T12:00:00Z",
+    };
+    const timedOutDecision: PendingAirlockDecision = {
+      decision_id: "dec_late_2",
+      session_id: "sess_1",
+      endpoint: "/v1/messages",
+      reason: "blocked_category:PRIVATE_KEY",
+      entity_counts: { PRIVATE_KEY: 1 },
+      choices: ["pseudonymize_and_send", "fallback_local", "abort"],
+      in_flight: false,
+      created_at: "2026-12-09T12:01:00Z",
+    };
+
+    const { rerender } = render(
+      wrap(
+        <RoomAirlockDecisionBanner
+          client={client}
+          computerId="comp_1"
+          decisions={[inFlightDecision]}
+          onAutoResume={onAutoResume}
+          tenantId="tenant_1"
+        />,
+      ),
+    );
+
+    expect(
+      screen.getByText(/Cloud request paused for confirmation/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Live · waiting/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Mask & continue/i }));
+    await waitFor(() =>
+      expect(submitDecision).toHaveBeenCalledWith(
+        "dec_live_1",
+        "pseudonymize_and_send",
+      ),
+    );
+    // In-flight approval unblocks the held request directly without sending a follow-up turn.
+    expect(onAutoResume).not.toHaveBeenCalled();
+
+    rerender(
+      wrap(
+        <RoomAirlockDecisionBanner
+          client={client}
+          computerId="comp_1"
+          decisions={[timedOutDecision]}
+          onAutoResume={onAutoResume}
+          tenantId="tenant_1"
+        />,
+      ),
+    );
+
+    expect(
+      screen.getByText(/High-risk cloud request blocked/i),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: /Mask & auto-resume/i }),
+    );
+    await waitFor(() =>
+      expect(submitDecision).toHaveBeenCalledWith(
+        "dec_late_2",
+        "pseudonymize_and_send",
+      ),
+    );
+    await waitFor(() =>
+      expect(onAutoResume).toHaveBeenCalledWith(timedOutDecision),
+    );
+  });
+
+  it("renders verified backend proxy events list without exposing secrets", () => {
+    render(
+      <BackendAirlockEventsList
+        events={[
+          {
+            id: "ev_1",
+            timestamp: "2026-12-09T12:05:12Z",
+            action: "pseudonymize",
+            endpoint: "/v1/messages",
+            total_masked: 2,
+            rehydrated_count: 1,
+            entity_counts: { API_KEY: 1, PHONE: 1 },
+          },
+          {
+            id: "ev_2",
+            timestamp: "2026-12-09T12:04:00Z",
+            action: "block",
+            endpoint: "/v1/messages",
+            total_masked: 1,
+            rehydrated_count: 0,
+            entity_counts: { PRIVATE_KEY: 1 },
+            blocked_reason: "blocked_category:PRIVATE_KEY",
+          },
+        ]}
+      />,
+    );
+
+    expect(
+      screen.getByText(/Verified local proxy activity/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Hidden 2 items/i)).toBeInTheDocument();
+    expect(screen.getByText(/Restored 1/i)).toBeInTheDocument();
+    expect(screen.getByText(/Paused for confirmation/i)).toBeInTheDocument();
+    expect(screen.getByText(/API Keys ×1/i)).toBeInTheDocument();
+  });
+});

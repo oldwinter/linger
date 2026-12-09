@@ -26,12 +26,14 @@ const (
 )
 
 var (
-	placeholderPattern = regexp.MustCompile(`\{\{[A-Z][A-Z0-9_]{0,31}_[0-9]{1,8}\}\}`)
-	emailPattern       = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}\b`)
-	ipv4Pattern        = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}`)
-	ssnPattern         = regexp.MustCompile(`\b(\d{3})-(\d{2})-(\d{4})\b`)
-	creditCardPattern  = regexp.MustCompile(`(?:\d[ \-]?){12,18}\d`)
-	phonePattern       = regexp.MustCompile(`(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)[\s.\-]?|\d{2,4}[\s.\-])\d{3,4}[\s.\-]\d{4}`)
+	placeholderPattern  = regexp.MustCompile(`\{\{[A-Z][A-Z0-9_]{0,31}_[0-9]{1,8}\}\}`)
+	emailPattern        = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}\b`)
+	ipv4Pattern         = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}`)
+	ssnPattern          = regexp.MustCompile(`\b(\d{3})-(\d{2})-(\d{4})\b`)
+	cnResidentIDPattern = regexp.MustCompile(`[1-8]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]`)
+	creditCardPattern   = regexp.MustCompile(`(?:\d[ \-]?){12,18}\d`)
+	phonePattern        = regexp.MustCompile(`(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)[\s.\-]?|\d{2,4}[\s.\-])\d{3,4}[\s.\-]\d{4}`)
+	cnMobilePattern     = regexp.MustCompile(`(?:\+?86[\s.\-]?)?1[3-9]\d[\s.\-]?\d{4}[\s.\-]?\d{4}`)
 	// ErrNonLoopbackClassifier is returned if a local classifier endpoint is not loopback.
 	ErrNonLoopbackClassifier = errors.New("privacy classifier endpoint must be a loopback address")
 )
@@ -166,7 +168,7 @@ func (c *LocalClassifierClient) Classify(ctx context.Context, text string) ([]Fi
 		"messages": []map[string]string{
 			{
 				"role":    "system",
-				"content": "You are a strict privacy entity classifier. Extract exact verbatim substrings that represent PERSON names, COMPANY names, SECRET credentials, CONTRACT clauses, or proprietary SOURCE_CODE. Return only JSON matching the schema.",
+				"content": "You are a strict bilingual (English and Chinese) privacy entity classifier. Extract exact verbatim substrings that represent private PERSON names, private COMPANY/organization names, SECRET credentials, confidential CONTRACT clauses, or proprietary SOURCE_CODE. Do NOT flag public open-source software, tools, cloud providers, or technical terms (such as React, Tailscale, Docker, PostgreSQL, Linux, GitHub, AWS). Return only JSON matching the schema.",
 			},
 			{
 				"role":    "user",
@@ -387,6 +389,7 @@ func (d *HybridDetector) Detect(ctx context.Context, text string) DetectResult {
 	raw = append(raw, detectEmails(text)...)
 	raw = append(raw, detectCreditCards(text)...)
 	raw = append(raw, detectSSNs(text)...)
+	raw = append(raw, detectCNResidentIDs(text)...)
 	raw = append(raw, detectPhones(text)...)
 	raw = append(raw, detectGlossary(text, glossary)...)
 
@@ -593,6 +596,12 @@ func classifyKnownToken(token string) (EntityCategory, string, RiskLevel) {
 	if strings.HasPrefix(token, "AKIA") && len(token) == 20 && isUpperAlphaNum(token) {
 		return CategoryAPIKey, "AWS_ACCESS_KEY", RiskHigh
 	}
+	if strings.HasPrefix(token, "LTAI") && len(token) >= 16 && len(token) <= 28 && isAlphaNumStr(token) {
+		return CategoryAPIKey, "ALIBABA_ACCESS_KEY", RiskHigh
+	}
+	if strings.HasPrefix(token, "AKID") && len(token) == 36 && isAlphaNumStr(token) {
+		return CategoryAPIKey, "TENCENT_SECRET_ID", RiskHigh
+	}
 	if strings.HasPrefix(token, "AIza") && len(token) == 39 {
 		return CategoryAPIKey, "GOOGLE_API_KEY", RiskHigh
 	}
@@ -719,11 +728,12 @@ func detectInternalIPs(input string) []Finding {
 	var findings []Finding
 	for _, m := range matches {
 		start, end := m[0], m[1]
-		// Ensure it is not embedded inside a longer dotted version or identifier (e.g. v10.0.0.1 or 10.0.1.2.3).
+		// Ensure it is not embedded inside a longer dotted version or identifier (e.g. v10.0.0.1 or 10.0.1.2.3),
+		// while still matching an IP followed by a sentence-ending period ("reach 172.20.4.18.").
 		if start > 0 && (isAlphaNum(input[start-1]) || input[start-1] == '.') {
 			continue
 		}
-		if end < len(input) && (isAlphaNum(input[end]) || input[end] == '.') {
+		if end < len(input) && (isAlphaNum(input[end]) || (input[end] == '.' && end+1 < len(input) && isAlphaNum(input[end+1]))) {
 			continue
 		}
 		raw := input[start:end]
@@ -888,40 +898,110 @@ func detectSSNs(input string) []Finding {
 	return findings
 }
 
-func detectPhones(input string) []Finding {
-	matches := phonePattern.FindAllStringIndex(input, -1)
+func detectCNResidentIDs(input string) []Finding {
+	matches := cnResidentIDPattern.FindAllStringIndex(input, -1)
 	if len(matches) == 0 {
 		return nil
 	}
 	var findings []Finding
 	for _, m := range matches {
 		start, end := m[0], m[1]
-		if start > 0 && (isAlphaNum(input[start-1]) || input[start-1] == '-' || input[start-1] == '.') {
+		if start > 0 && (isAlphaNum(input[start-1]) || input[start-1] == '-') {
 			continue
 		}
-		if end < len(input) && (isAlphaNum(input[end]) || input[end] == '-' || input[end] == '.') {
+		if end < len(input) && (isAlphaNum(input[end]) || input[end] == '-') {
 			continue
 		}
 		raw := input[start:end]
-		digits := extractDigits(raw)
-		if len(digits) < 10 || len(digits) > 15 {
-			continue
-		}
-		// Reject dotted IPv4 lookalikes.
-		if strings.Count(raw, ".") >= 3 {
+		if !isValidCNResidentID(raw) {
 			continue
 		}
 		findings = append(findings, Finding{
 			Start:      start,
 			End:        end,
-			Category:   CategoryPhone,
-			Label:      "PHONE_NUMBER",
+			Category:   CategorySSN,
+			Label:      "CN_RESIDENT_ID",
 			Value:      raw,
-			Risk:       RiskMedium,
-			Confidence: 0.90,
+			Risk:       RiskHigh,
+			Confidence: 0.98,
 			Source:     SourceDeterministic,
 		})
 	}
+	return findings
+}
+
+var cnIDWeights = [17]int{7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2}
+
+const cnIDCheckChars = "10X98765432"
+
+func isValidCNResidentID(id string) bool {
+	if len(id) != 18 {
+		return false
+	}
+	sum := 0
+	for i := 0; i < 17; i++ {
+		if !isDigit(id[i]) {
+			return false
+		}
+		sum += int(id[i]-'0') * cnIDWeights[i]
+	}
+	year := int(id[6]-'0')*1000 + int(id[7]-'0')*100 + int(id[8]-'0')*10 + int(id[9]-'0')
+	month := int(id[10]-'0')*10 + int(id[11]-'0')
+	day := int(id[12]-'0')*10 + int(id[13]-'0')
+	dt := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
+	if dt.Year() != year || int(dt.Month()) != month || dt.Day() != day {
+		return false
+	}
+	last := id[17]
+	if last == 'x' {
+		last = 'X'
+	}
+	return last == cnIDCheckChars[sum%11]
+}
+
+func detectPhones(input string) []Finding {
+	var findings []Finding
+	appendMatches := func(matches [][]int, minDigits, maxDigits int, label string) {
+		for _, m := range matches {
+			start, end := m[0], m[1]
+			if start > 0 && (isAlphaNum(input[start-1]) || input[start-1] == '-') {
+				continue
+			}
+			if start > 0 && input[start-1] == '.' && (start >= 2 && isAlphaNum(input[start-2])) {
+				continue
+			}
+			if start > 0 && input[start-1] == '+' && input[start] != '+' {
+				continue
+			}
+			if end < len(input) && (isAlphaNum(input[end]) || input[end] == '-') {
+				continue
+			}
+			if end < len(input) && input[end] == '.' && (end+1 < len(input) && isAlphaNum(input[end+1])) {
+				continue
+			}
+			raw := input[start:end]
+			digits := extractDigits(raw)
+			if len(digits) < minDigits || len(digits) > maxDigits {
+				continue
+			}
+			// Reject dotted IPv4 lookalikes.
+			if strings.Count(raw, ".") >= 3 {
+				continue
+			}
+			findings = append(findings, Finding{
+				Start:      start,
+				End:        end,
+				Category:   CategoryPhone,
+				Label:      label,
+				Value:      raw,
+				Risk:       RiskMedium,
+				Confidence: 0.90,
+				Source:     SourceDeterministic,
+			})
+		}
+	}
+	appendMatches(phonePattern.FindAllStringIndex(input, -1), 10, 15, "PHONE_NUMBER")
+	appendMatches(cnMobilePattern.FindAllStringIndex(input, -1), 11, 13, "CN_MOBILE_NUMBER")
 	return findings
 }
 
@@ -998,6 +1078,18 @@ func isAlphaNum(c byte) bool {
 
 func isDigit(c byte) bool {
 	return c >= '0' && c <= '9'
+}
+
+func isAlphaNumStr(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isAlphaNum(s[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func isUpperAlphaNum(s string) bool {

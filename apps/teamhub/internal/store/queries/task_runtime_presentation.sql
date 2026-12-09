@@ -34,7 +34,7 @@ WHERE link.work_item_id=sqlc.arg(task_id)::text AND link.link_type='work'
   AND room_actor_participating(room.id,caller.id);
 
 -- name: ListTaskRuntimePresentationRuns :many
-SELECT run.run_id,run.status,run.status_room_id::text AS room_id,run.created_at,run.updated_at,
+SELECT run.run_id,run.status,run.status_room_id::text AS room_id,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,
        context.agent_actor_id,actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=run.run_id),0)::bigint AS event_ordinal,

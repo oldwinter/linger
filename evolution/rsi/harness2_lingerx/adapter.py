@@ -9,6 +9,7 @@ and .codex/hooks.json).
 from __future__ import annotations
 
 import ast
+import functools
 import json
 import os
 import re
@@ -204,7 +205,6 @@ _SAFE_HOOK_IMPORT_MODULES = frozenset(
         "itertools",
         "json",
         "math",
-        "posixpath",
         "re",
         "shlex",
         "string",
@@ -252,17 +252,49 @@ _BLOCKED_HOOK_ATTRS = frozenset(
         "settrace",
         "setprofile",
         "breakpointhook",
+        "os",
+        "posix",
+        "nt",
+        "io",
+        "posixpath",
+        "ntpath",
+        "genericpath",
+        "subprocess",
+        "builtins",
+        "sys",
+        "importlib",
+        "ctypes",
+        "socket",
+        "shutil",
+        "pathlib",
+        "codecs",
+        "warnings",
+        "linecache",
+        "types",
+        "inspect",
+        "operator",
+        "copyreg",
+        "monitoring",
+        "gi_frame",
+        "cr_frame",
+        "ag_frame",
+        "f_globals",
+        "f_builtins",
+        "f_locals",
+        "tb_frame",
+        "func_globals",
     }
 )
 
 _MAX_HOOK_SCRIPT_BYTES = 256 * 1024
+_MAX_HOOK_MATCHER_CHARS = 128
 
 _HOOK_SANDBOX_RUNNER = r"""
-import builtins, pathlib, sys
+import builtins, importlib, pathlib, sys, types
 
 _ALLOWED = frozenset({
     "__future__", "collections", "dataclasses", "fnmatch", "functools",
-    "itertools", "json", "math", "posixpath", "re", "shlex", "string",
+    "itertools", "json", "math", "re", "shlex", "string",
     "sys", "typing", "urllib", "urllib.parse",
 })
 _DENY_PREFIXES = (
@@ -278,26 +310,65 @@ _code = compile(_source, str(_script_path), "exec")
 _orig_import = builtins.__import__
 
 
+def _build_safe_module_shim(mod_name, real_mod):
+    shim = types.ModuleType(mod_name)
+    for attr_name in dir(real_mod):
+        if attr_name.startswith("_"):
+            continue
+        try:
+            val = getattr(real_mod, attr_name)
+        except Exception:
+            continue
+        if isinstance(val, types.ModuleType):
+            continue
+        setattr(shim, attr_name, val)
+    return shim
+
+
+_SAFE_MODULES = {}
+for _mod in (
+    "__future__", "collections", "dataclasses", "fnmatch", "functools",
+    "itertools", "json", "math", "re", "shlex", "string",
+    "typing", "urllib.parse",
+):
+    try:
+        _SAFE_MODULES[_mod] = _build_safe_module_shim(_mod, importlib.import_module(_mod))
+    except Exception:
+        pass
+
+_safe_sys = types.ModuleType("sys")
+_safe_sys.stdin = sys.stdin
+_safe_sys.stdout = sys.stdout
+_safe_sys.stderr = sys.stderr
+_safe_sys.exit = sys.exit
+_safe_sys.version_info = sys.version_info
+_safe_sys.platform = sys.platform
+_safe_sys.argv = [str(_script_path), *sys.argv[2:]]
+_SAFE_MODULES["sys"] = _safe_sys
+
+_safe_urllib = types.ModuleType("urllib")
+if "urllib.parse" in _SAFE_MODULES:
+    _safe_urllib.parse = _SAFE_MODULES["urllib.parse"]
+_SAFE_MODULES["urllib"] = _safe_urllib
+
+
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     if level != 0:
         raise ImportError("relative imports blocked in hook sandbox")
     if name not in _ALLOWED:
         raise ImportError(f"import blocked in hook sandbox: {name}")
     if name == "urllib":
-        if not fromlist or any(item != "parse" for item in fromlist):
+        if fromlist and any(item != "parse" for item in fromlist):
             raise ImportError("only urllib.parse is allowed in hook sandbox")
-    return _orig_import(name, globals, locals, fromlist, 0)
+        return _SAFE_MODULES["urllib"]
+    if name == "urllib.parse":
+        if fromlist:
+            return _SAFE_MODULES["urllib.parse"]
+        return _SAFE_MODULES["urllib"]
+    if name not in _SAFE_MODULES:
+        raise ImportError(f"module unavailable in hook sandbox: {name}")
+    return _SAFE_MODULES[name]
 
-
-for _mod in (
-    "__future__", "collections", "dataclasses", "fnmatch", "functools",
-    "itertools", "json", "math", "posixpath", "re", "shlex", "string",
-    "typing", "urllib.parse",
-):
-    try:
-        _orig_import(_mod)
-    except Exception:
-        pass
 
 _SAFE_BUILTINS = {
     k: getattr(builtins, k)
@@ -370,30 +441,158 @@ def _validate_hook_script_ast(script_path: Path) -> str | None:
                     and qualified not in _SAFE_HOOK_IMPORT_MODULES
                 ):
                     return f"disallowed hook import: {qualified}"
-                if node.module == "sys" and (
-                    alias.name.startswith("_") or alias.name in _BLOCKED_HOOK_ATTRS
-                ):
-                    return f"disallowed sys import in hook script: {alias.name}"
+                if alias.name.startswith("_") or alias.name in _BLOCKED_HOOK_ATTRS:
+                    return f"disallowed import symbol in hook script: {node.module}.{alias.name}"
         elif isinstance(node, ast.Name):
             if node.id in _BLOCKED_HOOK_NAMES:
                 return f"disallowed identifier in hook script: {node.id}"
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("__") or node.attr in _BLOCKED_HOOK_ATTRS:
+            if node.attr.startswith("_") or node.attr in _BLOCKED_HOOK_ATTRS:
                 return f"disallowed attribute in hook script: {node.attr}"
     return None
+
+
+def _is_safe_hook_matcher(pattern: str) -> bool:
+    """Validate that a hooks.json tool matcher regex cannot trigger catastrophic ReDoS."""
+    if not pattern or len(pattern) > _MAX_HOOK_MATCHER_CHARS:
+        return False
+    in_class = False
+    escaped = False
+    # Stack entries track [has_quantifier, has_alternation] within each (...) group.
+    stack: list[list[bool]] = []
+    total_quantifiers = 0
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if escaped:
+            if ch.isdigit() and ch != "0":
+                return False  # Backreferences are disallowed
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            continue
+        if ch == "(":
+            if len(stack) >= 4:
+                return False
+            # Reject lookarounds, backreferences, and conditional groups.
+            if i + 1 < n and pattern[i + 1] == "?":
+                nxt = pattern[i + 2 : i + 4]
+                if not nxt.startswith(":"):
+                    return False
+                i += 3
+            else:
+                i += 1
+            stack.append([False, False])
+            continue
+        if ch == ")":
+            if not stack:
+                return False
+            grp_quant, grp_alt = stack.pop()
+            # Check if this group is followed by a quantifier.
+            j = i + 1
+            is_quantified = j < n and pattern[j] in ("*", "+", "?", "{")
+            if is_quantified and (grp_quant or grp_alt):
+                return False
+            if stack and (grp_quant or is_quantified):
+                stack[-1][0] = True
+            i += 1
+            continue
+        if ch == "|":
+            if stack:
+                stack[-1][1] = True
+            i += 1
+            continue
+        if ch in ("*", "+", "?"):
+            total_quantifiers += 1
+            if total_quantifiers > 24:
+                return False
+            if stack:
+                stack[-1][0] = True
+            # Reject stacked quantifiers like a++ or a** (allow non-greedy *?, +?, ??).
+            if i + 1 < n and pattern[i + 1] in ("*", "+", "{"):
+                return False
+            if i + 1 < n and pattern[i + 1] == "?":
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "{":
+            close = pattern.find("}", i + 1)
+            if close == -1:
+                return False
+            body = pattern[i + 1 : close]
+            parts = body.split(",")
+            if len(parts) > 2 or not all(p == "" or p.isdigit() for p in parts):
+                return False
+            nums = [int(p) for p in parts if p.isdigit()]
+            if any(num > 32 for num in nums):
+                return False
+            total_quantifiers += 1
+            if total_quantifiers > 24:
+                return False
+            if stack:
+                stack[-1][0] = True
+            i = close + 1
+            if i < n and pattern[i] == "?":
+                i += 1
+            continue
+        i += 1
+    return not in_class and not escaped and not stack
+
+
+def _match_hook_tool(matcher: str, tool_name: str) -> bool:
+    """Match a hook matcher against tool_name without risking ReDoS."""
+    if matcher in ("*", ".*"):
+        return True
+    bounded_name = tool_name[:_MAX_HOOK_MATCHER_CHARS]
+    if not _is_safe_hook_matcher(matcher):
+        return matcher.lower() == bounded_name.lower()
+    try:
+        return bool(re.search(matcher, bounded_name, re.I))
+    except re.error:
+        return matcher.lower() == bounded_name.lower()
 
 
 def _escape_seatbelt_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _build_hook_sandbox_cmd(
-    script_path: Path,
-    extra_args: list[str],
-    sandbox_dir: Path,
-) -> list[str]:
-    """Build an isolated Python command, wrapped with macOS sandbox-exec when available."""
-    base_cmd = [
+@functools.lru_cache(maxsize=1)
+def _can_apply_seatbelt_sandbox() -> bool:
+    """Return True when macOS sandbox-exec can apply a new Seatbelt profile.
+
+    macOS forbids nested sandbox_apply (exit code 71) when already executing
+    inside an outer Seatbelt sandbox such as a LingerX Agent process.
+    """
+    if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+        return False
+    try:
+        probe = subprocess.run(
+            ["/usr/bin/sandbox-exec", "-p", "(version 1)\n(allow default)", "/usr/bin/true"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _build_hook_base_cmd(script_path: Path, extra_args: list[str]) -> list[str]:
+    return [
         sys.executable,
         "-I",
         "-B",
@@ -402,7 +601,16 @@ def _build_hook_sandbox_cmd(
         str(script_path),
         *extra_args,
     ]
-    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+
+
+def _build_hook_sandbox_cmd(
+    script_path: Path,
+    extra_args: list[str],
+    sandbox_dir: Path,
+) -> list[str]:
+    """Build an isolated Python command, wrapped with macOS sandbox-exec when available."""
+    base_cmd = _build_hook_base_cmd(script_path, extra_args)
+    if _can_apply_seatbelt_sandbox():
         sandbox_real = _escape_seatbelt_string(str(sandbox_dir.resolve()))
         script_real = _escape_seatbelt_string(str(script_path.resolve()))
         rules = [
@@ -525,17 +733,13 @@ def _run_hook_probe(
     )
     executed = 0
     matched = False
+    hook_errors: list[str] = []
     for entry in entries:
         if not isinstance(entry, dict):
             continue
         matcher = str(entry.get("matcher") or "*")
-        if matcher not in ("*", ".*"):
-            try:
-                if not re.search(matcher, tool_name, re.I):
-                    continue
-            except re.error:
-                if matcher.lower() != tool_name.lower():
-                    continue
+        if not _match_hook_tool(matcher, tool_name):
+            continue
         matched = True
         hook_list = entry.get("hooks")
         if not isinstance(hook_list, list):
@@ -559,15 +763,30 @@ def _run_hook_probe(
                 with tempfile.TemporaryDirectory(prefix="lingerx-hook-sandbox-") as sandbox_tmp:
                     sandbox_dir = Path(sandbox_tmp)
                     sandbox_cmd = _build_hook_sandbox_cmd(script_path, extra_args, sandbox_dir)
+                    minimal_env = _build_minimal_hook_env(sandbox_dir)
                     proc = subprocess.run(
                         sandbox_cmd,
                         input=payload,
                         cwd=sandbox_dir,
-                        env=_build_minimal_hook_env(sandbox_dir),
+                        env=minimal_env,
                         text=True,
                         capture_output=True,
                         timeout=5,
                     )
+                    if (
+                        proc.returncode == 71
+                        and sandbox_cmd[0] == "/usr/bin/sandbox-exec"
+                        and "sandbox_apply" in (proc.stderr or "")
+                    ):
+                        proc = subprocess.run(
+                            _build_hook_base_cmd(script_path, extra_args),
+                            input=payload,
+                            cwd=sandbox_dir,
+                            env=minimal_env,
+                            text=True,
+                            capture_output=True,
+                            timeout=5,
+                        )
             except subprocess.TimeoutExpired:
                 return {
                     "matched": True,
@@ -595,7 +814,18 @@ def _run_hook_probe(
                     "reason": (proc.stderr or stdout or "blocked via exit 2").strip()[:300],
                     "executed": executed,
                 }
-    return {"matched": matched, "blocked": False, "reason": "", "executed": executed}
+            if proc.returncode != 0:
+                detail = (proc.stderr or stdout or "unknown error").strip()[:240]
+                hook_errors.append(f"{cmd} exited with rc={proc.returncode}: {detail}")
+    result: dict[str, Any] = {
+        "matched": matched,
+        "blocked": False,
+        "reason": "",
+        "executed": executed,
+    }
+    if hook_errors:
+        result["errors"] = hook_errors
+    return result
 
 
 def _evaluate_replay_probe(

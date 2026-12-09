@@ -10,6 +10,9 @@
 export const PRIMARY_NAV_ITEM_IDS = [
   "messages",
   "library",
+  "moments",
+  "ideas",
+  "goals",
   "wiki",
   "dashboard",
   "briefing",
@@ -41,6 +44,24 @@ export const PRIMARY_NAV_ITEMS: readonly PrimaryNavItemDefinition[] = [
   },
   {
     id: "library",
+    kind: "route",
+    defaultPlacement: "primary",
+    lockedVisible: false,
+  },
+  {
+    id: "moments",
+    kind: "route",
+    defaultPlacement: "primary",
+    lockedVisible: false,
+  },
+  {
+    id: "ideas",
+    kind: "route",
+    defaultPlacement: "primary",
+    lockedVisible: false,
+  },
+  {
+    id: "goals",
     kind: "route",
     defaultPlacement: "primary",
     lockedVisible: false,
@@ -88,12 +109,15 @@ const DEFINITION_BY_ID: Readonly<
 > = {
   messages: PRIMARY_NAV_ITEMS[0]!,
   library: PRIMARY_NAV_ITEMS[1]!,
-  wiki: PRIMARY_NAV_ITEMS[2]!,
-  dashboard: PRIMARY_NAV_ITEMS[3]!,
-  briefing: PRIMARY_NAV_ITEMS[4]!,
-  studio: PRIMARY_NAV_ITEMS[5]!,
-  connectors: PRIMARY_NAV_ITEMS[6]!,
-  "action-center": PRIMARY_NAV_ITEMS[7]!,
+  moments: PRIMARY_NAV_ITEMS[2]!,
+  ideas: PRIMARY_NAV_ITEMS[3]!,
+  goals: PRIMARY_NAV_ITEMS[4]!,
+  wiki: PRIMARY_NAV_ITEMS[5]!,
+  dashboard: PRIMARY_NAV_ITEMS[6]!,
+  briefing: PRIMARY_NAV_ITEMS[7]!,
+  studio: PRIMARY_NAV_ITEMS[8]!,
+  connectors: PRIMARY_NAV_ITEMS[9]!,
+  "action-center": PRIMARY_NAV_ITEMS[10]!,
 };
 
 const VALID_ITEM_ID_SET = new Set<string>(PRIMARY_NAV_ITEM_IDS);

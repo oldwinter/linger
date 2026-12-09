@@ -17,6 +17,7 @@ import {
   secondaryNavigationTitleClass,
 } from "@/components/ui/secondary-navigation";
 import { useSecondaryNavigationWidth } from "@/components/ui/use-sidebar-width";
+import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import {
   WORKSPACE_HEADING_ICON_SIZE,
   workspaceNavRowClass,
@@ -93,6 +94,7 @@ export function WorkItemsSidebar({
   tenantId,
 }: WorkItemsSidebarProps) {
   const t = useT();
+  const hasUnifiedToggle = useHasUnifiedSidebarToggle();
   const navigationWidth = useSecondaryNavigationWidth(tenantId);
   const hasNarrowingFilters = hasWorkItemDashboardNarrowingFilters(filters);
 
@@ -278,16 +280,18 @@ export function WorkItemsSidebar({
                 {t(vm.sidebarResetFilters)}
               </button>
             ) : null}
-            <button
-              aria-label={t(vm.hideDashboardSidebar)}
-              className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-              data-voice-close
-              onClick={onCollapse}
-              title={t(vm.hideDashboardSidebar)}
-              type="button"
-            >
-              <Icon icon={SidebarLeft01Icon} size={15} />
-            </button>
+            {!hasUnifiedToggle ? (
+              <button
+                aria-label={t(vm.hideDashboardSidebar)}
+                className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                data-voice-close
+                onClick={onCollapse}
+                title={t(vm.hideDashboardSidebar)}
+                type="button"
+              >
+                <Icon icon={SidebarLeft01Icon} size={15} />
+              </button>
+            ) : null}
           </div>
         </header>
 

@@ -1,7 +1,18 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { VoiceCompanionClient } from "./api";
 import { MeetingCoachSidebar } from "./meeting-coach-sidebar";
+import { usePinCoachCardMutation, voiceCompanionCoachKey } from "./queries";
 import type { MeetingCoachStateSnapshot } from "./types";
 
 const sampleCoachState: MeetingCoachStateSnapshot = {
@@ -183,5 +194,80 @@ describe("MeetingCoachSidebar", () => {
     expect(screen.getByText("0:12")).toBeVisible();
     expect(screen.queryByText(/299\d+:\d{2}/)).toBeNull();
     expect(screen.getByText(/^\d{2}:\d{2}:05$/)).toBeVisible();
+  });
+
+  it("applies break-words and overflow-wrap:anywhere to long unbroken coach card text (#723)", () => {
+    const longToken = "super_long_unbroken_token_".repeat(5);
+    render(
+      <MeetingCoachSidebar
+        onTogglePinCard={vi.fn()}
+        onToggleQuietMode={vi.fn()}
+        state={{
+          ...sampleCoachState,
+          cards: [
+            {
+              ...sampleCoachState.cards[2]!,
+              followUpQuestion: `FollowUp_${longToken}`,
+              id: "card-long",
+              sourceExcerpt: `Excerpt_${longToken}`,
+              summary: `Summary_${longToken}`,
+              title: `Title_${longToken}`,
+            },
+          ],
+        }}
+      />,
+    );
+
+    const titleEl = screen.getByText(`Title_${longToken}`);
+    const summaryEl = screen.getByText(`Summary_${longToken}`);
+    const excerptEl = screen.getByText(`"Excerpt_${longToken}"`);
+    const followUpContainer = screen
+      .getByText(`FollowUp_${longToken}`)
+      .closest("div");
+
+    for (const element of [titleEl, summaryEl, excerptEl, followUpContainer]) {
+      expect(element).toHaveClass("break-words", "[overflow-wrap:anywhere]");
+    }
+  });
+
+  it("handles null cached cards safely in usePinCoachCardMutation (#723)", async () => {
+    const pinnedCard = { ...sampleCoachState.cards[0]!, pinned: true };
+    const client = {
+      setMeetingCoachCardPinned: vi
+        .fn()
+        .mockResolvedValue({ card: pinnedCard }),
+    } as unknown as VoiceCompanionClient;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { mutations: { retry: false } },
+    });
+    queryClient.setQueryData<MeetingCoachStateSnapshot>(
+      voiceCompanionCoachKey("local"),
+      {
+        ...sampleCoachState,
+        cards: null as never,
+      },
+    );
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(
+      () => usePinCoachCardMutation(client, "local"),
+      { wrapper },
+    );
+
+    result.current.mutate({ cardId: pinnedCard.id, pinned: true });
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+    });
+
+    const updated = queryClient.getQueryData<MeetingCoachStateSnapshot>(
+      voiceCompanionCoachKey("local"),
+    );
+    expect(updated?.cards).toEqual([]);
+    expect(updated?.pinnedCardIds).toEqual([]);
   });
 });

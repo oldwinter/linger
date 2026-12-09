@@ -1,0 +1,239 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Work Tab Shared -->
+    <string name="work_seg_issues">事务</string>
+    <string name="work_seg_routines">例行</string>
+    <string name="work_seg_pocket">随手记</string>
+    <string name="work_sync_a11y">刷新工作项</string>
+    <string name="work_offline_badge">离线</string>
+    <string name="work_dismiss">关闭</string>
+    <string name="work_cancel">取消</string>
+    <string name="work_save">保存</string>
+    <string name="work_saving">保存中…</string>
+    <string name="work_edit">编辑</string>
+    <string name="work_delete">删除</string>
+
+    <!-- Issues Segment -->
+    <string name="work_filter_active">进行中</string>
+    <string name="work_filter_mine">我的</string>
+    <string name="work_filter_open">待处理</string>
+    <string name="work_filter_in_progress">处理中</string>
+    <string name="work_filter_waiting">等待中</string>
+    <string name="work_filter_resolved">已解决</string>
+    <string name="work_filter_archived">已归档</string>
+
+    <string name="work_issues_new_short">新建</string>
+    <string name="work_issues_new_btn">新建事务</string>
+    <string name="work_issues_empty_title">暂无匹配项</string>
+    <string name="work_issues_empty_filtered">当前筛选条件下没有事务或任务。</string>
+    <string name="work_issues_empty_all">创建事务或指派任务以开始协作。</string>
+
+    <string name="work_kind_issue">事务</string>
+    <string name="work_kind_task">任务</string>
+    <string name="work_priority_low">低</string>
+    <string name="work_priority_medium">中</string>
+    <string name="work_priority_high">高</string>
+    <string name="work_priority_urgent">紧急</string>
+
+    <string name="work_state_open">待处理</string>
+    <string name="work_state_in_progress">处理中</string>
+    <string name="work_state_waiting">等待中</string>
+    <string name="work_state_resolved">已解决</string>
+    <string name="work_state_archived">已归档</string>
+
+    <string name="work_issues_exec_badge">执行：%1$s</string>
+    <string name="work_issues_executing_agent">由 %1$s 执行</string>
+    <string name="work_issues_delegated_by">由 %1$s 委派</string>
+    <string name="work_issues_waiting_banner">等待处理</string>
+    <string name="work_issues_wait_reason">等待原因：%1$s</string>
+    <string name="work_issues_wake_source">唤醒来源：%1$s</string>
+
+    <!-- Issue Create & Edit Sheets -->
+    <string name="work_issues_create_title">新建事务或任务</string>
+    <string name="work_issues_edit_title">编辑 #%1$d</string>
+    <string name="work_issues_kind_label">类型</string>
+    <string name="work_issues_title_label">标题</string>
+    <string name="work_issues_title_placeholder">简明描述这项工作</string>
+    <string name="work_issues_desc_label">描述（支持 Markdown）</string>
+    <string name="work_issues_desc_placeholder">补充细节、链接或验收标准</string>
+    <string name="work_issues_priority_label">优先级</string>
+    <string name="work_issues_assignees_optional">负责人（可选）</string>
+    <string name="work_issues_source_room_optional">来源房间（可选）</string>
+    <string name="work_issues_room_none">无</string>
+    <string name="work_issues_create_submit">创建</string>
+    <string name="work_issues_save_changes">保存修改</string>
+    <string name="work_issues_toast_created">已创建 #%1$d</string>
+    <string name="work_issues_toast_saved">事务已更新</string>
+
+    <!-- Issue Detail -->
+    <string name="work_issues_detail_title">事务 #%1$d</string>
+    <string name="work_issues_loading_detail">正在加载详情…</string>
+    <string name="work_issues_resume_btn">继续执行</string>
+    <string name="work_issues_transition_btn">状态</string>
+    <string name="work_issues_archive_btn">归档</string>
+    <string name="work_issues_unarchive_btn">取消归档</string>
+    <string name="work_issues_open_conversation">打开对话</string>
+    <string name="work_issues_toast_archived">已归档</string>
+    <string name="work_issues_toast_unarchived">已恢复</string>
+    <string name="work_issues_toast_status_updated">状态已更新为 %1$s</string>
+
+    <string name="work_issues_transition_sheet_title">变更状态</string>
+    <string name="work_issues_transition_current">当前状态：%1$s</string>
+    <string name="work_issues_res_completed">已解决（已完成）</string>
+    <string name="work_issues_res_not_planned">已解决（暂不计划）</string>
+
+    <string name="work_issues_assignees_section">负责人</string>
+    <string name="work_issues_assign_btn">指派</string>
+    <string name="work_issues_unassigned">未指派</string>
+    <string name="work_issues_assign_sheet_title">指派成员或智能体</string>
+    <string name="work_issues_no_actors">暂无可用成员或智能体。</string>
+    <string name="work_issues_assigned_badge">已指派</string>
+    <string name="work_issues_actor_human">成员</string>
+    <string name="work_issues_actor_agent">智能体</string>
+    <string name="work_issues_toast_assigned">已添加负责人</string>
+    <string name="work_issues_toast_unassigned">已移除负责人</string>
+    <string name="work_issues_remove_assignee_title">移除 %1$s？</string>
+    <string name="work_issues_remove_assignee_body">确定将 %1$s 从此工作项中移除？</string>
+    <string name="work_issues_remove_assignee_confirm">移除</string>
+
+    <string name="work_issues_task_exec_section">任务执行</string>
+    <string name="work_issues_task_status">状态：%1$s</string>
+    <string name="work_issues_task_gen">第 %1$d 代</string>
+    <string name="work_issues_task_control">控制：%1$s</string>
+    <string name="work_issues_task_exec_empty">暂无任务执行记录。</string>
+    <string name="work_issues_task_inputs_cards">%1$d 条输入 · %2$d 张卡片</string>
+    <string name="work_issues_task_runs">%1$d 个运行中 · %2$d 条历史</string>
+
+    <string name="work_issues_comments_section">评论（%1$d）</string>
+    <string name="work_issues_comments_empty">暂无评论。</string>
+    <string name="work_issues_comment_placeholder">输入评论…</string>
+    <string name="work_issues_send_comment">发表评论</string>
+    <string name="work_issues_delete_comment_title">删除评论？</string>
+    <string name="work_issues_delete_comment_body">确定删除 %1$s 的评论？</string>
+    <string name="work_issues_delete_comment_confirm">删除评论</string>
+
+    <string name="work_issues_timeline_section">动态（%1$d）</string>
+    <string name="work_issues_timeline_empty">暂无活动记录。</string>
+    <string name="work_issues_timeline_transition">%1$s 将状态从 %2$s 变更为 %3$s</string>
+    <string name="work_issues_timeline_commented">%1$s 发表了评论</string>
+    <string name="work_issues_timeline_activity">%1$s · %2$s</string>
+
+    <!-- Routines Segment -->
+    <string name="work_routines_all_rooms">全部房间</string>
+    <string name="work_routines_new_short">新建</string>
+    <string name="work_routines_create_btn">新建例行</string>
+    <string name="work_routines_edit_btn">编辑例行</string>
+    <string name="work_routines_empty_title">暂无例行任务</string>
+    <string name="work_routines_empty_body">为房间和智能体设置定时执行的提示词。</string>
+    <string name="work_routines_enabled">已启用</string>
+    <string name="work_routines_paused">已暂停</string>
+    <string name="work_routines_next_run">下次：%1$s</string>
+    <string name="work_routines_run_now">立即运行</string>
+    <string name="work_routines_running">运行中…</string>
+    <string name="work_routines_toast_saved">例行已保存</string>
+    <string name="work_routines_toast_triggered">已触发 %1$s</string>
+    <string name="work_routines_toast_deleted">例行已删除</string>
+
+    <string name="work_routines_room_label">房间</string>
+    <string name="work_routines_name_label">名称</string>
+    <string name="work_routines_name_placeholder">例如：每日发布晨报</string>
+    <string name="work_routines_prompt_label">提示词 / 指令</string>
+    <string name="work_routines_prompt_placeholder">触发时智能体需要完成什么？</string>
+    <string name="work_routines_cadence_label">调度周期</string>
+    <string name="work_routines_cadence_daily">每天</string>
+    <string name="work_routines_cadence_weekly">每周</string>
+    <string name="work_routines_cadence_hours">每 N 小时</string>
+    <string name="work_routines_cadence_minutes">每 N 分钟</string>
+    <string name="work_routines_cadence_cron">Cron</string>
+    <string name="work_routines_cadence_once">单次</string>
+    <string name="work_routines_weekdays_label">星期</string>
+    <string name="work_routines_time_label">时间（24 小时制）</string>
+    <string name="work_routines_hour_label">小时</string>
+    <string name="work_routines_minute_label">分钟</string>
+    <string name="work_routines_interval_hours_label">间隔（小时）</string>
+    <string name="work_routines_interval_minutes_label">间隔（分钟）</string>
+    <string name="work_routines_cron_label">Cron 表达式（5 段）</string>
+    <string name="work_routines_cron_placeholder">0 9 * * 1-5</string>
+    <string name="work_routines_once_date_label">日期（YYYY-MM-DD）</string>
+    <string name="work_routines_once_date_placeholder">2026-12-10</string>
+    <string name="work_routines_timezone_label">时区</string>
+    <string name="work_routines_save_btn">保存例行</string>
+
+    <string name="work_routines_err_room">请选择目标房间。</string>
+    <string name="work_routines_err_name">请输入例行名称。</string>
+    <string name="work_routines_err_prompt">请输入例行指令内容。</string>
+    <string name="work_routines_err_cron">请输入有效的 5 段 Cron 表达式。</string>
+    <string name="work_routines_err_date">请输入有效的 YYYY-MM-DD 日期。</string>
+
+    <string name="work_routines_delete_title">删除例行？</string>
+    <string name="work_routines_delete_body">确定删除 %1$s？定时调度将立即停止。</string>
+    <string name="work_routines_delete_confirm">删除例行</string>
+
+    <string name="work_routines_summary_app_listener">应用事件监听</string>
+    <string name="work_routines_summary_custom">自定义调度</string>
+    <string name="work_routines_summary_scheduled">已定时</string>
+    <string name="work_routines_summary_hourly">每小时</string>
+    <string name="work_routines_summary_minutes_interval">按分钟间隔</string>
+    <string name="work_routines_summary_once">单次执行</string>
+    <string name="work_routines_summary_daily">每天 %1$s（%2$s）</string>
+    <string name="work_routines_summary_weekly">%1$s %2$s</string>
+    <string name="work_routines_summary_every_hours">每 %1$d 小时</string>
+    <string name="work_routines_summary_every_minutes">每 %1$d 分钟</string>
+    <string name="work_routines_summary_once_at">单次于 %1$s</string>
+    <string name="work_routines_summary_cron">Cron %1$s（%2$s）</string>
+
+    <string name="work_weekday_mon">周一</string>
+    <string name="work_weekday_tue">周二</string>
+    <string name="work_weekday_wed">周三</string>
+    <string name="work_weekday_thu">周四</string>
+    <string name="work_weekday_fri">周五</string>
+    <string name="work_weekday_sat">周六</string>
+    <string name="work_weekday_sun">周日</string>
+
+    <!-- Pocket Notes Segment -->
+    <string name="work_pocket_today_title">今日随手记</string>
+    <string name="work_pocket_placeholder">随手记录想法、语音转写或今日待办…</string>
+    <string name="work_pocket_quick_add_placeholder">快速追加一行到今日随手记…</string>
+    <string name="work_pocket_quick_add_btn">追加</string>
+    <string name="work_pocket_save_now">立即保存</string>
+    <string name="work_pocket_retry_sync">立即同步</string>
+    <string name="work_pocket_structure_btn">整理随手记</string>
+    <string name="work_pocket_structuring">整理中…</string>
+    <string name="work_pocket_send_another_me">发给 Another Me</string>
+    <string name="work_pocket_sending">发送中…</string>
+
+    <string name="work_pocket_status_saved">已保存</string>
+    <string name="work_pocket_status_saving">保存中</string>
+    <string name="work_pocket_status_offline">离线排队</string>
+    <string name="work_pocket_status_conflict">有冲突</string>
+    <string name="work_pocket_status_error">同步失败</string>
+
+    <string name="work_pocket_offline_banner">有 %1$d 条随手记修改正在离线队列中，恢复连接后将自动同步。</string>
+    <string name="work_pocket_conflict_banner">今日随手记已在其他设备上修改，请对比并选择要保留的版本。</string>
+    <string name="work_pocket_conflict_preview_show">查看云端版本</string>
+    <string name="work_pocket_conflict_preview_hide">收起云端版本</string>
+    <string name="work_pocket_conflict_server_label">云端最新内容</string>
+    <string name="work_pocket_conflict_server_empty">（云端为空）</string>
+    <string name="work_pocket_reload_latest">载入云端最新</string>
+    <string name="work_pocket_keep_mine">覆盖云端</string>
+    <string name="work_pocket_confirm_reload_title">载入云端随手记？</string>
+    <string name="work_pocket_confirm_reload_body">将用云端最新版本替换你当前的本地草稿。</string>
+    <string name="work_pocket_confirm_keep_title">覆盖云端随手记？</string>
+    <string name="work_pocket_confirm_keep_body">将用你当前的本地草稿覆盖云端较新的版本。</string>
+
+    <string name="work_pocket_structure_sheet_title">结构化整理预览</string>
+    <string name="work_pocket_structure_badge">端侧整理</string>
+    <string name="work_pocket_structure_fillers">已去除 %1$d 处口语词</string>
+    <string name="work_pocket_structure_todos_label">行动项（%1$d）</string>
+    <string name="work_pocket_structure_tags_label">标签</string>
+    <string name="work_pocket_structure_apply">应用并保存</string>
+    <string name="work_pocket_toast_structured">已应用整理后的随手记</string>
+    <string name="work_pocket_toast_sent_another_me">已发送给 Another Me</string>
+
+    <string name="work_pocket_history_title">历史记录（%1$d）</string>
+    <string name="work_pocket_history_empty">暂无往日随手记。</string>
+    <string name="work_pocket_delete_title">删除随手记？</string>
+    <string name="work_pocket_delete_body">确定删除 %1$s 的随手记？</string>
+    <string name="work_pocket_delete_confirm">删除随手记</string>
+    <string name="work_pocket_toast_deleted">已删除 %1$s 的随手记</string>
+</resources>

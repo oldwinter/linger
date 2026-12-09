@@ -52,22 +52,110 @@ WHERE context.context_kind='meta'
   AND room_actor_participating(room.id,caller.id)
 ORDER BY room.id;
 
--- name: ListFailedRoomIDsForTenantAccount :many
+-- name: ListFailedRoomRunsForTenantAccount :many
 -- The latest Local Run of a visible Room in the last 7 days failed; a Thread's
--- Runs count for its parent.
-SELECT latest.room_id
-FROM (
-    SELECT DISTINCT ON (room.id) room.id AS room_id, run.status
-    FROM room_agent_runs run
-    JOIN rooms room ON room.id=run.context_room_id AND room.tenant_id=run.tenant_id
+-- Runs count for its parent. Returns structured public failure metadata and the
+-- newest public activity summary in a single query.
+WITH latest AS (
+    SELECT DISTINCT ON (room.id)
+           room.id AS room_id,
+           run.run_id,
+           run.status,
+           coalesce(run.status_room_id, '')::text AS status_room_id,
+           context.tenant_id,
+           context.agent_actor_id,
+           COALESCE(run.finished_at, run.updated_at)::timestamptz AS failed_at,
+           run.attempt_count,
+           run.visibility_kind,
+           coalesce(run.visibility_title, '')::text AS visibility_title,
+           run.terminal
+    FROM agent_local_runs run
+    JOIN agent_execution_contexts context ON context.context_key=run.context_key
+    JOIN active_room_members agent_member
+      ON agent_member.room_id=context.room_id
+     AND agent_member.actor_id=context.agent_actor_id
+     AND agent_member.membership_epoch_id=context.membership_epoch_id
+    JOIN rooms room ON room.id=context.room_id AND room.tenant_id=context.tenant_id
     JOIN actors caller ON caller.tenant_id=room.tenant_id
       AND caller.account_id=sqlc.arg(account_id)::text AND caller.kind='human'
     JOIN active_room_members membership ON membership.room_id=room.id AND membership.actor_id=caller.id
-    WHERE run.created_at > clock_timestamp() - interval '7 days'
-      AND run.tenant_id=sqlc.arg(tenant_id)::text
+    WHERE context.context_kind='meta'
+      AND run.created_at > clock_timestamp() - interval '7 days'
+      AND context.tenant_id=sqlc.arg(tenant_id)::text
       AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
     ORDER BY room.id, run.created_at DESC, run.run_id DESC
-) latest
+)
+SELECT latest.room_id,
+       latest.run_id,
+       latest.status_room_id,
+       coalesce(CASE WHEN status_room.id IS NOT NULL AND status_room.id <> latest.room_id THEN status_room.name END, '')::text AS status_room_name,
+       latest.agent_actor_id,
+       coalesce(agent.display_name, '')::text AS agent_display_name,
+       latest.failed_at,
+       latest.attempt_count,
+       coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
+                 WHERE event.local_run_id=latest.run_id), 0)::bigint AS event_ordinal,
+       coalesce(agent_local_run_effective_visibility_kind(latest.run_id, latest.visibility_kind), '')::text AS visibility_kind,
+       latest.visibility_title,
+       latest.terminal,
+       coalesce(latest_event.summary, '')::text AS latest_activity
+FROM latest
+JOIN actors agent ON agent.id=latest.agent_actor_id AND agent.tenant_id=latest.tenant_id
+LEFT JOIN rooms status_room
+  ON status_room.id=latest.status_room_id
+ AND status_room.tenant_id=latest.tenant_id
+ AND status_room.deleted_at IS NULL
+ AND status_room.deletion_started_at IS NULL
+LEFT JOIN LATERAL (
+  SELECT left(
+           btrim(
+             CASE
+               WHEN event.event_type='activity.started'
+                 THEN COALESCE(event.payload->>'title', '')
+               WHEN event.event_type='status.changed' AND COALESCE(event.payload->>'status', '')<>'stopped'
+                 THEN COALESCE(event.payload->>'title', '')
+               WHEN event.event_type='plan.updated'
+                 THEN COALESCE(
+                   (SELECT step->>'content'
+                    FROM jsonb_array_elements(
+                      CASE WHEN jsonb_typeof(event.payload->'steps')='array'
+                           THEN event.payload->'steps' ELSE '[]'::jsonb END
+                    ) step
+                    WHERE step->>'status'='in_progress'
+                    LIMIT 1),
+                   ''
+                 )
+               ELSE ''
+             END
+           ),
+           300
+         )::text AS summary
+  FROM agent_runtime_status_events event
+  WHERE event.local_run_id=latest.run_id
+    AND event.event_type IN ('activity.started', 'status.changed', 'plan.updated')
+    AND btrim(
+          CASE
+            WHEN event.event_type='activity.started'
+              THEN COALESCE(event.payload->>'title', '')
+            WHEN event.event_type='status.changed' AND COALESCE(event.payload->>'status', '')<>'stopped'
+              THEN COALESCE(event.payload->>'title', '')
+            WHEN event.event_type='plan.updated'
+              THEN COALESCE(
+                (SELECT step->>'content'
+                 FROM jsonb_array_elements(
+                   CASE WHEN jsonb_typeof(event.payload->'steps')='array'
+                        THEN event.payload->'steps' ELSE '[]'::jsonb END
+                 ) step
+                 WHERE step->>'status'='in_progress'
+                 LIMIT 1),
+                ''
+              )
+            ELSE ''
+          END
+        )<>''
+  ORDER BY event.event_ordinal DESC
+  LIMIT 1
+) latest_event ON true
 WHERE latest.status='failed'
 ORDER BY latest.room_id;
 

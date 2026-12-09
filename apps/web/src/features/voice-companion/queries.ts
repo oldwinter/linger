@@ -90,7 +90,10 @@ export function useRegisterVoiceMutation(
       queryClient.setQueryData<VoiceRegistrySnapshot>(
         voiceCompanionVoicesKey(scope),
         (previous) => ({
-          profiles: [...(previous?.profiles ?? []), result.profile],
+          profiles: [
+            ...(Array.isArray(previous?.profiles) ? previous.profiles : []),
+            result.profile,
+          ],
           assignments: result.assignments,
         }),
       );
@@ -112,7 +115,7 @@ export function useAssignVoiceRoleMutation(
       queryClient.setQueryData<VoiceRegistrySnapshot>(
         voiceCompanionVoicesKey(scope),
         (previous) => ({
-          profiles: previous?.profiles ?? [],
+          profiles: Array.isArray(previous?.profiles) ? previous.profiles : [],
           assignments: result.assignments,
         }),
       );
@@ -131,9 +134,10 @@ export function useDeleteVoiceMutation(
       queryClient.setQueryData<VoiceRegistrySnapshot>(
         voiceCompanionVoicesKey(scope),
         (previous) => ({
-          profiles: (previous?.profiles ?? []).filter(
-            (item) => item.id !== result.id,
-          ),
+          profiles: (Array.isArray(previous?.profiles)
+            ? previous.profiles
+            : []
+          ).filter((item) => item.id !== result.id),
           assignments: result.assignments,
         }),
       );
@@ -237,7 +241,10 @@ export function usePinCoachCardMutation(
         voiceCompanionCoachKey(scope),
         (previous) => {
           if (!previous) return previous;
-          const cards = previous.cards.map((card) =>
+          const previousCards = Array.isArray(previous.cards)
+            ? previous.cards
+            : [];
+          const cards = previousCards.map((card) =>
             card.id === result.card.id ? result.card : card,
           );
           return {

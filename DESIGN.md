@@ -1,6 +1,6 @@
 # LingerX Visual Design System ("Town")
 
-> **Scope**: Authoritative cross-client visual style guide derived from the LingerX Web and Desktop clients (`apps/web/src/app/visual-theme.css`, `apps/web/src/app/globals.css`, `apps/web/src/app/live-studio.css`, `apps/web/src/features/herdr-core/xterm-theme.ts`, `apps/desktop/src/shell/`, and `apps/assets/logo/`) and mapped across the legacy Go Mobile App (`mobile/`) and the **Hybrid v2** native mobile architecture (Android Jetpack Compose, future iOS SwiftUI; see Section 8).
+> **Scope**: Authoritative cross-client visual style guide derived from the LingerX Web and Desktop clients (`apps/web/src/app/visual-theme.css`, `apps/web/src/app/globals.css`, `apps/web/src/app/live-studio.css`, `apps/web/src/features/herdr-core/xterm-theme.ts`, `apps/desktop/src/shell/`, and `apps/assets/logo/`) and implemented in the **Hybrid v2** native mobile client (Android Jetpack Compose in `mobile/android/`, future iOS SwiftUI; see Section 8). The legacy Go/MyGo mobile UI has been retired.
 
 ---
 
@@ -111,7 +111,7 @@ Used deterministically for rounded-square agent/room avatars, document glyphs, w
 - **Web / Desktop Sans**: `Geist Variable`, OS Han fallback (`PingFang SC`, `Noto Sans SC Variable` when `data-han-font="sc"`), `ui-sans-serif`, `system-ui`, `-apple-system`, `sans-serif`.
 - **Web Editorial Display Slab** (auth hero & special editorial headings only): `Roboto Slab Variable`, `Georgia`, OS Han sans fallback (never Songti next to sans UI).
 - **Monospace**: `JetBrains Mono`, `SF Mono`, `Menlo`, `ui-monospace`, `Consolas`, `monospace`.
-- **Mobile Native (`mygo`)**: OS native sans (`SF Pro` / `Roboto` / `PingFang SC` / `Noto Sans CJK`) and `"monospace"` exclusively for code, terminal output, commands, diffs, work-item numbers (`#12`), and URLs/paths. **Never** use `"monospace"` for prose timestamps (`Jan 15`) where fixed-width spaces look awkwardly stretched.
+- **Mobile Native (Android Compose)**: Geist Variable / OS native sans (`Roboto` + `Noto Sans CJK` on Android, `SF Pro` + `PingFang SC` on future iOS) and `FontFamily.Monospace` exclusively for code, terminal output, commands, diffs, work-item numbers (`#12`), and URLs/paths. **Never** use monospace for prose timestamps (`Jan 15`) where fixed-width spaces look awkwardly stretched.
 
 ### 3.2 Weight Restraint
 
@@ -238,7 +238,7 @@ Every interactive control on Mobile maintains a **`>= 44×44` DIP** accessible h
 7. **No Colored Outer Glow Shadows**: Shadows remain faint, warm-neutral, and ground-hugging (`alpha <= 0.10` in Light).
 8. **No Monospace Dates or Shouting `700` Bold Everywhere**: Reserve monospace strictly for code, terminal output, IDs, and paths; cap ordinary UI headings at `FontWeight(600)`.
 9. **No Misaligned Stacked Segmented Controls**: Sibling inline controls (`Theme`, `Language`) must share identical widths and right/left edges.
-10. **No Hardcoded Color Literals Outside Theme**: In `mobile/`, every color belongs in `mobile/internal/theme` (enforced by `TestNoMagicColorsOutsideThemePackage`) or `TownTheme.kt` in native Android Compose.
+10. **No Hardcoded Color Literals Outside Theme**: In `mobile/android/`, every color belongs in `TownTheme.kt`.
 
 ---
 

@@ -362,6 +362,75 @@ describe("TaskSidebar", () => {
     ).toBe(true);
   });
 
+  it("renders structured terminal failure diagnostics instead of No activity yet when a failed Run recorded zero events", async () => {
+    const runtime = createDocumentTestRuntime();
+    acceptRoomMessages(runtime);
+    vi.spyOn(
+      runtime.client,
+      "listRoomRuntimePresentationRuns",
+    ).mockResolvedValue({
+      items: [
+        {
+          agent: { id: "actor-codex", kind: "agent", display_name: "Codex" },
+          attempt_count: 2,
+          created_at: "2026-12-09T11:19:00Z",
+          failure: {
+            code: "computer_unavailable",
+            detail: "Local Computer daemon offline",
+            runtime_type: "codex",
+          },
+          finished_at: "2026-12-09T11:20:00Z",
+          id: "run-early-fail",
+          replied: false,
+          revision: 0,
+          room_id: "room-all",
+          run_id: "run-early-fail",
+          status: "aborted",
+          updated_at: "2026-12-09T11:20:00Z",
+          visibility_kind: "background_routine",
+        },
+      ],
+    });
+    runtime.server.on(
+      "GET",
+      "/v0/rooms/{roomId}/runs/{runId}/runtime-presentation-events",
+      () => ({
+        has_more: false,
+        items: [],
+        published_through_ordinal: "0",
+      }),
+    );
+    const infoTab: PanelTab = {
+      activityRunId: "run-early-fail",
+      activityRoomId: "room-all",
+      actorId: "actor-codex",
+      id: panelTabKey("agentActivity", { actorId: "actor-codex" }),
+      kind: "agentActivity",
+      lastActivatedAt: 1,
+      title: "Codex",
+    };
+    renderSidebar({
+      activeTabId: infoTab.id,
+      roomId: "room-all",
+      runtime,
+      tabs: [infoTab],
+      tenantId: "tenant-northstar",
+    });
+
+    const fallback = await screen.findByTestId(
+      "agent-activity-terminal-fallback",
+    );
+    expect(fallback).toHaveTextContent(
+      "This run stopped before recording any activity steps.",
+    );
+    expect(fallback).toHaveTextContent("Its computer wasn't available.");
+    expect(fallback).toHaveTextContent("codex · computer_unavailable");
+    expect(fallback).toHaveTextContent("Local Computer daemon offline");
+    expect(fallback).toHaveTextContent("run-early-fail");
+    expect(fallback).toHaveTextContent("Scheduled Routine");
+    expect(screen.queryByText("No activity yet")).toBeNull();
+  });
+
   it("loads earlier Thread activity on request", async () => {
     const runtime = createDocumentTestRuntime();
     acceptRoomMessages(runtime);

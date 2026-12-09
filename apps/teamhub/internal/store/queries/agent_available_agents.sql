@@ -17,6 +17,7 @@ FOR SHARE OF registration;
 SELECT registration.actor_id,
        actor.display_name AS name,
        registration.description,
+       registration.avatar_key,
        registration.created_at
 FROM agent_registrations registration
 JOIN actors actor
@@ -67,3 +68,23 @@ WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
   )
 ORDER BY registration.created_at,registration.actor_id
 LIMIT sqlc.arg(page_limit)::int;
+
+-- name: ListSponsorAgentAvatars :many
+SELECT registration.actor_id,
+       actor.display_name AS name,
+       registration.agent_type,
+       registration.avatar_key,
+       registration.avatar_updated_at
+FROM agent_registrations registration
+JOIN actors actor
+  ON actor.id=registration.actor_id
+ AND actor.tenant_id=registration.tenant_id
+ AND actor.kind='agent'
+WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
+  AND registration.created_by_actor_id=sqlc.arg(sponsor_actor_id)::text
+  AND registration.status='active'
+  AND registration.agent_type IN ('anotherme','general')
+ORDER BY CASE WHEN registration.agent_type='anotherme' THEN 0 ELSE 1 END,
+         registration.created_at,
+         registration.actor_id
+LIMIT 100;

@@ -6,7 +6,14 @@ import type { UpdateState } from "./updater.js";
 
 export function shellUpdateView(state: UpdateState): DesktopUpdateState {
   return state.kind === "available"
-    ? { kind: state.kind, version: state.version }
+    ? {
+        kind: state.kind,
+        version: state.version,
+        ...(state.downloadPending ? { downloadPending: true } : {}),
+        ...(state.packageSize !== undefined
+          ? { packageSize: state.packageSize }
+          : {}),
+      }
     : state;
 }
 

@@ -289,7 +289,7 @@ func (c *Client) ListTaskRuntimePresentationRuns(ctx context.Context, taskID str
 
 // RoutineCadence describes a scheduled Routine's recurrence rule.
 type RoutineCadence struct {
-	Kind            string     `json:"kind"` // "daily" | "weekly" | "every_n_hours" | "every_n_minutes" | "once"
+	Kind            string     `json:"kind"` // "daily" | "weekly" | "every_n_hours" | "every_n_minutes" | "once" | "cron"
 	Timezone        string     `json:"timezone"`
 	Hour            *int       `json:"hour,omitempty"`
 	Minute          *int       `json:"minute,omitempty"`
@@ -297,6 +297,7 @@ type RoutineCadence struct {
 	RunAt           *time.Time `json:"run_at,omitempty"`
 	IntervalHours   *int       `json:"interval_hours,omitempty"`
 	IntervalMinutes *int       `json:"interval_minutes,omitempty"`
+	CronExpression  *string    `json:"cron_expression,omitempty"`
 }
 
 // RoutineCreateInput creates a Routine via POST /v0/rooms/:roomId/routines.

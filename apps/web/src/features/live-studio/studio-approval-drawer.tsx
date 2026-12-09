@@ -45,9 +45,10 @@ import type {
 
 function findMatchingDecision(
   agent: LiveStudioAgentEntry,
-  decisions: readonly TeamHubNeedsYouDecisionItem[],
+  decisions: readonly TeamHubNeedsYouDecisionItem[] | null | undefined,
 ): TeamHubNeedsYouDecisionItem | undefined {
-  const pending = decisions.filter((item) => item.card.status === "pending");
+  if (!Array.isArray(decisions)) return undefined;
+  const pending = decisions.filter((item) => item?.card?.status === "pending");
   if (agent.decision_id) {
     const byDecision = pending.find(
       (item) => item.decision_id === agent.decision_id,
@@ -58,32 +59,34 @@ function findMatchingDecision(
     const byRoomAndRequester = pending.find(
       (item) =>
         item.room_id === agent.room_id &&
-        item.card.requester.id === agent.actor_id,
+        item.card?.requester?.id === agent.actor_id,
     );
     if (byRoomAndRequester) return byRoomAndRequester;
     const byRoom = pending.find(
       (item) =>
         item.room_id === agent.room_id &&
-        (!item.card.requester?.id || item.card.requester.id === agent.actor_id),
+        (!item.card?.requester?.id ||
+          item.card.requester.id === agent.actor_id),
     );
     if (byRoom) return byRoom;
   }
-  return pending.find((item) => item.card.requester.id === agent.actor_id);
+  return pending.find((item) => item.card?.requester?.id === agent.actor_id);
 }
 
 function findMatchingWorkItem(
   agent: LiveStudioAgentEntry,
-  workItems: readonly TeamHubNeedsYouWorkItemEntry[],
+  workItems: readonly TeamHubNeedsYouWorkItemEntry[] | null | undefined,
 ): TeamHubNeedsYouWorkItemEntry | undefined {
+  if (!Array.isArray(workItems)) return undefined;
   if (agent.work_item_id) {
     const byWorkItem = workItems.find(
-      (entry) => entry.work_item.id === agent.work_item_id,
+      (entry) => entry?.work_item?.id === agent.work_item_id,
     );
     if (byWorkItem) return byWorkItem;
   }
   if (agent.room_id) {
     return workItems.find(
-      (entry) => entry.work_item.origin_room_id === agent.room_id,
+      (entry) => entry?.work_item?.origin_room_id === agent.room_id,
     );
   }
   return undefined;
@@ -118,29 +121,30 @@ export function StudioApprovalDrawer({
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.defaultPrevented) {
         event.preventDefault();
+        event.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, [onClose]);
 
   const matchedDecision = useMemo(
     () =>
       isNeedsYou
-        ? findMatchingDecision(agent, inbox.data.decisions)
+        ? findMatchingDecision(agent, inbox.data?.decisions)
         : undefined,
-    [agent, inbox.data.decisions, isNeedsYou],
+    [agent, inbox.data?.decisions, isNeedsYou],
   );
 
   const matchedWorkItem = useMemo(
     () =>
       isNeedsYou && !matchedDecision
-        ? findMatchingWorkItem(agent, inbox.data.waiting_work_items)
+        ? findMatchingWorkItem(agent, inbox.data?.waiting_work_items)
         : undefined,
-    [agent, inbox.data.waiting_work_items, isNeedsYou, matchedDecision],
+    [agent, inbox.data?.waiting_work_items, isNeedsYou, matchedDecision],
   );
 
   const roomOnlyInteractive = matchedDecision

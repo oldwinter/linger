@@ -13,7 +13,13 @@ import type {
 } from "@linger/local-installation/release-descriptor";
 
 import type { BundleStoreModule } from "./bundle-store.js";
-import { allowLoopbackUpdateFeed, configuredUpdateFeedUrl } from "./config.js";
+import {
+  allowLoopbackUpdateFeed,
+  configuredUpdateChannel,
+  configuredUpdateCheckIntervalMs,
+  configuredUpdateFeedUrl,
+  isAutoCheckUpdatesEnabled,
+} from "./config.js";
 import type { Module, ModuleContext } from "./modules.js";
 import {
   DEFAULT_CHECK_FAILURE_ESCALATION_THRESHOLD,
@@ -26,7 +32,6 @@ import { updateFetch } from "./update-fetch.js";
 import {
   DEFAULT_FEED_URL,
   ManifestError,
-  UPDATE_CHANNELS,
   UPDATE_PUBLIC_KEY,
   channelFeedUrls,
   compareVersions,
@@ -35,6 +40,7 @@ import {
   isInRolloutBucket,
   isRestrictedNetworkHost,
   resolveArtifactUrl,
+  resolveBundleUpdateChannel,
   verifyAppManifestV3,
   type AppManifestV3,
   type ArtifactRef,
@@ -126,14 +132,6 @@ function isAllowedFeedUrl(url: URL): boolean {
   return isAllowedUpdateFeedUrl(url, {
     allowLoopback: allowLoopbackUpdateFeed(),
   });
-}
-
-function parseEnvChannel(raw: string | undefined): UpdateChannel | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  return (UPDATE_CHANNELS as readonly string[]).includes(trimmed)
-    ? (trimmed as UpdateChannel)
-    : undefined;
 }
 
 /**
@@ -230,7 +228,25 @@ export class BundleUpdaterModule implements Module {
         cooldown_ms: this.#cooldownMs(),
       });
     }
-    this.#schedule(generation, initialDelay);
+    if (isAutoCheckUpdatesEnabled(ctx.config.get())) {
+      this.#schedule(generation, initialDelay);
+    }
+  }
+
+  onPreferencesChanged(options: { readonly recheck?: boolean } = {}): void {
+    if (!this.#started || !this.#ctx) return;
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    if (isAutoCheckUpdatesEnabled(this.#ctx.config.get())) {
+      this.#schedule(
+        this.#generation,
+        this.#options.checkIntervalMs ??
+          configuredUpdateCheckIntervalMs(this.#ctx.config.get()),
+      );
+    }
+    if (options.recheck) {
+      void this.check();
+    }
   }
 
   async stop(): Promise<void> {
@@ -265,12 +281,18 @@ export class BundleUpdaterModule implements Module {
     const generation = this.#generation;
     const pending = this.#check(background).finally(() => {
       if (this.#checking === pending) this.#checking = undefined;
-      if (this.#started && this.#generation === generation) {
+      if (
+        this.#started &&
+        this.#generation === generation &&
+        this.#ctx &&
+        isAutoCheckUpdatesEnabled(this.#ctx.config.get())
+      ) {
         this.#schedule(
           generation,
           this.#state.kind === "failed" || this.#consecutiveFailures > 0
             ? this.#nextRetryDelayMs()
-            : (this.#options.checkIntervalMs ?? CHECK_INTERVAL_MS),
+            : (this.#options.checkIntervalMs ??
+                configuredUpdateCheckIntervalMs(this.#ctx.config.get())),
         );
       }
     });
@@ -303,10 +325,9 @@ export class BundleUpdaterModule implements Module {
     if (stopSignal.aborted || this.#generation !== generation) return;
     const cfg = ctx.config.get();
     const feed = configuredUpdateFeedUrl(cfg) ?? DEFAULT_FEED_URL;
-    const channel: UpdateChannel =
-      parseEnvChannel(process.env.LINGER_UPDATE_CHANNEL) ??
-      cfg.updateChannel ??
-      "stable";
+    const channel: UpdateChannel = resolveBundleUpdateChannel(
+      configuredUpdateChannel(cfg),
+    );
     const installId = cfg.installId ?? "default-install";
     const publicKey = this.#options.publicKey ?? UPDATE_PUBLIC_KEY;
 

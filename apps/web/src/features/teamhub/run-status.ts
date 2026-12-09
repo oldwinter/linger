@@ -12,6 +12,11 @@ export function runStatusView(run: TeamHubRoomRunStatus): TeamHubRunStatus {
     revision: run.event_ordinal,
     ...(run.queued === undefined ? {} : { queued: run.queued }),
     ...(run.stop_reason === undefined ? {} : { stop_reason: run.stop_reason }),
+    ...(run.attempt_count === undefined
+      ? {}
+      : { attempt_count: run.attempt_count }),
+    ...(run.finished_at === undefined ? {} : { finished_at: run.finished_at }),
+    ...(run.failure === undefined ? {} : { failure: run.failure }),
     ...(run.visibility_kind === undefined
       ? {}
       : { visibility_kind: run.visibility_kind }),

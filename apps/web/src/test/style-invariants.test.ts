@@ -181,4 +181,16 @@ describe("web style and bundle invariants", () => {
       ),
     ).toHaveLength(1);
   });
+
+  it("keeps .room-notice-enter free of persistent overflow clipping", () => {
+    const globalsCss = readFileSync(
+      path.join(webSrcRoot, "app/globals.css"),
+      "utf8",
+    );
+    const ruleMatch = /\.room-notice-enter\s*\{([^}]*)\}/u.exec(globalsCss);
+    expect(ruleMatch).not.toBeNull();
+    expect(ruleMatch![1]).not.toMatch(
+      /\boverflow(?:-[xy])?\s*:\s*(?:hidden|clip)\b/i,
+    );
+  });
 });

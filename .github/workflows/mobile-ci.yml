@@ -30,7 +30,6 @@ concurrency:
 
 env:
   GOTOOLCHAIN: auto
-  MYGO_VERSION: v0.10.1-0.20261123162213-5fe46f2dd0be
 
 jobs:
   changes:
@@ -110,15 +109,6 @@ jobs:
           if [ -d ~/.cache/go-build ]; then
             find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
           fi
-      - name: Install Linux UI build dependencies
-        run: |
-          sudo apt-get update
-          # Include fonts-noto-cjk so headless Pango layout tests measure real
-          # zh-Hans glyphs instead of oversized missing-glyph hexboxes on ubuntu-24.04.
-          sudo apt-get install -y --no-install-recommends \
-            libgl1-mesa-dev libwayland-dev libxkbcommon-dev \
-            libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev \
-            pkg-config fonts-noto-cjk
       - name: Go format check
         working-directory: mobile
         run: make fmt-check
@@ -127,16 +117,7 @@ jobs:
         run: make vet
       - name: Go test with race detector
         working-directory: mobile
-        # Cap package concurrency at -p 2 so heavy headless UI test binaries under
-        # -race do not oversubscribe 4-vCPU runners and trigger scheduler starvation.
         run: go test -race -p 2 -count=1 ./...
-      - name: Build desktop preview & release binaries
-        working-directory: mobile
-        run: make BIN_DIR=/tmp/linger-mobile-bin build build-e2e build-release
-      - name: Test Android emulator CI helper script
-        run: |
-          bash -n mobile/scripts/ci-android-emulator.sh
-          bash mobile/scripts/ci-android-emulator.test.sh
       - name: Verify Mobile Hybrid v2 corebridge isolation, race tests & asset parity
         run: |
           bash -n mobile/scripts/build-android-core.sh
@@ -159,131 +140,8 @@ jobs:
             ~/.cache/go-build
           key: ${{ steps.mobile-go-cache.outputs.cache-primary-key }}
 
-  mobile-ios-sim-build:
-    name: Mobile iOS Simulator Build
-    needs: changes
-    if: needs.changes.outputs.mobile == 'true'
-    # Use the standard Intel macOS 26 pool (4 CPU, 14 GB RAM) rather than the
-    # contended macOS arm64 pool (macos-latest / macos-15), which has suffered
-    # 15-minute runner acquisition timeouts; mygo cross-compiles the arm64 iOS
-    # Simulator bundle via xcrun on any macOS host with Xcode.
-    runs-on: macos-26-intel
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: mobile/go.mod
-          cache: false
-      - id: mobile-go-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/Library/Caches/go-build
-          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
-          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
-      - name: Cache pinned MyGo CLI
-        id: mygo-cache
-        uses: actions/cache@v6
-        with:
-          path: ~/go/bin/mygo
-          key: mygo-${{ runner.os }}-${{ runner.arch }}-${{ env.MYGO_VERSION }}
-      - name: Install pinned MyGo CLI
-        if: steps.mygo-cache.outputs.cache-hit != 'true'
-        run: go install "github.com/egoist/mygo/cmd/mygo@${MYGO_VERSION}"
-      - name: Build iOS Simulator app bundle
-        working-directory: mobile
-        run: mygo build -platform ios/simulator
-      - name: Collect toolchain diagnostics on failure
-        if: failure()
-        working-directory: mobile
-        run: mygo doctor || true
-      - uses: actions/cache/save@v6
-        if: success() && github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/Library/Caches/go-build
-          key: ${{ steps.mobile-go-cache.outputs.cache-primary-key }}
-
-  mobile-android-apk-build:
-    name: Mobile Android ARM64 APK Build
-    needs: changes
-    if: needs.changes.outputs.mobile == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: mobile/go.mod
-          cache: false
-      - uses: actions/cache/restore@v6
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
-          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "17"
-      - id: mobile-gradle-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: mobile-gradle-${{ runner.os }}-${{ env.MYGO_VERSION }}-${{ hashFiles('mobile/go.sum', 'mobile/mygo.json') }}
-          restore-keys: |
-            mobile-gradle-${{ runner.os }}-${{ env.MYGO_VERSION }}-
-            mobile-gradle-${{ runner.os }}-
-      - name: Install Android SDK platform, build-tools, NDK & CMake
-        run: |
-          set -euo pipefail
-          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
-          echo "ANDROID_HOME=$sdk" >>"$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$sdk" >>"$GITHUB_ENV"
-          echo "$sdk/cmdline-tools/latest/bin" >>"$GITHUB_PATH"
-          echo "$sdk/platform-tools" >>"$GITHUB_PATH"
-          yes | "$sdkmanager" --licenses >/dev/null || true
-          "$sdkmanager" \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;27.2.12479018" \
-            "cmake;3.22.1"
-          echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
-      - name: Cache pinned MyGo CLI
-        id: mygo-cache
-        uses: actions/cache@v6
-        with:
-          path: ~/go/bin/mygo
-          key: mygo-${{ runner.os }}-${{ runner.arch }}-${{ env.MYGO_VERSION }}
-      - name: Install pinned MyGo CLI
-        if: steps.mygo-cache.outputs.cache-hit != 'true'
-        run: go install "github.com/egoist/mygo/cmd/mygo@${MYGO_VERSION}"
-      - name: Build Android ARM64 APK
-        working-directory: mobile
-        run: |
-          set -euo pipefail
-          # Gradle 9 rejects read-only subproject directories in Go's module cache.
-          go mod download
-          chmod -R u+w "$(go env GOMODCACHE)/github.com/egoist"
-          mygo build -platform android/arm64
-      - uses: actions/cache/save@v6
-        if: success() && github.event_name == 'push' && steps.mobile-gradle-cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ steps.mobile-gradle-cache.outputs.cache-primary-key }}
-
   mobile-android-hybrid-v2-build:
-    name: Mobile Android Hybrid v2 Compose Build & Unit Tests
+    name: Mobile Android Compose Build & Unit Tests
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
     runs-on: ubuntu-24.04
@@ -314,7 +172,6 @@ jobs:
           key: mobile-hybrid-gradle-${{ runner.os }}-${{ hashFiles('mobile/android/gradle/libs.versions.toml', 'mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/build.gradle.kts', 'mobile/android/app/build.gradle.kts') }}
           restore-keys: |
             mobile-hybrid-gradle-${{ runner.os }}-
-            mobile-gradle-${{ runner.os }}-
       - name: Install Android SDK platform, build-tools, NDK & CMake
         run: |
           set -euo pipefail
@@ -338,7 +195,7 @@ jobs:
           go -C mobile mod download
           bash mobile/scripts/build-android-core.sh arm64-v8a
           bash mobile/scripts/check-hybrid-v2.sh --verify-elf mobile/android/app/src/main/jniLibs/arm64-v8a/liblingercore.so
-      - name: Run Android Compose JVM unit tests & assemble debug APK
+      - name: Run Android Compose JVM unit tests & assemble debug and release APKs
         working-directory: mobile/android
         run: |
           set -euo pipefail
@@ -369,6 +226,13 @@ jobs:
                   name = "GoogleMavenCentralMirror"
                   url = java.net.URI.create("https://maven-central.storage-download.googleapis.com/maven2")
                 }
+                maven {
+                  name = "JitPackLiveKitAudioSwitch"
+                  url = java.net.URI.create("https://jitpack.io")
+                  content {
+                    includeGroup("com.github.davidliu")
+                  }
+                }
               }
             }
           }
@@ -376,16 +240,19 @@ jobs:
           ./gradlew --no-daemon --max-workers=2 --init-script "$init_script" \
             -Dorg.gradle.internal.repository.max.retries=5 \
             -Dorg.gradle.internal.repository.initial.backoff=2000 \
-            :app:testDebugUnitTest :app:assembleDebug
-      - name: Verify APK native libraries, 16 KB zipalign, and signature
+            :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+      - name: Verify debug & release APKs (native libs, 16 KB zipalign, signature)
         run: |
           set -euo pipefail
-          apk="mobile/android/app/build/outputs/apk/debug/app-debug.apk"
-          ls -lh "$apk"
-          bash mobile/scripts/check-hybrid-v2.sh --verify-apk "$apk" arm64-v8a
-          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
-          echo "OK: zipalign -c -P 16 4 passed"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
+          for apk in \
+            mobile/android/app/build/outputs/apk/debug/app-debug.apk \
+            mobile/android/app/build/outputs/apk/release/app-release.apk; do
+            ls -lh "$apk"
+            bash mobile/scripts/check-hybrid-v2.sh --verify-apk "$apk" arm64-v8a
+            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
+            echo "OK: zipalign -c -P 16 4 passed ($apk)"
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
+          done
       - uses: actions/cache/save@v6
         if: success() && github.event_name == 'push' && steps.mobile-hybrid-gradle-cache.outputs.cache-hit != 'true'
         with:
@@ -393,131 +260,6 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: ${{ steps.mobile-hybrid-gradle-cache.outputs.cache-primary-key }}
-
-  mobile-android-e2e:
-    name: Mobile Android Emulator E2E (x86_64)
-    needs: changes
-    if: needs.changes.outputs.mobile == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    env:
-      ANDROID_E2E_SYSTEM_IMAGE: system-images;android-34;aosp_atd;x86_64
-      ANDROID_E2E_TAG: aosp_atd
-      ANDROID_E2E_AVD_NAME: linger-api34-x86_64
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: mobile/go.mod
-          cache: false
-      - uses: actions/cache/restore@v6
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
-          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "17"
-      - uses: actions/cache/restore@v6
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: mobile-gradle-${{ runner.os }}-${{ env.MYGO_VERSION }}-${{ hashFiles('mobile/go.sum', 'mobile/mygo.json') }}
-          restore-keys: |
-            mobile-gradle-${{ runner.os }}-${{ env.MYGO_VERSION }}-
-            mobile-gradle-${{ runner.os }}-
-      - uses: actions/cache@v6
-        id: android-sysimg-cache
-        with:
-          path: /usr/local/lib/android/sdk/system-images/android-34/aosp_atd/x86_64
-          key: mobile-android-sysimg-${{ runner.os }}-api34-aosp_atd-x86_64-v1
-      - name: Enable KVM for hardware-accelerated Android Emulator
-        run: |
-          set -euo pipefail
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
-            sudo chmod 0666 /dev/kvm
-          fi
-          ls -la /dev/kvm
-      - name: Install Android SDK, NDK, CMake, Emulator & API 34 x86_64 image
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
-          echo "ANDROID_HOME=$sdk" >>"$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$sdk" >>"$GITHUB_ENV"
-          echo "ANDROID_USER_HOME=$HOME/.android" >>"$GITHUB_ENV"
-          echo "ANDROID_AVD_HOME=$HOME/.android/avd" >>"$GITHUB_ENV"
-          echo "$sdk/cmdline-tools/latest/bin" >>"$GITHUB_PATH"
-          echo "$sdk/platform-tools" >>"$GITHUB_PATH"
-          echo "$sdk/emulator" >>"$GITHUB_PATH"
-          mkdir -p "$HOME/.android/avd"
-          touch "$HOME/.android/repositories.cfg"
-          yes | "$sdkmanager" --licenses >/dev/null || true
-          "$sdkmanager" \
-            "platform-tools" \
-            "emulator" \
-            "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;27.2.12479018" \
-            "cmake;3.22.1" \
-            "${ANDROID_E2E_SYSTEM_IMAGE}"
-          echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
-      - name: Cache pinned MyGo CLI
-        id: mygo-cache
-        uses: actions/cache@v6
-        with:
-          path: ~/go/bin/mygo
-          key: mygo-${{ runner.os }}-${{ runner.arch }}-${{ env.MYGO_VERSION }}
-      - name: Install pinned MyGo CLI
-        if: steps.mygo-cache.outputs.cache-hit != 'true'
-        run: go install "github.com/egoist/mygo/cmd/mygo@${MYGO_VERSION}"
-      - name: Build Android x86_64 APK matching emulator ABI
-        timeout-minutes: 10
-        working-directory: mobile
-        run: |
-          set -euo pipefail
-          go mod download
-          chmod -R u+w "$(go env GOMODCACHE)/github.com/egoist"
-          mygo build -platform android/amd64
-          ls -lh dist/android/*.apk
-      - name: Boot Android x86_64 Emulator and run Android E2E suite
-        timeout-minutes: 15
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          apks=(mobile/dist/android/lingerx-*.apk)
-          if [ "${#apks[@]}" -eq 0 ]; then
-            echo "No built Android APK found under mobile/dist/android/" >&2
-            exit 1
-          fi
-          bash mobile/scripts/ci-android-emulator.sh \
-            --avd-name "${ANDROID_E2E_AVD_NAME}" \
-            --system-image "${ANDROID_E2E_SYSTEM_IMAGE}" \
-            --tag "${ANDROID_E2E_TAG}" \
-            --artifacts-dir mobile/.artifacts/android-e2e \
-            -- \
-            bash mobile/scripts/android-e2e.sh \
-              --apk "${apks[0]}" \
-              --skip-build \
-              --disable-animations \
-              --artifacts-dir mobile/.artifacts/android-e2e
-      - name: Upload Android E2E screenshots, XML dumps, logcat, and report
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: mobile-android-e2e-artifacts
-          path: mobile/.artifacts/android-e2e
-          if-no-files-found: warn
-          retention-days: 14
 
   desktop-companion-check:
     name: Desktop Companion Gateway Tests & Typecheck
@@ -583,10 +325,7 @@ jobs:
   prune-caches:
     needs:
       - mobile-go-test
-      - mobile-ios-sim-build
-      - mobile-android-apk-build
       - mobile-android-hybrid-v2-build
-      - mobile-android-e2e
     if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
@@ -603,12 +342,11 @@ jobs:
             --ref refs/heads/main \
             --keep 1 \
             --keep-latest mobile-go-Linux-X64- \
-            --keep-latest mobile-go-macOS- \
-            --keep-latest mobile-gradle-Linux- \
             --keep-latest mobile-hybrid-gradle-Linux- \
-            --keep-latest mobile-android-sysimg-Linux- \
-            --keep-latest mygo-Linux-X64- \
-            --keep-latest mygo-macOS- \
+            --drop-prefix mobile-go-macOS- \
+            --drop-prefix mobile-gradle-Linux- \
+            --drop-prefix mobile-android-sysimg-Linux- \
+            --drop-prefix mygo-Linux-X64- \
+            --drop-prefix mygo-macOS- \
             --drop-prefix setup-go-Linux-x64-ubuntu26- \
-            --drop-if-present setup-go-Linux-x64-ubuntu24-:mobile-go-Linux-X64- \
-            --drop-if-present setup-go-macOS-:mobile-go-macOS-
+            --drop-if-present setup-go-Linux-x64-ubuntu24-:mobile-go-Linux-X64-

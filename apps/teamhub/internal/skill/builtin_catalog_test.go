@@ -36,8 +36,8 @@ func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(catalog.Skills) != 18+importedBuiltinSkillCount {
-		t.Fatalf("catalog Skills=%d, want %d", len(catalog.Skills), 18+importedBuiltinSkillCount)
+	if len(catalog.Skills) != 19+importedBuiltinSkillCount {
+		t.Fatalf("catalog Skills=%d, want %d", len(catalog.Skills), 19+importedBuiltinSkillCount)
 	}
 	assertImportedBuiltinSkillDefaults(t, catalog)
 	for _, skill := range catalog.Skills {
@@ -219,6 +219,23 @@ func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 	wantPaths = []string{"SKILL.md", "references/connector-scan-rules.md", "references/scale-card-template.html"}
 	if !slices.Equal(paths, wantPaths) {
 		t.Fatalf("annual-weight-scale files=%v, want %v", paths, wantPaths)
+	}
+
+	// Another Me folds weekly micro-moments into a local single-sheet A4 Zine.
+	sundayZine := findBuiltinSkill(t, catalog, "simplexai_sunday_folding_zine")
+	if sundayZine.Name != "sunday-folding-zine" ||
+		sundayZine.BootstrapManifestID != "skill_manifest_simplexai_sunday_folding_zine_1_0_0" ||
+		!slices.Equal(sundayZine.DefaultAgentTypes, []string{"anotherme"}) {
+		t.Fatalf("simplexai_sunday_folding_zine catalog entry=%+v", sundayZine)
+	}
+	sundayZineCurrent := findBuiltinManifest(t, sundayZine, sundayZine.BootstrapManifestID)
+	paths = paths[:0]
+	for _, file := range sundayZineCurrent.Package.Files {
+		paths = append(paths, file.Path)
+	}
+	wantPaths = []string{"SKILL.md", "scripts/render_zine.py"}
+	if !slices.Equal(paths, wantPaths) {
+		t.Fatalf("Sunday Folding Zine files=%v, want %v", paths, wantPaths)
 	}
 }
 

@@ -1,7 +1,10 @@
 import type { ModelLease } from "./model-tasks.js";
 import { Ajv, type ValidateFunction } from "ajv";
 import { isRecord, sleep } from "@linger/service-kit";
-import { findRuntimeModelMatch } from "@linger/service-kit/local-pi-model";
+import {
+  findRuntimeModelMatch,
+  managedPiModelSource,
+} from "@linger/service-kit/local-pi-model";
 import { sha256Hex, type JsonLogger } from "@linger/service-kit/node";
 import type {
   ModelInvoke,
@@ -74,6 +77,18 @@ export interface WorkspaceFile {
   readonly content: Uint8Array;
 }
 
+/** Preference for selecting a model from a different family than the original compiler. */
+export interface HeterogeneousModelPreference {
+  /** Runtime type of the model that originally compiled the content. */
+  readonly runtimeType?: ModelInvoke["runtime_type"];
+  /** Model ID or family of the compiler model to avoid when a different family is available. */
+  readonly modelId?: string;
+  readonly modelFamily?: string;
+  /** When true (default for private Wiki lint), never silently switch to a cloud runtime
+   *  if the primary placement is local; degrade honestly on the local/same model instead. */
+  readonly localOnly?: boolean;
+}
+
 /** Where a call or a chain runs; at most one is given. */
 export interface ModelTarget {
   /** Whose Another Me's Computer runs the call; omitted, the only one. */
@@ -82,6 +97,8 @@ export interface ModelTarget {
   readonly placement?: ModelPlacement;
   /** Runs the call on this Another Me's Computer instead of resolving an owner. */
   readonly anotherMe?: AnotherMeActor;
+  /** Prefers a ready model from a different model family than the original compiler. */
+  readonly preferHeterogeneousFrom?: HeterogeneousModelPreference;
 }
 
 /** What one call asks the model. */
@@ -190,6 +207,11 @@ export interface ModelCallResult<T> {
   readonly output: T;
   /** The model the Runtime reported, else the Runtime type. */
   readonly model: string;
+  /** Present when `preferHeterogeneousFrom` was requested: true only when a
+   *  model from a different family actually ran, false on honest fallback. */
+  readonly heterogeneous?: boolean;
+  /** Present when `preferHeterogeneousFrom` was requested: the Runtime that ran the call. */
+  readonly runtimeType?: ModelInvoke["runtime_type"];
 }
 
 export interface ModelCall {
@@ -558,10 +580,20 @@ interface Call extends CallRequest {
  * place and each later attempt queues for its own. */
 interface ChainAdmission {
   readonly runtimeType: ModelInvoke["runtime_type"];
+  readonly model?: RuntimeModelInfo;
+  readonly wireModel?: string;
+  readonly heterogeneous?: boolean;
+  readonly avoidFamily?: string;
   readonly placementCacheKey?: string;
   readonly batchKey?: string;
   acquire(key: string, signal: AbortSignal): Promise<ModelLease>;
   releaseUnused(outcome: string): void;
+}
+
+/** Resolved call answer carrying optional heterogeneous routing metadata. */
+interface ResolvedModelCallAnswer extends ModelCallAnswer {
+  readonly heterogeneous?: boolean;
+  readonly runtimeType?: ModelInvoke["runtime_type"];
 }
 
 /** A queued chain step found its budget spent. An already sent call can finish. */
@@ -629,6 +661,9 @@ function targetOf(request: ModelTarget): ModelTarget {
     ...(request.owner ? { owner: request.owner } : {}),
     ...(request.placement ? { placement: request.placement } : {}),
     ...(request.anotherMe ? { anotherMe: request.anotherMe } : {}),
+    ...(request.preferHeterogeneousFrom
+      ? { preferHeterogeneousFrom: request.preferHeterogeneousFrom }
+      : {}),
   };
 }
 
@@ -779,7 +814,11 @@ export function createRuntimeModelCall(
         });
         return undefined;
       }
-      const { offline, model } = resolveTarget(options.gateway, placement);
+      const { offline, model } = resolveTarget(
+        options.gateway,
+        placement,
+        target.preferHeterogeneousFrom,
+      );
       // Work sized for the default window could outgrow the model once the
       // Computer is back, so an offline Computer fails it now.
       if (offline) {
@@ -876,22 +915,174 @@ async function resolvePlacement(
   return { placement, key };
 }
 
+const HETEROGENEOUS_RUNTIME_ORDER: readonly LocalRuntimeType[] = [
+  "pi",
+  "claude",
+  "codex",
+  "gemini",
+  "antigravity",
+  "cursor",
+  "opencode",
+  "hermes",
+];
+
+const MODEL_FAMILY_PATTERNS: readonly (readonly [string, RegExp])[] = [
+  // Check distilled/specialized names before base architectures (e.g. deepseek-r1-distill-qwen, google/gemma).
+  ["deepseek", /(?:^|[^a-z0-9])deepseek(?:[-_.\s\d]|$)/iu],
+  ["gemma", /(?:^|[^a-z0-9])gemma(?:[-_.\s\d]|$)/iu],
+  ["anthropic", /(?:^|[^a-z0-9])(?:claude|anthropic)(?:[-_.\s\d]|$)/iu],
+  [
+    "openai",
+    /(?:^|[^a-z0-9])(?:openai|chatgpt|codex|gpt(?:[-_.\s\d]|$)|o[134](?:[-_.\s]|$))/iu,
+  ],
+  ["google", /(?:^|[^a-z0-9])(?:gemini|google\/gemini)(?:[-_.\s\d]|$)/iu],
+  ["qwen", /(?:^|[^a-z0-9])(?:qwen|qwq)(?:[-_.\s\d]|$)/iu],
+  ["llama", /(?:^|[^a-z0-9])(?:meta-llama|llama)(?:[-_.\s\d]|$)/iu],
+  [
+    "mistral",
+    /(?:^|[^a-z0-9])(?:mistral|mixtral|codestral|pixtral|devstral)(?:[-_.\s\d]|$)/iu,
+  ],
+  ["kimi", /(?:^|[^a-z0-9])(?:kimi|moonshot)(?:[-_.\s\d]|$)/iu],
+  ["minimax", /(?:^|[^a-z0-9])(?:minimax|abab\d)(?:[-_.\s\d]|$)/iu],
+  ["glm", /(?:^|[^a-z0-9])(?:glm|chatglm|zhipu)(?:[-_.\s\d]|$)/iu],
+  ["phi", /(?:^|[^a-z0-9])phi[-_.\s]?\d/iu],
+  ["yi", /(?:^|[^a-z0-9])yi[-_.\s]?\d/iu],
+  ["cohere", /(?:^|[^a-z0-9])(?:command[-_.\s]?r|cohere)(?:[-_.\s\d]|$)/iu],
+  ["xai", /(?:^|[^a-z0-9])(?:grok|xai)(?:[-_.\s\d]|$)/iu],
+];
+
+const FAMILY_ALIASES: Readonly<Record<string, string>> = {
+  claude: "anthropic",
+  anthropic: "anthropic",
+  openai: "openai",
+  gpt: "openai",
+  codex: "openai",
+  chatgpt: "openai",
+  o1: "openai",
+  o3: "openai",
+  o4: "openai",
+  google: "google",
+  gemini: "google",
+  gemma: "gemma",
+  qwen: "qwen",
+  qwq: "qwen",
+  llama: "llama",
+  meta: "llama",
+  deepseek: "deepseek",
+  mistral: "mistral",
+  mixtral: "mistral",
+  kimi: "kimi",
+  moonshot: "kimi",
+  minimax: "minimax",
+  glm: "glm",
+  zhipu: "glm",
+  phi: "phi",
+  yi: "yi",
+  cohere: "cohere",
+  grok: "xai",
+  xai: "xai",
+};
+
+function normalizeModelFamily(family: string | undefined): string | undefined {
+  const trimmed = family?.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  return (
+    FAMILY_ALIASES[trimmed] ?? inferModelFamily(undefined, trimmed) ?? trimmed
+  );
+}
+
+/** Infers a canonical model family name from a Runtime type and/or model ID. */
+export function inferModelFamily(
+  runtimeType?: string,
+  modelId?: string,
+): string | undefined {
+  const normalizedModel = modelId?.trim().toLowerCase() ?? "";
+  if (normalizedModel) {
+    for (const [family, pattern] of MODEL_FAMILY_PATTERNS) {
+      if (pattern.test(normalizedModel)) return family;
+    }
+  }
+  const normalizedRuntime = runtimeType?.trim().toLowerCase() ?? "";
+  if (normalizedRuntime === "claude") return "anthropic";
+  if (normalizedRuntime === "codex") return "openai";
+  if (normalizedRuntime === "gemini") return "google";
+  return undefined;
+}
+
+function isByokPiModel(model: RuntimeModelInfo): boolean {
+  return (
+    managedPiModelSource(model.id) === "byok" ||
+    managedPiModelSource(model.runtimeModel) === "byok"
+  );
+}
+
+function resolveAvoidFamily(
+  preference: HeterogeneousModelPreference,
+  fallbackRuntimeType: LocalRuntimeType,
+  fallbackModelId?: string,
+): string | undefined {
+  return (
+    normalizeModelFamily(preference.modelFamily) ??
+    inferModelFamily(preference.runtimeType, preference.modelId) ??
+    inferModelFamily(fallbackRuntimeType, fallbackModelId)
+  );
+}
+
+function pickHeterogeneousModel(
+  runtimeType: LocalRuntimeType,
+  models: readonly RuntimeModelInfo[],
+  avoidFamily: string | undefined,
+  options: {
+    readonly excludeByok: boolean;
+    readonly requireAddressable: boolean;
+  },
+): RuntimeModelInfo | undefined {
+  if (!avoidFamily) return undefined;
+  const eligible = models.filter((model) => {
+    if (options.excludeByok && runtimeType === "pi" && isByokPiModel(model)) {
+      return false;
+    }
+    if (
+      options.requireAddressable &&
+      model.runtimeModel === undefined &&
+      !model.isDefault
+    ) {
+      return false;
+    }
+    const family =
+      inferModelFamily(runtimeType, model.id) ??
+      inferModelFamily(runtimeType, model.runtimeModel);
+    return family !== undefined && family !== avoidFamily;
+  });
+  return eligible.find(({ isDefault }) => isDefault) ?? eligible[0];
+}
+
+export interface ResolvedModelTarget {
+  readonly runtimeType: ModelInvoke["runtime_type"];
+  readonly offline: boolean;
+  readonly model?: RuntimeModelInfo;
+  readonly wireModel?: string;
+  /** Present when `preferHeterogeneousFrom` was requested. */
+  readonly heterogeneous?: boolean;
+  /** True when `localOnly` was requested and no ready local Pi runtime/model exists. */
+  readonly localOnlyBlocked?: boolean;
+}
+
 /** Pi stays on Pi, even when it is unavailable. Codex and Claude retain
  * their same-Computer fallback. Antigravity and the BYOR ACP runtimes prefer
  * their own Runtime when the Computer supports model_invoke for it, falling
  * back to Claude and then Codex when ready (for example on older Computers or
  * runtimes without model_invoke). Invocations follow the placed Agent's
  * configured model on its own Runtime, falling back to the target Runtime's
- * catalog default on cross-Runtime fallback or when unconfigured. */
-function resolveTarget(
+ * catalog default on cross-Runtime fallback or when unconfigured. When
+ * `preferHeterogeneousFrom` is supplied, picks a ready cross-family model
+ * within the allowed privacy boundary (`localOnly` / local Pi airlock) and
+ * reports honest `heterogeneous` status. */
+export function resolveTarget(
   gateway: RuntimeModelGateway,
   placement: ModelPlacement,
-): {
-  readonly runtimeType: ModelInvoke["runtime_type"];
-  readonly offline: boolean;
-  readonly model?: RuntimeModelInfo;
-  readonly wireModel?: string;
-} {
+  preferHeterogeneousFrom?: HeterogeneousModelPreference,
+): ResolvedModelTarget {
   let runtimeType: ModelInvoke["runtime_type"];
   if (
     placement.runtimeType === "antigravity" ||
@@ -932,11 +1123,160 @@ function resolveTarget(
       ? configured
       : (fallbackModel ?? configured);
   const wireModel = model?.runtimeModel;
-  return {
+  const baseResult: ResolvedModelTarget = {
     runtimeType,
     offline: models === undefined,
     ...(model ? { model } : {}),
     ...(wireModel ? { wireModel } : {}),
+  };
+
+  if (!preferHeterogeneousFrom) {
+    return baseResult;
+  }
+
+  const enforceLocalOnly =
+    preferHeterogeneousFrom.localOnly === true ||
+    placement.runtimeType === "pi";
+  const avoidFamily = resolveAvoidFamily(
+    preferHeterogeneousFrom,
+    runtimeType,
+    model?.id ?? placement.model,
+  );
+  const candidateRuntimes: readonly LocalRuntimeType[] = enforceLocalOnly
+    ? ["pi"]
+    : [
+        runtimeType,
+        ...HETEROGENEOUS_RUNTIME_ORDER.filter((rt) => rt !== runtimeType),
+      ];
+
+  for (const candidateRuntime of candidateRuntimes) {
+    const isBaselineRuntime = candidateRuntime === runtimeType;
+    if (
+      !isBaselineRuntime &&
+      !gateway.supportsModelInvoke(placement.computerId, candidateRuntime)
+    ) {
+      continue;
+    }
+    const candidateModels = isBaselineRuntime
+      ? models
+      : gateway.runtimeModels(placement.computerId, candidateRuntime);
+    if (candidateModels === undefined) {
+      continue;
+    }
+    if (candidateModels.length > 0) {
+      const picked = pickHeterogeneousModel(
+        candidateRuntime,
+        candidateModels,
+        avoidFamily,
+        {
+          excludeByok: enforceLocalOnly,
+          requireAddressable: isBaselineRuntime || candidateModels.length > 1,
+        },
+      );
+      if (picked) {
+        return {
+          runtimeType: candidateRuntime,
+          offline: false,
+          model: picked,
+          ...(picked.runtimeModel ? { wireModel: picked.runtimeModel } : {}),
+          heterogeneous: true,
+        };
+      }
+      continue;
+    }
+    if (!enforceLocalOnly && !isBaselineRuntime) {
+      const runtimeFamily = inferModelFamily(candidateRuntime, undefined);
+      if (
+        avoidFamily !== undefined &&
+        runtimeFamily !== undefined &&
+        runtimeFamily !== avoidFamily
+      ) {
+        return {
+          runtimeType: candidateRuntime,
+          offline: false,
+          heterogeneous: true,
+        };
+      }
+    }
+  }
+
+  if (enforceLocalOnly) {
+    if (runtimeType === "pi") {
+      const configuredIsByok =
+        (model !== undefined && isByokPiModel(model)) ||
+        (model === undefined &&
+          managedPiModelSource(placement.model) === "byok");
+      if (preferHeterogeneousFrom.localOnly === true && configuredIsByok) {
+        const localModels = (models ?? []).filter(
+          (entry) => !isByokPiModel(entry),
+        );
+        const localFallback =
+          defaultRuntimeModel(localModels) ?? localModels[0];
+        if (!localFallback) {
+          return {
+            runtimeType: "pi",
+            offline: models === undefined,
+            heterogeneous: false,
+            localOnlyBlocked: true,
+          };
+        }
+        const fallbackFamily =
+          inferModelFamily("pi", localFallback.id) ??
+          inferModelFamily("pi", localFallback.runtimeModel);
+        return {
+          runtimeType: "pi",
+          offline: false,
+          model: localFallback,
+          ...(localFallback.runtimeModel
+            ? { wireModel: localFallback.runtimeModel }
+            : {}),
+          heterogeneous: Boolean(
+            avoidFamily && fallbackFamily && fallbackFamily !== avoidFamily,
+          ),
+        };
+      }
+      return {
+        ...baseResult,
+        heterogeneous: false,
+      };
+    }
+
+    const piReady = gateway.supportsModelInvoke(placement.computerId, "pi");
+    const piModels = piReady
+      ? gateway.runtimeModels(placement.computerId, "pi")
+      : undefined;
+    const localPiModels = (piModels ?? []).filter(
+      (entry) => !isByokPiModel(entry),
+    );
+    const localPiFallback =
+      defaultRuntimeModel(localPiModels) ?? localPiModels[0];
+    if (piReady && localPiFallback) {
+      const fallbackFamily =
+        inferModelFamily("pi", localPiFallback.id) ??
+        inferModelFamily("pi", localPiFallback.runtimeModel);
+      return {
+        runtimeType: "pi",
+        offline: false,
+        model: localPiFallback,
+        ...(localPiFallback.runtimeModel
+          ? { wireModel: localPiFallback.runtimeModel }
+          : {}),
+        heterogeneous: Boolean(
+          avoidFamily && fallbackFamily && fallbackFamily !== avoidFamily,
+        ),
+      };
+    }
+    return {
+      runtimeType: "pi",
+      offline: piModels === undefined && baseResult.offline,
+      heterogeneous: false,
+      localOnlyBlocked: true,
+    };
+  }
+
+  return {
+    ...baseResult,
+    heterogeneous: false,
   };
 }
 
@@ -1035,6 +1375,8 @@ async function invokeAttempt(
   readonly text: string;
   readonly model: string;
   readonly files: readonly ModelInvokeFile[];
+  readonly heterogeneous?: boolean;
+  readonly runtimeType?: ModelInvoke["runtime_type"];
 }> {
   const { call } = entry;
   const signal = entry.controller.signal;
@@ -1045,20 +1387,30 @@ async function invokeAttempt(
     signal,
   );
   const key = resolvedKey ?? entry.chain?.placementCacheKey;
-  const resolved = resolveTarget(state.options.gateway, placement);
+  const preference = call.target.preferHeterogeneousFrom;
+  const resolved = resolveTarget(state.options.gateway, placement, preference);
+  if (resolved.localOnlyBlocked && !entry.chain) {
+    throw new ModelCallError(
+      "runtime_unavailable",
+      "Local-only model routing requires a ready local Pi runtime",
+      { runtimeOutcome: "runtime_unavailable" },
+    );
+  }
   const runtimeType = entry.chain?.runtimeType ?? resolved.runtimeType;
   const runtimeModels = state.options.gateway.runtimeModels(
     placement.computerId,
     runtimeType,
   );
   const targetModel =
-    runtimeType === resolved.runtimeType
+    entry.chain?.model ??
+    (runtimeType === resolved.runtimeType
       ? resolved.model
-      : defaultRuntimeModel(runtimeModels);
+      : defaultRuntimeModel(runtimeModels));
   const wireModel =
-    runtimeType === resolved.runtimeType
+    entry.chain?.wireModel ??
+    (runtimeType === resolved.runtimeType
       ? resolved.wireModel
-      : targetModel?.runtimeModel;
+      : targetModel?.runtimeModel);
   const policy = modelCallPolicies[call.kind];
   const breakerKey = backgroundBreakerKey(placement.computerId, runtimeType);
   const modelsFingerprint = `${wireModel ?? ""}\n${runtimeModelsFingerprint(runtimeModels)}`;
@@ -1225,10 +1577,25 @@ async function invokeAttempt(
   // A workspace call answers with its files; its final message is optional.
   if (!text && call.mode !== "workspace")
     throw new ModelCallError("invalid_output", "Model returned no answer");
+  const reportedModel = outcome.model?.trim() || runtimeType;
+  let effectiveHeterogeneous =
+    entry.chain?.heterogeneous ?? resolved.heterogeneous;
+  if (preference && outcome.model?.trim()) {
+    const actualFamily = inferModelFamily(runtimeType, outcome.model.trim());
+    const avoidFamily =
+      entry.chain?.avoidFamily ??
+      resolveAvoidFamily(preference, placement.runtimeType, placement.model);
+    if (actualFamily !== undefined && avoidFamily !== undefined) {
+      effectiveHeterogeneous = actualFamily !== avoidFamily;
+    }
+  }
   return {
     text,
-    model: outcome.model?.trim() || runtimeType,
+    model: reportedModel,
     files: outcome.workspace_files ?? [],
+    ...(effectiveHeterogeneous !== undefined
+      ? { heterogeneous: effectiveHeterogeneous, runtimeType }
+      : {}),
   };
 }
 
@@ -1272,18 +1639,23 @@ async function executeCall(
   let input = call.input;
   for (let attempt = 1; ; ) {
     try {
-      const { text, model, files } = await invokeAttempt(
-        state,
-        entry,
-        input,
-        attempt,
-      );
-      if (call.mode === "text") return { model, output: text };
-      if (call.mode === "workspace") return { model, output: files };
+      const { text, model, files, heterogeneous, runtimeType } =
+        await invokeAttempt(state, entry, input, attempt);
+      const routingMeta =
+        heterogeneous !== undefined && runtimeType !== undefined
+          ? { heterogeneous, runtimeType }
+          : {};
+      if (call.mode === "text") return { model, output: text, ...routingMeta };
+      if (call.mode === "workspace")
+        return { model, output: files, ...routingMeta };
       const answer = unfence(text);
       const { problem, output } = await rejection(call, answer);
       if (problem === undefined)
-        return { model, output: output as Record<string, unknown> };
+        return {
+          model,
+          output: output as Record<string, unknown>,
+          ...routingMeta,
+        };
       if (attempt >= attempts)
         throw new ModelCallError(
           "invalid_output",
@@ -1497,19 +1869,46 @@ function structuredCall(request: ModelCallRequest): CallRequest {
   });
 }
 
+function withRoutingMetadata<T>(
+  base: { readonly output: T; readonly model: string },
+  settled: ResolvedModelCallAnswer,
+): ModelCallResult<T> {
+  return {
+    ...base,
+    ...(settled.heterogeneous !== undefined
+      ? { heterogeneous: settled.heterogeneous }
+      : {}),
+    ...(settled.runtimeType !== undefined
+      ? { runtimeType: settled.runtimeType }
+      : {}),
+  };
+}
+
 const answer = {
-  structured: (settled: ModelCallAnswer) => ({
-    output: settled.output as Record<string, unknown>,
-    model: settled.model,
-  }),
-  text: (settled: ModelCallAnswer) => ({
-    output: settled.output as string,
-    model: settled.model,
-  }),
-  workspace: (settled: ModelCallAnswer) => ({
-    output: decodeFiles(settled.output as readonly ModelInvokeFile[]),
-    model: settled.model,
-  }),
+  structured: (settled: ResolvedModelCallAnswer) =>
+    withRoutingMetadata(
+      {
+        output: settled.output as Record<string, unknown>,
+        model: settled.model,
+      },
+      settled,
+    ),
+  text: (settled: ResolvedModelCallAnswer) =>
+    withRoutingMetadata(
+      {
+        output: settled.output as string,
+        model: settled.model,
+      },
+      settled,
+    ),
+  workspace: (settled: ResolvedModelCallAnswer) =>
+    withRoutingMetadata(
+      {
+        output: decodeFiles(settled.output as readonly ModelInvokeFile[]),
+        model: settled.model,
+      },
+      settled,
+    ),
 };
 
 async function runModelChain<T>(
@@ -1541,7 +1940,18 @@ async function runModelChain<T>(
       targetOf(spec),
       controller.signal,
     );
-    const resolved = resolveTarget(state.options.gateway, placement);
+    const resolved = resolveTarget(
+      state.options.gateway,
+      placement,
+      spec.preferHeterogeneousFrom,
+    );
+    if (resolved.localOnlyBlocked) {
+      throw new ModelCallError(
+        "runtime_unavailable",
+        "Local-only model routing requires a ready local Pi runtime",
+        { runtimeOutcome: "runtime_unavailable" },
+      );
+    }
     const { runtimeType } = resolved;
     const policy = modelCallPolicies[spec.kind];
     const batchKey = isBackgroundModelCall(spec.kind)
@@ -1568,8 +1978,23 @@ async function runModelChain<T>(
       throw error;
     }
     controller.signal.throwIfAborted();
+    const chainAvoidFamily = spec.preferHeterogeneousFrom
+      ? resolveAvoidFamily(
+          spec.preferHeterogeneousFrom,
+          placement.runtimeType,
+          placement.model,
+        )
+      : undefined;
     const admission: ChainAdmission = {
       runtimeType,
+      ...(resolved.model ? { model: resolved.model } : {}),
+      ...(resolved.wireModel ? { wireModel: resolved.wireModel } : {}),
+      ...(resolved.heterogeneous !== undefined
+        ? { heterogeneous: resolved.heterogeneous }
+        : {}),
+      ...(chainAvoidFamily !== undefined
+        ? { avoidFamily: chainAvoidFamily }
+        : {}),
       ...(placementCacheKey !== undefined ? { placementCacheKey } : {}),
       ...(batchKey ? { batchKey } : {}),
       acquire(key, signal) {
@@ -1582,9 +2007,8 @@ async function runModelChain<T>(
     };
     const { model: _previousModel, ...placementBase } = placement;
     const chainModel =
-      runtimeType === placement.runtimeType
-        ? placement.model
-        : resolved.model?.id;
+      resolved.model?.id ??
+      (runtimeType === placement.runtimeType ? placement.model : undefined);
     const inChain = {
       kind: spec.kind,
       placement: {
@@ -1592,6 +2016,9 @@ async function runModelChain<T>(
         runtimeType,
         ...(chainModel ? { model: chainModel } : {}),
       },
+      ...(spec.preferHeterogeneousFrom
+        ? { preferHeterogeneousFrom: spec.preferHeterogeneousFrom }
+        : {}),
     };
     let previous: Promise<unknown> = Promise.resolve();
     const step = (call: (key: string) => CallRequest, stepName: string) => {

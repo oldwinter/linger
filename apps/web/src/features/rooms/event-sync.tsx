@@ -17,6 +17,7 @@ import {
   tenantLocalModelsQueryKey,
 } from "@/features/local-models/local-models-queries";
 import { tenantModelSourceQueryKey } from "@/features/local-models/model-source-queries";
+import { privacyRouterTenantQueryKey } from "@/features/privacy-router/queries";
 import {
   antigravityAccountsQueryKey,
   subscriptionAccountsQueryKey,
@@ -37,6 +38,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { needsYouInboxQueryKey } from "./action-center/use-needs-you-inbox";
+import { tenantSideChatsQueryKey } from "./side-chat/side-chat-queries";
 import {
   anotherMeQueryKey,
   isTenantTeamHubQuery,
@@ -77,7 +79,9 @@ export async function applyTeamHubEventSignal(
   if (signal.type === "stream.resync") {
     // Inactive queries are marked stale and reload when they mount again.
     await refreshQueriesInBackground(queryClient, {
-      predicate: (query) => query.queryKey[0] === "teamhub",
+      predicate: (query) =>
+        query.queryKey[0] === "teamhub" ||
+        query.queryKey[0] === "privacy-router",
     });
     return;
   }
@@ -110,10 +114,16 @@ async function applyRoomEvent(
       ? queryClient.invalidateQueries({ queryKey: roomQueriesKey(tenantId) })
       : undefined,
     roomDirectoryEventKinds.has(event.event_type)
-      ? refreshQueriesInBackground(queryClient, {
-          exact: true,
-          queryKey: tenantRoomsQueryKey(tenantId),
-        })
+      ? Promise.all([
+          refreshQueriesInBackground(queryClient, {
+            exact: true,
+            queryKey: tenantRoomsQueryKey(tenantId),
+          }),
+          refreshQueriesInBackground(queryClient, {
+            exact: true,
+            queryKey: tenantSideChatsQueryKey(tenantId),
+          }),
+        ])
       : undefined,
     // A message or Run status change updates the Tenant's Room activity
     // immediately so the sidebar stays aligned with active Room Runs.
@@ -121,8 +131,14 @@ async function applyRoomEvent(
     event.event_type === "agent_run.status_changed"
       ? refreshActiveQueries(queryClient, [
           tenantRoomActivityQueryKey(tenantId),
+          tenantSideChatsQueryKey(tenantId),
           needsYouInboxQueryKey(tenantId),
         ])
+      : undefined,
+    event.event_type === "agent_run.status_changed"
+      ? refreshQueriesInBackground(queryClient, {
+          queryKey: privacyRouterTenantQueryKey(tenantId),
+        })
       : undefined,
     event.event_type === "card.changed"
       ? refreshActiveQueries(queryClient, [needsYouInboxQueryKey(tenantId)])
@@ -147,6 +163,10 @@ async function applyInvalidation(
         refreshQueriesInBackground(queryClient, {
           exact: true,
           queryKey: tenantRoomsQueryKey(tenantId),
+        }),
+        refreshQueriesInBackground(queryClient, {
+          exact: true,
+          queryKey: tenantSideChatsQueryKey(tenantId),
         }),
         refreshQueriesInBackground(queryClient, {
           exact: true,
@@ -181,6 +201,7 @@ async function applyInvalidation(
     case "room-run-status":
       await refreshActiveQueries(queryClient, [
         tenantRoomActivityQueryKey(tenantId),
+        tenantSideChatsQueryKey(tenantId),
         needsYouInboxQueryKey(tenantId),
       ]);
       return;
@@ -207,6 +228,11 @@ async function applyInvalidation(
         // A Local models view carries its Computer's connection and the
         // Agents that use each model; only computer hints affect model-source.
         refreshActiveQueries(queryClient, queries),
+        hint.resource === "computers"
+          ? refreshQueriesInBackground(queryClient, {
+              queryKey: privacyRouterTenantQueryKey(tenantId),
+            })
+          : undefined,
       ]);
       return;
     }

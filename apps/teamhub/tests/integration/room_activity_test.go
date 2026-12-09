@@ -44,7 +44,18 @@ func TestTenantRoomActivityAuthorizationAndLifecycle(t *testing.T) {
 			return nil, nil
 		}
 		var result struct {
-			FailedRoomIDs  []string `json:"failed_room_ids"`
+			FailedRoomIDs []string `json:"failed_room_ids"`
+			FailedRooms   []struct {
+				RoomID           string `json:"room_id"`
+				RunID            string `json:"run_id"`
+				StatusRoomID     string `json:"status_room_id"`
+				AgentDisplayName string `json:"agent_display_name"`
+				AttemptCount     int32  `json:"attempt_count"`
+				Failure          *struct {
+					Code   string `json:"code"`
+					Detail string `json:"detail"`
+				} `json:"failure"`
+			} `json:"failed_rooms"`
 			RunningRoomIDs []string `json:"running_room_ids"`
 		}
 		if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
@@ -55,6 +66,12 @@ func TestTenantRoomActivityAuthorizationAndLifecycle(t *testing.T) {
 		}
 		if result.FailedRoomIDs == nil {
 			t.Fatal("failed_room_ids must be an array")
+		}
+		if result.FailedRooms == nil {
+			t.Fatal("failed_rooms must be an array")
+		}
+		if len(result.FailedRooms) != len(result.FailedRoomIDs) {
+			t.Fatalf("failed_rooms length (%d) != failed_room_ids length (%d)", len(result.FailedRooms), len(result.FailedRoomIDs))
 		}
 		return result.RunningRoomIDs, result.FailedRoomIDs
 	}

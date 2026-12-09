@@ -258,11 +258,24 @@ export const connectorMessages = defineMessages("connectors", {
   applyPolicyToAllAgents: "Apply to all authorized Agents",
   applyingPolicyToAllAgents: "Applying…",
   policyAppliedToAllAgents: "Applied to all authorized Agents.",
+  applyPolicyConfirmTitle: "Apply write policy to all authorized Agents?",
+  applyPolicyConfirmAction: "Apply to all",
+  applyPolicyConfirmDescription: {
+    one: "This will overwrite the write policy for {count} authorized Agent on {account} with “{policy}”.",
+    other:
+      "This will overwrite the write policy for all {count} authorized Agents on {account} with “{policy}”.",
+  },
+  applyPolicyAlwaysAllowConfirmDescription: {
+    one: "This will set {count} authorized Agent on {account} to Always allow writes, allowing routine workspace writes without asking first.",
+    other:
+      "This will set all {count} authorized Agents on {account} to Always allow writes, allowing routine workspace writes without asking first.",
+  },
   authorizedAgents: "Authorized Agents",
   writePolicyFor: "Write policy for {account}",
   writePolicyForAgent: "Write policy for {agent}",
   writePolicyAuto: "Auto",
   writePolicyAlwaysAllow: "Always allow writes",
   writePolicyAlwaysAsk: "Always ask",
+  writePolicyUnknown: "Custom ({policy})",
   noAgentsWithAccess: "No Agents have access to this account yet.",
 });

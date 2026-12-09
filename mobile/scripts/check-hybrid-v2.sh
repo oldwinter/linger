@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Verify Mobile Hybrid v2 invariants:
-#   1. Zero forbidden MyGo/WebRTC/Opus/purego imports across corebridge packages
-#   2. Race-enabled Go unit tests under -tags corebridge
+#   1. Zero forbidden legacy MyGo/WebRTC/Opus/purego imports across core packages
+#   2. Race-enabled Go unit tests across shared mobile packages and corebridge
 #   3. Host C ABI shared library smoke build (./cmd/liblingercore)
 #   4. Android EN vs zh-rCN strings.xml key/format parity & ASCII-clean base strings
 #   5. Canonical 24 agent avatars present under mobile/android/app/src/main/res/drawable-nodpi/
@@ -38,6 +38,8 @@ if e_phnum == 0 or e_phentsize < 56:
 
 pt_load_count = 0
 min_align = None
+loads = []
+dynamic = None
 with open(path, "rb") as f:
     for i in range(e_phnum):
         f.seek(e_phoff + i * e_phentsize)
@@ -45,7 +47,10 @@ with open(path, "rb") as f:
         p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack(
             endian + "IIQQQQQQ", ph
         )
+        if p_type == 2:  # PT_DYNAMIC
+            dynamic = (p_offset, p_filesz)
         if p_type == 1:  # PT_LOAD
+            loads.append((p_vaddr, p_offset, p_filesz))
             pt_load_count += 1
             if min_align is None or p_align < min_align:
                 min_align = p_align
@@ -55,7 +60,45 @@ with open(path, "rb") as f:
                 )
 if pt_load_count == 0:
     sys.exit(f"ERROR: {path} has zero PT_LOAD segments")
-print(f"OK: {path} ({pt_load_count} PT_LOAD segments, min p_align={min_align} bytes)")
+
+# Android resolves DT_NEEDED by name inside the APK, so a host path recorded by
+# the linker (when a dependency has no DT_SONAME) makes dlopen fail on device.
+def vaddr_to_offset(vaddr):
+    for seg_vaddr, seg_offset, seg_filesz in loads:
+        if seg_vaddr <= vaddr < seg_vaddr + seg_filesz:
+            return vaddr - seg_vaddr + seg_offset
+    sys.exit(f"ERROR: {path} dynamic string table address {hex(vaddr)} is outside PT_LOAD segments")
+
+needed_offsets, soname_offset, strtab = [], None, None
+if dynamic is not None:
+    with open(path, "rb") as f:
+        f.seek(dynamic[0])
+        raw = f.read(dynamic[1])
+    for off in range(0, len(raw) - 15, 16):
+        tag, val = struct.unpack_from(endian + "qQ", raw, off)
+        if tag == 0:
+            break
+        if tag == 1:
+            needed_offsets.append(val)
+        elif tag == 5:
+            strtab = val
+        elif tag == 14:
+            soname_offset = val
+
+def read_dyn_str(rel):
+    with open(path, "rb") as f:
+        f.seek(vaddr_to_offset(strtab) + rel)
+        return f.read(256).split(b"\0", 1)[0].decode("utf-8", "replace")
+
+needed = [read_dyn_str(o) for o in needed_offsets] if strtab is not None else []
+soname = read_dyn_str(soname_offset) if strtab is not None and soname_offset is not None else None
+for dep in needed:
+    if "/" in dep:
+        sys.exit(f"ERROR: {path} has DT_NEEDED with a path ({dep!r}); give that library a DT_SONAME")
+basename = path.rsplit("/", 1)[-1]
+if basename == "liblingercore.so" and soname != "liblingercore.so":
+    sys.exit(f"ERROR: {path} must have DT_SONAME liblingercore.so (got {soname!r})")
+print(f"OK: {path} ({pt_load_count} PT_LOAD segments, min p_align={min_align} bytes, soname={soname}, needed={needed})")
 PY
 }
 
@@ -114,7 +157,7 @@ if [[ "${1:-}" == "--verify-apk" ]]; then
   exit 0
 fi
 
-echo "==> [1/5] Checking -tags corebridge dependency isolation..."
+echo "==> [1/5] Checking mobile Go core dependency isolation..."
 python3 - "${MOBILE_DIR}" <<'PY'
 import subprocess, sys
 
@@ -128,6 +171,7 @@ packages = [
     "./internal/deeplink",
     "./internal/discovery",
     "./internal/edgemodel",
+    "./internal/herdr",
     "./internal/i18n",
     "./internal/pushbridge",
     "./internal/qrscan",
@@ -148,7 +192,7 @@ forbidden = (
 failed = False
 for pkg in packages:
     res = subprocess.run(
-        ["go", "list", "-tags", "corebridge", "-f", '{{join .Deps "\\n"}}', pkg],
+        ["go", "list", "-f", '{{join .Deps "\\n"}}', pkg],
         cwd=mobile_dir,
         capture_output=True,
         text=True,
@@ -159,23 +203,24 @@ for pkg in packages:
         continue
     leaks = [d for d in res.stdout.splitlines() if any(f in d for f in forbidden)]
     if leaks:
-        print(f"ERROR: {pkg} leaks forbidden deps under -tags corebridge: {leaks[:8]}", file=sys.stderr)
+        print(f"ERROR: {pkg} leaks forbidden deps: {leaks[:8]}", file=sys.stderr)
         failed = True
 if failed:
     sys.exit(1)
-print(f"OK: {len(packages)} corebridge packages have zero forbidden imports")
+print(f"OK: {len(packages)} mobile core packages have zero forbidden imports")
 PY
 
-echo "==> [2/5] Running -tags corebridge Go vet & race tests..."
+echo "==> [2/5] Running mobile core Go vet & race tests..."
 (
   cd "${MOBILE_DIR}"
-  go vet -tags corebridge ./corebridge/... ./cmd/liblingercore/... ./internal/qrscan/...
-  go test -race -count=1 -tags corebridge \
+  go vet ./corebridge/... ./cmd/liblingercore/... ./internal/qrscan/...
+  go test -race -count=1 \
     ./internal/i18n/... \
     ./internal/config/... \
     ./internal/cache/... \
     ./internal/deeplink/... \
     ./internal/discovery/... \
+    ./internal/herdr/... \
     ./internal/pushbridge/... \
     ./internal/qrscan/... \
     ./internal/relaytransport/... \
@@ -194,7 +239,7 @@ case "$(uname -s)" in
 esac
 (
   cd "${MOBILE_DIR}"
-  CGO_ENABLED=1 go build -tags corebridge -buildmode=c-shared -o "${SMOKE_LIB}" ./cmd/liblingercore
+  CGO_ENABLED=1 go build -buildmode=c-shared -o "${SMOKE_LIB}" ./cmd/liblingercore
 )
 if [[ ! -s "${SMOKE_LIB}" || ! -s "${SMOKE_DIR}/liblingercore.h" ]]; then
   echo "ERROR: Missing C ABI smoke build output or generated header" >&2
@@ -202,36 +247,43 @@ if [[ ! -s "${SMOKE_LIB}" || ! -s "${SMOKE_DIR}/liblingercore.h" ]]; then
 fi
 echo "OK: Built ${SMOKE_LIB} ($(wc -c < "${SMOKE_LIB}" | tr -d ' ') bytes) + liblingercore.h"
 
-echo "==> [4/5] Checking Android strings.xml EN vs zh-rCN parity..."
+echo "==> [4/5] Checking Android strings*.xml EN vs zh-rCN parity..."
 python3 - "${MOBILE_DIR}/android/app/src/main/res" <<'PY'
-import os, re, sys
+import glob, os, re, sys
 import xml.etree.ElementTree as ET
 
 res_dir = sys.argv[1]
-en_path = os.path.join(res_dir, "values", "strings.xml")
-zh_path = os.path.join(res_dir, "values-zh-rCN", "strings.xml")
+# Feature screens may keep their strings in values/strings_<feature>.xml; every
+# EN file needs a zh-rCN file of the same name, and keys are unique across files.
+en_paths = sorted(glob.glob(os.path.join(res_dir, "values", "strings*.xml")))
+zh_paths = sorted(glob.glob(os.path.join(res_dir, "values-zh-rCN", "strings*.xml")))
+en_names = [os.path.basename(p) for p in en_paths]
+zh_names = [os.path.basename(p) for p in zh_paths]
+if en_names != zh_names:
+    sys.exit(f"ERROR: strings file drift: values={en_names} values-zh-rCN={zh_names}")
 
-raw_en = open(en_path, "r", encoding="utf-8").read()
 cjk_re = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
-if cjk_re.search(raw_en):
-    sys.exit("ERROR: values/strings.xml contains raw CJK characters (use XML entities for autonyms)")
+for en_path in en_paths:
+    if cjk_re.search(open(en_path, "r", encoding="utf-8").read()):
+        sys.exit(f"ERROR: {en_path} contains raw CJK characters (use XML entities for autonyms)")
 
-def load_strings(path):
-    tree = ET.parse(path)
+def load_strings(paths):
     out = {}
-    for el in tree.getroot().findall("string"):
-        name = el.attrib["name"]
-        if name in out:
-            sys.exit(f"ERROR: duplicate string key {name!r} in {path}")
-        out[name] = "".join(el.itertext())
+    for path in paths:
+        tree = ET.parse(path)
+        for el in tree.getroot().findall("string"):
+            name = el.attrib["name"]
+            if name in out:
+                sys.exit(f"ERROR: duplicate string key {name!r} in {path}")
+            out[name] = "".join(el.itertext())
     return out
 
-en = load_strings(en_path)
-zh = load_strings(zh_path)
+en = load_strings(en_paths)
+zh = load_strings(zh_paths)
 missing_zh = sorted(set(en) - set(zh))
 extra_zh = sorted(set(zh) - set(en))
 if missing_zh or extra_zh:
-    sys.exit(f"ERROR: strings.xml key drift: missing_in_zh={missing_zh}, extra_in_zh={extra_zh}")
+    sys.exit(f"ERROR: strings key drift: missing_in_zh={missing_zh}, extra_in_zh={extra_zh}")
 
 fmt_re = re.compile(r"%(?:\d+\$)?[-#+ 0,(]*\d*(?:\.\d+)?[a-zA-Z%]")
 for key in sorted(en):

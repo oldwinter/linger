@@ -202,10 +202,18 @@ func claimedRunResult(ctx context.Context, queries *store.Queries, owner context
 			return ClaimLocalRunResult{}, err
 		}
 	}
+	var reasoningEffortOverride string
+	if owner.ContextKind == "meta" && owner.RoomID.Valid && owner.RoomID.String != "" {
+		override, overrideErr := queries.GetRoomReasoningEffortOverride(ctx, owner.RoomID.String)
+		if overrideErr != nil && !isNoRows(overrideErr) {
+			return ClaimLocalRunResult{}, overrideErr
+		}
+		reasoningEffortOverride = override
+	}
 	return ClaimLocalRunResult{Run: &ClaimedLocalRun{
 		RunID: run.RunID, AttemptCount: int(run.AttemptCount), Inputs: initial,
 		CancellationRequested: run.CancellationRequested, ContinuesContext: continues,
-		RecentMessages: recentMessages,
+		RecentMessages: recentMessages, ReasoningEffortOverride: reasoningEffortOverride,
 	}}, nil
 }
 

@@ -10,6 +10,7 @@ import { Link, useLocation } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { subscribeRevealCurrent } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { libraryMessages } from "@/features/library/library.messages";
 import { useLibraryTreeState } from "@/features/library/use-library-tree-state";
 import { personalWikiDocumentsQueryKey } from "@/features/teamhub/document-queries";
@@ -68,6 +69,12 @@ export function MeetingsSidebarTree({
     if (openedForRoutedMeeting.current) return;
     openedForRoutedMeeting.current = true;
     setCollapsed(false);
+  }, [holdsRoutedMeeting, setCollapsed]);
+  useEffect(() => {
+    if (!holdsRoutedMeeting) return;
+    return subscribeRevealCurrent("library", () => {
+      setCollapsed(false);
+    });
   }, [holdsRoutedMeeting, setCollapsed]);
   const t = useT();
   const toggleLabel = t(collapsed ? m.expandMeetings : m.collapseMeetings);

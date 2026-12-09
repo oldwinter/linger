@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import net from "node:net";
 
 import type {
+  TailscaleMeshEndpoint,
+  TailscaleMeshEndpointKind,
   TailscalePeerView,
   TailscaleStatusView,
 } from "../../shared/tailscale-mesh.js";
@@ -259,27 +261,47 @@ export function formatMeshUrl(
     : `${scheme}://${formattedHost}:${port}`;
 }
 
-export function buildHubReachableUrls(input: {
+export function buildHubReachableEndpoints(input: {
   readonly port: number;
   readonly tailscale: TailscaleStatusView;
+  readonly lanAddresses?: readonly string[];
+  readonly allowLan?: boolean;
   readonly customHost?: string;
-}): readonly string[] {
-  const urls: string[] = [];
+}): readonly TailscaleMeshEndpoint[] {
+  const endpoints: TailscaleMeshEndpoint[] = [];
   const seen = new Set<string>();
-  const add = (host: string | undefined): void => {
+  const add = (
+    host: string | undefined,
+    kind: TailscaleMeshEndpointKind,
+  ): void => {
     if (!host) return;
     const trimmed = host.trim();
     if (!trimmed) return;
     const url = formatMeshUrl(trimmed, input.port, "http");
     if (!seen.has(url)) {
       seen.add(url);
-      urls.push(url);
+      endpoints.push({ url, kind });
     }
   };
-  add(input.customHost);
-  add(input.tailscale.dnsName);
+  add(input.customHost, "custom");
+  add(input.tailscale.dnsName, "tailscale");
   for (const ip of input.tailscale.addresses) {
-    add(ip);
+    add(ip, "tailscale");
   }
-  return urls;
+  if (input.allowLan) {
+    for (const ip of input.lanAddresses ?? []) {
+      add(ip, "lan");
+    }
+  }
+  return endpoints;
+}
+
+export function buildHubReachableUrls(input: {
+  readonly port: number;
+  readonly tailscale: TailscaleStatusView;
+  readonly lanAddresses?: readonly string[];
+  readonly allowLan?: boolean;
+  readonly customHost?: string;
+}): readonly string[] {
+  return buildHubReachableEndpoints(input).map((endpoint) => endpoint.url);
 }

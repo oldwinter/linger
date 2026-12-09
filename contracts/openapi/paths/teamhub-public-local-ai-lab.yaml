@@ -250,6 +250,163 @@ privacyRouterPolicy:
       "404":
         $ref: "../components/common.yaml#/components/responses/NotFound"
 
+privacyRouterCompare:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local AI Lab]
+    operationId: comparePrivacyClassifiers
+    summary: Dry-run L1, Hot Local LLM, Dedicated ONNX NER, and Cascade privacy classifiers side-by-side in memory.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/PrivacyClassifierCompareRequest"
+    responses:
+      "200":
+        description: Side-by-side comparison tracks and diff summary (never logged or persisted).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/PrivacyClassifierCompareResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+privacyRouterEscalationPrepare:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local AI Lab]
+    operationId: preparePrivacyCloudEscalation
+    summary: Scrub a Mode A local-to-cloud escalation brief locally via L1 + active L2 classifier (silent on Level 0/1, confirm_required on Level 2).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/PrivacyEscalationPrepareRequest"
+    responses:
+      "200":
+        description: Scrubbed brief ready for dispatch or secret-free Level 2 confirmation payload.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/PrivacyEscalationPrepareResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+privacyRouterEscalationResolve:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: escalationId
+      in: path
+      required: true
+      schema:
+        type: string
+  post:
+    tags: [Local AI Lab]
+    operationId: resolvePrivacyCloudEscalation
+    summary: Submit an explicit human owner decision for a parked Level 2 Mode A cloud escalation.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/PrivacyEscalationResolveRequest"
+    responses:
+      "200":
+        description: Resolved escalation brief or local fallback confirmation.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/PrivacyEscalationResolveResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+privacyRouterEscalationRehydrate:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local AI Lab]
+    operationId: rehydratePrivacyCloudEscalation
+    summary: Restore volatile session placeholders in a cloud response back to original local values on the Local Computer Daemon.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/PrivacyEscalationRehydrateRequest"
+    responses:
+      "200":
+        description: Rehydrated text and restored placeholder count.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/PrivacyEscalationRehydrateResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
 privacyRouterGlossary:
   parameters:
     - name: tenantId

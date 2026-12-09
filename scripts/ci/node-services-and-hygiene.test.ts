@@ -209,9 +209,7 @@ describe("CI node-services split and build/test hygiene invariants", () => {
     expect(mobileMakefile).toContain(
       "CGO_ENABLED=1 go test -race -count=1 ./...",
     );
-    expect(mobileMakefile).toContain(
-      "CGO_ENABLED=0 go test -count=1 ./internal/screens/...",
-    );
+    expect(mobileMakefile).toContain("./scripts/check-hybrid-v2.sh");
     expect(mobileMakefile).toContain("CGO_ENABLED=0 go vet -trimpath ./...");
 
     const relayMakefile = await readRepositoryFile("apps/relay/Makefile");

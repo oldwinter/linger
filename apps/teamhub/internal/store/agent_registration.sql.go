@@ -1557,6 +1557,22 @@ func (q *Queries) ListTenantAgentsForAccount(ctx context.Context, arg ListTenant
 	return items, nil
 }
 
+const resetAgentRegistrationAvatar = `-- name: ResetAgentRegistrationAvatar :exec
+UPDATE agent_registrations
+SET avatar_key=NULL,avatar_image=NULL,avatar_updated_at=NULL
+WHERE actor_id=$1::text AND tenant_id=$2::text
+`
+
+type ResetAgentRegistrationAvatarParams struct {
+	ActorID  string `json:"actor_id"`
+	TenantID string `json:"tenant_id"`
+}
+
+func (q *Queries) ResetAgentRegistrationAvatar(ctx context.Context, arg ResetAgentRegistrationAvatarParams) error {
+	_, err := q.db.Exec(ctx, resetAgentRegistrationAvatar, arg.ActorID, arg.TenantID)
+	return err
+}
+
 const revokeAgentRegistration = `-- name: RevokeAgentRegistration :execrows
 UPDATE agent_registrations
 SET status='revoked',updated_at=now()

@@ -217,6 +217,7 @@ export interface ExecutionContextRecord {
   readonly roomKind?: MetaRoomKind;
   readonly sideChatOfRoomId?: string;
   readonly forkedFromMessageId?: string;
+  readonly reasoningEffortOverride?: string;
   readonly sharedTaskScope?: SharedTaskScope;
   readonly targetResidency: ContextTargetResidency;
   readonly terminalReason?: "room_deleted" | "context_deleted";

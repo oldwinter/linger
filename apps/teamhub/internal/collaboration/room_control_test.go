@@ -18,15 +18,89 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
-func TestSubtractRoomIDs(t *testing.T) {
-	if got := subtractRoomIDs(nil, []string{"a"}); got == nil || len(got) != 0 {
-		t.Fatalf("nil ids = %v", got)
+func TestTenantFailedRoomModelsFiltersRunningAndRedactsPrivateErrors(t *testing.T) {
+	failedAt := time.Date(2026, 12, 9, 11, 5, 0, 0, time.UTC)
+	resetsAt := "2026-12-09T11:43:00Z"
+	ids, rooms := tenantFailedRoomModels([]store.ListFailedRoomRunsForTenantAccountRow{
+		{
+			RoomID:           "room_running",
+			RunID:            "run_running",
+			AgentActorID:     "actor_1",
+			AgentDisplayName: "Evolver",
+			FailedAt:         pgtype.Timestamptz{Time: failedAt, Valid: true},
+			AttemptCount:     1,
+			EventOrdinal:     2,
+			Terminal:         []byte(`{"type":"failed","error":"private secret","failure":{"code":"timeout"}}`),
+		},
+		{
+			RoomID:           "room_failed",
+			RunID:            "run_failed",
+			StatusRoomID:     "thread_1",
+			StatusRoomName:   "  PR   #731   review  ",
+			AgentActorID:     "actor_2",
+			AgentDisplayName: "Linger Evolver",
+			FailedAt:         pgtype.Timestamptz{Time: failedAt, Valid: true},
+			AttemptCount:     3,
+			EventOrdinal:     7,
+			VisibilityKind:   "background_proactive",
+			VisibilityTitle:  "Nightly check",
+			Terminal:         []byte(`{"type":"failed","error":"private native trace","failure":{"code":"rate_limited","runtime_type":"codex","runtime_version":"0.170.0","detail":"HTTP 429 quota exceeded","quota_resets_at":"` + resetsAt + `","profile_id":"sub_work"}}`),
+			LatestActivity:   "  Running   ci\nchecks  ",
+		},
+		{
+			RoomID:           "room_early_fail",
+			RunID:            "run_early",
+			StatusRoomID:     "",
+			AgentActorID:     "actor_3",
+			AgentDisplayName: "Linger",
+			FailedAt:         pgtype.Timestamptz{Time: failedAt, Valid: true},
+			AttemptCount:     0,
+			EventOrdinal:     0,
+			Terminal:         []byte(`{"type":"failed","error":"private native error without public failure"}`),
+		},
+	}, []string{"room_running"})
+
+	if !slices.Equal(ids, []string{"room_failed", "room_early_fail"}) {
+		t.Fatalf("ids = %v, want [room_failed room_early_fail]", ids)
 	}
-	if got := subtractRoomIDs([]string{"a", "b"}, nil); !slices.Equal(got, []string{"a", "b"}) {
-		t.Fatalf("no exclude = %v", got)
+	if len(rooms) != 2 {
+		t.Fatalf("len(rooms) = %d, want 2", len(rooms))
 	}
-	if got := subtractRoomIDs([]string{"a", "b", "c"}, []string{"b"}); !slices.Equal(got, []string{"a", "c"}) {
-		t.Fatalf("subtract = %v", got)
+	first := rooms[0]
+	if first.RunId != "run_failed" || first.StatusRoomId == nil || *first.StatusRoomId != "thread_1" {
+		t.Fatalf("first room ids = %+v", first)
+	}
+	if first.StatusRoomName == nil || *first.StatusRoomName != "PR #731 review" {
+		t.Fatalf("status_room_name = %v", first.StatusRoomName)
+	}
+	if first.AttemptCount != 3 || first.EventOrdinal != 7 {
+		t.Fatalf("counts = %+v", first)
+	}
+	if first.VisibilityKind == nil || *first.VisibilityKind != httpapi.BackgroundProactive {
+		t.Fatalf("visibility_kind = %v", first.VisibilityKind)
+	}
+	if first.VisibilityTitle == nil || *first.VisibilityTitle != "Nightly check" {
+		t.Fatalf("visibility_title = %v", first.VisibilityTitle)
+	}
+	if first.LatestActivity == nil || *first.LatestActivity != "Running ci checks" {
+		t.Fatalf("latest_activity = %v", first.LatestActivity)
+	}
+	if first.Failure == nil || first.Failure.Code != "rate_limited" || first.Failure.Detail == nil || *first.Failure.Detail != "HTTP 429 quota exceeded" {
+		t.Fatalf("failure = %+v", first.Failure)
+	}
+	if first.Failure.QuotaResetsAt == nil || first.Failure.ProfileId == nil || *first.Failure.ProfileId != "sub_work" {
+		t.Fatalf("quota/profile = %+v", first.Failure)
+	}
+	second := rooms[1]
+	if second.StatusRoomId != nil || second.Failure != nil || second.LatestActivity != nil {
+		t.Fatalf("early fail optional fields = %+v", second)
+	}
+	encoded, err := json.Marshal(rooms)
+	if err != nil {
+		t.Fatalf("marshal failed rooms: %v", err)
+	}
+	if strings.Contains(string(encoded), "private") {
+		t.Fatalf("private terminal.error leaked into public payload: %s", encoded)
 	}
 }
 
@@ -54,7 +128,7 @@ func (db *activityFakeDB) Query(_ context.Context, sql string, _ ...any) (pgx.Ro
 	switch {
 	case strings.Contains(sql, "-- name: ListRunningRoomIDsForTenantAccount "):
 		return &fakeRows{values: db.runningRooms}, nil
-	case strings.Contains(sql, "-- name: ListFailedRoomIDsForTenantAccount "):
+	case strings.Contains(sql, "-- name: ListFailedRoomRunsForTenantAccount "):
 		return &fakeRows{values: db.failedRooms}, nil
 	case strings.Contains(sql, "-- name: ListTenantRunningTasks "):
 		if db.tasksErr != nil {
@@ -69,10 +143,22 @@ func (db *activityFakeDB) Query(_ context.Context, sql string, _ ...any) (pgx.Ro
 func TestTenantRoomActivityIncludesRunningTasksAndFiltersQuiet(t *testing.T) {
 	startedA := time.Date(2026, 7, 24, 10, 0, 0, 0, time.UTC)
 	startedB := time.Date(2026, 7, 24, 10, 5, 0, 0, time.UTC)
+	failedAt := time.Date(2026, 7, 24, 10, 8, 0, 0, time.UTC)
 	longSummary := strings.Repeat("é", 180)
 	db := &activityFakeDB{
 		runningRooms: [][]any{{"room_1"}},
-		failedRooms:  [][]any{{"room_1"}, {"room_2"}},
+		failedRooms: [][]any{
+			{
+				"room_1", "run_1", "room_1", "", "actor_1", "Agent 1",
+				pgtype.Timestamptz{Time: failedAt, Valid: true}, int32(1), int64(2),
+				"foreground", "", []byte(`{"type":"failed","error":"boom","failure":{"code":"timeout"}}`), "Step 1",
+			},
+			{
+				"room_2", "run_2", "room_2", "", "actor_2", "Linger Evolver",
+				pgtype.Timestamptz{Time: failedAt, Valid: true}, int32(2), int64(5),
+				"foreground", "", []byte(`{"type":"failed","error":"private error","failure":{"code":"model_service_error","runtime_type":"codex","detail":"HTTP 502 upstream timeout"}}`), "Checking CI",
+			},
+		},
 		runningTasks: [][]any{
 			{
 				"workitem_1",
@@ -129,6 +215,19 @@ func TestTenantRoomActivityIncludesRunningTasksAndFiltersQuiet(t *testing.T) {
 	}
 	if !slices.Equal(got.FailedRoomIds, []string{"room_2"}) {
 		t.Fatalf("FailedRoomIds = %v, want [room_2]", got.FailedRoomIds)
+	}
+	if got.FailedRooms == nil || len(*got.FailedRooms) != 1 {
+		t.Fatalf("FailedRooms = %+v, want 1 failed room", got.FailedRooms)
+	}
+	failedRoom := (*got.FailedRooms)[0]
+	if failedRoom.RoomId != "room_2" || failedRoom.RunId != "run_2" || failedRoom.AgentDisplayName != "Linger Evolver" {
+		t.Fatalf("failedRoom = %+v", failedRoom)
+	}
+	if failedRoom.Failure == nil || failedRoom.Failure.Code != "model_service_error" || failedRoom.Failure.Detail == nil || *failedRoom.Failure.Detail != "HTTP 502 upstream timeout" {
+		t.Fatalf("failedRoom.Failure = %+v", failedRoom.Failure)
+	}
+	if failedRoom.LatestActivity == nil || *failedRoom.LatestActivity != "Checking CI" {
+		t.Fatalf("failedRoom.LatestActivity = %v", failedRoom.LatestActivity)
 	}
 	if got.RunningTasks == nil || len(*got.RunningTasks) != 2 {
 		t.Fatalf("RunningTasks = %+v, want 2 non-quiet tasks", got.RunningTasks)
@@ -187,6 +286,9 @@ func TestTenantRoomActivityEmptyAndConcurrentRace(t *testing.T) {
 			}
 			if got.RunningTasks == nil || len(*got.RunningTasks) != 0 {
 				errs <- fmt.Errorf("expected non-nil empty RunningTasks, got %+v", got.RunningTasks)
+			}
+			if got.FailedRooms == nil || len(*got.FailedRooms) != 0 {
+				errs <- fmt.Errorf("expected non-nil empty FailedRooms, got %+v", got.FailedRooms)
 			}
 		}()
 	}

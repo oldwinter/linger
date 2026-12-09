@@ -149,7 +149,15 @@ describe("Room navigation", () => {
       within(primary)
         .getAllByRole("link")
         .map((link) => link.getAttribute("aria-label")),
-    ).toEqual(["Messages", "Library", "Wiki", "Dashboard"]);
+    ).toEqual([
+      "Messages",
+      "Library",
+      "Moments",
+      "Ideas",
+      "Goals",
+      "Wiki",
+      "Dashboard",
+    ]);
     expect(
       within(navigation).getByRole("button", { name: "Pocket Notes" }),
     ).toBeVisible();
@@ -235,7 +243,15 @@ describe("Room navigation", () => {
         links.map((link) =>
           link.querySelector(".primary-navigation-label")?.textContent?.trim(),
         ),
-      ).toEqual(["Messages", "Library", "Wiki", "Dashboard"]);
+      ).toEqual([
+        "Messages",
+        "Library",
+        "Moments",
+        "Ideas",
+        "Goals",
+        "Wiki",
+        "Dashboard",
+      ]);
       const toolbar = await screen.findByRole("toolbar", {
         name: "Message actions",
       });
@@ -500,8 +516,16 @@ describe("Room navigation", () => {
       within(
         screen.getByRole("navigation", { name: "Primary navigation" }),
       ).getAllByRole("link"),
-    ).toHaveLength(4);
-    for (const label of ["Messages", "Library", "Wiki", "Dashboard"]) {
+    ).toHaveLength(7);
+    for (const label of [
+      "Messages",
+      "Library",
+      "Moments",
+      "Ideas",
+      "Goals",
+      "Wiki",
+      "Dashboard",
+    ]) {
       const link = screen.getByRole("link", { name: label });
       expect(link).toHaveAttribute("title", label);
       expect(link.querySelector("svg.room-rail-glyph")).not.toBeNull();
@@ -623,6 +647,9 @@ describe("Room navigation", () => {
   });
 
   it.each([
+    ["/moments", "Moments"],
+    ["/ideas", "Ideas"],
+    ["/goals", "Goals"],
     ["/work-items/wi-1", "Dashboard"],
     ["/studio", "Live Studio"],
     ["/wiki-preview", "Wiki"],
@@ -1163,7 +1190,15 @@ describe("Room navigation", () => {
       within(primary)
         .getAllByRole("link")
         .map((link) => link.getAttribute("aria-label")),
-    ).toEqual(["Messages", "Library", "Wiki", "Dashboard"]);
+    ).toEqual([
+      "Messages",
+      "Library",
+      "Moments",
+      "Ideas",
+      "Goals",
+      "Wiki",
+      "Dashboard",
+    ]);
 
     fireEvent.click(within(primary).getByRole("button", { name: "More" }));
     const moreMenu = screen.getByRole("menu", { name: "More" });
@@ -1263,7 +1298,16 @@ describe("Room navigation", () => {
       within(primary)
         .getAllByRole("link")
         .map((link) => link.getAttribute("aria-label")),
-    ).toEqual(["Messages", "Library", "Wiki", "Dashboard", "Live Studio"]);
+    ).toEqual([
+      "Messages",
+      "Library",
+      "Moments",
+      "Ideas",
+      "Goals",
+      "Wiki",
+      "Dashboard",
+      "Live Studio",
+    ]);
     window.localStorage.clear();
   });
 });
@@ -1335,6 +1379,9 @@ function renderNavigation(
             <Route element={navigation} path="/t/:tenantId/work-items/*" />
             <Route element={navigation} path="/t/:tenantId/briefing" />
             <Route element={navigation} path="/t/:tenantId/studio" />
+            <Route element={navigation} path="/t/:tenantId/moments" />
+            <Route element={navigation} path="/t/:tenantId/ideas" />
+            <Route element={navigation} path="/t/:tenantId/goals" />
             <Route element={navigation} path="/t/:tenantId/apps" />
             <Route element={navigation} path="/t/:tenantId/computers" />
             <Route element={navigation} path="/t/:tenantId/settings/*" />

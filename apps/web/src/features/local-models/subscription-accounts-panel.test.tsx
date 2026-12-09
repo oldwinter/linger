@@ -925,4 +925,148 @@ describe("SubscriptionAccountsPanel", () => {
       expect(resetCalled).toBe(1);
     });
   });
+
+  it("handles null usage, NaN tokens, unknown enums, null saveCurrent payload, and rename focus/Escape/IME guards (#720, #723)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let renamePatches = 0;
+    const longAccountName =
+      "antigravity_super_long_unbroken_account_identifier_for_narrow_viewport_overflow_test";
+
+    runtime.server
+      .on("GET", collectionPath, () => ({
+        accounts: [
+          {
+            ...sampleAccount({
+              id: "subacct_null_usage",
+              label: "Null Usage Pool",
+              runtime: "unknown_runtime" as never,
+              status: "warming_up" as never,
+            }),
+            storage_mode: "cloud_kms" as never,
+            usage: null as never,
+          },
+          {
+            ...sampleAccount({
+              id: "subacct_nan_usage",
+              label: "Non-finite Usage Pool",
+              runtime: "claude",
+              status: "ready",
+            }),
+            usage: {
+              cache_read_tokens: 0,
+              input_tokens: Number.NaN,
+              output_tokens: Number.POSITIVE_INFINITY,
+              requests: Number.NaN,
+            },
+          },
+        ],
+        computer_id: computerId,
+        summary: {
+          auth_expired_profiles: 0,
+          disabled_profiles: 0,
+          rate_limited_profiles: 0,
+          ready_profiles: 1,
+          total_cache_read_tokens: 0,
+          total_input_tokens: Number.NaN,
+          total_output_tokens: Number.POSITIVE_INFINITY,
+          total_profiles: 2,
+          total_requests: 0,
+        },
+        viewer_is_owner: true,
+      }))
+      .on("GET", antigravityCollectionPath, () => ({
+        accounts: [
+          {
+            ...sampleAntigravityAccount({
+              display_name: longAccountName,
+              id: "agvacct_null_usage",
+              is_active: false,
+              priority: 1,
+              status: "custom_status" as never,
+            }),
+            enabled: false,
+            storage_mode: "vault_custom_backend" as never,
+            usage: null as never,
+          },
+        ],
+        computer_id: computerId,
+        current_account: {
+          display_name: "Active Native",
+          present: true,
+          saved: true,
+          storage_mode: "vault_custom_backend" as never,
+        },
+        revision: "rev-1",
+        storage_mode: "vault_custom_backend" as never,
+        viewer_is_owner: true,
+      }))
+      .on("POST", antigravitySaveCurrentPath, () =>
+        Response.json({
+          accounts: null,
+          computer_id: computerId,
+          current_account: null,
+          deduplicated: false,
+          revision: "rev-2",
+          storage_mode: "keychain",
+          viewer_is_owner: true,
+        }),
+      )
+      .on("PATCH", antigravityItemPath, () => {
+        renamePatches += 1;
+        return Response.json(buildVaultView([]));
+      });
+
+    const { container } = renderPanel(runtime, "antigravity", {
+      antigravityAvailable: true,
+    });
+
+    // Renders both panels without crashing or outputting "NaN"/"Infinity"
+    const longTitleEl = await screen.findByText(longAccountName);
+    expect(longTitleEl).toBeVisible();
+    expect(longTitleEl).toHaveClass("truncate");
+    expect(screen.getByText("Null Usage Pool")).toBeVisible();
+    expect(screen.getByText("warming_up")).toBeVisible();
+    expect(screen.getByText("custom_status")).toBeVisible();
+    expect(screen.getByText("cloud_kms")).toBeVisible();
+    expect(screen.getAllByText("vault_custom_backend").length).toBeGreaterThan(
+      0,
+    );
+    expect(container.textContent).not.toContain("NaN");
+    expect(container.textContent).not.toContain("Infinity");
+
+    // Inline rename auto-focuses, blocks IME Enter, and cancels on Escape
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: `Rename ${longAccountName}`,
+      }),
+    );
+    const renameInput = screen.getByPlaceholderText("Account display name");
+    expect(document.activeElement).toBe(renameInput);
+
+    // IME Enter (keyCode 229 / isComposing) must not submit form
+    fireEvent.compositionStart(renameInput);
+    const imeEnter = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      isComposing: true,
+      key: "Enter",
+      keyCode: 229,
+    });
+    renameInput.dispatchEvent(imeEnter);
+    expect(imeEnter.defaultPrevented).toBe(true);
+    expect(renamePatches).toBe(0);
+    fireEvent.compositionEnd(renameInput);
+
+    // Escape closes inline rename form
+    fireEvent.keyDown(renameInput, { key: "Escape" });
+    expect(screen.queryByPlaceholderText("Account display name")).toBeNull();
+
+    // Saving current account with null accounts/current_account does not crash
+    fireEvent.click(
+      screen.getByRole("button", { name: "Save current account" }),
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/Saved/i)).toBeVisible();
+    });
+  });
 });

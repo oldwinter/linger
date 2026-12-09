@@ -238,14 +238,14 @@ function CoachCardRow({
       data-coach-category={card.category}
     >
       <div className="flex items-start justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
           <StatusPill tone={meta.tone}>
             <span className="inline-flex items-center gap-1">
               <Icon icon={meta.icon} size={12} />
               {meta.label}
             </span>
           </StatusPill>
-          <span className="text-xs font-medium text-app-muted">
+          <span className="break-words [overflow-wrap:anywhere] text-xs font-medium text-app-muted">
             {card.speaker}
           </span>
           <span className="text-xs tabular-nums text-app-muted">
@@ -267,13 +267,15 @@ function CoachCardRow({
         </Button>
       </div>
 
-      <h3 className="mt-2 text-xs font-semibold text-app-ink">{card.title}</h3>
-      <p className="mt-1 text-xs leading-relaxed text-app-body">
+      <h3 className="mt-2 break-words [overflow-wrap:anywhere] text-xs font-semibold text-app-ink">
+        {card.title}
+      </h3>
+      <p className="mt-1 break-words [overflow-wrap:anywhere] text-xs leading-relaxed text-app-body">
         {card.summary}
       </p>
 
       {card.followUpQuestion ? (
-        <div className="mt-2 rounded-md border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-2.5 py-1.5 text-xs text-app-ink">
+        <div className="mt-2 break-words [overflow-wrap:anywhere] rounded-md border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-2.5 py-1.5 text-xs text-app-ink">
           <span className="font-semibold text-(--app-status-warning-text)">
             {`${t(m.followUpLabel)}: `}
           </span>
@@ -281,7 +283,7 @@ function CoachCardRow({
         </div>
       ) : null}
 
-      <p className="mt-2 border-l-2 border-app-border-strong pl-2 text-xs text-app-muted">
+      <p className="mt-2 break-words [overflow-wrap:anywhere] border-l-2 border-app-border-strong pl-2 text-xs text-app-muted">
         {`"${card.sourceExcerpt}"`}
       </p>
     </li>

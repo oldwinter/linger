@@ -509,7 +509,7 @@ func businessCapabilityForPolicy(i Authorization, action string, policy ActionPo
 		return i.Target.Kind != "document"
 	}
 	switch action {
-	case "list_agent_templates", "list_available_agents", "get_agent", "create_agent", "update_agent", "export_agent_package", "import_agent_package":
+	case "list_agent_templates", "list_available_agents", "get_agent", "create_agent", "update_agent", "update_agent_avatar", "export_agent_package", "import_agent_package":
 		// Any meta Context; an alter_ego cannot manage Agents.
 		return i.ParticipantTaskID == "" && i.Target.Kind != "document"
 	case "wiki_sync_export", "wiki_sync_pull", "wiki_garden_export":

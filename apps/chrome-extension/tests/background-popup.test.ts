@@ -9,6 +9,7 @@ import type {
   ChromePort,
   ChromeTab,
 } from "../src/chrome-types.js";
+import { renderManagePage } from "../src/ui/manage.js";
 import { renderPopup } from "../src/ui/popup.js";
 
 class TestEvent<TArgs extends unknown[]> implements ChromeEvent<TArgs> {
@@ -1087,6 +1088,507 @@ describe("LingerExtensionController & popup", () => {
       portOnDisconnect.emit(port);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("enforces non-empty computer_id binding and scopes getPairingStatus revocation to the approved request", async () => {
+    const onMessage = new TestEvent<
+      [unknown, ChromeMessageSender, (response?: unknown) => void]
+    >();
+    const portOnMessage = new TestEvent<[unknown]>();
+    const portOnDisconnect = new TestEvent<[ChromePort]>();
+    const port: ChromePort = {
+      name: "com.heylinger.computer",
+      postMessage: vi.fn(),
+      disconnect: () => portOnDisconnect.emit(port),
+      onMessage: portOnMessage,
+      onDisconnect: portOnDisconnect,
+    };
+
+    const localStore = new Map<string, unknown>([
+      [
+        "lingerGrants",
+        [
+          {
+            grantId: "grant-comp-a",
+            computerId: "comp-a",
+            computerName: "Mac A",
+            approvedAt: "2026-01-01T00:00:00Z",
+          },
+          {
+            grantId: "grant-comp-b",
+            computerId: "comp-b",
+            computerName: "Mac B",
+            approvedAt: "2026-01-01T00:00:00Z",
+          },
+        ],
+      ],
+    ]);
+    const sessionStore = new Map<string, unknown>();
+    const nativeRequests: Array<Record<string, unknown>> = [];
+    const openedRelayUrls: string[] = [];
+    let revokeOnline = true;
+    let pairingStatusByReq: Record<string, string> = {
+      "req-unrelated": "expired",
+      "req-owned-fail": "failed",
+      "req-owned-offline": "cancelled",
+      "req-completed": "completed",
+    };
+
+    const api: ChromeApi = {
+      runtime: {
+        id: "dlcekmdooeiimphejbclfcgfcgdamaee",
+        getURL: (p) =>
+          `chrome-extension://dlcekmdooeiimphejbclfcgfcgdamaee/${p}`,
+        getManifest: () => ({ version: "0.1.1", name: "Linger" }),
+        getPlatformInfo: async () => ({ os: "mac" }),
+        sendMessage: async () => ({}),
+        sendNativeMessage: (_host, message, cb) => {
+          const req = message as Record<string, unknown>;
+          nativeRequests.push(req);
+          if (req["type"] === "hello") {
+            cb({ ok: true });
+            return;
+          }
+          if (req["type"] === "approve_pairing") {
+            const reqId = String(req["request_id"]);
+            if (reqId === "req-missing-comp") {
+              cb({
+                ok: true,
+                grant_id: "grant-unbound",
+                computer_id: "",
+                computer_name: "Broken Host",
+              });
+              return;
+            }
+            cb({
+              ok: true,
+              grant_id: `grant-for-${reqId}`,
+              computer_id: "comp-a",
+              computer_name: "Mac A",
+            });
+            return;
+          }
+          if (req["type"] === "get_pairing_status") {
+            const reqId = String(req["request_id"]);
+            cb({
+              ok: true,
+              state: pairingStatusByReq[reqId] ?? "expired",
+            });
+            return;
+          }
+          if (req["type"] === "verify_ticket") {
+            cb({
+              ok: true,
+              grant_id: "grant-comp-a",
+              computer_id: "",
+            });
+            return;
+          }
+          if (req["type"] === "revoke_grant") {
+            if (!revokeOnline) {
+              cb(undefined);
+              return;
+            }
+            cb({ ok: true });
+            return;
+          }
+          cb({ ok: true });
+        },
+        connectNative: () => port,
+        onInstalled: new TestEvent<[{ reason: string }]>(),
+        onStartup: new TestEvent<[]>(),
+        onMessage,
+      },
+      extension: {
+        isAllowedFileSchemeAccess: async () => true,
+      },
+      action: {
+        setIcon: async () => {},
+        setBadgeText: async () => {},
+        setBadgeBackgroundColor: async () => {},
+        setTitle: async () => {},
+        onClicked: new TestEvent<[ChromeTab]>(),
+      },
+      tabs: {
+        create: async (props) => ({
+          id: 501,
+          windowId: props.windowId ?? 1,
+          url: props.url ?? "about:blank",
+          active: false,
+        }),
+        get: async (id) => ({ id, windowId: 1, url: "about:blank" }),
+        query: async () => [],
+        update: async (id, props) => ({ id, windowId: 1, ...props }),
+        remove: async () => {},
+        group: async () => 1,
+        ungroup: async () => {},
+        onCreated: new TestEvent<[ChromeTab]>(),
+        onRemoved: new TestEvent(),
+        onUpdated: new TestEvent(),
+      },
+      tabGroups: {
+        query: async () => [],
+        update: async (id, props) => ({
+          id,
+          windowId: 1,
+          color: props.color ?? "purple",
+          title: props.title,
+        }),
+        onRemoved: new TestEvent(),
+      },
+      windows: {
+        get: async (id) => ({ id, type: "normal", state: "normal" }),
+        getCurrent: async () => ({ id: 1, type: "normal", state: "normal" }),
+        getLastFocused: async () => ({
+          id: 1,
+          type: "normal",
+          state: "normal",
+        }),
+        getAll: async () => [{ id: 1, type: "normal", state: "normal" }],
+        update: async (id) => ({ id, type: "normal", state: "normal" }),
+      },
+      debugger: {
+        attach: async () => {},
+        detach: async () => {},
+        sendCommand: async () => ({}),
+        getTargets: async () => [],
+        onEvent: new TestEvent(),
+        onDetach: new TestEvent(),
+      },
+      storage: {
+        local: {
+          get: async (key) =>
+            typeof key === "string" ? { [key]: localStore.get(key) } : {},
+          set: async (items) => {
+            for (const [k, v] of Object.entries(items)) localStore.set(k, v);
+          },
+          remove: async (key) => {
+            for (const k of Array.isArray(key) ? key : [key]) {
+              localStore.delete(k);
+            }
+          },
+        },
+        session: {
+          get: async (key) =>
+            typeof key === "string" ? { [key]: sessionStore.get(key) } : {},
+          set: async (items) => {
+            for (const [k, v] of Object.entries(items)) sessionStore.set(k, v);
+          },
+          remove: async (key) => {
+            for (const k of Array.isArray(key) ? key : [key]) {
+              sessionStore.delete(k);
+            }
+          },
+        },
+      },
+      alarms: {
+        create: async () => {},
+        clear: async () => true,
+        onAlarm: new TestEvent<[{ name: string }]>(),
+      },
+    };
+
+    new LingerExtensionController(api, async (url) => {
+      openedRelayUrls.push(url);
+      return new StubChannel();
+    });
+    await vi.waitFor(() => {
+      expect(nativeRequests.some((r) => r["type"] === "hello")).toBe(true);
+    });
+
+    const sendFromPage = (
+      page: string,
+      message: Record<string, unknown>,
+      tab?: ChromeTab,
+    ): Promise<Record<string, unknown>> =>
+      new Promise((resolve) => {
+        onMessage.emit(
+          message,
+          { id: api.runtime.id, url: api.runtime.getURL(page), tab },
+          (reply) => resolve(reply as Record<string, unknown>),
+        );
+      });
+
+    // 1. Missing or empty computer_id on attach_relay must be rejected (no wildcard bypass).
+    portOnMessage.emit({
+      event: "attach_relay",
+      grant_id: "grant-comp-a",
+      ticket: "tkt-no-comp",
+      relay_url: "ws://127.0.0.1:45320/ext",
+      client_name: "Evil Agent",
+      background: true,
+    });
+    await vi.waitFor(() => {
+      expect(
+        nativeRequests.some(
+          (r) => r["type"] === "reject_ticket" && r["ticket"] === "tkt-no-comp",
+        ),
+      ).toBe(true);
+    });
+    expect(openedRelayUrls).toEqual([]);
+
+    // 2. Missing computer_id on disconnect_grant must not delete a computer-bound grant.
+    portOnMessage.emit({
+      event: "disconnect_grant",
+      grant_id: "grant-comp-a",
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(
+      (localStore.get("lingerGrants") as Array<{ grantId: string }>).map(
+        (g) => g.grantId,
+      ),
+    ).toEqual(["grant-comp-a", "grant-comp-b"]);
+
+    // 3. connectWithTicket with empty computer_id from verify_ticket is rejected.
+    const ticketRes = await sendFromPage(
+      "connect.html",
+      {
+        type: "connectWithTicket",
+        relayUrl: "ws://127.0.0.1:45320/ext",
+        ticket: "tkt-empty-comp",
+      },
+      { id: 10, windowId: 1, url: api.runtime.getURL("connect.html") },
+    );
+    expect(ticketRes["ok"]).toBe(true);
+    expect(ticketRes["connected"]).toBe(false);
+    expect(ticketRes["errorCode"]).toBe("GRANT_REVOKED");
+
+    // 4. approvePairing rejects empty computer_id and refuses to save an unbound grant.
+    const badApprove = await sendFromPage("pair.html", {
+      type: "approvePairing",
+      requestId: "req-missing-comp",
+    });
+    expect(badApprove["ok"]).toBe(true);
+    expect(badApprove["approved"]).toBe(false);
+    expect(badApprove["errorCode"]).toBe("PAIRING_INVALID");
+    expect(
+      (localStore.get("lingerGrants") as Array<{ grantId: string }>).some(
+        (g) => g.grantId === "grant-unbound",
+      ),
+    ).toBe(false);
+
+    // 5. getPairingStatus with an unrelated requestId cannot revoke another grant.
+    const unrelatedRes = await sendFromPage("pair.html", {
+      type: "getPairingStatus",
+      requestId: "req-unrelated",
+      grantId: "grant-comp-b",
+    });
+    expect(unrelatedRes["ok"]).toBe(true);
+    expect(unrelatedRes["state"]).toBe("expired");
+    expect(
+      (localStore.get("lingerGrants") as Array<{ grantId: string }>).map(
+        (g) => g.grantId,
+      ),
+    ).toEqual(["grant-comp-a", "grant-comp-b"]);
+    expect(nativeRequests.some((r) => r["type"] === "revoke_grant")).toBe(
+      false,
+    );
+
+    // 6. getPairingStatus for a legitimately approved request that fails verification
+    // atomically removes the grant AND sends revoke_grant to Daemon.
+    const approvedFail = await sendFromPage("pair.html", {
+      type: "approvePairing",
+      requestId: "req-owned-fail",
+    });
+    expect(approvedFail["approved"]).toBe(true);
+    expect(approvedFail["grantId"]).toBe("grant-for-req-owned-fail");
+
+    // Mismatched grantId against a real failing request does not delete grant-comp-b.
+    await sendFromPage("pair.html", {
+      type: "getPairingStatus",
+      requestId: "req-owned-fail",
+      grantId: "grant-comp-b",
+    });
+    expect(
+      (localStore.get("lingerGrants") as Array<{ grantId: string }>).some(
+        (g) => g.grantId === "grant-comp-b",
+      ),
+    ).toBe(true);
+
+    // Matching grantId revokes cleanly and notifies Daemon.
+    await sendFromPage("pair.html", {
+      type: "getPairingStatus",
+      requestId: "req-owned-fail",
+      grantId: "grant-for-req-owned-fail",
+    });
+    expect(
+      (localStore.get("lingerGrants") as Array<{ grantId: string }>).some(
+        (g) => g.grantId === "grant-for-req-owned-fail",
+      ),
+    ).toBe(false);
+    expect(
+      nativeRequests.some(
+        (r) =>
+          r["type"] === "revoke_grant" &&
+          r["grant_id"] === "grant-for-req-owned-fail" &&
+          r["computer_id"] === "comp-a",
+      ),
+    ).toBe(true);
+    expect(localStore.get("lingerPendingRevocations")).toEqual([]);
+
+    // 7. If Daemon is offline during failed-pairing revocation, the offline tombstone persists.
+    await sendFromPage("pair.html", {
+      type: "approvePairing",
+      requestId: "req-owned-offline",
+    });
+    revokeOnline = false;
+    await sendFromPage("pair.html", {
+      type: "getPairingStatus",
+      requestId: "req-owned-offline",
+      grantId: "grant-for-req-owned-offline",
+    });
+    expect(localStore.get("lingerPendingRevocations")).toEqual([
+      { grantId: "grant-for-req-owned-offline", computerId: "comp-a" },
+    ]);
+    revokeOnline = true;
+
+    // 8. Once pairing completes, the requestId->grantId mapping is cleared so a
+    // later stale expired poll cannot revoke the completed grant.
+    await sendFromPage("pair.html", {
+      type: "approvePairing",
+      requestId: "req-completed",
+    });
+    await sendFromPage("pair.html", {
+      type: "getPairingStatus",
+      requestId: "req-completed",
+      grantId: "grant-for-req-completed",
+    });
+    pairingStatusByReq = { ...pairingStatusByReq, "req-completed": "expired" };
+    await sendFromPage("pair.html", {
+      type: "getPairingStatus",
+      requestId: "req-completed",
+      grantId: "grant-for-req-completed",
+    });
+    expect(
+      (localStore.get("lingerGrants") as Array<{ grantId: string }>).some(
+        (g) => g.grantId === "grant-for-req-completed",
+      ),
+    ).toBe(true);
+
+    portOnDisconnect.emit(port);
+  });
+
+  it("handles sendMessage rejections in manage.ts without leaving revoke or stop-all buttons permanently disabled", async () => {
+    const elements = new Map<string, FakeElement>();
+    for (const id of [
+      "bridge-pill",
+      "pending-card",
+      "pending-desc",
+      "pending-code",
+      "open-pair-btn",
+      "grants-list",
+      "sessions-list",
+      "file-access-text",
+      "file-access-actions",
+      "open-ext-settings-btn",
+    ]) {
+      const el = new FakeElement();
+      el.id = id;
+      elements.set(id, el);
+    }
+    const fakeDocument = {
+      getElementById: (id: string) => elements.get(id) ?? null,
+      createElement: (_tag: string) => new FakeElement(),
+    };
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    const prevDocument = (globalThis as Record<string, unknown>)["document"];
+    const prevChrome = (globalThis as Record<string, unknown>)["chrome"];
+    try {
+      (globalThis as Record<string, unknown>)["document"] = fakeDocument;
+
+      // 1. Initial getManageState failure renders error cleanly without throwing.
+      (globalThis as Record<string, unknown>)["chrome"] = {
+        runtime: {
+          sendMessage: async () => {
+            throw new Error("Service worker restarted");
+          },
+        },
+      };
+      await renderManagePage();
+      expect(elements.get("bridge-pill")!.className).toBe("pill warn");
+      expect(elements.get("bridge-pill")!.textContent).toBe("Error");
+      expect(elements.get("grants-list")!.textContent).toBe(
+        "Service worker restarted",
+      );
+
+      // 2. Render with 1 grant and 2 active sessions; fail revokeGrant and
+      // disconnectAllSessions and verify buttons re-enable and restore labels.
+      (globalThis as Record<string, unknown>)["chrome"] = {
+        runtime: {
+          sendMessage: async (msg: Record<string, unknown>) => {
+            if (msg["type"] === "getManageState") {
+              return {
+                ok: true,
+                daemonReachable: true,
+                nativeSubscribed: true,
+                fileAccess: true,
+                grants: [
+                  {
+                    grantId: "grant-1",
+                    computerId: "comp-1",
+                    computerName: "Studio Mac",
+                    approvedAt: "2026-01-01T00:00:00Z",
+                  },
+                ],
+                sessions: [
+                  {
+                    id: "sess-1",
+                    grantId: "grant-1",
+                    clientName: "Agent A",
+                    tabIds: [1],
+                  },
+                  {
+                    id: "sess-2",
+                    grantId: "grant-1",
+                    clientName: "Agent B",
+                    tabIds: [2],
+                  },
+                ],
+              };
+            }
+            throw new Error("Extension context invalidated");
+          },
+        },
+      };
+      await renderManagePage();
+
+      const grantRow = elements.get("grants-list")!.children[0]!;
+      const revokeBtn = grantRow.children[1]!;
+      expect(revokeBtn.textContent).toBe("Revoke");
+      revokeBtn.click();
+      await vi.waitFor(() => {
+        expect(revokeBtn.disabled).toBe(false);
+        expect(revokeBtn.textContent).toBe("Revoke");
+      });
+      expect(elements.get("bridge-pill")!.className).toBe("pill warn");
+      expect(elements.get("bridge-pill")!.textContent).toBe(
+        "Extension context invalidated",
+      );
+
+      const sessionsChildren = elements.get("sessions-list")!.children;
+      const stopAllRow = sessionsChildren[sessionsChildren.length - 1]!;
+      const stopAllBtn = stopAllRow.children[0]!;
+      expect(stopAllBtn.textContent).toBe("Stop All Sessions");
+      stopAllBtn.click();
+      await vi.waitFor(() => {
+        expect(stopAllBtn.disabled).toBe(false);
+        expect(stopAllBtn.textContent).toBe("Stop All Sessions");
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      (globalThis as Record<string, unknown>)["document"] = prevDocument;
+      (globalThis as Record<string, unknown>)["chrome"] = prevChrome;
     }
   });
 });

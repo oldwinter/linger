@@ -26,6 +26,7 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/tenants/:/another-me"},
 	{"GET", "/v0/tenants/:/agent-availability"},
 	{"GET", "/v0/tenants/:/agents"},
+	{"PUT", "/v0/tenants/:/agents/:/avatar"},
 	{"GET", "/v0/tenants/:/agents/:/avatar-image"},
 	{"GET", "/v0/rooms/:"},
 	{"GET", "/v0/rooms/:/events"},

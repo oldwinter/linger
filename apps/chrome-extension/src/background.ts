@@ -25,6 +25,8 @@ const MANAGE_STATE_REFRESH_TIMEOUT_MS = 1_500;
 const MAX_ID_LENGTH = 512;
 const MAX_TICKET_LENGTH = 2_048;
 const MAX_RELAY_URL_LENGTH = 4_096;
+const PENDING_PAIRING_GRANTS_KEY = "lingerPendingPairingGrants";
+const MAX_PENDING_PAIRING_GRANTS = 32;
 
 async function waitWithTimeout(
   promise: Promise<void>,
@@ -72,6 +74,9 @@ export class LingerExtensionController {
   readonly #broker: ConnectionBroker;
   readonly #native: NativeBridge;
   readonly #ready: Promise<void>;
+  readonly #pairingGrants = new Map<string, string>();
+  #pairingGrantsLoaded = false;
+  #pairingGrantsWriteQueue: Promise<void> = Promise.resolve();
   #approvalInFlight: Promise<void> = Promise.resolve();
   #openingPairingTab: Promise<void> = Promise.resolve();
   #daemonReachable = false;
@@ -285,10 +290,103 @@ export class LingerExtensionController {
     computerId: string | undefined,
   ): boolean {
     if (!grant) return false;
-    if (grant.computerId && computerId && grant.computerId !== computerId) {
+    const expectedComputerId = grant.computerId.trim();
+    const incomingComputerId =
+      typeof computerId === "string" ? computerId.trim() : "";
+    if (!expectedComputerId || !incomingComputerId) {
       return false;
     }
-    return true;
+    return expectedComputerId === incomingComputerId;
+  }
+
+  async #ensurePairingGrantsLoaded(): Promise<void> {
+    if (this.#pairingGrantsLoaded) return;
+    this.#pairingGrantsLoaded = true;
+    const stored: Record<string, unknown> = await this.#api.storage.session
+      .get(PENDING_PAIRING_GRANTS_KEY)
+      .catch(() => ({}));
+    const raw = stored[PENDING_PAIRING_GRANTS_KEY];
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      return;
+    }
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+      if (key.length > 0 && typeof value === "string" && value.length > 0) {
+        if (!this.#pairingGrants.has(key)) {
+          this.#pairingGrants.set(key, value);
+        }
+      }
+    }
+  }
+
+  async #persistPairingGrants(): Promise<void> {
+    const snapshot = Object.fromEntries(this.#pairingGrants.entries());
+    const persist = async (): Promise<void> => {
+      if (Object.keys(snapshot).length === 0) {
+        await this.#api.storage.session
+          .remove(PENDING_PAIRING_GRANTS_KEY)
+          .catch(() => {});
+      } else {
+        await this.#api.storage.session
+          .set({ [PENDING_PAIRING_GRANTS_KEY]: snapshot })
+          .catch(() => {});
+      }
+    };
+    const next = this.#pairingGrantsWriteQueue.then(persist, persist);
+    this.#pairingGrantsWriteQueue = next.catch(() => {});
+    await next;
+  }
+
+  async #recordPairingGrant(requestId: string, grantId: string): Promise<void> {
+    await this.#ensurePairingGrantsLoaded();
+    this.#pairingGrants.delete(requestId);
+    this.#pairingGrants.set(requestId, grantId);
+    while (this.#pairingGrants.size > MAX_PENDING_PAIRING_GRANTS) {
+      const oldest = this.#pairingGrants.keys().next().value;
+      if (oldest === undefined) break;
+      this.#pairingGrants.delete(oldest);
+    }
+    await this.#persistPairingGrants();
+  }
+
+  async #getPairingGrant(requestId: string): Promise<string | undefined> {
+    await this.#ensurePairingGrantsLoaded();
+    return this.#pairingGrants.get(requestId);
+  }
+
+  async #clearPairingGrant(requestId: string): Promise<void> {
+    await this.#ensurePairingGrantsLoaded();
+    if (!this.#pairingGrants.delete(requestId)) return;
+    await this.#persistPairingGrants();
+  }
+
+  async #revokeGrantAndNotify(
+    grantId: string,
+    disconnectReason: string,
+  ): Promise<boolean> {
+    const installationId = await this.#store.getOrCreateInstallationId();
+    this.#broker.disconnectGrant(grantId, disconnectReason);
+    const pendingEntry = await this.#store.revokeGrantAtomic(grantId);
+    let synced = false;
+    try {
+      const res = await this.#native.sendRequest<NativeBasicResponse>({
+        type: "revoke_grant",
+        grant_id: grantId,
+        installation_id: installationId,
+        ...(pendingEntry.computerId
+          ? { computer_id: pendingEntry.computerId }
+          : {}),
+      });
+      if (res.ok || res.error_code === "GRANT_NOT_FOUND") {
+        await this.#store.clearPendingRevocation(grantId);
+        synced = true;
+      }
+    } catch {
+      // Keep pending revocation tombstone until the Daemon comes back online.
+    }
+    const remaining = await this.#store.listGrants();
+    const fileAccess = await this.#fileAccessAllowed();
+    this.#ensureNativeSubscribed(installationId, remaining, fileAccess);
+    return synced;
   }
 
   #ensureNativeSubscribed(
@@ -500,6 +598,7 @@ export class LingerExtensionController {
         if (this.#pendingPairing?.request_id === requestId) {
           this.#pendingPairing = undefined;
         }
+        await this.#clearPairingGrant(requestId);
         await this.#native
           .sendRequest<NativeBasicResponse>({
             type: "cancel_pairing",
@@ -521,15 +620,23 @@ export class LingerExtensionController {
             type: "get_pairing_status",
             request_id: requestId,
           });
-        if (
-          grantId &&
-          (response.state === "failed" ||
-            response.state === "expired" ||
-            response.state === "cancelled")
+        if (response.state === "completed") {
+          await this.#clearPairingGrant(requestId);
+        } else if (
+          response.state === "failed" ||
+          response.state === "expired" ||
+          response.state === "cancelled"
         ) {
-          this.#broker.disconnectGrant(grantId, "Pairing did not complete");
-          await this.#store.removeGrant(grantId);
-          void this.#syncNativeSubscription();
+          const expectedGrantId = await this.#getPairingGrant(requestId);
+          if (expectedGrantId && (!grantId || grantId === expectedGrantId)) {
+            await this.#clearPairingGrant(requestId);
+            await this.#revokeGrantAndNotify(
+              expectedGrantId,
+              "Pairing did not complete",
+            );
+          } else if (!expectedGrantId) {
+            await this.#clearPairingGrant(requestId);
+          }
         }
         return {
           state: response.state ?? "unknown",
@@ -572,13 +679,27 @@ export class LingerExtensionController {
                 "This pairing request has expired or was cancelled. Start again from Linger.",
             };
           }
+          const computerId =
+            typeof response.computer_id === "string"
+              ? response.computer_id.trim()
+              : "";
+          if (!computerId) {
+            return {
+              approved: false,
+              errorCode: response.error_code ?? "PAIRING_INVALID",
+              errorMessage:
+                response.error ??
+                "Linger Computer returned an incomplete pairing response without a computer ID. Start again from Linger.",
+            };
+          }
           if (this.#pendingPairing?.request_id === requestId) {
             this.#pendingPairing = undefined;
           }
           this.#daemonReachable = true;
+          await this.#recordPairingGrant(requestId, response.grant_id);
           await this.#store.saveGrant({
             grantId: response.grant_id,
-            computerId: response.computer_id ?? "",
+            computerId,
             computerName: response.computer_name ?? "This Computer",
             approvedAt: new Date().toISOString(),
           });
@@ -714,29 +835,10 @@ export class LingerExtensionController {
         if (!grantId) {
           throw new Error("Missing grant id");
         }
-        const installationId = await this.#store.getOrCreateInstallationId();
-        this.#broker.disconnectGrant(grantId, "Revoked by user");
-        const pendingEntry = await this.#store.revokeGrantAtomic(grantId);
-        let synced = false;
-        try {
-          const res = await this.#native.sendRequest<NativeBasicResponse>({
-            type: "revoke_grant",
-            grant_id: grantId,
-            installation_id: installationId,
-            ...(pendingEntry.computerId
-              ? { computer_id: pendingEntry.computerId }
-              : {}),
-          });
-          if (res.ok || res.error_code === "GRANT_NOT_FOUND") {
-            await this.#store.clearPendingRevocation(grantId);
-            synced = true;
-          }
-        } catch {
-          // Keep pending revocation tombstone until the Daemon comes back online.
-        }
-        const remaining = await this.#store.listGrants();
-        const fileAccess = await this.#fileAccessAllowed();
-        this.#ensureNativeSubscribed(installationId, remaining, fileAccess);
+        const synced = await this.#revokeGrantAndNotify(
+          grantId,
+          "Revoked by user",
+        );
         return { revoked: true, synced };
       }
 

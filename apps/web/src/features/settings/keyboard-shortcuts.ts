@@ -47,6 +47,11 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
         keys: { mac: "⌘⌥S", other: "Ctrl Alt S" },
       },
       {
+        action: "Open Quick Ask Another Me panel from any app",
+        keys: { mac: "⌘⌥Space", other: "Ctrl Alt Space" },
+        note: "Desktop app only — configurable in Desktop global shortcuts.",
+      },
+      {
         action: "Open Quick Note from any app",
         keys: { mac: "⌘⌥⇧N", other: "Ctrl Alt Shift N" },
         note: "Desktop app only — configurable in Desktop global shortcuts.",

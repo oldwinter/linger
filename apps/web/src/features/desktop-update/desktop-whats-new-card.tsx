@@ -190,7 +190,11 @@ export function DesktopWhatsNewCard({
     const orbEl = resolveAnchorElement(anchorRef);
     if (!orbEl) return;
     const focusOrb = () => {
-      if (orbEl.isConnected) {
+      if (
+        orbEl.isConnected &&
+        (typeof document === "undefined" ||
+          !document.querySelector("aside.linger-gift-popover"))
+      ) {
         orbEl.focus({ preventScroll: true });
       }
     };
