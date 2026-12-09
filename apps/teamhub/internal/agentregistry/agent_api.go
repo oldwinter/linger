@@ -48,10 +48,15 @@ func (s *Service) GetSponsorAgent(ctx context.Context, authorizer agentauth.Auth
 	if err := tx.Commit(ctx); err != nil {
 		return api.AgentAgentProfile{}, err
 	}
-	return api.AgentAgentProfile{
+	profile := api.AgentAgentProfile{
 		ActorId: target.registration.ActorID, Name: target.name,
 		Description: target.registration.Description, Prompt: target.registration.Instructions,
-	}, nil
+	}
+	if target.registration.AvatarKey.Valid && target.registration.AvatarKey.String != "" {
+		key := target.registration.AvatarKey.String
+		profile.AvatarKey = &key
+	}
+	return profile, nil
 }
 
 // UpdateSponsorAgent changes the profile of the caller, or of another

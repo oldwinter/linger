@@ -48,6 +48,10 @@ func (a *App) writeAgentChangeError(c *gin.Context, action string, err error) bo
 		a.writeAgentAPIError(c, http.StatusConflict, api.AgentApiErrorCodeVersionConflict, "The Agent changed meanwhile; read it again and retry")
 	case errors.Is(err, idempotency.ErrConflict):
 		a.writeAgentAPIError(c, http.StatusConflict, api.AgentApiErrorCodeIdempotencyConflict, "This operation was used with different input")
+	case errors.Is(err, agentregistry.ErrAgentAvatarInvalid):
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Agent avatar key, figure, color, or image is invalid")
+	case errors.Is(err, agentregistry.ErrAgentAvatarImageTooLarge):
+		a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, api.AgentApiErrorCodePayloadTooLarge, "Agent avatar image exceeds the size limit; use a PNG or JPEG under 5 MiB or a WebP under 96 KiB")
 	case errors.Is(err, agentregistry.ErrAgentPlacementTargetUnavailable):
 		a.writeAgentAPIError(c, http.StatusConflict, api.AgentApiErrorCodeOperationForbidden, "Your Sponsor's computer was removed or no longer offers your workspace; the Sponsor must move you first")
 	default:
@@ -186,6 +190,49 @@ func (a *App) createAgent(c *gin.Context) {
 	}
 	result, err := a.agents.CreateSponsorGeneralAgent(c.Request.Context(), a.agentAuth, token, request, change)
 	if a.writeAgentChangeError(c, "create Agent", err) {
+		return
+	}
+	a.writeAgentChange(c, request.InvocationId, result)
+}
+
+func (a *App) listAgentAvatars(c *gin.Context) {
+	token, ok := a.agentCommandBearer(c)
+	if !ok {
+		return
+	}
+	var request api.AgentListAgentAvatarsRequest
+	if !a.decodeAgentRequest(c, &request) {
+		return
+	}
+	result, err := a.agents.ListSponsorAgentAvatars(c.Request.Context(), a.agentAuth, token)
+	if a.writeAgentChangeError(c, "list Agent avatars", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, result)
+}
+
+func (a *App) updateAgentAvatar(c *gin.Context) {
+	token, ok := a.agentCommandBearer(c)
+	if !ok {
+		return
+	}
+	var request api.AgentUpdateAgentAvatarRequest
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, agentregistry.AgentAvatarUploadRequestMaxBytes)
+	if err := decodeStrictJSON(body, &request, "request body must contain one JSON object"); err != nil {
+		if a.writeAgentExecutionClaimError(c, err) {
+			return
+		}
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, api.AgentApiErrorCodePayloadTooLarge, "Agent avatar request exceeds the size limit")
+			return
+		}
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Agent avatar request is invalid")
+		return
+	}
+	result, err := a.agents.UpdateSponsorAgentAvatar(c.Request.Context(), a.agentAuth, token, request)
+	if a.writeAgentChangeError(c, "update Agent avatar", err) {
 		return
 	}
 	a.writeAgentChange(c, request.InvocationId, result)

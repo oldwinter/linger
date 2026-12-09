@@ -386,6 +386,7 @@ function ThreadPanelContent({
           actorKinds={rowContext.actorKinds}
           canMentionAuthor={rowContext.mentionableIds.has(message.author.id)}
           currentActorId={currentActorId}
+          directAgentPeer={directPeer}
           documentMetadata={documentMetadata}
           loadingDocumentIds={loadingDocumentIds}
           documentTitles={documentTitles}
@@ -495,6 +496,7 @@ function ThreadPanelContent({
             rowContext.actorDisplayNames[currentActorId ?? ""] ??
             t(commonMessages.you)
           }
+          directAgentPeer={directPeer}
           lastAuthorId={replies.at(-1)?.author.id}
           messages={conversation.pendingMessages}
           onCancel={conversation.delivery.cancelMessage}
@@ -801,6 +803,7 @@ function useThreadCardDecision(
 function ThreadPendingReplies({
   actorId,
   actorName,
+  directAgentPeer,
   lastAuthorId,
   messages,
   onCancel,
@@ -810,6 +813,7 @@ function ThreadPendingReplies({
 }: {
   actorId?: string;
   actorName: string;
+  directAgentPeer?: TeamHubActorRef;
   lastAuthorId?: string;
   messages: PendingRoomMessage[];
   onCancel: (clientId: string) => Promise<void> | void;
@@ -821,6 +825,7 @@ function ThreadPendingReplies({
     <PendingMessageRow
       actorId={actorId}
       actorName={actorName}
+      directAgentPeer={directAgentPeer}
       key={message.clientId}
       message={message}
       onCancel={onCancel}

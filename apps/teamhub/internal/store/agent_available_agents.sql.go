@@ -44,6 +44,7 @@ const listAgentSponsorAvailableAgents = `-- name: ListAgentSponsorAvailableAgent
 SELECT registration.actor_id,
        actor.display_name AS name,
        registration.description,
+       registration.avatar_key,
        registration.created_at
 FROM agent_registrations registration
 JOIN actors actor
@@ -107,6 +108,7 @@ type ListAgentSponsorAvailableAgentsRow struct {
 	ActorID     string             `json:"actor_id"`
 	Name        string             `json:"name"`
 	Description string             `json:"description"`
+	AvatarKey   pgtype.Text        `json:"avatar_key"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -128,7 +130,68 @@ func (q *Queries) ListAgentSponsorAvailableAgents(ctx context.Context, arg ListA
 			&i.ActorID,
 			&i.Name,
 			&i.Description,
+			&i.AvatarKey,
 			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSponsorAgentAvatars = `-- name: ListSponsorAgentAvatars :many
+SELECT registration.actor_id,
+       actor.display_name AS name,
+       registration.agent_type,
+       registration.avatar_key,
+       registration.avatar_updated_at
+FROM agent_registrations registration
+JOIN actors actor
+  ON actor.id=registration.actor_id
+ AND actor.tenant_id=registration.tenant_id
+ AND actor.kind='agent'
+WHERE registration.tenant_id=$1::text
+  AND registration.created_by_actor_id=$2::text
+  AND registration.status='active'
+  AND registration.agent_type IN ('anotherme','general')
+ORDER BY CASE WHEN registration.agent_type='anotherme' THEN 0 ELSE 1 END,
+         registration.created_at,
+         registration.actor_id
+LIMIT 100
+`
+
+type ListSponsorAgentAvatarsParams struct {
+	TenantID       string `json:"tenant_id"`
+	SponsorActorID string `json:"sponsor_actor_id"`
+}
+
+type ListSponsorAgentAvatarsRow struct {
+	ActorID         string             `json:"actor_id"`
+	Name            string             `json:"name"`
+	AgentType       string             `json:"agent_type"`
+	AvatarKey       pgtype.Text        `json:"avatar_key"`
+	AvatarUpdatedAt pgtype.Timestamptz `json:"avatar_updated_at"`
+}
+
+func (q *Queries) ListSponsorAgentAvatars(ctx context.Context, arg ListSponsorAgentAvatarsParams) ([]ListSponsorAgentAvatarsRow, error) {
+	rows, err := q.db.Query(ctx, listSponsorAgentAvatars, arg.TenantID, arg.SponsorActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSponsorAgentAvatarsRow{}
+	for rows.Next() {
+		var i ListSponsorAgentAvatarsRow
+		if err := rows.Scan(
+			&i.ActorID,
+			&i.Name,
+			&i.AgentType,
+			&i.AvatarKey,
+			&i.AvatarUpdatedAt,
 		); err != nil {
 			return nil, err
 		}

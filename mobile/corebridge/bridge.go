@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1178,7 +1179,8 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		}
 		client := r.authenticatedHTTPClient()
 		snap := r.store.Snapshot()
-		res, err := r.media.fetch(ctx, client, snap.ActiveEndpoint, p.URL, p.ForceRefresh)
+		baseEndpoint := r.mediaBaseEndpoint(snap.ActiveEndpoint)
+		res, err := r.media.fetch(ctx, client, baseEndpoint, p.URL, p.ForceRefresh)
 		if err != nil {
 			return nil, "", err
 		}
@@ -1792,6 +1794,27 @@ func (r *Runtime) authenticatedHTTPClient() *http.Client {
 		return apiClient.AuthenticatedHTTPClient()
 	}
 	return nil
+}
+
+// mediaBaseEndpoint returns an HTTP(S) base URL suitable for resolving relative
+// TeamHub media paths (such as /v0/tenants/.../agents/.../avatar-image). When
+// connected over Noise_XK Relay or LAN Noise WS, snap.ActiveEndpoint is wss://
+// or ws:// while api.Client tunnels HTTP requests over the E2EE transport using
+// its synthetic https:// base URL.
+func (r *Runtime) mediaBaseEndpoint(activeEndpoint string) string {
+	trimmed := strings.TrimSpace(activeEndpoint)
+	if parsed, err := url.Parse(trimmed); err == nil && parsed.IsAbs() {
+		scheme := strings.ToLower(parsed.Scheme)
+		if scheme == "http" || scheme == "https" {
+			return trimmed
+		}
+	}
+	if apiClient := r.store.Client(); apiClient != nil {
+		if base := strings.TrimSpace(apiClient.BaseURL()); base != "" {
+			return base
+		}
+	}
+	return trimmed
 }
 
 func (r *Runtime) hasDemo() bool {

@@ -133,6 +133,10 @@ import { quoteReplyFromMessage, type StagedQuoteReply } from "./quote-reply";
 import { RoomNoticeRow } from "./room-notice-row";
 import { ThreadReplyPreview } from "./thread-reply-preview";
 import { OWN_ENTRANCE_MS, ownSendStartedAt } from "./recent-own-sends";
+import {
+  resolveTargetBotForMessage,
+  useOwnBotBubblePresentation,
+} from "./bot-bubble-theme";
 import { isVoiceTurnIdempotencyKey } from "./voice-mode/voice-turn-key";
 
 const SENDING_NOTICE_DELAY_MS = 1000;
@@ -173,6 +177,8 @@ export interface PendingRoomMessage {
 interface MessageRowProps {
   actorDisplayNames: Readonly<Record<string, string>>;
   currentActorId?: string;
+  /** Direct Room or Side Chat peer Agent whose primary color tints outgoing own bubbles. */
+  directAgentPeer?: TeamHubActorRef;
   canMentionAuthor?: boolean;
   isAuthorMember?: boolean;
   documentTitles: Readonly<Record<string, string>>;
@@ -371,6 +377,7 @@ const EMPTY_ATTACHMENTS: TeamHubPresentedAttachment[] = [];
 function ConversationMessageRow({
   actorDisplayNames,
   currentActorId,
+  directAgentPeer,
   canMentionAuthor = false,
   isAuthorMember = false,
   entering = false,
@@ -413,6 +420,15 @@ function ConversationMessageRow({
   }, [focused, focusHighlight, message.raw_message, message.segments]);
   const isAgent = message.author.kind === "agent";
   const isOwn = message.author.id === currentActorId;
+  const targetBot = isOwn
+    ? resolveTargetBotForMessage({
+        actorDisplayNames,
+        directAgentPeer,
+        mentions: presentation?.mentions,
+        segments: message.segments,
+      })
+    : undefined;
+  const botBubble = useOwnBotBubblePresentation(targetBot);
   // The entrance this browser's own send already began, measured once.
   const [ownEntranceElapsed] = useState(() => {
     const sentAt = isOwn ? ownSendStartedAt(message.id) : undefined;
@@ -899,9 +915,12 @@ function ConversationMessageRow({
                   <Fragment key={`run:${index}`}>
                     <div
                       className={cn("room-message-bubble min-w-0", spaced)}
+                      data-bot-bubble={botBubble ? "true" : undefined}
+                      data-bubble-tone={botBubble?.tone}
                       data-has-reactions={
                         first && reactionsUnderBubble ? "true" : undefined
                       }
+                      style={botBubble?.style}
                     >
                       {run.blocks.map(renderText)}
                       {index === firstBubbleIndex ? messageActions : null}
@@ -1360,6 +1379,7 @@ function MessageActionButton({
 export function PendingMessageRow({
   actorId,
   actorName,
+  directAgentPeer,
   startsGroup,
   message,
   onCancel,
@@ -1370,6 +1390,7 @@ export function PendingMessageRow({
 }: {
   actorId?: string;
   actorName: string;
+  directAgentPeer?: TeamHubActorRef;
   startsGroup: boolean;
   message: PendingRoomMessage;
   onCancel: (clientId: string) => Promise<void> | void;
@@ -1379,6 +1400,12 @@ export function PendingMessageRow({
   onRetry: (clientId: string) => void;
 }) {
   const t = useT();
+  const botBubble = useOwnBotBubblePresentation(
+    resolveTargetBotForMessage({
+      directAgentPeer,
+      mentions: message.mentions,
+    }),
+  );
   // A send that commits quickly never shows a status line, so the committed
   // row replaces it at the same height.
   const [slow, setSlow] = useState(false);
@@ -1424,7 +1451,12 @@ export function PendingMessageRow({
         {message.body ? (
           <div className="room-message-body-line flex min-w-0 items-end">
             <div className="room-message-body-main min-w-0">
-              <div className="room-message-bubble ml-auto w-fit min-w-0 text-app-ink">
+              <div
+                className="room-message-bubble ml-auto w-fit min-w-0 text-app-ink"
+                data-bot-bubble={botBubble ? "true" : undefined}
+                data-bubble-tone={botBubble?.tone}
+                style={botBubble?.style}
+              >
                 <div className="message-row-body text-app-ink">
                   <MessageMarkdown
                     authorKind="human"

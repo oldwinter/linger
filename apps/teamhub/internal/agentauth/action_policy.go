@@ -302,6 +302,20 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     true,
 		Stage1SensitiveWrite:    true,
 	},
+	"list_agent_avatars": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: true,
+		GeneralAgentAllowed:     true,
+	},
+	"update_agent_avatar": {
+		Tier:                    ActionTierLegacy,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    true,
+	},
 	"export_agent_package": {
 		Tier:                    ActionTierLegacy,
 		TaskContextAllowed:      false,

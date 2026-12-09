@@ -1718,9 +1718,14 @@ operations:
     path: /v0/tenants/{tenantId}/agents/{agentId}/avatar
     operation_id: updateTenantAgentAvatar
     domain: agent
-    status: exempt
-    exemption_reason: binary_or_media_transport
-    notes: Binary avatar image upload from human settings UI.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - agent
+      - avatar
+      - set
+    server_action: update_agent_avatar
+    notes: Replaces mascot figure, uploaded custom image, or primary brand color for any Sponsor-owned Agent (Another Me or General).
   - method: GET
     path: /v0/tenants/{tenantId}/agents/{agentId}/avatar-image
     operation_id: getTenantAgentAvatarImage

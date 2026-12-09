@@ -44,6 +44,11 @@ import { roomMessagesInfiniteQueryOptions } from "../../room-queries";
 import { useRoomRunStatusCollection } from "../../runtime-status/use-room-run-statuses";
 import { ActorAvatar } from "../../members/actor-avatar";
 import {
+  resolveTargetBotForMessage,
+  useOwnBotBubblePresentation,
+  type BotBubblePresentation,
+} from "../bot-bubble-theme";
+import {
   voiceModeStatusLabel,
   voiceWindowStatus,
 } from "./voice-mode-presentation";
@@ -522,6 +527,14 @@ function MiniWindow({
     : resized
       ? { height: resized.height - islandHeight - footerHeight }
       : { maxHeight: `calc(${conversationHeight})` };
+  const targetBotBubble = useOwnBotBubblePresentation(
+    resolveTargetBotForMessage({
+      directAgentPeer:
+        session.target.recipient?.kind === "agent"
+          ? session.target.recipient
+          : undefined,
+    }),
+  );
   if (leavingPip) return null;
   const conversationLog = (
     <div
@@ -565,6 +578,7 @@ function MiniWindow({
                     ? t(commonMessages.you)
                     : session.target.recipient?.display_name || t(m.reply)
                 }
+                botBubble={line.speaker === "you" ? targetBotBubble : undefined}
                 key={line.id}
                 own={line.speaker === "you"}
                 pending={line.pending}
@@ -585,6 +599,7 @@ function MiniWindow({
             {saying ? (
               <Bubble
                 author={t(commonMessages.you)}
+                botBubble={targetBotBubble}
                 key="live-saying"
                 own
                 pending
@@ -594,19 +609,21 @@ function MiniWindow({
           </>
         ) : (
           <>
-            {turns.map((message) => (
-              <Bubble
-                agent={message.author.kind === "agent"}
-                author={message.author.display_name}
-                key={message.id}
-                own={
-                  currentActorId
-                    ? message.author.id === currentActorId
-                    : message.author.kind === "human"
-                }
-                text={message.raw_message}
-              />
-            ))}
+            {turns.map((message) => {
+              const isOwnTurn = currentActorId
+                ? message.author.id === currentActorId
+                : message.author.kind === "human";
+              return (
+                <Bubble
+                  agent={message.author.kind === "agent"}
+                  author={message.author.display_name}
+                  botBubble={isOwnTurn ? targetBotBubble : undefined}
+                  key={message.id}
+                  own={isOwnTurn}
+                  text={message.raw_message}
+                />
+              );
+            })}
             {replying.map((run) => (
               <Bubble
                 agent
@@ -623,6 +640,7 @@ function MiniWindow({
             {live ? (
               <Bubble
                 author={t(commonMessages.you)}
+                botBubble={targetBotBubble}
                 key="dictation-live"
                 own
                 pending
@@ -937,6 +955,7 @@ function MiniWindow({
 const Bubble = memo(function Bubble({
   agent = false,
   author,
+  botBubble,
   own,
   pending = false,
   thinking = false,
@@ -944,6 +963,7 @@ const Bubble = memo(function Bubble({
 }: {
   agent?: boolean;
   author: string;
+  botBubble?: BotBubblePresentation;
   own: boolean;
   pending?: boolean;
   thinking?: boolean;
@@ -952,6 +972,17 @@ const Bubble = memo(function Bubble({
   // A line still being said when it first shows fades in; lines already
   // said when the window opens show at once.
   const [entering] = useState(pending);
+  const ownBotStyle: CSSProperties | undefined =
+    own && botBubble
+      ? {
+          backgroundColor: botBubble.palette.background,
+          color: botBubble.palette.text,
+          boxShadow:
+            botBubble.palette.border === "none"
+              ? undefined
+              : botBubble.palette.border,
+        }
+      : undefined;
   return (
     <div
       className={`flex flex-col ${own ? "items-end" : "items-start"} ${
@@ -969,6 +1000,9 @@ const Bubble = memo(function Bubble({
               ? "px-1 text-foreground"
               : "rounded-2xl bg-muted px-3 py-1.5 text-foreground"
         } ${pending && !own && !thinking ? "opacity-70" : ""}`}
+        data-bot-bubble={own && botBubble ? "true" : undefined}
+        data-bubble-tone={own && botBubble ? botBubble.tone : undefined}
+        style={ownBotStyle}
       >
         {thinking ? (
           <span

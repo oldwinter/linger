@@ -575,6 +575,27 @@ button.agent-mention:focus-visible {
   color: color-mix(in srgb, var(--agent-mention-color) 45%, white);
 }
 
+/* On a bot-colored dark own bubble, keep mentions high-contrast against the bot's own hue. */
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bot-bubble="true"][data-bubble-tone="dark"]
+  .agent-mention {
+  color: color-mix(in srgb, var(--bot-bubble-text, white) 94%, white);
+  text-decoration: underline;
+  text-decoration-color: color-mix(
+    in srgb,
+    var(--bot-bubble-text, white) 42%,
+    transparent
+  );
+  text-underline-offset: 2px;
+}
+
+/* On a light-toned bot-colored own bubble, keep dark ink contrast for mentions. */
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bubble-tone="light"]
+  .agent-mention {
+  color: color-mix(in srgb, var(--agent-mention-color) 55%, black);
+}
+
 /* The writer's own bubble uses a dark surface in both light and dark themes,
    so embedded fenced code blocks always use dark-calibrated surfaces, chrome,
    fade masks, and high-contrast syntax tokens. */

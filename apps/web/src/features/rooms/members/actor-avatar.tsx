@@ -151,6 +151,7 @@ export function ActorAvatar({
           animate={animate}
           cheer={cheer}
           avatarKey={key}
+          fallbackSeed={actorId ?? displayName}
           image={agentRecord?.image}
         />
       </span>

@@ -29,6 +29,18 @@ func (c *Client) UpdateTenantAgent(ctx context.Context, tenantID, agentID string
 	return out, err
 }
 
+func (c *Client) UpdateTenantAgentAvatar(ctx context.Context, tenantID, agentID, avatarKey string, avatarImage *string) (TenantAgent, error) {
+	body := map[string]any{
+		"avatar_key": avatarKey,
+	}
+	if avatarImage != nil {
+		body["avatar_image"] = *avatarImage
+	}
+	var out TenantAgent
+	err := c.DoJSON(ctx, http.MethodPut, fmt.Sprintf("/v0/tenants/%s/agents/%s/avatar", url.PathEscape(tenantID), url.PathEscape(agentID)), body, &out)
+	return out, err
+}
+
 func (c *Client) DeleteTenantAgent(ctx context.Context, tenantID, agentID string) error {
 	return c.DoJSON(ctx, http.MethodDelete, fmt.Sprintf("/v0/tenants/%s/agents/%s", url.PathEscape(tenantID), url.PathEscape(agentID)), nil, nil)
 }
