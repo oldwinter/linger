@@ -194,7 +194,17 @@ describe("evolution/policy.json", () => {
       policy.protected_evaluator_paths.includes("evolution/ux/journeys.json"),
     );
     assert.ok(
-      policy.protected_evaluator_paths.includes(".agents/skills/verify/"),
+      !policy.protected_evaluator_paths.includes(".agents/skills/verify/"),
+    );
+    assert.ok(
+      !policy.protected_evaluator_paths.includes(
+        ".agents/skills/document-durability/",
+      ),
+    );
+    assert.ok(
+      !policy.protected_evaluator_paths.includes(
+        ".agents/skills/runner-operation-lifecycle/",
+      ),
     );
     assert.ok(
       policy.protected_evaluator_paths.includes(
@@ -903,14 +913,14 @@ describe("evolution/evaluator-guard.mjs", () => {
 
     const blockedRun = runNodeCli(GUARD_CLI, ["--files-from", "-"], {
       input:
-        "apps/web/src/App.tsx\nevolution/policy.json\n.agents/skills/document-durability/spec.tla\n",
+        "apps/web/src/App.tsx\nevolution/policy.json\nevolution/schema.mjs\n",
     });
     assert.equal(blockedRun.status, EXIT_CODE_BLOCKED);
     const blockedPayload = JSON.parse(blockedRun.stdout);
     assert.equal(blockedPayload.status, "blocked");
     assert.deepEqual(blockedPayload.protected_files_touched, [
-      ".agents/skills/document-durability/spec.tla",
       "evolution/policy.json",
+      "evolution/schema.mjs",
     ]);
 
     const approvedRun = runNodeCli(
