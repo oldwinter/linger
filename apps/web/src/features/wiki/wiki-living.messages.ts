@@ -155,6 +155,9 @@ export const wikiLivingMessages = defineMessages("wikiLiving", {
   gardenAllowlistNoEligible:
     "No eligible Wiki pages are available yet. Pages in topics or projects appear here after your Wiki refreshes.",
   gardenAllowlistFrontmatterBadge: "Frontmatter publish: true",
+  gardenAllowlistFrontmatterControlledHint:
+    "Controlled by document publish: true. Remove it from the page to unpublish.",
+  gardenAllowlistEditPage: "Edit page",
   gardenAllowlistApprovedBadge: "Approved",
   gardenAllowlistPrivateHeading: "Permanently private collections ({count})",
   gardenAllowlistPrivateHint:
@@ -195,6 +198,9 @@ export const wikiLivingMessages = defineMessages("wikiLiving", {
   gardenSnapshotActiveBadge: "Active",
   gardenSnapshotRevokedBadge: "Revoked",
   gardenSnapshotRevokeAction: "Revoke",
+  gardenSnapshotRevokeConfirmHint:
+    "Revoking permanently invalidates this link.",
+  gardenSnapshotRevokeConfirmAction: "Confirm revoke",
   gardenSnapshotRevoking: "Revoking…",
   gardenSnapshotRevokeFailed: "Could not revoke this snapshot right now.",
   gardenRedactionInternalFrontmatter:

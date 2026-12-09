@@ -13,7 +13,8 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { useInRouterContext, useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -175,8 +176,8 @@ function GardenOptionCheckbox({
     <label
       className={
         disabled
-          ? "inline-flex min-h-9 cursor-not-allowed select-none items-center gap-2 text-app-muted opacity-70 sm:min-h-8"
-          : "inline-flex min-h-9 cursor-pointer select-none items-center gap-2 text-app-ink sm:min-h-8"
+          ? "inline-flex min-h-11 cursor-not-allowed select-none items-center gap-2 text-app-muted opacity-70 sm:min-h-9"
+          : "inline-flex min-h-11 cursor-pointer select-none items-center gap-2 text-app-ink sm:min-h-9"
       }
     >
       <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
@@ -372,15 +373,84 @@ function buildAbsoluteShareUrl(sharePath: string | undefined): string {
   return `${window.location.origin}${sharePath}`;
 }
 
+function SpaWikiLink({
+  children,
+  className,
+  onBeforeNavigate,
+  to,
+}: {
+  children: ReactNode;
+  className: string;
+  onBeforeNavigate?: () => void;
+  to: string;
+}) {
+  const navigate = useNavigate();
+  return (
+    <a
+      className={className}
+      href={to}
+      onClick={(event) => {
+        if (
+          event.defaultPrevented ||
+          event.button !== 0 ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.shiftKey ||
+          event.altKey
+        ) {
+          return;
+        }
+        event.preventDefault();
+        onBeforeNavigate?.();
+        void navigate(to);
+      }}
+    >
+      {children}
+    </a>
+  );
+}
+
+function RouterAwareWikiLink({
+  children,
+  className,
+  onBeforeNavigate,
+  to,
+}: {
+  children: ReactNode;
+  className: string;
+  onBeforeNavigate?: () => void;
+  to: string;
+}) {
+  const inRouter = useInRouterContext();
+  if (!inRouter) {
+    return (
+      <a className={className} href={to}>
+        {children}
+      </a>
+    );
+  }
+  return (
+    <SpaWikiLink
+      className={className}
+      onBeforeNavigate={onBeforeNavigate}
+      to={to}
+    >
+      {children}
+    </SpaWikiLink>
+  );
+}
+
 function GardenBlockedAlertCard({
   blockedResponse,
   fallbackDocumentId,
   fileToDocumentId,
+  onNavigateToDocument,
   tenantId,
 }: {
   blockedResponse: WikiGardenBlockedResponse;
   fallbackDocumentId?: string;
   fileToDocumentId: ReadonlyMap<string, string>;
+  onNavigateToDocument?: () => void;
   tenantId: string;
 }) {
   const t = useT();
@@ -433,13 +503,14 @@ function GardenBlockedAlertCard({
                   {sevLabel} &middot; {ruleLabel}
                 </span>
                 {matchedDocId ? (
-                  <a
-                    className="inline-flex min-h-7 items-center gap-1 rounded border border-app-border bg-app-surface px-2 py-0.5 text-[11px] font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    href={wikiDocumentPath(tenantId, matchedDocId)}
+                  <RouterAwareWikiLink
+                    className="inline-flex min-h-11 items-center gap-1 rounded border border-app-border bg-app-surface px-2.5 py-1 text-[11px] font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                    onBeforeNavigate={onNavigateToDocument}
+                    to={wikiDocumentPath(tenantId, matchedDocId)}
                   >
                     <Icon icon={PencilEdit01Icon} size={11} />
                     <span>{t(m.gardenBlockedEditPage)}</span>
-                  </a>
+                  </RouterAwareWikiLink>
                 ) : null}
               </div>
             </li>
@@ -503,6 +574,7 @@ export function WikiGardenExportDialog({
   const [snapshotCopyState, setSnapshotCopyState] = useState<CopyState>("idle");
   const [allowlistError, setAllowlistError] = useState<string | null>(null);
   const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
 
   const copyTimerRef = useRef<number | undefined>(undefined);
@@ -630,6 +702,9 @@ export function WikiGardenExportDialog({
     },
     onSuccess: (_data, snapshotId) => {
       setRevokeError(null);
+      setConfirmRevokeId((current) =>
+        current === snapshotId ? null : current,
+      );
       if (createdSnapshot?.id === snapshotId) {
         setCreatedSnapshot(null);
       }
@@ -768,7 +843,7 @@ export function WikiGardenExportDialog({
           }
         >
           <Button
-            className="w-full sm:w-auto"
+            className="h-auto min-h-11 w-full sm:min-h-8 sm:w-auto"
             data-voice-close
             onClick={onClose}
             size="compact"
@@ -780,7 +855,7 @@ export function WikiGardenExportDialog({
           {section === "preview" ? (
             <div className="contents sm:flex sm:flex-wrap sm:items-center sm:gap-2">
               <Button
-                className="w-full sm:w-auto"
+                className="h-auto min-h-11 w-full sm:min-h-8 sm:w-auto"
                 disabled={exportQuery.isFetching}
                 onClick={() => void exportQuery.refetch()}
                 size="compact"
@@ -792,7 +867,7 @@ export function WikiGardenExportDialog({
               {safePage ? (
                 <>
                   <Button
-                    className="w-full sm:w-auto"
+                    className="h-auto min-h-11 w-full sm:min-h-8 sm:w-auto"
                     data-voice-risk="never"
                     onClick={() => void handleCopy()}
                     size="compact"
@@ -815,7 +890,7 @@ export function WikiGardenExportDialog({
                     </span>
                   </Button>
                   <Button
-                    className="w-full sm:w-auto"
+                    className="h-auto min-h-11 w-full sm:min-h-8 sm:w-auto"
                     data-voice-risk="never"
                     onClick={handleDownload}
                     size="compact"
@@ -831,6 +906,7 @@ export function WikiGardenExportDialog({
             </div>
           ) : section === "allowlist" && allowlistedItems.length > 0 ? (
             <Button
+              className="h-auto min-h-11 sm:min-h-8"
               onClick={() => setSection("snapshots")}
               size="compact"
               tone="primary"
@@ -858,8 +934,8 @@ export function WikiGardenExportDialog({
                 aria-selected={active}
                 className={
                   active
-                    ? "inline-flex min-h-9 items-center rounded-md bg-app-surface px-3 py-1 font-medium text-app-ink shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                    : "inline-flex min-h-9 items-center rounded-md px-3 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                    ? "inline-flex min-h-11 items-center rounded-md bg-app-surface px-3 py-1 font-medium text-app-ink shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                    : "inline-flex min-h-11 items-center rounded-md px-3 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                 }
                 key={tab.id}
                 onClick={() => setSection(tab.id)}
@@ -884,8 +960,8 @@ export function WikiGardenExportDialog({
                     aria-pressed={linkFormat === "markdown"}
                     className={
                       linkFormat === "markdown"
-                        ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-2.5 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                        : "inline-flex min-h-9 items-center rounded-md px-2.5 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                        ? "inline-flex min-h-11 items-center rounded-md bg-app-surface-soft px-2.5 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                        : "inline-flex min-h-11 items-center rounded-md px-2.5 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                     }
                     onClick={() => setLinkFormat("markdown")}
                     type="button"
@@ -896,8 +972,8 @@ export function WikiGardenExportDialog({
                     aria-pressed={linkFormat === "obsidian"}
                     className={
                       linkFormat === "obsidian"
-                        ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-2.5 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                        : "inline-flex min-h-9 items-center rounded-md px-2.5 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                        ? "inline-flex min-h-11 items-center rounded-md bg-app-surface-soft px-2.5 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                        : "inline-flex min-h-11 items-center rounded-md px-2.5 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                     }
                     onClick={() => setLinkFormat("obsidian")}
                     type="button"
@@ -937,6 +1013,7 @@ export function WikiGardenExportDialog({
                 blockedResponse={blockedResponse}
                 fallbackDocumentId={documentId}
                 fileToDocumentId={fileToDocumentId}
+                onNavigateToDocument={onClose}
                 tenantId={tenantId}
               />
             ) : safePage ? (
@@ -965,8 +1042,8 @@ export function WikiGardenExportDialog({
                       aria-pressed={previewTab === "diff"}
                       className={
                         previewTab === "diff"
-                          ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-3 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                          : "inline-flex min-h-9 items-center rounded-md px-3 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                          ? "inline-flex min-h-11 items-center rounded-md bg-app-surface-soft px-3 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                          : "inline-flex min-h-11 items-center rounded-md px-3 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                       }
                       onClick={() => setPreviewTab("diff")}
                       type="button"
@@ -977,8 +1054,8 @@ export function WikiGardenExportDialog({
                       aria-pressed={previewTab === "markdown"}
                       className={
                         previewTab === "markdown"
-                          ? "inline-flex min-h-9 items-center rounded-md bg-app-surface-soft px-3 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                          : "inline-flex min-h-9 items-center rounded-md px-3 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                          ? "inline-flex min-h-11 items-center rounded-md bg-app-surface-soft px-3 py-1 font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                          : "inline-flex min-h-11 items-center rounded-md px-3 py-1 text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                       }
                       onClick={() => setPreviewTab("markdown")}
                       type="button"
@@ -1094,43 +1171,73 @@ export function WikiGardenExportDialog({
                     <ul className="space-y-1.5 text-xs">
                       {eligibleApprovals.map((item) => {
                         const checked = item.publish_approved === true;
+                        const frontmatterOnly =
+                          item.frontmatter_publish === true && !checked;
                         const isAllowlisted =
                           item.allowlisted === true ||
                           checked ||
                           item.frontmatter_publish === true;
                         return (
                           <li
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-app-border bg-app-surface px-3 py-2"
+                            className="flex flex-col gap-1.5 rounded-lg border border-app-border bg-app-surface px-3 py-2"
                             key={item.page_key}
                           >
-                            <div className="flex min-w-0 flex-1 items-center gap-2">
-                              <GardenOptionCheckbox
-                                checked={checked}
-                                disabled={approvalMutation.isPending}
-                                label={item.title || item.page_key}
-                                onChange={(next) =>
-                                  approvalMutation.mutate({
-                                    pageKey: item.page_key,
-                                    publishApproved: next,
-                                  })
-                                }
-                              />
-                              <span className="truncate rounded border border-app-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] text-app-muted">
-                                {item.collection}
-                              </span>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {item.frontmatter_publish === true ? (
-                                <span className="rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-muted">
-                                  {t(m.gardenAllowlistFrontmatterBadge)}
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex min-w-0 flex-1 items-center gap-2">
+                                <GardenOptionCheckbox
+                                  checked={checked || frontmatterOnly}
+                                  disabled={
+                                    approvalMutation.isPending ||
+                                    frontmatterOnly
+                                  }
+                                  label={item.title || item.page_key}
+                                  onChange={(next) => {
+                                    if (frontmatterOnly) return;
+                                    approvalMutation.mutate({
+                                      pageKey: item.page_key,
+                                      publishApproved: next,
+                                    });
+                                  }}
+                                />
+                                <span className="truncate rounded border border-app-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] text-app-muted">
+                                  {item.collection}
                                 </span>
-                              ) : null}
-                              {isAllowlisted ? (
-                                <span className="rounded-full border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--app-status-success-text)]">
-                                  {t(m.gardenAllowlistApprovedBadge)}
-                                </span>
-                              ) : null}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {item.frontmatter_publish === true ? (
+                                  <span className="rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-muted">
+                                    {t(m.gardenAllowlistFrontmatterBadge)}
+                                  </span>
+                                ) : null}
+                                {isAllowlisted ? (
+                                  <span className="rounded-full border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--app-status-success-text)]">
+                                    {t(m.gardenAllowlistApprovedBadge)}
+                                  </span>
+                                ) : null}
+                              </div>
                             </div>
+                            {frontmatterOnly ? (
+                              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-app-border/60 pt-1.5 text-[11px] text-app-muted">
+                                <span>
+                                  {t(
+                                    m.gardenAllowlistFrontmatterControlledHint,
+                                  )}
+                                </span>
+                                {item.document_id ? (
+                                  <RouterAwareWikiLink
+                                    className="inline-flex min-h-11 items-center gap-1 rounded border border-app-border bg-app-surface-soft px-2.5 py-1 text-[11px] font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                                    onBeforeNavigate={onClose}
+                                    to={wikiDocumentPath(
+                                      tenantId,
+                                      item.document_id,
+                                    )}
+                                  >
+                                    <Icon icon={PencilEdit01Icon} size={11} />
+                                    <span>{t(m.gardenAllowlistEditPage)}</span>
+                                  </RouterAwareWikiLink>
+                                ) : null}
+                              </div>
+                            ) : null}
                           </li>
                         );
                       })}
@@ -1191,6 +1298,7 @@ export function WikiGardenExportDialog({
                   </p>
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
+                      className="h-auto min-h-11 sm:min-h-8"
                       onClick={() =>
                         void handleCopySnapshotLink(createdSnapshot.share_path)
                       }
@@ -1215,7 +1323,7 @@ export function WikiGardenExportDialog({
                     </Button>
                     {createdSnapshot.share_path ? (
                       <a
-                        className="inline-flex min-h-8 items-center gap-1 rounded-md border border-app-border bg-app-surface px-2.5 py-1 font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className="inline-flex min-h-11 items-center gap-1 rounded-md border border-app-border bg-app-surface px-2.5 py-1 font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                         href={createdSnapshot.share_path}
                         rel="noopener noreferrer"
                         target="_blank"
@@ -1241,6 +1349,7 @@ export function WikiGardenExportDialog({
               <GardenBlockedAlertCard
                 blockedResponse={snapshotBlocked}
                 fileToDocumentId={fileToDocumentId}
+                onNavigateToDocument={onClose}
                 tenantId={tenantId}
               />
             ) : null}
@@ -1302,7 +1411,7 @@ export function WikiGardenExportDialog({
                     {t(m.gardenSnapshotTitleLabel)}
                   </span>
                   <input
-                    className="h-9 rounded-lg border border-app-border bg-app-surface px-2.5 text-xs text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
+                    className="min-h-11 rounded-lg border border-app-border bg-app-surface px-2.5 text-xs text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring sm:min-h-9"
                     maxLength={200}
                     onChange={(event) => setSnapshotTitle(event.target.value)}
                     placeholder={t(m.gardenSnapshotTitlePlaceholder)}
@@ -1315,7 +1424,7 @@ export function WikiGardenExportDialog({
                     {t(m.gardenSnapshotDescriptionLabel)}
                   </span>
                   <input
-                    className="h-9 rounded-lg border border-app-border bg-app-surface px-2.5 text-xs text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
+                    className="min-h-11 rounded-lg border border-app-border bg-app-surface px-2.5 text-xs text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring sm:min-h-9"
                     maxLength={1000}
                     onChange={(event) =>
                       setSnapshotDescription(event.target.value)
@@ -1334,6 +1443,7 @@ export function WikiGardenExportDialog({
                   onChange={setSnapshotGuideEnabled}
                 />
                 <Button
+                  className="h-auto min-h-11 sm:min-h-8"
                   disabled={
                     allowlistedItems.length === 0 ||
                     createSnapshotMutation.isPending
@@ -1382,67 +1492,109 @@ export function WikiGardenExportDialog({
                 </p>
               ) : (
                 <ul className="space-y-1.5 text-xs">
-                  {snapshots.map((snap) => (
-                    <li
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-app-border bg-app-surface px-3 py-2.5"
-                      key={snap.id}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="truncate font-medium text-app-ink">
-                            {snap.title}
-                          </span>
-                          <span className="rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-muted">
-                            {t(m.gardenSnapshotPageCount, {
-                              count: Number.isFinite(snap.page_count)
-                                ? snap.page_count
-                                : 0,
-                            })}
-                          </span>
-                          {snap.guide_enabled ? (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-ink">
-                              <Icon icon={SparklesIcon} size={11} />
-                              <span>{t(m.gardenSnapshotGuideBadge)}</span>
-                            </span>
+                  {snapshots.map((snap) => {
+                    const confirming = confirmRevokeId === snap.id;
+                    return (
+                      <li
+                        className="flex flex-col gap-2 rounded-lg border border-app-border bg-app-surface px-3 py-2.5"
+                        key={snap.id}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="truncate font-medium text-app-ink">
+                                {snap.title}
+                              </span>
+                              <span className="rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-muted">
+                                {t(m.gardenSnapshotPageCount, {
+                                  count: Number.isFinite(snap.page_count)
+                                    ? snap.page_count
+                                    : 0,
+                                })}
+                              </span>
+                              {snap.guide_enabled ? (
+                                <span className="inline-flex items-center gap-1 rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-ink">
+                                  <Icon icon={SparklesIcon} size={11} />
+                                  <span>{t(m.gardenSnapshotGuideBadge)}</span>
+                                </span>
+                              ) : null}
+                              <span
+                                className={
+                                  snap.revoked
+                                    ? "rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-muted"
+                                    : "rounded-full border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--app-status-success-text)]"
+                                }
+                              >
+                                {snap.revoked
+                                  ? t(m.gardenSnapshotRevokedBadge)
+                                  : t(m.gardenSnapshotActiveBadge)}
+                              </span>
+                            </div>
+                            <p className="mt-1 text-[11px] text-app-muted">
+                              {formatDateTime(
+                                snap.created_at,
+                                undefined,
+                                formatLocale(),
+                              )}
+                            </p>
+                          </div>
+                          {!snap.revoked && !confirming ? (
+                            <Button
+                              className="h-auto min-h-11 sm:min-h-8"
+                              data-voice-risk="confirm"
+                              disabled={revokingId === snap.id}
+                              onClick={() => {
+                                setRevokeError(null);
+                                setConfirmRevokeId(snap.id);
+                              }}
+                              size="compact"
+                              tone="ghost"
+                            >
+                              <Icon icon={Delete02Icon} size={13} />
+                              <span>{t(m.gardenSnapshotRevokeAction)}</span>
+                            </Button>
                           ) : null}
-                          <span
-                            className={
-                              snap.revoked
-                                ? "rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-muted"
-                                : "rounded-full border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--app-status-success-text)]"
-                            }
-                          >
-                            {snap.revoked
-                              ? t(m.gardenSnapshotRevokedBadge)
-                              : t(m.gardenSnapshotActiveBadge)}
-                          </span>
                         </div>
-                        <p className="mt-1 text-[11px] text-app-muted">
-                          {formatDateTime(
-                            snap.created_at,
-                            undefined,
-                            formatLocale(),
-                          )}
-                        </p>
-                      </div>
-                      {!snap.revoked ? (
-                        <Button
-                          data-voice-risk="confirm"
-                          disabled={revokingId === snap.id}
-                          onClick={() => revokeSnapshotMutation.mutate(snap.id)}
-                          size="compact"
-                          tone="ghost"
-                        >
-                          <Icon icon={Delete02Icon} size={13} />
-                          <span>
-                            {revokingId === snap.id
-                              ? t(m.gardenSnapshotRevoking)
-                              : t(m.gardenSnapshotRevokeAction)}
-                          </span>
-                        </Button>
-                      ) : null}
-                    </li>
-                  ))}
+                        {!snap.revoked && confirming ? (
+                          <div
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2 text-xs text-[var(--app-status-danger-text)]"
+                            role="region"
+                          >
+                            <span>{t(m.gardenSnapshotRevokeConfirmHint)}</span>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Button
+                                className="h-auto min-h-11 sm:min-h-9"
+                                data-voice-close
+                                disabled={revokingId === snap.id}
+                                onClick={() => setConfirmRevokeId(null)}
+                                size="compact"
+                                tone="secondary"
+                              >
+                                {t(commonMessages.cancel)}
+                              </Button>
+                              <Button
+                                className="h-auto min-h-11 sm:min-h-9"
+                                data-voice-risk="confirm"
+                                disabled={revokingId === snap.id}
+                                onClick={() =>
+                                  revokeSnapshotMutation.mutate(snap.id)
+                                }
+                                size="compact"
+                                tone="danger"
+                              >
+                                <Icon icon={Delete02Icon} size={13} />
+                                <span>
+                                  {revokingId === snap.id
+                                    ? t(m.gardenSnapshotRevoking)
+                                    : t(m.gardenSnapshotRevokeConfirmAction)}
+                                </span>
+                              </Button>
+                            </div>
+                          </div>
+                        ) : null}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </section>

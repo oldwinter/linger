@@ -2,10 +2,14 @@ package wikisync
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"path"
 	"slices"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // privateGardenCollections lists collections that are permanently hard-blocked
@@ -71,18 +75,34 @@ func IsPermanentlyPrivateGardenPage(pageKey, collection string) bool {
 
 // ExtractFrontmatterHeader splits leading YAML frontmatter delimited by "---"
 // lines from the Markdown body. Trailing spaces on delimiter lines are tolerated.
+// If a quoted multiline scalar inside YAML frontmatter contains a literal "---"
+// line, scanning advances to the first closing "---" that yields valid YAML.
 func ExtractFrontmatterHeader(content string) (header, body string, hasFrontmatter bool) {
 	normalized := strings.ReplaceAll(content, "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
 	if len(lines) < 2 || strings.TrimRight(lines[0], " \t") != "---" {
 		return "", normalized, false
 	}
-	closeIdx := -1
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimRight(lines[i], " \t") == "---" {
-			closeIdx = i
+	firstCloseIdx := -1
+	validCloseIdx := -1
+	const maxFrontmatterScanLines = 500
+	scanLimit := min(len(lines), maxFrontmatterScanLines)
+	for i := 1; i < scanLimit; i++ {
+		if strings.TrimRight(lines[i], " \t") != "---" {
+			continue
+		}
+		if firstCloseIdx < 0 {
+			firstCloseIdx = i
+		}
+		candidate := strings.Join(lines[1:i], "\n")
+		if isValidFrontmatterYAML(candidate) {
+			validCloseIdx = i
 			break
 		}
+	}
+	closeIdx := validCloseIdx
+	if closeIdx < 0 {
+		closeIdx = firstCloseIdx
 	}
 	if closeIdx < 0 {
 		return "", normalized, false
@@ -92,63 +112,72 @@ func ExtractFrontmatterHeader(content string) (header, body string, hasFrontmatt
 	return header, body, true
 }
 
-// HasStrictFrontmatterPublishTrue reports whether leading YAML frontmatter
-// declares top-level `publish: true` as a strict unquoted YAML 1.2 boolean.
-// Quoted strings ("true", 'true'), truthy aliases (yes, 1, True, TRUE, on),
-// indented nested keys, and duplicate conflicting keys all return false.
-func HasStrictFrontmatterPublishTrue(markdown string) bool {
-	header, _, ok := ExtractFrontmatterHeader(markdown)
-	if !ok {
+func isValidFrontmatterYAML(raw string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return true
+	}
+	dec := yaml.NewDecoder(strings.NewReader(raw))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
 		return false
 	}
-	foundTrue := false
-	foundNonTrue := false
-	for _, rawLine := range strings.Split(header, "\n") {
-		if rawLine == "" {
-			continue
-		}
-		// Indented lines belong to nested mappings or block sequences, never top-level publish.
-		if rawLine[0] == ' ' || rawLine[0] == '\t' {
-			continue
-		}
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		colon := strings.IndexByte(rawLine, ':')
-		if colon <= 0 {
-			continue
-		}
-		key := strings.TrimSpace(rawLine[:colon])
-		if key != "publish" {
-			continue
-		}
-		rawVal := stripYAMLInlineComment(rawLine[colon+1:])
-		if rawVal == "true" {
-			foundTrue = true
-		} else {
-			foundNonTrue = true
-		}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return false
 	}
-	return foundTrue && !foundNonTrue
+	return doc.Kind == yaml.DocumentNode && len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode
 }
 
-// stripYAMLInlineComment removes an unquoted `# ...` comment preceded by
-// whitespace and returns the trimmed scalar text.
-func stripYAMLInlineComment(raw string) string {
-	val := strings.TrimSpace(raw)
-	if val == "" {
-		return ""
+// HasStrictFrontmatterPublishTrue reports whether leading YAML frontmatter
+// declares top-level `publish: true` as a strict unquoted YAML 1.2 boolean.
+// Parsed via yaml.Node AST: quoted strings ("true", 'true'), truthy aliases
+// (yes, 1, True, TRUE, on), multiline quoted/flow values containing "publish: true",
+// nested keys, aliases/merge keys, duplicate publish keys, multi-document
+// headers, and malformed YAML all fail closed and return false.
+func HasStrictFrontmatterPublishTrue(markdown string) bool {
+	header, _, ok := ExtractFrontmatterHeader(markdown)
+	if !ok || strings.TrimSpace(header) == "" {
+		return false
 	}
-	if val[0] == '"' || val[0] == '\'' {
-		return val
+	dec := yaml.NewDecoder(strings.NewReader(header))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
+		return false
 	}
-	for i := 0; i < len(val); i++ {
-		if val[i] == '#' && (i == 0 || val[i-1] == ' ' || val[i-1] == '\t') {
-			return strings.TrimSpace(val[:i])
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return false
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
+		return false
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode || len(root.Content)%2 != 0 {
+		return false
+	}
+
+	publishKeyCount := 0
+	strictBoolTrue := false
+	for i := 0; i < len(root.Content); i += 2 {
+		keyNode := root.Content[i]
+		valNode := root.Content[i+1]
+		if keyNode.Tag == "!!merge" {
+			return false
+		}
+		if keyNode.Kind != yaml.ScalarNode || keyNode.Value != "publish" {
+			continue
+		}
+		publishKeyCount++
+		if keyNode.Style == 0 &&
+			keyNode.Tag == "!!str" &&
+			valNode.Kind == yaml.ScalarNode &&
+			valNode.Style == 0 &&
+			valNode.Tag == "!!bool" &&
+			valNode.Value == "true" {
+			strictBoolTrue = true
 		}
 	}
-	return val
+	return publishKeyCount == 1 && strictBoolTrue
 }
 
 // countInternalFrontmatterKeys inspects a frontmatter header for internal keys
@@ -156,6 +185,27 @@ func stripYAMLInlineComment(raw string) string {
 // frontmatter header was stripped.
 func countInternalFrontmatterKeys(header string) int {
 	hits := 0
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(header), &doc); err == nil &&
+		doc.Kind == yaml.DocumentNode &&
+		len(doc.Content) == 1 &&
+		doc.Content[0].Kind == yaml.MappingNode {
+		root := doc.Content[0]
+		for i := 0; i+1 < len(root.Content); i += 2 {
+			keyNode := root.Content[i]
+			if keyNode.Kind != yaml.ScalarNode {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(keyNode.Value))
+			if _, isInternal := internalFrontmatterKeys[key]; isInternal {
+				hits++
+			}
+		}
+		if hits > 0 {
+			return hits
+		}
+		return 1
+	}
 	for _, rawLine := range strings.Split(header, "\n") {
 		if rawLine == "" || rawLine[0] == ' ' || rawLine[0] == '\t' {
 			continue
@@ -356,9 +406,30 @@ func BuildGardenSearchIndex(pages []GardenPublicPageInput) []GardenSearchIndexEn
 		}
 		headings := make([]string, 0)
 		excerptParts := make([]string, 0)
+		inFence := false
+		fenceChar := byte(0)
 		for _, rawLine := range strings.Split(body, "\n") {
 			line := strings.TrimSpace(rawLine)
-			if line == "" || strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			if !inFence {
+				if strings.HasPrefix(line, "```") {
+					inFence = true
+					fenceChar = '`'
+					continue
+				}
+				if strings.HasPrefix(line, "~~~") {
+					inFence = true
+					fenceChar = '~'
+					continue
+				}
+			} else {
+				if (fenceChar == '`' && strings.HasPrefix(line, "```")) ||
+					(fenceChar == '~' && strings.HasPrefix(line, "~~~")) {
+					inFence = false
+					fenceChar = 0
+				}
+				continue
+			}
+			if line == "" {
 				continue
 			}
 			if strings.HasPrefix(line, "#") {
