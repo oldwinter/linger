@@ -58,7 +58,7 @@ LingerX prevents all three structurally:
 | -------------------- | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Policy & Ratchet     | `evolution/policy.json`, `evolution/schema.mjs`                | Scoring weights (`0.30/0.35/0.20/0.15`), hard invariants, WIP caps, `compareScorecards` ratchet.                                                                                                |
 | Scorecard CLI        | `evolution/collect-scorecard.mjs`, `evolution/ratchet-cli.mjs` | Collects git drift/rework, bundle size, telemetry, UX & benchmark outputs; exits `0`/`10`/`1`.                                                                                                  |
-| Evaluator Guard      | `evolution/evaluator-guard.mjs`, `.github/CODEOWNERS`          | Blocks edits to 12 protected evaluator paths unless labeled `evolution-evaluator-approved`.                                                                                                     |
+| Evaluator Guard      | `evolution/evaluator-guard.mjs`, `.github/CODEOWNERS`          | Optional CLI check for `protected_evaluator_paths` (not enforced as a blocking PR label gate in CI; verification skill maps under `.agents/skills/` are excluded).                              |
 | Structured Intake    | `evolution/intake/finding-schema.mjs`, `ingest-findings.mjs`   | Validates `schema_version: 1` findings, deduplicates by SHA-256 ID, syncs labeled GitHub Issues.                                                                                                |
 | Dispatch & Digest    | `evolution/intake/dispatch-planner.mjs`                        | Enforces WIP caps, P0 aging, Red-Main Circuit Breaker; generates Daily 5-Minute Human Batch Digest.                                                                                             |
 | Dogfood Telemetry    | `evolution/telemetry/dogfood-metrics.mjs`                      | Read-only TeamHub SQL (`SET TRANSACTION READ ONLY`) or JSON export of dogfooding North-Star metrics.                                                                                            |
@@ -116,10 +116,9 @@ Otherwise, `evolution/schema.mjs` computes a 0-100 weighted composite score:
   architectural refactors, and multi-screen UI proposals. Held in the daily
   digest for `Approve / Defer / Reject` and capped at `max_concurrent_yellow: 1`.
 - **Red (Mandatory Human Review)**: Security/auth/permission boundaries,
-  database migrations/breaking contracts, and any edit to the 12 paths in
-  `protected_evaluator_paths`. Protected by `.github/CODEOWNERS` (`@oldwinter`)
-  and `evolution/evaluator-guard.mjs` (requires the
-  `evolution-evaluator-approved` PR label).
+  database migrations/breaking contracts, and edits to `protected_evaluator_paths`
+  listed in `evolution/policy.json` (tracked via `.github/CODEOWNERS` `@oldwinter`;
+  no blocking `evolution-evaluator-approved` CI label gate is enforced).
 
 ## 4. One-Time GitHub Setup on `oldwinter/linger`
 
@@ -292,6 +291,5 @@ taste and prevent Goodhart drift:
   `node evolution/canary/self-upgrade.mjs rollback --state-file "$HOME/.lingerx/canary-state.json"`
   to revert cleanly to `last_known_good`.
 - **Revise a protected evaluator safely**: Open a dedicated PR containing only
-  the evaluator/policy change, add the `evolution-evaluator-approved` label, and
-  approve as `@oldwinter` so `evaluator-guard` passes while keeping feature PRs
-  strictly separated from metric definitions.
+  the evaluator/policy change so feature PRs stay separated from metric
+  definitions.
