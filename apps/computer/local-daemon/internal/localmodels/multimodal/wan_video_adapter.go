@@ -265,7 +265,8 @@ func validateModelDirPath(modelDir string) error {
 	if strings.HasPrefix(modelDir, "-") {
 		return errors.New("model_dir must not start with '-'")
 	}
-	for _, seg := range strings.Split(filepath.ToSlash(modelDir), "/") {
+	normalized := strings.ReplaceAll(filepath.ToSlash(modelDir), `\`, "/")
+	for _, seg := range strings.Split(normalized, "/") {
 		if seg == ".." {
 			return errors.New("model_dir must not contain path traversal segments")
 		}

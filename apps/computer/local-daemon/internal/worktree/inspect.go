@@ -321,11 +321,8 @@ func (m *Manager) ReadFile(_ context.Context, targetPath, relPath string, reques
 		return FileResult{}, newError(CodeForbiddenPath, ErrForbiddenPath, "unable to read worktree file")
 	}
 	truncated := len(data) > maxBytes
-	if truncated {
-		data = data[:maxBytes]
-	}
 
-	sniffLen := min(len(data), binarySniffBytes)
+	sniffLen := min(len(data), maxBytes, binarySniffBytes)
 	isBinary := false
 	for i := range sniffLen {
 		if data[i] == 0 {

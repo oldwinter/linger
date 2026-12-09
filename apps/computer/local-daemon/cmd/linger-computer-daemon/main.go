@@ -1907,7 +1907,20 @@ func runtimeDiagnosticSignature(diagnostic provider.RuntimeDiagnostic) string {
 	if err != nil {
 		return ""
 	}
-	return string(payload)
+	// provider.RuntimeDiagnostic.ExecutablePath carries json:"-" so wire JSON
+	// never leaks local binary paths, while local daemon diagnostics log it.
+	// Fold ExecutablePath into the local dedup signature without changing wire JSON.
+	signature, err := json.Marshal(struct {
+		Diagnostic     json.RawMessage `json:"diagnostic"`
+		ExecutablePath string          `json:"executable_path"`
+	}{
+		Diagnostic:     payload,
+		ExecutablePath: diagnostic.ExecutablePath,
+	})
+	if err != nil {
+		return ""
+	}
+	return string(signature)
 }
 
 // logRuntimeDiagnostics records which Runtime executables were found, so a

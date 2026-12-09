@@ -666,20 +666,19 @@ func mergeMemoryIncremental(existingMemory, importedSeed string) (merged string,
 	if seedTrimmed == "" {
 		return existingMemory, 0, countNonEmptyLines(existingTrimmed)
 	}
-	if existingTrimmed == "" {
-		return seedTrimmed + "\n", countNonEmptyLines(seedTrimmed), 0
-	}
 	existingSet := map[string]bool{}
-	for _, line := range strings.Split(existingTrimmed, "\n") {
-		if norm := normalizeLine(line); norm != "" {
-			existingSet[norm] = true
+	if existingTrimmed != "" {
+		for _, line := range strings.Split(existingTrimmed, "\n") {
+			if norm := normalizeLine(line); norm != "" {
+				existingSet[norm] = true
+			}
 		}
 	}
 	seedSet := map[string]bool{}
 	newLines := make([]string, 0)
 	for _, line := range strings.Split(seedTrimmed, "\n") {
 		norm := normalizeLine(line)
-		if norm == "" {
+		if norm == "" || seedSet[norm] {
 			continue
 		}
 		seedSet[norm] = true
@@ -695,13 +694,19 @@ func mergeMemoryIncremental(existingMemory, importedSeed string) (merged string,
 	if len(newLines) == 0 {
 		return existingMemory, 0, existingOnlyLines
 	}
-	header := strings.TrimRight(existingMemory, "\n") + "\n\n## Imported Memory\n\n"
 	var b strings.Builder
-	b.WriteString(header)
+	if existingTrimmed != "" {
+		b.WriteString(strings.TrimRight(existingMemory, "\n"))
+		b.WriteString("\n\n## Imported Memory\n\n")
+	}
 	kept := 0
 	for _, line := range newLines {
-		nextLen := b.Len() + len(line) + 1
-		if nextLen > maxMergedMemoryBytes {
+		sepLen := 0
+		if kept > 0 {
+			sepLen = 1
+		}
+		// Account for both the inter-line separator (when kept > 0) and the final trailing newline.
+		if b.Len()+sepLen+len(line)+1 > maxMergedMemoryBytes {
 			break
 		}
 		if kept > 0 {

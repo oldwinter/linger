@@ -239,7 +239,6 @@ func TestPropertyFramedConnStateMachinebb37a450b_2a2764530(t *testing.T) {
 	})
 
 	t.Run("dispatch_after_shutdown_keeps_earlyFrames_empty", func(t *testing.T) {
-		t.Skip("known live bug: FramedConn.dispatchChannel does not check f.closed before buffering into earlyFrames; counterexample: shutdown(io.EOF) followed by dispatchChannel(Frame{Channel: 1, Kind: FrameResize, Payload: EncodeResize(80, 24)}) leaves len(earlyFrames)==1 and earlyFrameBytes==4 even after shutdown")
 		rapid.Check(t, func(t *rapid.T) {
 			fc := newPropFramedConn()
 			fc.shutdown(io.EOF)

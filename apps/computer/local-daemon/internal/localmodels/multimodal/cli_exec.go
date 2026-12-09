@@ -134,25 +134,29 @@ func buildIsolatedCLIEnv(hostEnv, extraEnv []string, resolvedBin string, extraPa
 
 	pathIdx := -1
 	var existingDirs []string
-	for i, entry := range base {
+	filtered := make([]string, 0, len(base)+1)
+	for _, entry := range base {
 		key, val, ok := strings.Cut(entry, "=")
 		if ok && strings.EqualFold(key, "PATH") {
-			pathIdx = i
-			existingDirs = filepath.SplitList(val)
-			break
+			existingDirs = append(existingDirs, filepath.SplitList(val)...)
+			if pathIdx < 0 {
+				pathIdx = len(filtered)
+				filtered = append(filtered, entry)
+			}
+			continue
 		}
+		filtered = append(filtered, entry)
 	}
 	mergedDirs := dedupeCleanDirs(append(existingDirs, appendDirs...))
 	if len(mergedDirs) == 0 {
-		return base
+		return filtered
 	}
 	joinedPath := strings.Join(mergedDirs, string(os.PathListSeparator))
 	if pathIdx >= 0 {
-		key, _, _ := strings.Cut(base[pathIdx], "=")
-		base[pathIdx] = key + "=" + joinedPath
-		return base
+		filtered[pathIdx] = "PATH=" + joinedPath
+		return filtered
 	}
-	return append(base, "PATH="+joinedPath)
+	return append(filtered, "PATH="+joinedPath)
 }
 
 func createSecureTempDir(prefix string) (string, error) {

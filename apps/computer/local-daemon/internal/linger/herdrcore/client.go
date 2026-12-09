@@ -1223,6 +1223,12 @@ func (f *FramedConn) dispatchControl(payload []byte) {
 
 func (f *FramedConn) dispatchChannel(frame Frame) {
 	f.mu.Lock()
+	select {
+	case <-f.closed:
+		f.mu.Unlock()
+		return
+	default:
+	}
 	entry, ok := f.channels[frame.Channel]
 	if !ok {
 		if f.closedChannels[frame.Channel] {

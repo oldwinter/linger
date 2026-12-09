@@ -158,7 +158,7 @@ var teamHubHerdrCoreMutatingPattern = func() *regexp.Regexp {
 		`)` + ws + `)*`
 
 	return regexp.MustCompile(
-		`(^|[^A-Za-z0-9_.-])` + herdrShellWord("teamhub") + ws + optTeamHubFlags +
+		`(^|[^A-Za-z0-9_.-])` + herdrShellWord(`(?i:teamhub(?:\.exe)?)`) + ws + optTeamHubFlags +
 			herdrShellWord("computer") + ws +
 			herdrShellWord("hc") + ws +
 			`(?:` +
@@ -202,12 +202,12 @@ func HerdrCoreDelegations(command string) (delegations []Delegation, unread bool
 }
 
 func isHerdrCoreBinary(word string) bool {
-	base := strings.ToLower(strings.TrimSuffix(filepath.Base(word), ".exe"))
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(word)), ".exe")
 	return base == "hc" || base == "herdr-core"
 }
 
 func isTeamHubBinary(word string) bool {
-	base := strings.ToLower(strings.TrimSuffix(filepath.Base(word), ".exe"))
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(word)), ".exe")
 	return base == "teamhub"
 }
 

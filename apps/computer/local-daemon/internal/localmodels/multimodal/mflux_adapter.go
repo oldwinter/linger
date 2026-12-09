@@ -1192,7 +1192,11 @@ func validateSidecarExtraEnv(extraEnv []string) error {
 }
 
 func buildIsolatedSidecarEnv(hostEnv, extraEnv []string) []string {
-	merged := make(map[string]string, len(allowedSidecarEnvKeys)+len(extraEnv)+2)
+	type envEntry struct {
+		key string
+		val string
+	}
+	merged := make(map[string]envEntry, len(allowedSidecarEnvKeys)+len(extraEnv)+2)
 	for _, entry := range hostEnv {
 		key, val, ok := strings.Cut(entry, "=")
 		if !ok || key == "" {
@@ -1202,24 +1206,36 @@ func buildIsolatedSidecarEnv(hostEnv, extraEnv []string) []string {
 		if _, allowed := allowedSidecarEnvKeys[upper]; !allowed {
 			continue
 		}
-		merged[key] = val
+		canonicalKey := key
+		if upper == "PATH" {
+			canonicalKey = "PATH"
+		}
+		merged[upper] = envEntry{key: canonicalKey, val: val}
 	}
-	merged["NO_PROXY"] = "127.0.0.1,localhost,::1"
-	merged["no_proxy"] = "127.0.0.1,localhost,::1"
+	merged["NO_PROXY"] = envEntry{key: "NO_PROXY", val: "127.0.0.1,localhost,::1"}
+	merged["no_proxy"] = envEntry{key: "no_proxy", val: "127.0.0.1,localhost,::1"}
 	for _, entry := range extraEnv {
 		key, val, ok := strings.Cut(entry, "=")
 		key = strings.TrimSpace(key)
 		if !ok || key == "" {
 			continue
 		}
-		if _, blocked := forbiddenSidecarEnvKeys[strings.ToUpper(key)]; blocked {
+		upper := strings.ToUpper(key)
+		if _, blocked := forbiddenSidecarEnvKeys[upper]; blocked {
 			continue
 		}
-		merged[key] = val
+		mapKey := upper
+		canonicalKey := key
+		if upper == "NO_PROXY" {
+			mapKey = key
+		} else if upper == "PATH" {
+			canonicalKey = "PATH"
+		}
+		merged[mapKey] = envEntry{key: canonicalKey, val: val}
 	}
 	out := make([]string, 0, len(merged))
-	for k, v := range merged {
-		out = append(out, k+"="+v)
+	for _, item := range merged {
+		out = append(out, item.key+"="+item.val)
 	}
 	slices.Sort(out)
 	return out
@@ -1232,9 +1248,10 @@ func validateExecutableToken(bin string) error {
 	if !filepath.IsAbs(bin) && strings.HasPrefix(bin, "-") {
 		return errors.New("binary name must not start with '-'")
 	}
-	// Reject path traversal in relative or absolute executable paths.
+	// Reject path traversal in relative or absolute executable paths across '/' and '\' on all OSes.
 	cleaned := filepath.Clean(bin)
-	for _, seg := range strings.Split(filepath.ToSlash(bin), "/") {
+	normalized := strings.ReplaceAll(filepath.ToSlash(bin), `\`, "/")
+	for _, seg := range strings.Split(normalized, "/") {
 		if seg == ".." {
 			return errors.New("binary path must not contain path traversal segments")
 		}

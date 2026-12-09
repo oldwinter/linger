@@ -172,7 +172,6 @@ func TestPropertyMultimodalFf9acb78fCLIEnvAndPathSanitization(t *testing.T) {
 	})
 
 	t.Run("BuildIsolatedCLIEnvSingleCaseInsensitivePathWithMixedCaseInput", func(t *testing.T) {
-		t.Skip(`known live bug (ff9acb78f): buildIsolatedSidecarEnv keys merged map case-sensitively and buildIsolatedCLIEnv breaks on first PATH match; shrunk counterexample hostEnv=["PATH=/usr/bin","PATH=/bin"] extraEnv=["PATh=/tmp/custom"] emits duplicate PATH and PATh entries`)
 		rapid.Check(t, func(t *rapid.T) {
 			k1 := propMMRandCase(t, "PATH", "k1")
 			k2 := propMMRandCase(t, "PATH", "k2")
@@ -503,9 +502,6 @@ func TestPropertyWanFf9acb78fFrameCadenceAndModelDirValidation(t *testing.T) {
 	})
 
 	t.Run("ValidateModelDirPathBackslashTraversal", func(t *testing.T) {
-		if runtime.GOOS != "windows" {
-			t.Skip(`known live bug (ff9acb78f): validateModelDirPath uses filepath.ToSlash which is a no-op on non-Windows, accepting backslash traversal segments; shrunk counterexample modelDir="0\\..\\-"`)
-		}
 		rapid.Check(t, func(t *rapid.T) {
 			prefix := rapid.StringMatching(`[a-z0-9_-]{1,6}`).Draw(t, "prefix")
 			suffix := rapid.StringMatching(`[a-z0-9_-]{1,6}`).Draw(t, "suffix")

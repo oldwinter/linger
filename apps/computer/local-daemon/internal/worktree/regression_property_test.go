@@ -462,7 +462,6 @@ func TestPropertyWorktreeReadFileOpenRootAndUTF8Truncation_c8126360c(t *testing.
 	})
 
 	t.Run("readfile_utf8_truncation_preserves_valid_utf8", func(t *testing.T) {
-		t.Skip(`known live bug: Manager.ReadFile slices data = data[:maxBytes] (inspect.go:325) before calling TruncateUTF8(string(data), maxBytes) (inspect.go:354); TruncateUTF8 sees len(input) <= maxBytes and returns the mid-rune corrupted string unchanged. Shrunk counterexample: content = strings.Repeat("a", 1024) + "\u20ac" (1027 bytes), requestedMaxBytes = 1025 -> returns invalid UTF-8 of length 1025 ending in lone 0xe2 byte.`)
 		rapid.Check(t, func(rt *rapid.T) {
 			iterDir, err := os.MkdirTemp(baseDir, "inspect-utf8-*")
 			if err != nil {
