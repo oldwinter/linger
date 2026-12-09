@@ -85,6 +85,19 @@ type RemoteRuntimeTarget = Pick<
 > &
   RunnerOperationScope;
 
+export type RemoteRuntimeDispatcher = RunnerOperationDispatcher & {
+  /**
+   * Waits for a recently disconnected Local Computer to finish reconnecting
+   * and reconciling within the gateway's reconnect grace window. Returns
+   * immediately when the Computer is already serving or has been offline past
+   * the grace window.
+   */
+  awaitLocalComputerReconnect?(
+    computerId: string,
+    signal: AbortSignal,
+  ): Promise<void>;
+};
+
 export interface RemoteRuntimeProviderOptions {
   readonly onHumanInteraction?: (
     input: {
@@ -107,7 +120,7 @@ export interface RemoteRuntimeProviderOptions {
     },
     signal: AbortSignal,
   ) => Promise<OpaqueObject>;
-  readonly dispatcher: RunnerOperationDispatcher;
+  readonly dispatcher: RemoteRuntimeDispatcher;
   readonly logger?: AgentLogger;
   readonly target: RemoteRuntimeTarget;
   readonly runtime: RuntimeConfig;
@@ -144,7 +157,7 @@ export interface RemoteContextRunResourceResolver {
 export class RemoteRuntimeProvider implements AgentProvider {
   readonly #onHumanInteraction: RemoteRuntimeProviderOptions["onHumanInteraction"];
   readonly #onPermissionReview: RemoteRuntimeProviderOptions["onPermissionReview"];
-  readonly #dispatcher: RunnerOperationDispatcher;
+  readonly #dispatcher: RemoteRuntimeDispatcher;
   readonly #logger?: AgentLogger;
   readonly #target: RemoteRuntimeTarget;
   readonly #runtime: RuntimeConfig;
@@ -166,13 +179,43 @@ export class RemoteRuntimeProvider implements AgentProvider {
   #capacityPermit?: RunnerCapacityPermit;
   readonly #closed = new AbortController();
 
+  async #acquireOperationCapacityWithReconnect(
+    signal: AbortSignal,
+    onQueueWait?: (queueAhead: number) => void,
+  ): Promise<RunnerCapacityPermit | undefined> {
+    let retriedAfterDisconnect = false;
+    for (;;) {
+      await this.#dispatcher.awaitLocalComputerReconnect?.(
+        this.#target.runnerId,
+        signal,
+      );
+      signal.throwIfAborted();
+      try {
+        return await this.#dispatcher.acquireOperationCapacity?.(
+          this.#target,
+          signal,
+          onQueueWait,
+        );
+      } catch (error) {
+        if (
+          !retriedAfterDisconnect &&
+          !signal.aborted &&
+          error instanceof LocalComputerOfflineError &&
+          this.#dispatcher.awaitLocalComputerReconnect
+        ) {
+          retriedAfterDisconnect = true;
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
+
   async acquireRunCapacity(signal: AbortSignal): Promise<() => void> {
+    const waitSignal = AbortSignal.any([signal, this.#closed.signal]);
     let permit: RunnerCapacityPermit | undefined;
     try {
-      permit = await this.#dispatcher.acquireOperationCapacity?.(
-        this.#target,
-        AbortSignal.any([signal, this.#closed.signal]),
-      );
+      permit = await this.#acquireOperationCapacityWithReconnect(waitSignal);
     } catch (error) {
       // Capacity waits only for capacity. An offline or retiring Computer is
       // not a queue condition: proceed without a reservation so the Run is
@@ -848,11 +891,13 @@ export class RemoteRuntimeProvider implements AgentProvider {
     if (this.#closePromise) {
       throw new Error("Remote Codex provider is closed");
     }
+    const capacitySignal = preemptSignal
+      ? AbortSignal.any([signal, preemptSignal])
+      : signal;
     const permit =
       this.#capacityPermit ??
-      (await this.#dispatcher.acquireOperationCapacity?.(
-        this.#target,
-        preemptSignal ? AbortSignal.any([signal, preemptSignal]) : signal,
+      (await this.#acquireOperationCapacityWithReconnect(
+        capacitySignal,
         onQueueWait,
       ));
     try {

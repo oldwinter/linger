@@ -26,7 +26,10 @@ import type {
   RunEvent as WireRunEvent,
 } from "@linger/wire-contracts/runner-gateway/types";
 
-import { RemoteCodexProvider } from "../../../src/agent/runner-gateway/remote-codex-provider.js";
+import {
+  RemoteCodexProvider,
+  type RemoteRuntimeDispatcher,
+} from "../../../src/agent/runner-gateway/remote-codex-provider.js";
 import { RunnerOperationError } from "../../../src/agent/runner-gateway/runner-gateway.js";
 import { LocalComputerOfflineError } from "../../../src/agent/runner-gateway/local-computer-management.js";
 import type {
@@ -1494,6 +1497,120 @@ describe("RemoteCodexProvider", () => {
     await provider.close();
   });
 
+  it("awaits Local Computer reconnect grace before failing capacity or startRun on an active Context (#641)", async () => {
+    let online = false;
+    let resolveReconnect!: () => void;
+    const reconnectGate = new Promise<void>((resolve) => {
+      resolveReconnect = resolve;
+    });
+    const awaitLocalComputerReconnect = vi.fn(
+      async (_computerId: string, signal: AbortSignal) => {
+        signal.throwIfAborted();
+        if (online) return;
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(signal.reason);
+          signal.addEventListener("abort", onAbort, { once: true });
+          void reconnectGate.then(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+      },
+    );
+    const permit = { id: "permit-reconnected", release: vi.fn() };
+    const acquireOperationCapacity = vi.fn(async () => {
+      if (!online) {
+        throw new LocalComputerOfflineError("Local Computer is offline");
+      }
+      return permit;
+    });
+    const scripted = new ScriptedDispatcher();
+    const provider = createProvider({
+      awaitLocalComputerReconnect,
+      acquireOperationCapacity,
+      startOperation: (target) => scripted.startOperation(target),
+    });
+
+    // 1. Wait during acquireRunCapacity until the Daemon reconnects.
+    const capacityPromise = provider.acquireRunCapacity(
+      new AbortController().signal,
+    );
+    await vi.waitFor(() =>
+      expect(awaitLocalComputerReconnect).toHaveBeenCalledTimes(1),
+    );
+    expect(acquireOperationCapacity).not.toHaveBeenCalled();
+
+    online = true;
+    resolveReconnect();
+    const release = await capacityPromise;
+    expect(acquireOperationCapacity).toHaveBeenCalledTimes(1);
+
+    const session = await provider.createSession(sessionOptions());
+    const run = await provider.startRun(
+      session,
+      { type: "text", text: "After reconnect" },
+      runSpec,
+    );
+    await expect(run.wait()).resolves.toBeDefined();
+    release();
+
+    // 2. Disconnect mid-capacity-wait retries once after awaiting reconnect.
+    let reconnectCalls = 0;
+    const midWaitReconnect = vi.fn(async () => {
+      reconnectCalls += 1;
+    });
+    const midWaitAcquire = vi
+      .fn<NonNullable<RunnerOperationDispatcher["acquireOperationCapacity"]>>()
+      .mockRejectedValueOnce(
+        new LocalComputerOfflineError(
+          "Local Computer is offline or not yet reconciled",
+        ),
+      )
+      .mockResolvedValueOnce({
+        id: "permit-after-midwait",
+        release: vi.fn(),
+      });
+    const provider2 = createProvider({
+      awaitLocalComputerReconnect: midWaitReconnect,
+      acquireOperationCapacity: midWaitAcquire,
+      startOperation: (target) => scripted.startOperation(target),
+    });
+    const release2 = await provider2.acquireRunCapacity(
+      new AbortController().signal,
+    );
+    expect(reconnectCalls).toBe(2);
+    expect(midWaitAcquire).toHaveBeenCalledTimes(2);
+    release2();
+
+    // 3. Aborting during reconnect wait rejects without claiming the Run.
+    const abortController = new AbortController();
+    const blockingReconnect = vi.fn(
+      (_computerId: string, signal: AbortSignal) =>
+        new Promise<void>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+        }),
+    );
+    const provider3 = createProvider({
+      awaitLocalComputerReconnect: blockingReconnect,
+      acquireOperationCapacity: vi.fn(async () => {
+        throw new LocalComputerOfflineError();
+      }),
+      startOperation: (target) => scripted.startOperation(target),
+    });
+    const pendingCapacity = provider3.acquireRunCapacity(
+      abortController.signal,
+    );
+    await vi.waitFor(() => expect(blockingReconnect).toHaveBeenCalledTimes(1));
+    abortController.abort(new Error("service draining"));
+    await expect(pendingCapacity).rejects.toThrow("service draining");
+
+    await provider.close();
+    await provider2.close();
+    await provider3.close();
+  });
+
   it("retries atomic capacity rejection without consuming a Shell startup attempt", async () => {
     const options: { runStartError?: Error } = {
       runStartError: new RunnerOperationError(
@@ -2230,7 +2347,7 @@ describe("RemoteCodexProvider session compaction", () => {
 });
 
 const createProvider = (
-  dispatcher: RunnerOperationDispatcher,
+  dispatcher: RemoteRuntimeDispatcher,
   runtimeType: "codex" | "claude" | "pi" | "antigravity" = "codex",
 ) =>
   new RemoteCodexProvider({
