@@ -101,6 +101,7 @@ type Screen struct {
 
 	detailOpen            bool
 	detailItemID          string
+	detailLoadGen         uint64
 	detailItem            *api.WorkItem
 	detailComments        []api.WorkItemComment
 	detailTimeline        []api.WorkItemTimelineEntry
@@ -268,10 +269,15 @@ func (s *Screen) OpenWorkItemByID(workItemID string) {
 			}
 		}
 		if cl := s.client(); cl != nil {
+			s.detailLoadGen++
+			gen := s.detailLoadGen
 			go func() {
 				if wi, err := cl.GetWorkItem(context.Background(), workItemID); err == nil {
 					s.enqueueUI(func() {
 						s.replaceWorkItem(wi)
+						if s.detailLoadGen != gen {
+							return
+						}
 						s.openWorkItemDetail(wi)
 					})
 				}

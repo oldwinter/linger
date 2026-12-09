@@ -162,54 +162,19 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 
 		// Background Task activity banner mirroring Rooms list badges inside the chat view.
 		if bgTasks := snap.RunningTasksForRoom(roomID); len(bgTasks) > 0 {
-			badgeLbl, badgeTone := roomRunningTasksBadge(bgTasks)
-			anyWaiting := false
-			var targetTask *api.TenantRunningTask
-			for i := range bgTasks {
-				if bgTasks[i].IsWaitingForApproval() {
-					anyWaiting = true
-					if targetTask == nil && strings.TrimSpace(bgTasks[i].WorkItemID) != "" {
-						cp := bgTasks[i]
-						targetTask = &cp
-					}
-				}
-			}
-			if targetTask == nil {
-				for i := range bgTasks {
-					if strings.TrimSpace(bgTasks[i].WorkItemID) != "" {
-						cp := bgTasks[i]
-						targetTask = &cp
-						break
-					}
-				}
-			}
-			bannerTone := badgeTone
-			if anyWaiting {
-				bannerTone = components.ToneWarning
-			} else if bannerTone == components.ToneSuccess {
-				bannerTone = components.ToneInfo
-			}
-			bannerMsg := badgeLbl
-			if len(bgTasks) == 1 && strings.TrimSpace(bgTasks[0].Title) != "" {
-				bannerMsg = badgeLbl + " \u00b7 " + strings.TrimSpace(bgTasks[0].Title)
-			} else if targetTask != nil && anyWaiting && strings.TrimSpace(targetTask.Title) != "" {
-				bannerMsg = badgeLbl + " \u00b7 " + strings.TrimSpace(targetTask.Title)
-			}
+			banner := resolveChatBackgroundTaskBanner(bgTasks)
 			actionLbl := ""
 			var onAction func()
-			if targetTask != nil && ctl.nav.OnOpenWorkItem != nil {
-				targetWorkItemID := strings.TrimSpace(targetTask.WorkItemID)
-				actionLbl = i18n.T("chat.bg_task_view")
-				if anyWaiting {
-					actionLbl = i18n.T("chat.bg_task_review")
-				}
+			if banner.targetWorkItemID != "" && banner.actionLabelKey != "" && ctl.nav.OnOpenWorkItem != nil {
+				targetWorkItemID := banner.targetWorkItemID
+				actionLbl = i18n.T(banner.actionLabelKey)
 				onAction = func() {
 					components.HapticLight()
 					ctl.nav.OnOpenWorkItem(targetWorkItemID)
 				}
 			}
 			ui.Box(c.Key("bg_tasks_banner_"+roomID)).FillWidth().Padding(6, 12, 0, 12).Children(func() {
-				components.StatusBanner(c, bannerTone, bannerMsg, actionLbl, onAction)
+				components.StatusBanner(c, banner.tone, banner.message, actionLbl, onAction)
 			})
 		}
 
@@ -1909,4 +1874,82 @@ func formatElapsed(start time.Time) string {
 		return i18n.FormatElapsed(0)
 	}
 	return i18n.FormatElapsed(int64(time.Since(start).Seconds()))
+}
+
+type chatBackgroundTaskBanner struct {
+	tone             components.Tone
+	message          string
+	actionLabelKey   string
+	targetWorkItemID string
+}
+
+func resolveChatBackgroundTaskBanner(bgTasks []api.TenantRunningTask) chatBackgroundTaskBanner {
+	badgeLbl, badgeTone := roomRunningTasksBadge(bgTasks)
+	anyWaiting := false
+	var firstWaiting *api.TenantRunningTask
+	var waitingTarget *api.TenantRunningTask
+	var runningTarget *api.TenantRunningTask
+
+	for i := range bgTasks {
+		t := bgTasks[i]
+		hasWorkItem := strings.TrimSpace(t.WorkItemID) != ""
+		if t.IsWaitingForApproval() {
+			anyWaiting = true
+			if firstWaiting == nil {
+				cp := t
+				firstWaiting = &cp
+			}
+			if waitingTarget == nil && hasWorkItem {
+				cp := t
+				waitingTarget = &cp
+			}
+		} else if runningTarget == nil && hasWorkItem {
+			cp := t
+			runningTarget = &cp
+		}
+	}
+
+	bannerTone := badgeTone
+	if anyWaiting {
+		bannerTone = components.ToneWarning
+	} else if bannerTone == components.ToneSuccess {
+		bannerTone = components.ToneInfo
+	}
+
+	var targetTask *api.TenantRunningTask
+	actionLabelKey := ""
+	if anyWaiting {
+		// Never substitute an unrelated running task for a waiting-for-approval CTA.
+		if waitingTarget != nil {
+			targetTask = waitingTarget
+			actionLabelKey = "chat.bg_task_review"
+		}
+	} else if runningTarget != nil {
+		targetTask = runningTarget
+		actionLabelKey = "chat.bg_task_view"
+	}
+
+	bannerMsg := badgeLbl
+	if len(bgTasks) == 1 && strings.TrimSpace(bgTasks[0].Title) != "" {
+		bannerMsg = badgeLbl + " \u00b7 " + strings.TrimSpace(bgTasks[0].Title)
+	} else if anyWaiting {
+		displayTask := waitingTarget
+		if displayTask == nil {
+			displayTask = firstWaiting
+		}
+		if displayTask != nil && strings.TrimSpace(displayTask.Title) != "" {
+			bannerMsg = badgeLbl + " \u00b7 " + strings.TrimSpace(displayTask.Title)
+		}
+	}
+
+	targetWorkItemID := ""
+	if targetTask != nil {
+		targetWorkItemID = strings.TrimSpace(targetTask.WorkItemID)
+	}
+	return chatBackgroundTaskBanner{
+		tone:             bannerTone,
+		message:          bannerMsg,
+		actionLabelKey:   actionLabelKey,
+		targetWorkItemID: targetWorkItemID,
+	}
 }

@@ -33,14 +33,30 @@ func ComputeSPKIPin(spkiDER []byte) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
+func stripSPKIPinPrefix(trimmed string) string {
+	if rest, ok := strings.CutPrefix(trimmed, "sha256//"); ok {
+		// Standard base64 of a 32-byte digest with digest[0] >= 0xfc starts with '/'
+		// and is 44 chars ending with '='. Under the single-slash "sha256/" prefix
+		// it appears as "sha256//" followed by 43 chars ending with '='; preserve '/'.
+		if len(rest) == 43 && strings.HasSuffix(rest, "=") {
+			return "/" + rest
+		}
+		return rest
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "sha256/"); ok {
+		return rest
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "sha256:"); ok {
+		return rest
+	}
+	return trimmed
+}
+
 // ParseSPKIPin parses a SHA-256 SPKI pin encoded as unpadded base64url (43
 // chars), standard base64 (44 chars), or hex (64 chars), with optional
 // "sha256//" / "sha256/" / "sha256:" prefix, and returns the 32-byte digest.
 func ParseSPKIPin(raw string) ([]byte, error) {
-	trimmed := strings.TrimSpace(raw)
-	trimmed = strings.TrimPrefix(trimmed, "sha256//")
-	trimmed = strings.TrimPrefix(trimmed, "sha256/")
-	trimmed = strings.TrimPrefix(trimmed, "sha256:")
+	trimmed := stripSPKIPinPrefix(strings.TrimSpace(raw))
 	if trimmed == "" {
 		return nil, errors.New("relaytransport: SPKI pin must not be empty")
 	}

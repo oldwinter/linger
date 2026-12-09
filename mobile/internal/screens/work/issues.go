@@ -26,11 +26,18 @@ var issueFilterKeys = []string{
 }
 
 func isWorkItemWaiting(wi api.WorkItem) bool {
-	if wi.State == "waiting" {
-		return true
+	if wi.ArchivedAt != nil {
+		return false
 	}
-	return wi.TaskExecution != nil &&
-		strings.TrimSpace(wi.TaskExecution.Status) == api.TenantRunningTaskStatusWaitingForApproval
+	switch wi.State {
+	case "waiting":
+		return true
+	case "open", "in_progress":
+		return wi.TaskExecution != nil &&
+			strings.TrimSpace(wi.TaskExecution.Status) == api.TenantRunningTaskStatusWaitingForApproval
+	default:
+		return false
+	}
 }
 
 func (s *Screen) viewIssuesSegment(c *ui.Context) {
@@ -522,9 +529,11 @@ func (s *Screen) submitCreateWorkItem() {
 
 func (s *Screen) openWorkItemDetail(wi api.WorkItem) {
 	cp := wi
+	s.detailLoadGen++
 	s.detailItemID = wi.ID
 	s.detailItem = &cp
 	s.detailOpen = true
+	s.detailBusy = false
 	s.detailError = ""
 	s.detailComments = nil
 	s.detailTimeline = nil
@@ -533,6 +542,16 @@ func (s *Screen) openWorkItemDetail(wi api.WorkItem) {
 	s.detailTaskRuns = nil
 	s.commentDraft = ""
 	s.editingCommentID = ""
+	s.commentDelOpen = false
+	s.commentDelWorkItemID = ""
+	s.commentDelItem = nil
+	s.assigneeDelOpen = false
+	s.assigneeDelWorkItemID = ""
+	s.assigneeDelActorID = ""
+	s.assigneeDelActorName = ""
+	s.transitionSheet = false
+	s.assigneeSheet = false
+	s.editSheetOpen = false
 	s.loadWorkItemDetailsAsync(wi)
 }
 
@@ -553,33 +572,39 @@ func (s *Screen) loadWorkItemDetailsAsync(wi api.WorkItem) {
 	if client == nil {
 		return
 	}
+	s.detailLoadGen++
+	gen := s.detailLoadGen
+	targetID := wi.ID
 	s.detailBusy = true
 	go func() {
 		ctx := context.Background()
-		latest, gErr := client.GetWorkItem(ctx, wi.ID)
-		comments, cErr := client.ListWorkItemComments(ctx, wi.ID)
-		timeline, tErr := client.ListWorkItemTimelineTyped(ctx, wi.ID)
+		latest, gErr := client.GetWorkItem(ctx, targetID)
+		comments, cErr := client.ListWorkItemComments(ctx, targetID)
+		timeline, tErr := client.ListWorkItemTimelineTyped(ctx, targetID)
 
 		var execPtr *api.TaskExecutionProjection
 		var convPtr *api.TaskConversation
 		var runsPtr *api.TaskRuntimePresentationRunPage
 		if wi.Kind == "task" {
-			if ex, err := client.GetTaskExecution(ctx, wi.ID); err == nil {
+			if ex, err := client.GetTaskExecution(ctx, targetID); err == nil {
 				execPtr = &ex
 			}
-			if cv, err := client.GetTaskConversationTyped(ctx, wi.ID); err == nil {
+			if cv, err := client.GetTaskConversationTyped(ctx, targetID); err == nil {
 				convPtr = &cv
 			}
-			if rp, err := client.ListTaskRuntimePresentationRuns(ctx, wi.ID, 10, ""); err == nil {
+			if rp, err := client.ListTaskRuntimePresentationRuns(ctx, targetID, 10, ""); err == nil {
 				runsPtr = &rp
 			}
 		}
 
 		s.enqueueUI(func() {
-			s.detailBusy = false
 			if gErr == nil {
 				s.replaceWorkItem(latest)
 			}
+			if s.detailItemID != targetID || s.detailLoadGen != gen {
+				return
+			}
+			s.detailBusy = false
 			if cErr == nil {
 				s.detailComments = comments.Items
 			} else if s.detailError == "" {
@@ -974,13 +999,18 @@ func (s *Screen) transitionWorkItem(wi api.WorkItem, state string, resolution *s
 	go func() {
 		updated, err := client.TransitionWorkItemIdempotent(context.Background(), wi.ID, state, resolution, wi.Version, "")
 		s.enqueueUI(func() {
-			s.detailBusy = false
 			if err != nil {
-				s.detailError = api.PresentError(err)
+				if s.detailItemID == wi.ID {
+					s.detailBusy = false
+					s.detailError = api.PresentError(err)
+				}
 				return
 			}
 			s.replaceWorkItem(updated)
-			s.loadWorkItemDetailsAsync(updated)
+			if s.detailItemID == updated.ID {
+				s.detailBusy = false
+				s.loadWorkItemDetailsAsync(updated)
+			}
 			s.toast(i18n.Tf("work.issues.toast.updated_state", map[string]any{"state": formatWorkItemState(updated.State)}))
 		})
 	}()
@@ -1067,11 +1097,15 @@ func (s *Screen) submitEditWorkItem(wi api.WorkItem) {
 		s.enqueueUI(func() {
 			s.editBusy = false
 			if err != nil {
-				s.editError = api.PresentError(err)
+				if s.detailItemID == wi.ID {
+					s.editError = api.PresentError(err)
+				}
 				return
 			}
 			s.replaceWorkItem(updated)
-			s.editSheetOpen = false
+			if s.detailItemID == updated.ID {
+				s.editSheetOpen = false
+			}
 			s.toast(i18n.T("work.issues.toast.saved"))
 		})
 	}()
@@ -1093,10 +1127,15 @@ func (s *Screen) toggleArchiveWorkItem(wi api.WorkItem) {
 			updated, err = client.ArchiveWorkItemIdempotent(context.Background(), wi.ID, wi.Version, "")
 		}
 		s.enqueueUI(func() {
-			s.detailBusy = false
 			if err != nil {
-				s.detailError = api.PresentError(err)
+				if s.detailItemID == wi.ID {
+					s.detailBusy = false
+					s.detailError = api.PresentError(err)
+				}
 				return
+			}
+			if s.detailItemID == updated.ID {
+				s.detailBusy = false
 			}
 			s.replaceWorkItem(updated)
 			components.HapticLight()
@@ -1173,7 +1212,11 @@ func (s *Screen) addWorkItemAssignee(wiID, actorID string) {
 	go func() {
 		_, err := client.PutWorkItemAssignment(context.Background(), wiID, actorID, "")
 		if err != nil {
-			s.enqueueUI(func() { s.detailError = api.PresentError(err) })
+			s.enqueueUI(func() {
+				if s.detailItemID == wiID {
+					s.detailError = api.PresentError(err)
+				}
+			})
 			return
 		}
 		if latest, gErr := client.GetWorkItem(context.Background(), wiID); gErr == nil {
@@ -1189,7 +1232,11 @@ func (s *Screen) removeWorkItemAssignee(wiID, actorID string) {
 	}
 	go func() {
 		if err := client.DeleteWorkItemAssignment(context.Background(), wiID, actorID, ""); err != nil {
-			s.enqueueUI(func() { s.detailError = api.PresentError(err) })
+			s.enqueueUI(func() {
+				if s.detailItemID == wiID {
+					s.detailError = api.PresentError(err)
+				}
+			})
 			return
 		}
 		if latest, gErr := client.GetWorkItem(context.Background(), wiID); gErr == nil {
@@ -1209,6 +1256,9 @@ func (s *Screen) addCommentAsync(wiID, body string) {
 	go func() {
 		cm, err := client.CreateWorkItemCommentIdempotent(context.Background(), wiID, body, "")
 		s.enqueueUI(func() {
+			if s.detailItemID != wiID {
+				return
+			}
 			s.detailBusy = false
 			if err != nil {
 				s.detailError = api.PresentError(err)
@@ -1235,6 +1285,9 @@ func (s *Screen) updateCommentAsync(wiID, commentID, body string, ver int64) {
 	go func() {
 		cm, err := client.UpdateWorkItemComment(context.Background(), wiID, commentID, body, ver, "")
 		s.enqueueUI(func() {
+			if s.detailItemID != wiID {
+				return
+			}
 			s.detailBusy = false
 			if err != nil {
 				s.detailError = api.PresentError(err)
@@ -1260,6 +1313,9 @@ func (s *Screen) deleteCommentAsync(wiID, commentID string, ver int64) {
 	go func() {
 		cm, err := client.DeleteWorkItemComment(context.Background(), wiID, commentID, ver, "")
 		s.enqueueUI(func() {
+			if s.detailItemID != wiID {
+				return
+			}
 			s.detailBusy = false
 			if err != nil {
 				s.detailError = api.PresentError(err)
