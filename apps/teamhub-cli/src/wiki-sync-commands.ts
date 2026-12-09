@@ -1,4 +1,4 @@
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { components } from "@linger/wire-contracts/teamhub-agent-api/types";
 import type { CommandDefinition } from "./command-definition.js";
@@ -7,6 +7,13 @@ import { displayText } from "./display-text.js";
 import { CliError } from "./errors.js";
 import { teamHubData } from "./http-client.js";
 import { invalidFlag, usageError } from "./input-issues.js";
+import {
+  buildGardenBundle,
+  resolveSafeBundleFilePath,
+  scanGardenBundleForSecrets,
+  writeGardenFileNoFollow,
+  type GardenBundleFormat,
+} from "./wiki-garden-bundle.js";
 import {
   canonicalizeLocalVaultBody,
   classifyVaultSyncPage,
@@ -36,6 +43,11 @@ type SyncMode = "export" | "pull" | "bidirectional";
 
 const VALID_SYNC_MODES = new Set<SyncMode>(["export", "pull", "bidirectional"]);
 const VALID_LINK_FORMATS = new Set<VaultLinkFormat>(["markdown", "obsidian"]);
+const VALID_GARDEN_BUNDLES = new Set<GardenBundleFormat>([
+  "markdown",
+  "static-html",
+  "quartz",
+]);
 
 const hasFlag = (
   args: { readonly options: Record<string, readonly string[] | undefined> },
@@ -169,9 +181,10 @@ function renderGardenExportResult(result: Json): string {
   const dryRun = result.dry_run === true;
   const output = line(result.output);
   const format = line(result.link_format);
+  const bundle = line(result.bundle ?? "markdown");
   const pages = Array.isArray(result.pages) ? (result.pages as Json[]) : [];
   const rows = [
-    `${dryRun ? "Dry-run " : ""}Knowledge Garden export (${format}): ${pages.length} sanitized page(s) -> ${output}`,
+    `${dryRun ? "Dry-run " : ""}Public Garden export (${bundle}, ${format}): ${pages.length} sanitized page(s) -> ${output}`,
   ];
   for (const page of pages) {
     const redactions = Array.isArray(page.redactions)
@@ -183,7 +196,7 @@ function renderGardenExportResult(result: Json): string {
     );
     const dest = page.output_path ? ` -> ${line(page.output_path)}` : "";
     rows.push(
-      `  - ${line(page.page_key)} (${line(page.slug)}.md, ${totalRedactions} redaction(s))${dest}`,
+      `  - ${line(page.page_key)} (${line(page.slug)}, ${totalRedactions} redaction(s))${dest}`,
     );
   }
   return rows.join("\n");
@@ -581,17 +594,26 @@ const wikiExportGardenCommand: CommandDefinition = {
   operationId: false,
   readOnly: true,
   description:
-    "Secret-scan and sanitize selected Personal Wiki pages (stripping teamhub:// links, emails, internal IDs, and private contacts) for public Knowledge Garden publishing.",
+    "Secret-scan and sanitize allowlisted Personal Wiki pages (stripping teamhub:// links, emails, internal IDs, lint warnings, and private contacts) into Markdown, offline static-html, or Quartz v4 Public Garden bundles.",
   usage: [
-    "teamhub wiki export-garden --output <file-or-dir> [--page <page-key-or-document-id>] [--collection <name>] [--format markdown|obsidian] [--keep-contacts] [--no-frontmatter] [--dry-run] [--force]",
+    "teamhub wiki export-garden --output <file-or-dir> [--bundle markdown|static-html|quartz] [--only-published] [--page <page-key-or-document-id>] [--collection <name>] [--format markdown|obsidian] [--keep-contacts] [--no-frontmatter] [--dry-run] [--force]",
   ],
   options: {
     "--output": {
       description:
-        "Destination Markdown file (for single --page export) or directory (for collection/batch export).",
+        "Destination Markdown file (for single --page markdown export) or directory (for multi-page, static-html, or quartz bundle export).",
     },
     "-o": {
       description: "Alias for --output.",
+    },
+    "--bundle": {
+      description:
+        'Output bundle packaging: "markdown" (default), "static-html" (offline zero-CDN site with search-index.json and graph.json), or "quartz" (Quartz v4 content directory).',
+    },
+    "--only-published": {
+      description:
+        "Strictly export only pages approved via publish_approved or strict YAML publish: true (enabled by default for fail-closed safety).",
+      boolean: true,
     },
     "--page": {
       description:
@@ -628,6 +650,8 @@ const wikiExportGardenCommand: CommandDefinition = {
     type: "object",
     properties: {
       output: { type: "string", minLength: 1 },
+      bundle: { type: "string", enum: ["markdown", "static-html", "quartz"] },
+      only_published: { type: "boolean" },
       document_id: { type: "string", minLength: 1 },
       page_key: { type: "string", minLength: 1 },
       collection: { type: "string", minLength: 1, maxLength: 64 },
@@ -646,7 +670,10 @@ const wikiExportGardenCommand: CommandDefinition = {
       blocked: { type: "boolean" },
       dry_run: { type: "boolean" },
       output: { type: "string" },
+      bundle: { type: "string", enum: ["markdown", "static-html", "quartz"] },
+      only_published: { type: "boolean" },
       link_format: { type: "string", enum: ["markdown", "obsidian"] },
+      files_written: { type: "array", items: { type: "string" } },
       pages: { type: "array" },
     },
     required: ["blocked", "dry_run", "output", "link_format", "pages"],
@@ -663,7 +690,17 @@ const wikiExportGardenCommand: CommandDefinition = {
       throw invalidFlag(
         "--output",
         "missing",
-        "is required for Knowledge Garden export.",
+        "is required for Public Garden export.",
+      );
+    }
+    const rawBundle = (
+      option(args, "--bundle") ?? "markdown"
+    ).trim() as GardenBundleFormat;
+    if (!VALID_GARDEN_BUNDLES.has(rawBundle)) {
+      throw invalidFlag(
+        "--bundle",
+        "invalid_value",
+        'must be "markdown", "static-html", or "quartz".',
       );
     }
     const rawFormat = (
@@ -678,6 +715,9 @@ const wikiExportGardenCommand: CommandDefinition = {
     }
     const input: Json = {
       output,
+      bundle: rawBundle,
+      // Strict fail-closed allowlist is always active; --only-published makes it explicit.
+      only_published: true,
       link_format: rawFormat,
       include_frontmatter: !hasFlag(args, "--no-frontmatter"),
       anonymize_contacts: !hasFlag(args, "--keep-contacts"),
@@ -714,6 +754,8 @@ const wikiExportGardenCommand: CommandDefinition = {
       "--output",
       String(input.output),
     );
+    const bundleFormat =
+      (input.bundle as GardenBundleFormat | undefined) ?? "markdown";
     const dryRun = input.dry_run === true;
     const force = input.force === true;
     const linkFormat =
@@ -723,6 +765,7 @@ const wikiExportGardenCommand: CommandDefinition = {
       link_format: linkFormat,
       include_frontmatter: input.include_frontmatter !== false,
       anonymize_contacts: input.anonymize_contacts !== false,
+      only_published: true,
     };
     if (typeof input.document_id === "string")
       body.document_id = input.document_id;
@@ -734,22 +777,90 @@ const wikiExportGardenCommand: CommandDefinition = {
       context.client.api.POST("/api/agent/v1/wiki/garden/export", { body }),
     );
 
-    // Secondary client-side secret scan BEFORE touching disk (fail closed).
-    const localFindings = data.pages.flatMap((page) =>
-      scanTextForPotentialSecrets(page.page_key, page.sanitized_markdown),
-    );
-    if (localFindings.length > 0) {
+    // Secondary client-side secret scan on all pages BEFORE building or touching disk (fail closed).
+    const localPageFindings = data.pages.flatMap((page) => [
+      ...scanTextForPotentialSecrets(page.page_key, page.title),
+      ...scanTextForPotentialSecrets(page.page_key, page.sanitized_markdown),
+    ]);
+    if (localPageFindings.length > 0) {
       throw new CliError(
         "invalid_request",
-        `Export blocked by local safety scanner: detected ${localFindings.length} potential secret finding(s). Zero files were written.`,
+        `Export blocked by local safety scanner: detected ${localPageFindings.length} potential secret finding(s). Zero files were written.`,
         {
           blocked: true,
-          findings: localFindings,
+          findings: localPageFindings,
         },
         "local",
       );
     }
 
+    if (bundleFormat === "static-html" || bundleFormat === "quartz") {
+      const built = buildGardenBundle(bundleFormat, data.pages);
+      const bundleFindings = scanGardenBundleForSecrets(built);
+      if (bundleFindings.length > 0) {
+        throw new CliError(
+          "invalid_request",
+          `Export blocked by local safety scanner on generated ${bundleFormat} bundle: detected ${bundleFindings.length} potential secret finding(s). Zero files were written.`,
+          {
+            blocked: true,
+            findings: bundleFindings,
+          },
+          "local",
+        );
+      }
+
+      const filesWritten: string[] = [];
+      if (!dryRun && built.files.length > 0) {
+        let existingIsFile: boolean;
+        try {
+          existingIsFile = (await stat(outputPath)).isFile();
+        } catch {
+          existingIsFile = false;
+        }
+        if (existingIsFile) {
+          throw new CliError(
+            "invalid_input",
+            `Destination must be a directory for --bundle ${bundleFormat}: ${outputPath}.`,
+          );
+        }
+        // Validate every destination path before writing the first file.
+        const resolvedWrites = built.files.map((file) => ({
+          destPath: resolveSafeBundleFilePath(outputPath, file.relativePath),
+          content: file.content,
+        }));
+        for (const item of resolvedWrites) {
+          await writeGardenFileNoFollow(
+            outputPath,
+            item.destPath,
+            item.content,
+            force,
+          );
+          filesWritten.push(item.destPath);
+        }
+      }
+
+      const emitted: Json[] = data.pages.map((page, index) => ({
+        document_id: page.document_id,
+        page_key: page.page_key,
+        slug: built.pageSlugs[index] ?? page.slug,
+        title: page.title,
+        collection: page.collection,
+        redactions: page.redactions,
+      }));
+
+      return {
+        blocked: false,
+        dry_run: dryRun,
+        output: outputPath,
+        bundle: bundleFormat,
+        only_published: true,
+        link_format: linkFormat,
+        files_written: filesWritten,
+        pages: emitted,
+      };
+    }
+
+    // Standard "markdown" export (single file or flat directory) with O_NOFOLLOW protection.
     const writeAsSingleFile =
       data.pages.length === 1 && outputPath.toLowerCase().endsWith(".md");
     if (!writeAsSingleFile && data.pages.length > 0 && !dryRun) {
@@ -769,6 +880,7 @@ const wikiExportGardenCommand: CommandDefinition = {
     }
 
     const emitted: Json[] = [];
+    const filesWritten: string[] = [];
     const seenSlugs = new Set<string>();
     for (const page of data.pages) {
       const filename = allocateGardenFilename(
@@ -780,26 +892,16 @@ const wikiExportGardenCommand: CommandDefinition = {
       const destPath = writeAsSingleFile
         ? outputPath
         : resolveSafeGardenOutputPath(outputPath, filename);
+      const writeRoot = writeAsSingleFile ? path.dirname(destPath) : outputPath;
 
       if (!dryRun) {
-        await mkdir(path.dirname(destPath), { recursive: true });
-        try {
-          await writeFile(destPath, page.sanitized_markdown, {
-            encoding: "utf8",
-            flag: force ? "w" : "wx",
-          });
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException | null)?.code === "EEXIST") {
-            throw new CliError(
-              "invalid_input",
-              `Destination file already exists: ${destPath}. Pass --force to overwrite.`,
-            );
-          }
-          throw new CliError(
-            "invalid_input",
-            `Could not write sanitized page to ${destPath}.`,
-          );
-        }
+        await writeGardenFileNoFollow(
+          writeRoot,
+          destPath,
+          page.sanitized_markdown,
+          force,
+        );
+        filesWritten.push(destPath);
       }
       emitted.push({
         document_id: page.document_id,
@@ -816,7 +918,10 @@ const wikiExportGardenCommand: CommandDefinition = {
       blocked: false,
       dry_run: dryRun,
       output: outputPath,
+      bundle: bundleFormat,
+      only_published: true,
       link_format: linkFormat,
+      files_written: filesWritten,
       pages: emitted,
     };
   },

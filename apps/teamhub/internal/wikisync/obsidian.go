@@ -80,25 +80,15 @@ func RenderVaultMarkdown(meta VaultFrontmatter, markdown string, obsidian bool) 
 // and returns the extracted metadata, the body without frontmatter, and whether
 // frontmatter was present.
 func ParseVaultMarkdown(content string) (VaultFrontmatter, string, bool) {
-	normalized := strings.ReplaceAll(content, "\r\n", "\n")
-	if !strings.HasPrefix(normalized, "---\n") {
-		return VaultFrontmatter{}, normalized, false
+	header, body, ok := ExtractFrontmatterHeader(content)
+	if !ok {
+		return VaultFrontmatter{}, strings.ReplaceAll(content, "\r\n", "\n"), false
 	}
-	rest := normalized[len("---\n"):]
-	endIdx := strings.Index(rest, "\n---\n")
-	endLen := len("\n---\n")
-	if endIdx < 0 {
-		if strings.HasSuffix(rest, "\n---") {
-			endIdx = len(rest) - len("\n---")
-			endLen = len("\n---")
-		} else {
-			return VaultFrontmatter{}, normalized, false
-		}
-	}
-	header := rest[:endIdx]
-	body := strings.TrimLeft(rest[endIdx+endLen:], "\n")
 	var meta VaultFrontmatter
 	for _, rawLine := range strings.Split(header, "\n") {
+		if rawLine == "" || rawLine[0] == ' ' || rawLine[0] == '\t' {
+			continue
+		}
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue

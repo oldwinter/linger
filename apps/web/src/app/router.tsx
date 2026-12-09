@@ -209,6 +209,12 @@ export function createAppRoutes(
     {
       ErrorBoundary: FullPageRouteErrorSurface,
       HydrateFallback: InitialAppLoading,
+      path: "/s/garden/:token",
+      lazy: lazySecondaryRoute("shared-wiki-garden"),
+    },
+    {
+      ErrorBoundary: FullPageRouteErrorSurface,
+      HydrateFallback: InitialAppLoading,
       lazy: lazySecondaryRoute("oauth-complete"),
       path: OAUTH_COMPLETE_PATH,
     },

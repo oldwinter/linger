@@ -238,19 +238,19 @@ func (e AgentPackagePlanItemKind) Valid() bool {
 
 // Defines values for AgentPackagePreviewChatResponseSandboxGuarantees.
 const (
-	ZeroPersistence  AgentPackagePreviewChatResponseSandboxGuarantees = "zero_persistence"
-	ZeroPersonalData AgentPackagePreviewChatResponseSandboxGuarantees = "zero_personal_data"
-	ZeroTools        AgentPackagePreviewChatResponseSandboxGuarantees = "zero_tools"
+	AgentPackagePreviewChatResponseSandboxGuaranteesZeroPersistence  AgentPackagePreviewChatResponseSandboxGuarantees = "zero_persistence"
+	AgentPackagePreviewChatResponseSandboxGuaranteesZeroPersonalData AgentPackagePreviewChatResponseSandboxGuarantees = "zero_personal_data"
+	AgentPackagePreviewChatResponseSandboxGuaranteesZeroTools        AgentPackagePreviewChatResponseSandboxGuarantees = "zero_tools"
 )
 
 // Valid indicates whether the value is a known member of the AgentPackagePreviewChatResponseSandboxGuarantees enum.
 func (e AgentPackagePreviewChatResponseSandboxGuarantees) Valid() bool {
 	switch e {
-	case ZeroPersistence:
+	case AgentPackagePreviewChatResponseSandboxGuaranteesZeroPersistence:
 		return true
-	case ZeroPersonalData:
+	case AgentPackagePreviewChatResponseSandboxGuaranteesZeroPersonalData:
 		return true
-	case ZeroTools:
+	case AgentPackagePreviewChatResponseSandboxGuaranteesZeroTools:
 		return true
 	default:
 		return false
@@ -7598,6 +7598,69 @@ func (e SearchKeyDecisionViewReason) Valid() bool {
 	}
 }
 
+// Defines values for SharedWikiGardenAskHistoryRole.
+const (
+	Assistant SharedWikiGardenAskHistoryRole = "assistant"
+	User      SharedWikiGardenAskHistoryRole = "user"
+)
+
+// Valid indicates whether the value is a known member of the SharedWikiGardenAskHistoryRole enum.
+func (e SharedWikiGardenAskHistoryRole) Valid() bool {
+	switch e {
+	case Assistant:
+		return true
+	case User:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SharedWikiGardenGuideMode.
+const (
+	ExtractiveFallback SharedWikiGardenGuideMode = "extractive_fallback"
+	Model              SharedWikiGardenGuideMode = "model"
+	OutOfScope         SharedWikiGardenGuideMode = "out_of_scope"
+)
+
+// Valid indicates whether the value is a known member of the SharedWikiGardenGuideMode enum.
+func (e SharedWikiGardenGuideMode) Valid() bool {
+	switch e {
+	case ExtractiveFallback:
+		return true
+	case Model:
+		return true
+	case OutOfScope:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SharedWikiGardenSandboxGuarantee.
+const (
+	SharedWikiGardenSandboxGuaranteeSnapshotOnly     SharedWikiGardenSandboxGuarantee = "snapshot_only"
+	SharedWikiGardenSandboxGuaranteeZeroPersistence  SharedWikiGardenSandboxGuarantee = "zero_persistence"
+	SharedWikiGardenSandboxGuaranteeZeroPersonalData SharedWikiGardenSandboxGuarantee = "zero_personal_data"
+	SharedWikiGardenSandboxGuaranteeZeroTools        SharedWikiGardenSandboxGuarantee = "zero_tools"
+)
+
+// Valid indicates whether the value is a known member of the SharedWikiGardenSandboxGuarantee enum.
+func (e SharedWikiGardenSandboxGuarantee) Valid() bool {
+	switch e {
+	case SharedWikiGardenSandboxGuaranteeSnapshotOnly:
+		return true
+	case SharedWikiGardenSandboxGuaranteeZeroPersistence:
+		return true
+	case SharedWikiGardenSandboxGuaranteeZeroPersonalData:
+		return true
+	case SharedWikiGardenSandboxGuaranteeZeroTools:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SideChatEphemeralFilter.
 const (
 	Exclude SideChatEphemeralFilter = "exclude"
@@ -9347,6 +9410,21 @@ func (e WebhookWhereOp) Valid() bool {
 	}
 }
 
+// Defines values for WikiGardenPublishBlockedReason.
+const (
+	PrivateCollection WikiGardenPublishBlockedReason = "private_collection"
+)
+
+// Valid indicates whether the value is a known member of the WikiGardenPublishBlockedReason enum.
+func (e WikiGardenPublishBlockedReason) Valid() bool {
+	switch e {
+	case PrivateCollection:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WikiPageAnnotationKind.
 const (
 	ArchiveExclude WikiPageAnnotationKind = "archive_exclude"
@@ -10894,6 +10972,22 @@ type ArtifactTreeSegment0 = interface{}
 // ArtifactTreeSegment1 defines model for .
 type ArtifactTreeSegment1 = interface{}
 
+// AskSharedWikiGardenRequest defines model for AskSharedWikiGardenRequest.
+type AskSharedWikiGardenRequest struct {
+	History  *[]SharedWikiGardenAskHistoryMessage `json:"history,omitempty"`
+	Question string                               `json:"question"`
+	Token    string                               `json:"token"`
+}
+
+// AskSharedWikiGardenResponse defines model for AskSharedWikiGardenResponse.
+type AskSharedWikiGardenResponse struct {
+	Answer            string                             `json:"answer"`
+	Citations         []SharedWikiGardenCitation         `json:"citations"`
+	Grounded          bool                               `json:"grounded"`
+	Mode              SharedWikiGardenGuideMode          `json:"mode"`
+	SandboxGuarantees []SharedWikiGardenSandboxGuarantee `json:"sandbox_guarantees"`
+}
+
 // AttachmentUploadToken Service-signed upload credential. It names the uploading Human, the Room, and the stored file, and it expires at the upload's expires_at; clients must not construct or parse it.
 type AttachmentUploadToken = string
 
@@ -11593,6 +11687,17 @@ type CreatePinnedWidgetRequest struct {
 // CreateRoomHistoryShare defines model for CreateRoomHistoryShare.
 type CreateRoomHistoryShare struct {
 	WebVersion *string `json:"web_version,omitempty"`
+}
+
+// CreateWikiGardenSnapshotRequest defines model for CreateWikiGardenSnapshotRequest.
+type CreateWikiGardenSnapshotRequest struct {
+	AnonymizeContacts *bool   `json:"anonymize_contacts,omitempty"`
+	Description       *string `json:"description,omitempty"`
+	GuideEnabled      *bool   `json:"guide_enabled,omitempty"`
+
+	// LinkFormat Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
+	LinkFormat *WikiSyncLinkFormat `json:"link_format,omitempty"`
+	Title      *string             `json:"title,omitempty"`
 }
 
 // CreateWikiPageAnnotationRequest defines model for CreateWikiPageAnnotationRequest.
@@ -17910,6 +18015,11 @@ type ProviderKeyDecisionView struct {
 	AppKey *string `json:"app_key,omitempty"`
 }
 
+// PutWikiGardenPublishApprovalsRequest defines model for PutWikiGardenPublishApprovalsRequest.
+type PutWikiGardenPublishApprovalsRequest struct {
+	Updates []WikiGardenPublishApprovalUpdate `json:"updates"`
+}
+
 // PutWikiPageDisplayStatesRequest defines model for PutWikiPageDisplayStatesRequest.
 type PutWikiPageDisplayStatesRequest struct {
 	Updates []WikiPageDisplayStateUpdate `json:"updates"`
@@ -17931,6 +18041,20 @@ type ReadRoomHistoryShare struct {
 	After   *int64  `json:"after,omitempty"`
 	AssetId *string `json:"asset_id,omitempty"`
 	Token   string  `json:"token"`
+}
+
+// ReadSharedWikiGardenRequest defines model for ReadSharedWikiGardenRequest.
+type ReadSharedWikiGardenRequest struct {
+	PageSlug *string `json:"page_slug,omitempty"`
+	Token    string  `json:"token"`
+}
+
+// ReadSharedWikiGardenResponse defines model for ReadSharedWikiGardenResponse.
+type ReadSharedWikiGardenResponse struct {
+	ActivePage *SharedWikiGardenActivePage   `json:"active_page,omitempty"`
+	Graph      SharedWikiGardenGraph         `json:"graph"`
+	Pages      []SharedWikiGardenPageSummary `json:"pages"`
+	Snapshot   SharedWikiGardenSnapshotMeta  `json:"snapshot"`
 }
 
 // ReferenceSegment defines model for ReferenceSegment.
@@ -18897,6 +19021,86 @@ type SharedDocumentMoveRequest struct {
 // SharedDocumentTree defines model for SharedDocumentTree.
 type SharedDocumentTree struct {
 	Items []DocumentPlacementNode `json:"items"`
+}
+
+// SharedWikiGardenActivePage defines model for SharedWikiGardenActivePage.
+type SharedWikiGardenActivePage struct {
+	Backlinks         []SharedWikiGardenBacklink `json:"backlinks"`
+	Collection        string                     `json:"collection"`
+	SanitizedMarkdown string                     `json:"sanitized_markdown"`
+	Sha256            string                     `json:"sha256"`
+	Slug              string                     `json:"slug"`
+	Title             string                     `json:"title"`
+}
+
+// SharedWikiGardenAskHistoryMessage defines model for SharedWikiGardenAskHistoryMessage.
+type SharedWikiGardenAskHistoryMessage struct {
+	Content string                         `json:"content"`
+	Role    SharedWikiGardenAskHistoryRole `json:"role"`
+}
+
+// SharedWikiGardenAskHistoryRole defines model for SharedWikiGardenAskHistoryRole.
+type SharedWikiGardenAskHistoryRole string
+
+// SharedWikiGardenBacklink defines model for SharedWikiGardenBacklink.
+type SharedWikiGardenBacklink struct {
+	Collection string `json:"collection"`
+	Slug       string `json:"slug"`
+	Title      string `json:"title"`
+}
+
+// SharedWikiGardenCitation defines model for SharedWikiGardenCitation.
+type SharedWikiGardenCitation struct {
+	Excerpt  string `json:"excerpt"`
+	PageSlug string `json:"page_slug"`
+	Title    string `json:"title"`
+}
+
+// SharedWikiGardenGraph defines model for SharedWikiGardenGraph.
+type SharedWikiGardenGraph struct {
+	Edges []SharedWikiGardenGraphEdge `json:"edges"`
+	Nodes []SharedWikiGardenGraphNode `json:"nodes"`
+}
+
+// SharedWikiGardenGraphEdge defines model for SharedWikiGardenGraphEdge.
+type SharedWikiGardenGraphEdge struct {
+	SourceSlug string `json:"source_slug"`
+	TargetSlug string `json:"target_slug"`
+}
+
+// SharedWikiGardenGraphNode defines model for SharedWikiGardenGraphNode.
+type SharedWikiGardenGraphNode struct {
+	Collection string `json:"collection"`
+	Slug       string `json:"slug"`
+	Title      string `json:"title"`
+}
+
+// SharedWikiGardenGuideMode defines model for SharedWikiGardenGuideMode.
+type SharedWikiGardenGuideMode string
+
+// SharedWikiGardenPageSummary defines model for SharedWikiGardenPageSummary.
+type SharedWikiGardenPageSummary struct {
+	Collection string  `json:"collection"`
+	Excerpt    *string `json:"excerpt,omitempty"`
+	Sha256     string  `json:"sha256"`
+	Slug       string  `json:"slug"`
+	Title      string  `json:"title"`
+}
+
+// SharedWikiGardenSandboxGuarantee defines model for SharedWikiGardenSandboxGuarantee.
+type SharedWikiGardenSandboxGuarantee string
+
+// SharedWikiGardenSnapshotMeta defines model for SharedWikiGardenSnapshotMeta.
+type SharedWikiGardenSnapshotMeta struct {
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt    Timestamp `json:"created_at"`
+	Description  string    `json:"description"`
+	GuideEnabled bool      `json:"guide_enabled"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id        Id     `json:"id"`
+	PageCount int    `json:"page_count"`
+	Title     string `json:"title"`
 }
 
 // SideChatCreateRequest defines model for SideChatCreateRequest.
@@ -21021,12 +21225,20 @@ type WikiGardenBlockedResponse struct {
 
 // WikiGardenExportPage defines model for WikiGardenExportPage.
 type WikiGardenExportPage struct {
-	Collection string `json:"collection"`
+	// Allowlisted Whether this page currently passes the fail-closed Public Garden allowlist.
+	Allowlisted *bool  `json:"allowlisted,omitempty"`
+	Collection  string `json:"collection"`
 
 	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	DocumentId        Id                    `json:"document_id"`
-	OriginalMarkdown  string                `json:"original_markdown"`
-	PageKey           string                `json:"page_key"`
+	DocumentId Id `json:"document_id"`
+
+	// FrontmatterPublish Whether this page's YAML frontmatter declares strict boolean publish: true.
+	FrontmatterPublish *bool  `json:"frontmatter_publish,omitempty"`
+	OriginalMarkdown   string `json:"original_markdown"`
+	PageKey            string `json:"page_key"`
+
+	// PublishApproved Whether the owner explicitly approved this page in wiki_page_display_states.publish_approved.
+	PublishApproved   *bool                 `json:"publish_approved,omitempty"`
 	Redactions        []WikiGardenRedaction `json:"redactions"`
 	SanitizedMarkdown string                `json:"sanitized_markdown"`
 	Slug              string                `json:"slug"`
@@ -21050,6 +21262,9 @@ type WikiGardenExportRequest struct {
 	// LinkFormat Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
 	LinkFormat *WikiSyncLinkFormat `json:"link_format,omitempty"`
 
+	// OnlyPublished When true (default), strictly exports only pages approved via wiki_page_display_states.publish_approved or strict YAML boolean publish: true. Permanently private collections are always blocked.
+	OnlyPublished *bool `json:"only_published,omitempty"`
+
 	// PageKey Optional Wiki page key (for example topics/architecture.md) to sanitize and export.
 	PageKey *string `json:"page_key,omitempty"`
 }
@@ -21061,11 +21276,75 @@ type WikiGardenExportResponse struct {
 	Pages   []WikiGardenExportPage `json:"pages"`
 }
 
+// WikiGardenPublishApprovalItem defines model for WikiGardenPublishApprovalItem.
+type WikiGardenPublishApprovalItem struct {
+	Allowlisted   bool                            `json:"allowlisted"`
+	BlockedReason *WikiGardenPublishBlockedReason `json:"blocked_reason,omitempty"`
+	Collection    string                          `json:"collection"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id `json:"document_id"`
+
+	// Eligible False for permanently private collections (contacts, clients, sessions, timeline, daily, private) and index files.
+	Eligible           bool   `json:"eligible"`
+	FrontmatterPublish bool   `json:"frontmatter_publish"`
+	PageKey            string `json:"page_key"`
+	PublishApproved    bool   `json:"publish_approved"`
+	Slug               string `json:"slug"`
+	Title              string `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// WikiGardenPublishApprovalUpdate defines model for WikiGardenPublishApprovalUpdate.
+type WikiGardenPublishApprovalUpdate struct {
+	PageKey         string `json:"page_key"`
+	PublishApproved bool   `json:"publish_approved"`
+}
+
+// WikiGardenPublishApprovalsResponse defines model for WikiGardenPublishApprovalsResponse.
+type WikiGardenPublishApprovalsResponse struct {
+	Items []WikiGardenPublishApprovalItem `json:"items"`
+}
+
+// WikiGardenPublishBlockedReason defines model for WikiGardenPublishBlockedReason.
+type WikiGardenPublishBlockedReason string
+
 // WikiGardenRedaction defines model for WikiGardenRedaction.
 type WikiGardenRedaction struct {
 	Count       int    `json:"count"`
 	Description string `json:"description"`
 	Kind        string `json:"kind"`
+}
+
+// WikiGardenSnapshotListResponse defines model for WikiGardenSnapshotListResponse.
+type WikiGardenSnapshotListResponse struct {
+	Items []WikiGardenSnapshotSummary `json:"items"`
+}
+
+// WikiGardenSnapshotSummary defines model for WikiGardenSnapshotSummary.
+type WikiGardenSnapshotSummary struct {
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt    Timestamp `json:"created_at"`
+	Description  string    `json:"description"`
+	GuideEnabled bool      `json:"guide_enabled"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id        Id   `json:"id"`
+	PageCount int  `json:"page_count"`
+	Revoked   bool `json:"revoked"`
+
+	// RevokedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	RevokedAt *Timestamp `json:"revoked_at,omitempty"`
+
+	// SharePath Relative browser route for the one-time share token returned only on creation.
+	SharePath *string `json:"share_path,omitempty"`
+	Title     string  `json:"title"`
+
+	// Token One-time opaque share token returned only when the snapshot is created.
+	Token          *string `json:"token,omitempty"`
+	WikiRevisionId string  `json:"wiki_revision_id"`
 }
 
 // WikiPageAnnotation defines model for WikiPageAnnotation.
@@ -22619,6 +22898,12 @@ type ReadRoomHistoryShareAssetJSONRequestBody = ReadRoomHistoryShare
 // ReadRoomHistoryShareJSONRequestBody defines body for ReadRoomHistoryShare for application/json ContentType.
 type ReadRoomHistoryShareJSONRequestBody = ReadRoomHistoryShare
 
+// AskSharedWikiGardenJSONRequestBody defines body for AskSharedWikiGarden for application/json ContentType.
+type AskSharedWikiGardenJSONRequestBody = AskSharedWikiGardenRequest
+
+// ReadSharedWikiGardenJSONRequestBody defines body for ReadSharedWikiGarden for application/json ContentType.
+type ReadSharedWikiGardenJSONRequestBody = ReadSharedWikiGardenRequest
+
 // PatchAccountProfileJSONRequestBody defines body for PatchAccountProfile for application/json ContentType.
 type PatchAccountProfileJSONRequestBody = AccountProfileUpdateRequest
 
@@ -22867,6 +23152,12 @@ type UploadPersonalWikiDocumentMultipartRequestBody = DocumentUploadRequest
 
 // ExportPersonalWikiGardenJSONRequestBody defines body for ExportPersonalWikiGarden for application/json ContentType.
 type ExportPersonalWikiGardenJSONRequestBody = WikiGardenExportRequest
+
+// PutPersonalWikiGardenPublishApprovalsJSONRequestBody defines body for PutPersonalWikiGardenPublishApprovals for application/json ContentType.
+type PutPersonalWikiGardenPublishApprovalsJSONRequestBody = PutWikiGardenPublishApprovalsRequest
+
+// CreatePersonalWikiGardenSnapshotJSONRequestBody defines body for CreatePersonalWikiGardenSnapshot for application/json ContentType.
+type CreatePersonalWikiGardenSnapshotJSONRequestBody = CreateWikiGardenSnapshotRequest
 
 // RefreshPersonalWikiJSONRequestBody defines body for RefreshPersonalWiki for application/json ContentType.
 type RefreshPersonalWikiJSONRequestBody = PersonalWikiRefreshRequest
