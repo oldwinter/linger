@@ -167,8 +167,8 @@ export function useProviderKeyForm({
               autoComplete="off"
               className={
                 editable
-                  ? "min-w-0 flex-1 bg-transparent py-1 font-mono text-sm text-foreground outline-none placeholder:font-sans placeholder:text-muted-foreground"
-                  : "min-w-0 flex-1 cursor-default select-none bg-transparent py-1 font-mono text-sm text-foreground outline-none placeholder:text-muted-foreground"
+                  ? "min-w-0 flex-1 bg-transparent py-1 font-mono text-sm text-foreground outline-none placeholder:font-sans placeholder:text-app-placeholder"
+                  : "min-w-0 flex-1 cursor-default select-none bg-transparent py-1 font-mono text-sm text-foreground outline-none placeholder:text-app-placeholder"
               }
               onChange={(event) => {
                 if (!editable) return;
