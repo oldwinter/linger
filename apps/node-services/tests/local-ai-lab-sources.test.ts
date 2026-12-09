@@ -133,4 +133,229 @@ describe("local-ai-lab-sources", () => {
       tags: ["projects", "local-ai", "omlx"],
     });
   });
+
+  it("blocks intermediate directory symlink escapes outside memoryContextRoot", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "linger-wiki-root-"));
+    const outsideSecrets = await fs.mkdtemp(
+      path.join(os.tmpdir(), "linger-outside-secrets-"),
+    );
+    tempDirs.push(root, outsideSecrets);
+
+    // Prepare external files that an attacker tries to reach via symlinks.
+    const outsideProjects = path.join(outsideSecrets, "projects");
+    const outsideDaily = path.join(outsideSecrets, "daily");
+    await fs.mkdir(outsideProjects, { recursive: true });
+    await fs.mkdir(outsideDaily, { recursive: true });
+    await fs.writeFile(
+      path.join(outsideProjects, "secret.md"),
+      "# Host Secret\n\nTOP_SECRET_OUTSIDE_ROOT_CONTENT",
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(outsideDaily, "2026-12-09.md"),
+      "# Host Daily Secret\n\nTOP_SECRET_DAILY_ESCAPE",
+      "utf8",
+    );
+
+    // 1. Intermediate symlink: actor_mid/memory/knowledge -> outsideSecrets
+    const midMemory = path.join(root, "actor_mid", "memory");
+    await fs.mkdir(midMemory, { recursive: true });
+    await fs.symlink(outsideSecrets, path.join(midMemory, "knowledge"));
+    await fs.symlink(outsideSecrets, path.join(midMemory, "timeline"));
+
+    // 2. Leaf folder symlink: actor_leaf/memory/knowledge/projects -> outsideProjects
+    const leafKnowledge = path.join(root, "actor_leaf", "memory", "knowledge");
+    await fs.mkdir(leafKnowledge, { recursive: true });
+    await fs.symlink(outsideProjects, path.join(leafKnowledge, "projects"));
+
+    // 3. Memory dir symlink: actor_mem/memory -> outsideSecrets
+    const memAgent = path.join(root, "actor_mem");
+    await fs.mkdir(memAgent, { recursive: true });
+    await fs.symlink(outsideSecrets, path.join(memAgent, "memory"));
+
+    // 4. Legitimate confined document alongside the symlink traps must still load.
+    const legitProjects = path.join(
+      root,
+      "actor_legit",
+      "memory",
+      "knowledge",
+      "projects",
+    );
+    await fs.mkdir(legitProjects, { recursive: true });
+    await fs.writeFile(
+      path.join(legitProjects, "safe.md"),
+      "# Safe Project\n\nStrictly confined content.",
+      "utf8",
+    );
+
+    const selfRefineDocs = await loadLocalWikiDocumentsForSelfRefine(root);
+    const loraDocs = await loadLocalWikiExcerptsForLoraForge(root);
+
+    expect(selfRefineDocs).toHaveLength(1);
+    expect(selfRefineDocs[0]?.title).toBe("Safe Project");
+    expect(selfRefineDocs[0]?.content).not.toContain("TOP_SECRET");
+
+    expect(loraDocs).toHaveLength(1);
+    expect(loraDocs[0]?.title).toBe("Safe Project");
+    expect(loraDocs[0]?.content).not.toContain("TOP_SECRET");
+
+    // 5. Root itself being a symlink must return empty lists.
+    const symlinkRootParent = await fs.mkdtemp(
+      path.join(os.tmpdir(), "linger-wiki-linkroot-"),
+    );
+    tempDirs.push(symlinkRootParent);
+    const symlinkRoot = path.join(symlinkRootParent, "linked-root");
+    await fs.symlink(root, symlinkRoot);
+    await expect(
+      loadLocalWikiDocumentsForSelfRefine(symlinkRoot),
+    ).resolves.toEqual([]);
+    await expect(
+      loadLocalWikiExcerptsForLoraForge(symlinkRoot),
+    ).resolves.toEqual([]);
+  });
+
+  it("generates unique document IDs for distinct content at the same relative path across agents", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "linger-wiki-ids-"));
+    tempDirs.push(root);
+
+    const agentAProjects = path.join(
+      root,
+      "agent_a",
+      "memory",
+      "knowledge",
+      "projects",
+    );
+    const agentBProjects = path.join(
+      root,
+      "agent_b",
+      "memory",
+      "knowledge",
+      "projects",
+    );
+    await fs.mkdir(agentAProjects, { recursive: true });
+    await fs.mkdir(agentBProjects, { recursive: true });
+
+    await fs.writeFile(
+      path.join(agentAProjects, "roadmap.md"),
+      "# Roadmap A\n\nAgent A specific milestones.",
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(agentBProjects, "roadmap.md"),
+      "# Roadmap B\n\nAgent B specific milestones.",
+      "utf8",
+    );
+
+    const docs = await loadLocalWikiDocumentsForSelfRefine(root);
+    expect(docs).toHaveLength(2);
+    const ids = docs.map((doc) => doc.id);
+    expect(new Set(ids).size).toBe(2);
+    expect(docs.map((doc) => doc.title).sort()).toEqual([
+      "Roadmap A",
+      "Roadmap B",
+    ]);
+  });
+
+  it("parses empty YAML frontmatter without leaking delimiters or swallowing body before horizontal rules", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "linger-wiki-fm-"));
+    tempDirs.push(root);
+
+    const projectsDir = path.join(
+      root,
+      "agent_fm",
+      "memory",
+      "knowledge",
+      "projects",
+    );
+    await fs.mkdir(projectsDir, { recursive: true });
+
+    await fs.writeFile(
+      path.join(projectsDir, "empty-fm-simple.md"),
+      "---\n---\n# Title After Empty FM\n\nBody text.",
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(projectsDir, "empty-fm-crlf.md"),
+      "---\r\n---\r\n# CRLF Title\r\n\r\nCRLF body text.",
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(projectsDir, "empty-fm-with-hr.md"),
+      "---\n---\n# Title Before HR\n\nSection 1 before HR.\n\n---\n\nSection 2 after HR.",
+      "utf8",
+    );
+
+    const docs = await loadLocalWikiDocumentsForSelfRefine(root);
+    expect(docs).toHaveLength(3);
+
+    const byTitle = new Map(docs.map((doc) => [doc.title, doc]));
+    expect(byTitle.get("Title After Empty FM")?.content).toBe(
+      "# Title After Empty FM\n\nBody text.",
+    );
+    expect(byTitle.get("CRLF Title")?.content).toBe(
+      "# CRLF Title\n\nCRLF body text.",
+    );
+    expect(byTitle.get("Title Before HR")?.content).toBe(
+      "# Title Before HR\n\nSection 1 before HR.\n\n---\n\nSection 2 after HR.",
+    );
+  });
+
+  it("does not starve active workspaces behind empty directories and guards non-finite maxDocuments", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "linger-wiki-cap-"));
+    tempDirs.push(root);
+
+    // Create 18 non-memory workspaces alphabetically before the active workspace.
+    for (let i = 1; i <= 18; i += 1) {
+      const name = `agent_${String(i).padStart(2, "0")}`;
+      await fs.mkdir(path.join(root, name), { recursive: true });
+    }
+    // Also place a workspace whose memory entry is a symlink (must not count as active).
+    const symlinkTarget = await fs.mkdtemp(
+      path.join(os.tmpdir(), "linger-wiki-dummy-"),
+    );
+    tempDirs.push(symlinkTarget);
+    await fs.mkdir(path.join(root, "agent_18_symlink"), { recursive: true });
+    await fs.symlink(
+      symlinkTarget,
+      path.join(root, "agent_18_symlink", "memory"),
+    );
+
+    // Workspace 19+ has a legitimate memory projection and must not be starved.
+    const activeProjects = path.join(
+      root,
+      "agent_19_active",
+      "memory",
+      "knowledge",
+      "projects",
+    );
+    await fs.mkdir(activeProjects, { recursive: true });
+    await fs.writeFile(
+      path.join(activeProjects, "survived.md"),
+      "# Active Workspace 19\n\nNever starved by empty workspaces.",
+      "utf8",
+    );
+
+    const loaded = await loadLocalWikiDocumentsForSelfRefine(root);
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]?.title).toBe("Active Workspace 19");
+
+    // NaN, Infinity, zero, and negative maxDocuments fall back to default safe caps.
+    for (const invalidLimit of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      0,
+      -5,
+      0.5,
+    ]) {
+      const selfRefineDocs = await loadLocalWikiDocumentsForSelfRefine(root, {
+        maxDocuments: invalidLimit,
+      });
+      const loraDocs = await loadLocalWikiExcerptsForLoraForge(root, {
+        maxDocuments: invalidLimit,
+      });
+      expect(selfRefineDocs).toHaveLength(1);
+      expect(loraDocs).toHaveLength(1);
+    }
+  });
 });
