@@ -80,6 +80,8 @@ func NewPostgresSnapshotStore(pool *pgxpool.Pool) *PostgresSnapshotStore {
 	return &PostgresSnapshotStore{pool: pool}
 }
 
+// ListPublishApprovedPageKeys returns the normalized page keys explicitly
+// approved by the owner for Public Garden publication.
 func (s *PostgresSnapshotStore) ListPublishApprovedPageKeys(ctx context.Context, tenantID, ownerActorID string) (map[string]bool, error) {
 	if s == nil || s.pool == nil {
 		return nil, ErrStoreUnavailable
@@ -100,6 +102,8 @@ func (s *PostgresSnapshotStore) ListPublishApprovedPageKeys(ctx context.Context,
 	return out, nil
 }
 
+// SetPublishApprovals atomically upserts owner publish_approved flags for the
+// requested page keys.
 func (s *PostgresSnapshotStore) SetPublishApprovals(ctx context.Context, tenantID, ownerActorID string, updates []PublishApprovalWrite) error {
 	if s == nil || s.pool == nil {
 		return ErrStoreUnavailable
@@ -123,6 +127,8 @@ func (s *PostgresSnapshotStore) SetPublishApprovals(ctx context.Context, tenantI
 	return tx.Commit(ctx)
 }
 
+// CreateSnapshot atomically inserts an immutable Public Garden snapshot header
+// together with all frozen sanitized pages.
 func (s *PostgresSnapshotStore) CreateSnapshot(ctx context.Context, input CreateSnapshotRecord) (SnapshotRecord, error) {
 	if s == nil || s.pool == nil {
 		return SnapshotRecord{}, ErrStoreUnavailable
@@ -171,6 +177,7 @@ func (s *PostgresSnapshotStore) CreateSnapshot(ctx context.Context, input Create
 	return snapshotFromRow(row.ID, row.TenantID, row.OwnerActorID, row.Title, row.Description, row.WikiRevisionID, int(row.PageCount), row.GuideEnabled, row.RevokedAt, row.CreatedAt), nil
 }
 
+// ListSnapshots lists Public Garden snapshots owned by the given actor.
 func (s *PostgresSnapshotStore) ListSnapshots(ctx context.Context, tenantID, ownerActorID string) ([]SnapshotRecord, error) {
 	if s == nil || s.pool == nil {
 		return nil, ErrStoreUnavailable
@@ -189,6 +196,7 @@ func (s *PostgresSnapshotStore) ListSnapshots(ctx context.Context, tenantID, own
 	return out, nil
 }
 
+// RevokeSnapshot marks the owner's snapshot as revoked, invalidating public access.
 func (s *PostgresSnapshotStore) RevokeSnapshot(ctx context.Context, tenantID, ownerActorID, snapshotID string) error {
 	if s == nil || s.pool == nil {
 		return ErrStoreUnavailable
@@ -207,6 +215,8 @@ func (s *PostgresSnapshotStore) RevokeSnapshot(ctx context.Context, tenantID, ow
 	return nil
 }
 
+// GetActiveSnapshotByTokenHash fetches a non-revoked snapshot and all of its
+// frozen pages inside a read-only repeatable-read transaction.
 func (s *PostgresSnapshotStore) GetActiveSnapshotByTokenHash(ctx context.Context, tokenHash []byte) (SnapshotRecord, []SnapshotPageRecord, error) {
 	if s == nil || s.pool == nil {
 		return SnapshotRecord{}, nil, ErrStoreUnavailable
