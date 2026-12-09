@@ -1,0 +1,101 @@
+# Hybrid v2 Migration Backlog
+
+This backlog tracks porting the legacy MyGo Mobile App (`mobile/internal/screens`, `mobile/internal/shell`, `mobile/cmd/linger-mobile`) to the Hybrid v2 client: the shared Go core in `mobile/corebridge` with the native Android Compose UI in `mobile/android`. When every item below is ported or explicitly dropped, the release pipeline switches to the Compose APK and the legacy UI is deleted.
+
+## How a feature is ported
+
+1. **Core action.** If the feature needs data or a mutation that `corebridge` does not expose, add a `dispatchAction` case in `corebridge/bridge.go` that wraps the existing `internal/state` or `internal/api` call. Return screen-local data (such as a document tree or an issue detail) as `ActionResponse.Data`. Use a snapshot scope only for state that the whole app shares and that SSE invalidates. Cover the action in `corebridge/bridge_test.go`.
+2. **Compose screen.** Add the screen under `android/app/src/main/kotlin/dev/oldwinter/lingerx/ui/screens/`. Keep feature state in a small feature controller instead of adding it to `LingerAppViewModel`. Put each feature's user-visible strings in its own `res/values/strings_<feature>.xml` with a same-named file in `res/values-zh-rCN/`. `scripts/check-hybrid-v2.sh` enforces file and key parity across all `strings*.xml` files.
+3. **Verification.** Run `make -C mobile check-hybrid-v2` and `./gradlew :app:testDebugUnitTest :app:assembleDebug` from `mobile/android`.
+
+Legend: core action ✓ means it already exists in `corebridge`; **new** means it must be added.
+
+## Wave 1: Daily-use gaps where the core action already exists
+
+| Feature                                                                               | Legacy source                                            | Core action                                                                          | Status                              |
+| ------------------------------------------------------------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------ | ----------------------------------- |
+| Live Run Watch: streamed presentation events, plan checklist, tool timeline, Stop Run | `screens/rooms/run_watch.go`                             | `run:<id>` scope, `runs.syncPresentation`, `runs.cancel` ✓; `runs.redeliver` **new** | Pending                             |
+| Active runs and background tasks in Live, with Watch and Stop                         | `screens/live/live.go`                                   | `live` scope `active_runs`/`running_tasks`, `runs.cancelTask` ✓                      | Pending                             |
+| Room chat banner for active run, opening Run Watch                                    | `screens/rooms/chat.go`                                  | room scope `run_statuses` ✓                                                          | Pending                             |
+| Snooze or unsnooze approvals and terminals                                            | `screens/live/inbox.go`                                  | `inbox.snooze`, `inbox.unsnooze` ✓                                                   | Pending                             |
+| Room Snooze / Rejoin swipe action                                                     | `screens/rooms/rooms.go`                                 | `rooms.setParticipation` ✓                                                           | Pending                             |
+| Multi-host switcher                                                                   | `shell/host_switcher.go`                                 | `host.connect` ✓                                                                     | Pending                             |
+| Rotate token, Unpair                                                                  | `screens/settings/settings.go`                           | `host.rotateToken`, `host.unpair` ✓                                                  | Pending                             |
+| Composer Return Key Sends preference                                                  | `screens/settings/preferences.go`                        | `prefs.setComposerReturnSends` ✓                                                     | Pending                             |
+| Offline cache stats and Clear                                                         | `screens/settings/preferences.go`                        | `settings` scope `cache_stats`, `cache.clear` ✓                                      | Pending                             |
+| In-app update check, download, install                                                | `screens/settings/updates.go`, `shell/updater_banner.go` | `updater.check`/`download`/`install` ✓                                               | Pending                             |
+| mDNS discovered hosts on Connect                                                      | `screens/connect/hub.go`                                 | `discovered` scope, `discovery.start` ✓                                              | Pending                             |
+| Global search (messages and documents)                                                | `screens/library/library.go`                             | `search.query` ✓                                                                     | Pending                             |
+| Biometric app lock                                                                    | `screens/settings/preferences.go`                        | `prefs.setBiometric`, `lifecycle.setBiometricLocked` ✓                               | Pending: needs `androidx.biometric` |
+| Relay pairing and preferred route                                                     | `screens/connect/hub.go`                                 | `pair.withRelayUri`, `host.setPreferredRoute` ✓                                      | Pending                             |
+
+## Wave 2: Chat fidelity
+
+| Feature                                                                                      | Legacy source                   | Core action                                                                                        | Status                |
+| -------------------------------------------------------------------------------------------- | ------------------------------- | -------------------------------------------------------------------------------------------------- | --------------------- |
+| Markdown rendering in messages                                                               | `components/markdown*.go`       | none                                                                                               | Pending               |
+| Image attachments with lightbox                                                              | `screens/rooms/chat.go`         | `media.fetch` ✓                                                                                    | Pending               |
+| Photo and file upload chips                                                                  | `screens/rooms/chat.go`         | `rooms.uploadAttachment` **new** (`UploadMessageAttachment`)                                       | Pending               |
+| Emoji reactions, message pin, forward                                                        | `screens/rooms/chat.go`         | **new** (`PutMessageReaction`, `PutMessagePin`, `ForwardRoomMessage`)                              | Pending               |
+| Threads                                                                                      | `screens/rooms/chat.go`         | **new** (`CreateOrGetMessageThread`)                                                               | Pending               |
+| All 12 Decision Card kinds with dedicated layouts, zoomable `runtime_permission` screenshots | `components/decision_cards*.go` | `rooms.decideCard` ✓, screenshot **new** (`GetDecisionScreenshot`)                                 | Partial: generic card |
+| Mail Canvas approval                                                                         | `screens/rooms/chat.go`         | **new** (`GetMailCanvas`, `SendMailCanvas`, `DeclineMailCanvas`)                                   | Pending               |
+| Sandboxed `html_fragment` preview                                                            | `screens/rooms/chat.go`         | none (WebView with JS disabled)                                                                    | Pending               |
+| `/Skill` picker                                                                              | `screens/rooms/chat.go`         | `library` scope `skill_manifests` ✓                                                                | Partial               |
+| Room Inspector: settings, members, pins, documents, `team.md`, history shares                | `screens/rooms/inspector.go`    | **new** (`UpdateRoom`, `ListRoomMembers`, `ListMessagePins`, `GetRoomTeamMd`, `*RoomHistoryShare`) | Pending               |
+| Room sections (Organize) and archive                                                         | `screens/rooms/organize.go`     | **new** (`AppStore.*RoomCustomSection`, `SetRoomArchive`)                                          | Pending               |
+| Jury Verdict                                                                                 | `screens/rooms/jury_verdict.go` | **new** (`PostRoomJuryVerdict`)                                                                    | Pending               |
+
+## Wave 3: Work and Library depth
+
+| Feature                                                                          | Legacy source               | Core action                                                                                                 | Status  |
+| -------------------------------------------------------------------------------- | --------------------------- | ----------------------------------------------------------------------------------------------------------- | ------- |
+| Issue filters (Mine, Open, In Progress, Resolved, Archived)                      | `screens/work/issues.go`    | **new** (`ListWorkItemsFiltered`)                                                                           | Pending |
+| Issue create, detail, assignees, comments, timeline, task execution              | `screens/work/issues.go`    | **new** (`CreateWorkItemIdempotent`, `*WorkItemComment*`, `ListWorkItemTimelineTyped`, `GetTaskExecution`)  | Pending |
+| Routine create/edit schedule, Run Now, delete                                    | `screens/work/routines.go`  | **new** (`CreateRoomRoutineTyped`, `UpdateRoutineTyped`, `RunRoutineNowTyped`, `DeleteRoutineWithRevision`) | Pending |
+| Pocket Notes Structure Note and Send to Another Me                               | `screens/work/pocket.go`    | **new** (edge model + `GetAnotherMe`)                                                                       | Pending |
+| Document trees (My, Shared, Room)                                                | `screens/library/docs.go`   | **new** (`GetMyDocumentTreeTyped`, `GetMySharedDocumentTreeTyped`, `ListRoomDocuments`)                     | Pending |
+| Document reader (Markdown, code, image, HTML), versions, comments, share, upload | `screens/library/docs.go`   | **new**                                                                                                     | Pending |
+| Personal Wiki graph and page detail                                              | `screens/library/wiki.go`   | **new** (`GetPersonalWikiGraphData`, `GetPersonalWikiPreview`)                                              | Pending |
+| Memory journals, voice capture transcript, question-to-task                      | `screens/library/memory.go` | **new** (`ListPersonalMemoryC2`, voice capture endpoints)                                                   | Pending |
+
+## Wave 4: Operations
+
+| Feature                                                        | Legacy source             | Core action                                                                                            | Status  |
+| -------------------------------------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------ | ------- |
+| Agent detail, editor, create, delete, templates                | `screens/live/agents.go`  | **new** (`*TenantAgent`)                                                                               | Pending |
+| Agent Skill bindings                                           | `screens/live/agents.go`  | **new** (`*AgentSkillBinding`)                                                                         | Pending |
+| Local Computers: health, permissions, browser link, skill scan | `screens/live/compute.go` | `live` scope `computers` ✓; mutations **new**                                                          | Pending |
+| Local Models: download, load, unload, remove, recheck          | `screens/live/compute.go` | `live` scope `local_models` ✓; **new** wrapping `ActOnLocalModelWithOptions`, `RecheckLocalModels`     | Pending |
+| Model Source / BYOK switch, test, model browser                | `screens/live/compute.go` | **new** (`SwitchModelSource`, `TestLocalComputerModelSourceTyped`, `ListLocalComputerByokModelsTyped`) | Pending |
+| Terminals list, detail, launch (herdr)                         | `screens/terminals/*`     | **new** (wrap `internal/herdr`)                                                                        | Pending |
+| Workspace files and Git view                                   | `screens/workspace/*`     | **new** (`ListCompanionWorkspaces`, `GetCompanionWorkspaceTree/File/Git`)                              | Pending |
+
+## Wave 5: Settings depth, voice, and secondary surfaces
+
+| Feature                                                        | Legacy source                            | Core action                                                | Status            |
+| -------------------------------------------------------------- | ---------------------------------------- | ---------------------------------------------------------- | ----------------- |
+| My Rules (Promote, Pin, Edit, Mandate, Delete)                 | `screens/settings/rules.go`              | **new** (`*ProactiveRule*Book`)                            | Pending           |
+| Account profile, personal profile, insights                    | `screens/settings/profile.go`            | **new**                                                    | Pending           |
+| Connectors, agent grants, Web Search keys, voice provider keys | `screens/settings/integrations.go`       | **new**                                                    | Pending           |
+| Edge AI (on-device small models) controls and reindex          | `screens/settings/preferences.go`        | **new** (`SetEdgeAIPreferences`, `ReindexCacheEmbeddings`) | Pending           |
+| Privacy Router                                                 | `screens/settings/privacy_router.go`     | **new**                                                    | Pending           |
+| Diagnostics export                                             | `screens/settings/settings.go`           | `diagnostics` scope ✓                                      | Pending           |
+| Paired devices list and revoke                                 | `screens/settings/settings.go`           | `settings` scope `companion_devices` ✓; revoke **new**     | Pending           |
+| Real microphone streaming for Live Voice                       | `internal/voice`, `screens/voice`        | `voice.prepareSession` ✓; needs `livekit-android`          | Pending           |
+| Push notifications (FCM)                                       | `internal/pushbridge`                    | `push.*` ✓; needs Firebase wiring                          | Pending           |
+| Briefing                                                       | `screens/briefing`                       | **new** (`voice_companion.go`)                             | Pending           |
+| QuickTalk                                                      | `screens/quicktalk`                      | **new**                                                    | Pending           |
+| Pinned widget cards                                            | `screens/pinnedcards`                    | **new** (`AppStore.*PinnedWidget`)                         | Pending           |
+| Live Studio (Stage, Theater, Timelapse)                        | `screens/live/studio_*.go`               | **new**                                                    | Candidate to drop |
+| System telemetry and Speech                                    | `screens/live/telemetry.go`, `speech.go` | **new**                                                    | Candidate to drop |
+| Agent package trial                                            | `screens/live/package_trial.go`          | **new**                                                    | Candidate to drop |
+| Life Alchemy                                                   | `screens/library/life_alchemy*.go`       | **new**                                                    | Candidate to drop |
+| Edge Assistant overlay                                         | `shell/edge_assistant.go`                | **new**                                                    | Candidate to drop |
+
+## Wave 6: Cutover
+
+- Switch `.github/workflows/release.yml` from `mygo build -platform android/arm64` to the Gradle release build of `mobile/android`.
+- Decide the Android application ID. The legacy APK uses `dev.oldwinter.lingerx.mobile` and the Compose APK uses `dev.oldwinter.lingerx`, so installed users cannot upgrade in place unless the IDs match.
+- Decide the iOS plan. Only the legacy client builds for iOS today.
+- Delete the legacy UI: `internal/{screens,shell,components,theme,layout,androide2e,e2e}`, `cmd/linger-mobile`, `cmd/android-e2e`, `mygo.json`, the `!corebridge` backend files, and the MyGo CI jobs. Then drop the `corebridge` build tag.

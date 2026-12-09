@@ -202,36 +202,43 @@ if [[ ! -s "${SMOKE_LIB}" || ! -s "${SMOKE_DIR}/liblingercore.h" ]]; then
 fi
 echo "OK: Built ${SMOKE_LIB} ($(wc -c < "${SMOKE_LIB}" | tr -d ' ') bytes) + liblingercore.h"
 
-echo "==> [4/5] Checking Android strings.xml EN vs zh-rCN parity..."
+echo "==> [4/5] Checking Android strings*.xml EN vs zh-rCN parity..."
 python3 - "${MOBILE_DIR}/android/app/src/main/res" <<'PY'
-import os, re, sys
+import glob, os, re, sys
 import xml.etree.ElementTree as ET
 
 res_dir = sys.argv[1]
-en_path = os.path.join(res_dir, "values", "strings.xml")
-zh_path = os.path.join(res_dir, "values-zh-rCN", "strings.xml")
+# Feature screens may keep their strings in values/strings_<feature>.xml; every
+# EN file needs a zh-rCN file of the same name, and keys are unique across files.
+en_paths = sorted(glob.glob(os.path.join(res_dir, "values", "strings*.xml")))
+zh_paths = sorted(glob.glob(os.path.join(res_dir, "values-zh-rCN", "strings*.xml")))
+en_names = [os.path.basename(p) for p in en_paths]
+zh_names = [os.path.basename(p) for p in zh_paths]
+if en_names != zh_names:
+    sys.exit(f"ERROR: strings file drift: values={en_names} values-zh-rCN={zh_names}")
 
-raw_en = open(en_path, "r", encoding="utf-8").read()
 cjk_re = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
-if cjk_re.search(raw_en):
-    sys.exit("ERROR: values/strings.xml contains raw CJK characters (use XML entities for autonyms)")
+for en_path in en_paths:
+    if cjk_re.search(open(en_path, "r", encoding="utf-8").read()):
+        sys.exit(f"ERROR: {en_path} contains raw CJK characters (use XML entities for autonyms)")
 
-def load_strings(path):
-    tree = ET.parse(path)
+def load_strings(paths):
     out = {}
-    for el in tree.getroot().findall("string"):
-        name = el.attrib["name"]
-        if name in out:
-            sys.exit(f"ERROR: duplicate string key {name!r} in {path}")
-        out[name] = "".join(el.itertext())
+    for path in paths:
+        tree = ET.parse(path)
+        for el in tree.getroot().findall("string"):
+            name = el.attrib["name"]
+            if name in out:
+                sys.exit(f"ERROR: duplicate string key {name!r} in {path}")
+            out[name] = "".join(el.itertext())
     return out
 
-en = load_strings(en_path)
-zh = load_strings(zh_path)
+en = load_strings(en_paths)
+zh = load_strings(zh_paths)
 missing_zh = sorted(set(en) - set(zh))
 extra_zh = sorted(set(zh) - set(en))
 if missing_zh or extra_zh:
-    sys.exit(f"ERROR: strings.xml key drift: missing_in_zh={missing_zh}, extra_in_zh={extra_zh}")
+    sys.exit(f"ERROR: strings key drift: missing_in_zh={missing_zh}, extra_in_zh={extra_zh}")
 
 fmt_re = re.compile(r"%(?:\d+\$)?[-#+ 0,(]*\d*(?:\.\d+)?[a-zA-Z%]")
 for key in sorted(en):
