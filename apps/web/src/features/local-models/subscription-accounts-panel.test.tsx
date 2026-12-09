@@ -882,4 +882,47 @@ describe("SubscriptionAccountsPanel", () => {
     expect(container.textContent).not.toContain("\u667a\u80fd\u4f53");
     expect(container.textContent).not.toContain("!");
   });
+
+  it("shows Reset cooldown on a ready Antigravity pool account that has an active partial bucket cooldown", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const futureIso = new Date(Date.now() + 30 * 60 * 1_000).toISOString();
+    let resetCalled = 0;
+    runtime.server
+      .on("GET", collectionPath, () =>
+        buildPoolView(
+          [
+            sampleAccount({
+              bucket_cooldowns: { gemini: futureIso },
+              id: "subacct_partial_bucket",
+              label: "Partial Cooldown AG",
+              runtime: "antigravity",
+              status: "ready",
+            }),
+          ],
+          true,
+        ),
+      )
+      .on("POST", resetPath, () => {
+        resetCalled += 1;
+        return Response.json(
+          sampleAccount({
+            bucket_cooldowns: {},
+            id: "subacct_partial_bucket",
+            label: "Partial Cooldown AG",
+            runtime: "antigravity",
+            status: "ready",
+          }),
+        );
+      });
+
+    renderPanel(runtime, "antigravity");
+
+    const resetBtn = await screen.findByRole("button", {
+      name: "Reset cooldown for Partial Cooldown AG",
+    });
+    fireEvent.click(resetBtn);
+    await waitFor(() => {
+      expect(resetCalled).toBe(1);
+    });
+  });
 });

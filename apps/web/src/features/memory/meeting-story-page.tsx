@@ -58,10 +58,14 @@ export function MeetingStoryPage() {
   }, [matched]);
   const featured = told === null ? undefined : sentences[told];
 
+  const backTo = listed
+    ? meetingPath(tenantId, entryId)
+    : `/t/${encodeURIComponent(tenantId)}/library?tab=meetings`;
+
   return (
     <LibrarySubpageShell
       backLabel={t(m.backToMeeting)}
-      backTo={meetingPath(tenantId, entryId)}
+      backTo={backTo}
       subtitle={t(m.tellStorySubtitle, { meeting: title })}
       title={t(m.tellStoryTitle)}
     >

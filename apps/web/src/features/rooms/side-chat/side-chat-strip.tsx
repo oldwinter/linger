@@ -83,6 +83,7 @@ interface RenameState {
 
 interface RecapState {
   archive: boolean;
+  directRoomId: string;
   error: string | null;
   summary: string;
   target: SideChatTarget;
@@ -104,7 +105,7 @@ type StripUiAction =
   | { kind: "set-rename-draft"; draft: string }
   | { kind: "cancel-rename" }
   | { kind: "clear-rename-if-archived"; ids: ReadonlySet<string> }
-  | { kind: "open-recap"; target: SideChatTarget }
+  | { kind: "open-recap"; directRoomId: string; target: SideChatTarget }
   | { kind: "set-recap-summary"; summary: string }
   | { kind: "set-recap-archive"; archive: boolean }
   | { kind: "set-recap-error"; error: string | null }
@@ -171,6 +172,7 @@ function stripUiReducer(
         contextMenu: null,
         recap: {
           archive: true,
+          directRoomId: action.directRoomId,
           error: null,
           summary: "",
           target: action.target,
@@ -234,6 +236,7 @@ export function SideChatStrip({
   const activeRename = ui.rename?.roomId === currentRoom.id ? ui.rename : null;
   const activeContextMenu =
     ui.contextMenu?.roomId === currentRoom.id ? ui.contextMenu : null;
+  const activeRecap = ui.recap?.directRoomId === directRoomId ? ui.recap : null;
   const renameTargetId = activeRename?.target.id ?? null;
 
   useEffect(() => {
@@ -563,6 +566,7 @@ export function SideChatStrip({
         label: t(sideChatMessages.recapAction),
         onSelect: () =>
           dispatch({
+            directRoomId,
             kind: "open-recap",
             target: { id: item.id, title: item.title },
           }),
@@ -903,6 +907,7 @@ export function SideChatStrip({
                   disabled={currentRoom.direct_peer_active === false}
                   onClick={() =>
                     dispatch({
+                      directRoomId,
                       kind: "open-recap",
                       target: {
                         id: currentRoom.id,
@@ -974,7 +979,7 @@ export function SideChatStrip({
         />
       ) : null}
 
-      {ui.recap ? (
+      {activeRecap ? (
         <ModalDialog
           description={t(sideChatMessages.recapDialogDescription)}
           footer={
@@ -991,11 +996,10 @@ export function SideChatStrip({
                 disabled={recapMutation.isPending}
                 loading={recapMutation.isPending}
                 onClick={() => {
-                  if (!ui.recap) return;
                   recapMutation.mutate({
-                    archive: ui.recap.archive,
-                    sideChatId: ui.recap.target.id,
-                    summary: ui.recap.summary,
+                    archive: activeRecap.archive,
+                    sideChatId: activeRecap.target.id,
+                    summary: activeRecap.summary,
                   });
                 }}
                 tone="primary"
@@ -1008,13 +1012,13 @@ export function SideChatStrip({
           size="sm"
           title={t(sideChatMessages.recapDialogTitle)}
         >
-          <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-3 px-5 py-4">
             <p
               className="truncate text-xs font-medium text-app-muted"
               data-testid="side-chat-recap-target"
-              title={ui.recap.target.title}
+              title={activeRecap.target.title}
             >
-              {ui.recap.target.title}
+              {activeRecap.target.title}
             </p>
             <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
               <span>{t(sideChatMessages.recapSummaryLabel)}</span>
@@ -1029,12 +1033,12 @@ export function SideChatStrip({
                   })
                 }
                 placeholder={t(sideChatMessages.recapSummaryPlaceholder)}
-                value={ui.recap.summary}
+                value={activeRecap.summary}
               />
             </label>
             <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
               <input
-                checked={ui.recap.archive}
+                checked={activeRecap.archive}
                 className="size-4 rounded border-border accent-primary"
                 data-testid="side-chat-recap-archive-checkbox"
                 onChange={(event) =>
@@ -1047,9 +1051,9 @@ export function SideChatStrip({
               />
               <span>{t(sideChatMessages.recapArchiveCheckbox)}</span>
             </label>
-            {ui.recap.error ? (
+            {activeRecap.error ? (
               <p className="text-xs text-destructive" role="alert">
-                {ui.recap.error}
+                {activeRecap.error}
               </p>
             ) : null}
           </div>

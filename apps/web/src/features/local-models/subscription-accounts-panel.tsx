@@ -638,7 +638,11 @@ export function SubscriptionAccountsPanel({
                           </>
                         ) : null}
                         {account.status === "rate_limited" ||
-                        account.status === "auth_expired" ? (
+                        account.status === "auth_expired" ||
+                        minBucketCooldownRemainingMs(
+                          account.bucket_cooldowns,
+                          nowMs,
+                        ) !== null ? (
                           <Button
                             aria-label={t(m.subscriptionPoolResetCooldownAria, {
                               label: account.label,

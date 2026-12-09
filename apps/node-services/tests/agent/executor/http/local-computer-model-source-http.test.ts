@@ -336,4 +336,42 @@ describe("Agent Management model-source routes", () => {
       message: detail,
     });
   });
+
+  it("accepts all 7 subscription runtimes on model-source apply (#696 regression)", async () => {
+    const runtimes = [
+      "claude",
+      "codex",
+      "antigravity",
+      "gemini",
+      "cursor",
+      "opencode",
+      "hermes",
+    ] as const;
+
+    for (const runtime of runtimes) {
+      const fn = vi.fn(async () => ({
+        status: {
+          ...sampleStatus,
+          mode: "subscription" as const,
+          runtime,
+        },
+      }));
+      const app = buildTestApp(
+        fn as unknown as Parameters<typeof buildTestApp>[0],
+      );
+      const res = await app.request(basePath, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "subscription", runtime }),
+      });
+      expect(res.status, `runtime=${runtime}`).toBe(200);
+      expect(fn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "apply",
+          mode: "subscription",
+          runtime,
+        }),
+      );
+    }
+  });
 });

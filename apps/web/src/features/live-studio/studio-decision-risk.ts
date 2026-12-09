@@ -82,6 +82,32 @@ export function classifyDecisionRisk(
   return "high";
 }
 
+/**
+ * Interactive non-binary cards that accept dedicated submission payloads
+ * (`submit` / `connected` / `done` / `skipped`) rather than `approve`/`deny`
+ * and must be completed inside the Room.
+ */
+export function isRoomOnlyInteractiveCard(card: DecisionMessageCard): boolean {
+  return (
+    card.kind === "question" ||
+    card.kind === "profile_setup_apps" ||
+    card.kind === "profile_setup_sources"
+  );
+}
+
+/**
+ * Whether the compact Studio drawer can submit a bare `{ decision: "deny" }`
+ * without a comment or custom payload. `room_creation` requires a deny comment
+ * on TeamHub (`decisions.go`), and interactive question/setup cards do not
+ * accept `deny` at all.
+ */
+export function canDenyFromStudioDrawer(card: DecisionMessageCard): boolean {
+  if (isRoomOnlyInteractiveCard(card) || card.kind === "room_creation") {
+    return false;
+  }
+  return true;
+}
+
 export function decisionDrawerTitle(
   card: DecisionMessageCard,
   t: Translate,

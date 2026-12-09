@@ -1208,4 +1208,142 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     ).toHaveTextContent("While you slept · 0h 0m active");
     expect(await screen.findByTestId("timelapse-canvas")).toBeVisible();
   });
+
+  it("withholds broken Decline & high-risk warning for question cards, hides no-comment Decline for room_creation, and avoids cross-agent room fallback", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () => ({
+        generated_at: "2026-12-09T07:00:00Z",
+        tenant_id: "tenant-northstar",
+        agents: [
+          {
+            actor_id: "actor-q",
+            decision_id: "dec-q",
+            display_name: "Question Agent",
+            role: "Researcher",
+            room_id: "room-shared",
+            room_name: "Shared Room",
+            state: "needs_you",
+            status_text: "Needs answer",
+            updated_at: "2026-12-09T07:00:00Z",
+          },
+          {
+            actor_id: "actor-rc",
+            decision_id: "dec-rc",
+            display_name: "Room Creator",
+            role: "Coordinator",
+            room_id: "room-shared",
+            room_name: "Shared Room",
+            state: "needs_you",
+            status_text: "Wants to create Room",
+            updated_at: "2026-12-09T07:00:00Z",
+          },
+          {
+            actor_id: "actor-bystander",
+            display_name: "Bystander Agent",
+            role: "Observer",
+            room_id: "room-shared",
+            room_name: "Shared Room",
+            state: "needs_you",
+            status_text: "Waiting on something else",
+            updated_at: "2026-12-09T07:00:00Z",
+          },
+        ],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", () =>
+        makeOvernightTimelapse(true),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        decisions: [
+          {
+            card: {
+              id: "dec-q",
+              kind: "question",
+              question: {
+                questions: [{ options: ["A", "B"], question: "Pick one" }],
+              },
+              requester: {
+                display_name: "Question Agent",
+                id: "actor-q",
+                kind: "agent",
+              },
+              status: "pending",
+              title: "Choose launch track",
+              version: 1,
+            },
+            decision_id: "dec-q",
+            message_id: "msg-q",
+            room_id: "room-shared",
+            room_name: "Shared Room",
+          },
+          {
+            card: {
+              id: "dec-rc",
+              kind: "room_creation",
+              requester: {
+                display_name: "Room Creator",
+                id: "actor-rc",
+                kind: "agent",
+              },
+              room_creation: {
+                brief: "Ship launch checklist",
+                name: "Launch War Room",
+              },
+              status: "pending",
+              title: "Create Launch War Room",
+              version: 1,
+            },
+            decision_id: "dec-rc",
+            message_id: "msg-rc",
+            room_id: "room-shared",
+            room_name: "Shared Room",
+          },
+        ],
+        waiting_work_items: [],
+      }));
+
+    renderStudio(runtime);
+
+    // 1. Question card: no Approve, no Decline, no scary high-risk code-diff box, clean Open in Room link.
+    fireEvent.click(await screen.findByTestId("studio-desk-actor-q"));
+    const qDrawer = await screen.findByTestId("live-studio-approval-drawer");
+    expect(
+      await within(qDrawer).findByText("Choose launch track"),
+    ).toBeVisible();
+    expect(
+      within(qDrawer).queryByTestId("high-risk-review-guard"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(qDrawer).queryByRole("button", { name: "Approve" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(qDrawer).queryByRole("button", { name: "Decline" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(qDrawer).getByRole("link", { name: "Open in Room" }),
+    ).toBeVisible();
+
+    // 2. room_creation card: keeps Approve, omits bare Decline (which TeamHub 400s without a comment).
+    fireEvent.click(screen.getByTestId("studio-desk-actor-rc"));
+    const rcDrawer = await screen.findByTestId("live-studio-approval-drawer");
+    expect(
+      await within(rcDrawer).findByText("Create Launch War Room"),
+    ).toBeVisible();
+    expect(
+      within(rcDrawer).getByRole("button", { name: "Approve" }),
+    ).toBeVisible();
+    expect(
+      within(rcDrawer).queryByRole("button", { name: "Decline" }),
+    ).not.toBeInTheDocument();
+
+    // 3. Bystander Agent in the same Room must NOT display Question Agent's or Room Creator's decision.
+    fireEvent.click(screen.getByTestId("studio-desk-actor-bystander"));
+    const bDrawer = await screen.findByTestId("live-studio-approval-drawer");
+    expect(
+      within(bDrawer).queryByText("Choose launch track"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(bDrawer).queryByText("Create Launch War Room"),
+    ).not.toBeInTheDocument();
+  });
 });

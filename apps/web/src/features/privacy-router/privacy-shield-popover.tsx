@@ -163,7 +163,7 @@ export function PrivacyAirlockControls({
     useState<GlossaryEntry | null>(null);
 
   const activeCategories = ENTITY_CATEGORIES.filter(
-    (category) => (sessionAudit.entity_counts[category] ?? 0) > 0,
+    (category) => (sessionAudit?.entity_counts?.[category] ?? 0) > 0,
   );
 
   function handleSelectPolicyMode(value: string) {
@@ -267,15 +267,15 @@ export function PrivacyAirlockControls({
                   {decision.endpoint}
                 </span>
                 {ENTITY_CATEGORIES.filter(
-                  (cat) => (decision.entity_counts[cat] ?? 0) > 0,
+                  (cat) => (decision.entity_counts?.[cat] ?? 0) > 0,
                 ).map((cat) => (
                   <StatusPill key={cat} tone="danger">
                     {t(categoryMessage(cat))} ×
-                    {String(decision.entity_counts[cat] ?? 0)}
+                    {String(decision.entity_counts?.[cat] ?? 0)}
                   </StatusPill>
                 ))}
               </div>
-              {decision.reason.trim() ? (
+              {typeof decision.reason === "string" && decision.reason.trim() ? (
                 <p
                   className="break-words text-xs text-app-muted"
                   data-privacy-decision-reason="true"
