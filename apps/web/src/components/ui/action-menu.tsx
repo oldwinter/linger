@@ -243,24 +243,34 @@ export function ActionMenu({
       }
       closeMenuFromListener();
     };
-    const closeHoverOnEscape = (event: globalThis.KeyboardEvent) => {
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
       if (
-        openOnHover &&
-        event.key === "Escape" &&
-        !menuRef.current?.contains(event.target as Node) &&
-        !submenuRef.current?.contains(event.target as Node)
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229
       ) {
-        event.preventDefault();
-        closeMenuFromListener();
+        return;
+      }
+      if (
+        menuRef.current?.contains(event.target as Node) ||
+        submenuRef.current?.contains(event.target as Node)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      closeMenuFromListener();
+      if (!openOnHover) {
+        triggerRef.current?.focus();
       }
     };
     document.addEventListener("pointerdown", closeOutside);
-    document.addEventListener("keydown", closeHoverOnEscape);
+    document.addEventListener("keydown", closeOnEscape);
     window.addEventListener("resize", closeOnViewportLayoutChange);
     window.addEventListener("scroll", closeOnViewportLayoutChange, true);
     return () => {
       document.removeEventListener("pointerdown", closeOutside);
-      document.removeEventListener("keydown", closeHoverOnEscape);
+      document.removeEventListener("keydown", closeOnEscape);
       window.removeEventListener("resize", closeOnViewportLayoutChange);
       window.removeEventListener("scroll", closeOnViewportLayoutChange, true);
     };

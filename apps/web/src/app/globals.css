@@ -2884,11 +2884,16 @@ a[href][aria-disabled="true"],
 }
 
 /* Connectivity and runtime notices above the composer expand in instead of
-   shoving the timeline up when they appear. */
+   shoving the timeline up when they appear. Clip overflow only during the
+   entrance keyframes so settled notices never hide focus rings or popovers. */
 @keyframes room-notice-enter {
   from {
     max-height: 0;
     opacity: 0;
+    overflow: hidden;
+  }
+  99% {
+    overflow: hidden;
   }
   to {
     max-height: 240px;
@@ -2897,7 +2902,6 @@ a[href][aria-disabled="true"],
 }
 
 .room-notice-enter {
-  overflow: hidden;
   animation: room-notice-enter 0.22s cubic-bezier(0.1, 0.9, 0.2, 1);
 }
 
