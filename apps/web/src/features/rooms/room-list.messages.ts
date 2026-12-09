@@ -7,6 +7,7 @@ export const roomListMessages = defineMessages("roomList", {
   quickAccess: "Quick access",
   messages: "Messages",
   hideChatList: "Hide Chat list",
+  hideChatListShortcut: "Hide Chat list ({shortcut})",
   search: "Search",
   searchShortcut: "Search ({shortcut})",
   deleted: "Deleted",

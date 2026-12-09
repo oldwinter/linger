@@ -58,6 +58,11 @@ import {
   useNeedsYouInbox,
 } from "./action-center/use-needs-you-inbox";
 import { useRecentlyCompletedTasks } from "./action-center/use-recently-completed-tasks";
+import {
+  chatListToggleShortcutLabel,
+  useChatListToggleFocusBridge,
+  useChatListToggleShortcut,
+} from "./chat-list-toggle-focus-bridge";
 import { roomListMessages } from "./room-list.messages";
 import { navigationMessages } from "./room-navigation.messages";
 import { useRoomActivity } from "./use-room-activity";
@@ -347,9 +352,22 @@ export function RoomNavigation({
     tenantId: tenant.id,
     ttlMs: ACTION_CENTER_COMPLETED_TTL_MS,
   });
+  const chatListToggleRef = useRef<HTMLButtonElement>(null);
+  const chatListToggleAnchorRef = useRef<HTMLSpanElement>(null);
+  useChatListToggleFocusBridge({
+    anchorRef: chatListToggleAnchorRef,
+    enabled: Boolean(showChatListToggle && chatListToggleHost),
+    toggleRef: chatListToggleRef,
+  });
+  useChatListToggleShortcut(handleToggleChatList, {
+    enabled: showChatListToggle,
+    toggleRef: chatListToggleRef,
+  });
+  const chatListShortcut = chatListToggleShortcutLabel();
   const chatListToggle = showChatListToggle ? (
     <button
       aria-expanded={secondaryNavigationVisible}
+      aria-keyshortcuts="Control+\ Meta+\"
       aria-label={t(
         secondaryNavigationVisible
           ? roomListMessages.hideChatList
@@ -363,10 +381,13 @@ export function RoomNavigation({
       data-testid="chat-list-toggle"
       data-voice-close={secondaryNavigationVisible || undefined}
       onClick={handleToggleChatList}
+      ref={chatListToggleRef}
+      tabIndex={chatListToggleHost ? -1 : undefined}
       title={t(
         secondaryNavigationVisible
-          ? roomListMessages.hideChatList
-          : navigationMessages.showChatList,
+          ? roomListMessages.hideChatListShortcut
+          : navigationMessages.showChatListShortcut,
+        { shortcut: chatListShortcut },
       )}
       type="button"
     >
@@ -553,6 +574,15 @@ export function RoomNavigation({
             {accountMenu}
           </div>
         </nav>
+        {/* Marks the visual Tab position of the portaled chat-list toggle
+            immediately after the primary rail without disrupting trailing
+            DOM order for Electron inset drag regions (#622). */}
+        <span
+          aria-hidden="true"
+          className="hidden"
+          data-chat-list-toggle-focus-anchor=""
+          ref={chatListToggleAnchorRef}
+        />
 
         {secondaryMounted ? (
           <div

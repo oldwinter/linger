@@ -1455,8 +1455,50 @@ describe("Room shell Tenant transition", () => {
       expect(roomHeaderSlot).not.toBeNull();
       expect(roomHeaderSlot).toHaveAttribute("data-desktop-no-drag");
       assertToggleFollowsAllDragRegions(toggle);
+      // Portaled toggle stays last in DOM for Chromium drag regions, while
+      // leaving the trailing Tab slot and bridging focus after primary nav (#622).
+      expect(toggle).toHaveAttribute("tabindex", "-1");
+      expect(toggle).toHaveAttribute("aria-keyshortcuts", "Control+\\ Meta+\\");
 
-      // Expand from collapsed state via the persistent button.
+      const accountMenuButton = screen.getByRole("button", {
+        name: "Account menu",
+      });
+      accountMenuButton.focus();
+      fireEvent.keyDown(accountMenuButton, { key: "Tab" });
+      expect(document.activeElement).toBe(toggle);
+      fireEvent.keyDown(toggle, { key: "Tab", shiftKey: true });
+      expect(document.activeElement).toBe(accountMenuButton);
+
+      // Expand from collapsed state via Cmd+\ shortcut as well as click.
+      fireEvent.keyDown(window, { key: "\\", metaKey: true });
+      expect(
+        await screen.findByRole("navigation", { name: "Room navigation" }),
+      ).toBeVisible();
+      await waitFor(() =>
+        expect(
+          document.querySelector(".secondary-navigation-viewport"),
+        ).toHaveAttribute("data-open", "true"),
+      );
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+      // Forward Tab from expanded toggle moves into secondary navigation.
+      toggle.focus();
+      fireEvent.keyDown(toggle, { key: "Tab" });
+      const secondaryNav = document.querySelector(
+        ".secondary-navigation-viewport",
+      );
+      expect(secondaryNav).toContainElement(
+        document.activeElement as HTMLElement,
+      );
+      fireEvent.keyDown(document.activeElement as HTMLElement, {
+        key: "Tab",
+        shiftKey: true,
+      });
+      expect(document.activeElement).toBe(toggle);
+
+      // Collapse and expand via the persistent button, preserving focus on toggle.
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
       toggle.focus();
       fireEvent.click(toggle);
       expect(

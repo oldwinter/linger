@@ -8,6 +8,7 @@ export const navigationMessages = defineMessages("navigation", {
   collapseSidebar: "Collapse sidebar",
   expandSidebar: "Expand sidebar",
   showChatList: "Show Chat list",
+  showChatListShortcut: "Show Chat list ({shortcut})",
   messages: "Messages",
   library: "Library",
   wiki: "Wiki",

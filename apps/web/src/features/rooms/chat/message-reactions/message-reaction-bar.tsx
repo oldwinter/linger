@@ -139,7 +139,7 @@ export function MessageReactionBar({
                     names: reactors,
                   })}
                   aria-pressed={own}
-                  className="message-reaction-chip flex h-6 items-center gap-1 rounded-full border border-app-border bg-app-surface px-2 text-xs leading-none text-app-ink tabular-nums focus-visible:outline-2 focus-visible:outline-app-focus disabled:cursor-default"
+                  className="message-reaction-chip flex min-h-7 min-w-9 items-center justify-center gap-1 rounded-full border border-app-border bg-app-surface px-2.5 text-xs leading-none text-app-ink tabular-nums focus-visible:outline-2 focus-visible:outline-app-focus disabled:cursor-default max-md:min-h-9 max-md:min-w-10 max-md:px-3 [@media(pointer:coarse)]:min-h-9"
                   data-own-reaction={own || undefined}
                   data-reaction-id={reaction.reaction_id}
                   data-reactor-count={count}

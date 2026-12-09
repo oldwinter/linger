@@ -121,6 +121,45 @@ describe("narrow chat column container query layout", () => {
       /\.agent-model-switch-trigger-engine\s*\{[^}]*display:\s*none;/u,
     );
   });
+
+  it("stacks parallel Agent replies below 880px chat column width and switches to non-overlapping wide cards at >= 880px (#567)", () => {
+    const groupRule = findRuleBlock(globalsCss, ".parallel-replies-group");
+    const itemsRule = findRuleBlock(globalsCss, ".parallel-replies-items");
+    const toggleRule = findRuleBlock(
+      globalsCss,
+      ".parallel-replies-layout-toggle",
+    );
+    expect(groupRule).not.toBeNull();
+    expect(groupRule).toMatch(/border-left:\s*2px solid/u);
+    expect(itemsRule).not.toBeNull();
+    expect(itemsRule).toMatch(/grid-template-columns:\s*minmax\(0,\s*1fr\);/u);
+    expect(toggleRule).not.toBeNull();
+    expect(toggleRule).toMatch(/display:\s*none;/u);
+
+    const wideContainer = findAtRuleBlock(
+      globalsCss,
+      "@container (min-width: 880px)",
+    );
+    expect(wideContainer).not.toBeNull();
+    const wideBody = wideContainer!.body;
+
+    // Wide chat column exposes toggle, breaks out up to 1040px, and uses 2-column 16px-gap cards.
+    expect(wideBody).toMatch(
+      /\.parallel-replies-layout-toggle\s*\{[^}]*display:\s*inline-flex;/u,
+    );
+    expect(wideBody).toMatch(
+      /\.parallel-replies-group\[data-parallel-layout="columns"\]\s*\{[^}]*width:\s*min\(calc\(100cqi - 48px\),\s*1040px\);/u,
+    );
+    expect(wideBody).toMatch(
+      /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);[^}]*gap:\s*16px;/u,
+    );
+    // Card-contained header actions reclaim --message-actions-room and never overflow into neighbor column.
+    expect(wideBody).toMatch(/--message-actions-room:\s*0px;/u);
+    expect(wideBody).toMatch(/--chat-avatar-size:\s*24px;/u);
+    expect(wideBody).toMatch(
+      /\.message-row-actions\s*\{[^}]*position:\s*absolute;[^}]*right:\s*0;[^}]*left:\s*auto;/u,
+    );
+  });
 });
 
 function findRuleBlock(css: string, selector: string): string | null {

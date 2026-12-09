@@ -275,4 +275,54 @@ describe("fragment theme", () => {
     });
     expect(html).not.toContain("</style><script>alert(1)");
   });
+
+  it("resolves dark color-scheme from data-theme, class, or computed color-scheme (#613)", () => {
+    const darkDataRoot = document.createElement("div");
+    darkDataRoot.setAttribute("data-theme", "dark");
+    document.body.append(darkDataRoot);
+    expect(currentFragmentTheme(darkDataRoot).colorScheme).toBe("dark");
+    darkDataRoot.remove();
+
+    const darkClassRoot = document.createElement("div");
+    darkClassRoot.classList.add("dark");
+    document.body.append(darkClassRoot);
+    expect(currentFragmentTheme(darkClassRoot).colorScheme).toBe("dark");
+    darkClassRoot.remove();
+
+    const lightDataRoot = document.createElement("div");
+    lightDataRoot.setAttribute("data-theme", "light");
+    lightDataRoot.classList.add("dark");
+    document.body.append(lightDataRoot);
+    expect(currentFragmentTheme(lightDataRoot).colorScheme).toBe("light");
+    lightDataRoot.remove();
+
+    const darkStyleRoot = document.createElement("div");
+    darkStyleRoot.style.colorScheme = "dark";
+    document.body.append(darkStyleRoot);
+    expect(currentFragmentTheme(darkStyleRoot).colorScheme).toBe("dark");
+    darkStyleRoot.remove();
+  });
+
+  it("emits dark color-scheme and themed native form control rules without leaking non-custom properties (#613)", () => {
+    const html = hostedFragmentDocument(
+      '<form><select><option>10%</option></select><input type="date" /></form>',
+      {
+        ...defaultFragmentTheme,
+        colorScheme: "dark",
+        "--color-text-primary": "#e8e7e2",
+        "--color-background-primary": "#1e1e1b",
+        "--color-background-secondary": "#262622",
+      },
+    );
+
+    expect(html).toContain("color-scheme: dark;");
+    expect(html).not.toContain("color-scheme: light;");
+    expect(html).not.toContain("colorScheme:");
+    expect(html).toContain(
+      "background-color: var(--color-background-secondary);",
+    );
+    expect(html).toContain("color: var(--color-text-primary);");
+    expect(html).toContain(":where(option, optgroup)");
+    expect(html).toContain(htmlFragmentContentSecurityPolicy);
+  });
 });

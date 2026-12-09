@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
+import { resetThemeForTest, setThemePreference } from "@/app/theme";
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import {
@@ -281,6 +282,42 @@ describe("MessageHtmlFragment", () => {
       if (firstScriptOrTitle) {
         expect(cspIdx).toBeLessThan(children.indexOf(firstScriptOrTitle));
       }
+    }
+  });
+
+  it("syncs iframe color-scheme when the app theme toggles or document data-theme mutates (#613)", async () => {
+    try {
+      setThemePreference("dark");
+      render(
+        <MessageHtmlFragment
+          html={"<form><select><option>Rollout 10%</option></select></form>"}
+          title="Theme-aware card"
+        />,
+      );
+
+      const frame = screen.getByTitle("Theme-aware card");
+      expect(frame.getAttribute("srcdoc")).toContain("color-scheme: dark;");
+      expect(frame.getAttribute("srcdoc")).toContain(
+        htmlFragmentContentSecurityPolicy,
+      );
+
+      act(() => {
+        setThemePreference("light");
+      });
+      expect(frame.getAttribute("srcdoc")).toContain("color-scheme: light;");
+
+      // Direct attribute mutation (e.g., host chrome / DevTools toggle) also updates srcdoc.
+      await act(async () => {
+        document.documentElement.setAttribute("data-theme", "dark");
+        await Promise.resolve();
+      });
+      await vi.waitFor(() => {
+        expect(frame.getAttribute("srcdoc")).toContain("color-scheme: dark;");
+      });
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+      document.documentElement.style.colorScheme = "";
+      resetThemeForTest();
     }
   });
 });

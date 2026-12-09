@@ -7,6 +7,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useInRouterContext, useNavigate } from "react-router";
+import { useTheme } from "@/app/theme";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import {
@@ -49,6 +50,12 @@ function downloadFragmentFile(title: string, html: string) {
   URL.revokeObjectURL(url);
 }
 
+function readDocumentThemeKey(): string {
+  if (typeof document === "undefined") return "light";
+  const root = document.documentElement;
+  return `${root.getAttribute("data-theme") ?? ""}|${root.className}|${root.style.colorScheme ?? ""}`;
+}
+
 export function MessageHtmlFragment({
   html,
   pinContext,
@@ -58,11 +65,34 @@ export function MessageHtmlFragment({
   pinContext?: FragmentPinContext;
   title: string;
 }) {
-  // The fragment takes the app's theme values, so its colors and font match.
-  const source = useMemo(
-    () => hostedFragmentDocument(html, currentFragmentTheme(), appFontFaces()),
-    [html],
-  );
+  const { resolved: resolvedTheme } = useTheme();
+  const [domThemeKey, setDomThemeKey] = useState(readDocumentThemeKey);
+
+  useEffect(() => {
+    if (
+      typeof document === "undefined" ||
+      typeof MutationObserver !== "function"
+    ) {
+      return;
+    }
+    const target = document.documentElement;
+    const observer = new MutationObserver(() => {
+      setDomThemeKey(readDocumentThemeKey());
+    });
+    observer.observe(target, {
+      attributes: true,
+      attributeFilter: ["data-theme", "class", "style"],
+    });
+    return () => observer.disconnect();
+  }, []);
+
+  // The fragment takes the app's theme values, so its colors and font match
+  // and stay synchronized when the user switches light/dark mode.
+  const source = useMemo(() => {
+    void resolvedTheme;
+    void domThemeKey;
+    return hostedFragmentDocument(html, currentFragmentTheme(), appFontFaces());
+  }, [domThemeKey, html, resolvedTheme]);
   return (
     <HtmlFragmentFrame
       pinContext={pinContext}

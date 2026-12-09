@@ -1083,7 +1083,7 @@ describe("Room Message timeline cards", () => {
     expect(screen.getByText("2 replies")).toBeVisible();
     expect(
       screen.getByRole("button", { name: "Open thread, 2 replies" }),
-    ).toHaveClass("h-6", "bg-muted");
+    ).toHaveClass("min-h-7", "bg-muted");
     expect(
       screen
         .getByRole("button", { name: "Open thread, 2 replies" })
