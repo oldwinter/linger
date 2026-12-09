@@ -292,6 +292,9 @@ describe("teamhub-cli property invariants (0ec2159c9, 1ca578d95, 780b7adf7, 9b70
   });
 
   describe("teamhub-cli-unknown-command-option-sanitization (9b702999b)", () => {
+    const EMPTY_UNKNOWN_COMMAND_RE =
+      /^Unknown command ""\.(?: Run teamhub --help for the command list\.)?$/;
+
     it("always returns usage CliError, never emits empty Unknown command, and sanitizes/caps unknown options", () => {
       const controlCharArb = fc.constantFrom(
         "\x00",
@@ -336,7 +339,7 @@ describe("teamhub-cli property invariants (0ec2159c9, 1ca578d95, 780b7adf7, 9b70
             const error = unknownCommand(args);
             expect(error).toBeInstanceOf(CliError);
             expect(error.code).toBe("usage");
-            expect(error.message).not.toMatch(/^Unknown command ""\./);
+            expect(error.message).not.toMatch(EMPTY_UNKNOWN_COMMAND_RE);
 
             const firstFlagIdx = args.findIndex((arg) => arg.startsWith("-"));
             const wordsBeforeFlag = args.slice(
@@ -362,11 +365,33 @@ describe("teamhub-cli property invariants (0ec2159c9, 1ca578d95, 780b7adf7, 9b70
                   "No command given. Run teamhub --help for the command list.",
                 );
               }
+            } else {
+              const match =
+                /^Unknown command "([\s\S]+)"\.(?: Run teamhub --help for the command list\.)?$/u.exec(
+                  error.message,
+                );
+              expect(match).not.toBeNull();
+              expect(match![1]!.trim().length).toBeGreaterThan(0);
             }
           },
         ),
         { numRuns: 300 },
       );
+    });
+
+    it("accepts non-empty tokens beginning with quote-dot while still rejecting truly empty Unknown command messages", () => {
+      const error = unknownCommand(['". ']);
+      expect(error).toBeInstanceOf(CliError);
+      expect(error.code).toBe("usage");
+      expect(error.message).toBe(
+        'Unknown command "".". Run teamhub --help for the command list.',
+      );
+      expect(error.message).not.toMatch(EMPTY_UNKNOWN_COMMAND_RE);
+
+      expect('Unknown command "".').toMatch(EMPTY_UNKNOWN_COMMAND_RE);
+      expect(
+        'Unknown command "". Run teamhub --help for the command list.',
+      ).toMatch(EMPTY_UNKNOWN_COMMAND_RE);
     });
   });
 

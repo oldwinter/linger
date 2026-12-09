@@ -754,7 +754,7 @@ describe("independent CLI local files", () => {
           status: "downloaded",
           document_id: "document_ro",
           version_id: "rev_ro",
-          file_path: target,
+          file_path: await realpath(target),
         });
         expect(emit.mock.calls[0]![0]).not.toHaveProperty("save_command");
       }
