@@ -1,5 +1,4 @@
 import os from "node:os";
-import path from "node:path";
 
 import { z } from "zod";
 
@@ -22,7 +21,9 @@ import {
 import { loginForDedicatedSession } from "../companion/standalone.js";
 import {
   LOCAL_INSTANCE,
-  proveLocalServer,
+  LocalServerUnverifiedError,
+  SignInRejectedError,
+  mintLocalIdentitySessionCookie,
   type LocalServerModule,
 } from "../local-server.js";
 import type { Module, ModuleContext } from "../modules.js";
@@ -72,8 +73,8 @@ const commandSchema = z.discriminatedUnion("op", [
 ]);
 
 interface ResolvedLocalEndpoints {
+  readonly origin: string;
   readonly webOrigin: string;
-  readonly teamhubUrl: string;
   readonly root: string;
 }
 
@@ -82,7 +83,8 @@ export interface TailscaleMeshModuleOptions {
   readonly localServer?: Pick<
     LocalServerModule,
     "home" | "hasLocalInstance" | "account" | "switchToLocalServer"
-  >;
+  > &
+    Partial<Pick<LocalServerModule, "activeHome">>;
   readonly setSessionCookie?: (
     hubUrl: string,
     sessionCookie: string,
@@ -439,7 +441,8 @@ export class TailscaleMeshModule implements Module {
     if (!serverUrl) return false;
     if (
       this.#localEndpoints &&
-      sameOrigin(this.#localEndpoints.webOrigin, serverUrl)
+      (sameOrigin(this.#localEndpoints.origin, serverUrl) ||
+        sameOrigin(this.#localEndpoints.webOrigin, serverUrl))
     ) {
       return true;
     }
@@ -494,7 +497,8 @@ export class TailscaleMeshModule implements Module {
     }
     if (
       this.#localEndpoints &&
-      sameOrigin(this.#localEndpoints.webOrigin, hubUrl)
+      (sameOrigin(this.#localEndpoints.origin, hubUrl) ||
+        sameOrigin(this.#localEndpoints.webOrigin, hubUrl))
     ) {
       return true;
     }
@@ -571,7 +575,8 @@ export class TailscaleMeshModule implements Module {
     }
 
     this.#hasLocalInstance = await local.hasLocalInstance().catch(() => false);
-    const home = local.home;
+    const home =
+      (await local.activeHome?.().catch(() => undefined)) ?? local.home;
     const instance = await loadInstance({ name: LOCAL_INSTANCE, home }).catch(
       () => undefined,
     );
@@ -581,9 +586,9 @@ export class TailscaleMeshModule implements Module {
       return;
     }
     this.#localEndpoints = {
+      origin: instance.origin,
       webOrigin: `http://127.0.0.1:${ports.web}`,
-      teamhubUrl: `http://127.0.0.1:${ports.teamhub}`,
-      root: path.join(home, "instances", LOCAL_INSTANCE),
+      root: instance.root,
     };
   }
 
@@ -697,14 +702,30 @@ export class TailscaleMeshModule implements Module {
       return undefined;
     }
     try {
-      const account = await local.account();
       const identity = await readLocalIdentity({ root: endpoints.root });
-      await proveLocalServer(
-        { origin: endpoints.webOrigin, ...identity },
-        this.#fetcher,
-      );
+      const serverIdentity = { origin: endpoints.origin, ...identity };
+      try {
+        const cookie = await mintLocalIdentitySessionCookie(
+          serverIdentity,
+          this.#fetcher,
+        );
+        if (!cookie) {
+          throw new Error(
+            "Local TeamHub did not return a session cookie for /v0/local/session.",
+          );
+        }
+        return cookie;
+      } catch (error) {
+        if (!(error instanceof SignInRejectedError && error.status === 404)) {
+          throw error;
+        }
+      }
+      // Fall back to local-account.json password login only for older TeamHub
+      // builds that do not expose POST /v0/local/session (404). Server identity
+      // was already verified by proveLocalServer inside mintLocalIdentitySessionCookie.
+      const account = await local.account();
       const minted = await loginForDedicatedSession(
-        endpoints.teamhubUrl,
+        identity.teamhub,
         account.email,
         account.password,
         this.#fetcher,
@@ -713,6 +734,11 @@ export class TailscaleMeshModule implements Module {
     } catch (error) {
       this.#ctx?.log.warn("tailscale_mesh.mint_session_failed", {
         error: error instanceof Error ? error.message : String(error),
+        ...(error instanceof LocalServerUnverifiedError
+          ? { reason: error.reason }
+          : error instanceof SignInRejectedError
+            ? { status: error.status }
+            : {}),
       });
       return undefined;
     }
