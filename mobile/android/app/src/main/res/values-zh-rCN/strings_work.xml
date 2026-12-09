@@ -193,13 +193,13 @@
     <!-- Pocket Notes Segment -->
     <string name="work_pocket_today_title">今日随手记</string>
     <string name="work_pocket_placeholder">随手记录想法、语音转写或今日待办…</string>
-    <string name="work_pocket_quick_add_placeholder">快速追加一行到今日笔记…</string>
+    <string name="work_pocket_quick_add_placeholder">快速追加一行到今日随手记…</string>
     <string name="work_pocket_quick_add_btn">追加</string>
     <string name="work_pocket_save_now">立即保存</string>
     <string name="work_pocket_retry_sync">立即同步</string>
-    <string name="work_pocket_structure_btn">整理笔记</string>
+    <string name="work_pocket_structure_btn">整理随手记</string>
     <string name="work_pocket_structuring">整理中…</string>
-    <string name="work_pocket_send_another_me">发给另一个我</string>
+    <string name="work_pocket_send_another_me">发给 Another Me</string>
     <string name="work_pocket_sending">发送中…</string>
 
     <string name="work_pocket_status_saved">已保存</string>
@@ -208,17 +208,17 @@
     <string name="work_pocket_status_conflict">有冲突</string>
     <string name="work_pocket_status_error">同步失败</string>
 
-    <string name="work_pocket_offline_banner">有 %1$d 条笔记修改正在离线队列中，恢复连接后将自动同步。</string>
-    <string name="work_pocket_conflict_banner">今日笔记已在其他设备上修改，请对比并选择要保留的版本。</string>
+    <string name="work_pocket_offline_banner">有 %1$d 条随手记修改正在离线队列中，恢复连接后将自动同步。</string>
+    <string name="work_pocket_conflict_banner">今日随手记已在其他设备上修改，请对比并选择要保留的版本。</string>
     <string name="work_pocket_conflict_preview_show">查看云端版本</string>
     <string name="work_pocket_conflict_preview_hide">收起云端版本</string>
     <string name="work_pocket_conflict_server_label">云端最新内容</string>
     <string name="work_pocket_conflict_server_empty">（云端为空）</string>
     <string name="work_pocket_reload_latest">载入云端最新</string>
     <string name="work_pocket_keep_mine">覆盖云端</string>
-    <string name="work_pocket_confirm_reload_title">载入云端笔记？</string>
+    <string name="work_pocket_confirm_reload_title">载入云端随手记？</string>
     <string name="work_pocket_confirm_reload_body">将用云端最新版本替换你当前的本地草稿。</string>
-    <string name="work_pocket_confirm_keep_title">覆盖云端笔记？</string>
+    <string name="work_pocket_confirm_keep_title">覆盖云端随手记？</string>
     <string name="work_pocket_confirm_keep_body">将用你当前的本地草稿覆盖云端较新的版本。</string>
 
     <string name="work_pocket_structure_sheet_title">结构化整理预览</string>
@@ -227,13 +227,13 @@
     <string name="work_pocket_structure_todos_label">行动项（%1$d）</string>
     <string name="work_pocket_structure_tags_label">标签</string>
     <string name="work_pocket_structure_apply">应用并保存</string>
-    <string name="work_pocket_toast_structured">已应用整理后的笔记</string>
-    <string name="work_pocket_toast_sent_another_me">已发送给另一个我</string>
+    <string name="work_pocket_toast_structured">已应用整理后的随手记</string>
+    <string name="work_pocket_toast_sent_another_me">已发送给 Another Me</string>
 
     <string name="work_pocket_history_title">历史记录（%1$d）</string>
     <string name="work_pocket_history_empty">暂无往日随手记。</string>
-    <string name="work_pocket_delete_title">删除笔记？</string>
+    <string name="work_pocket_delete_title">删除随手记？</string>
     <string name="work_pocket_delete_body">确定删除 %1$s 的随手记？</string>
-    <string name="work_pocket_delete_confirm">删除笔记</string>
-    <string name="work_pocket_toast_deleted">已删除 %1$s 的笔记</string>
+    <string name="work_pocket_delete_confirm">删除随手记</string>
+    <string name="work_pocket_toast_deleted">已删除 %1$s 的随手记</string>
 </resources>

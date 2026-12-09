@@ -130,7 +130,7 @@
     <string name="ops_byok_endpoint_placeholder">/chat/completions</string>
     <string name="ops_byok_model_id">模型 ID</string>
     <string name="ops_byok_model_id_placeholder">gpt-4o-mini</string>
-    <string name="ops_byok_api_key">API Key（仅保存在桌面端）</string>
+    <string name="ops_byok_api_key">API 密钥（仅保存在桌面端）</string>
     <string name="ops_byok_api_key_placeholder">sk-...</string>
     <string name="ops_byok_api_key_saved_placeholder">已在桌面端保存（留空则沿用）</string>
     <string name="ops_byok_test_btn">测试连接</string>

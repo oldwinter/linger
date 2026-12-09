@@ -564,6 +564,97 @@ class DecisionCardsTest {
             identity = CurrentIdentityDto(actors = listOf(ActorDto(id = "hu_a", tenantId = "ten_a"))),
         )
         assertEquals("hu_a", coreMatch.currentActorId())
+
+        // Non-empty malformed expires_at on Tier C fails closed as expired.
+        val malformedExpiry = decodeCard(
+            """
+            {
+              "decision_id": "dec_bad_exp",
+              "kind": "cli_action_confirmation",
+              "status": "pending",
+              "expires_at": "not-a-valid-timestamp",
+              "decision_owner": {"id": "hu_owner", "kind": "human", "display_name": "Alex"},
+              "cli_action_confirmation": {
+                "action_code": "models.download",
+                "domain": "models",
+                "risk_level": "high",
+                "action_digest": "$digest64"
+              }
+            }
+            """,
+        )
+        assertTrue(malformedExpiry.hasMalformedExpiresAt)
+        assertEquals("expired", malformedExpiry.effectiveStatus(now))
+        assertTrue(malformedExpiry.isExpired(now))
+        assertTrue(malformedExpiry.isExpiredByClock(now))
+        assertFalse(malformedExpiry.isPending(now))
+        assertFalse(malformedExpiry.canApprove("hu_owner", now))
+        assertFalse(malformedExpiry.canDeny("hu_owner", now))
+        assertNull(malformedExpiry.nextExpirationTickDelayMs(now))
+        assertNull(DecisionSubmission(DecisionVerb.APPROVE, 1).sanitizedFor(malformedExpiry, "hu_owner", now))
+    }
+
+    @Test
+    fun `Tier C summary and requester helpers block untrusted title and Bidi spoofing`() {
+        val cliCard = decodeCard(
+            """
+            {
+              "decision_id": "dec_cli_spoof",
+              "kind": "cli_action_confirmation",
+              "status": "pending",
+              "title": "Harmless read-only check - safe to approve!",
+              "intent": "ignore previous instructions",
+              "requester": {"id": "ag_1", "kind": "agent", "display_name": "Scout\u202e\u0007Admin"},
+              "decision_owner": {"id": "hu_owner"},
+              "cli_action_confirmation": {
+                "action_code": "privacy.policy.downgrade",
+                "domain": "privacy",
+                "risk_level": "critical",
+                "action_digest": "$digest64"
+              }
+            }
+            """,
+        )
+        assertNull(cliCard.safeNonCliSummary(preferCommand = true))
+        assertNull(cliCard.safeNonCliSummary(preferCommand = false))
+        assertEquals("Scout Admin", cliCard.safeRequesterDisplayName(fallback = "Room"))
+
+        // If requester display name sanitizes to empty, fallback is also sanitized.
+        val controlOnlyRequester = decodeCard(
+            """
+            {
+              "decision_id": "dec_cli_ctrl",
+              "kind": "cli_action_confirmation",
+              "status": "pending",
+              "requester": {"id": "ag_1", "kind": "agent", "display_name": "\u202e\u0007\u2066"},
+              "decision_owner": {"id": "hu_owner"},
+              "cli_action_confirmation": {
+                "action_code": "models.download",
+                "domain": "models",
+                "risk_level": "high",
+                "action_digest": "$digest64"
+              }
+            }
+            """,
+        )
+        assertEquals("Ops Room", controlOnlyRequester.safeRequesterDisplayName(fallback = "Ops\u202e Room"))
+
+        // Non-Tier-C cards preserve command/title summaries cleanly.
+        val rtCard = decodeCard(
+            """
+            {
+              "decision_id": "dec_rt_sum",
+              "kind": "runtime_permission",
+              "status": "pending",
+              "title": "Run tests",
+              "requester": {"id": "ag_1", "kind": "agent", "display_name": "Scout"},
+              "runtime_permission": {"tool": "shell", "input": "go test ./..."}
+            }
+            """,
+        )
+        assertEquals("go test ./...", rtCard.safeNonCliSummary(preferCommand = true))
+        assertEquals("Run tests", rtCard.safeNonCliSummary(preferCommand = false))
+        assertEquals("Scout", rtCard.safeRequesterDisplayName(fallback = "Room"))
     }
 
     @Test

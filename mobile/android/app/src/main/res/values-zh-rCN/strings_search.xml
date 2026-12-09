@@ -6,7 +6,7 @@
     <string name="search_everywhere">搜索全部消息</string>
     <string name="search_hint_title">在整个工作区中搜索</string>
     <string name="search_hint_body">查找消息、房间、文档和工作项。离线时仍可搜索已缓存的内容。</string>
-    <string name="search_unavailable">搜索需要 Linger 核心并连接主机。</string>
+    <string name="search_unavailable">搜索需要 LingerX 核心并连接主机。</string>
     <string name="search_section_messages">消息</string>
     <string name="search_section_rooms">房间</string>
     <string name="search_section_documents">文档</string>
