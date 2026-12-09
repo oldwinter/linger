@@ -57,6 +57,9 @@ type claudeTurn struct {
 	preTokens   *int64
 	background  bool
 	initSeen    bool
+	// resumeMissingConversation records that a cold --resume launch failed
+	// before init because Claude reported no stored conversation for ResumeID.
+	resumeMissingConversation bool
 	// apiError is the last synthetic API-error code an assistant frame
 	// carried in this turn.
 	apiError string

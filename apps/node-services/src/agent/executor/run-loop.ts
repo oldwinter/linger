@@ -1372,6 +1372,7 @@ export class RunLoop {
             return session;
           }));
 
+    const sessionBeforeStart = runtimeSessionIdentity(this.#runtimeSession);
     const providerStartAt = performance.now();
     const run = await this.#startProviderRun(execution, input, (queueAhead) => {
       if (providerReady || queueAhead === latestQueueAhead) return;
@@ -1392,11 +1393,15 @@ export class RunLoop {
     execution.run = run;
     const providerReadyAt = performance.now();
     this.#logProviderReady(execution, run, providerStartAt, providerReadyAt);
+    const sessionReplaced =
+      sessionBeforeStart !== "" &&
+      runtimeSessionIdentity(this.#runtimeSession) !== sessionBeforeStart;
     const active = await this.#activateExecution(
       execution,
       run,
       input,
       replyDelivery,
+      sessionReplaced,
     );
     this.#firstSessionRun = false;
     this.#previousSession = undefined;
@@ -1727,15 +1732,18 @@ export class RunLoop {
     run: AgentRun,
     input: AgentInput,
     replyDelivery: ReplyDelivery,
+    sessionReplaced = false,
   ): Promise<ActiveExecution> {
     const { runId, controller } = execution;
     if ((await this.#state.getLocalRun(runId))?.cancellationRequested) {
       run.cancel();
       controller.abort(new LocalRunCancellationRequestedError());
     }
-    if (execution.initializesRuntimeSession) {
+    if (execution.initializesRuntimeSession || sessionReplaced) {
       try {
-        requireRuntimeSessionThreadId(this.#runtimeSession);
+        if (execution.initializesRuntimeSession) {
+          requireRuntimeSessionThreadId(this.#runtimeSession);
+        }
         await this.#commitDurably(() =>
           this.#state.setRuntimeSession(this.#runtimeSession),
         );
@@ -2857,6 +2865,21 @@ class LocalRunLoopRetryableError extends Error {
     this.name = "LocalRunLoopRetryableError";
   }
 }
+
+const runtimeSessionIdentity = (session: RuntimeSession): string => {
+  if (typeof session !== "object" || session === null) return "";
+  const candidate = session as {
+    readonly threadId?: unknown;
+    readonly sessionId?: unknown;
+  };
+  if (typeof candidate.threadId === "string" && candidate.threadId.trim()) {
+    return `thread:${candidate.threadId.trim()}`;
+  }
+  if (typeof candidate.sessionId === "string" && candidate.sessionId.trim()) {
+    return `session:${candidate.sessionId.trim()}`;
+  }
+  return "";
+};
 
 const isRecoverableSessionFailure = (
   error: unknown,

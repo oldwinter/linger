@@ -2098,6 +2098,69 @@ describe("RemoteCodexProvider session compaction", () => {
     );
     await provider.close();
   });
+
+  it("updates a resumed session checkpoint immediately on run.started when Antigravity or Claude replaces a stale session", async () => {
+    for (const tc of [
+      {
+        runtimeType: "antigravity" as const,
+        initial: { threadId: "stale-agy-session" } as Record<string, unknown>,
+        replacementId: "healed-agy-session",
+        expected: { threadId: "healed-agy-session" },
+      },
+      {
+        runtimeType: "claude" as const,
+        initial: {
+          provider: "claude",
+          sessionId: "774cea04-2c61-4e4d-8b55-49c5a94d5b0f",
+          lingerMaterialized: true,
+        } as Record<string, unknown>,
+        replacementId: "11111111-2222-4333-8444-555555555555",
+        expected: {
+          provider: "claude",
+          sessionId: "11111111-2222-4333-8444-555555555555",
+          lingerMaterialized: true,
+        },
+      },
+    ]) {
+      const dispatcher: RunnerOperationDispatcher = {
+        async startOperation() {
+          return {
+            operationId: `op-${tc.runtimeType}`,
+            events: iterate<WireRunEvent>([
+              {
+                type: "run.started",
+                turn_id: "turn-healed",
+                session: { threadId: tc.replacementId, canYield: true },
+              },
+            ]),
+            result: Promise.reject(
+              new RunnerOperationError("cancelled", "User cancelled", false),
+            ),
+            input: async () => ({ turnId: "turn-healed" }),
+            cancel: async () => undefined,
+          };
+        },
+      };
+      const provider = createProvider(dispatcher, tc.runtimeType);
+      const session = await provider.resumeSession(
+        tc.initial,
+        sessionOptions(),
+      );
+      const run = await provider.startRun(
+        session,
+        { type: "text", text: "Continue" },
+        runSpec,
+      );
+      // Session identity is already updated on run.started before run.wait()
+      // settles or is cancelled.
+      expect(session).toEqual(tc.expected);
+      await expect(run.wait()).rejects.toBeInstanceOf(
+        ProviderRunInterruptedError,
+      );
+      expect(session).toEqual(tc.expected);
+      await provider.close();
+    }
+  });
 });
 
 const createProvider = (

@@ -491,14 +491,23 @@ func TestAntigravityResidentHotUpdateSystemPromptEdgeCases(t *testing.T) {
 		}
 
 		r2, err := h.runtime().Start(t.Context(), "t2", RunSpec{
-			Dir: h.dir, ResumeID: out1.SessionID, SystemPrompt: "v2",
+			Dir: h.dir, ResumeID: out1.SessionID, SystemPrompt: "v2", ExposeTurnStarted: true,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, out2 := drainAgy(t, r2)
+		ev2, out2 := drainAgy(t, r2)
 		if out2.Status != statusCompleted || out2.SessionID == "" || out2.SessionID == out1.SessionID || out2.FailureCode != "" {
 			t.Fatalf("turn2=%+v, want completed self-healed session distinct from %q", out2, out1.SessionID)
+		}
+		var starts2 []Event
+		for _, ev := range ev2 {
+			if ev.Kind == EventStatus && ev.TurnID != "" {
+				starts2 = append(starts2, ev)
+			}
+		}
+		if len(starts2) != 1 || starts2[0].SessionID != out2.SessionID {
+			t.Fatalf("starts2=%+v, want single run.started carrying replacement session %q", starts2, out2.SessionID)
 		}
 		if got := len(h.requests()["session/new"]); got != 2 {
 			t.Fatalf("session/new count=%d, want 2 (initial + stale-resume fallback)", got)

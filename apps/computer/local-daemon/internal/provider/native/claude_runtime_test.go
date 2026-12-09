@@ -1,6 +1,7 @@
 package native
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -176,13 +178,14 @@ func TestClaudeFailureCodeComesFromTheAssistantAPIError(t *testing.T) {
 
 func TestClaudeResumeRefusalIsStructural(t *testing.T) {
 	const id = "12345678-1234-4234-8234-123456789012"
-	missing := `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"stop_reason":null,"session_id":"` + id + `","errors":["No conversation found with session ID: ` + id + `"]}`
-	_, outcome := claudeFinish(t, claudeStart(t, claudeFramesProfile(t, "frames", []string{missing}, nil), "hello", RunSpec{ResumeID: id}), 10*time.Second)
+	refused := `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"stop_reason":null,"session_id":"` + id + `","errors":["Session resume rejected before init"]}`
+	_, outcome := claudeFinish(t, claudeStart(t, claudeFramesProfile(t, "frames", []string{refused}, nil), "hello", RunSpec{ResumeID: id}), 10*time.Second)
 	if outcome.Status != statusFailed || !outcome.ResumeRefused || outcome.SessionID != "" || outcome.FailureCode != "session_not_found" {
-		t.Fatalf("missing conversation = %+v", outcome)
+		t.Fatalf("refused conversation = %+v", outcome)
 	}
 	// Once init confirmed the resumed session, a later failure is ordinary
-	// whatever its text says.
+	// whatever its text says (and never triggers session-not-found fallback).
+	missing := `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"stop_reason":null,"session_id":"` + id + `","errors":["No conversation found with session ID: ` + id + `"]}`
 	confirmed := []string{`{"type":"system","subtype":"init","session_id":"` + id + `"}`, missing}
 	_, outcome = claudeFinish(t, claudeStart(t, claudeFramesProfile(t, "frames", confirmed, nil), "hello", RunSpec{ResumeID: id}), 10*time.Second)
 	if outcome.Status != statusFailed || outcome.ResumeRefused || outcome.SessionID != id || outcome.FailureCode != "" {
@@ -193,6 +196,177 @@ func TestClaudeResumeRefusalIsStructural(t *testing.T) {
 	if outcome.Status != statusFailed || outcome.ResumeRefused || outcome.FailureCode != "" {
 		t.Fatalf("fresh run = %+v", outcome)
 	}
+}
+
+func TestClaudeSelfHealsNoConversationFoundOnResume(t *testing.T) {
+	const staleID = "774cea04-2c61-4e4d-8b55-49c5a94d5b0f"
+
+	for _, tc := range []struct {
+		name  string
+		style string
+	}{
+		{name: "stderr_exit_before_initialize", style: "stderr-exit"},
+		{name: "stdout_error_during_execution_frame", style: "stdout-frame"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeDir := t.TempDir()
+			sessionRoot := claudePrivateRoot(t)
+			if err := claudeWriteMarker(sessionRoot, staleID, "old prompt"); err != nil {
+				t.Fatal(err)
+			}
+			var logBuf bytes.Buffer
+			var logMu sync.Mutex
+			profile := claudeFakeProfile(t, "resume-missing", map[string]string{
+				"CLAUDE_FAKE_DIR":           fakeDir,
+				"CLAUDE_FAKE_MISSING_STYLE": tc.style,
+				claudeSessionRoot:           sessionRoot,
+			})
+			profile.Logger = slog.New(slog.NewTextHandler(&lockedTestWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+			run := claudeStart(t, profile, "continue work", RunSpec{
+				ResumeID:          staleID,
+				ResumeRequired:    true,
+				SystemPrompt:      "fresh prompt",
+				ExposeTurnStarted: true,
+			})
+			events, outcome := claudeFinish(t, run, 10*time.Second)
+			if outcome.Status != statusCompleted || outcome.FailureCode != "" || outcome.ResumeRefused || outcome.Output != "healed ok" {
+				t.Fatalf("outcome = %+v, want completed self-healed turn", outcome)
+			}
+			if outcome.SessionID == "" || outcome.SessionID == staleID || !claudeCanonicalUUID(outcome.SessionID) {
+				t.Fatalf("outcome.SessionID = %q, want new canonical UUID != %q", outcome.SessionID, staleID)
+			}
+
+			var starts []Event
+			for _, ev := range events {
+				if ev.Kind == EventStatus && ev.TurnID != "" {
+					starts = append(starts, ev)
+				}
+			}
+			if len(starts) != 1 || starts[0].SessionID != outcome.SessionID {
+				t.Fatalf("starts = %+v, want single run.started carrying healed SessionID %q", starts, outcome.SessionID)
+			}
+
+			launchesRaw, err := os.ReadFile(filepath.Join(fakeDir, "launches"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			launches := strings.Split(strings.TrimSpace(string(launchesRaw)), "\n")
+			if len(launches) != 2 ||
+				launches[0] != "resume="+staleID+" assign=" ||
+				launches[1] != "resume= assign="+outcome.SessionID {
+				t.Fatalf("launches = %v, want 1 resume attempt followed by 1 fresh --session-id attempt", launches)
+			}
+
+			if claudeSessionMaterialized(sessionRoot, staleID) {
+				t.Fatalf("stale marker for %s was not removed", staleID)
+			}
+			if marker, err := claudeReadMarker(sessionRoot, outcome.SessionID); err != nil || !marker.exists || marker.prompt != "fresh prompt" {
+				t.Fatalf("new marker = %+v err=%v", marker, err)
+			}
+
+			logMu.Lock()
+			gotLog := logBuf.String()
+			logMu.Unlock()
+			for _, needle := range []string{
+				"claude.session.dropped_stale_created_new",
+				"stale_session_id=" + staleID,
+				"new_session_id=" + outcome.SessionID,
+				"reason=session_not_found",
+				"dropped stale session -> created new",
+			} {
+				if !strings.Contains(gotLog, needle) {
+					t.Fatalf("expected log %q in:\n%s", needle, gotLog)
+				}
+			}
+		})
+	}
+
+	t.Run("fallback_retry_bounded_to_once", func(t *testing.T) {
+		fakeDir := t.TempDir()
+		profile := claudeFakeProfile(t, "resume-missing", map[string]string{
+			"CLAUDE_FAKE_DIR":           fakeDir,
+			"CLAUDE_FAKE_FALLBACK_FAIL": "1",
+		})
+		run := claudeStart(t, profile, "continue work", RunSpec{
+			ResumeID:       staleID,
+			ResumeRequired: true,
+		})
+		_, outcome := claudeFinish(t, run, 10*time.Second)
+		if outcome.Status != statusFailed || !outcome.ExitConfirmed {
+			t.Fatalf("outcome = %+v, want failed ExitConfirmed=true", outcome)
+		}
+		launchesRaw, err := os.ReadFile(filepath.Join(fakeDir, "launches"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if launches := strings.Split(strings.TrimSpace(string(launchesRaw)), "\n"); len(launches) != 2 {
+			t.Fatalf("launches = %v, want exactly 2 attempts (no retry loop)", launches)
+		}
+	})
+
+	t.Run("real_auth_error_never_falls_back", func(t *testing.T) {
+		fakeDir := t.TempDir()
+		frames := []string{
+			`{"type":"assistant","error":"authentication_failed","is_api_error_message":true,"session_id":"` + staleID + `","message":{"id":"m","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Not logged in"}]}}`,
+			`{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"result":"Not logged in","session_id":"` + staleID + `"}`,
+		}
+		profile := claudeFramesProfile(t, "frames", frames, map[string]string{"CLAUDE_FAKE_DIR": fakeDir})
+		_, outcome := claudeFinish(t, claudeStart(t, profile, "hello", RunSpec{ResumeID: staleID, ResumeRequired: true}), 10*time.Second)
+		if outcome.Status != statusFailed || outcome.FailureCode != "authentication_required" {
+			t.Fatalf("outcome = %+v, want failed authentication_required", outcome)
+		}
+		argvRaw, err := os.ReadFile(filepath.Join(fakeDir, "argv"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Count(string(argvRaw), "--resume"); got != 1 {
+			t.Fatalf("expected single spawn with --resume, got %d in:\n%s", got, argvRaw)
+		}
+		if strings.Contains(string(argvRaw), "--session-id") {
+			t.Fatalf("auth failure must not trigger --session-id fallback:\n%s", argvRaw)
+		}
+	})
+
+	t.Run("cancel_after_self_heal_preserves_new_session_on_run_started", func(t *testing.T) {
+		fakeDir := t.TempDir()
+		profile := claudeFakeProfile(t, "resume-missing", map[string]string{
+			"CLAUDE_FAKE_DIR":           fakeDir,
+			"CLAUDE_FAKE_FALLBACK_HANG": "1",
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		backend, err := Open("claude", profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run, err := backend.Start(ctx, "continue work", claudeSpec(RunSpec{
+			ResumeID:          staleID,
+			ResumeRequired:    true,
+			ExposeTurnStarted: true,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var started Event
+		select {
+		case ev, ok := <-run.Events:
+			if !ok {
+				t.Fatal("events closed before healed run.started")
+			}
+			started = ev
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for healed run.started")
+		}
+		if started.Kind != EventStatus || started.TurnID == "" || started.SessionID == "" || started.SessionID == staleID {
+			t.Fatalf("started = %+v, want run.started with new session ID != %q", started, staleID)
+		}
+		cancel()
+		_, outcome := claudeFinish(t, run, 10*time.Second)
+		if outcome.Status != statusAborted || !outcome.ExitConfirmed {
+			t.Fatalf("outcome = %+v, want aborted ExitConfirmed=true", outcome)
+		}
+	})
 }
 
 func TestClaudeStrictResumeRejectsDifferentSession(t *testing.T) {

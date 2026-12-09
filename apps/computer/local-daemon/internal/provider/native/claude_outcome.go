@@ -102,7 +102,11 @@ func (t *claudeTurn) compute(end claudeEnding) Outcome {
 		out.Output = ""
 	}
 	tail := t.proc.stderrSnippet.Tail()
-	out.ResumeRefused = t.resumeRefused(out.Status)
+	t.resumeMissingConversation = !t.reused && !t.initSeen && !conv.hasStarted() &&
+		t.counts.assistant == 0 && t.counts.toolCalls == 0 &&
+		t.apiError == "" && t.spec.ResumeID != "" &&
+		out.Status == statusFailed && claudeIsNoConversationFound(t.terminal, tail)
+	out.ResumeRefused = t.resumeRefused(out.Status, tail)
 	if out.ResumeRefused {
 		out.FailureCode = "session_not_found"
 	} else if promptTooLong {
@@ -157,12 +161,34 @@ var claudeAPIErrorFailureCodes = map[string]string{
 	"server_error":          "model_service_error",
 }
 
+const claudeNoConversationFoundMarker = "no conversation found with session id"
+
+func claudeIsNoConversationFound(terminal *claudeFrame, stderrTail string) bool {
+	if strings.Contains(strings.ToLower(stderrTail), claudeNoConversationFoundMarker) {
+		return true
+	}
+	if terminal == nil {
+		return false
+	}
+	if strings.Contains(strings.ToLower(terminal.Result), claudeNoConversationFoundMarker) {
+		return true
+	}
+	for _, raw := range terminal.Errors {
+		var text string
+		if json.Unmarshal(raw, &text) == nil && strings.Contains(strings.ToLower(text), claudeNoConversationFoundMarker) {
+			return true
+		}
+	}
+	return false
+}
+
 // resumeRefused accepts only structural evidence that the native session is
 // gone or belongs elsewhere: the CLI reported another session, or a CLI
 // started for this resume failed during execution before it ever announced
-// the session with init. A reused process announced its session on an
-// earlier turn, so the missing init proves nothing there.
-func (t *claudeTurn) resumeRefused(status string) bool {
+// the session with init (including an early stderr exit reporting no stored
+// conversation for the requested session ID). A reused process announced its
+// session on an earlier turn, so the missing init proves nothing there.
+func (t *claudeTurn) resumeRefused(status, stderrTail string) bool {
 	resumeID := t.spec.ResumeID
 	if resumeID == "" || status != statusFailed {
 		return false
@@ -170,8 +196,15 @@ func (t *claudeTurn) resumeRefused(status string) bool {
 	if t.observedSession != "" && t.observedSession != resumeID {
 		return true
 	}
-	return !t.reused && !t.initSeen && t.terminal != nil && t.terminal.IsError &&
-		t.terminal.Subtype == "error_during_execution"
+	if !t.reused && !t.initSeen && t.apiError == "" {
+		if t.terminal != nil && t.terminal.IsError && t.terminal.Subtype == "error_during_execution" {
+			return true
+		}
+		if claudeIsNoConversationFound(t.terminal, stderrTail) {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *claudeTurn) writeRunSummary(out Outcome, readFailed bool) {

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -153,6 +154,14 @@ func (r *claudeRuntime) Start(ctx context.Context, prompt string, spec RunSpec) 
 	if err := claudeResidents.stopKey(root, logger, spec.Readiness); err != nil {
 		return nil, err
 	}
+	if spec.ResumeID != "" && !spec.PrepareOnly {
+		run, err := r.spawnWithResumeRecovery(ctx, runCtx, runCancel, prompt, spec, launch, logger)
+		if err != nil {
+			return nil, err
+		}
+		started = true
+		return run, nil
+	}
 	run, err := r.spawn(ctx, runCtx, runCancel, prompt, spec, launch, logger)
 	if err != nil {
 		return nil, err
@@ -224,7 +233,168 @@ func (r *claudeRuntime) launchProcess(spec RunSpec, launch claudeLaunch, front *
 	return proc, nil
 }
 
+func claudeLogSessionEvent(logger *slog.Logger, level slog.Level, msg string, attrs ...any) {
+	if logger != nil {
+		logger.Log(context.Background(), level, msg, attrs...)
+	}
+	if def := slog.Default(); def != nil && def != logger {
+		def.Log(context.Background(), level, msg, attrs...)
+	}
+}
+
+func claudeShouldBufferPreStartEvent(event Event) bool {
+	return (event.Kind == EventStatus && event.TurnID == "") || event.Kind == EventLog
+}
+
+func (r *claudeRuntime) spawnWithResumeRecovery(
+	callerCtx, runCtx context.Context,
+	runCancel context.CancelFunc,
+	prompt string,
+	spec RunSpec,
+	launch claudeLaunch,
+	logger *slog.Logger,
+) (*Run, error) {
+	attempt1Ctx, attempt1Cancel := context.WithCancel(runCtx)
+	turn1, err := r.spawnTurn(callerCtx, attempt1Ctx, attempt1Cancel, prompt, spec, launch, logger)
+	if err != nil {
+		attempt1Cancel()
+		return nil, err
+	}
+
+	outEvents := make(chan Event, claudeEventBuffer)
+	outOutcome := make(chan Outcome, 1)
+	var activeMu sync.Mutex
+	activeRun := turn1.run()
+
+	sendEvent := func(event Event) {
+		select {
+		case outEvents <- event:
+			return
+		default:
+		}
+		select {
+		case outEvents <- event:
+		case <-runCtx.Done():
+		}
+	}
+
+	go func() {
+		defer func() {
+			close(outEvents)
+			close(outOutcome)
+			runCancel()
+		}()
+
+		var preEvents []Event
+		committed := false
+		for event := range turn1.events {
+			if !committed && claudeShouldBufferPreStartEvent(event) {
+				preEvents = append(preEvents, event)
+				continue
+			}
+			if !committed {
+				committed = true
+				for _, buffered := range preEvents {
+					sendEvent(buffered)
+				}
+				preEvents = nil
+			}
+			sendEvent(event)
+		}
+		out1 := <-turn1.outcome
+		attempt1Cancel()
+
+		canRecover := !committed &&
+			turn1.resumeMissingConversation &&
+			out1.Status == statusFailed &&
+			out1.ExitConfirmed &&
+			callerCtx.Err() == nil &&
+			runCtx.Err() == nil
+		if !canRecover {
+			for _, buffered := range preEvents {
+				sendEvent(buffered)
+			}
+			outOutcome <- out1
+			return
+		}
+
+		staleID := spec.ResumeID
+		if launch.root != "" && staleID != "" {
+			claudeRemoveMarker(launch.root, staleID)
+		}
+		newSessionID := uuid.NewString()
+		claudeLogSessionEvent(logger, slog.LevelWarn, "claude.session.dropped_stale_created_new",
+			"provider", "claude",
+			"stale_session_id", staleID,
+			"new_session_id", newSessionID,
+			"reason", "session_not_found",
+			"cause", "resume_no_conversation_found",
+			"detail", "dropped stale session -> created new",
+		)
+
+		fallbackSpec := spec
+		fallbackSpec.ResumeID = ""
+		fallbackSpec.ResumeRequired = false
+		fallbackSpec.AssignSessionID = newSessionID
+
+		fallbackLaunch := launch
+		fallbackLaunch.identity = newSessionID
+		shaped, launchArgs := claudeBuildArgv(logger, fallbackSpec)
+		fallbackLaunch.launchArgs = launchArgs
+		fallbackLaunch.initialize = claudeInitializeFrame(fallbackSpec)
+		if fallbackLaunch.shape != nil {
+			shapeCopy := *fallbackLaunch.shape
+			shapeCopy.args = shaped
+			shapeCopy.initialize = string(fallbackLaunch.initialize)
+			fallbackLaunch.shape = &shapeCopy
+		}
+
+		attempt2Ctx, attempt2Cancel := context.WithCancel(runCtx)
+		turn2, spawnErr := r.spawnTurn(callerCtx, attempt2Ctx, attempt2Cancel, prompt, fallbackSpec, fallbackLaunch, logger)
+		if spawnErr != nil {
+			attempt2Cancel()
+			outOutcome <- Outcome{
+				Status:        statusFailed,
+				Error:         "Claude fallback session start failed: " + spawnErr.Error(),
+				PublicDetail:  "Claude could not start a new session after the previous session expired",
+				ExitConfirmed: true,
+			}
+			return
+		}
+		run2 := turn2.run()
+		activeMu.Lock()
+		activeRun = run2
+		activeMu.Unlock()
+
+		for event := range turn2.events {
+			sendEvent(event)
+		}
+		out2 := <-turn2.outcome
+		attempt2Cancel()
+		outOutcome <- out2
+	}()
+
+	return &Run{
+		Events:  outEvents,
+		Outcome: outOutcome,
+		Steer: func(ctx context.Context, req SteerRequest) (SteerAck, error) {
+			activeMu.Lock()
+			current := activeRun
+			activeMu.Unlock()
+			return current.Steer(ctx, req)
+		},
+	}, nil
+}
+
 func (r *claudeRuntime) spawn(callerCtx, runCtx context.Context, runCancel context.CancelFunc, prompt string, spec RunSpec, launch claudeLaunch, logger *slog.Logger) (*Run, error) {
+	turn, err := r.spawnTurn(callerCtx, runCtx, runCancel, prompt, spec, launch, logger)
+	if err != nil {
+		return nil, err
+	}
+	return turn.run(), nil
+}
+
+func (r *claudeRuntime) spawnTurn(callerCtx, runCtx context.Context, runCancel context.CancelFunc, prompt string, spec RunSpec, launch claudeLaunch, logger *slog.Logger) (*claudeTurn, error) {
 	var front *mcpFront
 	config := []byte(launch.mcp)
 	if launch.shape != nil && len(launch.targets) > 0 {
@@ -253,7 +423,7 @@ func (r *claudeRuntime) spawn(callerCtx, runCtx context.Context, runCancel conte
 	proc.startReader()
 	go turn.watch()
 	go turn.submitFresh(launch.initialize)
-	return turn.run(), nil
+	return turn, nil
 }
 
 // claudeOpenFront starts a resident MCP front bound to the run's targets

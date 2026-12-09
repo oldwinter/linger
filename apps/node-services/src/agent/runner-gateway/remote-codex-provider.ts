@@ -581,13 +581,15 @@ export class RemoteRuntimeProvider implements AgentProvider {
         throw localRunFailure(error, false, this.#runtime.type);
       }
     }
+    const checkpoint = first.value.session;
+    const checkpointId =
+      checkpoint &&
+      typeof checkpoint.threadId === "string" &&
+      checkpoint.threadId.trim()
+        ? checkpoint.threadId.trim()
+        : "";
     if (mutableSession.threadId === "") {
-      const checkpoint = first.value.session;
-      if (
-        !checkpoint ||
-        typeof checkpoint.threadId !== "string" ||
-        !checkpoint.threadId.trim()
-      ) {
+      if (!checkpoint || !checkpointId) {
         await this.#cancel(
           operation,
           "missing initial RuntimeSession checkpoint",
@@ -599,6 +601,25 @@ export class RemoteRuntimeProvider implements AgentProvider {
         });
       }
       replaceOpaqueObject(mutableSession, checkpoint);
+    } else if (checkpointId) {
+      if (
+        typeof mutableSession.threadId === "string" &&
+        mutableSession.threadId !== "" &&
+        mutableSession.threadId !== checkpointId
+      ) {
+        replaceOpaqueObject(mutableSession, { threadId: checkpointId });
+      } else if (
+        (this.#runtime.type === "claude" || this.#runtime.type === "pi") &&
+        typeof mutableSession.sessionId === "string" &&
+        mutableSession.sessionId !== "" &&
+        mutableSession.sessionId !== checkpointId
+      ) {
+        replaceOpaqueObject(mutableSession, {
+          provider: this.#runtime.type,
+          sessionId: checkpointId,
+          lingerMaterialized: true,
+        });
+      }
     }
     const reviewPermission = this.#onPermissionReview;
     const stopHook = spec.onStopHook;
