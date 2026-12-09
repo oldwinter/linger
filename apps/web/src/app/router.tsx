@@ -1032,6 +1032,7 @@ function createSettingsRoute(): RouteObject {
       // Legacy settings URL redirects to the top-level Briefing workspace.
       { loader: openBriefing, path: "voice-companion" },
       { lazy: lazySettingsRoute("model-arena"), path: "model-arena" },
+      { lazy: lazySettingsRoute("about"), path: "about" },
       { loader: openGeneral, path: "account" },
       { loader: openGeneral, path: "language" },
       { loader: openModels, path: "local-models" },
