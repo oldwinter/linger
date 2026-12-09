@@ -39,15 +39,15 @@
     <string name="companion_briefing_chapters_heading">章节列表 (%1$d)</string>
     <string name="companion_briefing_speaker_host">主播</string>
     <string name="companion_briefing_speaker_co_host">搭档</string>
-    <string name="companion_briefing_speaker_another_me">另一个我</string>
+    <string name="companion_briefing_speaker_another_me">Another Me</string>
     <string name="companion_briefing_prev_a11y">上一章</string>
     <string name="companion_briefing_play_a11y">播放本章节</string>
     <string name="companion_briefing_pause_a11y">暂停播放</string>
     <string name="companion_briefing_next_a11y">下一章</string>
     <string name="companion_briefing_speed_a11y">播放倍速 %1$s</string>
-    <string name="companion_briefing_barge_placeholder">就当前章节向另一个我插话提问...</string>
+    <string name="companion_briefing_barge_placeholder">就当前章节向 Another Me 插话提问…</string>
     <string name="companion_briefing_barge_send_a11y">发送插话问题</string>
-    <string name="companion_briefing_barge_title">已转交给另一个我</string>
+    <string name="companion_briefing_barge_title">已转交给 Another Me</string>
     <string name="companion_briefing_barge_open_room">前往房间查看</string>
     <string name="companion_briefing_barge_resume">继续播放简报</string>
     <string name="companion_briefing_barge_dismiss">关闭</string>
@@ -58,7 +58,7 @@
 
     <!-- QuickTalk -->
     <string name="companion_quicktalk_title">随口问</string>
-    <string name="companion_quicktalk_subtitle">点击麦克风或直接输入，快速问另一个我</string>
+    <string name="companion_quicktalk_subtitle">点击麦克风或直接输入，快速问 Another Me</string>
     <string name="companion_quicktalk_open_a11y">打开随口问</string>
     <string name="companion_quicktalk_beat_listening">就绪</string>
     <string name="companion_quicktalk_beat_recording">录音中</string>
@@ -70,11 +70,11 @@
     <string name="companion_quicktalk_tap_to_send">停止并提问</string>
     <string name="companion_quicktalk_recording_hint">正在聆听... 再次点击即可转写并发送（最长 60 秒）</string>
     <string name="companion_quicktalk_transcribing_hint">正在转写语音片段...</string>
-    <string name="companion_quicktalk_submitting_hint">正在向另一个我发送问题...</string>
+    <string name="companion_quicktalk_submitting_hint">正在向 Another Me 发送问题…</string>
     <string name="companion_quicktalk_text_placeholder">或直接输入想问的内容...</string>
     <string name="companion_quicktalk_send_a11y">发送快问</string>
     <string name="companion_quicktalk_you_asked">你刚才问</string>
-    <string name="companion_quicktalk_answer_label">另一个我</string>
+    <string name="companion_quicktalk_answer_label">Another Me</string>
     <string name="companion_quicktalk_open_room">在房间中打开</string>
     <string name="companion_quicktalk_ask_again">再问一个</string>
     <string name="companion_quicktalk_queued_offline">桌面主机当前离线，已存入离线队列，重连后自动发送。</string>
@@ -82,7 +82,7 @@
     <string name="companion_quicktalk_pending_heading">离线待发队列 (%1$d)</string>
     <string name="companion_quicktalk_flush_now">立即发送</string>
     <string name="companion_quicktalk_flushed_toast">已发送 %1$d 条排队快问</string>
-    <string name="companion_quicktalk_err_mic_denied">语音采集需要麦克风权限，您也可以直接在下方输入文字。</string>
+    <string name="companion_quicktalk_err_mic_denied">语音采集需要麦克风权限，你也可以直接在下方输入文字。</string>
     <string name="companion_quicktalk_err_empty_audio">未采集到音频，请点击麦克风后清晰说话。</string>
     <string name="companion_quicktalk_err_offline_voice">桌面主机离线，暂无法转写语音，请在下方输入文字离线排队。</string>
     <string name="companion_quicktalk_err_transcribe">无法转写语音录音。</string>

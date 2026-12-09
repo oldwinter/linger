@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -46,6 +47,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ATTACHMENT_FULL_MAX_SIDE
 import dev.oldwinter.lingerx.core.ATTACHMENT_THUMB_MAX_SIDE
@@ -92,7 +96,19 @@ fun DecisionCardView(
     val decoded = remember(card) { card.decodeTyped() }
 
     var now by remember(card.decisionId, card.version, card.status, card.expiresAt) { mutableStateOf(Instant.now()) }
-    LaunchedEffect(decoded) {
+    var resumeTick by remember(card.decisionId, card.version, card.status, card.expiresAt) { mutableIntStateOf(0) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, card.decisionId, card.version, card.status, card.expiresAt) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                now = Instant.now()
+                resumeTick += 1
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(decoded, resumeTick) {
         while (true) {
             val current = Instant.now()
             now = current
@@ -103,23 +119,20 @@ fun DecisionCardView(
 
     var busyAction by remember(card.decisionId, card.version, card.status) { mutableStateOf<String?>(null) }
     var inlineError by remember(card.decisionId, card.version, card.status) { mutableStateOf<String?>(null) }
-    var armedTwoStep by remember(card.decisionId, card.version, card.status) { mutableStateOf<ArmedTwoStepAction?>(null) }
+    var armedTwoStep by remember(card.decisionId, card.version, card.status, currentActorId) {
+        mutableStateOf<ArmedTwoStepAction?>(null)
+    }
 
     val effectiveStatus = decoded.effectiveStatus(now)
     val pending = decoded.isPending(now)
     val expiredByClock = decoded.isExpiredByClock(now)
-    if (!pending && armedTwoStep != null) {
+    if ((!pending || !decoded.canApprove(currentActorId, now)) && armedTwoStep != null) {
         armedTwoStep = null
     }
     val busy = busyAction != null
 
     val isCliAction = decoded.kind == DecisionKind.CLI_ACTION_CONFIRMATION
-    val cliPayload = decoded.payload as? DecisionCardPayload.CliActionConfirmation
-    val displayTitle = if (isCliAction && cliPayload != null) {
-        cliActionTitle(cliPayload)
-    } else {
-        card.title.ifBlank { stringResource(decisionKindLabelRes(decoded.kind)) }
-    }
+    val displayTitle = decisionCardDisplayTitle(decoded)
 
     fun dispatchSubmission(actionKey: String, rawSubmission: DecisionSubmission) {
         if (busy) return
@@ -178,11 +191,7 @@ fun DecisionCardView(
                 overflow = TextOverflow.Ellipsis,
             )
             if (card.requester.displayName.isNotBlank()) {
-                val actorName = if (isCliAction) {
-                    sanitizeCliActionSingleLine(card.requester.displayName, 80)
-                } else {
-                    card.requester.displayName
-                }
+                val actorName = decoded.safeRequesterDisplayName()
                 if (actorName.isNotEmpty()) {
                     val reqLine = buildString {
                         append(stringResource(R.string.decisions_requested_by, actorName))
@@ -2241,6 +2250,15 @@ private fun systemPermissionLabel(id: String): String = when (id.trim().lowercas
     "full_disk_access" -> stringResource(R.string.decisions_perm_full_disk_access)
     "input_monitoring" -> stringResource(R.string.decisions_perm_input_monitoring)
     else -> id
+}
+
+@Composable
+internal fun decisionCardDisplayTitle(decoded: DecodedDecisionCard): String {
+    val cliPayload = decoded.payload as? DecisionCardPayload.CliActionConfirmation
+    if (decoded.kind == DecisionKind.CLI_ACTION_CONFIRMATION && cliPayload != null) {
+        return cliActionTitle(cliPayload)
+    }
+    return decoded.raw.title.ifBlank { stringResource(decisionKindLabelRes(decoded.kind)) }
 }
 
 @Composable

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -34,6 +34,41 @@ function flattenNested(catalog: NestedCatalog): [string, string][] {
 
 function flattenMobile(catalog: FlatCatalog): [string, string][] {
   return Object.entries(catalog).filter(([key]) => key !== "@@locale");
+}
+
+function unescapeAndroidXmlString(raw: string): string {
+  return raw
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'")
+    .replaceAll("&amp;", "&")
+    .replaceAll("\\'", "'")
+    .replaceAll('\\"', '"');
+}
+
+function readAndroidStringsDir(relativeDir: string): {
+  files: string[];
+  entries: [string, string][];
+  byKey: Record<string, string>;
+} {
+  const dir = path.join(ROOT, relativeDir);
+  const files = readdirSync(dir)
+    .filter((name) => name.startsWith("strings") && name.endsWith(".xml"))
+    .sort();
+  const entries: [string, string][] = [];
+  const byKey: Record<string, string> = {};
+  const tagPattern = /<string\s+name="([^"]+)">([\s\S]*?)<\/string>/gu;
+  for (const file of files) {
+    const xml = readFileSync(path.join(dir, file), "utf8");
+    for (const match of xml.matchAll(tagPattern)) {
+      const key = match[1];
+      const text = unescapeAndroidXmlString(match[2]);
+      entries.push([`${file}:${key}`, text]);
+      byKey[key] = text;
+    }
+  }
+  return { files, entries, byKey };
 }
 
 // Universal cross-platform brand & Simplified Chinese rules shared across
@@ -199,5 +234,48 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     );
     expect(mobileZh["switcher.revoke_btn"]).toBe("\u64a4\u9500");
     expect(mobileZh["status.revoked"]).toBe("\u5df2\u64a4\u9500");
+  });
+
+  it("enforces universal and Mobile domain rules across Android Compose values/ and values-zh-rCN/ strings*.xml", () => {
+    const androidEn = readAndroidStringsDir(
+      "mobile/android/app/src/main/res/values",
+    );
+    const androidZh = readAndroidStringsDir(
+      "mobile/android/app/src/main/res/values-zh-rCN",
+    );
+    expect(androidEn.files.length).toBeGreaterThan(0);
+    expect(androidZh.files).toEqual(androidEn.files);
+    expect(androidZh.entries.length).toBe(androidEn.entries.length);
+
+    expect(
+      collectViolations(androidEn.entries, UNIVERSAL_BRAND_DISALLOWED),
+    ).toEqual([]);
+    expect(
+      collectViolations(
+        androidZh.entries,
+        [...UNIVERSAL_ZH_DISALLOWED, ...MOBILE_ZH_DOMAIN_DISALLOWED],
+        (id) => {
+          const key = id.split(":")[1] ?? "";
+          return key.startsWith("work_pocket_");
+        },
+      ),
+    ).toEqual([]);
+
+    expect(androidZh.byKey.work_pocket_send_another_me).toContain("Another Me");
+    expect(androidZh.byKey.decisions_kind_cli_action_confirmation).toBe(
+      "\u9ad8\u5371 CLI \u786e\u8ba4",
+    );
+    expect(androidZh.byKey.decisions_cli_act_models_magpie_takeover_title).toBe(
+      "\u542f\u7528 Magpie \u7f51\u5173\u63a5\u7ba1",
+    );
+    expect(androidZh.byKey.decisions_cli_act_models_magpie_restore_title).toBe(
+      "\u6062\u590d\u539f\u6709\u76f4\u8fde\u8def\u7531",
+    );
+    expect(androidZh.byKey.decisions_cli_arm_confirm_btn).toBe(
+      "\u786e\u8ba4\u6267\u884c",
+    );
+    expect(androidZh.byKey.decisions_cli_act_widgets_desktop_pin_deny).toBe(
+      "\u6682\u4e0d\u7f6e\u9876",
+    );
   });
 });

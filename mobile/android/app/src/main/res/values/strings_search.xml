@@ -6,7 +6,7 @@
     <string name="search_everywhere">Search all messages</string>
     <string name="search_hint_title">Search across your workspace</string>
     <string name="search_hint_body">Find messages, rooms, documents, and work. Cached results still appear when you are offline.</string>
-    <string name="search_unavailable">Search needs the Linger core and a connected host.</string>
+    <string name="search_unavailable">Search needs the LingerX core and a connected host.</string>
     <string name="search_section_messages">Messages</string>
     <string name="search_section_rooms">Rooms</string>
     <string name="search_section_documents">Documents</string>
