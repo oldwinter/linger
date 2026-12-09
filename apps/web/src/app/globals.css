@@ -5983,6 +5983,35 @@ button.question-choice:focus-visible {
   overflow: visible;
 }
 
+.primary-navigation-divider {
+  width: 24px;
+  height: 1px;
+  margin: 4px auto 12px;
+  flex-shrink: 0;
+  background: hsl(var(--town-border) / 0.85);
+}
+.app-navigation[data-expanded="true"] .primary-navigation-divider {
+  width: 100%;
+  margin-inline: 0;
+}
+.primary-navigation-utility-zone {
+  padding-top: 2px;
+  border-radius: 10px;
+  transition: background-color var(--app-micro-duration) var(--app-out-quint);
+}
+.primary-navigation-utility-zone[data-drop-zone-active="true"] {
+  background: hsl(var(--town-sidebar-muted) / 0.65);
+}
+.primary-navigation-items .room-rail-link[data-drop-position="before"] {
+  box-shadow: inset 0 2px 0 0 var(--app-focus);
+}
+.primary-navigation-items .room-rail-link[data-drop-position="after"] {
+  box-shadow: inset 0 -2px 0 0 var(--app-focus);
+}
+.primary-navigation-items .room-rail-link[data-temporary-active="true"] {
+  box-shadow: inset 0 0 0 1px hsl(var(--town-border));
+}
+
 .primary-navigation-items .room-rail-link {
   position: relative;
   justify-content: flex-start;

@@ -8,6 +8,7 @@ import {
   ListViewIcon,
   PlusSignIcon,
   Search01Icon,
+  SidebarLeftIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { commonMessages } from "@/i18n/common.messages";
@@ -36,6 +37,7 @@ import {
 import { Button, buttonClassName } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
+import { useSecondarySidebarCollapsed } from "@/components/ui/use-sidebar-width";
 import { cn } from "@/lib/cn";
 import {
   teamHubIdentityQueryOptions,
@@ -137,6 +139,7 @@ import {
   type WorkItemViewMode,
 } from "./work-item-view-mode";
 import { useWorkItemSelection } from "./use-work-item-selection";
+import { WorkItemsSidebar } from "./work-items-sidebar";
 import { workItemsMessages as m } from "./work-items.messages";
 import { workItemsViewMessages as vm } from "./work-items-view.messages";
 
@@ -810,503 +813,508 @@ function WorkItemsLoadedView({
     { count: orderedItems.length, id: "all", label: t(vm.scopeAll) },
   ];
   const detailDrawerOpen = Boolean(focusedWorkItem && !peekWorkItem);
+  const [sidebarCollapsed, setSidebarCollapsed] = useSecondarySidebarCollapsed(
+    tenantId,
+    "dashboard",
+  );
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (
+        !(event.metaKey || event.ctrlKey) ||
+        event.altKey ||
+        event.shiftKey ||
+        event.isComposing ||
+        event.key !== "\\"
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setSidebarCollapsed(!sidebarCollapsed);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [setSidebarCollapsed, sidebarCollapsed]);
 
   return (
-    <main className="work-items-surface flex min-h-0 flex-1 flex-col overflow-hidden bg-app-surface">
-      <header className="work-items-header shrink-0 px-5 py-3 sm:px-8">
-        {/* Row 1: Title + count + scope segmented tabs on left; View toggle + Export + New issue on right. */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-baseline gap-2">
-              <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
-                {t(m.dashboard)}
-              </h1>
-              <span className="text-xs tabular-nums text-app-muted sm:text-sm">
-                {filteredItems.length === items.length
-                  ? t(m.itemCount, { count: items.length })
-                  : t(m.filteredCount, {
-                      count: items.length,
-                      shown: filteredItems.length,
-                    })}
-              </span>
-            </div>
-            {showFilterBar ? (
-              <div
-                aria-label={t(vm.scopeTabs)}
-                className="inline-flex items-center rounded-lg border border-app-border bg-app-hover/60 p-0.5"
-                role="tablist"
-              >
-                {scopeTabs.map((tab) => {
-                  const selected = tab.id === effectiveScope;
-                  return (
-                    <button
-                      aria-selected={selected}
-                      className={cn(
-                        "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
-                        selected
-                          ? "bg-app-surface text-app-ink shadow-xs"
-                          : "text-app-muted hover:text-app-ink",
-                      )}
-                      key={tab.id}
-                      onClick={() => onUpdateScope(tab.id)}
-                      role="tab"
-                      type="button"
-                    >
-                      <span>{tab.label}</span>
-                      <span className="tabular-nums opacity-75">
-                        ({tab.count})
-                      </span>
-                    </button>
-                  );
-                })}
+    <div className="flex min-h-0 flex-1 overflow-hidden bg-app-surface">
+      {sidebarCollapsed ? null : (
+        <WorkItemsSidebar
+          activeCount={activeItems.length}
+          allCount={orderedItems.length}
+          completedCount={completedItems.length}
+          currentActorId={currentActorId}
+          effectiveScope={effectiveScope}
+          filters={filters}
+          items={items}
+          onCollapse={() => setSidebarCollapsed(true)}
+          onUpdateFilters={onUpdateFilters}
+          onUpdateScope={onUpdateScope}
+          roomOptions={roomFilter.options}
+          tenantId={tenantId}
+        />
+      )}
+      <main className="work-items-surface flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-app-surface">
+        <header className="work-items-header shrink-0 px-5 py-3 sm:px-8">
+          {/* Row 1: Title + count + scope segmented tabs on left; View toggle + Export + New issue on right. */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-3">
+              {sidebarCollapsed ? (
+                <button
+                  aria-expanded={false}
+                  aria-label={t(vm.showDashboardSidebar)}
+                  className="hidden size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-card text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus md:inline-flex"
+                  data-testid="expand-dashboard-sidebar"
+                  onClick={() => setSidebarCollapsed(false)}
+                  title={t(vm.showDashboardSidebar)}
+                  type="button"
+                >
+                  <Icon icon={SidebarLeftIcon} size={16} />
+                </button>
+              ) : null}
+              <div className="flex items-baseline gap-2">
+                <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
+                  {t(m.dashboard)}
+                </h1>
+                <span className="text-xs tabular-nums text-app-muted sm:text-sm">
+                  {filteredItems.length === items.length
+                    ? t(m.itemCount, { count: items.length })
+                    : t(m.filteredCount, {
+                        count: items.length,
+                        shown: filteredItems.length,
+                      })}
+                </span>
               </div>
-            ) : null}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <div
-              aria-label={t(vm.viewMode)}
-              className="inline-flex items-center rounded-lg border border-app-border bg-app-hover/60 p-0.5"
-              role="group"
-            >
-              <button
-                aria-pressed={viewMode === "list"}
-                className={cn(
-                  "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
-                  viewMode === "list"
-                    ? "bg-app-surface text-app-ink shadow-xs"
-                    : "text-app-muted hover:text-app-ink",
-                )}
-                onClick={() => onUpdateViewMode("list")}
-                type="button"
-              >
-                <Icon icon={ListViewIcon} size={14} />
-                <span>{t(vm.viewList)}</span>
-              </button>
-              <button
-                aria-pressed={viewMode === "board"}
-                className={cn(
-                  "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
-                  viewMode === "board"
-                    ? "bg-app-surface text-app-ink shadow-xs"
-                    : "text-app-muted hover:text-app-ink",
-                )}
-                onClick={() => onUpdateViewMode("board")}
-                type="button"
-              >
-                <Icon icon={KanbanIcon} size={14} />
-                <span>{t(vm.viewBoard)}</span>
-              </button>
-            </div>
-            <WorkItemBoardExportMenu
-              csv={boardCsv}
-              csvDisabled={!filteredItems.length}
-              filters={filters}
-              markdown={boardMarkdown}
-              scope={effectiveScope}
-              sort={sort}
-              tenantId={tenantId}
-              viewMode={viewMode}
-            />
-            <Button
-              onClick={() => setCreateDialogOpen(true)}
-              size="compact"
-              tone="primary"
-            >
-              {t(m.newIssue)}
-            </Button>
-          </div>
-        </div>
-
-        {/* Row 2: Compact search + primary filter pills + More popover (Archived, Sort). */}
-        {showFilterBar ? (
-          <div
-            aria-label={t(m.filters)}
-            className="mt-2.5 flex flex-wrap items-center gap-2"
-            role="group"
-          >
-            <label className="select-pill min-h-9 min-w-0 flex-1 cursor-text pr-1.5 focus-within:ring-2 focus-within:ring-app-focus sm:w-52 sm:flex-none">
-              <Icon icon={Search01Icon} size={14} />
-              <input
-                aria-label={t(m.filterByTitle)}
-                className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-app-placeholder"
-                onChange={(event) =>
-                  onUpdateFilters({ ...filters, text: event.target.value })
-                }
-                onKeyDown={(event) => {
-                  if (event.nativeEvent.isComposing || event.keyCode === 229) {
-                    return;
-                  }
-                  if (event.key === "Escape" && filters.text) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    onUpdateFilters({ ...filters, text: "" });
-                  }
-                }}
-                placeholder={t(m.filterByTitle)}
-                role="searchbox"
-                type="text"
-                value={filters.text}
-              />
-              {filters.text ? (
-                <button
-                  aria-label={t(m.clearTitleFilter)}
-                  className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-                  onClick={() => onUpdateFilters({ ...filters, text: "" })}
-                  type="button"
+              {showFilterBar ? (
+                <div
+                  aria-label={t(vm.scopeTabs)}
+                  className="inline-flex items-center rounded-lg border border-app-border bg-app-hover/60 p-0.5"
+                  role="tablist"
                 >
-                  <Icon icon={Cancel01Icon} size={12} />
-                </button>
-              ) : null}
-            </label>
-            <span className="inline-flex shrink-0 sm:hidden">
-              <button
-                aria-expanded={mobileFiltersOpen}
-                className="select-pill min-h-9 shrink-0"
-                onClick={() => setMobileFiltersOpen((open) => !open)}
-                type="button"
-              >
-                {activeSecondaryFilterCount > 0
-                  ? t(m.filtersCount, { count: activeSecondaryFilterCount })
-                  : t(m.filtersButton)}
-              </button>
-            </span>
-            <div
-              className={cn(
-                "w-full flex-wrap items-center gap-2 sm:contents",
-                mobileFiltersOpen ? "flex" : "hidden",
-              )}
-            >
-              <Select
-                aria-label={t(m.room)}
-                onValueChange={(room) => onUpdateFilters({ ...filters, room })}
-                value={filters.room}
-                variant="pill"
-              >
-                <SelectItem value="">{t(m.allRooms)}</SelectItem>
-                {roomFilter.options.map((option) => (
-                  <SelectItem key={option.id} value={option.id}>
-                    {option.label}
-                  </SelectItem>
-                ))}
-              </Select>
-              <Select
-                aria-label={t(m.priority)}
-                onValueChange={(priority) =>
-                  onUpdateFilters({
-                    ...filters,
-                    priority: priority as WorkItemDashboardPriority | "",
-                  })
-                }
-                value={filters.priority}
-                variant="pill"
-              >
-                <SelectItem value="">{t(m.allPriorities)}</SelectItem>
-                {WORK_ITEM_DASHBOARD_PRIORITIES.map((priority) => (
-                  <SelectItem key={priority} value={priority}>
-                    {workItemPriorityLabel(priority, t)}
-                  </SelectItem>
-                ))}
-              </Select>
-              <Select
-                aria-label={t(m.assignment)}
-                onValueChange={(assignment) =>
-                  onUpdateFilters({
-                    ...filters,
-                    assignment: assignment as WorkItemDashboardAssignment,
-                  })
-                }
-                value={filters.assignment}
-                variant="pill"
-              >
-                {WORK_ITEM_DASHBOARD_ASSIGNMENTS.map((assignment) => (
-                  <SelectItem key={assignment} value={assignment}>
-                    {t(assignmentMessages[assignment])}
-                  </SelectItem>
-                ))}
-              </Select>
-              <Select
-                aria-label={t(m.execution)}
-                onValueChange={(execution) =>
-                  onUpdateFilters({
-                    ...filters,
-                    execution: execution as
-                      | WorkItemDashboardExecutionStatus
-                      | "",
-                  })
-                }
-                value={filters.execution}
-                variant="pill"
-              >
-                <SelectItem value="">{t(m.allExecutionStates)}</SelectItem>
-                {WORK_ITEM_DASHBOARD_EXECUTION_STATUSES.map((execution) => (
-                  <SelectItem key={execution} value={execution}>
-                    {t(executionMessages[execution])}
-                  </SelectItem>
-                ))}
-              </Select>
-              {filters.state ? (
-                <button
-                  aria-label={t(vm.clearStatusFilter)}
-                  className="select-pill border-app-focus/50 bg-app-selected/60 text-app-ink"
-                  onClick={() => onUpdateFilters({ ...filters, state: "" })}
-                  type="button"
-                >
-                  <span>
-                    {t(m.filterStateSummary, {
-                      label: t(stateFilterMessages[filters.state]),
-                    })}
-                  </span>
-                  <Icon icon={Cancel01Icon} size={12} />
-                </button>
-              ) : null}
-              <div className="relative inline-flex" ref={moreMenuRef}>
-                <button
-                  aria-expanded={moreFiltersOpen}
-                  aria-haspopup="dialog"
-                  className={cn(
-                    "select-pill",
-                    secondaryMoreCount > 0 &&
-                      "border-app-focus/50 bg-app-selected/60 text-app-ink",
-                  )}
-                  onClick={() => setMoreFiltersOpen((open) => !open)}
-                  type="button"
-                >
-                  <span>
-                    {secondaryMoreCount > 0
-                      ? t(vm.moreFiltersCount, { count: secondaryMoreCount })
-                      : t(vm.moreFilters)}
-                  </span>
-                  <Icon icon={ArrowDown01Icon} size={14} />
-                </button>
-                {moreFiltersOpen ? (
-                  <div
-                    aria-label={t(vm.moreFiltersPanel)}
-                    className="app-popover-card absolute left-0 top-full z-40 mt-1.5 w-60 space-y-3 p-3 sm:left-auto sm:right-0"
-                    role="dialog"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-app-muted">
-                        {t(m.archived)}
-                      </span>
+                  {scopeTabs.map((tab) => {
+                    const selected = tab.id === effectiveScope;
+                    return (
                       <button
-                        aria-pressed={filters.archived}
+                        aria-selected={selected}
                         className={cn(
-                          "select-pill",
-                          filters.archived &&
-                            "border-app-focus/50 bg-app-selected/60 text-app-ink",
+                          "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
+                          selected
+                            ? "bg-app-surface text-app-ink shadow-xs"
+                            : "text-app-muted hover:text-app-ink",
                         )}
-                        data-voice-risk="never"
-                        onClick={() =>
-                          onUpdateFilters({
-                            ...filters,
-                            archived: !filters.archived,
-                          })
-                        }
+                        key={tab.id}
+                        onClick={() => onUpdateScope(tab.id)}
+                        role="tab"
                         type="button"
                       >
-                        {t(m.archived)}
+                        <span>{tab.label}</span>
+                        <span className="tabular-nums opacity-75">
+                          ({tab.count})
+                        </span>
                       </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                aria-label={t(vm.viewMode)}
+                className="inline-flex items-center rounded-lg border border-app-border bg-app-hover/60 p-0.5"
+                role="group"
+              >
+                <button
+                  aria-pressed={viewMode === "list"}
+                  className={cn(
+                    "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
+                    viewMode === "list"
+                      ? "bg-app-surface text-app-ink shadow-xs"
+                      : "text-app-muted hover:text-app-ink",
+                  )}
+                  onClick={() => onUpdateViewMode("list")}
+                  type="button"
+                >
+                  <Icon icon={ListViewIcon} size={14} />
+                  <span>{t(vm.viewList)}</span>
+                </button>
+                <button
+                  aria-pressed={viewMode === "board"}
+                  className={cn(
+                    "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
+                    viewMode === "board"
+                      ? "bg-app-surface text-app-ink shadow-xs"
+                      : "text-app-muted hover:text-app-ink",
+                  )}
+                  onClick={() => onUpdateViewMode("board")}
+                  type="button"
+                >
+                  <Icon icon={KanbanIcon} size={14} />
+                  <span>{t(vm.viewBoard)}</span>
+                </button>
+              </div>
+              <WorkItemBoardExportMenu
+                csv={boardCsv}
+                csvDisabled={!filteredItems.length}
+                filters={filters}
+                markdown={boardMarkdown}
+                scope={effectiveScope}
+                sort={sort}
+                tenantId={tenantId}
+                viewMode={viewMode}
+              />
+              <Button
+                onClick={() => setCreateDialogOpen(true)}
+                size="compact"
+                tone="primary"
+              >
+                {t(m.newIssue)}
+              </Button>
+            </div>
+          </div>
+
+          {/* Row 2: Compact search + primary filter pills + More popover (Archived, Sort). */}
+          {showFilterBar ? (
+            <div
+              aria-label={t(m.filters)}
+              className="mt-2.5 flex flex-wrap items-center gap-2"
+              role="group"
+            >
+              <label className="select-pill min-h-9 min-w-0 flex-1 cursor-text pr-1.5 focus-within:ring-2 focus-within:ring-app-focus sm:w-52 sm:flex-none">
+                <Icon icon={Search01Icon} size={14} />
+                <input
+                  aria-label={t(m.filterByTitle)}
+                  className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-app-placeholder"
+                  onChange={(event) =>
+                    onUpdateFilters({ ...filters, text: event.target.value })
+                  }
+                  onKeyDown={(event) => {
+                    if (
+                      event.nativeEvent.isComposing ||
+                      event.keyCode === 229
+                    ) {
+                      return;
+                    }
+                    if (event.key === "Escape" && filters.text) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      onUpdateFilters({ ...filters, text: "" });
+                    }
+                  }}
+                  placeholder={t(m.filterByTitle)}
+                  role="searchbox"
+                  type="text"
+                  value={filters.text}
+                />
+                {filters.text ? (
+                  <button
+                    aria-label={t(m.clearTitleFilter)}
+                    className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                    onClick={() => onUpdateFilters({ ...filters, text: "" })}
+                    type="button"
+                  >
+                    <Icon icon={Cancel01Icon} size={12} />
+                  </button>
+                ) : null}
+              </label>
+              <span className="inline-flex shrink-0 sm:hidden">
+                <button
+                  aria-expanded={mobileFiltersOpen}
+                  className="select-pill min-h-9 shrink-0"
+                  onClick={() => setMobileFiltersOpen((open) => !open)}
+                  type="button"
+                >
+                  {activeSecondaryFilterCount > 0
+                    ? t(m.filtersCount, { count: activeSecondaryFilterCount })
+                    : t(m.filtersButton)}
+                </button>
+              </span>
+              <div
+                className={cn(
+                  "w-full flex-wrap items-center gap-2 sm:contents",
+                  mobileFiltersOpen ? "flex" : "hidden",
+                )}
+              >
+                <Select
+                  aria-label={t(m.room)}
+                  onValueChange={(room) =>
+                    onUpdateFilters({ ...filters, room })
+                  }
+                  value={filters.room}
+                  variant="pill"
+                >
+                  <SelectItem value="">{t(m.allRooms)}</SelectItem>
+                  {roomFilter.options.map((option) => (
+                    <SelectItem key={option.id} value={option.id}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </Select>
+                <Select
+                  aria-label={t(m.priority)}
+                  onValueChange={(priority) =>
+                    onUpdateFilters({
+                      ...filters,
+                      priority: priority as WorkItemDashboardPriority | "",
+                    })
+                  }
+                  value={filters.priority}
+                  variant="pill"
+                >
+                  <SelectItem value="">{t(m.allPriorities)}</SelectItem>
+                  {WORK_ITEM_DASHBOARD_PRIORITIES.map((priority) => (
+                    <SelectItem key={priority} value={priority}>
+                      {workItemPriorityLabel(priority, t)}
+                    </SelectItem>
+                  ))}
+                </Select>
+                <Select
+                  aria-label={t(m.assignment)}
+                  onValueChange={(assignment) =>
+                    onUpdateFilters({
+                      ...filters,
+                      assignment: assignment as WorkItemDashboardAssignment,
+                    })
+                  }
+                  value={filters.assignment}
+                  variant="pill"
+                >
+                  {WORK_ITEM_DASHBOARD_ASSIGNMENTS.map((assignment) => (
+                    <SelectItem key={assignment} value={assignment}>
+                      {t(assignmentMessages[assignment])}
+                    </SelectItem>
+                  ))}
+                </Select>
+                <Select
+                  aria-label={t(m.execution)}
+                  onValueChange={(execution) =>
+                    onUpdateFilters({
+                      ...filters,
+                      execution: execution as
+                        | WorkItemDashboardExecutionStatus
+                        | "",
+                    })
+                  }
+                  value={filters.execution}
+                  variant="pill"
+                >
+                  <SelectItem value="">{t(m.allExecutionStates)}</SelectItem>
+                  {WORK_ITEM_DASHBOARD_EXECUTION_STATUSES.map((execution) => (
+                    <SelectItem key={execution} value={execution}>
+                      {t(executionMessages[execution])}
+                    </SelectItem>
+                  ))}
+                </Select>
+                {filters.state ? (
+                  <button
+                    aria-label={t(vm.clearStatusFilter)}
+                    className="select-pill border-app-focus/50 bg-app-selected/60 text-app-ink"
+                    onClick={() => onUpdateFilters({ ...filters, state: "" })}
+                    type="button"
+                  >
+                    <span>
+                      {t(m.filterStateSummary, {
+                        label: t(stateFilterMessages[filters.state]),
+                      })}
+                    </span>
+                    <Icon icon={Cancel01Icon} size={12} />
+                  </button>
+                ) : null}
+                <div className="relative inline-flex" ref={moreMenuRef}>
+                  <button
+                    aria-expanded={moreFiltersOpen}
+                    aria-haspopup="dialog"
+                    className={cn(
+                      "select-pill",
+                      secondaryMoreCount > 0 &&
+                        "border-app-focus/50 bg-app-selected/60 text-app-ink",
+                    )}
+                    onClick={() => setMoreFiltersOpen((open) => !open)}
+                    type="button"
+                  >
+                    <span>
+                      {secondaryMoreCount > 0
+                        ? t(vm.moreFiltersCount, { count: secondaryMoreCount })
+                        : t(vm.moreFilters)}
+                    </span>
+                    <Icon icon={ArrowDown01Icon} size={14} />
+                  </button>
+                  {moreFiltersOpen ? (
+                    <div
+                      aria-label={t(vm.moreFiltersPanel)}
+                      className="app-popover-card absolute left-0 top-full z-40 mt-1.5 w-60 space-y-3 p-3 sm:left-auto sm:right-0"
+                      role="dialog"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-app-muted">
+                          {t(m.archived)}
+                        </span>
+                        <button
+                          aria-pressed={filters.archived}
+                          className={cn(
+                            "select-pill",
+                            filters.archived &&
+                              "border-app-focus/50 bg-app-selected/60 text-app-ink",
+                          )}
+                          data-voice-risk="never"
+                          onClick={() =>
+                            onUpdateFilters({
+                              ...filters,
+                              archived: !filters.archived,
+                            })
+                          }
+                          type="button"
+                        >
+                          {t(m.archived)}
+                        </button>
+                      </div>
+                      <div className="space-y-1">
+                        <span className="block text-xs font-medium text-app-muted">
+                          {t(m.sort)}
+                        </span>
+                        <Select
+                          aria-label={t(m.sort)}
+                          className="w-full"
+                          onValueChange={(value) =>
+                            onUpdateSort(createWorkItemDashboardSort(value))
+                          }
+                          value={sort}
+                          variant="pill"
+                        >
+                          {WORK_ITEM_DASHBOARD_SORTS.map((option) => (
+                            <SelectItem key={option} value={option}>
+                              {t(sortMessages[option])}
+                            </SelectItem>
+                          ))}
+                        </Select>
+                      </div>
                     </div>
-                    <div className="space-y-1">
-                      <span className="block text-xs font-medium text-app-muted">
-                        {t(m.sort)}
-                      </span>
-                      <Select
-                        aria-label={t(m.sort)}
-                        className="w-full"
-                        onValueChange={(value) =>
-                          onUpdateSort(createWorkItemDashboardSort(value))
-                        }
-                        value={sort}
-                        variant="pill"
-                      >
-                        {WORK_ITEM_DASHBOARD_SORTS.map((option) => (
-                          <SelectItem key={option} value={option}>
-                            {t(sortMessages[option])}
-                          </SelectItem>
-                        ))}
-                      </Select>
-                    </div>
+                  ) : null}
+                </div>
+                {showClearFilters ? (
+                  <button
+                    className="select-pill"
+                    onClick={() =>
+                      onUpdateFilters(clearWorkItemDashboardFilters(filters))
+                    }
+                    type="button"
+                  >
+                    {t(m.clearFilters)}
+                  </button>
+                ) : null}
+                {!hasSelection && shownItems.length > 0 ? (
+                  <button
+                    className="select-pill"
+                    disabled={selection.pending}
+                    onClick={selection.selectAll}
+                    title={t(m.selectAllTitle)}
+                    type="button"
+                  >
+                    {t(m.selectAll)}
+                  </button>
+                ) : null}
+                {effectiveScope === "completed" &&
+                !filters.archived &&
+                completedItems.length > 0 ? (
+                  <div className="sm:ml-auto">
+                    <Button
+                      data-voice-risk="never"
+                      disabled={selection.pending || selection.undoing}
+                      onClick={() =>
+                        setBatchConfirm({
+                          items: completedItems,
+                          kind: "archive",
+                        })
+                      }
+                      size="compact"
+                      tone="secondary"
+                    >
+                      {t(vm.archiveCompleted, { count: completedItems.length })}
+                    </Button>
                   </div>
                 ) : null}
               </div>
-              {showClearFilters ? (
-                <button
-                  className="select-pill"
-                  onClick={() =>
-                    onUpdateFilters(clearWorkItemDashboardFilters(filters))
-                  }
-                  type="button"
-                >
-                  {t(m.clearFilters)}
-                </button>
-              ) : null}
-              {!hasSelection && shownItems.length > 0 ? (
-                <button
-                  className="select-pill"
-                  disabled={selection.pending}
-                  onClick={selection.selectAll}
-                  title={t(m.selectAllTitle)}
-                  type="button"
-                >
-                  {t(m.selectAll)}
-                </button>
-              ) : null}
-              {effectiveScope === "completed" &&
-              !filters.archived &&
-              completedItems.length > 0 ? (
-                <div className="sm:ml-auto">
+            </div>
+          ) : null}
+        </header>
+
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+            {staleNonRunningTasks.length > 0 && !filtersHideBoard ? (
+              <div
+                className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-app-border bg-muted/40 px-5 py-2 text-xs sm:px-8"
+                data-testid="stale-tasks-cleanup-banner"
+                role="region"
+              >
+                <span className="tabular-nums text-app-body">
+                  {t(vm.staleTasksNotice, {
+                    count: staleNonRunningTasks.length,
+                  })}
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
                   <Button
                     data-voice-risk="never"
                     disabled={selection.pending || selection.undoing}
                     onClick={() =>
                       setBatchConfirm({
-                        items: completedItems,
-                        kind: "archive",
+                        items: staleNonRunningTasks,
+                        kind: "resolve",
                       })
                     }
                     size="compact"
                     tone="secondary"
                   >
-                    {t(vm.archiveCompleted, { count: completedItems.length })}
+                    {t(vm.markAllComplete)}
+                  </Button>
+                  <Button
+                    data-voice-risk="never"
+                    disabled={selection.pending || selection.undoing}
+                    onClick={() =>
+                      setBatchConfirm({
+                        items: staleNonRunningTasks,
+                        kind: "archive",
+                      })
+                    }
+                    size="compact"
+                    tone="ghost"
+                  >
+                    {t(vm.archiveAll)}
                   </Button>
                 </div>
-              ) : null}
-            </div>
-          </div>
-        ) : null}
-      </header>
-
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          {staleNonRunningTasks.length > 0 && !filtersHideBoard ? (
-            <div
-              className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-app-border bg-muted/40 px-5 py-2 text-xs sm:px-8"
-              data-testid="stale-tasks-cleanup-banner"
-              role="region"
-            >
-              <span className="tabular-nums text-app-body">
-                {t(vm.staleTasksNotice, {
-                  count: staleNonRunningTasks.length,
-                })}
-              </span>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  data-voice-risk="never"
-                  disabled={selection.pending || selection.undoing}
-                  onClick={() =>
-                    setBatchConfirm({
-                      items: staleNonRunningTasks,
-                      kind: "resolve",
-                    })
-                  }
-                  size="compact"
-                  tone="secondary"
-                >
-                  {t(vm.markAllComplete)}
-                </Button>
-                <Button
-                  data-voice-risk="never"
-                  disabled={selection.pending || selection.undoing}
-                  onClick={() =>
-                    setBatchConfirm({
-                      items: staleNonRunningTasks,
-                      kind: "archive",
-                    })
-                  }
-                  size="compact"
-                  tone="ghost"
-                >
-                  {t(vm.archiveAll)}
-                </Button>
               </div>
-            </div>
-          ) : null}
-          {filtersHideBoard ? (
-            <section
-              aria-label={t(m.noMatchingItems)}
-              className="flex min-h-0 flex-1 items-center justify-center px-6 py-12 text-center"
-            >
-              <div role="status">
-                <h2 className="text-sm font-semibold text-app-ink">
-                  {t(m.noMatchingItems)}
-                </h2>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  {t(
-                    filters.text.trim()
-                      ? m.noMatchingTitleHint
-                      : m.noMatchingFiltersHint,
-                  )}
-                </p>
-                <Button
-                  className="mt-4"
-                  onClick={() =>
-                    onUpdateFilters(clearWorkItemDashboardFilters(filters))
-                  }
-                  size="compact"
-                  tone="secondary"
-                >
-                  {t(m.clearFilters)}
-                </Button>
-              </div>
-            </section>
-          ) : items.length > 0 &&
-            scopedItems.length === 0 &&
-            !isListCalmState &&
-            (!hasActiveFilters ||
-              (effectiveScope === "active" && completedItems.length > 0)) ? (
-            <>
-              <WorkItemSelectionBar
-                search={dashboardSearch}
-                selection={selection}
-                shownItems={shownItems}
-                tenantId={tenantId}
-              />
-              <section className="flex min-h-0 flex-1 items-center justify-center px-6 py-12 text-center">
+            ) : null}
+            {filtersHideBoard ? (
+              <section
+                aria-label={t(m.noMatchingItems)}
+                className="flex min-h-0 flex-1 items-center justify-center px-6 py-12 text-center"
+              >
                 <div role="status">
                   <h2 className="text-sm font-semibold text-app-ink">
-                    {t(
-                      effectiveScope === "completed"
-                        ? vm.noCompletedItems
-                        : vm.noActiveItems,
-                    )}
+                    {t(m.noMatchingItems)}
                   </h2>
-                  <p className="mt-1 max-w-sm text-sm text-muted-foreground">
-                    {effectiveScope === "completed"
-                      ? t(vm.noCompletedItemsHint)
-                      : t(vm.allItemsCompletedHint, {
-                          count: completedItems.length,
-                        })}
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    {t(
+                      filters.text.trim()
+                        ? m.noMatchingTitleHint
+                        : m.noMatchingFiltersHint,
+                    )}
                   </p>
-                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                    {effectiveScope === "active" &&
-                    completedItems.length > 0 ? (
-                      <Button
-                        onClick={() => onUpdateScope("completed")}
-                        size="compact"
-                        tone="secondary"
-                      >
-                        {t(vm.viewCompletedTab, {
-                          count: completedItems.length,
-                        })}
-                      </Button>
-                    ) : null}
-                    {effectiveScope === "active" ? (
-                      <Button
-                        onClick={() => setCreateDialogOpen(true)}
-                        size="compact"
-                        tone="ghost"
-                      >
-                        <Icon icon={PlusSignIcon} size={14} />
-                        <span>{t(m.newIssue)}</span>
-                      </Button>
-                    ) : null}
-                  </div>
+                  <Button
+                    className="mt-4"
+                    onClick={() =>
+                      onUpdateFilters(clearWorkItemDashboardFilters(filters))
+                    }
+                    size="compact"
+                    tone="secondary"
+                  >
+                    {t(m.clearFilters)}
+                  </Button>
                 </div>
               </section>
-            </>
-          ) : items.length || showFilterBar ? (
-            viewMode === "list" ? (
+            ) : items.length > 0 &&
+              scopedItems.length === 0 &&
+              !isListCalmState &&
+              (!hasActiveFilters ||
+                (effectiveScope === "active" && completedItems.length > 0)) ? (
               <>
                 <WorkItemSelectionBar
                   search={dashboardSearch}
@@ -1314,194 +1322,247 @@ function WorkItemsLoadedView({
                   shownItems={shownItems}
                   tenantId={tenantId}
                 />
-                <WorkItemListView
-                  archiveCompletedCount={
-                    isListCalmState && !filters.archived
-                      ? completedItems.length
-                      : 0
-                  }
-                  calmBanner={isListCalmState}
-                  collapsedGroups={collapsedListGroups}
-                  compactForDrawer={detailDrawerOpen}
+                <section className="flex min-h-0 flex-1 items-center justify-center px-6 py-12 text-center">
+                  <div role="status">
+                    <h2 className="text-sm font-semibold text-app-ink">
+                      {t(
+                        effectiveScope === "completed"
+                          ? vm.noCompletedItems
+                          : vm.noActiveItems,
+                      )}
+                    </h2>
+                    <p className="mt-1 max-w-sm text-sm text-muted-foreground">
+                      {effectiveScope === "completed"
+                        ? t(vm.noCompletedItemsHint)
+                        : t(vm.allItemsCompletedHint, {
+                            count: completedItems.length,
+                          })}
+                    </p>
+                    <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                      {effectiveScope === "active" &&
+                      completedItems.length > 0 ? (
+                        <Button
+                          onClick={() => onUpdateScope("completed")}
+                          size="compact"
+                          tone="secondary"
+                        >
+                          {t(vm.viewCompletedTab, {
+                            count: completedItems.length,
+                          })}
+                        </Button>
+                      ) : null}
+                      {effectiveScope === "active" ? (
+                        <Button
+                          onClick={() => setCreateDialogOpen(true)}
+                          size="compact"
+                          tone="ghost"
+                        >
+                          <Icon icon={PlusSignIcon} size={14} />
+                          <span>{t(m.newIssue)}</span>
+                        </Button>
+                      ) : null}
+                    </div>
+                  </div>
+                </section>
+              </>
+            ) : items.length || showFilterBar ? (
+              viewMode === "list" ? (
+                <>
+                  <WorkItemSelectionBar
+                    search={dashboardSearch}
+                    selection={selection}
+                    shownItems={shownItems}
+                    tenantId={tenantId}
+                  />
+                  <WorkItemListView
+                    archiveCompletedCount={
+                      isListCalmState && !filters.archived
+                        ? completedItems.length
+                        : 0
+                    }
+                    calmBanner={isListCalmState}
+                    collapsedGroups={collapsedListGroups}
+                    compactForDrawer={detailDrawerOpen}
+                    focusedCardRef={focusedCardRef}
+                    focusedWorkItemId={focusedWorkItemId}
+                    items={listVisibleItems}
+                    keyboardFocusId={keyboardFocusId}
+                    onArchiveCompleted={
+                      isListCalmState && !filters.archived
+                        ? () =>
+                            setBatchConfirm({
+                              items: completedItems,
+                              kind: "archive",
+                            })
+                        : undefined
+                    }
+                    onDuplicate={onDuplicate}
+                    onExpandGroup={handleExpandListGroup}
+                    onLoadMore={
+                      listRemainingCount > 0
+                        ? () =>
+                            setCompletedVisibleLimit(
+                              (current) => current + COMPLETED_PAGE_SIZE,
+                            )
+                        : undefined
+                    }
+                    onPeek={onPeek}
+                    onQuickCreate={() => setCreateDialogOpen(true)}
+                    onResolve={handleResolveOne}
+                    onToggleGroup={handleToggleListGroup}
+                    onViewAllCompleted={() => onUpdateScope("completed")}
+                    originRoomLabel={roomFilter.originLabel}
+                    recentCompletedItems={recentCompletedItems}
+                    remainingCount={listRemainingCount}
+                    rooms={rooms}
+                    search={dashboardSearch}
+                    selection={selection}
+                    statusCounts={listStatusCounts}
+                    tenantId={tenantId}
+                    totalCompletedCount={completedItems.length}
+                  />
+                </>
+              ) : (
+                <WorkItemBoard
+                  closedExpanded={closedExpanded}
+                  effectiveScope={effectiveScope}
                   focusedCardRef={focusedCardRef}
                   focusedWorkItemId={focusedWorkItemId}
-                  items={listVisibleItems}
                   keyboardFocusId={keyboardFocusId}
-                  onArchiveCompleted={
-                    isListCalmState && !filters.archived
-                      ? () =>
-                          setBatchConfirm({
-                            items: completedItems,
-                            kind: "archive",
-                          })
-                      : undefined
-                  }
                   onDuplicate={onDuplicate}
-                  onExpandGroup={handleExpandListGroup}
-                  onLoadMore={
-                    listRemainingCount > 0
-                      ? () =>
-                          setCompletedVisibleLimit(
-                            (current) => current + COMPLETED_PAGE_SIZE,
-                          )
-                      : undefined
+                  onLoadMoreCompleted={() =>
+                    setCompletedVisibleLimit(
+                      (current) => current + COMPLETED_PAGE_SIZE,
+                    )
                   }
                   onPeek={onPeek}
                   onQuickCreate={() => setCreateDialogOpen(true)}
                   onResolve={handleResolveOne}
-                  onToggleGroup={handleToggleListGroup}
-                  onViewAllCompleted={() => onUpdateScope("completed")}
+                  onSetClosedExpanded={setClosedExpanded}
                   originRoomLabel={roomFilter.originLabel}
-                  recentCompletedItems={recentCompletedItems}
-                  remainingCount={listRemainingCount}
-                  rooms={rooms}
                   search={dashboardSearch}
+                  sections={boardSections}
                   selection={selection}
-                  statusCounts={listStatusCounts}
+                  shownItems={shownItems}
                   tenantId={tenantId}
-                  totalCompletedCount={completedItems.length}
                 />
-              </>
+              )
             ) : (
-              <WorkItemBoard
-                closedExpanded={closedExpanded}
-                effectiveScope={effectiveScope}
-                focusedCardRef={focusedCardRef}
-                focusedWorkItemId={focusedWorkItemId}
-                keyboardFocusId={keyboardFocusId}
-                onDuplicate={onDuplicate}
-                onLoadMoreCompleted={() =>
-                  setCompletedVisibleLimit(
-                    (current) => current + COMPLETED_PAGE_SIZE,
-                  )
-                }
-                onPeek={onPeek}
-                onQuickCreate={() => setCreateDialogOpen(true)}
-                onResolve={handleResolveOne}
-                onSetClosedExpanded={setClosedExpanded}
-                originRoomLabel={roomFilter.originLabel}
-                search={dashboardSearch}
-                sections={boardSections}
-                selection={selection}
-                shownItems={shownItems}
-                tenantId={tenantId}
-              />
-            )
-          ) : (
-            <section className="flex min-h-0 flex-1 items-center justify-center px-6 py-12 text-center">
-              <div>
-                <span className="mx-auto flex size-10 items-center justify-center rounded-md bg-muted text-muted-foreground">
-                  <Icon icon={CheckListIcon} size={16} />
-                </span>
-                <h2 className="mt-3 text-sm font-semibold text-app-ink">
-                  {t(m.noWorkItems)}
-                </h2>
-                <p className="mt-1 max-w-sm text-sm text-muted-foreground">
-                  {t(m.emptyBoardHint)}
-                </p>
-                <div className="mt-4 flex justify-center">
-                  <Button
-                    onClick={() => setCreateDialogOpen(true)}
-                    size="compact"
-                    tone="primary"
-                  >
-                    {t(m.newIssue)}
-                  </Button>
+              <section className="flex min-h-0 flex-1 items-center justify-center px-6 py-12 text-center">
+                <div>
+                  <span className="mx-auto flex size-10 items-center justify-center rounded-md bg-muted text-muted-foreground">
+                    <Icon icon={CheckListIcon} size={16} />
+                  </span>
+                  <h2 className="mt-3 text-sm font-semibold text-app-ink">
+                    {t(m.noWorkItems)}
+                  </h2>
+                  <p className="mt-1 max-w-sm text-sm text-muted-foreground">
+                    {t(m.emptyBoardHint)}
+                  </p>
+                  <div className="mt-4 flex justify-center">
+                    <Button
+                      onClick={() => setCreateDialogOpen(true)}
+                      size="compact"
+                      tone="primary"
+                    >
+                      {t(m.newIssue)}
+                    </Button>
+                  </div>
                 </div>
-              </div>
-            </section>
-          )}
+              </section>
+            )}
+          </div>
+          {detailDrawerOpen && focusedWorkItem ? (
+            <WorkItemDetailDrawer
+              currentActorId={currentActorId}
+              item={focusedWorkItem}
+              onClose={onCloseDetail}
+              originRoomLabel={roomFilter.originLabel(focusedWorkItem)}
+              rooms={rooms}
+              search={dashboardSearch}
+              statusBadge={
+                <WorkItemStatus
+                  status={dashboardDisplayColumnFor(focusedWorkItem)}
+                />
+              }
+              tenantId={tenantId}
+            />
+          ) : null}
         </div>
-        {detailDrawerOpen && focusedWorkItem ? (
-          <WorkItemDetailDrawer
-            currentActorId={currentActorId}
-            item={focusedWorkItem}
-            onClose={onCloseDetail}
-            originRoomLabel={roomFilter.originLabel(focusedWorkItem)}
+
+        {peekWorkItem ? (
+          <WorkItemPeek
+            key={peekWorkItem.id}
+            onClose={onClosePeek}
+            originRoomLabel={roomFilter.originLabel(peekWorkItem)}
             rooms={rooms}
             search={dashboardSearch}
-            statusBadge={
-              <WorkItemStatus
-                status={dashboardDisplayColumnFor(focusedWorkItem)}
-              />
-            }
+            tenantId={tenantId}
+            workItem={peekWorkItem}
+          />
+        ) : null}
+        {createDialogOpen ? (
+          <WorkItemCreateDialog
+            onClose={() => setCreateDialogOpen(false)}
+            rooms={rooms}
             tenantId={tenantId}
           />
         ) : null}
-      </div>
-
-      {peekWorkItem ? (
-        <WorkItemPeek
-          key={peekWorkItem.id}
-          onClose={onClosePeek}
-          originRoomLabel={roomFilter.originLabel(peekWorkItem)}
-          rooms={rooms}
-          search={dashboardSearch}
-          tenantId={tenantId}
-          workItem={peekWorkItem}
-        />
-      ) : null}
-      {createDialogOpen ? (
-        <WorkItemCreateDialog
-          onClose={() => setCreateDialogOpen(false)}
-          rooms={rooms}
-          tenantId={tenantId}
-        />
-      ) : null}
-      {duplicateItem ? (
-        <WorkItemCreateDialog
-          initial={workItemDuplicateDraft(duplicateItem)}
-          key={duplicateItem.id}
-          onClose={onCloseDuplicate}
-          rooms={rooms}
-          tenantId={tenantId}
-        />
-      ) : null}
-      {batchConfirm ? (
-        <ModalDialog
-          footer={
-            <div className="flex items-center justify-end gap-2">
-              <Button
-                onClick={() => setBatchConfirm(null)}
-                size="compact"
-                tone="secondary"
-              >
-                {t(commonMessages.cancel)}
-              </Button>
-              <Button
-                data-voice-risk="never"
-                onClick={handleConfirmBatch}
-                size="compact"
-                tone="primary"
-              >
-                {t(
-                  batchConfirm.kind === "resolve"
-                    ? vm.markAllComplete
-                    : m.archive,
-                )}
-              </Button>
-            </div>
-          }
-          onCancel={() => setBatchConfirm(null)}
-          onClose={() => setBatchConfirm(null)}
-          size="sm"
-          title={t(
-            batchConfirm.kind === "resolve"
-              ? vm.confirmResolveTitle
-              : vm.confirmArchiveTitle,
-            { count: batchConfirm.items.length },
-          )}
-        >
-          <p className="px-5 py-4 text-sm leading-6 text-app-muted">
-            {t(
+        {duplicateItem ? (
+          <WorkItemCreateDialog
+            initial={workItemDuplicateDraft(duplicateItem)}
+            key={duplicateItem.id}
+            onClose={onCloseDuplicate}
+            rooms={rooms}
+            tenantId={tenantId}
+          />
+        ) : null}
+        {batchConfirm ? (
+          <ModalDialog
+            footer={
+              <div className="flex items-center justify-end gap-2">
+                <Button
+                  onClick={() => setBatchConfirm(null)}
+                  size="compact"
+                  tone="secondary"
+                >
+                  {t(commonMessages.cancel)}
+                </Button>
+                <Button
+                  data-voice-risk="never"
+                  onClick={handleConfirmBatch}
+                  size="compact"
+                  tone="primary"
+                >
+                  {t(
+                    batchConfirm.kind === "resolve"
+                      ? vm.markAllComplete
+                      : m.archive,
+                  )}
+                </Button>
+              </div>
+            }
+            onCancel={() => setBatchConfirm(null)}
+            onClose={() => setBatchConfirm(null)}
+            size="sm"
+            title={t(
               batchConfirm.kind === "resolve"
-                ? vm.confirmResolveDescription
-                : vm.confirmArchiveDescription,
+                ? vm.confirmResolveTitle
+                : vm.confirmArchiveTitle,
+              { count: batchConfirm.items.length },
             )}
-          </p>
-        </ModalDialog>
-      ) : null}
-    </main>
+          >
+            <p className="px-5 py-4 text-sm leading-6 text-app-muted">
+              {t(
+                batchConfirm.kind === "resolve"
+                  ? vm.confirmResolveDescription
+                  : vm.confirmArchiveDescription,
+              )}
+            </p>
+          </ModalDialog>
+        ) : null}
+      </main>
+    </div>
   );
 }
 

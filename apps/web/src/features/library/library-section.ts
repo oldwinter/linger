@@ -7,8 +7,16 @@ import type { LibrarySection } from "./library-sidebar";
 export function workspaceSection(pathname: string): LibrarySection | null {
   const rest = pathname.match(/^\/t\/[^/]+\/library(?=\/|$)(.*)$/)?.[1];
   if (rest === undefined) return null;
-  if (rest.startsWith("/wiki")) return "wiki";
-  // This day is a reading page, like the Library home, with no file tree.
+  if (
+    rest.startsWith("/wiki") ||
+    rest.startsWith("/remembered") ||
+    rest.startsWith("/introduction") ||
+    rest === "/life" ||
+    rest.startsWith("/life/")
+  ) {
+    return "wiki";
+  }
+  // This day sits beside the Library sidebar like the Library overview.
   if (rest === "/day") return "overview";
   // An open meeting, its reminders/story subpages, carrying a decision, and up-next keep the Library sidebar beside them.
   if (
@@ -22,7 +30,7 @@ export function workspaceSection(pathname: string): LibrarySection | null {
   return "overview";
 }
 
-/** The overview and the Wiki fill the page; other sections keep the sidebar. */
-export function sectionHasSidebar(section: LibrarySection | null) {
-  return section !== "wiki" && section !== "overview";
+/** Library overview, Wiki, open Documents, and Meetings all keep a persistent secondary sidebar. */
+export function sectionHasSidebar(_section: LibrarySection | null) {
+  return true;
 }

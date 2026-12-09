@@ -12,6 +12,45 @@ import { useT } from "@/i18n/use-translation";
 
 const SECONDARY_NAVIGATION_DEFAULT_WIDTH = 240;
 
+/** Shared collapsed state for module secondary sidebars (Library, Wiki, Dashboard). */
+export function useSecondarySidebarCollapsed(
+  tenantId: string,
+  sectionKey: "dashboard" | "library" | "wiki",
+): [boolean, (collapsed: boolean) => void] {
+  const storageKey = `linger:secondary-sidebar-collapsed:${sectionKey}:${tenantId}`;
+  const [state, setState] = useState(() => ({
+    storageKey,
+    collapsed: readCollapsedFlag(storageKey),
+  }));
+  const collapsed =
+    state.storageKey === storageKey
+      ? state.collapsed
+      : readCollapsedFlag(storageKey);
+
+  const setCollapsed = (next: boolean) => {
+    setState({ storageKey, collapsed: next });
+    try {
+      if (next) {
+        localStorage.setItem(storageKey, "1");
+      } else {
+        localStorage.removeItem(storageKey);
+      }
+    } catch {
+      // Collapsed state remains in-memory when storage is unavailable.
+    }
+  };
+
+  return [collapsed, setCollapsed];
+}
+
+function readCollapsedFlag(storageKey: string): boolean {
+  try {
+    return localStorage.getItem(storageKey) === "1";
+  } catch {
+    return false;
+  }
+}
+
 /** Workspace and Wiki draw their secondary navigation at one shared width. */
 export function useSecondaryNavigationWidth(tenantId: string) {
   return useSidebarWidth(

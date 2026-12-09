@@ -355,7 +355,12 @@ describe("ActionCenterDrawer", () => {
 
       expect(closeSpy).toHaveBeenCalledTimes(1);
       expect(readPocketNoteHold()).toBeUndefined();
-      expect(screen.getByTestId("action-center-backdrop")).toHaveClass("z-50");
+      const backdrop = screen.getByTestId("action-center-backdrop");
+      expect(backdrop).toHaveClass("z-50", "justify-start");
+      expect(backdrop).toHaveAttribute("data-side", "left");
+      const drawer = screen.getByTestId("action-center-drawer");
+      expect(drawer).toHaveAttribute("data-side", "left");
+      expect(drawer).toHaveClass("border-r");
     } finally {
       registerPocketNoteClose(undefined);
       closePocketNote();

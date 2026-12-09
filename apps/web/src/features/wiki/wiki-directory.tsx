@@ -8,6 +8,7 @@ import {
   Cancel01Icon,
   ChartRelationshipIcon,
   Search01Icon,
+  SidebarLeft01Icon,
   Tag01Icon,
   UserGroupIcon,
   UserIcon,
@@ -60,6 +61,7 @@ import {
   WikiHiddenPagesDisclosure,
   type HiddenWikiPageItem,
 } from "./wiki-hidden-pages";
+import { libraryMessages } from "@/features/library/library.messages";
 import { wikiMessages as m } from "./wiki.messages";
 
 const entries = [
@@ -92,10 +94,12 @@ function pageRowTitle(page: { title: string }) {
 
 export function WikiDirectory({
   tenantId,
+  onCollapse,
   onFileOpen,
   onNavigate,
 }: {
   tenantId: string;
+  onCollapse?: () => void;
   onFileOpen?: () => void;
   /** Survives sidebar unmount when hiding the open page navigates away. */
   onNavigate?: (to: string) => void;
@@ -262,6 +266,18 @@ export function WikiDirectory({
             {t(collection ? wikiCollections[collection].label : m.title)}
           </h2>
         </div>
+        {onCollapse ? (
+          <button
+            aria-label={t(libraryMessages.hideWikiSidebar)}
+            className="hidden size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus sm:inline-flex"
+            data-voice-close
+            onClick={onCollapse}
+            title={t(libraryMessages.hideWikiSidebar)}
+            type="button"
+          >
+            <Icon icon={SidebarLeft01Icon} size={15} />
+          </button>
+        ) : null}
       </header>
       <nav
         key={collection ?? "root"}

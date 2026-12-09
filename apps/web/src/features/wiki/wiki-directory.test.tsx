@@ -188,8 +188,8 @@ describe("Wiki directory", () => {
   it("opens Wiki on the Wiki tab when pages exist and switches cleanly to the Profile tab", async () => {
     const { router } = await setup();
     expect(
-      screen.queryByRole("navigation", { name: "Wiki directory" }),
-    ).toBeNull();
+      screen.getByRole("navigation", { name: "Wiki directory" }),
+    ).toBeVisible();
     expect(await screen.findByRole("link", { name: /alpha/ })).toBeVisible();
     expect(screen.getByRole("tab", { name: "Wiki" })).toHaveAttribute(
       "aria-selected",
@@ -576,26 +576,29 @@ describe("Wiki directory", () => {
   });
   it("filters a collection page by name", async () => {
     await setup("/t/tenant-northstar/library/wiki/projects");
-    const search = await screen.findByRole("searchbox", {
+    const main = screen.getByRole("main");
+    const search = await within(main).findByRole("searchbox", {
       name: "Search projects",
     });
-    expect(await screen.findByRole("link", { name: /alpha/ })).toBeVisible();
+    expect(
+      await within(main).findByRole("link", { name: /alpha/ }),
+    ).toBeVisible();
     fireEvent.change(search, { target: { value: "BET" } });
-    expect(screen.getByText("1 of 2 projects")).toBeVisible();
-    expect(screen.queryByRole("link", { name: /alpha/ })).toBeNull();
-    expect(screen.getByRole("link", { name: /beta/ })).toBeVisible();
+    expect(within(main).getByText("1 of 2 projects")).toBeVisible();
+    expect(within(main).queryByRole("link", { name: /alpha/ })).toBeNull();
+    expect(within(main).getByRole("link", { name: /beta/ })).toBeVisible();
     fireEvent.click(
-      screen.getByRole("button", {
+      within(main).getByRole("button", {
         name: translate(m.clearCollectionSearch, {
           label: translate(m.projects),
         }),
       }),
     );
     expect(search).toHaveValue("");
-    expect(screen.getByRole("link", { name: /alpha/ })).toBeVisible();
+    expect(within(main).getByRole("link", { name: /alpha/ })).toBeVisible();
     fireEvent.change(search, { target: { value: "gamma" } });
-    expect(screen.getByText("0 of 2 projects")).toBeVisible();
-    expect(screen.getByText("No projects match “gamma”.")).toBeVisible();
+    expect(within(main).getByText("0 of 2 projects")).toBeVisible();
+    expect(within(main).getByText("No projects match “gamma”.")).toBeVisible();
     fireEvent.keyDown(search, { key: "Escape" });
     expect(search).toHaveValue("");
   });
@@ -605,42 +608,54 @@ describe("Wiki directory", () => {
       undefined,
       { alpha: "projects/alpha.md", beta: "topics/beta.md" },
     );
-    const projectSearch = await screen.findByRole("searchbox", {
+    const firstMain = screen.getByRole("main");
+    const projectSearch = await within(firstMain).findByRole("searchbox", {
       name: "Search projects",
     });
-    expect(await screen.findByRole("link", { name: /alpha/ })).toBeVisible();
+    expect(
+      await within(firstMain).findByRole("link", { name: /alpha/ }),
+    ).toBeVisible();
     fireEvent.change(projectSearch, { target: { value: "alpha" } });
-    expect(screen.getByText("1 of 1 project")).toBeVisible();
+    expect(within(firstMain).getByText("1 of 1 project")).toBeVisible();
     first.unmount();
 
     await setup("/t/tenant-northstar/library/wiki/clients", undefined, {
       alpha: "clients/alpha.md",
       beta: "topics/beta.md",
     });
-    const companySearch = await screen.findByRole("searchbox", {
+    const secondMain = screen.getByRole("main");
+    const companySearch = await within(secondMain).findByRole("searchbox", {
       name: "Search companies",
     });
-    expect(await screen.findByRole("link", { name: /alpha/ })).toBeVisible();
+    expect(
+      await within(secondMain).findByRole("link", { name: /alpha/ }),
+    ).toBeVisible();
     fireEvent.change(companySearch, { target: { value: "alpha" } });
-    expect(screen.getByText("1 of 1 company")).toBeVisible();
+    expect(within(secondMain).getByText("1 of 1 company")).toBeVisible();
   });
   it("filters a collection page by body text", async () => {
     await setup("/t/tenant-northstar/library/wiki/projects");
-    const search = await screen.findByRole("searchbox", {
+    const main = screen.getByRole("main");
+    const search = await within(main).findByRole("searchbox", {
       name: "Search projects",
     });
-    expect(await screen.findByRole("link", { name: /alpha/ })).toBeVisible();
+    expect(
+      await within(main).findByRole("link", { name: /alpha/ }),
+    ).toBeVisible();
     fireEvent.change(search, { target: { value: "NORTHWIND" } });
-    expect(screen.queryByRole("link", { name: /alpha/ })).toBeNull();
-    expect(screen.getByRole("link", { name: /beta/ })).toBeVisible();
-    expect(screen.getByText(/Northwind delivery plan\./)).toBeVisible();
+    expect(within(main).queryByRole("link", { name: /alpha/ })).toBeNull();
+    expect(within(main).getByRole("link", { name: /beta/ })).toBeVisible();
+    expect(within(main).getByText(/Northwind delivery plan\./)).toBeVisible();
   });
   it("copies the collection as a Markdown list of absolute links", async () => {
     const writeText = stubClipboard(() => Promise.resolve());
     const { router } = await setup("/t/tenant-northstar/library/wiki/projects");
-    expect(await screen.findByRole("link", { name: /alpha/ })).toBeVisible();
+    const main = screen.getByRole("main");
+    expect(
+      await within(main).findByRole("link", { name: /alpha/ }),
+    ).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy list" }));
+    fireEvent.click(within(main).getByRole("button", { name: "Copy list" }));
 
     await waitFor(() =>
       expect(writeText).toHaveBeenCalledWith(
@@ -659,12 +674,13 @@ describe("Wiki directory", () => {
   it("copies only the pages the filter leaves", async () => {
     const writeText = stubClipboard(() => Promise.resolve());
     await setup("/t/tenant-northstar/library/wiki/projects");
-    const search = await screen.findByRole("searchbox", {
+    const main = screen.getByRole("main");
+    const search = await within(main).findByRole("searchbox", {
       name: "Search projects",
     });
     fireEvent.change(search, { target: { value: "BET" } });
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy list" }));
+    fireEvent.click(within(main).getByRole("button", { name: "Copy list" }));
 
     await waitFor(() =>
       expect(writeText).toHaveBeenCalledWith(
@@ -683,18 +699,28 @@ describe("Wiki directory", () => {
       undefined,
       true,
     );
+    const main = screen.getByRole("main");
 
-    expect(await screen.findByText("Loading Wiki Documents…")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Copy list" })).toBeDisabled();
+    expect(
+      await within(main).findByText("Loading Wiki Documents…"),
+    ).toBeVisible();
+    expect(
+      within(main).getByRole("button", { name: "Copy list" }),
+    ).toBeDisabled();
   });
   it("disables Copy list when the collection has no pages", async () => {
     await setup("/t/tenant-northstar/library/wiki/projects", undefined, {
       alpha: "topics/alpha.md",
       beta: "topics/beta.md",
     });
+    const main = screen.getByRole("main");
 
-    expect(await screen.findByText("No generated projects yet.")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Copy list" })).toBeDisabled();
+    expect(
+      await within(main).findByText("No generated projects yet."),
+    ).toBeVisible();
+    expect(
+      within(main).getByRole("button", { name: "Copy list" }),
+    ).toBeDisabled();
   });
   it("uses display labels for empty People and Companies collections", async () => {
     const first = await setup(
@@ -702,18 +728,26 @@ describe("Wiki directory", () => {
       undefined,
       { alpha: "topics/alpha.md", beta: "topics/beta.md" },
     );
-    expect(await screen.findByText("No generated people yet.")).toBeVisible();
-    expect(screen.queryByText("No generated contacts yet.")).toBeNull();
+    const firstMain = screen.getByRole("main");
+    expect(
+      await within(firstMain).findByText("No generated people yet."),
+    ).toBeVisible();
+    expect(
+      within(firstMain).queryByText("No generated contacts yet."),
+    ).toBeNull();
     first.unmount();
 
     await setup("/t/tenant-northstar/library/wiki/clients", undefined, {
       alpha: "topics/alpha.md",
       beta: "topics/beta.md",
     });
+    const secondMain = screen.getByRole("main");
     expect(
-      await screen.findByText("No generated companies yet."),
+      await within(secondMain).findByText("No generated companies yet."),
     ).toBeVisible();
-    expect(screen.queryByText("No generated clients yet.")).toBeNull();
+    expect(
+      within(secondMain).queryByText("No generated clients yet."),
+    ).toBeNull();
   });
   it("reports a refused clipboard write", async () => {
     stubClipboard(() => Promise.reject(new Error("Clipboard is denied")));
@@ -722,9 +756,12 @@ describe("Wiki directory", () => {
       value: vi.fn(() => false),
     });
     await setup("/t/tenant-northstar/library/wiki/projects");
-    expect(await screen.findByRole("link", { name: /alpha/ })).toBeVisible();
+    const main = screen.getByRole("main");
+    expect(
+      await within(main).findByRole("link", { name: /alpha/ }),
+    ).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy list" }));
+    fireEvent.click(within(main).getByRole("button", { name: "Copy list" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");
     expect(screen.queryByRole("status")).toBeNull();
@@ -819,8 +856,11 @@ describe("Wiki directory", () => {
     );
     expect(router.state.location.search).toBe("?tab=wiki");
     expect(
-      screen.queryByRole("complementary", { name: "Wiki sidebar" }),
-    ).toBeNull();
+      screen.getByRole("complementary", { name: "Wiki sidebar" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("navigation", { name: "Wiki directory" }),
+    ).toBeVisible();
   });
   it("lists the open page's own collection after following a link", async () => {
     // A Session page sits outside the collections, so the root directory shows.
@@ -1240,11 +1280,16 @@ describe("Wiki directory", () => {
         "/t/tenant-northstar/library/wiki/projects",
       ),
     );
+    const projectsMain = screen.getByRole("main");
     expect(
-      screen.queryByRole("navigation", { name: "Projects files" }),
+      screen.getByRole("navigation", { name: "Projects files" }),
+    ).toBeVisible();
+    expect(
+      within(projectsMain).queryByRole("link", { name: /alpha/ }),
     ).toBeNull();
-    expect(screen.queryByRole("link", { name: /alpha/ })).toBeNull();
-    expect(screen.getByRole("link", { name: /beta/ })).toBeVisible();
+    expect(
+      within(projectsMain).getByRole("link", { name: /beta/ }),
+    ).toBeVisible();
 
     const notifications = screen.getByRole("region", { name: "Notifications" });
     expect(notifications).toHaveTextContent(
@@ -1315,18 +1360,29 @@ describe("Wiki directory", () => {
         "/t/tenant-northstar/library/wiki/projects",
       ),
     );
-    expect(screen.getByText(translate(m.allPagesHidden))).toBeVisible();
-    const collectionHiddenToggle = screen.getByRole("button", {
+    const collectionMain = screen.getByRole("main");
+    expect(
+      within(collectionMain).getByText(translate(m.allPagesHidden)),
+    ).toBeVisible();
+    const collectionHiddenToggle = within(collectionMain).getByRole("button", {
       name: translate(m.hiddenPagesToggle, { count: 2 }),
     });
     fireEvent.click(collectionHiddenToggle);
     fireEvent.click(
-      screen.getByRole("button", { name: translate(m.restoreAll) }),
+      within(collectionMain).getByRole("button", {
+        name: translate(m.restoreAll),
+      }),
     );
-    expect(await screen.findByRole("link", { name: /alpha/ })).toBeVisible();
-    expect(screen.getByRole("link", { name: /beta/ })).toBeVisible();
     expect(
-      screen.queryByRole("region", { name: translate(m.hiddenPagesList) }),
+      await within(collectionMain).findByRole("link", { name: /alpha/ }),
+    ).toBeVisible();
+    expect(
+      within(collectionMain).getByRole("link", { name: /beta/ }),
+    ).toBeVisible();
+    expect(
+      within(collectionMain).queryByRole("region", {
+        name: translate(m.hiddenPagesList),
+      }),
     ).toBeNull();
   });
   it("filters hidden graph nodes and all their links without mutating the graph", () => {

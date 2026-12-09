@@ -1,0 +1,387 @@
+/**
+ * Declarative registry and pure state transitions for the customizable left
+ * primary navigation rail.
+ *
+ * Schema v1 is deliberately shaped as a plain serializable object (`version`,
+ * `order`, `utilityIds`, `hiddenIds`) so a future TeamHub cloud sync field can
+ * persist the exact same payload without migrating client state.
+ */
+
+export const PRIMARY_NAV_ITEM_IDS = [
+  "messages",
+  "library",
+  "wiki",
+  "dashboard",
+  "briefing",
+  "studio",
+  "connectors",
+  "action-center",
+] as const;
+
+export type PrimaryNavItemId = (typeof PRIMARY_NAV_ITEM_IDS)[number];
+
+export type PrimaryNavPlacement = "primary" | "utility" | "hidden";
+
+export type PrimaryNavItemKind = "route" | "drawer";
+
+export interface PrimaryNavItemDefinition {
+  readonly id: PrimaryNavItemId;
+  readonly kind: PrimaryNavItemKind;
+  readonly defaultPlacement: PrimaryNavPlacement;
+  /** Core destinations stay visible in the rail and cannot be hidden into More. */
+  readonly lockedVisible: boolean;
+}
+
+export const PRIMARY_NAV_ITEMS: readonly PrimaryNavItemDefinition[] = [
+  {
+    id: "messages",
+    kind: "route",
+    defaultPlacement: "primary",
+    lockedVisible: true,
+  },
+  {
+    id: "library",
+    kind: "route",
+    defaultPlacement: "primary",
+    lockedVisible: false,
+  },
+  {
+    id: "wiki",
+    kind: "route",
+    defaultPlacement: "primary",
+    lockedVisible: false,
+  },
+  {
+    id: "dashboard",
+    kind: "route",
+    defaultPlacement: "primary",
+    lockedVisible: false,
+  },
+  {
+    id: "briefing",
+    kind: "route",
+    defaultPlacement: "hidden",
+    lockedVisible: false,
+  },
+  {
+    id: "studio",
+    kind: "route",
+    defaultPlacement: "hidden",
+    lockedVisible: false,
+  },
+  {
+    id: "connectors",
+    kind: "route",
+    defaultPlacement: "hidden",
+    lockedVisible: false,
+  },
+  {
+    id: "action-center",
+    kind: "drawer",
+    defaultPlacement: "utility",
+    lockedVisible: false,
+  },
+] as const;
+
+const DEFINITION_BY_ID: Readonly<
+  Record<PrimaryNavItemId, PrimaryNavItemDefinition>
+> = {
+  messages: PRIMARY_NAV_ITEMS[0]!,
+  library: PRIMARY_NAV_ITEMS[1]!,
+  wiki: PRIMARY_NAV_ITEMS[2]!,
+  dashboard: PRIMARY_NAV_ITEMS[3]!,
+  briefing: PRIMARY_NAV_ITEMS[4]!,
+  studio: PRIMARY_NAV_ITEMS[5]!,
+  connectors: PRIMARY_NAV_ITEMS[6]!,
+  "action-center": PRIMARY_NAV_ITEMS[7]!,
+};
+
+const VALID_ITEM_ID_SET = new Set<string>(PRIMARY_NAV_ITEM_IDS);
+
+export function isPrimaryNavItemId(value: unknown): value is PrimaryNavItemId {
+  return typeof value === "string" && VALID_ITEM_ID_SET.has(value);
+}
+
+export function getPrimaryNavDefinition(
+  id: PrimaryNavItemId,
+): PrimaryNavItemDefinition {
+  return DEFINITION_BY_ID[id];
+}
+
+export interface PrimaryNavPreferences {
+  readonly version: 1;
+  /** Canonical ordering of every known rail destination. */
+  readonly order: readonly PrimaryNavItemId[];
+  /** Destinations docked in the lower utility section above Account. */
+  readonly utilityIds: readonly PrimaryNavItemId[];
+  /** Non-core destinations tucked into the More overflow menu. */
+  readonly hiddenIds: readonly PrimaryNavItemId[];
+}
+
+export const DEFAULT_PRIMARY_NAV_PREFERENCES: PrimaryNavPreferences = {
+  version: 1,
+  order: [...PRIMARY_NAV_ITEM_IDS],
+  utilityIds: PRIMARY_NAV_ITEMS.filter(
+    (item) => item.defaultPlacement === "utility",
+  ).map((item) => item.id),
+  hiddenIds: PRIMARY_NAV_ITEMS.filter(
+    (item) => item.defaultPlacement === "hidden",
+  ).map((item) => item.id),
+};
+
+function uniqueValidIds(raw: unknown): PrimaryNavItemId[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<PrimaryNavItemId>();
+  const result: PrimaryNavItemId[] = [];
+  for (const candidate of raw) {
+    if (!isPrimaryNavItemId(candidate) || seen.has(candidate)) continue;
+    seen.add(candidate);
+    result.push(candidate);
+  }
+  return result;
+}
+
+/**
+ * Validates and normalizes untrusted stored preferences.
+ *
+ * Unknown IDs from future releases are dropped safely, and any newly introduced
+ * registry items missing from an older saved `order` are appended using their
+ * registry default placement.
+ */
+export function normalizePrimaryNavPreferences(
+  raw: unknown,
+): PrimaryNavPreferences {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      version: 1,
+      order: [...DEFAULT_PRIMARY_NAV_PREFERENCES.order],
+      utilityIds: [...DEFAULT_PRIMARY_NAV_PREFERENCES.utilityIds],
+      hiddenIds: [...DEFAULT_PRIMARY_NAV_PREFERENCES.hiddenIds],
+    };
+  }
+
+  const record = raw as Record<string, unknown>;
+  const savedOrder = uniqueValidIds(record.order);
+  const savedOrderSet = new Set<PrimaryNavItemId>(savedOrder);
+  const newlyIntroduced = PRIMARY_NAV_ITEM_IDS.filter(
+    (id) => !savedOrderSet.has(id),
+  );
+  const order: PrimaryNavItemId[] = [...savedOrder, ...newlyIntroduced];
+
+  const hiddenSet = new Set<PrimaryNavItemId>(
+    uniqueValidIds(record.hiddenIds).filter(
+      (id) => !DEFINITION_BY_ID[id].lockedVisible,
+    ),
+  );
+  const utilitySet = new Set<PrimaryNavItemId>(
+    uniqueValidIds(record.utilityIds).filter((id) => !hiddenSet.has(id)),
+  );
+
+  // Newly introduced items that were not present when this snapshot was saved
+  // inherit their registry default placement instead of all flooding Main.
+  for (const id of newlyIntroduced) {
+    const def = DEFINITION_BY_ID[id];
+    if (def.defaultPlacement === "hidden" && !def.lockedVisible) {
+      hiddenSet.add(id);
+      utilitySet.delete(id);
+    } else if (def.defaultPlacement === "utility") {
+      utilitySet.add(id);
+      hiddenSet.delete(id);
+    }
+  }
+
+  // Respect canonical `order` inside `utilityIds` and `hiddenIds` for stability.
+  const hiddenIds = order.filter((id) => hiddenSet.has(id));
+  const utilityIds = order.filter((id) => utilitySet.has(id));
+
+  return {
+    version: 1,
+    order,
+    utilityIds,
+    hiddenIds,
+  };
+}
+
+export function arePrimaryNavPreferencesEqual(
+  left: PrimaryNavPreferences,
+  right: PrimaryNavPreferences,
+): boolean {
+  return (
+    left.version === right.version &&
+    sameIdList(left.order, right.order) &&
+    sameIdList(left.utilityIds, right.utilityIds) &&
+    sameIdList(left.hiddenIds, right.hiddenIds)
+  );
+}
+
+export function isDefaultPrimaryNavPreferences(
+  prefs: PrimaryNavPreferences,
+): boolean {
+  return arePrimaryNavPreferencesEqual(prefs, DEFAULT_PRIMARY_NAV_PREFERENCES);
+}
+
+function sameIdList(
+  a: readonly PrimaryNavItemId[],
+  b: readonly PrimaryNavItemId[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index] !== b[index]) return false;
+  }
+  return true;
+}
+
+export function getPrimaryNavPlacement(
+  prefs: PrimaryNavPreferences,
+  id: PrimaryNavItemId,
+): PrimaryNavPlacement {
+  if (prefs.hiddenIds.includes(id)) return "hidden";
+  if (prefs.utilityIds.includes(id)) return "utility";
+  return "primary";
+}
+
+export function setPrimaryNavItemPlacement(
+  prefs: PrimaryNavPreferences,
+  id: PrimaryNavItemId,
+  placement: PrimaryNavPlacement,
+): PrimaryNavPreferences {
+  const def = DEFINITION_BY_ID[id];
+  const effectivePlacement: PrimaryNavPlacement =
+    placement === "hidden" && def.lockedVisible ? "primary" : placement;
+
+  const hiddenSet = new Set(prefs.hiddenIds);
+  const utilitySet = new Set(prefs.utilityIds);
+  hiddenSet.delete(id);
+  utilitySet.delete(id);
+
+  if (effectivePlacement === "hidden") {
+    hiddenSet.add(id);
+  } else if (effectivePlacement === "utility") {
+    utilitySet.add(id);
+  }
+
+  return normalizePrimaryNavPreferences({
+    version: 1,
+    order: [...prefs.order],
+    utilityIds: prefs.order.filter((item) => utilitySet.has(item)),
+    hiddenIds: prefs.order.filter((item) => hiddenSet.has(item)),
+  });
+}
+
+export function reorderPrimaryNavItem(
+  prefs: PrimaryNavPreferences,
+  {
+    position,
+    sourceId,
+    targetId,
+    targetPlacement,
+  }: {
+    position: "before" | "after";
+    sourceId: PrimaryNavItemId;
+    targetId: PrimaryNavItemId;
+    /** Optional zone override when dropping onto another rail zone. */
+    targetPlacement?: PrimaryNavPlacement;
+  },
+): PrimaryNavPreferences {
+  if (sourceId === targetId) {
+    return targetPlacement
+      ? setPrimaryNavItemPlacement(prefs, sourceId, targetPlacement)
+      : prefs;
+  }
+
+  const withoutSource = prefs.order.filter((id) => id !== sourceId);
+  const targetIndex = withoutSource.indexOf(targetId);
+  if (targetIndex < 0) return prefs;
+
+  const insertIndex = position === "before" ? targetIndex : targetIndex + 1;
+  const nextOrder = [
+    ...withoutSource.slice(0, insertIndex),
+    sourceId,
+    ...withoutSource.slice(insertIndex),
+  ];
+
+  const effectivePlacement =
+    targetPlacement ?? getPrimaryNavPlacement(prefs, targetId);
+  const reordered = normalizePrimaryNavPreferences({
+    version: 1,
+    order: nextOrder,
+    utilityIds: prefs.utilityIds,
+    hiddenIds: prefs.hiddenIds,
+  });
+
+  return setPrimaryNavItemPlacement(reordered, sourceId, effectivePlacement);
+}
+
+/**
+ * Moves an item up or down by one step within its current zone (`primary`,
+ * `utility`, or `hidden`), leaving items in other zones untouched.
+ */
+export function movePrimaryNavItemByOffset(
+  prefs: PrimaryNavPreferences,
+  id: PrimaryNavItemId,
+  delta: -1 | 1,
+): PrimaryNavPreferences {
+  const placement = getPrimaryNavPlacement(prefs, id);
+  const peers = prefs.order.filter(
+    (candidate) => getPrimaryNavPlacement(prefs, candidate) === placement,
+  );
+  const currentIndex = peers.indexOf(id);
+  const nextIndex = currentIndex + delta;
+  if (currentIndex < 0 || nextIndex < 0 || nextIndex >= peers.length) {
+    return prefs;
+  }
+  const targetId = peers[nextIndex]!;
+  return reorderPrimaryNavItem(prefs, {
+    position: delta < 0 ? "before" : "after",
+    sourceId: id,
+    targetId,
+    targetPlacement: placement,
+  });
+}
+
+export interface ResolvedPrimaryNavZones {
+  readonly primaryItems: readonly PrimaryNavItemId[];
+  /**
+   * When the user navigates via URL or Search to a hidden route item, keep it
+   * visibly anchored as a temporary active pill until they leave that route.
+   */
+  readonly temporaryActiveItem: PrimaryNavItemId | null;
+  readonly utilityItems: readonly PrimaryNavItemId[];
+  readonly hiddenItems: readonly PrimaryNavItemId[];
+}
+
+export function resolvePrimaryNavZones(
+  prefs: PrimaryNavPreferences,
+  activeRouteItemId: PrimaryNavItemId | null,
+): ResolvedPrimaryNavZones {
+  const hiddenSet = new Set(prefs.hiddenIds);
+  const utilitySet = new Set(prefs.utilityIds);
+
+  const primaryItems: PrimaryNavItemId[] = [];
+  const utilityItems: PrimaryNavItemId[] = [];
+  const hiddenItems: PrimaryNavItemId[] = [];
+
+  for (const id of prefs.order) {
+    if (hiddenSet.has(id)) {
+      hiddenItems.push(id);
+    } else if (utilitySet.has(id)) {
+      utilityItems.push(id);
+    } else {
+      primaryItems.push(id);
+    }
+  }
+
+  const temporaryActiveItem =
+    activeRouteItemId &&
+    hiddenSet.has(activeRouteItemId) &&
+    DEFINITION_BY_ID[activeRouteItemId].kind === "route"
+      ? activeRouteItemId
+      : null;
+
+  return {
+    primaryItems,
+    temporaryActiveItem,
+    utilityItems,
+    hiddenItems,
+  };
+}

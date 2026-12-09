@@ -49,19 +49,38 @@ describe("Library layout", () => {
     vi.restoreAllMocks();
   });
 
-  it("shows no sidebar on the Workspace home", () => {
+  it("shows the persistent Library sidebar on the Workspace home and lets desktop users collapse it", () => {
     renderWorkspace("/t/tenant-northstar/library");
 
     expect(screen.getByText("Workspace home")).toBeVisible();
+    const sidebar = screen.getByRole("complementary", {
+      name: "Library sidebar",
+    });
+    expect(sidebar).toBeVisible();
+    expect(
+      within(sidebar).getByRole("heading", { level: 2, name: "Library" }),
+    ).toBeVisible();
+    expect(
+      within(sidebar).getByRole("navigation", { name: "Library sections" }),
+    ).toBeVisible();
+    expect(
+      within(sidebar).getByRole("region", { name: "Owned by Me tree" }),
+    ).toBeVisible();
+
+    fireEvent.click(
+      within(sidebar).getByRole("button", { name: "Hide Library sidebar" }),
+    );
     expect(
       screen.queryByRole("complementary", { name: "Library sidebar" }),
     ).toBeNull();
+    const expandButton = screen.getByRole("button", {
+      name: "Show Library sidebar",
+    });
+    expect(expandButton).toBeVisible();
+    fireEvent.click(expandButton);
     expect(
-      screen.queryByRole("region", { name: "Owned by Me tree" }),
-    ).toBeNull();
-    expect(
-      screen.queryByRole("navigation", { name: "Library mobile navigation" }),
-    ).toBeNull();
+      screen.getByRole("complementary", { name: "Library sidebar" }),
+    ).toBeVisible();
   });
 
   it("renders the switching sidebar beside an open Document without a title bar", () => {
@@ -109,7 +128,7 @@ describe("Library layout", () => {
     ).toBeNull();
   });
 
-  it("shows Wiki routes without any sidebar", async () => {
+  it("shows the persistent Wiki directory sidebar on Wiki routes", async () => {
     const runtime = createTestTeamHubRuntime();
 
     const router = createMemoryRouter(
@@ -136,13 +155,13 @@ describe("Library layout", () => {
     );
     expect(screen.getByText("Wiki page")).toBeVisible();
     expect(document.getElementById("workspace-new-page-slot")).toBeNull();
-    expect(screen.queryByText("Pages")).toBeNull();
+    const wikiSidebar = screen.getByRole("complementary", {
+      name: "Wiki sidebar",
+    });
+    expect(wikiSidebar).toBeVisible();
     expect(
-      screen.queryByRole("navigation", { name: "Library navigation" }),
-    ).toBeNull();
-    expect(
-      screen.queryByRole("complementary", { name: "Wiki sidebar" }),
-    ).toBeNull();
+      within(wikiSidebar).getByRole("navigation", { name: "Wiki directory" }),
+    ).toBeVisible();
     expect(
       screen.queryByRole("region", { name: "Owned by Me tree" }),
     ).toBeNull();
@@ -336,8 +355,8 @@ describe("Library layout", () => {
       const home = renderWorkspace("/t/tenant-northstar/library");
       expect(screen.getByText("Workspace home")).toBeVisible();
       expect(
-        screen.queryByRole("complementary", { name: "Library sidebar" }),
-      ).toBeNull();
+        screen.getByRole("complementary", { name: "Library sidebar" }),
+      ).toBeVisible();
       home.unmount();
 
       renderWorkspace("/t/tenant-northstar/documents/document-plan");
