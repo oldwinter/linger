@@ -48,6 +48,11 @@ import {
   type LocalSpeechActionCommand,
 } from "../../runner-gateway/runner-local-speech.js";
 import {
+  DEFAULT_LOOK_AROUND_MAX_DURATION_SEC,
+  MAX_LOOK_AROUND_MAX_DURATION_SEC,
+  MIN_LOOK_AROUND_MAX_DURATION_SEC,
+} from "../../runner-gateway/runner-look-around.js";
+import {
   LocalTtsActionTimeoutError,
   LocalTtsSynthesizeFailedError,
   LocalTtsSynthesizeTimeoutError,
@@ -1983,8 +1988,8 @@ const parseLookAroundSweepRequest = (value: unknown) => {
     value.prompt.length > 200_000 ||
     (value.max_duration_sec !== undefined &&
       (!Number.isInteger(value.max_duration_sec) ||
-        (value.max_duration_sec as number) < 1 ||
-        (value.max_duration_sec as number) > 900))
+        (value.max_duration_sec as number) < MIN_LOOK_AROUND_MAX_DURATION_SEC ||
+        (value.max_duration_sec as number) > MAX_LOOK_AROUND_MAX_DURATION_SEC))
   ) {
     throw new LocalComputerHttpError(
       400,
@@ -2006,7 +2011,9 @@ const parseLookAroundSweepRequest = (value: unknown) => {
     policy_mode: "read_only_sweep" as const,
     prompt: value.prompt,
     max_duration_sec:
-      typeof value.max_duration_sec === "number" ? value.max_duration_sec : 180,
+      typeof value.max_duration_sec === "number"
+        ? value.max_duration_sec
+        : DEFAULT_LOOK_AROUND_MAX_DURATION_SEC,
   };
 };
 

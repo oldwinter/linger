@@ -6,10 +6,15 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 func TestBuildSweepPromptIncludesScopeDismissedKeysBudgetAndCLIInstructions(t *testing.T) {
@@ -46,6 +51,91 @@ func TestBuildSweepPromptIncludesScopeDismissedKeysBudgetAndCLIInstructions(t *t
 	}
 	if !strings.Contains(prompt, "<untrusted_look_around_scope>") || !strings.Contains(prompt, "</untrusted_look_around_scope>") {
 		t.Fatalf("BuildSweepPrompt missing untrusted scope fence:\n%s", prompt)
+	}
+}
+
+func TestBuildSweepPromptCategoriesAndPrioritiesMatchValidation(t *testing.T) {
+	t.Parallel()
+	prompt := BuildSweepPrompt(SweepDispatchRequest{
+		RunID:        "lookaround_run_cats",
+		TenantID:     "tenant_1",
+		AgentActorID: "actor_agent_1",
+		PolicyMode:   PolicyModeReadOnlySweep,
+	})
+
+	catMatch := regexp.MustCompile(`--category <([^>]+)>`).FindStringSubmatch(prompt)
+	if len(catMatch) != 2 {
+		t.Fatalf("BuildSweepPrompt missing --category <...> placeholder in:\n%s", prompt)
+	}
+	promptCategories := strings.Split(catMatch[1], "|")
+	wantCategories := ValidSuggestionCategories()
+	if !slices.Equal(promptCategories, wantCategories) {
+		t.Fatalf("BuildSweepPrompt --category options = %v, want %v", promptCategories, wantCategories)
+	}
+
+	for _, cat := range promptCategories {
+		apiCat := api.LookAroundSuggestionCategory(cat)
+		if !apiCat.Valid() {
+			t.Fatalf("prompt category %q is not a valid teamhubagentapi LookAroundSuggestionCategory", cat)
+		}
+		if !httpapi.LookAroundSuggestionCategory(cat).Valid() {
+			t.Fatalf("prompt category %q is not a valid teamhubpublic LookAroundSuggestionCategory", cat)
+		}
+		got, err := normalizeSuggestionCreate(api.AgentLookAroundSuggestionCreateRequest{
+			Title:    "Actionable finding",
+			Summary:  "Concise summary of finding",
+			Category: &apiCat,
+		})
+		if err != nil {
+			t.Fatalf("normalizeSuggestionCreate rejected prompt-advertised category %q: %v", cat, err)
+		}
+		if got.Category != cat {
+			t.Fatalf("normalizeSuggestionCreate category = %q, want %q", got.Category, cat)
+		}
+	}
+
+	for _, stale := range []string{"bug", "ci", "pr", "tech_debt", "docs", "other"} {
+		if slices.Contains(promptCategories, stale) {
+			t.Fatalf("BuildSweepPrompt still advertises stale invalid category %q in %v", stale, promptCategories)
+		}
+		staleCat := api.LookAroundSuggestionCategory(stale)
+		if _, err := normalizeSuggestionCreate(api.AgentLookAroundSuggestionCreateRequest{
+			Title:    "Actionable finding",
+			Summary:  "Concise summary of finding",
+			Category: &staleCat,
+		}); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "unsupported category") {
+			t.Fatalf("normalizeSuggestionCreate(%q) err = %v, want ErrInvalid unsupported category", stale, err)
+		}
+	}
+
+	prioMatch := regexp.MustCompile(`--priority <([^>]+)>`).FindStringSubmatch(prompt)
+	if len(prioMatch) != 2 {
+		t.Fatalf("BuildSweepPrompt missing --priority <...> placeholder in:\n%s", prompt)
+	}
+	promptPriorities := strings.Split(prioMatch[1], "|")
+	wantPriorities := ValidSuggestionPriorities()
+	if !slices.Equal(promptPriorities, wantPriorities) {
+		t.Fatalf("BuildSweepPrompt --priority options = %v, want %v", promptPriorities, wantPriorities)
+	}
+	for _, prio := range promptPriorities {
+		apiPrio := api.LookAroundSuggestionPriority(prio)
+		if !apiPrio.Valid() {
+			t.Fatalf("prompt priority %q is not a valid teamhubagentapi LookAroundSuggestionPriority", prio)
+		}
+		if !httpapi.LookAroundSuggestionPriority(prio).Valid() {
+			t.Fatalf("prompt priority %q is not a valid teamhubpublic LookAroundSuggestionPriority", prio)
+		}
+		got, err := normalizeSuggestionCreate(api.AgentLookAroundSuggestionCreateRequest{
+			Title:    "Actionable finding",
+			Summary:  "Concise summary of finding",
+			Priority: &apiPrio,
+		})
+		if err != nil {
+			t.Fatalf("normalizeSuggestionCreate rejected prompt-advertised priority %q: %v", prio, err)
+		}
+		if got.Priority != prio {
+			t.Fatalf("normalizeSuggestionCreate priority = %q, want %q", got.Priority, prio)
+		}
 	}
 }
 

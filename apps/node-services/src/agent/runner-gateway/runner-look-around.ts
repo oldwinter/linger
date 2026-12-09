@@ -11,9 +11,9 @@ import type {
   RunnerOperationTarget,
 } from "./runner-operation.js";
 
-const DEFAULT_LOOK_AROUND_MAX_DURATION_SEC = 180;
-const MIN_LOOK_AROUND_MAX_DURATION_SEC = 1;
-const MAX_LOOK_AROUND_MAX_DURATION_SEC = 900;
+export const DEFAULT_LOOK_AROUND_MAX_DURATION_SEC = 180;
+export const MIN_LOOK_AROUND_MAX_DURATION_SEC = 1;
+export const MAX_LOOK_AROUND_MAX_DURATION_SEC = 1800;
 
 export interface RuntimeSecurityCapabilities {
   readonly isolatedHome: boolean;
