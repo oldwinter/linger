@@ -2,8 +2,10 @@ import { isDeepStrictEqual } from "node:util";
 import { Ajv, type ValidateFunction } from "ajv";
 import { parseOkfFrontmatter } from "@linger/knowledge-format";
 import {
+  ADR_STATUS_VALUES,
   EMPTY_SECTION_TEXT,
   ENTITY_SECTIONS,
+  IDEA_MATURITY_VALUES,
   SESSION_ACTION_PRIORITIES,
   SESSION_ITEM_LABELS,
   SESSION_SECTIONS,
@@ -242,9 +244,13 @@ export function wikiPageSchema(
               ? list
               : field === "source_kind"
                 ? { enum: ["room", "meeting"] }
-                : field === "date" || field === "week_start"
-                  ? { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" }
-                  : text,
+                : field === "adr_status"
+                  ? { enum: [...ADR_STATUS_VALUES] }
+                  : field === "maturity"
+                    ? { enum: [...IDEA_MATURITY_VALUES] }
+                    : field === "date" || field === "week_start"
+                      ? { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" }
+                      : text,
           ]),
         ),
       },
@@ -567,7 +573,11 @@ export function strictWikiPageSchema(
             ? strictList
             : field === "source_kind"
               ? { type: "string", enum: ["room", "meeting"] }
-              : strictText,
+              : field === "adr_status"
+                ? { type: "string", enum: [...ADR_STATUS_VALUES] }
+                : field === "maturity"
+                  ? { type: "string", enum: [...IDEA_MATURITY_VALUES] }
+                  : strictText,
         ]),
       ),
     ),

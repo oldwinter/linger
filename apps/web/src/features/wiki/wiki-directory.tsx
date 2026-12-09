@@ -3,10 +3,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft02Icon,
   ArrowRight01Icon,
+  BookOpen01Icon,
   Briefcase01Icon,
   Building03Icon,
+  BulbIcon,
   Cancel01Icon,
   ChartRelationshipIcon,
+  Compass01Icon,
   Search01Icon,
   SidebarLeft01Icon,
   Tag01Icon,
@@ -78,6 +81,13 @@ const entries = [
     icon: Briefcase01Icon,
   },
   { id: "topics", label: wikiCollections.topics.label, icon: Tag01Icon },
+  { id: "adrs", label: wikiCollections.adrs.label, icon: Compass01Icon },
+  {
+    id: "runbooks",
+    label: wikiCollections.runbooks.label,
+    icon: BookOpen01Icon,
+  },
+  { id: "ideas", label: wikiCollections.ideas.label, icon: BulbIcon },
   {
     id: "contacts",
     label: wikiCollections.contacts.label,

@@ -307,4 +307,50 @@ describe("Shared durable entity rules", () => {
     );
     expect(project).toContain("Last updated: <YYYY-MM-DD");
   });
+
+  it("registers adr, runbook, and idea schemas in routing and identity rules", () => {
+    for (const [id, directory, nameField] of [
+      ["adr", "adrs", "adr_title"],
+      ["runbook", "runbooks", "runbook_name"],
+      ["idea", "ideas", "idea_name"],
+    ] as const) {
+      const definition = PERSONAL_WIKI_NODE_TYPES.get(id);
+      expect(definition).toBeDefined();
+      expect(definition?.kind).toBe("entity");
+      expect(definition?.directory).toBe(directory);
+      if (definition?.kind === "entity") {
+        expect(definition.nameField).toBe(nameField);
+      }
+    }
+    const routing = normalize(readPrompt("routing.md"));
+    expect(routing).toContain("across seven peer types");
+    expect(routing).toContain("- ADR:");
+    expect(routing).toContain("- Runbook:");
+    expect(routing).toContain("- Idea:");
+    const identityRules = normalize(personalWikiIdentityRules());
+    expect(identityRules).toContain("## Adr (/adrs/)");
+    expect(identityRules).toContain("## Runbook (/runbooks/)");
+    expect(identityRules).toContain("## Idea (/ideas/)");
+  });
+
+  it("lowers the Topic extraction bar for dense single-session technical evidence while filtering trivial lookups", () => {
+    const topic = normalize(readPrompt("topic.md"));
+    const routing = normalize(readPrompt("routing.md"));
+    const identityRules = normalize(personalWikiIdentityRules());
+    for (const phrase of [
+      "## Extraction Threshold",
+      "A Topic does NOT require multiple separate meetings or dates before its first page is created",
+      "dense technical discussion, design review, PR/issue analysis, agent report, or clipped article",
+      "Only `skip_page` shallow mentions, one-off factual lookups",
+    ]) {
+      expect(topic).toContain(phrase);
+    }
+    expect(identityRules).toContain("### Extraction Threshold");
+    expect(routing).toContain(
+      "A single high-density technical discussion, design review, PR/issue analysis, agent report, or clipped article",
+    );
+    expect(routing).toContain(
+      "also warrants a Topic immediately on first appearance",
+    );
+  });
 });

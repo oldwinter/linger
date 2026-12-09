@@ -27,6 +27,9 @@ const folders = new Map([
   ["clients", "knowledge/clients"],
   ["projects", "knowledge/projects"],
   ["topics", "knowledge/topics"],
+  ["adrs", "knowledge/adrs"],
+  ["runbooks", "knowledge/runbooks"],
+  ["ideas", "knowledge/ideas"],
   ["sessions", "timeline/meetings"],
 ]);
 

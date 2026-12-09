@@ -142,6 +142,9 @@ const ENTITY_TYPE_ORDER: Readonly<Record<EntityTypeId, number>> = {
   contact: 1,
   project: 2,
   topic: 3,
+  adr: 4,
+  runbook: 5,
+  idea: 6,
 };
 
 function compareCodePoints(left: string, right: string): number {

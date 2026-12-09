@@ -290,8 +290,7 @@ function inspectSessionScope(
   for (const relativePath of changedContentPaths) {
     const definition = personalWikiNodeTypeForPath(relativePath);
     const isDurableSessionDerivedPage =
-      definition !== undefined &&
-      ["client", "contact", "project", "topic"].includes(definition.id);
+      definition !== undefined && definition.kind === "entity";
     const isRoutedSourcePage =
       definition !== undefined &&
       sourceNodeTypes.has(definition.id) &&
@@ -300,7 +299,7 @@ function inspectSessionScope(
       issues.push({
         code: "unrelated_page_change",
         detail:
-          "a Session may update only its routed Session and supported client, contact, project, or topic pages",
+          "a Session may update only its routed Session and supported durable entity pages",
         page: relativePath,
       });
     } else if (

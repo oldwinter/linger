@@ -2733,6 +2733,19 @@ type WikiCurrentSource struct {
 	SizeBytes  int64       `json:"size_bytes"`
 }
 
+type WikiDevSourcePolicy struct {
+	TenantID                string             `json:"tenant_id"`
+	OwnerActorID            string             `json:"owner_actor_id"`
+	EnabledKinds            []string           `json:"enabled_kinds"`
+	AllowedGithubRepos      []string           `json:"allowed_github_repos"`
+	AllowedWebDomains       []string           `json:"allowed_web_domains"`
+	BlockedExtensions       []string           `json:"blocked_extensions"`
+	MaxContentBytes         int32              `json:"max_content_bytes"`
+	MinProseBytes           int32              `json:"min_prose_bytes"`
+	RequireFinalizedReports bool               `json:"require_finalized_reports"`
+	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
+}
+
 type WikiDocumentVerdict struct {
 	WikiID     pgtype.Text        `json:"wiki_id"`
 	TenantID   string             `json:"tenant_id"`

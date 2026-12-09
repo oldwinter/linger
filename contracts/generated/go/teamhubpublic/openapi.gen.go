@@ -9527,6 +9527,87 @@ func (e WebhookWhereOp) Valid() bool {
 	}
 }
 
+// Defines values for WikiDevSourceIngestOutcome.
+const (
+	WikiDevSourceIngestOutcomeIngested  WikiDevSourceIngestOutcome = "ingested"
+	WikiDevSourceIngestOutcomeRejected  WikiDevSourceIngestOutcome = "rejected"
+	WikiDevSourceIngestOutcomeUnchanged WikiDevSourceIngestOutcome = "unchanged"
+)
+
+// Valid indicates whether the value is a known member of the WikiDevSourceIngestOutcome enum.
+func (e WikiDevSourceIngestOutcome) Valid() bool {
+	switch e {
+	case WikiDevSourceIngestOutcomeIngested:
+		return true
+	case WikiDevSourceIngestOutcomeRejected:
+		return true
+	case WikiDevSourceIngestOutcomeUnchanged:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WikiDevSourceKind.
+const (
+	AgentReport WikiDevSourceKind = "agent_report"
+	GithubIssue WikiDevSourceKind = "github_issue"
+	GithubPr    WikiDevSourceKind = "github_pr"
+	WebClip     WikiDevSourceKind = "web_clip"
+)
+
+// Valid indicates whether the value is a known member of the WikiDevSourceKind enum.
+func (e WikiDevSourceKind) Valid() bool {
+	switch e {
+	case AgentReport:
+		return true
+	case GithubIssue:
+		return true
+	case GithubPr:
+		return true
+	case WebClip:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WikiDevSourceRejectionReason.
+const (
+	BlockedExtension   WikiDevSourceRejectionReason = "blocked_extension"
+	ContentTooLarge    WikiDevSourceRejectionReason = "content_too_large"
+	DomainNotAllowed   WikiDevSourceRejectionReason = "domain_not_allowed"
+	InsufficientProse  WikiDevSourceRejectionReason = "insufficient_prose"
+	KindDisabled       WikiDevSourceRejectionReason = "kind_disabled"
+	NoisePatchOrBinary WikiDevSourceRejectionReason = "noise_patch_or_binary"
+	NotFinalized       WikiDevSourceRejectionReason = "not_finalized"
+	RepoNotAllowed     WikiDevSourceRejectionReason = "repo_not_allowed"
+)
+
+// Valid indicates whether the value is a known member of the WikiDevSourceRejectionReason enum.
+func (e WikiDevSourceRejectionReason) Valid() bool {
+	switch e {
+	case BlockedExtension:
+		return true
+	case ContentTooLarge:
+		return true
+	case DomainNotAllowed:
+		return true
+	case InsufficientProse:
+		return true
+	case KindDisabled:
+		return true
+	case NoisePatchOrBinary:
+		return true
+	case NotFinalized:
+		return true
+	case RepoNotAllowed:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WikiGardenPublishBlockedReason.
 const (
 	PrivateCollection WikiGardenPublishBlockedReason = "private_collection"
@@ -9778,19 +9859,19 @@ func (e WorkItemState) Valid() bool {
 
 // Defines values for WorkItemTaskExecutionSummaryControlOutcome.
 const (
-	Applied    WorkItemTaskExecutionSummaryControlOutcome = "applied"
-	Rejected   WorkItemTaskExecutionSummaryControlOutcome = "rejected"
-	Superseded WorkItemTaskExecutionSummaryControlOutcome = "superseded"
+	WorkItemTaskExecutionSummaryControlOutcomeApplied    WorkItemTaskExecutionSummaryControlOutcome = "applied"
+	WorkItemTaskExecutionSummaryControlOutcomeRejected   WorkItemTaskExecutionSummaryControlOutcome = "rejected"
+	WorkItemTaskExecutionSummaryControlOutcomeSuperseded WorkItemTaskExecutionSummaryControlOutcome = "superseded"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemTaskExecutionSummaryControlOutcome enum.
 func (e WorkItemTaskExecutionSummaryControlOutcome) Valid() bool {
 	switch e {
-	case Applied:
+	case WorkItemTaskExecutionSummaryControlOutcomeApplied:
 		return true
-	case Rejected:
+	case WorkItemTaskExecutionSummaryControlOutcomeRejected:
 		return true
-	case Superseded:
+	case WorkItemTaskExecutionSummaryControlOutcomeSuperseded:
 		return true
 	default:
 		return false
@@ -13931,6 +14012,52 @@ type Id = string
 // IdempotencyKey Client-generated key scoped to the authenticated principal and operation.
 type IdempotencyKey = string
 
+// IngestWikiDevSourceRequest defines model for IngestWikiDevSourceRequest.
+type IngestWikiDevSourceRequest struct {
+	Author   *string `json:"author,omitempty"`
+	Content  string  `json:"content"`
+	Filename *string `json:"filename,omitempty"`
+
+	// Finalized Whether an agent_report is finalized (defaults to true unless filename or frontmatter marks a draft).
+	Finalized *bool `json:"finalized,omitempty"`
+
+	// GithubNumber Pull request or issue number for github_pr and github_issue sources.
+	GithubNumber *int `json:"github_number,omitempty"`
+
+	// GithubRepo Repository in owner/repo format for github_pr and github_issue sources.
+	GithubRepo  *string `json:"github_repo,omitempty"`
+	GithubState *string `json:"github_state,omitempty"`
+
+	// Kind Developer and creator source adapter kind admitted into Personal Wiki ingestion.
+	Kind        WikiDevSourceKind `json:"kind"`
+	Labels      *[]string         `json:"labels,omitempty"`
+	ProjectSlug *string           `json:"project_slug,omitempty"`
+
+	// SourceId Optional stable external key for agent_report or web_clip sources.
+	SourceId  *string `json:"source_id,omitempty"`
+	SourceUrl *string `json:"source_url,omitempty"`
+	Title     string  `json:"title"`
+}
+
+// IngestWikiDevSourceResponse defines model for IngestWikiDevSourceResponse.
+type IngestWikiDevSourceResponse struct {
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId *Id `json:"document_id,omitempty"`
+
+	// Outcome ingested when the source passed the whitelist and updated the Wiki source item; unchanged when the normalized content hash matched the stored version; rejected when blocked by whitelist policy or noise filters.
+	Outcome WikiDevSourceIngestOutcome `json:"outcome"`
+
+	// RejectionReason Machine-readable reason why a developer source was kept out of Personal Wiki ingestion.
+	RejectionReason *WikiDevSourceRejectionReason `json:"rejection_reason,omitempty"`
+	SourceKey       string                        `json:"source_key"`
+
+	// VersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	VersionId *Id `json:"version_id,omitempty"`
+
+	// WikiId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WikiId *Id `json:"wiki_id,omitempty"`
+}
+
 // JsonObjectPayload defines model for JsonObjectPayload.
 type JsonObjectPayload map[string]interface{}
 
@@ -17375,12 +17502,15 @@ type PersonalWiki struct {
 
 // PersonalWikiCollectionCounts defines model for PersonalWikiCollectionCounts.
 type PersonalWikiCollectionCounts struct {
-	Clients  int `json:"clients"`
-	Contacts int `json:"contacts"`
-	Projects int `json:"projects"`
-	Sessions int `json:"sessions"`
-	Topics   int `json:"topics"`
-	Total    int `json:"total"`
+	Adrs     *int `json:"adrs,omitempty"`
+	Clients  int  `json:"clients"`
+	Contacts int  `json:"contacts"`
+	Ideas    *int `json:"ideas,omitempty"`
+	Projects int  `json:"projects"`
+	Runbooks *int `json:"runbooks,omitempty"`
+	Sessions int  `json:"sessions"`
+	Topics   int  `json:"topics"`
+	Total    int  `json:"total"`
 }
 
 // PersonalWikiDeferredSourceSample defines model for PersonalWikiDeferredSourceSample.
@@ -20553,6 +20683,17 @@ type UpdateVoiceSettingsRequest struct {
 	UseGpu            *bool            `json:"use_gpu,omitempty"`
 }
 
+// UpdateWikiDevSourcePolicyRequest defines model for UpdateWikiDevSourcePolicyRequest.
+type UpdateWikiDevSourcePolicyRequest struct {
+	AllowedGithubRepos      []string            `json:"allowed_github_repos"`
+	AllowedWebDomains       []string            `json:"allowed_web_domains"`
+	BlockedExtensions       []string            `json:"blocked_extensions"`
+	EnabledKinds            []WikiDevSourceKind `json:"enabled_kinds"`
+	MaxContentBytes         int                 `json:"max_content_bytes"`
+	MinProseBytes           int                 `json:"min_prose_bytes"`
+	RequireFinalizedReports bool                `json:"require_finalized_reports"`
+}
+
 // UpdateWikiPageAnnotationRequest defines model for UpdateWikiPageAnnotationRequest.
 type UpdateWikiPageAnnotationRequest struct {
 	Content *string `json:"content,omitempty"`
@@ -21410,6 +21551,40 @@ type WebhookWhereRule struct {
 	// Values Candidate values for the in operator.
 	Values *[]interface{} `json:"values,omitempty"`
 }
+
+// WikiDevSourceIngestOutcome ingested when the source passed the whitelist and updated the Wiki source item; unchanged when the normalized content hash matched the stored version; rejected when blocked by whitelist policy or noise filters.
+type WikiDevSourceIngestOutcome string
+
+// WikiDevSourceKind Developer and creator source adapter kind admitted into Personal Wiki ingestion.
+type WikiDevSourceKind string
+
+// WikiDevSourcePolicy defines model for WikiDevSourcePolicy.
+type WikiDevSourcePolicy struct {
+	// AllowedGithubRepos Optional owner/repo allowlist for GitHub PR and issue summaries. Empty allows all repos.
+	AllowedGithubRepos []string `json:"allowed_github_repos"`
+
+	// AllowedWebDomains Optional hostname allowlist for web clippings. Empty allows all domains.
+	AllowedWebDomains []string `json:"allowed_web_domains"`
+
+	// BlockedExtensions Extra lowercase file extensions rejected beyond the built-in noise denylist.
+	BlockedExtensions []string            `json:"blocked_extensions"`
+	EnabledKinds      []WikiDevSourceKind `json:"enabled_kinds"`
+	MaxContentBytes   int                 `json:"max_content_bytes"`
+	MinProseBytes     int                 `json:"min_prose_bytes"`
+
+	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OwnerActorId            Id   `json:"owner_actor_id"`
+	RequireFinalizedReports bool `json:"require_finalized_reports"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// WikiDevSourceRejectionReason Machine-readable reason why a developer source was kept out of Personal Wiki ingestion.
+type WikiDevSourceRejectionReason string
 
 // WikiGardenBlockedResponse defines model for WikiGardenBlockedResponse.
 type WikiGardenBlockedResponse struct {
@@ -23340,6 +23515,12 @@ type CreatePersonalWikiAnnotationJSONRequestBody = CreateWikiPageAnnotationReque
 
 // UpdatePersonalWikiAnnotationJSONRequestBody defines body for UpdatePersonalWikiAnnotation for application/json ContentType.
 type UpdatePersonalWikiAnnotationJSONRequestBody = UpdateWikiPageAnnotationRequest
+
+// IngestPersonalWikiDevSourceJSONRequestBody defines body for IngestPersonalWikiDevSource for application/json ContentType.
+type IngestPersonalWikiDevSourceJSONRequestBody = IngestWikiDevSourceRequest
+
+// PutPersonalWikiDevSourcePolicyJSONRequestBody defines body for PutPersonalWikiDevSourcePolicy for application/json ContentType.
+type PutPersonalWikiDevSourcePolicyJSONRequestBody = UpdateWikiDevSourcePolicyRequest
 
 // PutPersonalWikiDisplayStatesJSONRequestBody defines body for PutPersonalWikiDisplayStates for application/json ContentType.
 type PutPersonalWikiDisplayStatesJSONRequestBody = PutWikiPageDisplayStatesRequest

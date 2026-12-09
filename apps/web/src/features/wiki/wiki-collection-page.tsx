@@ -88,9 +88,12 @@ export function WikiCollectionPage() {
 }
 
 const wikiCollectionCounts = {
+  adrs: { filtered: m.filteredAdrCount, total: m.adrCount },
   clients: { filtered: m.filteredCompanyCount, total: m.companyCount },
   contacts: { filtered: m.filteredPersonCount, total: m.personCount },
+  ideas: { filtered: m.filteredIdeaCount, total: m.ideaCount },
   projects: { filtered: m.filteredProjectCount, total: m.projectCount },
+  runbooks: { filtered: m.filteredRunbookCount, total: m.runbookCount },
   topics: { filtered: m.filteredTopicCount, total: m.topicCount },
 } as const;
 

@@ -52,6 +52,9 @@ const WIKI_SOURCE_FOLDERS: readonly SourceFolderSpec[] = [
   { relativeDir: "knowledge/topics", category: "topics", kind: "wiki" },
   { relativeDir: "knowledge/clients", category: "clients", kind: "wiki" },
   { relativeDir: "knowledge/people", category: "people", kind: "wiki" },
+  { relativeDir: "knowledge/adrs", category: "adrs", kind: "wiki" },
+  { relativeDir: "knowledge/runbooks", category: "runbooks", kind: "wiki" },
+  { relativeDir: "knowledge/ideas", category: "ideas", kind: "wiki" },
   { relativeDir: "timeline/meetings", category: "meetings", kind: "wiki" },
   { relativeDir: "timeline/daily", category: "daily", kind: "draft_note" },
 ];

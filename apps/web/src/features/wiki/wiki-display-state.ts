@@ -55,6 +55,27 @@ export const wikiCollections = {
     noneGenerated: m.noGeneratedCompanies,
     search: m.searchCompanies,
   },
+  adrs: {
+    files: m.adrFiles,
+    label: m.adrs,
+    noMatch: m.noAdrsMatch,
+    noneGenerated: m.noGeneratedAdrs,
+    search: m.searchAdrs,
+  },
+  runbooks: {
+    files: m.runbookFiles,
+    label: m.runbooks,
+    noMatch: m.noRunbooksMatch,
+    noneGenerated: m.noGeneratedRunbooks,
+    search: m.searchRunbooks,
+  },
+  ideas: {
+    files: m.ideaFiles,
+    label: m.ideas,
+    noMatch: m.noIdeasMatch,
+    noneGenerated: m.noGeneratedIdeas,
+    search: m.searchIdeas,
+  },
 } as const;
 export type WikiCollection = keyof typeof wikiCollections;
 export function isWikiCollection(value: string): value is WikiCollection {
