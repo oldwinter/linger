@@ -36,7 +36,16 @@ export type TeamHubWorkItemComment = components["schemas"]["WorkItemComment"];
 
 /** Normalizes nullable collection and text fields on wire Work Item payloads. */
 export function normalizeWorkItem(item: TeamHubWorkItem): TeamHubWorkItem {
-  const assignees = Array.isArray(item.assignees) ? item.assignees : [];
+  const rawAssignees = Array.isArray(item.assignees) ? item.assignees : [];
+  const hasInvalidAssignee = rawAssignees.some(
+    (assignee) => !assignee?.actor || typeof assignee.actor.id !== "string",
+  );
+  const assignees = hasInvalidAssignee
+    ? rawAssignees.filter(
+        (assignee) =>
+          Boolean(assignee?.actor) && typeof assignee.actor.id === "string",
+      )
+    : rawAssignees;
   const description =
     typeof item.description === "string" ? item.description : "";
   if (assignees === item.assignees && description === item.description) {

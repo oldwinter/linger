@@ -33,10 +33,9 @@ export function useRoomMentionOptions({
   const blockedAgentIds = useMemo(() => {
     const ids = new Set<string>();
     const agents = new Map(
-      (agentDirectory.data?.items ?? []).map((agent) => [
-        agent.actor.id,
-        agent,
-      ]),
+      (agentDirectory.data?.items ?? [])
+        .filter((agent) => Boolean(agent?.actor?.id))
+        .map((agent) => [agent.actor.id, agent]),
     );
     const availabilityByActorId = new Map(
       (agentAvailability.data?.items ?? []).map((snapshot) => [
@@ -49,7 +48,7 @@ export function useRoomMentionOptions({
       const agent = agents.get(member.actor.id);
       if (
         !agent ||
-        (agent.runtime.placement?.type === "local" &&
+        (agent.runtime?.placement?.type === "local" &&
           availabilityByActorId.get(agent.actor.id)?.local_runtime_status
             ?.status !== "ready")
       ) {

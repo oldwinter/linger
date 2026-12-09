@@ -438,13 +438,19 @@ export function WorkItemsPage() {
     );
   }
 
-  function updateScope(next: WorkItemDashboardScope) {
-    const nextFilters =
-      next === "active" && filters.state === "resolved"
-        ? { ...filters, state: "" as const }
-        : next === "completed" && filters.state && filters.state !== "resolved"
-          ? { ...filters, state: "" as const }
-          : filters;
+  function updateScope(
+    next: WorkItemDashboardScope,
+    options?: { clearState?: boolean },
+  ) {
+    const shouldClearState =
+      options?.clearState ||
+      (next === "active" && filters.state === "resolved") ||
+      (next === "completed" &&
+        Boolean(filters.state) &&
+        filters.state !== "resolved");
+    const nextFilters = shouldClearState
+      ? { ...filters, state: "" as const }
+      : filters;
     setSearchParams(buildDashboardSearch(nextFilters, sort, viewMode, next), {
       replace: true,
     });
@@ -525,7 +531,10 @@ function WorkItemsLoadedView({
   onDuplicate: (item: TeamHubWorkItem) => void;
   onPeek: (item: TeamHubWorkItem, card: HTMLAnchorElement) => void;
   onUpdateFilters: (next: WorkItemDashboardFilters) => void;
-  onUpdateScope: (next: WorkItemDashboardScope) => void;
+  onUpdateScope: (
+    next: WorkItemDashboardScope,
+    options?: { clearState?: boolean },
+  ) => void;
   onUpdateSort: (next: WorkItemDashboardSort) => void;
   onUpdateViewMode: (next: WorkItemViewMode) => void;
   peekWorkItem?: TeamHubWorkItem;

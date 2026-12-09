@@ -55,7 +55,10 @@ export interface WorkItemsSidebarProps {
   items: readonly TeamHubWorkItem[];
   onCollapse: () => void;
   onUpdateFilters: (next: WorkItemDashboardFilters) => void;
-  onUpdateScope: (scope: WorkItemDashboardScope) => void;
+  onUpdateScope: (
+    scope: WorkItemDashboardScope,
+    options?: { clearState?: boolean },
+  ) => void;
   roomOptions: readonly WorkItemRoomOption[];
   tenantId: string;
 }
@@ -122,7 +125,7 @@ export function WorkItemsSidebar({
         unassigned += 1;
       } else if (
         currentActorId &&
-        assignees.some((assignee) => assignee.actor.id === currentActorId)
+        assignees.some((assignee) => assignee?.actor?.id === currentActorId)
       ) {
         mine += 1;
       }
@@ -310,12 +313,7 @@ export function WorkItemsSidebar({
                   aria-pressed={selected}
                   className={rowButtonClass(selected)}
                   key={row.id}
-                  onClick={() => {
-                    if (filters.state) {
-                      onUpdateFilters({ ...filters, state: "" });
-                    }
-                    onUpdateScope(row.id);
-                  }}
+                  onClick={() => onUpdateScope(row.id, { clearState: true })}
                   type="button"
                 >
                   <Icon

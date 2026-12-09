@@ -282,10 +282,10 @@ export function RoomMembersSection({
             const agent = agentDirectory.data?.items.find(
               (candidate) => candidate.actor.id === member.actor.id,
             );
+            const agentPlacement = agent?.runtime?.placement;
             const agentComputerName =
-              agent?.runtime.placement?.type === "local" &&
-              agent.runtime.placement.computer_id
-                ? computerNameById?.get(agent.runtime.placement.computer_id)
+              agentPlacement?.type === "local" && agentPlacement.computer_id
+                ? computerNameById?.get(agentPlacement.computer_id)
                 : undefined;
             const role = ROLE_LABELS[member.role];
             const status =
@@ -348,7 +348,10 @@ export function RoomMembersSection({
                       </span>
                     ) : null}
                     {agentComputerName ? (
-                      <span className="shrink-0 rounded-sm bg-muted/70 px-1.5 py-0.5 text-2xs text-muted-foreground">
+                      <span
+                        className="max-w-28 shrink-0 truncate rounded-sm bg-muted/70 px-1.5 py-0.5 text-2xs text-muted-foreground"
+                        title={agentComputerName}
+                      >
                         {agentComputerName}
                       </span>
                     ) : null}
