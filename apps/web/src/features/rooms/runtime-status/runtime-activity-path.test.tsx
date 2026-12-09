@@ -1321,6 +1321,73 @@ describe("Runtime activity path", () => {
       },
     ]);
   });
+
+  it("renders structured failure metadata and copyable diagnostics on failed outcomes", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      render(
+        <RuntimeActivityPath
+          lifecycle="ended"
+          records={[
+            record("1", {
+              failure: {
+                code: "rate_limited",
+                detail: "HTTP 429 quota exceeded",
+                profile_id: "sub_work",
+                quota_resets_at: "2026-12-09T11:43:00Z",
+                runtime_type: "codex",
+                runtime_version: "0.170.0",
+              },
+              outcome: "failed",
+              status: "stopped",
+              type: "status.changed",
+            }),
+          ]}
+          runMetadata={{
+            agentDisplayName: "Linger Evolver",
+            attemptCount: 2,
+            failedAt: "2026-12-09T11:20:00Z",
+            roomId: "room-evolver",
+            runId: "run-rate-limit-1",
+            visibilityKind: "background_proactive",
+          }}
+        />,
+      );
+
+      expect(screen.getByText("codex 0.170.0 · rate_limited")).toBeVisible();
+      expect(screen.getByText("HTTP 429 quota exceeded")).toBeVisible();
+      const metadata = document.querySelector(
+        "[data-runtime-failure-metadata]",
+      );
+      expect(metadata).not.toBeNull();
+      expect(metadata).toHaveTextContent("run-rate-limit-1");
+      expect(metadata).toHaveTextContent("sub_work");
+      expect(metadata).toHaveTextContent("2 attempts");
+      expect(metadata).toHaveTextContent("Proactive check");
+
+      fireEvent.click(screen.getByTestId("copy-failure-diagnostics"));
+      await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+      expect(writeText.mock.calls[0]?.[0]).toContain(
+        "Run ID: run-rate-limit-1",
+      );
+      expect(writeText.mock.calls[0]?.[0]).toContain(
+        "Detail: HTTP 429 quota exceeded",
+      );
+      expect(screen.getByTestId("copy-failure-diagnostics")).toHaveTextContent(
+        "Copied",
+      );
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
 });
 
 function record(

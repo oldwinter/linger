@@ -85,9 +85,14 @@ import {
 } from "./room-drafts";
 import {
   groupRunningTasksByRoom,
+  type TenantFailedRoomRun,
   type TenantRunningTask,
 } from "./use-room-activity";
-import { RoomRunningTasksBadge, WorkingNowStrip } from "./working-now-strip";
+import {
+  RoomFailureBadge,
+  RoomRunningTasksBadge,
+  WorkingNowStrip,
+} from "./working-now-strip";
 import {
   RECENTLY_COMPLETED_TTL_MS,
   trackRunsYouStarted,
@@ -214,6 +219,7 @@ export function RoomSecondaryNavigation({
   onOpenSearch,
   rooms,
   failedRoomIds = [],
+  failedRoomsByRoomId,
   runningCount,
   runningRoomIds = [],
   runningTasks = EMPTY_RUNNING_TASKS,
@@ -243,6 +249,7 @@ export function RoomSecondaryNavigation({
   onOpenSearch?: () => void;
   rooms: TeamHubRoomListItem[];
   failedRoomIds?: readonly string[];
+  failedRoomsByRoomId?: ReadonlyMap<string, TenantFailedRoomRun>;
   /** Unified deduplicated Action Center Running count. */
   runningCount?: number;
   runningRoomIds?: readonly string[];
@@ -1068,6 +1075,11 @@ export function RoomSecondaryNavigation({
                 clockNow={workingClock.now}
                 duration={durationFor(visibleAnotherMeRoom.id)}
                 failed={failedRooms.has(visibleAnotherMeRoom.id)}
+                failedRun={
+                  !runningRooms.has(visibleAnotherMeRoom.id)
+                    ? failedRoomsByRoomId?.get(visibleAnotherMeRoom.id)
+                    : undefined
+                }
                 onCloseMobile={onCloseMobile}
                 onNavigate={(event) =>
                   completeNavigation(event, visibleAnotherMeRoom.id)
@@ -1440,15 +1452,40 @@ export function RoomSecondaryNavigation({
                                   />
                                 }
                                 active={room.id === activeRoomId}
-                                badge={
-                                  roomTasks.length > 0 ? (
-                                    <RoomRunningTasksBadge
-                                      now={workingClock.now}
-                                      roomName={room.name}
-                                      tasks={roomTasks}
-                                    />
-                                  ) : undefined
-                                }
+                                badge={(() => {
+                                  const isGroupWorking = runningRooms.has(
+                                    room.id,
+                                  );
+                                  const groupFailedRun = !isGroupWorking
+                                    ? failedRoomsByRoomId?.get(room.id)
+                                    : undefined;
+                                  if (
+                                    roomTasks.length === 0 &&
+                                    !groupFailedRun
+                                  ) {
+                                    return undefined;
+                                  }
+                                  return (
+                                    <div className="flex items-center gap-1">
+                                      {roomTasks.length > 0 ? (
+                                        <RoomRunningTasksBadge
+                                          now={workingClock.now}
+                                          roomName={room.name}
+                                          tasks={roomTasks}
+                                        />
+                                      ) : null}
+                                      {groupFailedRun ? (
+                                        <RoomFailureBadge
+                                          accountId={accountId}
+                                          failedRun={groupFailedRun}
+                                          onNavigate={onCloseMobile}
+                                          roomName={room.name}
+                                          tenantId={tenant.id}
+                                        />
+                                      ) : null}
+                                    </div>
+                                  );
+                                })()}
                                 key={room.id}
                                 menuOpen={isMenuOpen}
                                 onContextMenu={(event) =>
@@ -1498,7 +1535,10 @@ export function RoomSecondaryNavigation({
                                   </span>
                                   <RoomRowStatus
                                     duration={durationFor(room.id)}
-                                    failed={failedRooms.has(room.id)}
+                                    failed={
+                                      failedRooms.has(room.id) &&
+                                      !failedRoomsByRoomId?.has(room.id)
+                                    }
                                     room={room}
                                     working={runningRooms.has(room.id)}
                                   />
@@ -1586,15 +1626,37 @@ export function RoomSecondaryNavigation({
                                 />
                               }
                               active={room.id === activeRoomId}
-                              badge={
-                                roomTasks.length > 0 ? (
-                                  <RoomRunningTasksBadge
-                                    now={workingClock.now}
-                                    roomName={name}
-                                    tasks={roomTasks}
-                                  />
-                                ) : undefined
-                              }
+                              badge={(() => {
+                                const directFailedRun = !isWorking
+                                  ? failedRoomsByRoomId?.get(room.id)
+                                  : undefined;
+                                if (
+                                  roomTasks.length === 0 &&
+                                  !directFailedRun
+                                ) {
+                                  return undefined;
+                                }
+                                return (
+                                  <div className="flex items-center gap-1">
+                                    {roomTasks.length > 0 ? (
+                                      <RoomRunningTasksBadge
+                                        now={workingClock.now}
+                                        roomName={name}
+                                        tasks={roomTasks}
+                                      />
+                                    ) : null}
+                                    {directFailedRun ? (
+                                      <RoomFailureBadge
+                                        accountId={accountId}
+                                        failedRun={directFailedRun}
+                                        onNavigate={onCloseMobile}
+                                        roomName={name}
+                                        tenantId={tenant.id}
+                                      />
+                                    ) : null}
+                                  </div>
+                                );
+                              })()}
                               key={room.id}
                               menuOpen={isMenuOpen}
                               onContextMenu={(event) =>
@@ -1611,7 +1673,10 @@ export function RoomSecondaryNavigation({
                                   completeNavigation(event, room.id)
                                 }
                                 room={room}
-                                failed={failedRooms.has(room.id)}
+                                failed={
+                                  failedRooms.has(room.id) &&
+                                  !failedRoomsByRoomId?.has(room.id)
+                                }
                                 working={isWorking}
                                 tenantId={tenant.id}
                               />
@@ -2358,6 +2423,7 @@ function AnotherMeCard({
   clockNow,
   duration,
   failed,
+  failedRun,
   onCloseMobile,
   onNavigate,
   onNavigateRoom,
@@ -2376,6 +2442,7 @@ function AnotherMeCard({
   clockNow: number;
   duration?: WorkingDuration;
   failed: boolean;
+  failedRun?: TenantFailedRoomRun;
   onCloseMobile?: () => void;
   onNavigate: (event: MouseEvent<HTMLAnchorElement>) => void;
   onNavigateRoom?: (
@@ -2552,19 +2619,30 @@ function AnotherMeCard({
           </span>
           <RoomRowStatus
             duration={duration}
-            failed={failed}
+            failed={failed && !failedRun}
             room={room}
             working={working}
           />
         </Link>
-        {runningTasks.length > 0 ? (
-          <div className="relative z-10 shrink-0 pr-2">
-            <RoomRunningTasksBadge
-              now={clockNow}
-              onSurfaceAccent={active}
-              roomName={name}
-              tasks={runningTasks}
-            />
+        {runningTasks.length > 0 || (!working && failedRun) ? (
+          <div className="relative z-10 flex shrink-0 items-center gap-1 pr-2">
+            {runningTasks.length > 0 ? (
+              <RoomRunningTasksBadge
+                now={clockNow}
+                onSurfaceAccent={active}
+                roomName={name}
+                tasks={runningTasks}
+              />
+            ) : null}
+            {!working && failedRun ? (
+              <RoomFailureBadge
+                accountId={accountId}
+                failedRun={failedRun}
+                onNavigate={onCloseMobile}
+                roomName={name}
+                tenantId={tenantId}
+              />
+            ) : null}
           </div>
         ) : null}
         {shadowLine ? (
@@ -2780,6 +2858,7 @@ function RoomRowStatus({
                 aria-label={t(roomListMessages.lastRunFailed)}
                 className="flex text-app-danger"
                 role="img"
+                title={t(roomListMessages.lastRunFailed)}
               >
                 <Icon icon={AlertCircleIcon} size={14} />
               </span>

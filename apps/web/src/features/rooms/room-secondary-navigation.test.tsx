@@ -18,6 +18,7 @@ import { resetThemeForTest, setThemePreference } from "@/app/theme";
 import { translate } from "@/i18n/language";
 import { roomListMessages } from "./room-list.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
+import { readPanelTabState } from "./task-sidebar/panel-tab-store";
 import type { TenantRunningTask } from "./use-room-activity";
 import { RoomRunningTasksBadge } from "./working-now-strip";
 
@@ -4292,5 +4293,113 @@ describe("Sidebar manual ordering, sort modes, and collapsible sections", () => 
     expect(
       screen.getByRole("navigation", { name: "Room navigation" }),
     ).toBeVisible();
+  });
+
+  it("opens an interactive failure diagnostic popover from the sidebar red badge with copy and View logs actions", async () => {
+    const evolverRoom = room("room-evolver", 0, 0);
+    const failedRun = {
+      agent_actor_id: "actor-evolver",
+      agent_display_name: "Linger Evolver",
+      attempt_count: 2,
+      event_ordinal: 5,
+      failed_at: "2026-12-09T11:20:00Z",
+      failure: {
+        code: "rate_limited" as const,
+        detail: "HTTP 429 quota exceeded",
+        profile_id: "sub_work",
+        quota_resets_at: "2026-12-09T11:43:00Z",
+        runtime_type: "codex" as const,
+        runtime_version: "0.170.0",
+      },
+      latest_activity: "Auditing PR #731",
+      room_id: evolverRoom.id,
+      run_id: "run-sidebar-fail-1",
+      status_room_id: "thread-731",
+      status_room_name: "PR #731 review",
+      visibility_kind: "background_proactive" as const,
+    };
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const onCloseMobile = vi.fn();
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    try {
+      renderInDocument(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <RoomSecondaryNavigation
+                accountId="acc-sidebar-fail"
+                activeRoomId="room-other"
+                failedRoomIds={[evolverRoom.id]}
+                failedRoomsByRoomId={new Map([[evolverRoom.id, failedRun]])}
+                onCloseMobile={onCloseMobile}
+                onCreateRoom={() => undefined}
+                rooms={[evolverRoom]}
+                runningRoomIds={[]}
+                tenant={{
+                  id: "tenant-a",
+                  name: "Northstar",
+                  created_at: "2026-07-24T09:00:00Z",
+                }}
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const badge = screen.getByTestId("room-failure-badge");
+      fireEvent.click(badge);
+
+      const popover = screen.getByTestId("room-failure-popover");
+      expect(popover).toBeVisible();
+      expect(popover).toHaveTextContent("Last run failed");
+      expect(popover).toHaveTextContent("codex 0.170.0 · rate_limited");
+      expect(popover).toHaveTextContent("HTTP 429 quota exceeded");
+      expect(popover).toHaveTextContent("Thread: PR #731 review");
+      expect(popover).toHaveTextContent("Auditing PR #731");
+      expect(popover).toHaveTextContent("run-sidebar-fail-1");
+
+      fireEvent.click(within(popover).getByTestId("copy-failure-diagnostics"));
+      await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+      expect(writeText.mock.calls[0]?.[0]).toContain(
+        "Run ID: run-sidebar-fail-1",
+      );
+      expect(writeText.mock.calls[0]?.[0]).toContain(
+        "Thread: PR #731 review (thread-731)",
+      );
+
+      fireEvent.click(within(popover).getByTestId("view-failure-logs"));
+      expect(onCloseMobile).toHaveBeenCalledTimes(1);
+      expect(
+        screen.queryByTestId("room-failure-popover"),
+      ).not.toBeInTheDocument();
+      const tabs = readPanelTabState({
+        accountId: "acc-sidebar-fail",
+        roomId: evolverRoom.id,
+        tenantId: "tenant-a",
+      });
+      const activeTab = tabs.activeTabId
+        ? tabs.tabs[tabs.activeTabId]
+        : undefined;
+      expect(activeTab).toMatchObject({
+        activityRoomId: "thread-731",
+        activityRunId: "run-sidebar-fail-1",
+        actorId: "actor-evolver",
+        kind: "agentActivity",
+      });
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
   });
 });

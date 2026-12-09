@@ -6,7 +6,10 @@ import type {
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
 
-import type { TenantRunningTask } from "../use-room-activity";
+import type {
+  TenantFailedRoomRun,
+  TenantRunningTask,
+} from "../use-room-activity";
 import { normalizeNeedsYouInbox } from "./normalize-needs-you-inbox";
 
 export type ActionCenterTab = "needs-you" | "waiting" | "running" | "snoozed";
@@ -19,12 +22,14 @@ export interface ActiveRoomEntry {
 
 export interface AttentionThreadEntry {
   failed: boolean;
+  failedRun?: TenantFailedRoomRun;
   mentions: number;
   room: TeamHubRoomListItem;
 }
 
 export interface AttentionRoomEntry {
   failed: boolean;
+  failedRun?: TenantFailedRoomRun;
   mentions: number;
   room: TeamHubRoomListItem;
   threads: AttentionThreadEntry[];
@@ -32,6 +37,7 @@ export interface AttentionRoomEntry {
 
 export interface ActionCenterSummaryInput {
   failedRoomIds: readonly string[];
+  failedRoomsByRoomId?: ReadonlyMap<string, TenantFailedRoomRun>;
   inbox: TeamHubNeedsYouInbox;
   rooms: readonly TeamHubRoomListItem[];
   runningRoomIds: readonly string[];
@@ -87,6 +93,7 @@ export function resolveDefaultActionCenterTab(counts: {
  */
 export function computeActionCenterSummary({
   failedRoomIds,
+  failedRoomsByRoomId,
   inbox,
   rooms,
   runningRoomIds,
@@ -161,11 +168,17 @@ export function computeActionCenterSummary({
       }
     }
     const failed = failedSet.has(thread.id);
+    const failedRun = failed ? failedRoomsByRoomId?.get(thread.id) : undefined;
     const mentions = inboxRoomIds.has(thread.id)
       ? 0
       : thread.unread_mention_count;
     if (failed || mentions > 0) {
-      const entry: AttentionThreadEntry = { failed, mentions, room: thread };
+      const entry: AttentionThreadEntry = {
+        failed,
+        ...(failedRun ? { failedRun } : {}),
+        mentions,
+        room: thread,
+      };
       if (hasParent && parentId) {
         const list = attentionThreadsByParent.get(parentId) ?? [];
         list.push(entry);
@@ -196,10 +209,17 @@ export function computeActionCenterSummary({
   let attentionItemCount = 0;
   for (const room of topLevelRooms) {
     const failed = failedSet.has(room.id);
+    const failedRun = failed ? failedRoomsByRoomId?.get(room.id) : undefined;
     const mentions = inboxRoomIds.has(room.id) ? 0 : room.unread_mention_count;
     const childThreads = attentionThreadsByParent.get(room.id) ?? [];
     if (failed || mentions > 0 || childThreads.length > 0) {
-      attentionEntries.push({ failed, mentions, room, threads: childThreads });
+      attentionEntries.push({
+        failed,
+        ...(failedRun ? { failedRun } : {}),
+        mentions,
+        room,
+        threads: childThreads,
+      });
       attentionItemCount +=
         (failed || mentions > 0 ? 1 : 0) + childThreads.length;
     }
@@ -207,6 +227,7 @@ export function computeActionCenterSummary({
   for (const threadEntry of orphanAttentionThreads) {
     attentionEntries.push({
       failed: threadEntry.failed,
+      ...(threadEntry.failedRun ? { failedRun: threadEntry.failedRun } : {}),
       mentions: threadEntry.mentions,
       room: threadEntry.room,
       threads: [],

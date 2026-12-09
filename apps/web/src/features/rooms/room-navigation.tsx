@@ -545,6 +545,7 @@ export function RoomNavigation({
   // never goes blind outside /rooms, throttling slightly while off /rooms.
   const {
     failedRoomIds,
+    failedRoomsByRoomId,
     isHealthy: activityHealthy,
     runningRoomIds,
     runningTasks,
@@ -557,12 +558,20 @@ export function RoomNavigation({
     () =>
       computeActionCenterSummary({
         failedRoomIds,
+        failedRoomsByRoomId,
         inbox: normalizeNeedsYouInbox(needsYouInbox.data),
         rooms,
         runningRoomIds,
         runningTasks,
       }),
-    [failedRoomIds, needsYouInbox.data, rooms, runningRoomIds, runningTasks],
+    [
+      failedRoomIds,
+      failedRoomsByRoomId,
+      needsYouInbox.data,
+      rooms,
+      runningRoomIds,
+      runningTasks,
+    ],
   );
   const recentlyCompleted = useRecentlyCompletedTasks({
     activityHealthy,
@@ -1420,6 +1429,7 @@ export function RoomNavigation({
                 accountId={accountId}
                 currentActorId={actorId}
                 failedRoomIds={failedRoomIds}
+                failedRoomsByRoomId={failedRoomsByRoomId}
                 onClose={closeActionCenter}
                 onNavigate={onCloseMobile}
                 onTaskCanceled={recentlyCompleted.markIgnoredTask}
@@ -1476,6 +1486,7 @@ export function RoomNavigation({
                 onOpenSearch={onOpenSearch}
                 rooms={rooms}
                 failedRoomIds={failedRoomIds}
+                failedRoomsByRoomId={failedRoomsByRoomId}
                 runningCount={actionCenterSummary.runningCount}
                 runningRoomIds={runningRoomIds}
                 runningTasks={runningTasks}

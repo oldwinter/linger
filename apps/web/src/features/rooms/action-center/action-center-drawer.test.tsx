@@ -25,6 +25,7 @@ import {
   readPocketNoteHold,
   registerPocketNoteClose,
 } from "../pocket-notes/pocket-note-hold";
+import { readPanelTabState } from "../task-sidebar/panel-tab-store";
 import { ActionCenterDrawer } from "./action-center-drawer";
 
 function makeRoom(
@@ -1895,5 +1896,71 @@ describe("ActionCenterDrawer", () => {
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("Audit Action Center")).toBeNull();
+  });
+
+  it("displays structured failure diagnostics, copy button, and direct View logs trigger for failed rooms", async () => {
+    const brokenRoom = makeRoom("room-evolver", { name: "Linger Evolver" });
+    const failedRun = {
+      agent_actor_id: "actor-evolver",
+      agent_display_name: "Linger Evolver",
+      attempt_count: 2,
+      event_ordinal: 6,
+      failed_at: "2026-12-09T11:20:00Z",
+      failure: {
+        code: "model_service_error" as const,
+        detail: "HTTP 502 upstream gateway timeout",
+        runtime_type: "codex" as const,
+        runtime_version: "0.170.0",
+      },
+      latest_activity: "Checking CI on PR #731",
+      room_id: brokenRoom.id,
+      run_id: "run-ac-failed-1",
+      status_room_id: brokenRoom.id,
+      visibility_kind: "background_proactive" as const,
+    };
+    const onClose = vi.fn();
+    render(
+      <MemoryRouter>
+        <ActionCenterDrawer
+          accountId="acc-1"
+          failedRoomIds={[brokenRoom.id]}
+          failedRoomsByRoomId={new Map([[brokenRoom.id, failedRun]])}
+          onClose={onClose}
+          rooms={[brokenRoom]}
+          runningRoomIds={[]}
+          runningTasks={[]}
+          tenantId="tenant-northstar"
+        />
+      </MemoryRouter>,
+    );
+
+    const diagnostics = screen.getByTestId("runtime-failure-diagnostics");
+    expect(diagnostics).toHaveTextContent(
+      "The model service had an error. Try again shortly.",
+    );
+    expect(diagnostics).toHaveTextContent(
+      "codex 0.170.0 · model_service_error",
+    );
+    expect(diagnostics).toHaveTextContent("HTTP 502 upstream gateway timeout");
+    expect(diagnostics).toHaveTextContent("Checking CI on PR #731");
+    expect(diagnostics).toHaveTextContent("run-ac-failed-1");
+    expect(diagnostics).toHaveTextContent("2 attempts");
+
+    fireEvent.click(within(diagnostics).getByTestId("view-failure-logs"));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    const tabs = readPanelTabState({
+      accountId: "acc-1",
+      roomId: brokenRoom.id,
+      tenantId: "tenant-northstar",
+    });
+    const activeTab = tabs.activeTabId
+      ? tabs.tabs[tabs.activeTabId]
+      : undefined;
+    expect(activeTab).toMatchObject({
+      activityRoomId: brokenRoom.id,
+      activityRunId: "run-ac-failed-1",
+      actorId: "actor-evolver",
+      kind: "agentActivity",
+    });
   });
 });
