@@ -197,9 +197,23 @@ import {
 } from "./sidebar-organization/sidebar-organization";
 import type { RoomSidebarSortMode } from "./sidebar-organization/sidebar-organization-storage";
 import { useSyncedRoomSidebarOrganization } from "./sidebar-organization/sidebar-organization-sync";
+import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
+import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { SidebarSectionHeader } from "./sidebar-organization/sidebar-section-header";
 import { SidebarSortMenu } from "./sidebar-organization/sidebar-sort-menu";
 import { useSidebarDragDrop } from "./sidebar-organization/use-sidebar-drag-drop";
+import {
+  AvatarComputerSignet,
+  InlineComputerTag,
+  SectionComputerLens,
+  shouldShowInlineComputerTag,
+} from "./agent-computer-badge";
+import {
+  buildAgentComputerMap,
+  buildComputerDirectoryIndex,
+  type AgentComputerIdentity,
+} from "./agent-computer-identity";
+import { tenantAgentsQueryOptions } from "./room-queries";
 const QuickCreateLocalAgentDialog = lazy(async () => ({
   default: (await import("./quick-create-local-agent-dialog"))
     .QuickCreateLocalAgentDialog,
@@ -295,6 +309,61 @@ export function RoomSecondaryNavigation({
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
   const relativeNow = useRelativeTimeClock();
+  const desktopComputer = useDesktopComputer();
+  const canListComputers =
+    Boolean(tenant.id) && typeof client.listTenantLocalComputers === "function";
+  const canListAgents =
+    Boolean(tenant.id) && typeof client.api?.GET === "function";
+  const computersQuery = useQuery({
+    ...localComputersQueryOptions(client, tenant.id),
+    enabled: canListComputers,
+    refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
+    staleTime: 30_000,
+  });
+  const computerDirectory = useMemo(
+    () =>
+      buildComputerDirectoryIndex(
+        computersQuery.data?.items ?? [],
+        desktopComputer?.status?.computerId,
+      ),
+    [computersQuery.data?.items, desktopComputer?.status?.computerId],
+  );
+  const tenantAgentsQuery = useQuery({
+    ...tenantAgentsQueryOptions(client, tenant.id),
+    enabled: canListAgents && computerDirectory.showMultiComputerUI,
+    retry: false,
+  });
+  const agentComputerByActorId = useMemo(
+    () =>
+      buildAgentComputerMap(
+        tenantAgentsQuery.data?.items ?? [],
+        computerDirectory,
+      ),
+    [computerDirectory, tenantAgentsQuery.data?.items],
+  );
+  const [selectedComputerId, setSelectedComputerId] = useState<string | null>(
+    null,
+  );
+  const [spotlightComputerId, setSpotlightComputerId] = useState<string | null>(
+    null,
+  );
+  const activeSelectedComputerId =
+    computerDirectory.showMultiComputerUI &&
+    selectedComputerId &&
+    computerDirectory.byId.has(selectedComputerId)
+      ? selectedComputerId
+      : null;
+  const activeSpotlightComputerId =
+    computerDirectory.showMultiComputerUI &&
+    spotlightComputerId &&
+    computerDirectory.byId.has(spotlightComputerId)
+      ? spotlightComputerId
+      : null;
+  const selectedComputer = activeSelectedComputerId
+    ? computerDirectory.byId.get(activeSelectedComputerId)
+    : undefined;
   const tenantSideChatsQuery = useQuery({
     ...tenantSideChatsQueryOptions(client, tenant.id),
     enabled: typeof client.api?.GET === "function",
@@ -1320,45 +1389,62 @@ export function RoomSecondaryNavigation({
             land together once everything has settled. */}
         {navigationStatus ?? (
           <>
-            {visibleAnotherMeRoom ? (
-              <AnotherMeCard
-                accountId={accountId}
-                active={visibleAnotherMeRoom.id === activeRoomId}
-                activeRoomId={activeRoomId}
-                archivingSideChatId={archivingSideChatId}
-                clockNow={workingClock.now}
-                duration={durationFor(visibleAnotherMeRoom.id)}
-                failed={failedRooms.has(visibleAnotherMeRoom.id)}
-                failedRoomIds={failedRooms}
-                failedRun={
-                  !runningRooms.has(visibleAnotherMeRoom.id)
-                    ? failedRoomsByRoomId?.get(visibleAnotherMeRoom.id)
-                    : undefined
-                }
-                locale={locale}
-                onArchiveSideChat={(sideChat) =>
-                  archiveSideChatMutation.mutate(sideChat)
-                }
-                onCloseMobile={onCloseMobile}
-                onNavigate={(event) =>
-                  completeNavigation(event, visibleAnotherMeRoom.id)
-                }
-                onNavigateRoom={completeNavigation}
-                relativeNow={relativeNow}
-                revealSubItemsNonce={revealAnotherMeNonce}
-                room={visibleAnotherMeRoom}
-                runningRoomIds={runningRooms}
-                runningTasks={
-                  effectiveRunningTasksByRoom.get(visibleAnotherMeRoom.id) ??
-                  EMPTY_RUNNING_TASKS
-                }
-                shadowLine={shadowLine}
-                sideChats={anotherMeSideChats}
-                tenantId={tenant.id}
-                threads={anotherMeThreads}
-                working={runningRooms.has(visibleAnotherMeRoom.id)}
-              />
-            ) : null}
+            {visibleAnotherMeRoom
+              ? (() => {
+                  const anotherMeComputer = visibleAnotherMeRoom.direct_peer?.id
+                    ? agentComputerByActorId.get(
+                        visibleAnotherMeRoom.direct_peer.id,
+                      )
+                    : undefined;
+                  const anotherMeDimmed = Boolean(
+                    activeSpotlightComputerId &&
+                    anotherMeComputer?.computer.computerId !==
+                      activeSpotlightComputerId,
+                  );
+                  return (
+                    <AnotherMeCard
+                      accountId={accountId}
+                      active={visibleAnotherMeRoom.id === activeRoomId}
+                      activeRoomId={activeRoomId}
+                      archivingSideChatId={archivingSideChatId}
+                      clockNow={workingClock.now}
+                      computerIdentity={anotherMeComputer}
+                      dimmed={anotherMeDimmed}
+                      duration={durationFor(visibleAnotherMeRoom.id)}
+                      failed={failedRooms.has(visibleAnotherMeRoom.id)}
+                      failedRoomIds={failedRooms}
+                      failedRun={
+                        !runningRooms.has(visibleAnotherMeRoom.id)
+                          ? failedRoomsByRoomId?.get(visibleAnotherMeRoom.id)
+                          : undefined
+                      }
+                      locale={locale}
+                      onArchiveSideChat={(sideChat) =>
+                        archiveSideChatMutation.mutate(sideChat)
+                      }
+                      onCloseMobile={onCloseMobile}
+                      onNavigate={(event) =>
+                        completeNavigation(event, visibleAnotherMeRoom.id)
+                      }
+                      onNavigateRoom={completeNavigation}
+                      relativeNow={relativeNow}
+                      revealSubItemsNonce={revealAnotherMeNonce}
+                      room={visibleAnotherMeRoom}
+                      runningRoomIds={runningRooms}
+                      runningTasks={
+                        effectiveRunningTasksByRoom.get(
+                          visibleAnotherMeRoom.id,
+                        ) ?? EMPTY_RUNNING_TASKS
+                      }
+                      shadowLine={shadowLine}
+                      sideChats={anotherMeSideChats}
+                      tenantId={tenant.id}
+                      threads={anotherMeThreads}
+                      working={runningRooms.has(visibleAnotherMeRoom.id)}
+                    />
+                  );
+                })()
+              : null}
             <NavSection
               action={
                 <>
@@ -1469,7 +1555,33 @@ export function RoomSecondaryNavigation({
                       (item) => item.id === section.customSectionId,
                     )
                   : undefined;
-                const sectionRoomIds = section.rooms.map((item) => item.id);
+                const isAgentLensSection =
+                  computerDirectory.showMultiComputerUI &&
+                  (section.kind === "agents" ||
+                    (section.kind === "all" &&
+                      section.rooms.some((item) => item.kind === "direct")));
+                const showSectionHeader =
+                  section.showHeader || isAgentLensSection;
+                const effectiveSectionTitle =
+                  section.kind === "all" && isAgentLensSection
+                    ? t(roomListMessages.sectionSpecialistAgents)
+                    : sectionTitle;
+                const sectionRooms =
+                  isAgentLensSection && activeSelectedComputerId
+                    ? section.rooms.filter((item) => {
+                        const peerId = item.direct_peer?.id;
+                        return (
+                          Boolean(peerId) &&
+                          agentComputerByActorId.get(peerId!)?.computer
+                            .computerId === activeSelectedComputerId
+                        );
+                      })
+                    : section.rooms;
+                const isComputerFilteredEmpty =
+                  isAgentLensSection &&
+                  Boolean(selectedComputer) &&
+                  sectionRooms.length === 0;
+                const sectionRoomIds = sectionRooms.map((item) => item.id);
                 const sectionDropActive =
                   dragDrop.dropTarget?.kind === "section" &&
                   dragDrop.dropTarget.sectionId === section.id;
@@ -1481,14 +1593,14 @@ export function RoomSecondaryNavigation({
                 return (
                   <div
                     className={
-                      section.showHeader
+                      showSectionHeader
                         ? "space-y-0.5 pt-1 first:pt-0"
                         : "space-y-1"
                     }
                     data-sidebar-section={section.id}
                     key={section.id}
                   >
-                    {section.showHeader ? (
+                    {showSectionHeader ? (
                       <SidebarSectionHeader
                         dropActive={sectionDropActive}
                         onDelete={
@@ -1524,11 +1636,40 @@ export function RoomSecondaryNavigation({
                           )
                         }
                         section={section}
-                        title={sectionTitle}
+                        title={effectiveSectionTitle}
+                        trailing={
+                          isAgentLensSection ? (
+                            <SectionComputerLens
+                              computers={computerDirectory.computers}
+                              onSelectComputer={setSelectedComputerId}
+                              onSpotlightComputer={setSpotlightComputerId}
+                              selectedComputerId={activeSelectedComputerId}
+                            />
+                          ) : undefined
+                        }
                       />
                     ) : null}
 
-                    {section.collapsed ? null : section.rooms.length === 0 &&
+                    {section.collapsed ? null : isComputerFilteredEmpty &&
+                      selectedComputer ? (
+                      <div
+                        className="flex items-center justify-between gap-2 rounded-lg px-2 py-2 text-xs text-app-muted"
+                        data-testid="computer-lens-empty"
+                      >
+                        <span className="min-w-0 truncate">
+                          {t(roomListMessages.computerLensEmpty, {
+                            name: selectedComputer.shortLabel,
+                          })}
+                        </span>
+                        <button
+                          className="shrink-0 font-medium text-app-ink underline underline-offset-2 transition-colors hover:text-app-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          onClick={() => setSelectedComputerId(null)}
+                          type="button"
+                        >
+                          {t(roomListMessages.computerLensShowAll)}
+                        </button>
+                      </div>
+                    ) : sectionRooms.length === 0 &&
                       section.kind === "custom" ? (
                       <div
                         className={cn(
@@ -1552,7 +1693,7 @@ export function RoomSecondaryNavigation({
                       </div>
                     ) : (
                       <div className="space-y-1">
-                        {section.rooms.map((room, roomIndex) => {
+                        {sectionRooms.map((room, roomIndex) => {
                           const isMenuOpen = openMenu?.roomId === room.id;
                           const menuAnchor = isMenuOpen
                             ? openMenu.anchorPoint
@@ -1589,7 +1730,7 @@ export function RoomSecondaryNavigation({
                             {
                               canMoveDown:
                                 section.kind !== "running" &&
-                                roomIndex < section.rooms.length - 1,
+                                roomIndex < sectionRooms.length - 1,
                               canMoveUp:
                                 section.kind !== "running" && roomIndex > 0,
                               currentCustomSectionId: findRoomCustomSectionId(
@@ -1848,6 +1989,19 @@ export function RoomSecondaryNavigation({
                           const peer = room.direct_peer!;
                           const name = peer.display_name;
                           const isWorking = runningRooms.has(room.id);
+                          const agentComputer = agentComputerByActorId.get(
+                            peer.id,
+                          );
+                          const effectiveComputerFocusId =
+                            activeSpotlightComputerId ??
+                            (!isAgentLensSection
+                              ? activeSelectedComputerId
+                              : null);
+                          const dimmedByComputerFocus = Boolean(
+                            effectiveComputerFocusId &&
+                            agentComputer?.computer.computerId !==
+                              effectiveComputerFocusId,
+                          );
                           if (isRenamingRow && renaming.kind === "agent") {
                             return (
                               <NavRowInlineRename
@@ -2060,6 +2214,7 @@ export function RoomSecondaryNavigation({
                                 actionsRight={`${actionsRightPx}px`}
                                 active={room.id === activeRoomId}
                                 badge={trailingContent}
+                                dimmed={dimmedByComputerFocus}
                                 fade={`${revealFadePx}px`}
                                 menuOpen={isMenuOpen}
                                 onContextMenu={(event) =>
@@ -2073,6 +2228,7 @@ export function RoomSecondaryNavigation({
                                   active={room.id === activeRoomId}
                                   activityLabel={parentActivityLabel}
                                   activityTitle={parentActivityTitle}
+                                  computerIdentity={agentComputer}
                                   draftName={
                                     draftRoomIds.has(room.id) ? name : undefined
                                   }
@@ -2080,6 +2236,9 @@ export function RoomSecondaryNavigation({
                                   failed={
                                     failedRooms.has(room.id) &&
                                     !failedRoomsByRoomId?.has(room.id)
+                                  }
+                                  hasLocalComputer={
+                                    computerDirectory.hasThisComputer
                                   }
                                   onNavigate={(event) =>
                                     completeNavigation(event, room.id)
@@ -2560,6 +2719,7 @@ function NavRow({
   active,
   badge,
   children,
+  dimmed = false,
   draggable = false,
   dragging = false,
   dropIndicator = null,
@@ -2579,6 +2739,7 @@ function NavRow({
   active: boolean;
   badge?: ReactNode;
   children: ReactNode;
+  dimmed?: boolean;
   draggable?: boolean;
   dragging?: boolean;
   dropIndicator?: "before" | "after" | null;
@@ -2606,8 +2767,13 @@ function NavRow({
             : menuOpen
               ? "bg-muted/85"
               : "transition-colors duration-150 hover:bg-muted/85",
-        dragging ? "opacity-45" : "",
+        dragging
+          ? "opacity-45"
+          : dimmed
+            ? "opacity-35 transition-opacity duration-150"
+            : "",
       )}
+      data-computer-dimmed={dimmed ? "true" : undefined}
       data-menu-open={menuOpen ? "true" : undefined}
       data-parent-active={parentActive ? "true" : undefined}
       data-reveal-room-id={roomId}
@@ -2749,9 +2915,11 @@ function DirectRoomLink({
   active,
   activityLabel,
   activityTitle,
+  computerIdentity,
   draftName,
   duration,
   failed,
+  hasLocalComputer = false,
   working,
   onNavigate,
   room,
@@ -2760,9 +2928,11 @@ function DirectRoomLink({
   active: boolean;
   activityLabel?: string;
   activityTitle?: string;
+  computerIdentity?: AgentComputerIdentity;
   draftName?: string;
   duration?: WorkingDuration;
   failed?: boolean;
+  hasLocalComputer?: boolean;
   working: boolean;
   onNavigate: (event: MouseEvent<HTMLAnchorElement>) => void;
   room: TeamHubRoomListItem;
@@ -2773,7 +2943,27 @@ function DirectRoomLink({
   const inactive = room.direct_peer_active === false;
   const t = useT();
   const [hovered, setHovered] = useState(false);
-  const hasSecondLine = inactive || Boolean(room.latest_message);
+  const showComputerBadge = !inactive && Boolean(computerIdentity);
+  const showInlineTag = Boolean(
+    showComputerBadge &&
+    computerIdentity &&
+    shouldShowInlineComputerTag({
+      hasLocalComputer,
+      hasPreview: Boolean(room.latest_message),
+      identity: computerIdentity,
+    }),
+  );
+  const hasSecondLine =
+    inactive || Boolean(room.latest_message) || showInlineTag;
+  const avatar = (
+    <ActorAvatar
+      actorId={peer.id}
+      animate={!inactive && (hovered || working)}
+      kind={peer.kind}
+      name={displayName}
+      size="nav"
+    />
+  );
   return (
     <Link
       aria-current={active ? "page" : undefined}
@@ -2791,13 +2981,14 @@ function DirectRoomLink({
       onPointerLeave={() => setHovered(false)}
       to={`/t/${tenantId}/rooms/${room.id}/chat`}
     >
-      <ActorAvatar
-        actorId={peer.id}
-        animate={!inactive && (hovered || working)}
-        kind={peer.kind}
-        name={displayName}
-        size="nav"
-      />
+      {showComputerBadge && computerIdentity ? (
+        <span className="relative inline-flex shrink-0">
+          {avatar}
+          <AvatarComputerSignet active={active} identity={computerIdentity} />
+        </span>
+      ) : (
+        avatar
+      )}
       <span className="min-w-0 flex-1 px-1">
         <span className="flex min-w-0 items-center gap-1.5">
           <RoomRowTitle
@@ -2819,11 +3010,22 @@ function DirectRoomLink({
         </span>
         {hasSecondLine ? (
           <span className="mt-0.5 flex min-w-0 items-center gap-1.5">
-            <span className="min-w-0 flex-1 truncate text-xs leading-4 text-muted-foreground">
-              {inactive
-                ? t(roomListMessages.deleted)
-                : markdownPlainText(room.latest_message!.raw_message)}
-            </span>
+            {showInlineTag && computerIdentity ? (
+              <InlineComputerTag
+                hasLocalComputer={hasLocalComputer}
+                hasPreview={Boolean(room.latest_message)}
+                identity={computerIdentity}
+              />
+            ) : null}
+            {inactive || room.latest_message ? (
+              <span className="min-w-0 flex-1 truncate text-xs leading-4 text-muted-foreground">
+                {inactive
+                  ? t(roomListMessages.deleted)
+                  : markdownPlainText(room.latest_message!.raw_message)}
+              </span>
+            ) : (
+              <span aria-hidden="true" className="min-w-0 flex-1" />
+            )}
             <RoomRowStatus
               duration={duration}
               failed={failed}
@@ -2897,6 +3099,8 @@ function AnotherMeCard({
   activeRoomId,
   archivingSideChatId,
   clockNow,
+  computerIdentity,
+  dimmed = false,
   duration,
   failed,
   failedRoomIds,
@@ -2922,6 +3126,8 @@ function AnotherMeCard({
   activeRoomId?: string;
   archivingSideChatId?: string | null;
   clockNow: number;
+  computerIdentity?: AgentComputerIdentity;
+  dimmed?: boolean;
   duration?: WorkingDuration;
   failed: boolean;
   failedRoomIds?: ReadonlySet<string>;
@@ -3067,8 +3273,12 @@ function AnotherMeCard({
   return (
     <div className="space-y-1">
       <div
-        className="another-me-card flex flex-wrap items-center"
+        className={cn(
+          "another-me-card flex flex-wrap items-center",
+          dimmed && "opacity-35 transition-opacity duration-150",
+        )}
         data-active={active ? "true" : undefined}
+        data-computer-dimmed={dimmed ? "true" : undefined}
         data-reveal-room-id={room.id}
         onPointerEnter={(event) => {
           if (event.pointerType === "mouse") setHovered(true);
@@ -3100,13 +3310,21 @@ function AnotherMeCard({
           to={`/t/${tenantId}/rooms/${room.id}/chat`}
         >
           <span className="another-me-card-avatar flex shrink-0 items-center self-stretch">
-            <ActorAvatar
-              actorId={room.direct_peer?.id}
-              animate={hovered || working}
-              kind="agent"
-              name={name}
-              size="card"
-            />
+            <span className="relative inline-flex shrink-0">
+              <ActorAvatar
+                actorId={room.direct_peer?.id}
+                animate={hovered || working}
+                kind="agent"
+                name={name}
+                size="card"
+              />
+              {computerIdentity ? (
+                <AvatarComputerSignet
+                  cutoutClassName="border-(--am-brand)"
+                  identity={computerIdentity}
+                />
+              ) : null}
+            </span>
           </span>
           <span className="min-w-0 flex-1">
             <span className="flex min-w-0 items-center gap-1.5">
