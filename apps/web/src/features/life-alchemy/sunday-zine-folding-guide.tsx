@@ -7,6 +7,16 @@ import {
   type ZineMotifKind,
 } from "./sunday-zine-storage";
 
+const KICKER_CLS =
+  "font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-app-muted";
+const META_CLS = "text-xs leading-[1.45] text-app-muted";
+const BADGE_CLS =
+  "inline-flex min-h-[22px] items-center rounded-full border border-[var(--app-status-neutral-border)] bg-[var(--app-status-neutral-surface)] px-[9px] text-[11px] font-semibold tracking-[0.01em] text-[var(--app-status-neutral-text)]";
+const PANEL_BASE_CLS =
+  "sz-a4-panel flex min-h-[104px] min-w-0 cursor-pointer flex-col rounded-md border p-2 text-left text-app-ink transition-[border-color,background-color] duration-150 ease-out hover:border-app-border-interactive hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus motion-reduce:transition-none";
+const PANEL_SELECTED_CLS = "border-solid border-app-ink bg-app-selected";
+const PANEL_IDLE_CLS = "border-dashed border-app-border-strong bg-app-canvas";
+
 /** Monochrome pen-and-ink SVG spot illustration rendered via currentColor. */
 export function ZineInkVignette({
   motif,
@@ -20,7 +30,7 @@ export function ZineInkVignette({
   return (
     <svg
       aria-hidden="true"
-      className={`sz-ink-vignette ${className}`.trim()}
+      className={className || undefined}
       fill="none"
       height={size}
       viewBox="0 0 72 72"
@@ -139,13 +149,13 @@ export function SundayZineImpositionPreview({
   const activePanel = byPage.get(selectedPage) ?? panels[0];
 
   return (
-    <div className="sz-imposition-wrap">
+    <div className="flex flex-col gap-3">
       <div
         aria-label={t(m.sundayZineSheetAria)}
-        className="sz-a4-sheet"
+        className="sz-a4-sheet flex flex-col gap-1.5 rounded-[10px] border border-app-border-strong bg-app-surface p-3"
         data-testid="sunday-zine-a4-sheet"
       >
-        <div className="sz-a4-row sz-a4-row--top">
+        <div className="sz-a4-row grid grid-cols-2 gap-1.5 sm:grid-cols-4">
           {topSlots.map((slot) => {
             const panel = byPage.get(slot.page);
             if (!panel) return null;
@@ -153,23 +163,27 @@ export function SundayZineImpositionPreview({
             return (
               <button
                 aria-pressed={isSelected}
-                className={`sz-a4-panel sz-a4-panel--inverted ${isSelected ? "is-selected" : ""}`}
+                className={`${PANEL_BASE_CLS} sz-a4-panel--inverted ${isSelected ? PANEL_SELECTED_CLS : PANEL_IDLE_CLS}`}
                 data-page={slot.page}
                 data-rotated="180"
                 key={slot.page}
                 onClick={() => onSelectPage(slot.page)}
                 type="button"
               >
-                <div className="sz-a4-panel-inner">
-                  <div className="sz-a4-panel-head">
-                    <span className="sz-a4-folio tabular-nums">
+                <div className="sz-a4-panel-inner flex w-full flex-col items-center gap-1">
+                  <div className="flex w-full items-center justify-between font-mono text-[10.5px] text-app-muted">
+                    <span className="font-semibold text-app-ink tabular-nums">
                       P{slot.page}
                     </span>
-                    <span className="sz-a4-orient">180°</span>
+                    <span className="text-[10px]">180°</span>
                   </div>
                   <ZineInkVignette motif={panel.motif} size={30} />
-                  <span className="sz-a4-panel-title">{panel.title}</span>
-                  <span className="sz-a4-print-caption">{panel.caption}</span>
+                  <span className="line-clamp-2 w-full text-center text-[11px] font-medium leading-[1.3] text-app-ink">
+                    {panel.title}
+                  </span>
+                  <span className="sz-a4-print-caption hidden">
+                    {panel.caption}
+                  </span>
                 </div>
               </button>
             );
@@ -178,13 +192,13 @@ export function SundayZineImpositionPreview({
 
         <div
           aria-hidden="true"
-          className="sz-center-slit-bar"
+          className="grid grid-cols-[1fr_2fr_1fr] items-center gap-1.5 py-0.5"
           data-testid="sunday-zine-center-slit"
         >
-          <span className="sz-slit-wing" />
-          <span className="sz-slit-cut">
+          <span className="border-t border-dotted border-app-border-strong" />
+          <span className="inline-flex items-center justify-center gap-1.5 border-t-[1.5px] border-dashed border-app-ink px-2 py-0.5 text-app-ink">
             <svg
-              className="sz-scissors-icon"
+              className="shrink-0"
               fill="none"
               height="14"
               viewBox="0 0 24 24"
@@ -211,14 +225,14 @@ export function SundayZineImpositionPreview({
                 strokeWidth="1.6"
               />
             </svg>
-            <span className="sz-slit-label">
+            <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.05em]">
               {t(m.sundayZineCenterSlitLabel)}
             </span>
           </span>
-          <span className="sz-slit-wing" />
+          <span className="border-t border-dotted border-app-border-strong" />
         </div>
 
-        <div className="sz-a4-row sz-a4-row--bottom">
+        <div className="sz-a4-row grid grid-cols-2 gap-1.5 sm:grid-cols-4">
           {bottomSlots.map((slot) => {
             const panel = byPage.get(slot.page);
             if (!panel) return null;
@@ -226,19 +240,19 @@ export function SundayZineImpositionPreview({
             return (
               <button
                 aria-pressed={isSelected}
-                className={`sz-a4-panel ${isSelected ? "is-selected" : ""}`}
+                className={`${PANEL_BASE_CLS} ${isSelected ? PANEL_SELECTED_CLS : PANEL_IDLE_CLS}`}
                 data-page={slot.page}
                 data-rotated="0"
                 key={slot.page}
                 onClick={() => onSelectPage(slot.page)}
                 type="button"
               >
-                <div className="sz-a4-panel-inner">
-                  <div className="sz-a4-panel-head">
-                    <span className="sz-a4-folio tabular-nums">
+                <div className="sz-a4-panel-inner flex w-full flex-col items-center gap-1">
+                  <div className="flex w-full items-center justify-between font-mono text-[10.5px] text-app-muted">
+                    <span className="font-semibold text-app-ink tabular-nums">
                       P{slot.page}
                     </span>
-                    <span className="sz-a4-orient">
+                    <span className="text-[10px]">
                       {slot.page === 1
                         ? t(m.sundayZineFrontTag)
                         : slot.page === 8
@@ -247,8 +261,12 @@ export function SundayZineImpositionPreview({
                     </span>
                   </div>
                   <ZineInkVignette motif={panel.motif} size={30} />
-                  <span className="sz-a4-panel-title">{panel.title}</span>
-                  <span className="sz-a4-print-caption">{panel.caption}</span>
+                  <span className="line-clamp-2 w-full text-center text-[11px] font-medium leading-[1.3] text-app-ink">
+                    {panel.title}
+                  </span>
+                  <span className="sz-a4-print-caption hidden">
+                    {panel.caption}
+                  </span>
                 </div>
               </button>
             );
@@ -258,26 +276,32 @@ export function SundayZineImpositionPreview({
 
       {activePanel ? (
         <div
-          className="sz-panel-inspector"
+          className="flex items-start gap-3 rounded-lg border border-app-border bg-app-surface p-3"
           data-testid="sunday-zine-panel-inspector"
         >
-          <div className="sz-panel-inspector-art">
+          <div className="grid h-[60px] w-[60px] shrink-0 place-items-center rounded-lg border border-app-border bg-app-canvas text-app-ink">
             <ZineInkVignette motif={activePanel.motif} size={52} />
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="sz-kicker tabular-nums">
+              <span className={`${KICKER_CLS} tabular-nums`}>
                 P{activePanel.page}
               </span>
               {activePanel.date ? (
-                <span className="sz-meta tabular-nums">{activePanel.date}</span>
+                <span className={`${META_CLS} tabular-nums`}>
+                  {activePanel.date}
+                </span>
               ) : null}
               {activePanel.page >= 2 && activePanel.page <= 5 ? (
-                <span className="sz-badge">{t(m.sundayZineInvertedHint)}</span>
+                <span className={BADGE_CLS}>{t(m.sundayZineInvertedHint)}</span>
               ) : null}
             </div>
-            <p className="sz-inspector-title mt-1">{activePanel.title}</p>
-            <p className="sz-inspector-caption mt-1">{activePanel.caption}</p>
+            <p className="mt-1 text-sm font-semibold text-app-ink">
+              {activePanel.title}
+            </p>
+            <p className="mt-1 text-[13px] leading-[1.5] text-app-muted [overflow-wrap:anywhere]">
+              {activePanel.caption}
+            </p>
           </div>
         </div>
       ) : null}
@@ -295,7 +319,7 @@ export function SundayZineFoldingGuide() {
       diagram: (
         <svg
           aria-hidden="true"
-          className="sz-fold-svg"
+          className="h-auto w-full max-w-[120px]"
           fill="none"
           viewBox="0 0 120 68"
         >
@@ -333,7 +357,7 @@ export function SundayZineFoldingGuide() {
       diagram: (
         <svg
           aria-hidden="true"
-          className="sz-fold-svg"
+          className="h-auto w-full max-w-[120px]"
           fill="none"
           viewBox="0 0 120 68"
         >
@@ -392,7 +416,7 @@ export function SundayZineFoldingGuide() {
       diagram: (
         <svg
           aria-hidden="true"
-          className="sz-fold-svg"
+          className="h-auto w-full max-w-[120px]"
           fill="none"
           viewBox="0 0 120 68"
         >
@@ -440,7 +464,7 @@ export function SundayZineFoldingGuide() {
       diagram: (
         <svg
           aria-hidden="true"
-          className="sz-fold-svg"
+          className="h-auto w-full max-w-[120px]"
           fill="none"
           viewBox="0 0 120 68"
         >
@@ -486,22 +510,29 @@ export function SundayZineFoldingGuide() {
   return (
     <div
       aria-label={t(m.sundayZineFoldGuideHeading)}
-      className="sz-fold-guide"
+      className="border-t border-app-border pt-3"
       data-testid="sunday-zine-folding-guide"
     >
-      <div className="sz-fold-guide-head">
-        <span className="sz-kicker">{t(m.sundayZineFoldGuideHeading)}</span>
-        <span className="sz-meta">{t(m.sundayZineFoldGuideSub)}</span>
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <span className={KICKER_CLS}>{t(m.sundayZineFoldGuideHeading)}</span>
+        <span className={META_CLS}>{t(m.sundayZineFoldGuideSub)}</span>
       </div>
-      <ol className="sz-fold-steps">
+      <ol className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
         {steps.map((item) => (
-          <li className="sz-fold-step" key={item.step}>
-            <div className="sz-fold-diagram">{item.diagram}</div>
-            <p className="sz-fold-step-title">
-              <span className="sz-kicker tabular-nums">{item.step}</span>
+          <li
+            className="flex flex-col gap-1.5 rounded-lg border border-app-border bg-app-surface p-2.5"
+            key={item.step}
+          >
+            <div className="grid place-items-center rounded-md bg-app-canvas p-1.5 text-app-ink">
+              {item.diagram}
+            </div>
+            <p className="flex items-baseline gap-1.5 text-[12.5px] font-semibold text-app-ink">
+              <span className={`${KICKER_CLS} tabular-nums`}>{item.step}</span>
               <span>{item.title}</span>
             </p>
-            <p className="sz-fold-step-body">{item.body}</p>
+            <p className="text-[11.5px] leading-[1.45] text-app-muted">
+              {item.body}
+            </p>
           </li>
         ))}
       </ol>

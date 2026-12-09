@@ -35,7 +35,86 @@ import {
   writeStoredZineMoments,
   type SundayZineMoment,
 } from "./sunday-zine-storage";
-import "./sunday-zine.css";
+
+const SUNDAY_ZINE_MOTION_AND_PRINT_CSS = `
+@keyframes sz-breathe-cycle {
+  0%,
+  100% {
+    transform: scale(0.9);
+    opacity: 0.78;
+  }
+  33.3%,
+  50% {
+    transform: scale(1.08);
+    opacity: 1;
+  }
+}
+.sz-breathing-orb-animate {
+  animation: sz-breathe-cycle 12s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sz-breathing-orb-animate {
+    animation: none;
+    transform: none;
+  }
+}
+@media print {
+  @page {
+    size: A4 landscape;
+    margin: 6mm;
+  }
+  body * {
+    visibility: hidden;
+  }
+  .sz-a4-sheet,
+  .sz-a4-sheet * {
+    visibility: visible;
+  }
+  .sz-a4-sheet {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    gap: 0;
+    justify-content: space-between;
+  }
+  .sz-a4-row {
+    flex: 1 1 0;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0;
+  }
+  .sz-a4-panel {
+    height: 100%;
+    border-radius: 0;
+    padding: 10pt;
+    justify-content: space-between;
+  }
+  .sz-a4-panel--inverted .sz-a4-panel-inner {
+    transform: rotate(180deg);
+  }
+  .sz-a4-print-caption {
+    display: block;
+    font-size: 9pt;
+    line-height: 1.35;
+    text-align: center;
+  }
+}
+`;
+
+const BTN_BASE =
+  "inline-flex min-h-[44px] sm:min-h-[38px] cursor-pointer items-center justify-center whitespace-nowrap rounded-lg border border-transparent px-3.5 text-[13px] font-medium leading-[1.2] transition-[background-color,border-color,color] duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none";
+const BTN_PRIMARY = `${BTN_BASE} bg-app-action text-app-action-foreground enabled:hover:bg-app-action-hover`;
+const BTN_GHOST = `${BTN_BASE} border-app-border-strong bg-app-surface text-app-ink enabled:hover:border-app-border-interactive enabled:hover:bg-app-hover`;
+const BTN_ACTIVE = `${BTN_BASE} border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]`;
+const BTN_COMPACT_GHOST = `${BTN_GHOST} min-w-[44px] px-2.5 text-xs sm:min-h-[32px] sm:min-w-0`;
+const KICKER_CLS =
+  "font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-app-muted";
+const META_CLS = "text-xs leading-[1.45] text-app-muted";
+const BADGE_CLS =
+  "inline-flex min-h-[22px] items-center rounded-full border border-[var(--app-status-neutral-border)] bg-[var(--app-status-neutral-surface)] px-[9px] text-[11px] font-semibold tracking-[0.01em] text-[var(--app-status-neutral-text)]";
 
 type BreathingPhase = "inhale" | "hold" | "exhale" | "settled";
 
@@ -413,33 +492,36 @@ export function SundayZineSection({
           ? t(m.sundayZinePhaseExhale)
           : t(m.sundayZinePhaseSettled);
 
+  const isOrbAnimating = !reducedMotion && effectivePhase !== "settled";
+
   return (
     <section
       aria-label={t(m.sundayZineRegionLabel)}
-      className="sz-section"
+      className="flex flex-col gap-4 rounded-[14px] border border-app-border-strong bg-app-surface p-3.5 text-app-ink shadow-sm sm:p-5"
       data-testid="sunday-zine-section"
     >
-      <header className="sz-header">
+      <style>{SUNDAY_ZINE_MOTION_AND_PRINT_CSS}</style>
+      <header className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="sz-kicker">{t(m.sundayZineKicker)}</span>
-            <span className="sz-badge tabular-nums">{weekLabel}</span>
-            <span className="sz-badge">{t(m.sundayZineEngineBadge)}</span>
+            <span className={KICKER_CLS}>{t(m.sundayZineKicker)}</span>
+            <span className={`${BADGE_CLS} tabular-nums`}>{weekLabel}</span>
+            <span className={BADGE_CLS}>{t(m.sundayZineEngineBadge)}</span>
           </div>
-          <h2 className="sz-heading mt-1.5">{t(m.sundayZineHeading)}</h2>
-          <p className="sz-subtitle mt-1">{t(m.sundayZineSubtitle)}</p>
+          <h2 className="mt-1.5 text-[17px] font-semibold leading-[1.3] tracking-[-0.015em] text-app-ink">
+            {t(m.sundayZineHeading)}
+          </h2>
+          <p className="mt-1 text-[13px] leading-[1.5] text-app-muted">
+            {t(m.sundayZineSubtitle)}
+          </p>
         </div>
 
-        <div className="sz-header-actions">
-          <button
-            className="sz-btn sz-btn--ghost"
-            onClick={handlePrintA4}
-            type="button"
-          >
+        <div className="flex flex-wrap items-center gap-2">
+          <button className={BTN_GHOST} onClick={handlePrintA4} type="button">
             {t(m.sundayZinePrintA4)}
           </button>
           <button
-            className="sz-btn sz-btn--ghost"
+            className={BTN_GHOST}
             onClick={() => void handleCopySkillCommand()}
             type="button"
           >
@@ -448,12 +530,12 @@ export function SundayZineSection({
         </div>
       </header>
 
-      <div className="sz-capture-card">
+      <div className="rounded-[10px] border border-app-border bg-app-canvas px-4 py-3.5">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <label className="sz-kicker" htmlFor={inputId}>
+          <label className={KICKER_CLS} htmlFor={inputId}>
             {t(m.sundayZineCaptureLabel)}
           </label>
-          <span className="sz-meta tabular-nums">
+          <span className={`${META_CLS} tabular-nums`}>
             {t(m.reflectionCharCount, {
               count: draft.length,
               max: MAX_ZINE_MOMENT_LENGTH,
@@ -461,10 +543,10 @@ export function SundayZineSection({
           </span>
         </div>
 
-        <div className="sz-capture-row mt-2">
+        <div className="mt-2 flex flex-wrap items-stretch gap-2">
           <input
             autoComplete="off"
-            className="sz-input"
+            className="min-h-[44px] min-w-0 flex-[1_1_240px] rounded-lg border border-[var(--app-field-border)] bg-[var(--app-field-surface)] px-3 text-[13.5px] leading-[1.4] text-app-ink placeholder:text-app-placeholder enabled:hover:border-[var(--app-field-border-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-field-focus sm:min-h-[38px]"
             data-testid="sunday-zine-moment-input"
             disabled={voiceState === "transcribing"}
             id={inputId}
@@ -488,7 +570,7 @@ export function SundayZineSection({
           />
           <button
             aria-pressed={voiceState === "recording"}
-            className={`sz-btn ${voiceState === "recording" ? "sz-btn--active" : "sz-btn--ghost"}`}
+            className={voiceState === "recording" ? BTN_ACTIVE : BTN_GHOST}
             data-testid="sunday-zine-voice-btn"
             disabled={voiceState === "transcribing"}
             onClick={() => void handleVoiceButtonClick()}
@@ -504,7 +586,7 @@ export function SundayZineSection({
                 : t(m.sundayZineVoiceStart)}
           </button>
           <button
-            className="sz-btn sz-btn--primary"
+            className={BTN_PRIMARY}
             data-testid="sunday-zine-submit-btn"
             disabled={
               voiceState === "transcribing" || draft.trim().length === 0
@@ -516,14 +598,14 @@ export function SundayZineSection({
           </button>
         </div>
 
-        <p className="sz-meta mt-2">{t(m.sundayZineLocalPrivacyHint)}</p>
+        <p className={`${META_CLS} mt-2`}>{t(m.sundayZineLocalPrivacyHint)}</p>
 
         {statusMessage ? (
           <p
             className={
               statusMessage.tone === "error"
-                ? "sz-status-error mt-2"
-                : "sz-status-note mt-2"
+                ? "mt-2 text-[12.5px] font-medium text-[var(--app-status-danger-text)]"
+                : "mt-2 text-[12.5px] font-medium text-app-status-success-text"
             }
             role={statusMessage.tone === "error" ? "alert" : "status"}
           >
@@ -535,36 +617,51 @@ export function SundayZineSection({
       {ritualMoment ? (
         <div
           aria-live="polite"
-          className={`sz-ritual-card ${reducedMotion ? "is-reduced-motion" : ""} is-phase-${effectivePhase}`}
+          className="flex flex-col gap-3 rounded-xl border border-app-border-strong bg-app-surface-soft p-4"
           data-phase={effectivePhase}
           data-reduced-motion={reducedMotion ? "true" : "false"}
           data-testid="sunday-zine-breathing-ritual"
           role="region"
         >
-          <div className="sz-ritual-stage">
-            <div aria-hidden="true" className="sz-breathing-orb">
+          <div className="flex flex-wrap items-center gap-4">
+            <div
+              aria-hidden="true"
+              className={`grid h-[84px] w-[84px] shrink-0 place-items-center rounded-full border-[1.5px] border-app-border-interactive bg-app-surface text-app-ink motion-reduce:animate-none ${
+                isOrbAnimating
+                  ? "sz-breathing-orb-animate"
+                  : reducedMotion
+                    ? "transition-opacity duration-200 ease-out"
+                    : "scale-100"
+              }`}
+            >
               <ZineInkVignette motif={ritualMoment.motif} size={62} />
             </div>
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="sz-kicker">{t(m.sundayZineRitualKicker)}</span>
-                <span className="sz-badge tabular-nums">
+                <span className={KICKER_CLS}>
+                  {t(m.sundayZineRitualKicker)}
+                </span>
+                <span className={`${BADGE_CLS} tabular-nums`}>
                   {t(m.sundayZineQueueBadge)}
                 </span>
               </div>
-              <p className="sz-ritual-phase mt-1.5">{breathingPhaseText}</p>
-              <p className="sz-ritual-caption mt-1">{ritualMoment.text}</p>
+              <p className="mt-1.5 text-[14.5px] font-semibold text-app-ink">
+                {breathingPhaseText}
+              </p>
+              <p className="mt-1 text-[13px] leading-[1.5] text-app-muted [overflow-wrap:anywhere]">
+                {ritualMoment.text}
+              </p>
             </div>
           </div>
 
-          <div className="sz-ritual-footer">
-            <span className="sz-meta">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-dashed border-app-border-strong pt-2.5">
+            <span className={META_CLS}>
               {reducedMotion
                 ? t(m.sundayZineReducedMotionHint)
                 : t(m.sundayZineBreathingCadence)}
             </span>
             <button
-              className="sz-btn sz-btn--ghost"
+              className={BTN_GHOST}
               data-testid="sunday-zine-background-btn"
               onClick={handleContinueInBackground}
               type="button"
@@ -576,33 +673,42 @@ export function SundayZineSection({
       ) : null}
 
       {moments.length > 0 ? (
-        <div className="sz-queue-card" data-testid="sunday-zine-moment-queue">
+        <div
+          className="rounded-[10px] border border-app-border bg-app-canvas px-4 py-3.5"
+          data-testid="sunday-zine-moment-queue"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="sz-kicker">{t(m.sundayZineQueueHeading)}</span>
-            <span className="sz-meta tabular-nums">
+            <span className={KICKER_CLS}>{t(m.sundayZineQueueHeading)}</span>
+            <span className={`${META_CLS} tabular-nums`}>
               {t(m.sundayZineQueueCount, { count: moments.length })}
             </span>
           </div>
-          <ul className="sz-queue-list mt-2">
+          <ul className="mt-2 flex flex-col gap-2">
             {moments.slice(0, 6).map((item) => (
-              <li className="sz-queue-item" key={item.id}>
+              <li
+                className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-app-border bg-app-surface px-3 py-2.5"
+                key={item.id}
+              >
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <time
-                      className="sz-meta tabular-nums"
+                      className={`${META_CLS} tabular-nums`}
                       dateTime={item.capturedAt}
                     >
                       {item.capturedAt}
                     </time>
-                    <span className="sz-badge">
+                    <span className={BADGE_CLS}>
                       {t(m.sundayZineQueueBadge)}
                     </span>
                   </div>
-                  <p className="sz-queue-text mt-1">{item.text}</p>
+                  <p className="mt-1 text-[13px] leading-[1.45] text-app-ink [overflow-wrap:anywhere]">
+                    {item.text}
+                  </p>
                 </div>
                 <button
                   aria-label={t(m.sundayZineRemoveMoment)}
-                  className="sz-btn sz-btn--ghost sz-btn--compact"
+                  className={BTN_COMPACT_GHOST}
+                  data-voice-risk="never"
                   onClick={() => handleRemoveMoment(item.id)}
                   type="button"
                 >
@@ -614,11 +720,11 @@ export function SundayZineSection({
         </div>
       ) : null}
 
-      <div className="sz-preview-card">
+      <div className="rounded-[10px] border border-app-border bg-app-canvas px-4 py-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <span className="sz-kicker">{t(m.sundayZinePreviewHeading)}</span>
-            <p className="sz-meta mt-0.5">
+            <span className={KICKER_CLS}>{t(m.sundayZinePreviewHeading)}</span>
+            <p className={`${META_CLS} mt-0.5`}>
               {zine.isSample
                 ? t(m.sundayZinePreviewSampleMeta)
                 : t(m.sundayZinePreviewReadyMeta, { count: zine.realCount })}
@@ -626,8 +732,9 @@ export function SundayZineSection({
           </div>
           <button
             aria-expanded={previewOpen}
-            className="sz-btn sz-btn--ghost"
+            className={BTN_GHOST}
             data-testid="sunday-zine-toggle-preview"
+            data-voice-close={previewOpen ? "" : undefined}
             onClick={() => setPreviewOpen((prev) => !prev)}
             type="button"
           >
@@ -646,12 +753,12 @@ export function SundayZineSection({
             />
             <SundayZineFoldingGuide />
             <code
-              className="sz-skill-command"
+              className="block select-all rounded-md border border-app-border bg-app-surface px-2.5 py-2 font-mono text-[11.5px] leading-[1.45] text-app-ink [overflow-wrap:anywhere]"
               data-testid="sunday-zine-skill-command"
             >
               {skillCommand}
             </code>
-            <p className="sz-meta">{t(m.sundayZineLivingCoverNote)}</p>
+            <p className={META_CLS}>{t(m.sundayZineLivingCoverNote)}</p>
           </div>
         ) : null}
       </div>

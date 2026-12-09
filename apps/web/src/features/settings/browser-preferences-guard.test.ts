@@ -25,6 +25,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Coarse local module visit counters (`linger.desktopUpdate.recentActivity.v1`) used strictly to rank What's New highlights locally; not a user preference.",
   "features/life-alchemy/life-alchemy-page.tsx":
     "Per-Tenant muted undercurrent experiment marker (`lingerx:life-alchemy:muted-undercurrent:*`), toggled and unmuted inline on the Life Alchemy page.",
+  "features/life-alchemy/sunday-zine-storage.ts":
+    "Per-Tenant local Sunday Zine micro-moments (`lingerx:sunday-zine:moments:*`), user-captured and removable inline on the Life Alchemy page.",
   "features/live-studio/studio-whip-sound.ts":
     "Live Studio Supervisor Whip sound toggle (`linger.live-studio.whip-sound`), toggled inline in the Live Studio HUD.",
   "features/local-models/featured-model-spotlight.tsx":

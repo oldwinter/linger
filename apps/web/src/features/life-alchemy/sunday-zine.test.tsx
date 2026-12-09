@@ -18,21 +18,12 @@ const TENANT_ID = "ten_zine";
 const FEATURE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 function mockMatchMedia(reducedMotion: boolean) {
-  Object.defineProperty(window, "matchMedia", {
-    configurable: true,
-    value: vi.fn().mockImplementation((query: string) => ({
-      addEventListener: vi.fn(),
-      addListener: vi.fn(),
-      dispatchEvent: vi.fn(),
-      matches:
-        reducedMotion && query.includes("prefers-reduced-motion: reduce"),
-      media: query,
-      onchange: null,
-      removeEventListener: vi.fn(),
-      removeListener: vi.fn(),
-    })),
-    writable: true,
-  });
+  const baseMatchMedia = window.matchMedia.bind(window);
+  vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+    ...baseMatchMedia(query),
+    matches: reducedMotion && query.includes("prefers-reduced-motion: reduce"),
+    media: query,
+  }));
 }
 
 afterEach(() => {
@@ -237,13 +228,22 @@ describe("SundayZineSection (#11 Sunday Folding Zine & Breathing Ink Doodle)", (
     expect(built.realCount).toBe(0);
     expect(built.panels).toHaveLength(8);
 
-    // Static CSS token check: zero raw hex / rgb / hsl colors in sunday-zine.css.
-    const css = readFileSync(path.join(FEATURE_DIR, "sunday-zine.css"), "utf8");
-    expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/u);
-    expect(css).not.toMatch(/\b(?:rgb|rgba|hsl|hsla)\s*\(/iu);
-    expect(css).toContain("@media (prefers-reduced-motion: reduce)");
-    expect(css).toContain("size: A4 landscape");
-    expect(css).toContain("min-height: 44px");
+    // Static styling token check: zero raw hex / rgb / hsl colors in Sunday Zine components.
+    const sectionSrc = readFileSync(
+      path.join(FEATURE_DIR, "sunday-zine-section.tsx"),
+      "utf8",
+    );
+    const guideSrc = readFileSync(
+      path.join(FEATURE_DIR, "sunday-zine-folding-guide.tsx"),
+      "utf8",
+    );
+    for (const src of [sectionSrc, guideSrc]) {
+      expect(src).not.toMatch(/#[0-9a-fA-F]{3,8}\b/u);
+      expect(src).not.toMatch(/\b(?:rgb|rgba|hsl|hsla)\s*\(/iu);
+    }
+    expect(sectionSrc).toContain("@media (prefers-reduced-motion: reduce)");
+    expect(sectionSrc).toContain("size: A4 landscape");
+    expect(sectionSrc).toContain("min-h-[44px]");
 
     // Static lazy-mount check: life-alchemy-page.tsx mounts SundayZineSection only via lazy import.
     const pageSrc = readFileSync(
