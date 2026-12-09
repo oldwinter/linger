@@ -1,0 +1,51 @@
+//go:build darwin
+
+package computemesh
+
+import (
+	"context"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+const foregroundProbeTimeout = 400 * time.Millisecond
+
+// ProbeForegroundContext inspects the active macOS foreground application via
+// rootless CoreServices `lsappinfo` (no Accessibility or Screen Recording
+// permissions required) and classifies heavy GPU / game workloads.
+func ProbeForegroundContext(ctx context.Context) ForegroundContext {
+	if ctx == nil || ctx.Err() != nil {
+		return ForegroundContext{}
+	}
+	asnOut, ok := runForegroundCmd(ctx, "/usr/bin/lsappinfo", "front")
+	if !ok {
+		return ForegroundContext{}
+	}
+	asn := strings.TrimSpace(asnOut)
+	if !strings.HasPrefix(asn, "ASN:") || strings.ContainsAny(asn, " \t\r\n") {
+		return ForegroundContext{}
+	}
+	infoOut, ok := runForegroundCmd(ctx, "/usr/bin/lsappinfo", "info", "-only", "name", "-only", "bundleID", asn)
+	if !ok {
+		return ForegroundContext{}
+	}
+	appName, bundleID := ParseLSAppInfoFront(infoOut)
+	if appName == "" {
+		return ForegroundContext{}
+	}
+	return ForegroundContext{
+		ProcessName:  appName,
+		IsFullscreen: IsHeavyGPUWorkloadApp(appName, bundleID),
+	}
+}
+
+func runForegroundCmd(parent context.Context, name string, args ...string) (string, bool) {
+	ctx, cancel := context.WithTimeout(parent, foregroundProbeTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).Output()
+	if err != nil {
+		return "", false
+	}
+	return string(out), true
+}

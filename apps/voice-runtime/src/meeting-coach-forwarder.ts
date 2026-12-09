@@ -5,6 +5,8 @@ import {
 
 export const MEETING_COACH_CHUNKS_PATH =
   "/v1/voice-companion/meeting-coach/chunks";
+export const MEETING_COACH_RESET_PATH =
+  "/v1/voice-companion/meeting-coach/reset";
 export const DEFAULT_MEETING_COACH_FORWARD_TIMEOUT_MS = 2_000;
 export const DEFAULT_MEETING_COACH_MAX_QUEUED = 16;
 
@@ -33,6 +35,10 @@ export interface MeetingCoachChunkForwarderOptions {
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
   readonly maxQueued?: number;
+  /** Sends POST /meeting-coach/reset ahead of forwarded chunks on creation. Defaults to true. */
+  readonly resetOnStart?: boolean;
+  /** Sends a bounded best-effort POST /meeting-coach/reset on close(). Defaults to true. */
+  readonly resetOnClose?: boolean;
   readonly onDrop?: (
     reason: MeetingCoachForwardDropReason,
     status?: number,
@@ -41,6 +47,7 @@ export interface MeetingCoachChunkForwarderOptions {
 
 export interface MeetingCoachChunkForwarder {
   enqueue(chunk: MeetingCoachTranscriptChunk): void;
+  reset(): void;
   close(): void;
 }
 
@@ -52,6 +59,10 @@ interface NormalizedChunkPayload {
   readonly isFinal: boolean;
   readonly confidence?: number;
 }
+
+type ForwarderQueueItem =
+  | { readonly kind: "reset" }
+  | { readonly kind: "chunk"; readonly payload: NormalizedChunkPayload };
 
 function normalizeChunkPayload(
   chunk: MeetingCoachTranscriptChunk,
@@ -99,8 +110,12 @@ export function createMeetingCoachChunkForwarder(
     throw new Error("Meeting coach relay token is invalid");
   }
 
-  const endpoint = new URL(
+  const chunksEndpoint = new URL(
     MEETING_COACH_CHUNKS_PATH,
+    validatedBase.origin,
+  ).toString();
+  const resetEndpoint = new URL(
+    MEETING_COACH_RESET_PATH,
     validatedBase.origin,
   ).toString();
   const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
@@ -116,9 +131,12 @@ export function createMeetingCoachChunkForwarder(
     options.maxQueued >= 1
       ? Math.trunc(options.maxQueued)
       : DEFAULT_MEETING_COACH_MAX_QUEUED;
+  const resetOnStart = options.resetOnStart ?? true;
+  const resetOnClose = options.resetOnClose ?? true;
 
-  const queue: NormalizedChunkPayload[] = [];
+  const queue: ForwarderQueueItem[] = [];
   const closeController = new AbortController();
+  let inFlightChunkController: AbortController | null = null;
   let closed = false;
   let draining = false;
 
@@ -133,6 +151,29 @@ export function createMeetingCoachChunkForwarder(
     }
   };
 
+  const postResetRequest = async (signal: AbortSignal): Promise<void> => {
+    try {
+      const response = await fetchImpl(resetEndpoint, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: "{}",
+        redirect: "error",
+        signal,
+      });
+      await response.body?.cancel().catch(() => undefined);
+      if (!response.ok && !closed) {
+        notifyDrop("http_error", response.status);
+      }
+    } catch {
+      if (!closed) {
+        notifyDrop("network_error");
+      }
+    }
+  };
+
   const drain = async (): Promise<void> => {
     if (draining) return;
     draining = true;
@@ -141,15 +182,29 @@ export function createMeetingCoachChunkForwarder(
         const next = queue.shift();
         if (!next) continue;
         const timeoutSignal = AbortSignal.timeout(timeoutMs);
-        const signal = AbortSignal.any([closeController.signal, timeoutSignal]);
+        if (next.kind === "reset") {
+          const signal = AbortSignal.any([
+            closeController.signal,
+            timeoutSignal,
+          ]);
+          await postResetRequest(signal);
+          continue;
+        }
+        const chunkController = new AbortController();
+        inFlightChunkController = chunkController;
+        const signal = AbortSignal.any([
+          closeController.signal,
+          chunkController.signal,
+          timeoutSignal,
+        ]);
         try {
-          const response = await fetchImpl(endpoint, {
+          const response = await fetchImpl(chunksEndpoint, {
             method: "POST",
             headers: {
               authorization: `Bearer ${token}`,
               "content-type": "application/json",
             },
-            body: JSON.stringify(next),
+            body: JSON.stringify(next.payload),
             redirect: "error",
             signal,
           });
@@ -158,8 +213,12 @@ export function createMeetingCoachChunkForwarder(
             notifyDrop("http_error", response.status);
           }
         } catch {
-          if (!closed) {
+          if (!closed && !chunkController.signal.aborted) {
             notifyDrop("network_error");
+          }
+        } finally {
+          if (inFlightChunkController === chunkController) {
+            inFlightChunkController = null;
           }
         }
       }
@@ -171,6 +230,33 @@ export function createMeetingCoachChunkForwarder(
     }
   };
 
+  const enqueueReset = (): void => {
+    // Drop any queued chunks from the previous session while keeping at most
+    // one pending reset ahead of future chunks.
+    let hasReset = false;
+    for (let i = queue.length - 1; i >= 0; i -= 1) {
+      if (queue[i]?.kind === "reset") {
+        if (hasReset) {
+          queue.splice(i, 1);
+        } else {
+          hasReset = true;
+        }
+      } else {
+        queue.splice(i, 1);
+      }
+    }
+    inFlightChunkController?.abort();
+    if (!hasReset) {
+      queue.unshift({ kind: "reset" });
+    }
+    void drain();
+  };
+
+  if (resetOnStart) {
+    queue.push({ kind: "reset" });
+    void drain();
+  }
+
   return {
     enqueue(chunk: MeetingCoachTranscriptChunk): void {
       if (closed) {
@@ -179,18 +265,37 @@ export function createMeetingCoachChunkForwarder(
       }
       const normalized = normalizeChunkPayload(chunk);
       if (!normalized) return;
-      if (queue.length >= maxQueued) {
-        queue.shift();
+      let queuedChunks = 0;
+      let firstChunkIndex = -1;
+      for (let i = 0; i < queue.length; i += 1) {
+        if (queue[i]?.kind === "chunk") {
+          if (firstChunkIndex < 0) firstChunkIndex = i;
+          queuedChunks += 1;
+        }
+      }
+      if (queuedChunks >= maxQueued && firstChunkIndex >= 0) {
+        queue.splice(firstChunkIndex, 1);
         notifyDrop("queue_full");
       }
-      queue.push(normalized);
+      queue.push({ kind: "chunk", payload: normalized });
       void drain();
+    },
+    reset(): void {
+      if (closed) {
+        notifyDrop("closed");
+        return;
+      }
+      enqueueReset();
     },
     close(): void {
       if (closed) return;
       closed = true;
       queue.length = 0;
+      inFlightChunkController?.abort();
       closeController.abort();
+      if (resetOnClose) {
+        void postResetRequest(AbortSignal.timeout(timeoutMs));
+      }
     },
   };
 }

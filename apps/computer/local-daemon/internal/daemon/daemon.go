@@ -647,6 +647,10 @@ func New(options Options) (*Daemon, error) {
 		})
 	}
 	if d.localAiControl != nil {
+		d.localAiControl.SetDisplayName(d.displayName)
+		if d.systemTelemetry != nil {
+			d.localAiControl.SetSystemTelemetry(d.systemTelemetry)
+		}
 		d.localAiControl.SetDecisionWaitTimeout(defaultLocalAiDecisionWaitTimeout)
 		d.localAiControl.SetHasActiveOperation(func() bool {
 			d.activeMu.Lock()
@@ -781,7 +785,19 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.reconcileAirlockGateway()
 		}
 	}
+	meshCtx, meshCancel := context.WithCancel(ctx)
+	meshDone := make(chan struct{})
+	if d.localAiControl != nil {
+		go func() {
+			defer close(meshDone)
+			d.localAiControl.RunComputeMeshLoop(meshCtx)
+		}()
+	} else {
+		close(meshDone)
+	}
 	defer func() {
+		meshCancel()
+		<-meshDone
 		if d.externalGateway != nil {
 			d.externalGateway.Close()
 		}

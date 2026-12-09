@@ -134,6 +134,8 @@ const (
 	airlockConfigFileName             = "privacy-airlock.json"
 	airlockConfigSchema               = "linger.privacy-airlock/v1"
 	maxAirlockConfigBytes             = 256 * 1024
+	defaultComputeMeshLoopInterval    = 5 * time.Second
+	computeMeshTickTimeout            = 2 * time.Second
 )
 
 type storedAirlockConfig struct {
@@ -203,6 +205,11 @@ type LocalAiController struct {
 	localModelAuthLookup  func(model wire.LocalModel, baseURL string) (servedModel, apiKey string, ok bool)
 	omlxDescriptorPath    string
 	onAirlockPolicyChange func()
+	displayName           string
+	systemTelemetry       SystemTelemetryProvider
+	foregroundProbe       func(ctx context.Context) computemesh.ForegroundContext
+	onYieldAction         func(computemesh.YieldAction)
+	meshLoopInterval      time.Duration
 	classifierTimeout     time.Duration
 	now                   func() time.Time
 }
@@ -1219,6 +1226,271 @@ func (c *LocalAiController) SetExternalGateway(svc *ExternalGatewayService) {
 	c.externalGateway = svc
 }
 
+// SetDisplayName configures the human-readable display name advertised when
+// this Local Computer registers itself in the Compute Mesh routing table.
+func (c *LocalAiController) SetDisplayName(name string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.displayName = strings.TrimSpace(name)
+	c.mu.Unlock()
+}
+
+// SetSystemTelemetry attaches the host SystemTelemetryProvider sampled by the
+// periodic Compute Mesh peer heartbeat and Game-Mode Auto-Yield loop.
+func (c *LocalAiController) SetSystemTelemetry(provider SystemTelemetryProvider) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.systemTelemetry = provider
+	c.mu.Unlock()
+}
+
+// SetForegroundProbe overrides the OS foreground workload probe used by the
+// Game-Mode Auto-Yield loop (primarily for deterministic testing).
+func (c *LocalAiController) SetForegroundProbe(fn func(ctx context.Context) computemesh.ForegroundContext) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.foregroundProbe = fn
+	c.mu.Unlock()
+}
+
+// SetOnYieldAction registers an optional callback invoked off-lock whenever
+// GameModeYieldController emits a non-noop transition action.
+func (c *LocalAiController) SetOnYieldAction(fn func(computemesh.YieldAction)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.onYieldAction = fn
+	c.mu.Unlock()
+}
+
+// SetComputeMeshLoopInterval overrides the polling cadence of RunComputeMeshLoop.
+func (c *LocalAiController) SetComputeMeshLoopInterval(interval time.Duration) {
+	if c == nil || interval <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.meshLoopInterval = interval
+	c.mu.Unlock()
+}
+
+// RunComputeMeshLoop periodically refreshes this host's local Compute Mesh peer
+// registration (telemetry + loaded oMLX/local models) and evaluates Game-Mode
+// Auto-Yield pressure until ctx is cancelled.
+func (c *LocalAiController) RunComputeMeshLoop(ctx context.Context) {
+	if c == nil || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	c.mu.RLock()
+	interval := c.meshLoopInterval
+	c.mu.RUnlock()
+	if interval <= 0 {
+		interval = defaultComputeMeshLoopInterval
+	}
+
+	c.RefreshComputeMeshOnce(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
+			c.RefreshComputeMeshOnce(ctx)
+		}
+	}
+}
+
+// RefreshComputeMeshOnce performs one bounded, off-lock refresh of the local
+// Compute Mesh peer entry and one GameModeYieldController evaluation pass.
+func (c *LocalAiController) RefreshComputeMeshOnce(ctx context.Context) (computemesh.PeerNode, computemesh.YieldAction) {
+	if c == nil {
+		return computemesh.PeerNode{}, computemesh.YieldAction{Kind: computemesh.YieldActionNone}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return computemesh.PeerNode{}, computemesh.YieldAction{Kind: computemesh.YieldActionNone}
+	}
+
+	c.mu.RLock()
+	computerID := strings.TrimSpace(c.computerID)
+	displayName := c.displayName
+	telemetryProvider := c.systemTelemetry
+	localModelsFn := c.localModelsSnapshot
+	fgProbe := c.foregroundProbe
+	onYield := c.onYieldAction
+	nowFn := c.now
+	c.mu.RUnlock()
+
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
+	tickCtx, cancel := context.WithTimeout(ctx, computeMeshTickTimeout)
+	defer cancel()
+
+	var snap wire.SystemTelemetrySnapshot
+	if telemetryProvider != nil {
+		if sampled, err := telemetryProvider.Sample(tickCtx); err == nil {
+			snap = sampled
+		} else if ctx.Err() == nil {
+			slog.Debug("compute_mesh.telemetry_sample_failed", "error", err)
+		}
+	}
+
+	var localModelsSnap *wire.LocalModelsSnapshot
+	if localModelsFn != nil {
+		localModelsSnap = localModelsFn()
+	}
+	endpointURL, loadedModels, availableModels := extractLocalMeshModels(localModelsSnap)
+	if snap.Hardware.Memory.SystemRamTotalBytes == 0 && localModelsSnap != nil && localModelsSnap.Host != nil && localModelsSnap.Host.RamTotalBytes > 0 {
+		snap.Hardware.Memory.SystemRamTotalBytes = localModelsSnap.Host.RamTotalBytes
+		if snap.Hardware.Memory.TotalBytes == 0 {
+			snap.Hardware.Memory.TotalBytes = localModelsSnap.Host.RamTotalBytes
+		}
+	}
+
+	peerID := computerID
+	if peerID == "" {
+		peerID = "local"
+	}
+	if displayName == "" {
+		displayName = strings.TrimSpace(snap.Hardware.Hostname)
+	}
+	if displayName == "" {
+		if host, err := os.Hostname(); err == nil {
+			displayName = strings.TrimSpace(host)
+		}
+	}
+	if displayName == "" {
+		displayName = peerID
+	}
+
+	localPeer := computemesh.PeerNode{
+		PeerID:          peerID,
+		DisplayName:     displayName,
+		IsLocal:         true,
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceLocal,
+		EndpointURL:     endpointURL,
+		RTTMs:           0,
+		LastSeenAt:      now,
+		LoadedModels:    loadedModels,
+		AvailableModels: availableModels,
+		Telemetry:       snap,
+	}
+	if err := c.meshRouter.UpsertPeer(localPeer); err != nil {
+		slog.Debug("compute_mesh.local_peer_upsert_failed", "error", err)
+	}
+
+	var fg computemesh.ForegroundContext
+	if c.gameMode.Status().Enabled && tickCtx.Err() == nil {
+		if fgProbe != nil {
+			fg = fgProbe(tickCtx)
+		} else if telemetryProvider != nil {
+			fg = computemesh.ProbeForegroundContext(tickCtx)
+		}
+		if strings.TrimSpace(fg.PreferredPeerID) == "" {
+			fg.PreferredPeerID = c.bestHealthyRemotePeerID()
+		}
+	}
+
+	action := c.gameMode.Evaluate(snap, fg)
+	if action.Kind != computemesh.YieldActionNone {
+		slog.Info(
+			"compute_mesh.game_mode_transition",
+			"action", string(action.Kind),
+			"state", string(action.State),
+			"reason", action.ReasonCode,
+			"trigger_process", action.TriggerProcess,
+			"target_peer_id", action.TargetPeerID,
+		)
+		if onYield != nil {
+			onYield(action)
+		}
+	}
+	return localPeer, action
+}
+
+func (c *LocalAiController) bestHealthyRemotePeerID() string {
+	for _, peer := range c.meshRouter.SnapshotPeers() {
+		if !peer.IsLocal && peer.Online && peer.CircuitState == computemesh.CircuitClosed && peer.ThermallyHealthy {
+			return peer.PeerID
+		}
+	}
+	return ""
+}
+
+func extractLocalMeshModels(snap *wire.LocalModelsSnapshot) (endpointURL string, loaded, available []string) {
+	if snap == nil || !snap.Available || len(snap.Models) == 0 {
+		return "", []string{}, []string{}
+	}
+	loaded = make([]string, 0, len(snap.Models))
+	available = make([]string, 0, len(snap.Models))
+	loadedSeen := make(map[string]struct{}, len(snap.Models))
+	availSeen := make(map[string]struct{}, len(snap.Models))
+	var fallbackEndpoint string
+
+	appendUnique := func(dst *[]string, seen map[string]struct{}, name string) {
+		if name == "" {
+			return
+		}
+		if _, exists := seen[name]; exists {
+			return
+		}
+		seen[name] = struct{}{}
+		*dst = append(*dst, name)
+	}
+
+	// Pass 1: prefer oMLX rows first so the primary Apple Silicon engine leads.
+	for _, wantOMLX := range []bool{true, false} {
+		for i := range snap.Models {
+			row := &snap.Models[i]
+			isOMLX := strings.EqualFold(strings.TrimSpace(row.Engine), localmodels.EngineOMLX)
+			if isOMLX != wantOMLX {
+				continue
+			}
+			served := servedModelNameForRow(row)
+			switch row.State {
+			case "loaded":
+				appendUnique(&loaded, loadedSeen, served)
+				appendUnique(&available, availSeen, served)
+				if row.Endpoint != nil {
+					if rawURL := strings.TrimSpace(row.Endpoint.BaseURL); isLoopbackEndpointURL(rawURL) {
+						if isOMLX && endpointURL == "" {
+							endpointURL = rawURL
+						} else if fallbackEndpoint == "" {
+							fallbackEndpoint = rawURL
+						}
+					}
+				}
+			case "downloaded", "ready", "stopped", "unloaded":
+				appendUnique(&available, availSeen, served)
+			}
+		}
+	}
+	if endpointURL == "" {
+		endpointURL = fallbackEndpoint
+	}
+	return endpointURL, loaded, available
+}
+
 // Execute runs one validated local_ai_control action and returns its JSON payload.
 func (c *LocalAiController) Execute(action string, rawPayload json.RawMessage) (map[string]any, error) {
 	return c.ExecuteContext(context.Background(), action, rawPayload)
@@ -1229,7 +1501,7 @@ func (c *LocalAiController) Execute(action string, rawPayload json.RawMessage) (
 func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, rawPayload json.RawMessage) (map[string]any, error) {
 	switch action {
 	case "mesh_status":
-		return c.meshStatus(), nil
+		return c.meshStatus(ctx), nil
 	case "set_game_mode":
 		var req struct {
 			Enabled bool `json:"enabled"`
@@ -1367,7 +1639,10 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 	}
 }
 
-func (c *LocalAiController) meshStatus() map[string]any {
+func (c *LocalAiController) meshStatus(ctx context.Context) map[string]any {
+	if len(c.meshRouter.SnapshotPeers()) == 0 {
+		c.RefreshComputeMeshOnce(ctx)
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 

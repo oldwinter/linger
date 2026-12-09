@@ -733,10 +733,18 @@ func (a *App) purgePrivacyRouterSessionVault(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "sessionId is invalid")
 		return
 	}
-	if online {
-		_, _ = a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "purge_vault", map[string]any{
-			"session_id": sessionID,
-		})
+	if !online {
+		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "Local Computer is offline; connect it to purge the Privacy Airlock session vault.")
+		return
+	}
+	if _, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "purge_vault", map[string]any{
+		"session_id": sessionID,
+	}); err != nil {
+		if a.logger != nil {
+			a.logger.Warn("privacy_airlock.purge_vault_failed", "computer_id", computer.ComputerID, "error", err)
+		}
+		a.writeError(c, http.StatusServiceUnavailable, "PRIVACY_VAULT_PURGE_FAILED", "Unable to purge the Privacy Airlock session vault on the Local Computer right now.")
+		return
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -760,15 +768,24 @@ func (a *App) submitPrivacyRouterDecision(c *gin.Context) {
 	if !a.decodeLocalAiLabJSON(c, &req, "choice is required") {
 		return
 	}
-	if strings.TrimSpace(req.Choice) == "" {
+	choice := strings.TrimSpace(req.Choice)
+	if choice == "" {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "choice is required")
 		return
 	}
-	if online {
-		_, _ = a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "submit_decision", map[string]any{
-			"decision_id": decisionID,
-			"choice":      req.Choice,
-		})
+	if !online {
+		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "Local Computer is offline; connect it to submit a Privacy Airlock decision.")
+		return
+	}
+	if _, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "submit_decision", map[string]any{
+		"decision_id": decisionID,
+		"choice":      choice,
+	}); err != nil {
+		if a.logger != nil {
+			a.logger.Warn("privacy_airlock.submit_decision_failed", "computer_id", computer.ComputerID, "error", err)
+		}
+		a.writeError(c, http.StatusServiceUnavailable, "PRIVACY_DECISION_SUBMIT_FAILED", "Unable to submit the Privacy Airlock decision on the Local Computer; it may have expired or been resolved.")
+		return
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -918,6 +935,17 @@ func (a *App) proxyVoiceCompanionRoute(c *gin.Context) {
 		return
 	}
 	a.proxyNodeServicesPath(c, "/v1/voice-companion", "/v1/voice-companion", localAiProxyTimeout)
+}
+
+// registerLocalAiLabAuxiliaryRoutes mounts authenticated Local AI Lab routes
+// proxied to Node Services / Voice Companion outside the generated OpenAPI
+// public table.
+func (a *App) registerLocalAiLabAuxiliaryRoutes(engine *gin.Engine) {
+	engine.POST(
+		"/v1/voice-companion/meeting-coach/reset",
+		a.requireSession(),
+		a.proxyVoiceCompanionRoute,
+	)
 }
 
 func (a *App) proxyNodeServicesPath(c *gin.Context, publicPrefix, upstreamPrefix string, timeout time.Duration) {

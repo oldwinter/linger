@@ -68,6 +68,7 @@ export interface CoachChunkResult {
   readonly suppressedByRateLimit: number;
   readonly suppressedByQuietMode: number;
   readonly windowSize: number;
+  readonly enrichmentQueued?: boolean;
 }
 
 export interface MeetingCoachStateSnapshot {
@@ -101,6 +102,8 @@ export interface MeetingCoachOptions {
   readonly customGlossary?: Readonly<Record<string, string>>;
   /** Start in quiet mode (suppresses live card emissions until toggled active). */
   readonly initialQuietMode?: boolean;
+  /** Maximum duration in milliseconds for one background local LLM enrichment call. Defaults to 15s. */
+  readonly llmEnrichmentTimeoutMs?: number;
   readonly logger?: JsonLogger;
 }
 
@@ -179,6 +182,7 @@ const MAX_CHUNK_TEXT_CHARS = 16_000;
 const MAX_TRACKED_CLAIMS = 500;
 const MAX_DEDUPE_ENTRIES = 2_000;
 const MAX_GLOSSARY_TERM_CHARS = 80;
+const DEFAULT_LLM_ENRICHMENT_TIMEOUT_MS = 15_000;
 
 interface CompiledGlossaryEntry {
   readonly term: string;
@@ -503,6 +507,7 @@ export class MeetingCoachEngine {
   readonly #maxCardsPerMinute: number;
   readonly #maxCardsPerBurst: number;
   readonly #maxRetainedCards: number;
+  readonly #llmEnrichmentTimeoutMs: number;
   readonly #glossary: readonly CompiledGlossaryEntry[];
   readonly #logger: JsonLogger;
 
@@ -513,6 +518,12 @@ export class MeetingCoachEngine {
   #dedupeLastSeenMs = new Map<string, number>();
   #emittedTimestampsMs: number[] = [];
   #lastBurstAtMs = Number.NEGATIVE_INFINITY;
+  #lastBurstChunkId: string | null = null;
+  #lastBurstEmittedCount = 0;
+  #sessionEpoch = 0;
+  #enrichmentGeneration = 0;
+  #inFlightEnrichmentController: AbortController | null = null;
+  #inFlightEnrichmentPromise: Promise<void> | null = null;
 
   constructor(options: MeetingCoachOptions) {
     const asrUrl = assertLoopbackEndpoint(options.asrEndpointUrl, {
@@ -541,6 +552,12 @@ export class MeetingCoachEngine {
     this.#maxCardsPerMinute = options.maxCardsPerMinute ?? 6;
     this.#maxCardsPerBurst = options.maxCardsPerBurst ?? 2;
     this.#maxRetainedCards = options.maxRetainedCards ?? 100;
+    this.#llmEnrichmentTimeoutMs =
+      options.llmEnrichmentTimeoutMs !== undefined &&
+      Number.isFinite(options.llmEnrichmentTimeoutMs) &&
+      options.llmEnrichmentTimeoutMs > 0
+        ? Math.round(options.llmEnrichmentTimeoutMs)
+        : DEFAULT_LLM_ENRICHMENT_TIMEOUT_MS;
     this.#quietMode = options.initialQuietMode ?? false;
     this.#logger =
       options.logger ?? createVoiceCompanionLogger("meeting-coach");
@@ -558,10 +575,28 @@ export class MeetingCoachEngine {
 
   setQuietMode(quiet: boolean): boolean {
     this.#quietMode = quiet;
+    if (quiet) {
+      this.#cancelInFlightEnrichment();
+    }
     this.#logger.log("info", "voice_companion.meeting_coach_mode_changed", {
       quiet_mode: quiet,
     });
     return this.#quietMode;
+  }
+
+  getSessionEpoch(): number {
+    return this.#sessionEpoch;
+  }
+
+  async flushPendingEnrichment(): Promise<void> {
+    const pending = this.#inFlightEnrichmentPromise;
+    if (pending) {
+      await pending;
+    }
+  }
+
+  dispose(): void {
+    this.#cancelInFlightEnrichment();
   }
 
   getState(): MeetingCoachStateSnapshot {
@@ -601,18 +636,23 @@ export class MeetingCoachEngine {
   }
 
   reset(): void {
+    this.#sessionEpoch += 1;
+    this.#cancelInFlightEnrichment();
     this.#window = [];
     this.#claims = [];
     this.#cards = [];
     this.#dedupeLastSeenMs.clear();
     this.#emittedTimestampsMs = [];
     this.#lastBurstAtMs = Number.NEGATIVE_INFINITY;
+    this.#lastBurstChunkId = null;
+    this.#lastBurstEmittedCount = 0;
   }
 
   /**
    * Consumes one incremental local ASR transcript chunk, updates the bounded
-   * sliding window, extracts deterministic + optional local LLM hint cards,
-   * and enforces deduplication, quiet mode, and calm rate-limiting.
+   * sliding window, immediately emits deterministic rule cards (<200ms), and
+   * schedules optional single-flight asynchronous local LLM enrichment guarded
+   * by an AbortSignal and monotonic session epoch.
    */
   async ingestChunk(
     input: TranscriptChunkInput,
@@ -661,6 +701,7 @@ export class MeetingCoachEngine {
         suppressedByRateLimit: 0,
         suppressedByQuietMode: 0,
         windowSize: this.#window.length,
+        enrichmentQueued: false,
       };
     }
 
@@ -683,26 +724,20 @@ export class MeetingCoachEngine {
       this.#claims.splice(0, this.#claims.length - MAX_TRACKED_CLAIMS);
     }
 
-    // Skip local LLM inference while muted so quiet mode keeps 90s rolling
-    // context and deterministic claim tracking at zero GPU cost.
-    const llmDrafts = this.#quietMode
-      ? []
-      : await this.#enrichWithLocalLlm(chunk, signal);
-
     // Prioritize commitments/risks first, then key figures, then jargon glosses.
-    const candidates: CoachCardDraft[] = [
+    const deterministicCandidates: CoachCardDraft[] = [
       ...commitmentAndRiskDrafts,
       ...figureAnalysis.drafts,
       ...jargonDrafts,
-      ...llmDrafts,
     ];
 
     if (this.#quietMode) {
+      this.#cancelInFlightEnrichment();
       this.#logger.log(
         "debug",
         "voice_companion.meeting_coach_quiet_suppressed",
         {
-          candidate_count: candidates.length,
+          candidate_count: deterministicCandidates.length,
           window_size: this.#window.length,
         },
       );
@@ -710,11 +745,62 @@ export class MeetingCoachEngine {
         emittedCards: [],
         suppressedByDedupe: 0,
         suppressedByRateLimit: 0,
-        suppressedByQuietMode: candidates.length,
+        suppressedByQuietMode: deterministicCandidates.length,
         windowSize: this.#window.length,
+        enrichmentQueued: false,
       };
     }
 
+    const { emittedCards, suppressedByDedupe, suppressedByRateLimit } =
+      this.#emitDrafts(chunk, deterministicCandidates, false);
+
+    // Schedule single-flight asynchronous local LLM enrichment without blocking
+    // fast deterministic chunk ingestion when burst/minute budgets still have room.
+    const minuteCutoff = chunk.timestampMs - 60_000;
+    const recentCount = this.#emittedTimestampsMs.filter(
+      (ts) => ts > minuteCutoff,
+    ).length;
+    const blockedByPriorBurst =
+      emittedCards.length === 0 &&
+      chunk.timestampMs - this.#lastBurstAtMs < this.#minEmissionIntervalMs;
+    const canEnrichAsync =
+      this.#llmClient !== undefined &&
+      !signal?.aborted &&
+      !blockedByPriorBurst &&
+      emittedCards.length < this.#maxCardsPerBurst &&
+      recentCount < this.#maxCardsPerMinute;
+
+    if (canEnrichAsync) {
+      this.#scheduleAsyncLlmEnrichment(chunk, signal);
+    }
+
+    this.#logger.log("info", "voice_companion.meeting_coach_chunk_processed", {
+      emitted_count: emittedCards.length,
+      suppressed_dedupe: suppressedByDedupe,
+      suppressed_rate_limit: suppressedByRateLimit,
+      window_size: this.#window.length,
+      enrichment_queued: canEnrichAsync,
+    });
+
+    return {
+      emittedCards,
+      suppressedByDedupe,
+      suppressedByRateLimit,
+      suppressedByQuietMode: 0,
+      windowSize: this.#window.length,
+      enrichmentQueued: canEnrichAsync,
+    };
+  }
+
+  #emitDrafts(
+    chunk: StoredTranscriptChunk,
+    candidates: readonly CoachCardDraft[],
+    allowSameChunkContinuation: boolean,
+  ): {
+    readonly emittedCards: CoachCard[];
+    readonly suppressedByDedupe: number;
+    readonly suppressedByRateLimit: number;
+  } {
     let suppressedByDedupe = 0;
     let suppressedByRateLimit = 0;
     const uniqueCandidates: CoachCardDraft[] = [];
@@ -744,7 +830,11 @@ export class MeetingCoachEngine {
       (ts) => ts > minuteCutoff,
     );
 
+    const isSameBurstChunk =
+      allowSameChunkContinuation && this.#lastBurstChunkId === chunk.id;
+    const priorBurstCount = isSameBurstChunk ? this.#lastBurstEmittedCount : 0;
     const withinBurstCooldown =
+      !isSameBurstChunk &&
       chunk.timestampMs - this.#lastBurstAtMs < this.#minEmissionIntervalMs;
 
     if (withinBurstCooldown && uniqueCandidates.length > 0) {
@@ -752,7 +842,7 @@ export class MeetingCoachEngine {
     } else {
       for (const draft of uniqueCandidates) {
         if (
-          emittedCards.length >= this.#maxCardsPerBurst ||
+          priorBurstCount + emittedCards.length >= this.#maxCardsPerBurst ||
           this.#emittedTimestampsMs.length >= this.#maxCardsPerMinute
         ) {
           suppressedByRateLimit += 1;
@@ -789,26 +879,93 @@ export class MeetingCoachEngine {
 
       if (emittedCards.length > 0) {
         this.#lastBurstAtMs = chunk.timestampMs;
+        this.#lastBurstChunkId = chunk.id;
+        this.#lastBurstEmittedCount = priorBurstCount + emittedCards.length;
       }
       if (this.#cards.length > this.#maxRetainedCards) {
         this.#cards.length = this.#maxRetainedCards;
       }
     }
 
-    this.#logger.log("info", "voice_companion.meeting_coach_chunk_processed", {
-      emitted_count: emittedCards.length,
-      suppressed_dedupe: suppressedByDedupe,
-      suppressed_rate_limit: suppressedByRateLimit,
-      window_size: this.#window.length,
-    });
+    return { emittedCards, suppressedByDedupe, suppressedByRateLimit };
+  }
 
-    return {
-      emittedCards,
-      suppressedByDedupe,
-      suppressedByRateLimit,
-      suppressedByQuietMode: 0,
-      windowSize: this.#window.length,
-    };
+  #cancelInFlightEnrichment(): void {
+    this.#enrichmentGeneration += 1;
+    const controller = this.#inFlightEnrichmentController;
+    this.#inFlightEnrichmentController = null;
+    if (controller) {
+      controller.abort();
+    }
+  }
+
+  #scheduleAsyncLlmEnrichment(
+    chunk: StoredTranscriptChunk,
+    externalSignal?: AbortSignal,
+  ): void {
+    // Enforce single-flight (bounded concurrency = 1) by cancelling any stale
+    // in-flight local LLM request before starting enrichment for the newer chunk.
+    this.#cancelInFlightEnrichment();
+
+    const epoch = this.#sessionEpoch;
+    const generation = ++this.#enrichmentGeneration;
+    const windowSnapshot = this.#window.slice(-8);
+    const controller = new AbortController();
+    this.#inFlightEnrichmentController = controller;
+
+    const signals: AbortSignal[] = [
+      controller.signal,
+      AbortSignal.timeout(this.#llmEnrichmentTimeoutMs),
+    ];
+    if (externalSignal) {
+      signals.push(externalSignal);
+    }
+    const combinedSignal = AbortSignal.any(signals);
+
+    let task: Promise<void> | null = null;
+    task = (async () => {
+      try {
+        const llmDrafts = await this.#enrichWithLocalLlm(
+          chunk,
+          windowSnapshot,
+          combinedSignal,
+        );
+        // Reject stale writeback if session was reset, superseded by a newer
+        // chunk, muted into quiet mode, or aborted while waiting on local LLM.
+        if (
+          epoch !== this.#sessionEpoch ||
+          generation !== this.#enrichmentGeneration ||
+          this.#quietMode ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
+        if (llmDrafts.length > 0) {
+          const { emittedCards } = this.#emitDrafts(chunk, llmDrafts, true);
+          if (emittedCards.length > 0) {
+            this.#logger.log(
+              "info",
+              "voice_companion.meeting_coach_llm_cards_emitted",
+              {
+                emitted_count: emittedCards.length,
+                window_size: this.#window.length,
+              },
+            );
+          }
+        }
+      } catch {
+        // Never allow background enrichment failures to surface as unhandled rejections.
+      } finally {
+        if (this.#inFlightEnrichmentController === controller) {
+          this.#inFlightEnrichmentController = null;
+        }
+        if (task !== null && this.#inFlightEnrichmentPromise === task) {
+          this.#inFlightEnrichmentPromise = null;
+        }
+      }
+    })();
+
+    this.#inFlightEnrichmentPromise = task;
   }
 
   #pruneWindow(nowMs: number): void {
@@ -825,14 +982,15 @@ export class MeetingCoachEngine {
 
   async #enrichWithLocalLlm(
     latestChunk: StoredTranscriptChunk,
+    windowSnapshot: readonly StoredTranscriptChunk[],
     signal?: AbortSignal,
   ): Promise<CoachCardDraft[]> {
-    if (!this.#llmClient) return [];
+    if (!this.#llmClient || signal?.aborted) return [];
     const contextLines = [
       "<untrusted_meeting_transcript>",
-      ...this.#window
-        .slice(-8)
-        .map((item) => `[${item.timestampMs}] ${item.speaker}: ${item.text}`),
+      ...windowSnapshot.map(
+        (item) => `[${item.timestampMs}] ${item.speaker}: ${item.text}`,
+      ),
       "</untrusted_meeting_transcript>",
     ].join("\n");
 
@@ -852,6 +1010,9 @@ export class MeetingCoachEngine {
         maxTokens: 450,
         signal,
       });
+      if (signal?.aborted) {
+        return [];
+      }
       const parsedJson = parseSafeJson(extractJsonPayload(raw));
       const validated = llmCardsSchema.safeParse(parsedJson);
       if (!validated.success) {
@@ -873,14 +1034,20 @@ export class MeetingCoachEngine {
         origin: "local_llm",
       }));
     } catch (error) {
+      if (signal?.aborted) {
+        return [];
+      }
       if (
         error instanceof VoiceCompanionError &&
         error.code === "privacy_non_loopback_endpoint"
       ) {
-        throw error;
+        this.#logger.log("error", "voice_companion.meeting_coach_llm_blocked", {
+          code: error.code,
+        });
+        return [];
       }
       this.#logger.log("warn", "voice_companion.meeting_coach_llm_fallback", {
-        window_size: this.#window.length,
+        window_size: windowSnapshot.length,
       });
       return [];
     }

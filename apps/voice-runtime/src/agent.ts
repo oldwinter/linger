@@ -170,6 +170,8 @@ export default defineAgent({
         meetingCoachForwarder = createMeetingCoachChunkForwarder({
           baseUrl: config.nodeServicesInternalUrl,
           token: config.nodeServicesInternalToken,
+          resetOnStart: true,
+          resetOnClose: true,
           onDrop: (reason, status) => {
             log().debug(
               {
