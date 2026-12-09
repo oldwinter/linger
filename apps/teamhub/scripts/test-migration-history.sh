@@ -339,4 +339,18 @@ expect_rejected 'missing published migration: apps/teamhub/migrations/00933_allo
 rm "$fixture_repository/apps/teamhub/migrations/00934_allow_byor_local_runtimes.sql"
 expect_rejected 'missing published migration: apps/teamhub/migrations/00933_allow_byor_local_runtimes.sql'
 
+new_repository renumbered_collision_00960
+printf '%s\n' '-- +goose Up' 'SELECT 960;' >"$fixture_repository/apps/teamhub/migrations/00960_cloud_escalation_privacy_decision.sql"
+cp "$script_dir/../migrations/00961_side_chat_quick_ask.sql" "$fixture_repository/apps/teamhub/migrations/00960_side_chat_quick_ask.sql"
+git -C "$fixture_repository" add .
+git -C "$fixture_repository" commit -qm "colliding-00960"
+git -C "$fixture_repository" branch -f target HEAD
+mv "$fixture_repository/apps/teamhub/migrations/00960_side_chat_quick_ask.sql" \
+  "$fixture_repository/apps/teamhub/migrations/00961_side_chat_quick_ask.sql"
+(cd "$fixture_repository" && bash "$checker" target) >/dev/null
+printf 'SELECT 1;\n' >>"$fixture_repository/apps/teamhub/migrations/00961_side_chat_quick_ask.sql"
+expect_rejected 'missing published migration: apps/teamhub/migrations/00960_side_chat_quick_ask.sql'
+rm "$fixture_repository/apps/teamhub/migrations/00961_side_chat_quick_ask.sql"
+expect_rejected 'missing published migration: apps/teamhub/migrations/00960_side_chat_quick_ask.sql'
+
 printf 'PASS: migration history preserves target SQL and rejects stale or colliding versions\n'
