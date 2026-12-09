@@ -11,6 +11,7 @@ import type { ReactNode } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { referencedMessageActors } from "@/features/teamhub/teamhub-message-content";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubActorRef,
@@ -29,6 +30,8 @@ import {
   hasOwnReaction,
   toggleMessageReaction,
 } from "./message-reactions/reaction-state";
+import { MessageTimeline } from "./message-timeline";
+import { resolveRoomMessagePresentations } from "./room-message-presentations";
 import { RoomNoticeRow } from "./room-notice-row";
 
 const humanActor: TeamHubActorRef = {
@@ -272,5 +275,231 @@ describe("Core chat timeline Go nil-slice guards (#612)", () => {
     });
 
     expect(await screen.findByRole("status")).toBeVisible();
+  });
+
+  it("renders MessageTimeline end-to-end with resolveRoomMessagePresentations and malformed Go nil fields without crashing", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/voice-captures/{captureSessionId}", () => ({
+      id: "capture_timeline_nil",
+      tenant_id: "tenant-1",
+      status: "completed",
+      quick_notes: {
+        state: "ready",
+        title: "Timeline Sync Notes",
+        sections: [
+          {
+            heading: "Action items",
+            bullets: null as unknown as string[],
+          },
+        ],
+      },
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", () => ({
+      items: null as unknown as never[],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/pinned-widgets", () => ({
+      items: [],
+    }));
+
+    const messages: TeamHubMessage[] = [
+      makeMessage({
+        id: "msg_nil_segments",
+        author: agentActor,
+        attachments: null as unknown as TeamHubMessage["attachments"],
+        context_messages: null as unknown as TeamHubMessage["context_messages"],
+        reactions: null as unknown as TeamHubMessage["reactions"],
+        raw_message: "Nil segments payload",
+        segments: null as unknown as TeamHubMessageSegment[],
+        created_at: "2026-11-01T10:00:00Z",
+        room_seq: 1,
+      }),
+      makeMessage({
+        id: "msg_nil_reaction_actors",
+        author: humanActor,
+        raw_message: "Message with nil reaction actors",
+        segments: [
+          { content: "Message with nil reaction actors", type: "text" },
+        ],
+        reactions: [
+          {
+            reaction_id: "+1",
+            actor_ids: null as unknown as string[],
+          },
+        ],
+        created_at: "2026-11-01T10:01:00Z",
+        room_seq: 2,
+      }),
+      makeMessage({
+        id: "msg_nil_notice_changes",
+        author: humanActor,
+        message_kind: "room_notice",
+        raw_message: "Nova updated",
+        segments: null as unknown as TeamHubMessageSegment[],
+        notice: {
+          type: "agent_profile_changed",
+          agent: agentActor,
+          initialized: false,
+          instructions_changed: true,
+          changes: null as unknown as never[],
+        },
+        created_at: "2026-11-01T10:02:00Z",
+        room_seq: 3,
+      }),
+      makeMessage({
+        id: "msg_nil_meeting_bullets",
+        author: agentActor,
+        raw_message: "Meeting summary",
+        segments: [
+          {
+            type: "meeting_notes",
+            content: "Meeting summary",
+            capture_id: "capture_timeline_nil",
+          },
+        ],
+        created_at: "2026-11-01T10:03:00Z",
+        room_seq: 4,
+      }),
+      makeMessage({
+        id: "msg_nil_html_fragment",
+        author: agentActor,
+        raw_message: "Empty HTML widget",
+        segments: [
+          {
+            type: "html_fragment",
+            content: "Empty HTML widget",
+            html: null as unknown as string,
+          },
+        ],
+        created_at: "2026-11-01T10:04:00Z",
+        room_seq: 5,
+      }),
+      makeMessage({
+        id: "msg_healthy_reference",
+        author: humanActor,
+        raw_message: "@Nova all systems healthy",
+        segments: [
+          {
+            content: "@Nova",
+            target: agentActor.id,
+            target_type: "agent",
+            type: "reference",
+          },
+          { content: " all systems healthy", type: "text" },
+        ],
+        created_at: "2026-11-01T10:05:00Z",
+        room_seq: 6,
+      }),
+    ];
+
+    expect(
+      referencedMessageActors(messages[0]!.segments, [humanActor, agentActor]),
+    ).toEqual([]);
+
+    const presentations = resolveRoomMessagePresentations({
+      deliveryPresentations: {},
+      mentionOptions: [humanActor, agentActor],
+      messages,
+      roomMessagePresentations: {},
+    });
+
+    expect(presentations["msg_nil_segments"]).toEqual({
+      attachments: [],
+      mentions: [],
+    });
+    expect(presentations["msg_healthy_reference"]?.mentions).toEqual([
+      agentActor,
+    ]);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const router = createMemoryRouter([
+      {
+        path: "/",
+        element: (
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MessageTimeline
+                actorDisplayNames={{
+                  [humanActor.id]: humanActor.display_name,
+                  [agentActor.id]: agentActor.display_name,
+                }}
+                actorKinds={{
+                  [humanActor.id]: "human",
+                  [agentActor.id]: "agent",
+                }}
+                canLoadOlder={false}
+                currentActorId={humanActor.id}
+                loadingOlder={false}
+                messages={messages}
+                onCancel={vi.fn()}
+                onCardDecision={vi.fn()}
+                onCloseLinkedSource={vi.fn()}
+                onOpenArtifact={vi.fn()}
+                onOpenMessageFile={vi.fn().mockResolvedValue(undefined)}
+                onOpenProfile={vi.fn()}
+                onRetry={vi.fn()}
+                onToggleReaction={vi.fn().mockResolvedValue(undefined)}
+                pendingMessages={[]}
+                presentations={presentations}
+                tenantId="tenant-1"
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        ),
+      },
+    ]);
+
+    const { container } = render(<RouterProvider router={router} />);
+
+    expect(
+      container.querySelector('article[data-message-id="msg_nil_segments"]'),
+    ).not.toBeNull();
+    expect(screen.getByText("Message with nil reaction actors")).toBeVisible();
+    expect(
+      container.querySelector(
+        'article[data-message-id="msg_nil_html_fragment"]',
+      ),
+    ).not.toBeNull();
+    expect(screen.getByText(/all systems healthy/i)).toBeVisible();
+    expect(await screen.findByText("Timeline Sync Notes")).toBeVisible();
+    expect(screen.getByText("Action items")).toBeVisible();
+
+    await waitFor(() => {
+      const chip = container.querySelector('[data-reaction-id="+1"]');
+      expect(chip).not.toBeNull();
+      expect(chip).toHaveAttribute("data-reactor-count", "0");
+    });
+
+    cleanup();
+
+    const emptyRouter = createMemoryRouter([
+      {
+        path: "/",
+        element: (
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MessageTimeline
+                canLoadOlder={false}
+                currentActorId={humanActor.id}
+                loadingOlder={false}
+                messages={null as unknown as TeamHubMessage[]}
+                onCancel={vi.fn()}
+                onCardDecision={vi.fn()}
+                onCloseLinkedSource={vi.fn()}
+                onOpenArtifact={vi.fn()}
+                onOpenMessageFile={vi.fn().mockResolvedValue(undefined)}
+                onOpenProfile={vi.fn()}
+                onRetry={vi.fn()}
+                pendingMessages={null as unknown as never[]}
+                presentations={null as unknown as never}
+                tenantId="tenant-1"
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        ),
+      },
+    ]);
+    render(<RouterProvider router={emptyRouter} />);
   });
 });

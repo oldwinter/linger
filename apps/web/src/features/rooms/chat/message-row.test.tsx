@@ -7,6 +7,7 @@ import type {
   TeamHubActorRef,
   TeamHubMessage,
   TeamHubMessageCard,
+  TeamHubMessageSegment,
 } from "@/features/teamhub/teamhub-types";
 
 import { MessageRow } from "./message-row";
@@ -201,5 +202,148 @@ describe("ThreadReplyPreview hit target (#613)", () => {
       "[@media(pointer:coarse)]:min-h-9",
     );
     expect(button).not.toHaveClass("h-6");
+  });
+});
+
+describe("MessageRow nil segment and HTML payload guards (#612)", () => {
+  it("renders html_fragment segments with null html or null content without throwing", () => {
+    const queryClient = new QueryClient();
+    const message: TeamHubMessage = {
+      attachments: [],
+      author: agentAuthor,
+      created_at: "2026-12-06T12:00:00Z",
+      id: "msg-html-null",
+      message_kind: "conversation",
+      raw_message: "Visual fragment",
+      room_id: "room-a",
+      segments: [
+        {
+          content: "Empty widget",
+          html: null as unknown as string,
+          type: "html_fragment",
+        },
+        {
+          content: null as unknown as string,
+          html: null as unknown as string,
+          type: "html_fragment",
+        },
+      ],
+      tenant_id: "tenant-a",
+    };
+
+    const { container } = render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <MessageRow
+            actorDisplayNames={{ [agentAuthor.id]: agentAuthor.display_name }}
+            currentActorId={humanViewer.id}
+            documentMetadata={{}}
+            documentTitles={{}}
+            message={message}
+            onCardDecision={() => undefined}
+            onOpenArtifact={() => undefined}
+            onOpenMessageFile={() => undefined}
+            onOpenProfile={() => undefined}
+            tenantId="tenant-a"
+            workspaceAgentIds={new Set([agentAuthor.id])}
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(
+      container.querySelector('article[data-message-id="msg-html-null"]'),
+    ).not.toBeNull();
+    expect(
+      container.querySelectorAll(
+        "[data-html-fragment], [data-html-fragment-placeholder]",
+      ),
+    ).toHaveLength(2);
+  });
+
+  it("renders conversation messages with segments: null, reactions: null, and context_messages: null", () => {
+    const queryClient = new QueryClient();
+    const message: TeamHubMessage = {
+      attachments: null as unknown as TeamHubMessage["attachments"],
+      author: agentAuthor,
+      context_messages: null as unknown as TeamHubMessage["context_messages"],
+      created_at: "2026-12-06T12:00:00Z",
+      id: "msg-nil-fields",
+      message_kind: "conversation",
+      raw_message: null as unknown as string,
+      reactions: null as unknown as TeamHubMessage["reactions"],
+      room_id: "room-a",
+      segments: null as unknown as TeamHubMessageSegment[],
+      tenant_id: "tenant-a",
+    };
+
+    const { container } = render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <MessageRow
+            actorDisplayNames={{ [agentAuthor.id]: agentAuthor.display_name }}
+            currentActorId={humanViewer.id}
+            documentMetadata={{}}
+            documentTitles={{}}
+            message={message}
+            onCardDecision={() => undefined}
+            onOpenArtifact={() => undefined}
+            onOpenMessageFile={() => undefined}
+            onOpenProfile={() => undefined}
+            tenantId="tenant-a"
+            workspaceAgentIds={new Set([agentAuthor.id])}
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(
+      container.querySelector('article[data-message-id="msg-nil-fields"]'),
+    ).not.toBeNull();
+  });
+
+  it("renders own conversation messages with null segment entries and null presentation mentions", () => {
+    const queryClient = new QueryClient();
+    const message: TeamHubMessage = {
+      attachments: [],
+      author: { ...humanViewer, tenant_id: "tenant-a" },
+      created_at: "2026-12-06T12:00:00Z",
+      id: "msg-own-nil-segments",
+      message_kind: "conversation",
+      raw_message: "Own nil segments",
+      room_id: "room-a",
+      segments: [null as unknown as TeamHubMessageSegment],
+      tenant_id: "tenant-a",
+    };
+
+    const { container } = render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <MessageRow
+            actorDisplayNames={{ [humanViewer.id]: humanViewer.display_name }}
+            currentActorId={humanViewer.id}
+            documentMetadata={{}}
+            documentTitles={{}}
+            message={message}
+            onCardDecision={() => undefined}
+            onOpenArtifact={() => undefined}
+            onOpenMessageFile={() => undefined}
+            onOpenProfile={() => undefined}
+            presentation={{
+              attachments: [],
+              mentions: null as unknown as TeamHubActorRef[],
+            }}
+            tenantId="tenant-a"
+            workspaceAgentIds={new Set([agentAuthor.id])}
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(
+      container.querySelector(
+        'article[data-message-id="msg-own-nil-segments"]',
+      ),
+    ).not.toBeNull();
   });
 });
