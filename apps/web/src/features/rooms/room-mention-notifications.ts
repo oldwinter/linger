@@ -153,6 +153,7 @@ export function needsYouNotices(
     return [];
   }
   const notices: NeedsYouNotice[] = [];
+  const emittedKeys = new Set<string>();
   const decisions = Array.isArray(inbox.decisions) ? inbox.decisions : [];
   for (const item of decisions) {
     if (!isRecord(item) || item.snoozed) continue;
@@ -160,10 +161,11 @@ export function needsYouNotices(
     const decisionId = nonEmptyString(item.decision_id);
     if (!card || card.status !== "pending" || !decisionId) continue;
     const key = `decision:${decisionId}`;
-    if (seen.has(key)) continue;
+    if (seen.has(key) || emittedKeys.has(key)) continue;
     const cardTitle = nonEmptyString(card.title);
     const body = cardTitle ? truncateNoticeBody(cardTitle) : "";
     if (!body) continue;
+    emittedKeys.add(key);
     const requester = isRecord(card.requester) ? card.requester : undefined;
     notices.push({
       body,
@@ -186,7 +188,7 @@ export function needsYouNotices(
     const terminalId = nonEmptyString(terminal.id);
     if (!terminalId) continue;
     const key = `terminal:${terminalId}`;
-    if (seen.has(key)) continue;
+    if (seen.has(key) || emittedKeys.has(key)) continue;
     const rawBody =
       nonEmptyString(terminal.block_reason) ??
       nonEmptyString(terminal.tail) ??
@@ -194,6 +196,7 @@ export function needsYouNotices(
       nonEmptyString(terminal.address);
     const body = rawBody ? truncateNoticeBody(rawBody) : "";
     if (!body) continue;
+    emittedKeys.add(key);
     notices.push({
       body,
       key,

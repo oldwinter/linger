@@ -184,7 +184,7 @@ describe("RoomRunningTasksBadge popover viewport clamping [917d3501a]", () => {
     }
   });
 
-  it("keeps preview popover coordinates finite, >= margin, and inside viewport bounds for on-screen triggers", () => {
+  it("keeps preview popover coordinates finite, >= margin, and inside viewport bounds for arbitrary trigger rects", () => {
     const sampleTasks: TenantRunningTask[] = [
       {
         assignee_agent_id: "agent-1",
@@ -216,30 +216,25 @@ describe("RoomRunningTasksBadge popover viewport clamping [917d3501a]", () => {
     const popover = document.querySelector<HTMLElement>('[role="tooltip"]');
     expect(popover).not.toBeNull();
 
-    const scenarioArb = fc
-      .record({
-        popoverHeight: fc.oneof(
-          fc.constant(0),
-          fc.integer({ min: 40, max: 900 }),
-        ),
-        popoverWidth: fc.oneof(
-          fc.constant(0),
-          fc.integer({ min: 80, max: 700 }),
-        ),
-        triggerHeight: fc.integer({ min: 8, max: 80 }),
-        triggerLeft: fc.integer({ min: 0, max: 2200 }),
-        triggerTop: fc.integer({ min: -300, max: 1600 }),
-        triggerWidth: fc.integer({ min: 16, max: 240 }),
-        viewportHeight: fc.oneof(
-          fc.constantFrom(80, 144, 240, 480, 768, 1200),
-          fc.integer({ min: 50, max: 1600 }),
-        ),
-        viewportWidth: fc.oneof(
-          fc.constantFrom(100, 184, 320, 480, 1024, 1920),
-          fc.integer({ min: 50, max: 2400 }),
-        ),
-      })
-      .filter((s) => s.triggerLeft + s.triggerWidth >= 4);
+    const scenarioArb = fc.record({
+      popoverHeight: fc.oneof(
+        fc.constant(0),
+        fc.integer({ min: 40, max: 900 }),
+      ),
+      popoverWidth: fc.oneof(fc.constant(0), fc.integer({ min: 80, max: 700 })),
+      triggerHeight: fc.integer({ min: 8, max: 80 }),
+      triggerLeft: fc.integer({ min: -300, max: 2200 }),
+      triggerTop: fc.integer({ min: -300, max: 1600 }),
+      triggerWidth: fc.integer({ min: 16, max: 240 }),
+      viewportHeight: fc.oneof(
+        fc.constantFrom(80, 144, 240, 480, 768, 1200),
+        fc.integer({ min: 50, max: 1600 }),
+      ),
+      viewportWidth: fc.oneof(
+        fc.constantFrom(100, 184, 320, 480, 1024, 1920),
+        fc.integer({ min: 50, max: 2400 }),
+      ),
+    });
 
     fc.assert(
       fc.property(scenarioArb, (s) => {
@@ -310,13 +305,7 @@ describe("RoomRunningTasksBadge popover viewport clamping [917d3501a]", () => {
     );
   });
 
-  // Known live bug [917d3501a]: computePreviewCoords checks
-  // `preferRight + popoverWidth + margin <= viewportWidth` without checking
-  // `preferRight >= POPOVER_VIEWPORT_MARGIN_PX`. When a trigger is scrolled
-  // off the left edge (e.g. left=-13, width=16 -> rect.right=3, preferRight=11
-  // at viewportWidth=183), fitsRight is true and left=11 (< 12), or even
-  // negative for triggers further left.
-  it.skip("known live bug [917d3501a]: computePreviewCoords fails to clamp left >= 12 when trigger is scrolled past left viewport edge", () => {
+  it("computePreviewCoords clamps left >= 12 when trigger is scrolled past left viewport edge", () => {
     const sampleTasks: TenantRunningTask[] = [
       {
         assignee_agent_id: "agent-1",

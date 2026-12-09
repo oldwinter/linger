@@ -497,7 +497,20 @@ export function wrapMetricItemsToLines(
     if (lines.length < maxLines - 1) {
       if (current) {
         lines.push(current);
-        current = piece;
+        current = "";
+        if (measureCanvasTextWidth(ctx, piece, fontPx) <= maxWidth) {
+          current = piece;
+        } else if (lines.length < maxLines - 1) {
+          lines.push(truncateTextToWidth(ctx, piece, maxWidth, fontPx));
+        } else {
+          const rest = metrics
+            .slice(i)
+            .map((item) => item.text)
+            .filter(Boolean)
+            .join(sep);
+          lines.push(truncateTextToWidth(ctx, rest, maxWidth, fontPx));
+          break;
+        }
       } else {
         lines.push(truncateTextToWidth(ctx, piece, maxWidth, fontPx));
         current = "";

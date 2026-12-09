@@ -62,6 +62,7 @@ function computePreviewCoords(
   const popoverHeight = Math.min(measured?.height || 240, maxHeight);
   const preferRight = rect.right + POPOVER_GAP_PX;
   const fitsRight =
+    preferRight >= POPOVER_VIEWPORT_MARGIN_PX &&
     preferRight + popoverWidth + POPOVER_VIEWPORT_MARGIN_PX <= viewportWidth;
   const left = fitsRight
     ? preferRight
