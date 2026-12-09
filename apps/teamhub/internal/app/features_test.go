@@ -177,12 +177,13 @@ func TestVoiceRuntimeCallbacksNeedVoiceMedia(t *testing.T) {
 // Live runs on xAI alone; dictation and Recording transcribe with local speech or Soniox.
 func TestVoiceSessionPurposeNeedsItsProvider(t *testing.T) {
 	for _, tc := range []struct {
-		name, purpose, xai string
-		transcription      bool
+		name, purpose, xai, speechProvider string
+		transcription                      bool
 	}{
-		{"dictation without Soniox", "chat_dictation", "xai-key", false},
-		{"recording without Soniox", "hardware_control", "xai-key", false},
-		{"live without xAI", "chat_live", "", true},
+		{"dictation without Soniox", "chat_dictation", "xai-key", "", false},
+		{"recording without Soniox", "hardware_control", "xai-key", "", false},
+		{"live without xAI", "chat_live", "", "", true},
+		{"live blocked under explicit local voice mode", "chat_live", "xai-key", voice.SpeechProviderLocal, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			environment := map[voicekey.Provider]string{voicekey.XAI: tc.xai}
@@ -193,10 +194,12 @@ func TestVoiceSessionPurposeNeedsItsProvider(t *testing.T) {
 				voiceMedia: voicemedia.New(nil, nil, nil),
 				voiceKeys:  voicekey.New(nil, nil, voicekey.Config{Enabled: true, Environment: environment}, nil),
 				resolveRoomSpeech: func(_ context.Context, _, _ string, sonioxConfigured bool) (voice.SpeechResolution, error) {
+					settings := voice.Settings{SpeechProvider: tc.speechProvider}
 					if !sonioxConfigured {
-						return voice.SpeechResolution{ActiveSpeechProvider: "none"}, nil
+						return voice.SpeechResolution{Settings: settings, ActiveSpeechProvider: "none"}, nil
 					}
 					return voice.SpeechResolution{
+						Settings:             settings,
 						ActiveSpeechProvider: "cloud",
 						Dispatch:             &voicemedia.SpeechDispatchConfig{Provider: "cloud", Language: "auto"},
 					}, nil
