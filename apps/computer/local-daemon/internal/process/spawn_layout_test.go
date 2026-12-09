@@ -86,7 +86,6 @@ var frozenSpawnAllowlist = map[string]spawnAllowEntry{
 	"internal/googleoauth/keychain_darwin.go#DeleteKey":                              {count: 1, reason: "macOS-only security keychain delete"},
 	"internal/localmodels/unified_memory_darwin.go#runLocalHostProbe":                {count: 1, reason: "macOS-only sysctl unified memory probe"},
 	"internal/workspace/claude_keychain_darwin.go#runClaudeKeychain":                 {count: 1, reason: "macOS-only security keychain lookup"},
-	"internal/linger/control/instance_identity_darwin.go#currentProcessIdentity":     {count: 1, reason: "macOS-only /bin/ps process identity lookup"},
 	"internal/linger/control/process_table_unix.go#readProcessTable":                 {count: 1, reason: "POSIX-only /bin/ps process table scan"},
 	"internal/linger/localtools/desktop_session_darwin.go#screenLocked":              {count: 1, reason: "macOS-only /usr/sbin/ioreg console lock check"},
 	"internal/linger/localtools/window_share_darwin.go#startLocked":                  {count: 1, reason: "macOS-only LingerWindowShare helper daemon"},

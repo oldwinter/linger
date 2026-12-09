@@ -1286,10 +1286,6 @@ func TestSpeechDownloadMonotonicAcrossVerifyAndRefreshRace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	defer func() {
-		_ = os.Remove(gateMid)
-		_ = os.Remove(gateEnd)
-	}()
 
 	fake.write("speech-download-script.json", fakeScript{
 		Lines: []fakeLine{
@@ -1318,6 +1314,10 @@ func TestSpeechDownloadMonotonicAcrossVerifyAndRefreshRace(t *testing.T) {
 		},
 	})
 	defer lib.Close()
+	defer func() {
+		_ = os.Remove(gateMid)
+		_ = os.Remove(gateEnd)
+	}()
 
 	lib.Refresh(context.Background())
 	if refusal, answered := lib.Act(context.Background(), SpeechAction{Name: SpeechActionDownload, Model: "qwen3-asr-0.6b"}, time.Now().Add(5*time.Second)); !answered || refusal != nil {
@@ -1420,5 +1420,17 @@ func TestSpeechDownloadMonotonicAcrossVerifyAndRefreshRace(t *testing.T) {
 		}
 		return false
 	})
+	pubMu.Lock()
+	publishedBeforeSecondFinish := len(published)
+	pubMu.Unlock()
 	_ = os.Remove(gateSecond)
+	waitFor(t, "second download reaches idle", func() bool {
+		pubMu.Lock()
+		defer pubMu.Unlock()
+		if len(published) <= publishedBeforeSecondFinish {
+			return false
+		}
+		last := published[len(published)-1]
+		return len(last.Models) == 1 && last.Models[0].State == "idle"
+	})
 }
