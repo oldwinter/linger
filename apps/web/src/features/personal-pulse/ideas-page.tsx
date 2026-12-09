@@ -1,0 +1,899 @@
+import {
+  AlertCircleIcon,
+  Archive02Icon,
+  ArrowDown01Icon,
+  ArrowRight01Icon,
+  ArrowUp01Icon,
+  CheckmarkCircle02Icon,
+  Delete02Icon,
+  Flag01Icon,
+  Idea01Icon,
+  PlusSignIcon,
+  RefreshIcon,
+  SentIcon,
+  SparklesIcon,
+} from "@hugeicons/core-free-icons";
+import { useMemo, useState, type FormEvent } from "react";
+import { Link, useNavigate, useParams } from "react-router";
+
+import { Button, buttonClassName } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Skeleton } from "@/components/ui/skeleton";
+import { UnderlineTabs } from "@/components/ui/underline-tabs";
+import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { useTranslation } from "@/i18n/use-translation";
+
+import { personalPulseMessages as m } from "./personal-pulse.messages";
+import {
+  useCreatePersonalIdea,
+  useDeletePersonalIdea,
+  useDistillPersonalIdeas,
+  usePersonalIdeas,
+  usePromoteIdeaToGoal,
+  useSendToAnotherMe,
+  useUpdatePersonalIdea,
+  type IdeaStatusFilter,
+  type PersonalGoalCadence,
+  type PersonalIdea,
+  type PersonalIdeaOriginKind,
+} from "./queries";
+
+const ORIGIN_DOT_COLORS: Record<PersonalIdeaOriginKind, string> = {
+  local_pattern: "bg-[#4E9BA2]", // Rain
+  manual: "bg-[#1A1A16] dark:bg-[#E8E7E2]",
+  meeting: "bg-[#698CC7]", // Bluebell
+  pocket_note: "bg-[#B88022]", // Acorn
+  undercurrent: "bg-[#A17CB9]", // Lavender
+  unmet_promise: "bg-[#D95B31]", // Sun
+  wiki_collision: "bg-[#509578]", // Lake
+};
+
+function originLabel(kind: PersonalIdeaOriginKind | undefined) {
+  switch (kind) {
+    case "manual":
+      return m.originManual;
+    case "wiki_collision":
+      return m.originWikiCollision;
+    case "local_pattern":
+      return m.originLocalPattern;
+    case "pocket_note":
+      return m.originPocketNote;
+    case "unmet_promise":
+      return m.originUnmetPromise;
+    case "undercurrent":
+      return m.originUndercurrent;
+    case "meeting":
+      return m.originMeeting;
+    default:
+      return m.originManual;
+  }
+}
+
+export function IdeasPage() {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+
+  const [statusFilter, setStatusFilter] = useState<IdeaStatusFilter>("fresh");
+  const [originFilter, setOriginFilter] = useState<
+    "all" | PersonalIdeaOriginKind
+  >("all");
+  const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+
+  // Quick Spark Capture Bar state
+  const [captureTitle, setCaptureTitle] = useState("");
+  const [captureExpanded, setCaptureExpanded] = useState(false);
+  const [captureSummary, setCaptureSummary] = useState("");
+  const [captureFirstStep, setCaptureFirstStep] = useState("");
+  const [captureTags, setCaptureTags] = useState("");
+
+  // Banner & action state
+  const [banner, setBanner] = useState<{
+    text: string;
+    isError?: boolean;
+    roomId?: string;
+  } | null>(null);
+  const [promotingIdea, setPromotingIdea] = useState<PersonalIdea | null>(null);
+
+  const ideasQuery = usePersonalIdeas(tenantId, statusFilter);
+  const createIdea = useCreatePersonalIdea(tenantId);
+  const distillIdeas = useDistillPersonalIdeas(tenantId);
+  const updateIdea = useUpdatePersonalIdea(tenantId);
+  const deleteIdea = useDeletePersonalIdea(tenantId);
+  const promoteIdea = usePromoteIdeaToGoal(tenantId);
+  const sendToAnotherMe = useSendToAnotherMe(tenantId);
+
+  const counts = ideasQuery.data?.counts ?? {
+    dismissed: 0,
+    fresh: 0,
+    incubating: 0,
+    promoted: 0,
+  };
+
+  const statusTabs: readonly { id: IdeaStatusFilter; label: string }[] =
+    useMemo(
+      () => [
+        { id: "fresh", label: `${t(m.ideasTabFresh)} (${counts.fresh})` },
+        {
+          id: "incubating",
+          label: `${t(m.ideasTabIncubating)} (${counts.incubating})`,
+        },
+        {
+          id: "promoted",
+          label: `${t(m.ideasTabPromoted)} (${counts.promoted})`,
+        },
+        {
+          id: "dismissed",
+          label: `${t(m.ideasTabDismissed)} (${counts.dismissed})`,
+        },
+        { id: "all", label: t(m.ideasTabAll) },
+      ],
+      [counts.dismissed, counts.fresh, counts.incubating, counts.promoted, t],
+    );
+
+  const visibleIdeas = useMemo(() => {
+    const items = ideasQuery.data?.items ?? [];
+    if (originFilter === "all") return items;
+    return items.filter((item) => item.origin_kind === originFilter);
+  }, [ideasQuery.data?.items, originFilter]);
+
+  function toggleEvidence(ideaId: string) {
+    setExpandedIds((current) => {
+      const next = new Set(current);
+      if (next.has(ideaId)) next.delete(ideaId);
+      else next.add(ideaId);
+      return next;
+    });
+  }
+
+  async function handleCaptureSubmit(event: FormEvent) {
+    event.preventDefault();
+    const title = captureTitle.trim();
+    if (!title) return;
+    setBanner(null);
+    const parsedTags = captureTags
+      .split(",")
+      .map((tag) => tag.trim())
+      .filter(Boolean)
+      .slice(0, 8);
+    try {
+      await createIdea.mutateAsync({
+        origin_kind: "manual",
+        suggested_first_step: captureFirstStep.trim() || undefined,
+        summary: captureSummary.trim() || undefined,
+        tags: parsedTags.length > 0 ? parsedTags : undefined,
+        title,
+      });
+      setCaptureTitle("");
+      setCaptureSummary("");
+      setCaptureFirstStep("");
+      setCaptureTags("");
+      setCaptureExpanded(false);
+      if (statusFilter !== "fresh" && statusFilter !== "all") {
+        setStatusFilter("fresh");
+      }
+    } catch {
+      setBanner({ isError: true, text: t(m.captureFailed) });
+    }
+  }
+
+  async function handleDistill() {
+    setBanner(null);
+    try {
+      const res = await distillIdeas.mutateAsync();
+      const sourceText = res.scanned_sources.join(", ");
+      setBanner({
+        text:
+          res.created_count > 0
+            ? t(m.distillResultCreated, {
+                count: res.created_count,
+                sources: sourceText,
+              })
+            : t(m.distillResultNone, { sources: sourceText }),
+      });
+      if (res.created_count > 0 && statusFilter !== "fresh") {
+        setStatusFilter("fresh");
+      }
+    } catch {
+      setBanner({ isError: true, text: t(m.distillFailed) });
+    }
+  }
+
+  async function handleRunWithAnotherMe(idea: PersonalIdea) {
+    setBanner(null);
+    const promptLines = [
+      t(m.ideaRunPromptPrefix),
+      `Title: ${idea.title}`,
+      idea.summary ? `Context: ${idea.summary}` : "",
+      idea.suggested_first_step
+        ? `Suggested first step: ${idea.suggested_first_step}`
+        : "",
+    ].filter(Boolean);
+    try {
+      const { roomId } = await sendToAnotherMe.mutateAsync(
+        promptLines.join("\n"),
+      );
+      await updateIdea.mutateAsync({
+        body: { last_run_room_id: roomId },
+        ideaId: idea.id,
+      });
+      setBanner({ roomId, text: t(m.sentToAnotherMe) });
+    } catch {
+      setBanner({ isError: true, text: t(m.anotherMeUnavailable) });
+    }
+  }
+
+  const originFilters: readonly ("all" | PersonalIdeaOriginKind)[] = [
+    "all",
+    "wiki_collision",
+    "local_pattern",
+    "unmet_promise",
+    "pocket_note",
+    "meeting",
+    "undercurrent",
+    "manual",
+  ];
+
+  return (
+    <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-surface">
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-5 py-7 sm:px-8 sm:py-9">
+        {/* Header */}
+        <header className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+          <div className="max-w-2xl">
+            <div className="flex items-center gap-2">
+              <span className="town-badge town-badge-neutral">
+                {t(m.localFirstBadge)}
+              </span>
+            </div>
+            <h1 className="mt-2 text-2xl font-medium tracking-tight text-foreground sm:text-[26px]">
+              {t(m.ideasTitle)}
+            </h1>
+            <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+              {t(m.ideasSubtitle)}
+            </p>
+          </div>
+
+          <Button
+            loading={distillIdeas.isPending}
+            onClick={() => void handleDistill()}
+            size="compact"
+            tone="primary"
+            type="button"
+          >
+            {distillIdeas.isPending ? null : (
+              <Icon icon={SparklesIcon} size={14} />
+            )}
+            {t(distillIdeas.isPending ? m.distillingButton : m.distillButton)}
+          </Button>
+        </header>
+
+        {/* Quick Spark Capture Stationery Bar */}
+        <form
+          className="rounded-2xl border border-border bg-card p-4 shadow-xs transition-colors focus-within:border-border-hover"
+          onSubmit={(event) => void handleCaptureSubmit(event)}
+        >
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
+                <Icon icon={Idea01Icon} size={15} />
+              </span>
+              <input
+                className="w-full min-w-0 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
+                maxLength={140}
+                onChange={(e) => setCaptureTitle(e.target.value)}
+                onFocus={() => setCaptureExpanded(true)}
+                placeholder={t(m.capturePlaceholder)}
+                type="text"
+                value={captureTitle}
+              />
+            </div>
+
+            <div className="flex shrink-0 items-center justify-end gap-2">
+              <button
+                className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                onClick={() => setCaptureExpanded((v) => !v)}
+                type="button"
+              >
+                {t(m.captureDetailsToggle)}
+              </button>
+              <Button
+                disabled={!captureTitle.trim()}
+                loading={createIdea.isPending}
+                size="compact"
+                tone="primary"
+                type="submit"
+              >
+                {createIdea.isPending ? null : (
+                  <Icon icon={PlusSignIcon} size={13} />
+                )}
+                {t(m.captureSubmit)}
+              </Button>
+            </div>
+          </div>
+
+          {captureExpanded ? (
+            <div className="mt-3 grid gap-2.5 border-t border-border/70 pt-3 sm:grid-cols-2">
+              <input
+                className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-foreground focus:outline-none sm:col-span-2"
+                maxLength={600}
+                onChange={(e) => setCaptureSummary(e.target.value)}
+                placeholder={t(m.captureSummaryPlaceholder)}
+                type="text"
+                value={captureSummary}
+              />
+              <input
+                className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-foreground focus:outline-none"
+                maxLength={320}
+                onChange={(e) => setCaptureFirstStep(e.target.value)}
+                placeholder={t(m.captureFirstStepPlaceholder)}
+                type="text"
+                value={captureFirstStep}
+              />
+              <input
+                className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-foreground focus:outline-none"
+                maxLength={120}
+                onChange={(e) => setCaptureTags(e.target.value)}
+                placeholder={t(m.captureTagsPlaceholder)}
+                type="text"
+                value={captureTags}
+              />
+            </div>
+          ) : null}
+        </form>
+
+        {/* Feedback Banner */}
+        {banner ? (
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs ${
+              banner.isError
+                ? "border-destructive/30 bg-destructive/5 text-destructive"
+                : "border-border bg-card text-foreground"
+            }`}
+            role="status"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Icon
+                icon={banner.isError ? AlertCircleIcon : CheckmarkCircle02Icon}
+                size={14}
+              />
+              {banner.text}
+            </span>
+            {banner.roomId ? (
+              <Link
+                className="inline-flex items-center gap-1 font-medium underline underline-offset-2"
+                to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(banner.roomId)}/chat`}
+              >
+                {t(m.openAnotherMeChat)}
+                <Icon icon={ArrowRight01Icon} size={12} />
+              </Link>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* Filter Bar */}
+        <div className="flex flex-col gap-3">
+          <UnderlineTabs
+            items={statusTabs}
+            label={t(m.ideasTitle)}
+            onChange={setStatusFilter}
+            value={statusFilter}
+          />
+          <div className="flex flex-wrap items-center gap-1.5">
+            {originFilters.map((origin) => {
+              const active = originFilter === origin;
+              return (
+                <button
+                  aria-pressed={active}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    active
+                      ? "border-foreground bg-foreground text-background"
+                      : "border-border bg-card text-muted-foreground hover:border-border-hover hover:text-foreground"
+                  }`}
+                  key={origin}
+                  onClick={() => setOriginFilter(origin)}
+                  type="button"
+                >
+                  {origin !== "all" ? (
+                    <span
+                      aria-hidden="true"
+                      className={`size-1.5 rounded-full ${active ? "bg-background" : ORIGIN_DOT_COLORS[origin]}`}
+                    />
+                  ) : null}
+                  {t(origin === "all" ? m.originAll : originLabel(origin))}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Ideas Index Card Grid */}
+        {ideasQuery.isError ? (
+          <div
+            className="flex flex-col items-start gap-3 rounded-xl border border-border bg-card p-5"
+            role="alert"
+          >
+            <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
+            <Button
+              onClick={() => void ideasQuery.refetch()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(m.retry)}
+            </Button>
+          </div>
+        ) : ideasQuery.isPending && !ideasQuery.data ? (
+          <div className="grid gap-4 md:grid-cols-2">
+            <Skeleton className="h-56 rounded-xl" />
+            <Skeleton className="h-56 rounded-xl" />
+          </div>
+        ) : visibleIdeas.length > 0 ? (
+          <div className="grid gap-4 md:grid-cols-2">
+            {visibleIdeas.map((idea, index) => {
+              const expanded = expandedIds.has(idea.id);
+              const serial = `SPK-${String(index + 1).padStart(2, "0")}`;
+              return (
+                <article
+                  className="flex flex-col justify-between gap-4 rounded-xl border border-border bg-card p-5 transition-colors hover:border-border-hover"
+                  key={idea.id}
+                >
+                  <div className="flex flex-col gap-3">
+                    {/* Card Masthead */}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
+                          <span
+                            aria-hidden="true"
+                            className={`size-1.5 rounded-full ${ORIGIN_DOT_COLORS[idea.origin_kind]}`}
+                          />
+                          {t(originLabel(idea.origin_kind))}
+                        </span>
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          {serial}
+                        </span>
+                        <span className="text-[11px] tabular-nums text-muted-foreground">
+                          {t(m.confidenceFit, { score: idea.confidence })}
+                        </span>
+                      </div>
+
+                      <button
+                        aria-label={t(m.delete)}
+                        className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-destructive"
+                        onClick={() => void deleteIdea.mutateAsync(idea.id)}
+                        type="button"
+                      >
+                        <Icon icon={Delete02Icon} size={14} />
+                      </button>
+                    </div>
+
+                    {/* Title & Summary */}
+                    <div>
+                      <h2 className="text-base font-medium leading-snug text-foreground">
+                        {idea.title}
+                      </h2>
+                      {idea.summary ? (
+                        <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
+                          {idea.summary}
+                        </p>
+                      ) : null}
+                    </div>
+
+                    {/* Expandable Evidence & Suggested First Step Drawer */}
+                    {idea.why_now ||
+                    idea.suggested_first_step ||
+                    idea.evidence.length > 0 ? (
+                      <div className="rounded-lg border border-border/80 bg-muted/45 px-3.5 py-2.5">
+                        <button
+                          aria-expanded={expanded}
+                          className="flex w-full items-center justify-between text-left text-xs font-medium text-foreground"
+                          onClick={() => toggleEvidence(idea.id)}
+                          type="button"
+                        >
+                          <span>
+                            {t(expanded ? m.whyNowHide : m.whyNowToggle)}
+                          </span>
+                          <Icon
+                            icon={expanded ? ArrowUp01Icon : ArrowDown01Icon}
+                            size={13}
+                          />
+                        </button>
+                        {expanded ? (
+                          <div className="mt-2.5 flex flex-col gap-2.5 border-t border-border/70 pt-2.5 text-xs">
+                            {idea.why_now ? (
+                              <p className="leading-relaxed text-muted-foreground">
+                                {idea.why_now}
+                              </p>
+                            ) : null}
+                            {idea.suggested_first_step ? (
+                              <div className="rounded-md bg-card px-2.5 py-2">
+                                <p className="text-[11px] font-medium text-muted-foreground">
+                                  {t(m.suggestedFirstStepLabel)}
+                                </p>
+                                <p className="mt-0.5 text-foreground">
+                                  {idea.suggested_first_step}
+                                </p>
+                              </div>
+                            ) : null}
+                            {idea.evidence.length > 0 ? (
+                              <div className="flex flex-col gap-1">
+                                <p className="text-[11px] font-medium text-muted-foreground">
+                                  {t(m.localEvidenceLabel)}
+                                </p>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {idea.evidence.map((ev, evIdx) => (
+                                    <span
+                                      className="rounded bg-card px-2 py-0.5 text-[11px] text-foreground"
+                                      key={`${ev.kind}-${evIdx}`}
+                                    >
+                                      {ev.label}
+                                      {ev.date ? ` · ${ev.date}` : ""}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {/* Tags */}
+                    {idea.tags.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {idea.tags.map((tag) => (
+                          <span
+                            className="rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+                            key={tag}
+                          >
+                            #{tag}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {/* Action Footer */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3.5">
+                    {idea.status === "promoted" && idea.promoted_goal_id ? (
+                      <div className="flex w-full items-center justify-between gap-2">
+                        <span className="town-badge town-badge-success">
+                          {t(m.ideasTabPromoted)}
+                        </span>
+                        <Link
+                          className={buttonClassName({
+                            size: "compact",
+                            tone: "primary",
+                          })}
+                          to={`/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(idea.promoted_goal_id)}`}
+                        >
+                          <Icon icon={Flag01Icon} size={13} />
+                          {t(m.viewPromotedGoal)}
+                          <Icon icon={ArrowRight01Icon} size={12} />
+                        </Link>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            onClick={() => setPromotingIdea(idea)}
+                            size="compact"
+                            tone="primary"
+                            type="button"
+                          >
+                            <Icon icon={Flag01Icon} size={13} />
+                            {t(m.promoteToGoal)}
+                          </Button>
+                          <Button
+                            loading={sendToAnotherMe.isPending}
+                            onClick={() => void handleRunWithAnotherMe(idea)}
+                            size="compact"
+                            tone="secondary"
+                            type="button"
+                          >
+                            <Icon icon={SentIcon} size={13} />
+                            {t(m.runWithAnotherMe)}
+                          </Button>
+                        </div>
+
+                        <div className="flex items-center gap-1">
+                          {idea.status === "fresh" ? (
+                            <button
+                              className="rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                              onClick={() =>
+                                void updateIdea.mutateAsync({
+                                  body: { status: "incubating" },
+                                  ideaId: idea.id,
+                                })
+                              }
+                              type="button"
+                            >
+                              {t(m.incubate)}
+                            </button>
+                          ) : (
+                            <button
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                              onClick={() =>
+                                void updateIdea.mutateAsync({
+                                  body: { status: "fresh" },
+                                  ideaId: idea.id,
+                                })
+                              }
+                              type="button"
+                            >
+                              <Icon icon={RefreshIcon} size={12} />
+                              {t(m.moveToFresh)}
+                            </button>
+                          )}
+                          {idea.status !== "dismissed" ? (
+                            <button
+                              aria-label={t(m.dismissIdea)}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                              onClick={() =>
+                                void updateIdea.mutateAsync({
+                                  body: { status: "dismissed" },
+                                  ideaId: idea.id,
+                                })
+                              }
+                              type="button"
+                            >
+                              <Icon icon={Archive02Icon} size={12} />
+                              {t(m.dismissIdea)}
+                            </button>
+                          ) : null}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="flex flex-col items-start gap-3 rounded-xl border border-dashed border-border bg-card/60 p-7">
+            <p className="text-sm font-medium text-foreground">
+              {t(m.ideasEmptyTitle)}
+            </p>
+            <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
+              {t(m.ideasEmptyBody)}
+            </p>
+            <Button
+              loading={distillIdeas.isPending}
+              onClick={() => void handleDistill()}
+              size="compact"
+              tone="primary"
+              type="button"
+            >
+              <Icon icon={SparklesIcon} size={14} />
+              {t(m.distillButton)}
+            </Button>
+          </div>
+        )}
+      </div>
+
+      {/* Promote Spark to Host-Verified Goal Modal */}
+      {promotingIdea ? (
+        <PromoteIdeaModal
+          idea={promotingIdea}
+          isSubmitting={promoteIdea.isPending}
+          onClose={() => setPromotingIdea(null)}
+          onConfirm={async (payload) => {
+            try {
+              const res = await promoteIdea.mutateAsync({
+                body: payload,
+                ideaId: promotingIdea.id,
+              });
+              setPromotingIdea(null);
+              void navigate(
+                `/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(res.goal.id)}`,
+              );
+            } catch {
+              setBanner({ isError: true, text: t(m.promoteFailed) });
+            }
+          }}
+        />
+      ) : null}
+    </main>
+  );
+}
+
+function PromoteIdeaModal({
+  idea,
+  isSubmitting,
+  onClose,
+  onConfirm,
+}: {
+  readonly idea: PersonalIdea;
+  readonly isSubmitting: boolean;
+  readonly onClose: () => void;
+  readonly onConfirm: (body: {
+    title: string;
+    outcome: string;
+    cadence: PersonalGoalCadence;
+    contract_locked: boolean;
+    checkpoints: { title: string; kind: "work_item" | "local_evidence" }[];
+    boundaries: {
+      write_policy: string;
+      quiet_hours: string;
+      budget_cap?: string;
+    };
+  }) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [title, setTitle] = useState(idea.title);
+  const [outcome, setOutcome] = useState(idea.summary || idea.why_now);
+  const [cadence, setCadence] = useState<PersonalGoalCadence>("weekly");
+  const [checkpointsText, setCheckpointsText] = useState(
+    [
+      idea.suggested_first_step ||
+        "Complete baseline research and link supporting Wiki notes",
+      "Verify final deliverable with local host-side proof",
+    ].join("\n"),
+  );
+  const [writePolicy, setWritePolicy] = useState(
+    t(m.boundaryWritePolicyDefault),
+  );
+  const [quietHours, setQuietHours] = useState(t(m.boundaryQuietHoursDefault));
+  const [budgetCap, setBudgetCap] = useState("");
+  const [lockContract, setLockContract] = useState(true);
+
+  async function handleSubmit(event: FormEvent) {
+    event.preventDefault();
+    const lines = checkpointsText
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const checkpoints = lines.map((line, idx) => ({
+      kind:
+        idx === lines.length - 1
+          ? ("local_evidence" as const)
+          : ("work_item" as const),
+      title: line,
+    }));
+    await onConfirm({
+      boundaries: {
+        budget_cap: budgetCap.trim() || undefined,
+        quiet_hours: quietHours.trim(),
+        write_policy: writePolicy.trim(),
+      },
+      cadence,
+      checkpoints,
+      contract_locked: lockContract,
+      outcome: outcome.trim(),
+      title: title.trim() || idea.title,
+    });
+  }
+
+  return (
+    <ModalDialog
+      closeOnBackdrop
+      description={t(m.promoteDialogSubtitle)}
+      footer={
+        <>
+          <Button
+            onClick={onClose}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(m.cancel)}
+          </Button>
+          <Button
+            form="promote-idea-form"
+            loading={isSubmitting}
+            size="compact"
+            tone="primary"
+            type="submit"
+          >
+            <Icon icon={Flag01Icon} size={13} />
+            {t(m.promoteConfirm)}
+          </Button>
+        </>
+      }
+      onClose={onClose}
+      size="lg"
+      title={t(m.promoteDialogTitle)}
+    >
+      <form
+        className="flex flex-col gap-4"
+        id="promote-idea-form"
+        onSubmit={(event) => void handleSubmit(event)}
+      >
+        <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+          {t(m.fieldTitleLabel)}
+          <input
+            className="rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:border-foreground focus:outline-none"
+            maxLength={140}
+            onChange={(e) => setTitle(e.target.value)}
+            required
+            type="text"
+            value={title}
+          />
+        </label>
+
+        <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+          {t(m.fieldOutcomeLabel)}
+          <textarea
+            className="min-h-20 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:border-foreground focus:outline-none"
+            maxLength={800}
+            onChange={(e) => setOutcome(e.target.value)}
+            value={outcome}
+          />
+        </label>
+
+        <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+          {t(m.fieldCheckpointsLabel)}
+          <textarea
+            className="min-h-20 rounded-lg border border-border bg-card px-3 py-2 text-xs leading-relaxed text-foreground focus:border-foreground focus:outline-none"
+            onChange={(e) => setCheckpointsText(e.target.value)}
+            value={checkpointsText}
+          />
+        </label>
+
+        <div className="grid gap-3 sm:grid-cols-3">
+          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+            {t(m.fieldCadenceLabel)}
+            <select
+              className="rounded-lg border border-border bg-card px-2.5 py-2 text-xs text-foreground focus:border-foreground focus:outline-none"
+              onChange={(e) =>
+                setCadence(e.target.value as PersonalGoalCadence)
+              }
+              value={cadence}
+            >
+              <option value="daily">{t(m.goalCadenceDaily)}</option>
+              <option value="weekly">{t(m.goalCadenceWeekly)}</option>
+              <option value="on_change">{t(m.goalCadenceOnChange)}</option>
+              <option value="manual">{t(m.goalCadenceManual)}</option>
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+            {t(m.fieldQuietHoursLabel)}
+            <input
+              className="rounded-lg border border-border bg-card px-2.5 py-2 text-xs text-foreground focus:border-foreground focus:outline-none"
+              maxLength={80}
+              onChange={(e) => setQuietHours(e.target.value)}
+              type="text"
+              value={quietHours}
+            />
+          </label>
+
+          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+            {t(m.fieldBudgetCapLabel)}
+            <input
+              className="rounded-lg border border-border bg-card px-2.5 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-foreground focus:outline-none"
+              maxLength={120}
+              onChange={(e) => setBudgetCap(e.target.value)}
+              placeholder={t(m.fieldBudgetCapPlaceholder)}
+              type="text"
+              value={budgetCap}
+            />
+          </label>
+        </div>
+
+        <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+          {t(m.fieldWritePolicyLabel)}
+          <input
+            className="rounded-lg border border-border bg-card px-3 py-2 text-xs text-foreground focus:border-foreground focus:outline-none"
+            maxLength={120}
+            onChange={(e) => setWritePolicy(e.target.value)}
+            type="text"
+            value={writePolicy}
+          />
+        </label>
+
+        <label className="flex items-center gap-2.5 rounded-lg border border-border bg-muted/50 px-3 py-2.5 text-xs font-medium text-foreground">
+          <input
+            checked={lockContract}
+            className="size-4 accent-foreground"
+            onChange={(e) => setLockContract(e.target.checked)}
+            type="checkbox"
+          />
+          {t(m.fieldLockContractLabel)}
+        </label>
+      </form>
+    </ModalDialog>
+  );
+}

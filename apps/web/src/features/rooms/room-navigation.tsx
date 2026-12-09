@@ -362,6 +362,15 @@ export function RoomNavigation({
   const studioVisible =
     effectivePathname === `${tenantPrefix}/studio` ||
     effectivePathname.startsWith(`${tenantPrefix}/studio/`);
+  const momentsVisible =
+    effectivePathname === `${tenantPrefix}/moments` ||
+    effectivePathname.startsWith(`${tenantPrefix}/moments/`);
+  const ideasVisible =
+    effectivePathname === `${tenantPrefix}/ideas` ||
+    effectivePathname.startsWith(`${tenantPrefix}/ideas/`);
+  const goalsVisible =
+    effectivePathname === `${tenantPrefix}/goals` ||
+    effectivePathname.startsWith(`${tenantPrefix}/goals/`);
   const connectorsVisible = effectivePathname === `${tenantPrefix}/apps`;
   const workspaceVisible =
     !wikiVisible &&
@@ -372,17 +381,23 @@ export function RoomNavigation({
     ? "messages"
     : workspaceVisible
       ? "library"
-      : wikiVisible
-        ? "wiki"
-        : dashboardVisible
-          ? "dashboard"
-          : briefingVisible
-            ? "briefing"
-            : studioVisible
-              ? "studio"
-              : connectorsVisible
-                ? "connectors"
-                : null;
+      : momentsVisible
+        ? "moments"
+        : ideasVisible
+          ? "ideas"
+          : goalsVisible
+            ? "goals"
+            : wikiVisible
+              ? "wiki"
+              : dashboardVisible
+                ? "dashboard"
+                : briefingVisible
+                  ? "briefing"
+                  : studioVisible
+                    ? "studio"
+                    : connectorsVisible
+                      ? "connectors"
+                      : null;
 
   const navZones = useMemo(
     () => resolvePrimaryNavZones(navPreferences, activeRouteItemId),
@@ -440,6 +455,12 @@ export function RoomNavigation({
             : `/t/${tenant.id}/rooms`;
         case "library":
           return `/t/${tenant.id}/library`;
+        case "moments":
+          return `/t/${tenant.id}/moments`;
+        case "ideas":
+          return `/t/${tenant.id}/ideas`;
+        case "goals":
+          return `/t/${tenant.id}/goals`;
         case "wiki":
           return `/t/${tenant.id}/library/wiki`;
         case "dashboard":
