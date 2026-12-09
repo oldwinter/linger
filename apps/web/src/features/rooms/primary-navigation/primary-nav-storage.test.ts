@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   DEFAULT_PRIMARY_NAV_PREFERENCES,
+  getPrimaryNavPlacement,
   setPrimaryNavItemPlacement,
 } from "./primary-nav-registry";
 import {
@@ -11,12 +13,19 @@ import {
   hasPrimaryNavPreferences,
   readPrimaryNavPreferences,
   resetPrimaryNavPreferences,
+  usePrimaryNavPreferences,
   writePrimaryNavPreferences,
 } from "./primary-nav-storage";
 
 describe("primary navigation storage", () => {
   beforeEach(() => {
+    clearPrimaryNavPreferences();
     window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    clearPrimaryNavPreferences();
   });
 
   it("persists account-scoped preferences and removes storage when reset to default", () => {
@@ -53,5 +62,43 @@ describe("primary navigation storage", () => {
 
     clearPrimaryNavPreferences();
     expect(hasPrimaryNavPreferences()).toBe(false);
+  });
+
+  it("keeps in-memory updates when localStorage.setItem throws QuotaExceededError (#740)", () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    });
+
+    const { result } = renderHook(() => usePrimaryNavPreferences("acct-priv"));
+    expect(getPrimaryNavPlacement(result.current.preferences, "library")).toBe(
+      "primary",
+    );
+
+    act(() => {
+      result.current.updatePreferences((current) =>
+        setPrimaryNavItemPlacement(current, "library", "hidden"),
+      );
+    });
+    expect(getPrimaryNavPlacement(result.current.preferences, "library")).toBe(
+      "hidden",
+    );
+
+    // A second chained update preserves the first in-memory change.
+    act(() => {
+      result.current.updatePreferences((current) =>
+        setPrimaryNavItemPlacement(current, "studio", "primary"),
+      );
+    });
+    expect(getPrimaryNavPlacement(result.current.preferences, "library")).toBe(
+      "hidden",
+    );
+    expect(getPrimaryNavPlacement(result.current.preferences, "studio")).toBe(
+      "primary",
+    );
+
+    act(() => {
+      result.current.resetPreferences();
+    });
+    expect(result.current.preferences).toEqual(DEFAULT_PRIMARY_NAV_PREFERENCES);
   });
 });

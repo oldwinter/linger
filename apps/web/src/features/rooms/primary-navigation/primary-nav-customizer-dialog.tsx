@@ -226,7 +226,7 @@ export function PrimaryNavCustomizerDialog({
                     return (
                       <div
                         className={cn(
-                          "relative flex items-center gap-2 rounded-lg border border-transparent bg-card px-2 py-1.5 transition-colors",
+                          "relative flex flex-col gap-2 rounded-lg border border-transparent bg-card px-2.5 py-2 transition-colors sm:flex-row sm:items-center sm:px-2 sm:py-1.5",
                           draggingId === id && "opacity-50",
                           isBefore && "border-t-2 border-t-app-focus",
                           isAfter && "border-b-2 border-b-app-focus",
@@ -270,88 +270,93 @@ export function PrimaryNavCustomizerDialog({
                           handleRowDrop(event, id, placement);
                         }}
                       >
-                        <span
-                          aria-label={t(m.dragHandle, { name: label })}
-                          className="flex size-6 shrink-0 cursor-grab items-center justify-center text-app-muted active:cursor-grabbing"
-                        >
-                          <Icon icon={DragDropVerticalIcon} size={14} />
-                        </span>
-                        <Icon
-                          className="shrink-0 text-app-ink"
-                          icon={presentation.icon}
-                          size={16}
-                        />
-                        <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
-                          {label}
-                        </span>
-                        {def.lockedVisible ? (
-                          <span className="rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-app-muted">
-                            {t(m.coreBadge)}
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          <span
+                            aria-label={t(m.dragHandle, { name: label })}
+                            className="flex size-6 shrink-0 cursor-grab items-center justify-center text-app-muted active:cursor-grabbing"
+                          >
+                            <Icon icon={DragDropVerticalIcon} size={14} />
                           </span>
-                        ) : null}
-                        <div className="flex shrink-0 items-center gap-0.5">
-                          <button
-                            aria-label={t(m.moveItemUp, { name: label })}
-                            className="flex size-7 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink disabled:pointer-events-none disabled:opacity-35"
-                            disabled={index === 0}
-                            onClick={() =>
-                              onChange((current) =>
-                                movePrimaryNavItemByOffset(current, id, -1),
-                              )
-                            }
-                            title={t(m.moveUp)}
-                            type="button"
-                          >
-                            <Icon icon={ArrowUp01Icon} size={14} />
-                          </button>
-                          <button
-                            aria-label={t(m.moveItemDown, { name: label })}
-                            className="flex size-7 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink disabled:pointer-events-none disabled:opacity-35"
-                            disabled={index === zoneItems.length - 1}
-                            onClick={() =>
-                              onChange((current) =>
-                                movePrimaryNavItemByOffset(current, id, 1),
-                              )
-                            }
-                            title={t(m.moveDown)}
-                            type="button"
-                          >
-                            <Icon icon={ArrowDown01Icon} size={14} />
-                          </button>
+                          <Icon
+                            className="shrink-0 text-app-ink"
+                            icon={presentation.icon}
+                            size={16}
+                          />
+                          <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
+                            {label}
+                          </span>
+                          {def.lockedVisible ? (
+                            <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-app-muted">
+                              {t(m.coreBadge)}
+                            </span>
+                          ) : null}
                         </div>
-                        <div
-                          aria-label={t(m.placementLabel, { name: label })}
-                          className="inline-flex shrink-0 items-center rounded-lg border border-border bg-muted/60 p-0.5"
-                          role="group"
-                        >
-                          {placementChoices.map((choice) => {
-                            const selected = currentPlacement === choice.value;
-                            return (
-                              <button
-                                aria-pressed={selected}
-                                className={cn(
-                                  "rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:pointer-events-none disabled:opacity-35",
-                                  selected
-                                    ? "bg-card text-foreground shadow-xs"
-                                    : "text-app-muted hover:text-foreground",
-                                )}
-                                disabled={choice.disabled}
-                                key={choice.value}
-                                onClick={() =>
-                                  onChange((current) =>
-                                    setPrimaryNavItemPlacement(
-                                      current,
-                                      id,
-                                      choice.value,
-                                    ),
-                                  )
-                                }
-                                type="button"
-                              >
-                                {choice.label}
-                              </button>
-                            );
-                          })}
+                        <div className="flex shrink-0 items-center justify-between gap-2 pl-7 sm:justify-end sm:pl-0">
+                          <div className="flex shrink-0 items-center gap-1 sm:gap-0.5">
+                            <button
+                              aria-label={t(m.moveItemUp, { name: label })}
+                              className="flex size-9 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink disabled:pointer-events-none disabled:opacity-35 sm:size-7"
+                              disabled={index === 0}
+                              onClick={() =>
+                                onChange((current) =>
+                                  movePrimaryNavItemByOffset(current, id, -1),
+                                )
+                              }
+                              title={t(m.moveUp)}
+                              type="button"
+                            >
+                              <Icon icon={ArrowUp01Icon} size={14} />
+                            </button>
+                            <button
+                              aria-label={t(m.moveItemDown, { name: label })}
+                              className="flex size-9 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink disabled:pointer-events-none disabled:opacity-35 sm:size-7"
+                              disabled={index === zoneItems.length - 1}
+                              onClick={() =>
+                                onChange((current) =>
+                                  movePrimaryNavItemByOffset(current, id, 1),
+                                )
+                              }
+                              title={t(m.moveDown)}
+                              type="button"
+                            >
+                              <Icon icon={ArrowDown01Icon} size={14} />
+                            </button>
+                          </div>
+                          <div
+                            aria-label={t(m.placementLabel, { name: label })}
+                            className="inline-flex shrink-0 items-center rounded-lg border border-border bg-muted/60 p-0.5"
+                            role="group"
+                          >
+                            {placementChoices.map((choice) => {
+                              const selected =
+                                currentPlacement === choice.value;
+                              return (
+                                <button
+                                  aria-pressed={selected}
+                                  className={cn(
+                                    "rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:pointer-events-none disabled:opacity-35",
+                                    selected
+                                      ? "bg-card text-foreground shadow-xs"
+                                      : "text-app-muted hover:text-foreground",
+                                  )}
+                                  disabled={choice.disabled}
+                                  key={choice.value}
+                                  onClick={() =>
+                                    onChange((current) =>
+                                      setPrimaryNavItemPlacement(
+                                        current,
+                                        id,
+                                        choice.value,
+                                      ),
+                                    )
+                                  }
+                                  type="button"
+                                >
+                                  {choice.label}
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
                       </div>
                     );

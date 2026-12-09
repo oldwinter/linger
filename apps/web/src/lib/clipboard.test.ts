@@ -4,11 +4,17 @@ import { defineGlobalProperty } from "@/test/global-properties";
 
 import { writeClipboardText } from "./clipboard";
 
-const originalExecCommand = document.execCommand;
+function setExecCommand<T extends Document["execCommand"]>(execCommand: T): T {
+  defineGlobalProperty(document, "execCommand", {
+    configurable: true,
+    value: execCommand,
+    writable: true,
+  });
+  return execCommand;
+}
 
 describe("clipboard fallback", () => {
   afterEach(() => {
-    document.execCommand = originalExecCommand;
     document.body.replaceChildren();
     vi.restoreAllMocks();
   });
@@ -19,12 +25,12 @@ describe("clipboard fallback", () => {
       configurable: true,
       value: { writeText },
     });
-    document.execCommand = vi.fn(() => true);
+    const execCommand = setExecCommand(vi.fn(() => true));
 
     await expect(writeClipboardText("copy me")).resolves.toBeUndefined();
 
     expect(writeText).toHaveBeenCalledWith("copy me");
-    expect(document.execCommand).toHaveBeenCalledWith("copy");
+    expect(execCommand).toHaveBeenCalledWith("copy");
     expect(document.querySelector("textarea")).toBeNull();
   });
 
@@ -39,13 +45,15 @@ describe("clipboard fallback", () => {
     dialog.append(copyButton);
     document.body.append(dialog);
     copyButton.focus();
-    document.execCommand = vi.fn(() =>
-      Boolean(document.querySelector("textarea")?.closest("dialog[open]")),
+    const execCommand = setExecCommand(
+      vi.fn(() =>
+        Boolean(document.querySelector("textarea")?.closest("dialog[open]")),
+      ),
     );
 
     await expect(writeClipboardText("copy me")).resolves.toBeUndefined();
 
-    expect(document.execCommand).toHaveBeenCalledWith("copy");
+    expect(execCommand).toHaveBeenCalledWith("copy");
     expect(document.activeElement).toBe(copyButton);
     expect(document.querySelector("textarea")).toBeNull();
   });
@@ -65,7 +73,7 @@ describe("clipboard fallback", () => {
         configurable: true,
         value: undefined,
       });
-      document.execCommand = execCommand;
+      setExecCommand(execCommand);
       const input = document.createElement("input");
       input.value = "before and after";
       document.body.append(input);

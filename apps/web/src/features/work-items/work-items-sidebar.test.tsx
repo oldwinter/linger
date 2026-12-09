@@ -139,4 +139,100 @@ describe("Dashboard left view and filter sidebar", () => {
       screen.getByRole("complementary", { name: "Dashboard sidebar" }),
     ).toBeVisible();
   });
+
+  it("clears status filter atomically when clicking Views (Active / All) and survives null assignee.actor (#740)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    const items: TeamHubWorkItem[] = [
+      makeItem(human, {
+        id: "wi-open",
+        state: "open",
+        title: "Open task",
+        assignees: [
+          {
+            actor: null as unknown as TeamHubWorkItem["created_by"],
+            assigned_at: "2026-08-01T00:00:00Z",
+            assigned_by: human,
+          },
+        ],
+      }),
+      makeItem(human, {
+        id: "wi-progress",
+        state: "in_progress",
+        title: "In progress task",
+      }),
+      makeItem(human, {
+        id: "wi-done",
+        state: "resolved",
+        title: "Resolved task",
+      }),
+    ];
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+      items,
+      next_cursor: null,
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/tenant-northstar/dashboard"]}>
+            <Suspense fallback={null}>
+              <Routes>
+                <Route
+                  element={<WorkItemsPage />}
+                  path="/t/:tenantId/dashboard"
+                />
+              </Routes>
+            </Suspense>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText("Open task");
+    const sidebar = screen.getByRole("complementary", {
+      name: "Dashboard sidebar",
+    });
+    const statusSection = within(sidebar).getByRole("region", {
+      name: "Status",
+    });
+    const viewsSection = within(sidebar).getByRole("region", {
+      name: "Views",
+    });
+
+    const todoButton = within(statusSection).getByRole("button", {
+      name: /Todo/,
+    });
+    const activeButton = within(viewsSection).getByRole("button", {
+      name: /Active/,
+    });
+    const allButton = within(viewsSection).getByRole("button", {
+      name: /All/,
+    });
+
+    // Narrow to "To do" (?state=open).
+    fireEvent.click(todoButton);
+    expect(todoButton).toHaveAttribute("aria-pressed", "true");
+    expect(activeButton).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByText("In progress task")).toBeNull();
+
+    // Clicking "Active" must atomically clear state=open and select Active.
+    fireEvent.click(activeButton);
+    expect(activeButton).toHaveAttribute("aria-pressed", "true");
+    expect(todoButton).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("In progress task")).toBeVisible();
+
+    // Narrow to "To do" again, then click "All" -> clears state and shows resolved too.
+    fireEvent.click(todoButton);
+    expect(todoButton).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(allButton);
+    expect(allButton).toHaveAttribute("aria-pressed", "true");
+    expect(todoButton).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("Resolved task")).toBeVisible();
+  });
 });

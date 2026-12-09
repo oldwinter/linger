@@ -23,13 +23,13 @@ import {
   type DesktopTailscaleMeshCommand,
   type DesktopTailscaleMeshEndpointKind,
   type DesktopTailscaleMeshState,
+  buildMeshPeerCandidateUrl,
   meshAllowsLan,
+  normalizeDesktopTailscaleMeshState,
   resolveMeshEndpoints,
 } from "./desktop-tailscale-mesh";
 import { ServerConnection } from "./server-connection";
 import { tailscaleMeshMessages as m } from "./tailscale-mesh.messages";
-
-const DEFAULT_MESH_PORT = 48220;
 
 export interface DesktopConnectComputerDialogProps {
   readonly bridge: DesktopTailscaleMeshBridge;
@@ -87,17 +87,20 @@ export function DesktopConnectComputerDialog({
       .getState()
       .then((initial) => {
         if (!active) return;
-        setState(initial);
+        const normalized = normalizeDesktopTailscaleMeshState(initial);
+        if (!normalized) return;
+        setState(normalized);
         if (!tabInitializedRef.current) {
           tabInitializedRef.current = true;
-          setTab(initial.mode === "remote_spoke" ? "join" : "add");
+          setTab(normalized.mode === "remote_spoke" ? "join" : "add");
         }
       })
       .catch(() => undefined);
 
     const off = bridge.onState((next) => {
       if (!active) return;
-      setState(next);
+      const normalized = normalizeDesktopTailscaleMeshState(next);
+      if (normalized) setState(normalized);
     });
     return () => {
       active = false;
@@ -108,9 +111,15 @@ export function DesktopConnectComputerDialog({
   const inviteExpiresAt = state?.invite?.expiresAt;
   useEffect(() => {
     if (!inviteExpiresAt) return;
-    setNowMs(Date.now());
+    const now = Date.now();
+    setNowMs(now);
+    if (now >= inviteExpiresAt) return;
     const id = window.setInterval(() => {
-      setNowMs(Date.now());
+      const tick = Date.now();
+      setNowMs(tick);
+      if (tick >= inviteExpiresAt) {
+        window.clearInterval(id);
+      }
     }, 1_000);
     return () => {
       window.clearInterval(id);
@@ -145,11 +154,12 @@ export function DesktopConnectComputerDialog({
     setBusy(true);
     setErrorMessage(null);
     try {
-      const next = await bridge.run(command);
-      if (mountedRef.current) {
+      const rawNext = await bridge.run(command);
+      const next = normalizeDesktopTailscaleMeshState(rawNext);
+      if (mountedRef.current && next) {
         setState(next);
       }
-      return true;
+      return Boolean(next);
     } catch (error) {
       if (mountedRef.current) {
         setErrorMessage(
@@ -232,6 +242,7 @@ export function DesktopConnectComputerDialog({
   const inviteRemainingSec = state?.invite
     ? Math.max(0, Math.ceil((state.invite.expiresAt - nowMs) / 1_000))
     : 0;
+  const inviteExpired = Boolean(state?.invite && inviteRemainingSec <= 0);
 
   return (
     <ModalDialog
@@ -606,6 +617,7 @@ export function DesktopConnectComputerDialog({
                           {state.invite.inviteToken}
                         </code>
                         <Button
+                          disabled={inviteExpired}
                           onClick={() =>
                             handleCopy("invite", state.invite!.inviteToken)
                           }
@@ -626,13 +638,21 @@ export function DesktopConnectComputerDialog({
                         </Button>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                        <span>
+                        <span className="break-all">
                           {t(m.inviteForAddress, { url: state.invite.hubUrl })}
                         </span>
-                        <span>
-                          {t(m.inviteExpiresIn, {
-                            seconds: inviteRemainingSec,
-                          })}
+                        <span
+                          className={
+                            inviteExpired
+                              ? "font-medium text-destructive"
+                              : undefined
+                          }
+                        >
+                          {inviteExpired
+                            ? t(m.inviteExpired)
+                            : t(m.inviteExpiresIn, {
+                                seconds: inviteRemainingSec,
+                              })}
                         </span>
                       </div>
                       {!connected ? (
@@ -709,7 +729,13 @@ export function DesktopConnectComputerDialog({
                 </p>
               </div>
 
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+              <form
+                className="flex flex-col gap-2 sm:flex-row sm:items-end"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleJoinHub();
+                }}
+              >
                 <label className="min-w-0 flex-1 text-xs text-muted-foreground">
                   {t(m.joinInputLabel)}
                   <input
@@ -722,33 +748,41 @@ export function DesktopConnectComputerDialog({
                 </label>
                 <Button
                   disabled={busy || joining || !joinTarget.trim()}
-                  onClick={() => void handleJoinHub()}
                   size="compact"
                   tone="primary"
+                  type="submit"
                 >
                   <Icon icon={LinkSquare01Icon} size={14} />
                   {joining ? t(m.joiningButton) : t(m.joinButton)}
                 </Button>
-              </div>
+              </form>
 
               {onlinePeers.length > 0 ? (
                 <div className="space-y-1.5 pt-1">
                   <p className="text-xs font-medium text-muted-foreground">
                     {t(m.peersHeading)}
                   </p>
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
                     {onlinePeers.map((peer) => {
-                      const candidateHost = peer.dnsName ?? peer.ip;
-                      const candidateUrl = `http://${candidateHost}:${state.config.port || DEFAULT_MESH_PORT}`;
+                      const candidateUrl = buildMeshPeerCandidateUrl(
+                        peer,
+                        state.config.port,
+                      );
                       return (
                         <Button
-                          disabled={busy || joining}
+                          className="max-w-full"
+                          disabled={busy || joining || !candidateUrl}
                           key={peer.id}
-                          onClick={() => setJoinTarget(candidateUrl)}
+                          onClick={() => {
+                            if (candidateUrl) setJoinTarget(candidateUrl);
+                          }}
                           size="compact"
+                          title={candidateUrl ?? peer.hostName}
                           tone="secondary"
                         >
-                          {t(m.peerUseAddress, { host: peer.hostName })}
+                          <span className="truncate">
+                            {t(m.peerUseAddress, { host: peer.hostName })}
+                          </span>
                         </Button>
                       );
                     })}

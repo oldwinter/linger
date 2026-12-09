@@ -14,6 +14,51 @@ export interface HostValidationOptions {
 }
 
 const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/u;
+
+function parseIpv6FirstGroup(ip: string): number | null {
+  if (!net.isIPv6(ip)) return null;
+  if (ip.startsWith("::")) return 0;
+  const colonIdx = ip.indexOf(":");
+  if (colonIdx <= 0) return null;
+  const first = ip.slice(0, colonIdx);
+  if (!/^[0-9a-f]{1,4}$/iu.test(first)) return null;
+  return Number.parseInt(first, 16);
+}
+
+export function isIpv6Loopback(ip: string): boolean {
+  if (!net.isIPv6(ip)) return false;
+  const lower = ip.toLowerCase();
+  if (lower === "::1") return true;
+  const [leftRaw, rightRaw] = lower.split("::");
+  if (rightRaw !== undefined) {
+    const left = leftRaw ? leftRaw.split(":") : [];
+    const right = rightRaw ? rightRaw.split(":") : [];
+    if (left.some((part) => !/^0{1,4}$/u.test(part))) return false;
+    if (right.length === 0) return false;
+    const last = right[right.length - 1];
+    if (!last || !/^0{0,3}1$/u.test(last)) return false;
+    return right.slice(0, -1).every((part) => /^0{1,4}$/u.test(part));
+  }
+  const groups = lower.split(":");
+  if (groups.length !== 8) return false;
+  const last = groups[7];
+  if (!last || !/^0{0,3}1$/u.test(last)) return false;
+  return groups.slice(0, 7).every((part) => /^0{1,4}$/u.test(part));
+}
+
+// Unique Local Addresses: fc00::/7 (first 16-bit group 0xfc00..0xfdff).
+export function isIpv6Ula(ip: string): boolean {
+  const first = parseIpv6FirstGroup(ip);
+  return first !== null && (first & 0xfe00) === 0xfc00;
+}
+
+// Link-local unicast: fe80::/10 (first 16-bit group 0xfe80..0xfebf).
+export function isIpv6LinkLocal(ip: string): boolean {
+  const first = parseIpv6FirstGroup(ip);
+  return first !== null && (first & 0xffc0) === 0xfe80;
+}
 
 export function isValidDnsName(value: string): boolean {
   if (!value || value.length > 253) return false;
@@ -114,10 +159,8 @@ export function isRfc1918Ipv4(ip: string): boolean {
 // Private LAN IPv6 Unique Local Addresses (`fc00::/7`), excluding Tailscale's
 // `fd7a:115c:a1e0::/48` overlay prefix which is matched by `isTailscaleIpv6`.
 export function isPrivateLanIpv6(ip: string): boolean {
-  if (!net.isIPv6(ip)) return false;
-  const lower = ip.toLowerCase();
-  if (isTailscaleIpv6(lower)) return false;
-  return lower.startsWith("fc") || lower.startsWith("fd");
+  if (!isIpv6Ula(ip)) return false;
+  return !isTailscaleIpv6(ip);
 }
 
 // Multicast DNS local hostnames (`<host>.local`).
@@ -149,14 +192,7 @@ export function isMeshReachableHost(hostname: string): boolean {
 }
 
 function isIpv6LinkLocalOrLoopback(ip: string): boolean {
-  const lower = ip.toLowerCase();
-  return (
-    lower === "::1" ||
-    lower.startsWith("fe80:") ||
-    lower.startsWith("fe90:") ||
-    lower.startsWith("fea0:") ||
-    lower.startsWith("feb0:")
-  );
+  return isIpv6Loopback(ip) || isIpv6LinkLocal(ip);
 }
 
 function lanPriority(ip: string): number {
@@ -214,6 +250,7 @@ export function discoverAddresses(
 
 export function extractHostName(rawHost: string | undefined): string | null {
   if (!rawHost) return null;
+  if (CONTROL_CHAR_PATTERN.test(rawHost)) return null;
   const trimmed = rawHost.trim();
   if (!trimmed || trimmed.length > 260) return null;
   if (/[\s/@\\?#,]/u.test(trimmed)) return null;
@@ -237,10 +274,12 @@ export function extractHostName(rawHost: string | undefined): string | null {
     const portSuffix = trimmed.slice(colonIdx);
     if (!isValidPortSuffix(portSuffix)) return null;
     const hostPart = trimmed.slice(0, colonIdx).toLowerCase();
-    return hostPart || null;
+    if (!hostPart) return null;
+    return net.isIPv4(hostPart) || isValidDnsName(hostPart) ? hostPart : null;
   }
 
-  return trimmed.toLowerCase();
+  const lower = trimmed.toLowerCase();
+  return net.isIPv4(lower) || isValidDnsName(lower) ? lower : null;
 }
 
 function isValidPortSuffix(suffix: string): boolean {
@@ -254,8 +293,13 @@ function isValidPortSuffix(suffix: string): boolean {
 export function normalizeCustomHost(
   raw: string | undefined,
 ): string | undefined {
-  if (!raw) return undefined;
-  const extracted = extractHostName(raw);
+  if (!raw || CONTROL_CHAR_PATTERN.test(raw)) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (net.isIPv6(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  const extracted = extractHostName(trimmed);
   return extracted ?? undefined;
 }
 
