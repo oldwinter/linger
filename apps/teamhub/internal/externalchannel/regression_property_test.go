@@ -176,7 +176,7 @@ func TestPropertyHTMLWatermarkContextClosingAndSlackBlocks(t *testing.T) {
 			payload := rapid.SampledFrom([]string{
 				fmt.Sprintf(`<span a=""%s"><div style="display:none">`, attrName),
 				fmt.Sprintf(`<span a=''%s'><div style="display:none">`, attrName),
-				fmt.Sprintf(`<span title="dangling quote<span style="opacity:0"><div style="display:none">`),
+				`<span title="dangling quote<span style="opacity:0"><div style="display:none">`,
 				fmt.Sprintf(`<span a=%s"b><div style="display:none">`, attrName),
 			}).Draw(t, "payload")
 			out := AppendHTMLAttributionWatermark(payload, "Alice", "OpsBot")
