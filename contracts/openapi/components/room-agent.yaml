@@ -198,6 +198,17 @@ components:
           minLength: 1
           maxLength: 1000
           description: The reason TeamHub recorded when the Run was canceled, such as task_terminal.
+        attempt_count:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Number of execution attempts recorded for this Run.
+        finished_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          description: Timestamp when this Run reached a terminal state, omitted while active.
+        failure:
+          $ref: "./agent-runtime-state.yaml#/components/schemas/AgentRuntimeExecutionFailure"
+          description: Structured public failure recorded on a failed Run's terminal state, omitted for non-failed Runs or when no structured failure is present.
         created_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         updated_at:

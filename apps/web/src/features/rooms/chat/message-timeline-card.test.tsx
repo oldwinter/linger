@@ -3126,6 +3126,64 @@ describe("Room Message timeline cards", () => {
     expect(screen.getByTestId("agent-streaming-status-dock")).toBeVisible();
   });
 
+  it("surfaces structured failure cause on 0-event aborted runs and expands inline failure diagnostics", () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onOpenAgentActivity = vi.fn();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <AgentTerminalRunNotices
+            onOpenAgentActivity={onOpenAgentActivity}
+            runStatuses={[
+              runStatus({
+                attempt_count: 2,
+                failure: {
+                  code: "rate_limited",
+                  detail: "HTTP 429 quota exceeded on codex",
+                  profile_id: "sub_work",
+                  quota_resets_at: "2026-12-09T11:43:00Z",
+                  runtime_type: "codex",
+                  runtime_version: "0.170.0",
+                },
+                finished_at: "2026-12-09T11:20:00Z",
+                id: "rs-failed-no-events",
+                run_id: "run-failed-no-events",
+                status: "aborted",
+                visibility_kind: "background_proactive",
+              }),
+            ]}
+            runtimePresentationEventsByRunStatusId={{}}
+            scopeKey={["teamhub", "tenant-1", "room-1"]}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn't finish. Hit the model's rate limit or quota.",
+    );
+    const toggle = screen.getByTestId("failed-run-details-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+    const panel = screen.getByTestId("failed-run-details-panel");
+    expect(panel).toHaveTextContent("codex 0.170.0 · rate_limited");
+    expect(panel).toHaveTextContent("HTTP 429 quota exceeded on codex");
+    expect(panel).toHaveTextContent("run-failed-no-events");
+    expect(panel).toHaveTextContent("sub_work");
+    expect(panel).toHaveTextContent("2 attempts");
+
+    fireEvent.click(within(panel).getByTestId("view-failure-logs"));
+    expect(onOpenAgentActivity).toHaveBeenCalledWith(
+      "agent-1",
+      "rs-failed-no-events",
+      "run-failed-no-events",
+    );
+  });
+
   it("tracks only runtime changes (not avatar or description edits) for stale timeline notice hiding", () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },

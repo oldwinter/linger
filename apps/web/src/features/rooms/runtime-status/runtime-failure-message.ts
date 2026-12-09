@@ -1,5 +1,7 @@
+import type { TeamHubRunVisibilityKind } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
+import { formatDateTime } from "@/lib/date-format";
 
 import type { RuntimeExecutionFailure } from "./runtime-presentation-events";
 import { runtimeStatusMessages as m } from "./runtime-status.messages";
@@ -111,4 +113,129 @@ export function runtimeFailureDiagnostic(
     .filter(Boolean)
     .join(" ");
   return [runtime, failure.code].filter(Boolean).join(" \u00b7 ");
+}
+
+/** Formats an ISO timestamp for diagnostic display, returning undefined when invalid. */
+export function formatFailureTimestamp(
+  iso: string | undefined,
+  locale: string,
+): string | undefined {
+  if (!iso) return undefined;
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) return undefined;
+  return formatDateTime(
+    parsed,
+    {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    },
+    locale,
+  );
+}
+
+/** Human-readable trigger/source label for a failed Run's visibility kind. */
+export function runtimeRunTriggerLabel(
+  t: Translate,
+  visibilityKind?: TeamHubRunVisibilityKind,
+  visibilityTitle?: string,
+): string | undefined {
+  const title = visibilityTitle?.trim();
+  switch (visibilityKind) {
+    case "background_proactive":
+      return t(m.failureTriggerProactive);
+    case "background_routine":
+      return t(m.failureTriggerRoutine);
+    case "background_callback":
+      return title
+        ? t(m.failureTriggerCallbackNamed, { title })
+        : t(m.failureTriggerCallback);
+    case "background_check":
+      return t(m.failureTriggerCheck);
+    case "foreground":
+    case "starting":
+      return t(m.failureTriggerChat);
+    default:
+      return undefined;
+  }
+}
+
+export interface RuntimeFailureDiagnosticsReportInput {
+  agentDisplayName?: string;
+  attemptCount?: number;
+  failedAt?: string;
+  failure?: RuntimeExecutionFailure;
+  latestActivity?: string;
+  reason?: string;
+  roomId?: string;
+  roomName?: string;
+  runId?: string;
+  statusRoomId?: string;
+  statusRoomName?: string;
+  stopReason?: string;
+  visibilityKind?: TeamHubRunVisibilityKind;
+  visibilityTitle?: string;
+}
+
+/**
+ * Plain-text diagnostic report copied to the clipboard for troubleshooting and
+ * bug reports. Uses stable English keys so logs and support tools parse it
+ * consistently regardless of UI language.
+ */
+export function formatRuntimeFailureDiagnostics(
+  input: RuntimeFailureDiagnosticsReportInput,
+): string {
+  const lines: string[] = [];
+  if (input.roomName || input.roomId) {
+    lines.push(
+      `Room: ${[input.roomName, input.roomId ? `(${input.roomId})` : ""].filter(Boolean).join(" ")}`,
+    );
+  }
+  if (input.statusRoomId && input.statusRoomId !== input.roomId) {
+    lines.push(
+      `Thread: ${[input.statusRoomName, `(${input.statusRoomId})`].filter(Boolean).join(" ")}`,
+    );
+  }
+  if (input.agentDisplayName) {
+    lines.push(`Agent: ${input.agentDisplayName}`);
+  }
+  if (input.runId) {
+    lines.push(`Run ID: ${input.runId}`);
+  }
+  if (input.failedAt) {
+    lines.push(`Failed at: ${input.failedAt}`);
+  }
+  if (input.attemptCount !== undefined && input.attemptCount > 0) {
+    lines.push(`Attempts: ${input.attemptCount}`);
+  }
+  if (input.visibilityKind) {
+    lines.push(
+      `Trigger: ${input.visibilityTitle ? `${input.visibilityKind} (${input.visibilityTitle})` : input.visibilityKind}`,
+    );
+  }
+  const diagnostic = runtimeFailureDiagnostic(input.failure);
+  if (diagnostic) {
+    lines.push(`Diagnostic: ${diagnostic}`);
+  }
+  if (input.reason) {
+    lines.push(`Reason: ${input.reason}`);
+  }
+  if (input.failure?.detail?.trim()) {
+    lines.push(`Detail: ${input.failure.detail.trim()}`);
+  }
+  if (input.stopReason?.trim()) {
+    lines.push(`Stop reason: ${input.stopReason.trim()}`);
+  }
+  if (input.failure?.quota_resets_at) {
+    lines.push(`Quota resets at: ${input.failure.quota_resets_at}`);
+  }
+  if (input.failure?.profile_id) {
+    lines.push(`Profile ID: ${input.failure.profile_id}`);
+  }
+  if (input.latestActivity?.trim()) {
+    lines.push(`Last step: ${input.latestActivity.trim()}`);
+  }
+  return lines.join("\n");
 }

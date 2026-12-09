@@ -43,6 +43,7 @@ import {
   type RuntimePlanPresentation,
   type RuntimeStatusMark,
 } from "@/features/rooms/runtime-status/runtime-presentation-events";
+import { RuntimeFailureDiagnosticsDetails } from "@/features/rooms/runtime-status/failure-diagnostics-card";
 import {
   activityStatusLine,
   recoveryRetryMessage,
@@ -225,6 +226,7 @@ const stateLabels: Record<AgentRuntimeState, Message<string>> = {
 
 interface AgentRuntimeStatusSegment {
   activities: readonly RuntimeActivityPresentation[];
+  failure?: RuntimeExecutionFailure;
   key: string;
   /** What the Dock's status line shows for this Agent. */
   line: AgentStatusLineContent;
@@ -261,6 +263,7 @@ function resolveAgentRunStatusHistory({
 }: {
   runStatus: Pick<
     TeamHubRunStatus,
+    | "failure"
     | "queue_ahead"
     | "replied"
     | "status"
@@ -287,7 +290,11 @@ function resolveAgentRunStatusHistory({
         status: item.status,
         t,
         terminalOutcome: item.terminalOutcome,
-        failure: item.failure,
+        failure:
+          item.failure ??
+          (index === statusItems.length - 1 && item.terminalOutcome === "failed"
+            ? runStatus.failure
+            : undefined),
         title: item.title,
         unconfirmedInputIds: item.unconfirmedInputIds,
       }),
@@ -297,7 +304,7 @@ function resolveAgentRunStatusHistory({
       return runStatus.status === "active"
         ? [fallbackAgentRuntimeStatusSegment(runStatus, t)]
         : runStatus.status === "aborted"
-          ? [stoppedAgentRuntimeStatusSegment(t)]
+          ? [stoppedAgentRuntimeStatusSegment(runStatus, t)]
           : [];
     }
     return [
@@ -316,7 +323,7 @@ function resolveAgentRunStatusHistory({
   return runStatus.status === "active"
     ? [fallbackAgentRuntimeStatusSegment(runStatus, t)]
     : runStatus.status === "aborted"
-      ? [stoppedAgentRuntimeStatusSegment(t)]
+      ? [stoppedAgentRuntimeStatusSegment(runStatus, t)]
       : [];
 }
 
@@ -340,11 +347,32 @@ function fallbackAgentRuntimeStatusSegment(
   });
 }
 
-// An aborted Run status covers both failed and canceled Runs; until its
-// presentation events arrive, the outcome and its cause are not known.
+// An aborted Run status covers both failed and canceled Runs; when structured
+// terminal failure is already carried on the Run status, surface it even before
+// (or without) presentation events.
 function stoppedAgentRuntimeStatusSegment(
+  runStatus: Pick<
+    TeamHubRunStatus,
+    | "failure"
+    | "queue_ahead"
+    | "replied"
+    | "status"
+    | "visibility_kind"
+    | "visibility_title"
+  >,
   t: Translate,
 ): AgentRuntimeStatusSegment {
+  if (runStatus.failure) {
+    return resolveAgentRuntimeStatusSegment({
+      failure: runStatus.failure,
+      first: true,
+      key: "stopped",
+      runStatus,
+      status: "working",
+      t,
+      terminalOutcome: "failed",
+    });
+  }
   return {
     activities: [],
     key: "stopped",
@@ -579,6 +607,7 @@ function resolveAgentRuntimeStatusSegment({
       : undefined;
   return {
     activities,
+    ...(failure ? { failure } : {}),
     key,
     line,
     ...(lineQueue ? { lineQueue } : {}),
@@ -826,7 +855,18 @@ export function TerminalRunNoticeRows({
   scopeKey: readonly string[];
   t: Translate;
 }) {
+  const [expandedRunIds, setExpandedRunIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   if (rows.length === 0) return null;
+  const toggleExpanded = (runId: string) => {
+    setExpandedRunIds((current) => {
+      const next = new Set(current);
+      if (next.has(runId)) next.delete(runId);
+      else next.add(runId);
+      return next;
+    });
+  };
   return (
     <>
       {rows.map((row) => {
@@ -834,47 +874,109 @@ export function TerminalRunNoticeRows({
         const isDanger = line.tone === "danger";
         const text = statusLineText(line, t);
         const runId = row.runStatus.run_id;
-        return (
-          <ChatTimelineNotice
-            action={
-              row.unconfirmedFollowUps && runId && redeliverRoomRun ? (
-                <AgentRunResendButton
-                  controlKey={row.runStatus.agent.id}
-                  name={row.runStatus.agent.display_name}
-                  redeliver={() => redeliverRoomRun(runId)}
-                  runId={runId}
-                  scopeKey={scopeKey}
-                />
-              ) : undefined
-            }
-            key={row.runStatus.id}
-            onClick={
-              onOpenAgentActivity
-                ? () =>
-                    onOpenAgentActivity(
-                      row.runStatus.agent.id,
-                      row.runStatus.id,
-                      row.runStatus.run_id,
-                    )
-                : undefined
-            }
-            role={isDanger ? "alert" : "status"}
-            title={t(m.labeled, {
-              label: row.runStatus.agent.display_name,
-              value: text,
-            })}
-            tone={isDanger ? "danger" : "warning"}
+        const failure = row.failure ?? row.runStatus.failure;
+        const canExpandDiagnostics = row.state === "Failed";
+        const expanded = canExpandDiagnostics && expandedRunIds.has(runId);
+        const openActivity = onOpenAgentActivity
+          ? () =>
+              onOpenAgentActivity(
+                row.runStatus.agent.id,
+                row.runStatus.id,
+                row.runStatus.run_id,
+              )
+          : undefined;
+        const resendButton =
+          row.unconfirmedFollowUps && runId && redeliverRoomRun ? (
+            <AgentRunResendButton
+              controlKey={row.runStatus.agent.id}
+              name={row.runStatus.agent.display_name}
+              redeliver={() => redeliverRoomRun(runId)}
+              runId={runId}
+              scopeKey={scopeKey}
+            />
+          ) : null;
+        const expandButton = canExpandDiagnostics ? (
+          <button
+            aria-expanded={expanded}
+            aria-label={t(
+              expanded
+                ? m.failureDetailsToggleCollapse
+                : m.failureDetailsToggleExpand,
+            )}
+            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-border bg-card text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-testid="failed-run-details-toggle"
+            onClick={() => toggleExpanded(runId)}
+            title={t(
+              expanded
+                ? m.failureDetailsToggleCollapse
+                : m.failureDetailsToggleExpand,
+            )}
+            type="button"
           >
-            {t(m.labeled, {
-              label: row.runStatus.agent.display_name,
-              value: text,
-            })}
-            {isDanger ? (
-              <span className="ml-1.5 underline decoration-app-border-strong underline-offset-2">
-                {t(m.details)}
-              </span>
+            <Icon
+              className={cn(
+                "shrink-0 transition-transform duration-150",
+                expanded && "rotate-180",
+              )}
+              icon={ArrowDown01Icon}
+              size={13}
+            />
+          </button>
+        ) : null;
+        const action =
+          resendButton || expandButton ? (
+            <span className="inline-flex shrink-0 items-center gap-1">
+              {resendButton}
+              {expandButton}
+            </span>
+          ) : undefined;
+        return (
+          <div key={row.runStatus.id}>
+            <ChatTimelineNotice
+              action={action}
+              onClick={openActivity}
+              role={isDanger ? "alert" : "status"}
+              title={t(m.labeled, {
+                label: row.runStatus.agent.display_name,
+                value: text,
+              })}
+              tone={isDanger ? "danger" : "warning"}
+            >
+              {t(m.labeled, {
+                label: row.runStatus.agent.display_name,
+                value: text,
+              })}
+              {isDanger ? (
+                <span className="ml-1.5 underline decoration-app-border-strong underline-offset-2">
+                  {t(m.details)}
+                </span>
+              ) : null}
+            </ChatTimelineNotice>
+            {expanded ? (
+              <div
+                className="mx-auto mt-1 mb-1.5 w-full max-w-md rounded-xl border border-border bg-app-surface-soft/70 px-3 py-2.5 text-left"
+                data-testid="failed-run-details-panel"
+              >
+                <RuntimeFailureDiagnosticsDetails
+                  agentDisplayName={row.runStatus.agent.display_name}
+                  attemptCount={row.runStatus.attempt_count}
+                  compact
+                  failedAt={
+                    row.runStatus.finished_at ?? row.runStatus.updated_at
+                  }
+                  failure={failure}
+                  onViewLogs={openActivity}
+                  roomId={row.runStatus.room_id}
+                  runId={row.runStatus.run_id}
+                  showHeadline={false}
+                  stopReason={row.runStatus.stop_reason}
+                  viewLogsLabel={t(m.viewFullLogs)}
+                  visibilityKind={row.runStatus.visibility_kind}
+                  visibilityTitle={row.runStatus.visibility_title}
+                />
+              </div>
             ) : null}
-          </ChatTimelineNotice>
+          </div>
         );
       })}
     </>

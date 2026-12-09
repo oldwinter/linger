@@ -80,7 +80,7 @@ func (q *Queries) GetTaskRuntimePresentationRoomForAccount(ctx context.Context, 
 }
 
 const listTaskRuntimePresentationRuns = `-- name: ListTaskRuntimePresentationRuns :many
-SELECT run.run_id,run.status,run.status_room_id::text AS room_id,run.created_at,run.updated_at,
+SELECT run.run_id,run.status,run.status_room_id::text AS room_id,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,
        context.agent_actor_id,actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=run.run_id),0)::bigint AS event_ordinal,
@@ -118,6 +118,9 @@ type ListTaskRuntimePresentationRunsRow struct {
 	RoomID           string             `json:"room_id"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	FinishedAt       pgtype.Timestamptz `json:"finished_at"`
+	AttemptCount     int32              `json:"attempt_count"`
+	Terminal         []byte             `json:"terminal"`
 	AgentActorID     string             `json:"agent_actor_id"`
 	AgentKind        string             `json:"agent_kind"`
 	AgentDisplayName string             `json:"agent_display_name"`
@@ -152,6 +155,9 @@ func (q *Queries) ListTaskRuntimePresentationRuns(ctx context.Context, arg ListT
 			&i.RoomID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.FinishedAt,
+			&i.AttemptCount,
+			&i.Terminal,
 			&i.AgentActorID,
 			&i.AgentKind,
 			&i.AgentDisplayName,

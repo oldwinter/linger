@@ -4,9 +4,11 @@ import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
+  formatRuntimeFailureDiagnostics,
   runtimeFailureDiagnostic,
   runtimeFailureLineReason,
   runtimeFailureMessage,
+  runtimeRunTriggerLabel,
 } from "./runtime-failure-message";
 import { runtimeStatusMessages as m } from "./runtime-status.messages";
 
@@ -226,5 +228,74 @@ describe("runtimeFailureLineReason", () => {
       }),
     ).toBe(translate(m.failureExecutionFailed));
     expect(runtimeFailureLineReason(translate)).toBeUndefined();
+  });
+});
+
+describe("runtimeRunTriggerLabel & formatRuntimeFailureDiagnostics", () => {
+  it("labels every visibility kind in English and zh-CN", async () => {
+    expect(runtimeRunTriggerLabel(translate, "background_proactive")).toBe(
+      translate(m.failureTriggerProactive),
+    );
+    expect(runtimeRunTriggerLabel(translate, "background_routine")).toBe(
+      translate(m.failureTriggerRoutine),
+    );
+    expect(
+      runtimeRunTriggerLabel(translate, "background_callback", "Review PR"),
+    ).toBe("Background task: Review PR");
+    expect(runtimeRunTriggerLabel(translate, "background_check")).toBe(
+      translate(m.failureTriggerCheck),
+    );
+    expect(runtimeRunTriggerLabel(translate, "foreground")).toBe(
+      translate(m.failureTriggerChat),
+    );
+    expect(runtimeRunTriggerLabel(translate, undefined)).toBeUndefined();
+
+    await setLanguage("zh-CN");
+    expect(runtimeRunTriggerLabel(translate, "background_routine")).toBe(
+      zhCN.runtimeStatus.failureTriggerRoutine,
+    );
+  });
+
+  it("formats a complete copyable diagnostic report while omitting absent fields", () => {
+    const full = formatRuntimeFailureDiagnostics({
+      agentDisplayName: "Linger Evolver",
+      attemptCount: 3,
+      failedAt: "2026-12-09T11:20:00Z",
+      failure: {
+        code: "rate_limited",
+        detail: "HTTP 429 subscription quota exceeded",
+        profile_id: "sub_work",
+        quota_resets_at: "2026-12-09T11:43:00Z",
+        runtime_type: "codex",
+        runtime_version: "0.170.0",
+      },
+      latestActivity: "Running CI verification",
+      reason: "Hit the model's rate limit or quota.",
+      roomId: "room-evolver",
+      roomName: "Linger Evolver",
+      runId: "run-999",
+      statusRoomId: "thread-42",
+      statusRoomName: "PR #731 review",
+      visibilityKind: "background_proactive",
+      visibilityTitle: "Nightly audit",
+    });
+
+    expect(full).toContain("Room: Linger Evolver (room-evolver)");
+    expect(full).toContain("Thread: PR #731 review (thread-42)");
+    expect(full).toContain("Agent: Linger Evolver");
+    expect(full).toContain("Run ID: run-999");
+    expect(full).toContain("Failed at: 2026-12-09T11:20:00Z");
+    expect(full).toContain("Attempts: 3");
+    expect(full).toContain("Trigger: background_proactive (Nightly audit)");
+    expect(full).toContain("Diagnostic: codex 0.170.0 · rate_limited");
+    expect(full).toContain("Detail: HTTP 429 subscription quota exceeded");
+    expect(full).toContain("Quota resets at: 2026-12-09T11:43:00Z");
+    expect(full).toContain("Profile ID: sub_work");
+    expect(full).toContain("Last step: Running CI verification");
+
+    const minimal = formatRuntimeFailureDiagnostics({
+      runId: "run-min",
+    });
+    expect(minimal).toBe("Run ID: run-min");
   });
 });
