@@ -39,6 +39,32 @@ const (
 	mailSourceDocumentPrefix = "document_onboarding_wiki_"
 	mailSourceVersionPrefix  = "document_version_onboarding_"
 	mailSourceBindingPrefix  = "document_binding_onboarding_wiki_"
+
+	devSourceDocumentPrefix = "document_wiki_dev_"
+	devSourceVersionPrefix  = "document_version_wiki_dev_"
+	devSourceBindingPrefix  = "document_binding_wiki_dev_"
+)
+
+type wikiSourceStorageConfig struct {
+	lockScope      string
+	documentPrefix string
+	versionPrefix  string
+	bindingPrefix  string
+}
+
+var (
+	mailWikiSourceStorage = wikiSourceStorageConfig{
+		lockScope:      "mail",
+		documentPrefix: mailSourceDocumentPrefix,
+		versionPrefix:  mailSourceVersionPrefix,
+		bindingPrefix:  mailSourceBindingPrefix,
+	}
+	devWikiSourceStorage = wikiSourceStorageConfig{
+		lockScope:      "dev",
+		documentPrefix: devSourceDocumentPrefix,
+		versionPrefix:  devSourceVersionPrefix,
+		bindingPrefix:  devSourceBindingPrefix,
+	}
 )
 
 // UpsertMailWikiSource stores one imported mail message as an internal
@@ -47,6 +73,14 @@ const (
 func (s *Service) UpsertMailWikiSource(
 	ctx context.Context,
 	input UpsertWikiSourceInput,
+) (result UpsertWikiSourceResult, err error) {
+	return s.upsertWikiSourceDocument(ctx, input, mailWikiSourceStorage)
+}
+
+func (s *Service) upsertWikiSourceDocument(
+	ctx context.Context,
+	input UpsertWikiSourceInput,
+	storage wikiSourceStorageConfig,
 ) (result UpsertWikiSourceResult, err error) {
 	input.SourceKey = strings.TrimSpace(input.SourceKey)
 	input.Filename = strings.TrimSpace(input.Filename)
@@ -80,7 +114,7 @@ func (s *Service) UpsertMailWikiSource(
 		}
 	}()
 	for attempt := 0; attempt < documentTransactionAttempts; attempt++ {
-		result, err = s.upsertMailWikiSourceOnce(ctx, input, object)
+		result, err = s.upsertWikiSourceOnce(ctx, input, object, storage)
 		if err == nil {
 			keepObject = result.Changed
 			return result, nil
@@ -93,10 +127,11 @@ func (s *Service) UpsertMailWikiSource(
 	return result, err
 }
 
-func (s *Service) upsertMailWikiSourceOnce(
+func (s *Service) upsertWikiSourceOnce(
 	ctx context.Context,
 	input UpsertWikiSourceInput,
 	object artifactstore.Object,
+	storage wikiSourceStorageConfig,
 ) (UpsertWikiSourceResult, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
@@ -115,15 +150,15 @@ func (s *Service) upsertMailWikiSourceOnce(
 	if err != nil {
 		return UpsertWikiSourceResult{}, err
 	}
-	result, err := upsertWikiSourceItemInTransaction(ctx, tx, wikiID, input, object)
+	result, err := upsertWikiSourceItemInTransaction(ctx, tx, wikiID, input, object, storage)
 	if err != nil {
 		return UpsertWikiSourceResult{}, err
 	}
 	return result, tx.Commit(ctx)
 }
 
-// upsertWikiSourceItemInTransaction writes one mail source: an internal
-// Markdown Document whose current Version holds the message, its Wiki source
+// upsertWikiSourceItemInTransaction writes one internal Markdown Wiki source:
+// its Document whose current Version holds the content, its Wiki source
 // Binding, and its wiki_source_items row. The caller has found the Wiki; the
 // source gets no personal Placement, so it stays out of My pages.
 func upsertWikiSourceItemInTransaction(
@@ -132,9 +167,10 @@ func upsertWikiSourceItemInTransaction(
 	wikiID string,
 	input UpsertWikiSourceInput,
 	object artifactstore.Object,
+	storage wikiSourceStorageConfig,
 ) (UpsertWikiSourceResult, error) {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`,
-		"wiki-source|mail|"+input.TenantID+"|"+input.OwnerActorID+"|"+input.SourceKey); err != nil {
+		"wiki-source|"+storage.lockScope+"|"+input.TenantID+"|"+input.OwnerActorID+"|"+input.SourceKey); err != nil {
 		return UpsertWikiSourceResult{}, err
 	}
 	hash := hex.EncodeToString(object.SHA256[:])
@@ -147,14 +183,14 @@ func upsertWikiSourceItemInTransaction(
 		return UpsertWikiSourceResult{}, lookupErr
 	}
 	if lookupErr == nil && existingHash == hash {
-		if err := ensureWikiSourceBinding(ctx, tx, mailSourceBindingPrefix, input.TenantID, input.OwnerActorID, wikiID, documentID); err != nil {
+		if err := ensureWikiSourceBinding(ctx, tx, storage.bindingPrefix, input.TenantID, input.OwnerActorID, wikiID, documentID); err != nil {
 			return UpsertWikiSourceResult{}, err
 		}
 		return UpsertWikiSourceResult{DocumentID: documentID, VersionID: versionID, WikiID: wikiID}, nil
 	}
 	if errors.Is(lookupErr, pgx.ErrNoRows) {
-		documentID = stableCreateID(mailSourceDocumentPrefix, input.TenantID, input.OwnerActorID, input.SourceKey)
-		versionID = stableCreateID(mailSourceVersionPrefix, documentID, "1", hash)
+		documentID = stableCreateID(storage.documentPrefix, input.TenantID, input.OwnerActorID, input.SourceKey)
+		versionID = stableCreateID(storage.versionPrefix, documentID, "1", hash)
 		if _, err := tx.Exec(ctx, `INSERT INTO documents(
 			id,tenant_id,title,format,owner_actor_id,owner_actor_kind,
 			creator_actor_id,creator_actor_kind,status
@@ -176,7 +212,7 @@ func upsertWikiSourceItemInTransaction(
 		} else if command.RowsAffected() != 1 {
 			return UpsertWikiSourceResult{}, ErrVersionConflict
 		}
-		if err := ensureWikiSourceBinding(ctx, tx, mailSourceBindingPrefix, input.TenantID, input.OwnerActorID, wikiID, documentID); err != nil {
+		if err := ensureWikiSourceBinding(ctx, tx, storage.bindingPrefix, input.TenantID, input.OwnerActorID, wikiID, documentID); err != nil {
 			return UpsertWikiSourceResult{}, err
 		}
 		if err := appendLifecycleEvent(ctx, tx, input.TenantID, documentID, input.OwnerActorID, versionID, "document_version", "document.created"); err != nil {
@@ -195,7 +231,7 @@ func upsertWikiSourceItemInTransaction(
 		WHERE id=$1 AND tenant_id=$2 AND document_id=$3`, versionID, input.TenantID, documentID).Scan(&versionNumber); err != nil {
 		return UpsertWikiSourceResult{}, err
 	}
-	nextVersionID := stableCreateID(mailSourceVersionPrefix, documentID, strconv.Itoa(versionNumber+1), hash)
+	nextVersionID := stableCreateID(storage.versionPrefix, documentID, strconv.Itoa(versionNumber+1), hash)
 	if _, err := tx.Exec(ctx, `INSERT INTO document_versions(
 		id,tenant_id,document_id,version_number,filename,representation_format,
 		media_type,size_bytes,sha256,content_object_id,source,created_by_actor_id,base_version_id
@@ -210,7 +246,7 @@ func upsertWikiSourceItemInTransaction(
 	} else if command.RowsAffected() != 1 {
 		return UpsertWikiSourceResult{}, ErrVersionConflict
 	}
-	if err := ensureWikiSourceBinding(ctx, tx, mailSourceBindingPrefix, input.TenantID, input.OwnerActorID, wikiID, documentID); err != nil {
+	if err := ensureWikiSourceBinding(ctx, tx, storage.bindingPrefix, input.TenantID, input.OwnerActorID, wikiID, documentID); err != nil {
 		return UpsertWikiSourceResult{}, err
 	}
 	if err := appendLifecycleEvent(ctx, tx, input.TenantID, documentID, input.OwnerActorID, nextVersionID, "document_version", "document.version_created"); err != nil {

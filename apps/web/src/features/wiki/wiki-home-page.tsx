@@ -4,6 +4,7 @@ import {
   Building03Icon,
   Cancel01Icon,
   ChartRelationshipIcon,
+  CodeSquareIcon,
   RefreshIcon,
   Search01Icon,
   Shield01Icon,
@@ -208,6 +209,11 @@ const LazyWikiGardenExportDialog = lazy(async () => {
   return { default: WikiGardenExportDialog };
 });
 
+const LazyWikiDevSourcesDialog = lazy(async () => {
+  const { WikiDevSourcesDialog } = await import("./wiki-dev-sources-dialog");
+  return { default: WikiDevSourcesDialog };
+});
+
 /**
  * Wiki opens directly on generated pages once a Wiki exists (or while one is
  * being written), and opens on Profile beforehand so new readers can configure
@@ -278,6 +284,7 @@ export function WikiHomePage() {
                 tenantId={tenantId}
               />
               <WikiGraphQuickLink tenantId={tenantId} />
+              <WikiDevSourcesButton tenantId={tenantId} />
               <WikiPublicGardenButton tenantId={tenantId} />
               <WikiSurpriseButton tenantId={tenantId} />
             </div>
@@ -334,6 +341,33 @@ function WikiGraphQuickLink({ tenantId }: { tenantId: string }) {
       />
       <span>{t(m.knowledgeGraph)}</span>
     </Link>
+  );
+}
+
+/** Lazy-loaded trigger for Personal Wiki developer source whitelist configuration. */
+function WikiDevSourcesButton({ tenantId }: { tenantId: string }) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button
+        onClick={() => setOpen(true)}
+        size="compact"
+        title={t(m.devSourcesActionHint)}
+        tone="ghost"
+      >
+        <Icon icon={CodeSquareIcon} className="shrink-0" size={14} />
+        {t(m.devSourcesAction)}
+      </Button>
+      {open ? (
+        <Suspense fallback={null}>
+          <LazyWikiDevSourcesDialog
+            onClose={() => setOpen(false)}
+            tenantId={tenantId}
+          />
+        </Suspense>
+      ) : null}
+    </>
   );
 }
 
@@ -449,6 +483,9 @@ function WikiOverview({
   const { recall, recent } = recallForToday(daily);
   const projects = collections.entries("projects", previews);
   const topics = collections.entries("topics", previews);
+  const adrs = collections.entries("adrs", previews);
+  const runbooks = collections.entries("runbooks", previews);
+  const ideas = collections.entries("ideas", previews);
   const people = collections.entries("contacts", previews);
   const companies = collections.entries("clients", previews);
   const description = (entry: WikiEntry) =>
@@ -479,6 +516,9 @@ function WikiOverview({
         [
           { collection: "projects", entries: projects },
           { collection: "topics", entries: topics },
+          { collection: "adrs", entries: adrs },
+          { collection: "runbooks", entries: runbooks },
+          { collection: "ideas", entries: ideas },
           { collection: "contacts", entries: people },
           { collection: "clients", entries: companies },
         ] as const
@@ -893,6 +933,39 @@ function WikiOverview({
               to={`${base}/topics`}
               entries={topics}
               empty={status(m.noTopics)}
+              description={description}
+              onRefreshPage={requestPageRefresh}
+              refreshDisabled={refreshing || pageRefresh.isPending}
+            />
+            <EntryCards
+              {...card}
+              className="landing-adrs"
+              title={t(m.adrs)}
+              to={`${base}/adrs`}
+              entries={adrs}
+              empty={status(m.noAdrs)}
+              description={description}
+              onRefreshPage={requestPageRefresh}
+              refreshDisabled={refreshing || pageRefresh.isPending}
+            />
+            <EntryCards
+              {...card}
+              className="landing-runbooks"
+              title={t(m.runbooks)}
+              to={`${base}/runbooks`}
+              entries={runbooks}
+              empty={status(m.noRunbooks)}
+              description={description}
+              onRefreshPage={requestPageRefresh}
+              refreshDisabled={refreshing || pageRefresh.isPending}
+            />
+            <EntryCards
+              {...card}
+              className="landing-ideas"
+              title={t(m.ideas)}
+              to={`${base}/ideas`}
+              entries={ideas}
+              empty={status(m.noIdeas)}
               description={description}
               onRefreshPage={requestPageRefresh}
               refreshDisabled={refreshing || pageRefresh.isPending}

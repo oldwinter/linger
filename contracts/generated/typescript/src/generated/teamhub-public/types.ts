@@ -3307,6 +3307,45 @@ export interface paths {
     patch: operations["updatePersonalWikiAnnotation"];
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/personal-wiki/dev-sources/policy": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** Read the authenticated Human's developer source whitelist policy for Personal Wiki ingestion. */
+    get: operations["getPersonalWikiDevSourcePolicy"];
+    /** Save the authenticated Human's developer source whitelist policy for Personal Wiki ingestion. */
+    put: operations["putPersonalWikiDevSourcePolicy"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-wiki/dev-sources": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Evaluate a developer source against the whitelist policy and ingest it into the Personal Wiki. */
+    post: operations["ingestPersonalWikiDevSource"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/memory": {
     parameters: {
       query?: never;
@@ -13569,6 +13608,9 @@ export interface components {
       contacts: number;
       clients: number;
       sessions: number;
+      adrs?: number;
+      runbooks?: number;
+      ideas?: number;
       total: number;
     };
     PersonalWikiDiagnostics: {
@@ -13853,6 +13895,84 @@ export interface components {
       kind?: components["schemas"]["WikiPageAnnotationKind"];
       target_section?: string;
       content?: string;
+    };
+    /**
+     * @description Developer and creator source adapter kind admitted into Personal Wiki ingestion.
+     * @enum {string}
+     */
+    WikiDevSourceKind:
+      | "agent_report"
+      | "github_pr"
+      | "github_issue"
+      | "web_clip";
+    WikiDevSourcePolicy: {
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      enabled_kinds: components["schemas"]["WikiDevSourceKind"][];
+      /** @description Optional owner/repo allowlist for GitHub PR and issue summaries. Empty allows all repos. */
+      allowed_github_repos: string[];
+      /** @description Optional hostname allowlist for web clippings. Empty allows all domains. */
+      allowed_web_domains: string[];
+      /** @description Extra lowercase file extensions rejected beyond the built-in noise denylist. */
+      blocked_extensions: string[];
+      max_content_bytes: number;
+      min_prose_bytes: number;
+      require_finalized_reports: boolean;
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    UpdateWikiDevSourcePolicyRequest: {
+      enabled_kinds: components["schemas"]["WikiDevSourceKind"][];
+      allowed_github_repos: string[];
+      allowed_web_domains: string[];
+      blocked_extensions: string[];
+      max_content_bytes: number;
+      min_prose_bytes: number;
+      require_finalized_reports: boolean;
+    };
+    IngestWikiDevSourceRequest: {
+      kind: components["schemas"]["WikiDevSourceKind"];
+      /** @description Optional stable external key for agent_report or web_clip sources. */
+      source_id?: string;
+      title: string;
+      filename?: string;
+      content: string;
+      source_url?: string;
+      author?: string;
+      project_slug?: string;
+      /** @description Repository in owner/repo format for github_pr and github_issue sources. */
+      github_repo?: string;
+      /** @description Pull request or issue number for github_pr and github_issue sources. */
+      github_number?: number;
+      github_state?: string;
+      labels?: string[];
+      /** @description Whether an agent_report is finalized (defaults to true unless filename or frontmatter marks a draft). */
+      finalized?: boolean;
+    };
+    /**
+     * @description ingested when the source passed the whitelist and updated the Wiki source item; unchanged when the normalized content hash matched the stored version; rejected when blocked by whitelist policy or noise filters.
+     * @enum {string}
+     */
+    WikiDevSourceIngestOutcome: "ingested" | "unchanged" | "rejected";
+    /**
+     * @description Machine-readable reason why a developer source was kept out of Personal Wiki ingestion.
+     * @enum {string}
+     */
+    WikiDevSourceRejectionReason:
+      | "kind_disabled"
+      | "blocked_extension"
+      | "not_finalized"
+      | "noise_patch_or_binary"
+      | "content_too_large"
+      | "insufficient_prose"
+      | "repo_not_allowed"
+      | "domain_not_allowed";
+    IngestWikiDevSourceResponse: {
+      outcome: components["schemas"]["WikiDevSourceIngestOutcome"];
+      source_key: string;
+      rejection_reason?: components["schemas"]["WikiDevSourceRejectionReason"];
+      document_id?: components["schemas"]["Id"];
+      version_id?: components["schemas"]["Id"];
+      wiki_id?: components["schemas"]["Id"];
     };
     /** @enum {string} */
     MemoryEntryKind: "daily" | "weekly" | "meeting";
@@ -23817,6 +23937,90 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getPersonalWikiDevSourcePolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current persisted or default developer source whitelist policy. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiDevSourcePolicy"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  putPersonalWikiDevSourcePolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateWikiDevSourcePolicyRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated developer source whitelist policy. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiDevSourcePolicy"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  ingestPersonalWikiDevSource: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["IngestWikiDevSourceRequest"];
+      };
+    };
+    responses: {
+      /** @description Evaluation and ingestion outcome for the submitted developer source. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["IngestWikiDevSourceResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   listPersonalMemoryEntries: {

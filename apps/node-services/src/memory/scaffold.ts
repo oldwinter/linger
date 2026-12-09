@@ -127,7 +127,7 @@ function subjectScaffoldFiles(
 
 - [me/](me/): memory.md holds what to remember when working with you; profile.md is the full profile.
 - [timeline/](timeline/): daily reports, weekly reports and meeting notes by date.
-- [knowledge/](knowledge/): people, clients, projects and topics.
+- [knowledge/](knowledge/): people, clients, projects, topics, ADRs, runbooks and ideas.
 
 The system updates these files. Meeting notes and knowledge pages come from the published personal Wiki.
 `,

@@ -217,6 +217,15 @@ components:
         sessions:
           type: integer
           minimum: 0
+        adrs:
+          type: integer
+          minimum: 0
+        runbooks:
+          type: integer
+          minimum: 0
+        ideas:
+          type: integer
+          minimum: 0
         total:
           type: integer
           minimum: 0
@@ -532,3 +541,212 @@ components:
           type: string
           minLength: 1
           maxLength: 2000
+    WikiDevSourceKind:
+      type: string
+      description: Developer and creator source adapter kind admitted into Personal Wiki ingestion.
+      enum: [agent_report, github_pr, github_issue, web_clip]
+    WikiDevSourcePolicy:
+      type: object
+      additionalProperties: false
+      required:
+        - tenant_id
+        - owner_actor_id
+        - enabled_kinds
+        - allowed_github_repos
+        - allowed_web_domains
+        - blocked_extensions
+        - max_content_bytes
+        - min_prose_bytes
+        - require_finalized_reports
+        - updated_at
+      properties:
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        owner_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        enabled_kinds:
+          type: array
+          maxItems: 4
+          items:
+            $ref: "#/components/schemas/WikiDevSourceKind"
+        allowed_github_repos:
+          type: array
+          maxItems: 200
+          description: Optional owner/repo allowlist for GitHub PR and issue summaries. Empty allows all repos.
+          items:
+            type: string
+            minLength: 3
+            maxLength: 200
+        allowed_web_domains:
+          type: array
+          maxItems: 200
+          description: Optional hostname allowlist for web clippings. Empty allows all domains.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 253
+        blocked_extensions:
+          type: array
+          maxItems: 200
+          description: Extra lowercase file extensions rejected beyond the built-in noise denylist.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 32
+        max_content_bytes:
+          type: integer
+          minimum: 1024
+          maximum: 4194304
+        min_prose_bytes:
+          type: integer
+          minimum: 0
+          maximum: 10000
+        require_finalized_reports:
+          type: boolean
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    UpdateWikiDevSourcePolicyRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - enabled_kinds
+        - allowed_github_repos
+        - allowed_web_domains
+        - blocked_extensions
+        - max_content_bytes
+        - min_prose_bytes
+        - require_finalized_reports
+      properties:
+        enabled_kinds:
+          type: array
+          maxItems: 4
+          items:
+            $ref: "#/components/schemas/WikiDevSourceKind"
+        allowed_github_repos:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            minLength: 3
+            maxLength: 200
+        allowed_web_domains:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 253
+        blocked_extensions:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 32
+        max_content_bytes:
+          type: integer
+          minimum: 1024
+          maximum: 4194304
+        min_prose_bytes:
+          type: integer
+          minimum: 0
+          maximum: 10000
+        require_finalized_reports:
+          type: boolean
+    WikiDevSourceIngestOutcome:
+      type: string
+      description: >-
+        ingested when the source passed the whitelist and updated the Wiki source item;
+        unchanged when the normalized content hash matched the stored version;
+        rejected when blocked by whitelist policy or noise filters.
+      enum: [ingested, unchanged, rejected]
+    WikiDevSourceRejectionReason:
+      type: string
+      description: Machine-readable reason why a developer source was kept out of Personal Wiki ingestion.
+      enum:
+        - kind_disabled
+        - blocked_extension
+        - not_finalized
+        - noise_patch_or_binary
+        - content_too_large
+        - insufficient_prose
+        - repo_not_allowed
+        - domain_not_allowed
+    IngestWikiDevSourceRequest:
+      type: object
+      additionalProperties: false
+      required: [kind, title, content]
+      properties:
+        kind:
+          $ref: "#/components/schemas/WikiDevSourceKind"
+        source_id:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Optional stable external key for agent_report or web_clip sources.
+        title:
+          type: string
+          minLength: 1
+          maxLength: 300
+        filename:
+          type: string
+          minLength: 1
+          maxLength: 255
+        content:
+          type: string
+          minLength: 1
+          maxLength: 4194304
+        source_url:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        author:
+          type: string
+          minLength: 1
+          maxLength: 200
+        project_slug:
+          type: string
+          minLength: 1
+          maxLength: 120
+        github_repo:
+          type: string
+          minLength: 3
+          maxLength: 200
+          description: Repository in owner/repo format for github_pr and github_issue sources.
+        github_number:
+          type: integer
+          minimum: 1
+          description: Pull request or issue number for github_pr and github_issue sources.
+        github_state:
+          type: string
+          minLength: 1
+          maxLength: 40
+        labels:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            minLength: 1
+            maxLength: 80
+        finalized:
+          type: boolean
+          description: Whether an agent_report is finalized (defaults to true unless filename or frontmatter marks a draft).
+    IngestWikiDevSourceResponse:
+      type: object
+      additionalProperties: false
+      required: [outcome, source_key]
+      properties:
+        outcome:
+          $ref: "#/components/schemas/WikiDevSourceIngestOutcome"
+        source_key:
+          type: string
+          minLength: 1
+          maxLength: 255
+        rejection_reason:
+          $ref: "#/components/schemas/WikiDevSourceRejectionReason"
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        version_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        wiki_id:
+          $ref: "./common.yaml#/components/schemas/Id"

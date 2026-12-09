@@ -509,6 +509,15 @@ export function WikiRefreshDiagnosticsBar({
                 {t(m.companies)}: {collections.clients}
               </span>
               <span>
+                {t(m.adrs)}: {collections.adrs ?? 0}
+              </span>
+              <span>
+                {t(m.runbooks)}: {collections.runbooks ?? 0}
+              </span>
+              <span>
+                {t(m.ideas)}: {collections.ideas ?? 0}
+              </span>
+              <span>
                 {t(m.diagSessionsLabel)}: {collections.sessions}
               </span>
             </div>

@@ -52,11 +52,14 @@ func TestPersonalWikiModelMapsDiagnostics(t *testing.T) {
 			},
 			Collections: document.WikiCollectionCounts{
 				Projects: 5,
-				Topics:   0,
-				Contacts: 0,
+				Topics:   2,
+				Contacts: 1,
 				Clients:  0,
 				Sessions: 0,
-				Total:    5,
+				Adrs:     3,
+				Runbooks: 2,
+				Ideas:    4,
+				Total:    17,
 			},
 		},
 	})
@@ -80,7 +83,11 @@ func TestPersonalWikiModelMapsDiagnostics(t *testing.T) {
 		t.Fatalf("unexpected samples: deferred=%d excluded=%d",
 			len(model.Diagnostics.Sources.DeferredSamples), len(model.Diagnostics.Sources.ExcludedSamples))
 	}
-	if model.Diagnostics.Collections.Projects != 5 || model.Diagnostics.Collections.Total != 5 {
+	if model.Diagnostics.Collections.Projects != 5 ||
+		model.Diagnostics.Collections.Adrs == nil || *model.Diagnostics.Collections.Adrs != 3 ||
+		model.Diagnostics.Collections.Runbooks == nil || *model.Diagnostics.Collections.Runbooks != 2 ||
+		model.Diagnostics.Collections.Ideas == nil || *model.Diagnostics.Collections.Ideas != 4 ||
+		model.Diagnostics.Collections.Total != 17 {
 		t.Fatalf("unexpected collection counts: %+v", model.Diagnostics.Collections)
 	}
 }

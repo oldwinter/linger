@@ -9495,6 +9495,11 @@
   "wiki": {
     "addSource": "添加来源",
     "addSourceBeforeRefresh": "请先添加来源再刷新 Wiki。",
+    "adrCount": {
+      "other": "{count} 篇架构决策"
+    },
+    "adrFiles": "架构决策文件",
+    "adrs": "架构决策",
     "afterAQuietStretch": "{name}，经过一段安静的间隔",
     "allPagesHidden": "这个集合中的所有页面都已隐藏。",
     "alreadyUpToDate": "你的 Wiki 已是最新。",
@@ -9551,6 +9556,34 @@
     "curationSectionPlaceholder": "例如 Overview、Open Work 或 i3",
     "dailyReport": "日报",
     "deletePage": "删除 {title}",
+    "devSourcesAction": "研发来源",
+    "devSourcesActionHint": "配置个人 Wiki 的研发与创作来源白名单过滤规则",
+    "devSourcesAllowedDomains": "允许的网页剪藏域名",
+    "devSourcesAllowedDomainsHint": "可选域名白名单（每行一个）。留空表示允许全部域名。",
+    "devSourcesAllowedDomainsPlaceholder": "postgresql.org",
+    "devSourcesAllowedRepos": "允许的 GitHub 仓库",
+    "devSourcesAllowedReposHint": "可选 owner/repo 白名单（每行一个）。留空表示允许全部仓库。",
+    "devSourcesAllowedReposPlaceholder": "oldwinter/linger",
+    "devSourcesBlockedExtensions": "额外拦截的文件后缀",
+    "devSourcesBlockedExtensionsHint": "以逗号分隔的后缀名，在内置补丁、日志与二进制黑名单基础上额外过滤。",
+    "devSourcesBlockedExtensionsPlaceholder": "snap, har",
+    "devSourcesDescription": "选择允许进入 Wiki 的高价值工程与研究来源，同时自动过滤补丁、临时构建产物与低信息密度噪音。",
+    "devSourcesEnabledKinds": "已启用的来源适配器",
+    "devSourcesInvalidBounds": "单篇来源上限须在 1 到 4096 KiB 之间，最小正文字节数须在 0 到 10000 之间。",
+    "devSourcesKindAgentReport": "Agent 定稿 Markdown 报告",
+    "devSourcesKindGithubIssue": "GitHub Issue 摘要",
+    "devSourcesKindGithubPr": "GitHub PR 摘要",
+    "devSourcesKindWebClip": "精选网页剪藏",
+    "devSourcesLoadFailed": "无法加载研发来源白名单。",
+    "devSourcesMaxContentKb": "单篇来源大小上限（KiB）",
+    "devSourcesMinProseBytes": "最小正文阈值（字节）",
+    "devSourcesRequireFinalized": "仅接收定稿的 Agent 报告",
+    "devSourcesRequireFinalizedHint": "自动跳过未标记为定稿的草稿、WIP 与临时文件。",
+    "devSourcesSave": "保存白名单",
+    "devSourcesSaveFailed": "无法保存研发来源白名单。",
+    "devSourcesSaved": "研发来源白名单已保存。",
+    "devSourcesSaving": "正在保存…",
+    "devSourcesTitle": "研发来源白名单",
     "diagAllSourcesClean": "所有已绑定来源均已同步，没有被跳过的文件。",
     "diagBatchDeferredHint": "其余变更已排入下一批刷新。",
     "diagCollectionsLabel": "各集合页面：",
@@ -9620,14 +9653,23 @@
     "employment": "工作经历",
     "expandMeetings": "展开会议",
     "filterCollection": "筛选 {label}",
+    "filteredAdrCount": {
+      "other": "{shown} / {count} 篇架构决策"
+    },
     "filteredCompanyCount": {
       "other": "显示 {shown} / {count} 家公司"
+    },
+    "filteredIdeaCount": {
+      "other": "{shown} / {count} 个灵感"
     },
     "filteredPersonCount": {
       "other": "显示 {shown} / {count} 位人物"
     },
     "filteredProjectCount": {
       "other": "显示 {shown} / {count} 个项目"
+    },
+    "filteredRunbookCount": {
+      "other": "{shown} / {count} 篇运维手册"
     },
     "filteredTopicCount": {
       "other": "显示 {shown} / {count} 个主题"
@@ -9644,6 +9686,11 @@
     "howAnotherMeIntroducesYou": "Another Me 会如何介绍你",
     "howAnotherMeTellsYourLife": "Another Me 会如何讲述你的经历",
     "hybridMatchBadge": "混合命中",
+    "ideaCount": {
+      "other": "{count} 个灵感"
+    },
+    "ideaFiles": "灵感文件",
+    "ideas": "灵感",
     "introduceInRoom": "在 Room 中介绍你",
     "introducedInRoom": "已在 {room} 中介绍。",
     "keep": "保留",
@@ -9674,14 +9721,21 @@
     "mentionedBy": "被提到",
     "moreWikiPageActions": "更多 Wiki 页面操作",
     "next": "接下来",
+    "noAdrs": "还没有架构决策。",
+    "noAdrsMatch": "没有匹配“{query}”的架构决策。",
     "noCompanies": "还没有公司。",
     "noCompaniesMatch": "没有与“{query}”匹配的公司。",
     "noDailyReports": "还没有日报。",
+    "noGeneratedAdrs": "还没有生成的架构决策。",
     "noGeneratedCompanies": "还没有生成的公司。",
+    "noGeneratedIdeas": "还没有生成的灵感。",
     "noGeneratedPages": "还没有生成的页面。",
     "noGeneratedPeople": "还没有生成的人物。",
     "noGeneratedProjects": "还没有生成的项目。",
+    "noGeneratedRunbooks": "还没有生成的运维手册。",
     "noGeneratedTopics": "还没有生成的主题。",
+    "noIdeas": "还没有灵感。",
+    "noIdeasMatch": "没有匹配“{query}”的灵感。",
     "noMeetings": "还没有已结束的会议。",
     "noPagesMatch": "没有页面匹配“{query}”。",
     "noPeople": "还没有人物。",
@@ -9689,6 +9743,8 @@
     "noProjects": "还没有项目。",
     "noProjectsMatch": "没有与“{query}”匹配的项目。",
     "noRecentlyOpenedPages": "最近没有打开过的页面",
+    "noRunbooks": "还没有运维手册。",
+    "noRunbooksMatch": "没有匹配“{query}”的运维手册。",
     "noTopics": "还没有主题。",
     "noTopicsMatch": "没有与“{query}”匹配的主题。",
     "notPublished": "这个页面没有发布。",
@@ -9698,13 +9754,13 @@
     "oneMonthAgo": "一个月前",
     "oneYearAgo": "一年前",
     "openComputerSettings": "打开设置 › 电脑",
-    "openSystemModelsSettings": "打开设置 › 后台模型",
     "openDaily": "打开 {day} 的日报",
     "openDailyFromOneMonthAgo": "打开一个月前的日报（{day}）",
     "openDailyFromOneYearAgo": "打开一年前的日报（{day}）",
     "openLibraryPages": "打开资料库页面",
     "openMeetings": "打开会议",
     "openPage": "打开页面",
+    "openSystemModelsSettings": "打开设置 › 后台模型",
     "openTimelineToRead": "打开时间线阅读这份报告。",
     "openWeekly": "打开 {day} 的周报",
     "organization": "组织",
@@ -9758,10 +9814,17 @@
     "retryMeetings": "重试加载会议",
     "retryProfile": "重试加载个人资料",
     "retryWiki": "重试加载 Wiki",
+    "runbookCount": {
+      "other": "{count} 篇运维手册"
+    },
+    "runbookFiles": "运维手册文件",
+    "runbooks": "运维手册",
+    "searchAdrs": "搜索架构决策",
     "searchCollectionCount": {
       "other": "{count} 个集合"
     },
     "searchCompanies": "搜索公司",
+    "searchIdeas": "搜索灵感",
     "searchMatchCount": {
       "other": "{count} 个匹配"
     },
@@ -9773,6 +9836,7 @@
     "searchPeople": "搜索人物",
     "searchProjects": "搜索项目",
     "searchResults": "搜索结果",
+    "searchRunbooks": "搜索运维手册",
     "searchTopics": "搜索主题",
     "searchWikiPages": "搜索 Wiki 页面",
     "searchWikiPlaceholder": "搜索全部集合中的页面…",

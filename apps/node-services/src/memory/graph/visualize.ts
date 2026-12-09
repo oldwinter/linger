@@ -13,6 +13,9 @@ const TYPE_COLORS: Record<string, string> = {
   contact: "#ec4899",
   project: "#10b981",
   topic: "#8b5cf6",
+  adr: "#0ea5e9",
+  runbook: "#ef4444",
+  idea: "#eab308",
 };
 
 /**
@@ -78,6 +81,9 @@ function nodeCategory(id: string): string {
   if (root === "contacts") return "Contact";
   if (root === "projects") return "Project";
   if (root === "topics") return "Topic";
+  if (root === "adrs") return "ADR";
+  if (root === "runbooks") return "Runbook";
+  if (root === "ideas") return "Idea";
   return "Other";
 }
 

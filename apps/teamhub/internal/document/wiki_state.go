@@ -78,6 +78,9 @@ type WikiCollectionCounts struct {
 	Contacts int
 	Clients  int
 	Sessions int
+	Adrs     int
+	Runbooks int
+	Ideas    int
 	Total    int
 }
 
@@ -374,6 +377,9 @@ func LoadWikiRefreshDiagnostics(ctx context.Context, tx pgx.Tx, tenantID, ownerA
 		count(*) FILTER (WHERE page.page_key LIKE 'contacts/%'),
 		count(*) FILTER (WHERE page.page_key LIKE 'clients/%'),
 		count(*) FILTER (WHERE page.page_key LIKE 'sessions/%'),
+		count(*) FILTER (WHERE page.page_key LIKE 'adrs/%'),
+		count(*) FILTER (WHERE page.page_key LIKE 'runbooks/%'),
+		count(*) FILTER (WHERE page.page_key LIKE 'ideas/%'),
 		count(*)
 		FROM document_wiki_pages page
 		JOIN documents document ON document.id=page.document_id
@@ -390,6 +396,9 @@ func LoadWikiRefreshDiagnostics(ctx context.Context, tx pgx.Tx, tenantID, ownerA
 		&diag.Collections.Contacts,
 		&diag.Collections.Clients,
 		&diag.Collections.Sessions,
+		&diag.Collections.Adrs,
+		&diag.Collections.Runbooks,
+		&diag.Collections.Ideas,
 		&diag.Collections.Total,
 	); err != nil {
 		return WikiRefreshDiagnostics{}, err

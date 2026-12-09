@@ -3702,6 +3702,77 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
         '404':
           $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tenants/{tenantId}/personal-wiki/dev-sources/policy:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      tags: [Personal Wiki]
+      operationId: getPersonalWikiDevSourcePolicy
+      summary: Read the authenticated Human's developer source whitelist policy for Personal Wiki ingestion.
+      responses:
+        '200':
+          description: Current persisted or default developer source whitelist policy.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/personal-wiki.yaml#/components/schemas/WikiDevSourcePolicy'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+    put:
+      tags: [Personal Wiki]
+      operationId: putPersonalWikiDevSourcePolicy
+      summary: Save the authenticated Human's developer source whitelist policy for Personal Wiki ingestion.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/personal-wiki.yaml#/components/schemas/UpdateWikiDevSourcePolicyRequest'
+      responses:
+        '200':
+          description: Updated developer source whitelist policy.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/personal-wiki.yaml#/components/schemas/WikiDevSourcePolicy'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tenants/{tenantId}/personal-wiki/dev-sources:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    post:
+      tags: [Personal Wiki]
+      operationId: ingestPersonalWikiDevSource
+      summary: Evaluate a developer source against the whitelist policy and ingest it into the Personal Wiki.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/personal-wiki.yaml#/components/schemas/IngestWikiDevSourceRequest'
+      responses:
+        '200':
+          description: Evaluation and ingestion outcome for the submitted developer source.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/personal-wiki.yaml#/components/schemas/IngestWikiDevSourceResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '413':
+          $ref: '../components/common.yaml#/components/responses/PayloadTooLarge'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/memory:
     parameters:
       - $ref: '#/components/parameters/TenantId'

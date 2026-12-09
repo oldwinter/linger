@@ -44,9 +44,13 @@ function fixture(type = "topic") {
             ? "2026-09-28"
             : f === "source_kind"
               ? "room"
-              : f === "session_id"
-                ? "room_one"
-                : "Alpha",
+              : f === "adr_status"
+                ? "accepted"
+                : f === "maturity"
+                  ? "exploring"
+                  : f === "session_id"
+                    ? "room_one"
+                    : "Alpha",
       ]),
   );
   const payload = {
@@ -1379,5 +1383,210 @@ describe("the page a writer sees", () => {
     expect(
       next.split("## Interaction History\n\n")[1]!.split("\n").slice(0, 2),
     ).toEqual(["- Call 4 [R2]", "- Call 1 [R1]"]);
+  });
+});
+
+describe("Developer and creator collection schemas (adr, runbook, idea)", () => {
+  const created = new Date("2026-12-09T00:00:00Z");
+
+  it("renders and validates adr, runbook, and idea pages with strict enum fields", () => {
+    const adr = renderWikiPage(
+      "adrs/river-over-parallel-broker.md",
+      {
+        title: "River Over Parallel Broker",
+        description: "Keep background jobs inside PostgreSQL River.",
+        fields: {
+          adr_title: "River Over Parallel Broker",
+          adr_status: "accepted",
+          aliases: ["ADR-001"],
+        },
+        sections: {
+          Context: {
+            text: "Running a separate queue doubles operational overhead. [[source:raw:S1]]",
+            reason: "Initial architecture decision.",
+          },
+          Decision: {
+            text: "Use PostgreSQL River for durable job execution. [[source:raw:S1]]",
+            reason: "Initial architecture decision.",
+          },
+          "Alternatives Considered": [
+            {
+              text: "Redis Streams adds another stateful service [[source:raw:S1]]",
+            },
+          ],
+          Consequences: {
+            text: "Single transactional backup and fewer failure modes. [[source:raw:S1]]",
+            reason: "Initial architecture decision.",
+          },
+          Related: [],
+        },
+        source_refs: ["raw:S1"],
+        relations: {},
+      },
+      references,
+      undefined,
+      created,
+    );
+    expect(() =>
+      validateWikiPageTemplate(
+        "adrs/river-over-parallel-broker.md",
+        adr,
+        references,
+      ),
+    ).not.toThrow();
+    expect(adr).toContain('"adr_status": "accepted"');
+    expect(adr).toContain("## Decision");
+
+    const runbook = renderWikiPage(
+      "runbooks/migration-collision-recovery.md",
+      {
+        title: "Migration Collision Recovery",
+        description: "How to renumber colliding SQL migrations safely.",
+        fields: {
+          runbook_name: "Migration Collision Recovery",
+          scope: "TeamHub PostgreSQL migrations",
+          aliases: [],
+        },
+        sections: {
+          "Trigger And Symptoms": {
+            text: "Two PRs create the same sequence number. [[source:raw:S1]]",
+            reason: "Initial runbook.",
+          },
+          "Root Cause And Pitfalls": {
+            text: "Parallel branches pick max+1 before rebase. [[source:raw:S1]]",
+            reason: "Initial runbook.",
+          },
+          Procedure: [
+            {
+              text: "Fetch origin/main and rename to latest max+1 [[source:raw:S1]]",
+            },
+          ],
+          "Verification And Rollback": {
+            text: "Run test-migration-history.sh to verify monotonic numbering. [[source:raw:S1]]",
+            reason: "Initial runbook.",
+          },
+          Related: [],
+        },
+        source_refs: ["raw:S1"],
+        relations: {},
+      },
+      references,
+      undefined,
+      created,
+    );
+    expect(() =>
+      validateWikiPageTemplate(
+        "runbooks/migration-collision-recovery.md",
+        runbook,
+        references,
+      ),
+    ).not.toThrow();
+    expect(runbook).toContain("## Procedure");
+
+    const idea = renderWikiPage(
+      "ideas/cross-bot-wiki-proposals.md",
+      {
+        title: "Cross-Bot Wiki Proposals",
+        description: "Let specialized agents propose incremental Wiki updates.",
+        fields: {
+          idea_name: "Cross-Bot Wiki Proposals",
+          maturity: "exploring",
+          aliases: [],
+        },
+        sections: {
+          "Problem And Opportunity": {
+            text: "Audit findings stay trapped in chat threads. [[source:raw:S1]]",
+            reason: "Initial idea.",
+          },
+          "Core Concept": {
+            text: "Agents submit structured claim proposals reviewed by the Human. [[source:raw:S1]]",
+            reason: "Initial idea.",
+          },
+          "Open Questions And Experiments": [
+            {
+              text: "How should accepted proposals trigger incremental refresh? [[source:raw:S1]]",
+            },
+          ],
+          Related: [],
+        },
+        source_refs: ["raw:S1"],
+        relations: {},
+      },
+      references,
+      undefined,
+      created,
+    );
+    expect(() =>
+      validateWikiPageTemplate(
+        "ideas/cross-bot-wiki-proposals.md",
+        idea,
+        references,
+      ),
+    ).not.toThrow();
+    expect(idea).toContain('"maturity": "exploring"');
+  });
+
+  it("rejects invalid adr_status and idea maturity values", () => {
+    expect(() =>
+      renderWikiPage(
+        "adrs/bad-status.md",
+        {
+          title: "Bad Status",
+          description: "Invalid status.",
+          fields: {
+            adr_title: "Bad Status",
+            adr_status: "shipped",
+            aliases: [],
+          },
+          sections: {
+            Context: { text: "Context [[source:raw:S1]]", reason: "init" },
+            Decision: { text: "Decision [[source:raw:S1]]", reason: "init" },
+            "Alternatives Considered": [],
+            Consequences: {
+              text: "Consequences [[source:raw:S1]]",
+              reason: "init",
+            },
+            Related: [],
+          },
+          source_refs: ["raw:S1"],
+          relations: {},
+        },
+        references,
+        undefined,
+        created,
+      ),
+    ).toThrow(/adr_status/);
+
+    expect(() =>
+      renderWikiPage(
+        "ideas/bad-maturity.md",
+        {
+          title: "Bad Maturity",
+          description: "Invalid maturity.",
+          fields: {
+            idea_name: "Bad Maturity",
+            maturity: "launched",
+            aliases: [],
+          },
+          sections: {
+            "Problem And Opportunity": {
+              text: "Problem [[source:raw:S1]]",
+              reason: "init",
+            },
+            "Core Concept": {
+              text: "Concept [[source:raw:S1]]",
+              reason: "init",
+            },
+            "Open Questions And Experiments": [],
+            Related: [],
+          },
+          source_refs: ["raw:S1"],
+          relations: {},
+        },
+        references,
+        undefined,
+        created,
+      ),
+    ).toThrow(/maturity/);
   });
 });

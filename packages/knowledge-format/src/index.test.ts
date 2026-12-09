@@ -6,6 +6,12 @@ import {
   setOkfRootIndexVersion,
   validateOkfDocument,
 } from "./index.js";
+import {
+  ADR_STATUS_VALUES,
+  ENTITY_SECTIONS,
+  IDEA_MATURITY_VALUES,
+  PERSONAL_WIKI_ENTITY_DIRECTORIES,
+} from "./sections.js";
 
 describe("validateOkfDocument", () => {
   it.each([
@@ -240,5 +246,32 @@ sources:
       );
       expect(normalizeOkfMarkdown(`\uFEFFplain text`)).toBe("plain text");
     });
+  });
+
+  it("exposes Personal Wiki developer and creator collection section markers", () => {
+    expect(PERSONAL_WIKI_ENTITY_DIRECTORIES).toEqual([
+      "projects",
+      "topics",
+      "contacts",
+      "clients",
+      "adrs",
+      "runbooks",
+      "ideas",
+    ]);
+    expect(ADR_STATUS_VALUES).toEqual([
+      "proposed",
+      "accepted",
+      "superseded",
+      "deprecated",
+    ]);
+    expect(IDEA_MATURITY_VALUES).toEqual([
+      "seed",
+      "exploring",
+      "validated",
+      "parked",
+    ]);
+    expect(ENTITY_SECTIONS.adrDecision).toBe("Decision");
+    expect(ENTITY_SECTIONS.runbookProcedure).toBe("Procedure");
+    expect(ENTITY_SECTIONS.ideaConcept).toBe("Core Concept");
   });
 });
