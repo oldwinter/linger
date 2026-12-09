@@ -1,5 +1,3 @@
-//go:build corebridge
-
 package i18n
 
 import (

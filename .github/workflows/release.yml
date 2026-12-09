@@ -34,7 +34,6 @@ env:
   LINGER_NATIVE_DEPS_URL: ${{ secrets.LINGER_NATIVE_DEPS_URL || vars.LINGER_NATIVE_DEPS_URL || 'https://github.com/simplexai-labs/linger/releases/download/native-deps' }}
   APPLE_CODESIGN_VERSION: 0.29.0
   APPLE_CODESIGN_SHA256: dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
-  MYGO_VERSION: v0.10.1-0.20261123162213-5fe46f2dd0be
 
 jobs:
   prepare:
@@ -311,16 +310,15 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - id: mobile-gradle-cache
+      - id: mobile-hybrid-gradle-cache
         uses: actions/cache/restore@v6
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: mobile-gradle-${{ runner.os }}-${{ env.MYGO_VERSION }}-${{ hashFiles('mobile/go.sum', 'mobile/mygo.json') }}
+          key: mobile-hybrid-gradle-${{ runner.os }}-${{ hashFiles('mobile/android/gradle/libs.versions.toml', 'mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/build.gradle.kts', 'mobile/android/app/build.gradle.kts') }}
           restore-keys: |
-            mobile-gradle-${{ runner.os }}-${{ env.MYGO_VERSION }}-
-            mobile-gradle-${{ runner.os }}-
+            mobile-hybrid-gradle-${{ runner.os }}-
       - name: Install Android SDK platform, build-tools, NDK & CMake
         timeout-minutes: 15
         run: |
@@ -339,18 +337,16 @@ jobs:
             "ndk;27.2.12479018" \
             "cmake;3.22.1"
           echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
-      - name: Cache pinned MyGo CLI
-        id: mygo-cache
-        uses: actions/cache@v6
-        with:
-          path: ~/go/bin/mygo
-          key: mygo-${{ runner.os }}-${{ runner.arch }}-${{ env.MYGO_VERSION }}
-      - name: Install pinned MyGo CLI
-        if: steps.mygo-cache.outputs.cache-hit != 'true'
-        run: go install "github.com/egoist/mygo/cmd/mygo@${MYGO_VERSION}"
+      - name: Build arm64-v8a liblingercore.so and verify 16 KB ELF alignment
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          go -C mobile mod download
+          bash mobile/scripts/build-android-core.sh arm64-v8a
+          bash mobile/scripts/check-hybrid-v2.sh --verify-elf mobile/android/app/src/main/jniLibs/arm64-v8a/liblingercore.so
       - name: Build Android ARM64 APK
         timeout-minutes: 30
-        working-directory: mobile
+        working-directory: mobile/android
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -358,45 +354,70 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          # Gradle 9 rejects read-only subproject directories in Go's module cache.
-          go mod download
-          chmod -R u+w "$(go env GOMODCACHE)/github.com/egoist"
+          chmod +x gradlew
           umask 077
+          keystore="$RUNNER_TEMP/release-keystore.p12"
+          init_script="$(mktemp /tmp/linger-gradle-mirror.XXXXXX.gradle)"
+          trap 'rm -f "$init_script" "$keystore"' EXIT
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            base64 -d <<<"$ANDROID_KEYSTORE_BASE64" >.release-keystore.p12
-            export MYGO_ANDROID_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
-            if [ -n "$ANDROID_KEY_PASSWORD" ]; then
-              export MYGO_ANDROID_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
-            fi
+            base64 -d <<<"$ANDROID_KEYSTORE_BASE64" >"$keystore"
+            export ANDROID_KEYSTORE_PATH="$keystore"
           fi
-          node -e '
-            const fs = require("fs");
-            const cfg = JSON.parse(fs.readFileSync("mygo.json", "utf8"));
-            cfg.version = process.env.RELEASE_VERSION;
-            if (process.env.ANDROID_KEYSTORE_BASE64) {
-              cfg.android = cfg.android || {};
-              cfg.android.keystore = ".release-keystore.p12";
-              if (process.env.ANDROID_KEY_ALIAS) {
-                cfg.android.keyAlias = process.env.ANDROID_KEY_ALIAS;
+          cat >"$init_script" <<'EOF'
+          beforeSettings { settings ->
+            settings.pluginManagement {
+              repositories {
+                google {
+                  content {
+                    includeGroupByRegex("com\\.android.*")
+                    includeGroupByRegex("com\\.google.*")
+                    includeGroupByRegex("androidx.*")
+                  }
+                }
+                maven {
+                  name = "GoogleMavenCentralMirror"
+                  url = java.net.URI.create("https://maven-central.storage-download.googleapis.com/maven2")
+                }
               }
             }
-            fs.writeFileSync("mygo.json", JSON.stringify(cfg, null, 2) + "\n");
-          '
-          mygo build -platform android/arm64
-          mkdir -p "$RELEASE_OUT/assets"
-          apks=(dist/android/*.apk)
-          if [ "${#apks[@]}" -ne 1 ] || [ ! -f "${apks[0]}" ]; then
-            echo "::error::Expected one built APK under mobile/dist/android, found: ${apks[*]}"
+            settings.dependencyResolutionManagement {
+              repositories {
+                google()
+                maven {
+                  name = "GoogleMavenCentralMirror"
+                  url = java.net.URI.create("https://maven-central.storage-download.googleapis.com/maven2")
+                }
+                maven {
+                  name = "JitPackLiveKitAudioSwitch"
+                  url = java.net.URI.create("https://jitpack.io")
+                  content {
+                    includeGroup("com.github.davidliu")
+                  }
+                }
+              }
+            }
+          }
+          EOF
+          ./gradlew --no-daemon --max-workers=2 --init-script "$init_script" \
+            -Dorg.gradle.internal.repository.max.retries=5 \
+            -Dorg.gradle.internal.repository.initial.backoff=2000 \
+            "-PlingerVersionName=${RELEASE_VERSION}" \
+            :app:assembleRelease
+          apk="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$apk" ]; then
+            echo "::error::Expected release APK at mobile/android/$apk"
             exit 1
           fi
-          cp "${apks[0]}" "$RELEASE_OUT/assets/LingerX-$RELEASE_VERSION-android-arm64.apk"
+          bash ../scripts/check-hybrid-v2.sh --verify-apk "$apk" arm64-v8a
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
+          echo "OK: zipalign -c -P 16 4 passed"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
+          mkdir -p "$RELEASE_OUT/assets"
+          cp "$apk" "$RELEASE_OUT/assets/LingerX-$RELEASE_VERSION-android-arm64.apk"
           ls -lh "$RELEASE_OUT/assets"
       - name: Remove temporary Android signing files
         if: always()
-        working-directory: mobile
-        run: |
-          rm -f .release-keystore.p12
-          git checkout -- mygo.json
+        run: rm -f "$RUNNER_TEMP/release-keystore.p12"
       - uses: actions/cache/save@v6
         if: success() && github.ref == 'refs/heads/main' && steps.mobile-go-cache.outputs.cache-hit != 'true'
         with:
@@ -405,12 +426,12 @@ jobs:
             ~/.cache/go-build
           key: ${{ steps.mobile-go-cache.outputs.cache-primary-key }}
       - uses: actions/cache/save@v6
-        if: success() && github.ref == 'refs/heads/main' && steps.mobile-gradle-cache.outputs.cache-hit != 'true'
+        if: success() && github.ref == 'refs/heads/main' && steps.mobile-hybrid-gradle-cache.outputs.cache-hit != 'true'
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ steps.mobile-gradle-cache.outputs.cache-primary-key }}
+          key: ${{ steps.mobile-hybrid-gradle-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.RELEASE_VERSION }}-android-arm64.apk
@@ -588,8 +609,9 @@ jobs:
             --keep-latest desktop-downloads-linux-x64- \
             --keep-latest desktop-downloads-win32-x64- \
             --keep-latest mobile-go-Linux-X64- \
-            --keep-latest mobile-gradle-Linux- \
-            --keep-latest mygo-Linux-X64- \
+            --keep-latest mobile-hybrid-gradle-Linux- \
+            --drop-prefix mobile-gradle-Linux- \
+            --drop-prefix mygo-Linux-X64- \
             --drop-prefix setup-go-Linux-x64-ubuntu26- \
             --drop-if-present node-cache-Linux-x64-pnpm-:node-modules-Linux-X64- \
             --drop-if-present setup-go-Linux-x64-ubuntu24-:mobile-go-Linux-X64- \

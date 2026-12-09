@@ -1,0 +1,1126 @@
+package dev.oldwinter.lingerx.ui.screens
+
+import androidx.annotation.StringRes
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.ActorDto
+import dev.oldwinter.lingerx.core.ActorRefDto
+import dev.oldwinter.lingerx.core.MessageDto
+import dev.oldwinter.lingerx.core.RemoteDocumentDto
+import dev.oldwinter.lingerx.core.ResolvedAvatarDto
+import dev.oldwinter.lingerx.core.RoomAdminController
+import dev.oldwinter.lingerx.core.RoomHistoryShareDto
+import dev.oldwinter.lingerx.core.RoomInspectDto
+import dev.oldwinter.lingerx.core.RoomInspectorUiState
+import dev.oldwinter.lingerx.core.RoomListItemDto
+import dev.oldwinter.lingerx.core.RoomMemberDto
+import dev.oldwinter.lingerx.core.RoomOrganizationEngine
+import dev.oldwinter.lingerx.core.TeamMdDocumentDto
+import dev.oldwinter.lingerx.ui.components.TownActorAvatar
+import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownHairline
+import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownMarkdown
+import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
+import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
+import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
+import dev.oldwinter.lingerx.ui.components.TownTabItem
+import dev.oldwinter.lingerx.ui.components.TownTextField
+import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
+import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
+import dev.oldwinter.lingerx.ui.theme.TownTheme
+import dev.oldwinter.lingerx.ui.theme.tabular
+
+private enum class InspectorTab(@param:StringRes val labelRes: Int) {
+    SETTINGS(R.string.room_admin_tab_settings),
+    MEMBERS(R.string.room_admin_tab_members),
+    PINS_DOCS(R.string.room_admin_tab_pins_docs),
+    CHARTER(R.string.room_admin_tab_charter_shares),
+}
+
+@Composable
+fun RoomInspectorScreen(
+    roomId: String,
+    fallbackRoom: RoomListItemDto?,
+    availableActors: List<ActorDto>,
+    actorAvatars: Map<String, ResolvedAvatarDto>,
+    currentActorId: String?,
+    demoMode: Boolean,
+    controller: RoomAdminController,
+    onBack: () -> Unit,
+    onJumpToMessage: (messageId: String) -> Unit,
+    onShowToast: (message: String) -> Unit,
+    modifier: Modifier = Modifier,
+    onOpenDocument: (docId: String, title: String) -> Unit = { _, _ -> },
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    val ui by controller.inspector.collectAsState()
+
+    var selectedTab by remember(roomId) { mutableStateOf(InspectorTab.SETTINGS) }
+    var removeMemberTarget by remember { mutableStateOf<RoomMemberDto?>(null) }
+    var revokeShareTarget by remember { mutableStateOf<RoomHistoryShareDto?>(null) }
+
+    LaunchedEffect(roomId) {
+        controller.loadInspector(roomId)
+    }
+
+    val inspect = ui.inspect?.takeIf { it.roomId == roomId }
+    val room = inspect?.room ?: fallbackRoom
+    val mergedAvatars = remember(actorAvatars, inspect?.actorAvatars) {
+        actorAvatars + inspect?.actorAvatars.orEmpty()
+    }
+    val copiedToast = stringResource(R.string.common_copied)
+
+    fun copyText(text: String) {
+        if (text.isBlank()) return
+        clipboard.setText(AnnotatedString(text))
+        haptics?.confirm()
+        onShowToast(copiedToast)
+    }
+
+    val tabs = listOf(
+        TownTabItem(InspectorTab.SETTINGS.name, stringResource(InspectorTab.SETTINGS.labelRes)),
+        TownTabItem(
+            InspectorTab.MEMBERS.name,
+            stringResource(InspectorTab.MEMBERS.labelRes),
+            count = inspect?.members?.size?.takeIf { it > 0 },
+        ),
+        TownTabItem(
+            InspectorTab.PINS_DOCS.name,
+            stringResource(InspectorTab.PINS_DOCS.labelRes),
+            count = inspect?.let { it.pins.size + it.documents.size }?.takeIf { it > 0 },
+        ),
+        TownTabItem(
+            InspectorTab.CHARTER.name,
+            stringResource(InspectorTab.CHARTER.labelRes),
+            count = inspect?.shares?.count { !it.revoked }?.takeIf { it > 0 },
+        ),
+    )
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.canvas),
+    ) {
+        // Header bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.canvasFlush)
+                .statusBarsPadding()
+                .padding(start = 4.dp, end = 6.dp, top = 4.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TownCompactIconButton(
+                iconRes = R.drawable.ic_town_back,
+                contentDescription = stringResource(R.string.chat_back_a11y),
+                onClick = {
+                    haptics?.tick()
+                    onBack()
+                },
+            )
+            if (room != null) {
+                TownRoomAvatar(
+                    room = room,
+                    actorAvatars = mergedAvatars,
+                    size = 30.dp,
+                    cutoutColor = colors.canvasFlush,
+                )
+                Spacer(Modifier.width(10.dp))
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = room?.name?.ifBlank { roomId } ?: stringResource(R.string.room_admin_inspector_title),
+                        style = TownTheme.typography.subScreenTitle,
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (room?.isArchived == true) {
+                        TownBadge(label = stringResource(R.string.room_admin_archived_badge))
+                    }
+                }
+                Text(
+                    text = stringResource(R.string.room_admin_inspector_title),
+                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                    color = colors.inkMuted,
+                    maxLines = 1,
+                )
+            }
+            if (ui.loading) {
+                Box(
+                    modifier = Modifier.size(TownTheme.spacing.touchTarget),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = colors.inkMuted,
+                    )
+                }
+            } else {
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_refresh,
+                    contentDescription = stringResource(R.string.common_refresh),
+                    onClick = {
+                        haptics?.tick()
+                        controller.loadInspector(roomId, preserveCreatedShare = true)
+                    },
+                )
+            }
+        }
+
+        Box(modifier = Modifier.background(colors.canvasFlush)) {
+            TownUnderlineTabs(
+                tabs = tabs,
+                selectedKey = selectedTab.name,
+                onSelect = { key ->
+                    selectedTab = InspectorTab.entries.firstOrNull { it.name == key } ?: InspectorTab.SETTINGS
+                },
+            )
+        }
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .navigationBarsPadding(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (!ui.error.isNullOrBlank()) {
+                item(key = "inspector_error") {
+                    InspectorErrorBanner(
+                        message = ui.error.orEmpty(),
+                        onRetry = { controller.loadInspector(roomId, preserveCreatedShare = true) },
+                    )
+                }
+            }
+
+            if (ui.loading && inspect == null) {
+                item(key = "inspector_loading") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 32.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.room_admin_inspector_loading),
+                            style = TownTheme.typography.meta,
+                            color = colors.inkMuted,
+                        )
+                    }
+                }
+            } else {
+                when (selectedTab) {
+                    InspectorTab.SETTINGS -> {
+                        item(key = "settings_tab") {
+                            SettingsTabContent(
+                                roomId = roomId,
+                                room = room,
+                                members = inspect?.members.orEmpty(),
+                                roomError = inspect?.errors?.room.orEmpty(),
+                                ui = ui,
+                                currentActorId = currentActorId,
+                                demoMode = demoMode,
+                                onRetry = { controller.loadInspector(roomId, preserveCreatedShare = true) },
+                                onSave = { name, desc -> controller.updateRoom(roomId, name, desc) },
+                                onToggleArchive = { archived ->
+                                    val label = room?.name?.ifBlank { roomId } ?: roomId
+                                    controller.setRoomArchive(roomId, label, archived = archived)
+                                },
+                            )
+                        }
+                    }
+
+                    InspectorTab.MEMBERS -> {
+                        item(key = "members_tab") {
+                            MembersTabContent(
+                                members = inspect?.members.orEmpty(),
+                                availableActors = availableActors,
+                                actorAvatars = mergedAvatars,
+                                membersError = inspect?.errors?.members.orEmpty(),
+                                busyActorId = ui.memberBusyId,
+                                onRetry = { controller.loadInspector(roomId, preserveCreatedShare = true) },
+                                onAddMember = { actor ->
+                                    controller.addMember(roomId, actor.id, actor.displayName)
+                                },
+                                onRequestRemove = { member -> removeMemberTarget = member },
+                            )
+                        }
+                    }
+
+                    InspectorTab.PINS_DOCS -> {
+                        item(key = "pins_docs_tab") {
+                            PinsAndDocsTabContent(
+                                pins = inspect?.pins.orEmpty(),
+                                pinsError = inspect?.errors?.pins.orEmpty(),
+                                documents = inspect?.documents.orEmpty(),
+                                docsError = inspect?.errors?.documents.orEmpty(),
+                                onRetry = { controller.loadInspector(roomId, preserveCreatedShare = true) },
+                                onCopyPin = { pin -> copyText(pin.rawMessage) },
+                                onJumpPin = { pin -> onJumpToMessage(pin.id) },
+                                onClickDoc = { doc -> onOpenDocument(doc.id, doc.title) },
+                            )
+                        }
+                    }
+
+                    InspectorTab.CHARTER -> {
+                        item(key = "charter_shares_tab") {
+                            CharterAndSharesTabContent(
+                                teamMd = inspect?.teamMd,
+                                teamMdError = inspect?.errors?.teamMd.orEmpty(),
+                                shares = inspect?.shares.orEmpty(),
+                                sharesError = inspect?.errors?.shares.orEmpty(),
+                                createdShareUrl = ui.createdShareUrl,
+                                shareBusy = ui.shareBusy,
+                                onRetry = { controller.loadInspector(roomId, preserveCreatedShare = true) },
+                                onCreateShare = { controller.createShare(roomId) },
+                                onCopyUrl = { url -> copyText(url) },
+                                onDismissCreated = { controller.dismissCreatedShare() },
+                                onRequestRevoke = { share -> revokeShareTarget = share },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    removeMemberTarget?.let { target ->
+        val name = target.actor.displayName.ifBlank { target.actor.id }
+        InspectorConfirmSheet(
+            title = stringResource(R.string.room_admin_members_remove_title, name),
+            body = stringResource(R.string.room_admin_members_remove_body, name),
+            confirmLabel = stringResource(R.string.room_admin_members_remove_confirm),
+            onDismiss = { removeMemberTarget = null },
+            onConfirm = {
+                removeMemberTarget = null
+                controller.removeMember(roomId, target.actor.id)
+            },
+        )
+    }
+
+    revokeShareTarget?.let { target ->
+        val label = target.roomName.ifBlank { target.id }
+        InspectorConfirmSheet(
+            title = stringResource(R.string.room_admin_shares_revoke_title),
+            body = stringResource(R.string.room_admin_shares_revoke_body, label),
+            confirmLabel = stringResource(R.string.room_admin_shares_revoke_confirm),
+            onDismiss = { revokeShareTarget = null },
+            onConfirm = {
+                revokeShareTarget = null
+                controller.revokeShare(roomId, target.id)
+            },
+        )
+    }
+}
+
+@Composable
+private fun SettingsTabContent(
+    roomId: String,
+    room: RoomListItemDto?,
+    members: List<RoomMemberDto>,
+    roomError: String,
+    ui: RoomInspectorUiState,
+    currentActorId: String?,
+    demoMode: Boolean,
+    onRetry: () -> Unit,
+    onSave: (name: String, description: String) -> Unit,
+    onToggleArchive: (archived: Boolean) -> Unit,
+) {
+    val colors = TownTheme.colors
+    var editName by remember(roomId, room?.name) { mutableStateOf(room?.name.orEmpty()) }
+    var editDesc by remember(roomId, room?.description) { mutableStateOf(room?.description.orEmpty()) }
+    val isArchived = room?.isArchived == true
+    val canArchive = remember(currentActorId, demoMode, room, members) {
+        RoomOrganizationEngine.canManageRoomArchive(currentActorId, demoMode, room, members)
+    }
+    val hasChanges = editName.trim() != room?.name.orEmpty().trim() ||
+        editDesc.trim() != room?.description.orEmpty().trim()
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (roomError.isNotBlank()) {
+            InspectorErrorBanner(message = roomError, onRetry = onRetry)
+        }
+
+        InspectorSectionCard(title = stringResource(R.string.room_admin_settings_section)) {
+            TownTextField(
+                value = editName,
+                onValueChange = { editName = it },
+                label = stringResource(R.string.room_admin_settings_name_label),
+                placeholder = stringResource(R.string.room_admin_settings_name_placeholder),
+                singleLine = true,
+                enabled = !ui.savingSettings && !isArchived,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+            )
+            TownTextField(
+                value = editDesc,
+                onValueChange = { editDesc = it },
+                label = stringResource(R.string.room_admin_settings_topic_label),
+                placeholder = stringResource(R.string.room_admin_settings_topic_placeholder),
+                singleLine = false,
+                maxLines = 4,
+                enabled = !ui.savingSettings && !isArchived,
+            )
+            TownPrimaryButton(
+                label = stringResource(R.string.room_admin_settings_save),
+                enabled = !isArchived && editName.isNotBlank() && hasChanges,
+                loading = ui.savingSettings,
+                onClick = { onSave(editName, editDesc) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        if (canArchive) {
+            InspectorSectionCard(title = stringResource(R.string.room_admin_settings_lifecycle_section)) {
+                Text(
+                    text = stringResource(
+                        if (isArchived) {
+                            R.string.room_admin_settings_archived_hint
+                        } else {
+                            R.string.room_admin_settings_archive_hint
+                        },
+                    ),
+                    style = TownTheme.typography.meta,
+                    color = colors.inkMuted,
+                )
+                if (isArchived) {
+                    TownPrimaryButton(
+                        label = stringResource(R.string.room_admin_restore_action),
+                        loading = ui.archiveBusy,
+                        leadingIconRes = R.drawable.ic_town_refresh,
+                        onClick = { onToggleArchive(false) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    TownSecondaryButton(
+                        label = stringResource(R.string.room_admin_archive_action),
+                        loading = ui.archiveBusy,
+                        leadingIconRes = R.drawable.ic_town_archive,
+                        onClick = { onToggleArchive(true) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MembersTabContent(
+    members: List<RoomMemberDto>,
+    availableActors: List<ActorDto>,
+    actorAvatars: Map<String, ResolvedAvatarDto>,
+    membersError: String,
+    busyActorId: String?,
+    onRetry: () -> Unit,
+    onAddMember: (ActorDto) -> Unit,
+    onRequestRemove: (RoomMemberDto) -> Unit,
+) {
+    val colors = TownTheme.colors
+    var candidateQuery by remember { mutableStateOf("") }
+
+    val memberIds = remember(members) { members.map { it.actor.id }.toSet() }
+    val allCandidates = remember(availableActors, memberIds) {
+        availableActors
+            .distinctBy { it.id }
+            .filter { it.id.isNotBlank() && !memberIds.contains(it.id) }
+            .sortedBy { it.displayName.lowercase() }
+    }
+    val filteredCandidates = remember(allCandidates, candidateQuery) {
+        val needle = candidateQuery.trim().lowercase()
+        if (needle.isEmpty()) {
+            allCandidates
+        } else {
+            allCandidates.filter {
+                it.displayName.lowercase().contains(needle) || it.kind.lowercase().contains(needle)
+            }
+        }
+    }
+
+    val humanKind = stringResource(R.string.room_admin_kind_human)
+    val agentKind = stringResource(R.string.room_admin_kind_agent)
+    val ownerRole = stringResource(R.string.room_admin_role_owner)
+    val memberRole = stringResource(R.string.room_admin_role_member)
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (membersError.isNotBlank()) {
+            InspectorErrorBanner(message = membersError, onRetry = onRetry)
+        }
+
+        InspectorSectionCard(title = stringResource(R.string.room_admin_members_title, members.size)) {
+            if (members.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.room_admin_members_empty),
+                    style = TownTheme.typography.meta,
+                    color = colors.inkMuted,
+                )
+            } else {
+                members.forEachIndexed { idx, member ->
+                    if (idx > 0) TownHairline(color = colors.dividerInset)
+                    val kindLabel = if (member.actor.kind.equals("human", ignoreCase = true)) humanKind else agentKind
+                    val roleLabel = if (member.isOwner) ownerRole else memberRole
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        TownActorAvatar(
+                            actor = member.actor,
+                            actorAvatars = actorAvatars,
+                            size = 34.dp,
+                            cutoutColor = colors.surface,
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = member.actor.displayName.ifBlank { member.actor.id },
+                                style = TownTheme.typography.rowTitle,
+                                color = colors.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "$kindLabel · $roleLabel",
+                                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                                color = colors.inkMuted,
+                                maxLines = 1,
+                            )
+                        }
+                        if (!member.isOwner) {
+                            CompactPillButton(
+                                label = stringResource(R.string.room_admin_members_remove_btn),
+                                destructive = true,
+                                enabled = busyActorId == null,
+                                loading = busyActorId == member.actor.id,
+                                onClick = { onRequestRemove(member) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (allCandidates.isNotEmpty()) {
+            InspectorSectionCard(title = stringResource(R.string.room_admin_members_add_title)) {
+                if (allCandidates.size > 5) {
+                    TownTextField(
+                        value = candidateQuery,
+                        onValueChange = { candidateQuery = it },
+                        placeholder = stringResource(R.string.room_admin_members_add_search),
+                        leadingIconRes = R.drawable.ic_town_search,
+                        singleLine = true,
+                    )
+                }
+                filteredCandidates.forEachIndexed { idx, actor ->
+                    if (idx > 0) TownHairline(color = colors.dividerInset)
+                    val kindLabel = if (actor.kind.equals("human", ignoreCase = true)) humanKind else agentKind
+                    val actorRef = ActorRefDto(
+                        id = actor.id,
+                        tenantId = actor.tenantId,
+                        kind = actor.kind,
+                        displayName = actor.displayName,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        TownActorAvatar(
+                            actor = actorRef,
+                            actorAvatars = actorAvatars,
+                            size = 32.dp,
+                            cutoutColor = colors.surface,
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = actor.displayName.ifBlank { actor.id },
+                                style = TownTheme.typography.rowTitle,
+                                color = colors.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = kindLabel,
+                                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                                color = colors.inkMuted,
+                                maxLines = 1,
+                            )
+                        }
+                        CompactPillButton(
+                            label = stringResource(R.string.room_admin_members_add_btn),
+                            destructive = false,
+                            enabled = busyActorId == null,
+                            loading = busyActorId == actor.id,
+                            onClick = { onAddMember(actor) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PinsAndDocsTabContent(
+    pins: List<MessageDto>,
+    pinsError: String,
+    documents: List<RemoteDocumentDto>,
+    docsError: String,
+    onRetry: () -> Unit,
+    onCopyPin: (MessageDto) -> Unit,
+    onJumpPin: (MessageDto) -> Unit,
+    onClickDoc: (RemoteDocumentDto) -> Unit,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val justNowLabel = stringResource(R.string.common_just_now)
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (pinsError.isNotBlank()) {
+            InspectorErrorBanner(message = pinsError, onRetry = onRetry)
+        }
+
+        InspectorSectionCard(title = stringResource(R.string.room_admin_pins_title, pins.size)) {
+            if (pins.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.room_admin_pins_empty),
+                    style = TownTheme.typography.meta,
+                    color = colors.inkMuted,
+                )
+            } else {
+                pins.forEachIndexed { idx, pin ->
+                    if (idx > 0) TownHairline(color = colors.dividerInset)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button) {
+                                haptics?.tick()
+                                onJumpPin(pin)
+                            }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = pin.author.displayName.ifBlank { pin.author.id },
+                                    style = TownTheme.typography.badge,
+                                    color = colors.inkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (pin.createdAt.isNotBlank()) {
+                                    Text(
+                                        text = formatCompactTimestamp(pin.createdAt, justNowLabel = justNowLabel),
+                                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                                        color = colors.inkSubtle,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = pin.rawMessage.ifBlank { pin.cardTitle.orEmpty() },
+                                style = TownTheme.typography.body.copy(fontSize = 13.5.sp),
+                                color = colors.ink,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (pin.rawMessage.isNotBlank()) {
+                            TownCompactIconButton(
+                                iconRes = R.drawable.ic_town_copy,
+                                contentDescription = stringResource(R.string.room_admin_pins_copy_a11y),
+                                iconSize = 16.dp,
+                                tint = colors.inkMuted,
+                                onClick = { onCopyPin(pin) },
+                            )
+                        }
+                        CompactPillButton(
+                            label = stringResource(R.string.room_admin_pins_jump),
+                            destructive = false,
+                            enabled = true,
+                            loading = false,
+                            onClick = { onJumpPin(pin) },
+                        )
+                    }
+                }
+            }
+        }
+
+        if (docsError.isNotBlank()) {
+            InspectorErrorBanner(message = docsError, onRetry = onRetry)
+        }
+
+        InspectorSectionCard(title = stringResource(R.string.room_admin_docs_title, documents.size)) {
+            if (documents.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.room_admin_docs_empty),
+                    style = TownTheme.typography.meta,
+                    color = colors.inkMuted,
+                )
+            } else {
+                documents.forEachIndexed { idx, doc ->
+                    if (idx > 0) TownHairline(color = colors.dividerInset)
+                    val format = doc.format.ifBlank { doc.representationFormat }.ifBlank { "doc" }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = TownTheme.spacing.touchTarget)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button) {
+                                haptics?.tick()
+                                onClickDoc(doc)
+                            }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = doc.title.ifBlank { doc.id },
+                                style = TownTheme.typography.rowTitle,
+                                color = colors.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (doc.updatedAt.isNotBlank()) {
+                                Text(
+                                    text = formatCompactTimestamp(doc.updatedAt, justNowLabel = justNowLabel),
+                                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                                    color = colors.inkSubtle,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        TownBadge(label = format)
+                        TownIcon(
+                            resId = R.drawable.ic_town_chevron_right,
+                            contentDescription = null,
+                            size = 15.dp,
+                            tint = colors.inkSubtle,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CharterAndSharesTabContent(
+    teamMd: TeamMdDocumentDto?,
+    teamMdError: String,
+    shares: List<RoomHistoryShareDto>,
+    sharesError: String,
+    createdShareUrl: String?,
+    shareBusy: Boolean,
+    onRetry: () -> Unit,
+    onCreateShare: () -> Unit,
+    onCopyUrl: (String) -> Unit,
+    onDismissCreated: () -> Unit,
+    onRequestRevoke: (RoomHistoryShareDto) -> Unit,
+) {
+    val colors = TownTheme.colors
+    val charterStyle = TownMarkdownDefaults.peer().copy(surface = colors.surface)
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (!createdShareUrl.isNullOrBlank()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(TownTheme.shapes.card)
+                    .background(colors.successSoft)
+                    .border(0.75.dp, colors.ok.copy(alpha = 0.28f), TownTheme.shapes.card)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = stringResource(R.string.room_admin_shares_created_title),
+                        style = TownTheme.typography.cardTitle.copy(fontSize = 14.sp),
+                        color = colors.successText,
+                    )
+                    CompactPillButton(
+                        label = stringResource(R.string.room_admin_shares_dismiss),
+                        destructive = false,
+                        enabled = true,
+                        loading = false,
+                        onClick = onDismissCreated,
+                    )
+                }
+                Text(
+                    text = createdShareUrl,
+                    style = TownTheme.typography.code,
+                    color = colors.ink,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                TownPrimaryButton(
+                    label = stringResource(R.string.room_admin_shares_copy_link),
+                    leadingIconRes = R.drawable.ic_town_copy,
+                    onClick = { onCopyUrl(createdShareUrl) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        if (teamMdError.isNotBlank()) {
+            InspectorErrorBanner(message = teamMdError, onRetry = onRetry)
+        }
+
+        InspectorSectionCard(title = stringResource(R.string.room_admin_charter_title)) {
+            if (teamMd == null || (teamMd.rawMarkdown.isBlank() && teamMd.taskGoal.isBlank())) {
+                Text(
+                    text = stringResource(R.string.room_admin_charter_empty),
+                    style = TownTheme.typography.meta,
+                    color = colors.inkMuted,
+                )
+            } else {
+                if (teamMd.collaboratePattern.isNotBlank()) {
+                    Text(
+                        text = stringResource(R.string.room_admin_charter_pattern, teamMd.collaboratePattern),
+                        style = TownTheme.typography.badge,
+                        color = colors.inkMuted,
+                    )
+                }
+                if (teamMd.taskGoal.isNotBlank()) {
+                    Text(
+                        text = stringResource(R.string.room_admin_charter_goal, teamMd.taskGoal),
+                        style = TownTheme.typography.meta,
+                        color = colors.inkSecondary,
+                    )
+                }
+                if (teamMd.orchestrator.name.isNotBlank()) {
+                    Text(
+                        text = stringResource(R.string.room_admin_charter_orchestrator, teamMd.orchestrator.name),
+                        style = TownTheme.typography.badge,
+                        color = colors.inkMuted,
+                    )
+                }
+                if (teamMd.rawMarkdown.isNotBlank()) {
+                    TownHairline(color = colors.dividerInset)
+                    TownMarkdown(
+                        markdown = teamMd.rawMarkdown,
+                        style = charterStyle,
+                    )
+                }
+            }
+        }
+
+        if (sharesError.isNotBlank()) {
+            InspectorErrorBanner(message = sharesError, onRetry = onRetry)
+        }
+
+        InspectorSectionCard(title = stringResource(R.string.room_admin_shares_title, shares.size)) {
+            TownSecondaryButton(
+                label = stringResource(R.string.room_admin_shares_create_btn),
+                leadingIconRes = R.drawable.ic_town_plus,
+                loading = shareBusy,
+                onClick = onCreateShare,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (shares.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.room_admin_shares_empty),
+                    style = TownTheme.typography.meta,
+                    color = colors.inkMuted,
+                )
+            } else {
+                shares.forEachIndexed { idx, share ->
+                    TownHairline(color = colors.dividerInset)
+                    val title = share.roomName.ifBlank { share.id }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = title,
+                                    style = TownTheme.typography.rowTitle,
+                                    color = if (share.revoked) colors.inkMuted else colors.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                TownBadge(
+                                    label = stringResource(
+                                        if (share.revoked) {
+                                            R.string.room_admin_shares_status_revoked
+                                        } else {
+                                            R.string.room_admin_shares_status_active
+                                        },
+                                    ),
+                                    dotColor = if (share.revoked) colors.inkSubtle else colors.successDot,
+                                )
+                            }
+                            Text(
+                                text = stringResource(R.string.room_admin_shares_msg_count, share.messageCount),
+                                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                                color = colors.inkMuted,
+                            )
+                        }
+                        if (!share.revoked && share.shareUrl.isNotBlank()) {
+                            TownCompactIconButton(
+                                iconRes = R.drawable.ic_town_copy,
+                                contentDescription = stringResource(R.string.room_admin_shares_copy_link),
+                                iconSize = 16.dp,
+                                tint = colors.inkMuted,
+                                onClick = { onCopyUrl(share.shareUrl) },
+                            )
+                        }
+                        if (!share.revoked) {
+                            CompactPillButton(
+                                label = stringResource(R.string.room_admin_shares_revoke_btn),
+                                destructive = true,
+                                enabled = !shareBusy,
+                                loading = false,
+                                onClick = { onRequestRevoke(share) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InspectorSectionCard(
+    title: String,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val colors = TownTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(TownTheme.shapes.card)
+            .background(colors.surface)
+            .border(0.75.dp, colors.borderHairline, TownTheme.shapes.card)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = title,
+            style = TownTheme.typography.eyebrow,
+            color = colors.inkMuted,
+        )
+        content()
+    }
+}
+
+@Composable
+private fun InspectorErrorBanner(
+    message: String,
+    onRetry: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(TownTheme.shapes.card)
+            .background(colors.dangerSoft)
+            .border(0.75.dp, colors.danger.copy(alpha = 0.25f), TownTheme.shapes.card)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = message,
+            style = TownTheme.typography.meta,
+            color = colors.danger,
+            modifier = Modifier.weight(1f),
+        )
+        CompactPillButton(
+            label = stringResource(R.string.common_retry),
+            destructive = false,
+            enabled = true,
+            loading = false,
+            onClick = onRetry,
+        )
+    }
+}
+
+@Composable
+private fun CompactPillButton(
+    label: String,
+    destructive: Boolean,
+    enabled: Boolean,
+    loading: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val bg = if (destructive) colors.dangerSoft else colors.muted
+    val fg = when {
+        !enabled -> colors.inkSubtle
+        destructive -> colors.danger
+        else -> colors.ink
+    }
+    val shape = RoundedCornerShape(8.dp)
+
+    Box(
+        modifier = Modifier
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .clip(shape)
+            .clickable(enabled = enabled && !loading, role = Role.Button) {
+                haptics?.tick()
+                onClick()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .height(32.dp)
+                .clip(shape)
+                .background(bg)
+                .border(0.5.dp, if (destructive) colors.danger.copy(alpha = 0.22f) else colors.borderHairline, shape)
+                .padding(horizontal = 11.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 1.6.dp,
+                    color = fg,
+                )
+            } else {
+                Text(
+                    text = label,
+                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
+                    color = fg,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InspectorConfirmSheet(
+    title: String,
+    body: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    TownModalSheet(
+        onDismissRequest = onDismiss,
+        title = title,
+    ) {
+        Text(
+            text = body,
+            style = TownTheme.typography.meta,
+            color = colors.inkMuted,
+            modifier = Modifier.padding(bottom = 16.dp),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            TownSecondaryButton(
+                label = stringResource(R.string.common_cancel),
+                onClick = onDismiss,
+                modifier = Modifier.weight(1f),
+            )
+            TownDestructiveButton(
+                label = confirmLabel,
+                onClick = onConfirm,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}

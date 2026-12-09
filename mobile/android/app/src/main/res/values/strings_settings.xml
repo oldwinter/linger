@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- More / Settings: connection management -->
+    <string name="settings_section_hosts">Computers</string>
+    <string name="settings_host_active">Active</string>
+    <string name="settings_host_switch">Switch</string>
+    <string name="settings_host_actions_title">Computer</string>
+    <string name="settings_host_mode_companion">Desktop pairing</string>
+    <string name="settings_host_mode_relay">Relay</string>
+    <string name="settings_host_mode_direct">Direct login</string>
+    <string name="settings_host_relay_ready">Relay ready</string>
+    <string name="settings_route_label">Preferred route</string>
+    <string name="settings_route_auto">Auto</string>
+    <string name="settings_route_lan">LAN</string>
+    <string name="settings_route_tailscale">Tailscale</string>
+    <string name="settings_route_relay">Relay</string>
+    <string name="settings_route_hint">Auto picks the fastest reachable route and falls back when one goes offline.</string>
+    <string name="settings_rotate_token">Rotate token</string>
+    <string name="settings_rotate_title">Rotate access token?</string>
+    <string name="settings_rotate_body">The desktop issues a new token for this device and the old one stops working immediately.</string>
+    <string name="settings_unpair">Unpair</string>
+    <string name="settings_unpair_title">Unpair %1$s?</string>
+    <string name="settings_unpair_body">This device loses access to the computer. You will need to pair again to reconnect.</string>
+    <string name="settings_diag_export">Export diagnostics</string>
+    <string name="settings_diag_share_title">Share diagnostics</string>
+    <string name="settings_diag_empty">No diagnostics available yet</string>
+
+    <!-- Paired devices -->
+    <string name="settings_section_devices">Paired devices</string>
+    <string name="settings_device_this">This device</string>
+    <string name="settings_device_meta">%1$s \u00B7 %2$d connections</string>
+    <string name="settings_device_revoke">Revoke</string>
+    <string name="settings_device_revoke_title">Revoke %1$s?</string>
+    <string name="settings_device_revoke_body">That device is signed out of this computer and must pair again to reconnect.</string>
+
+    <!-- Preferences -->
+    <string name="settings_return_sends_label">Return key sends</string>
+    <string name="settings_return_sends_hint">When off, Return inserts a new line and the send button sends.</string>
+    <string name="settings_biometric_label">App lock</string>
+    <string name="settings_biometric_hint">Require fingerprint, face, or screen lock to open LingerX.</string>
+    <string name="settings_biometric_unavailable">Set up a screen lock on this device to use App lock.</string>
+
+    <!-- Offline cache -->
+    <string name="settings_section_cache">Offline cache</string>
+    <string name="settings_cache_items">Cached items</string>
+    <string name="settings_cache_breakdown">%1$d rooms \u00B7 %2$d messages \u00B7 %3$d documents</string>
+    <string name="settings_cache_clear">Clear cache</string>
+    <string name="settings_cache_clear_title">Clear offline cache?</string>
+    <string name="settings_cache_clear_body">Cached rooms, messages, and media on this device are removed. They download again when you are online.</string>
+
+    <!-- Updates -->
+    <string name="settings_section_updates">Updates</string>
+    <string name="settings_update_check">Check for updates</string>
+    <string name="settings_update_checking">Checking for updates</string>
+    <string name="settings_update_up_to_date">You are on the latest version</string>
+    <string name="settings_update_available">Version %1$s is available</string>
+    <string name="settings_update_download">Download</string>
+    <string name="settings_update_downloading">Downloading %1$s</string>
+    <string name="settings_update_verifying">Verifying download</string>
+    <string name="settings_update_permission">Allow LingerX to install apps, then return here to continue.</string>
+    <string name="settings_update_open_settings">Open settings</string>
+    <string name="settings_update_ready">Version %1$s is ready to install</string>
+    <string name="settings_update_install">Install</string>
+    <string name="settings_update_unsupported">In-app updates are not available on this build</string>
+    <string name="settings_update_error_network">Could not reach the update server</string>
+    <string name="settings_update_error_rate_limited">Too many update checks. Try again later.</string>
+    <string name="settings_update_error_checksum">The download failed verification and was removed</string>
+    <string name="settings_update_error_signature">This release is signed differently from the installed build</string>
+    <string name="settings_update_error_no_apk">No compatible download for this device</string>
+    <string name="settings_update_error_generic">The update failed. Try again.</string>
+
+    <!-- Feedback -->
+    <string name="settings_toast_switched">Switched to %1$s</string>
+    <string name="settings_toast_token_rotated">Access token rotated</string>
+    <string name="settings_toast_unpaired">Computer unpaired</string>
+    <string name="settings_toast_cache_cleared">Offline cache cleared</string>
+    <string name="settings_toast_device_revoked">%1$s revoked</string>
+    <string name="settings_action_failed">Something went wrong. Try again.</string>
+    <string name="settings_core_unavailable">Not available in preview mode</string>
+
+    <!-- Biometric lock screen -->
+    <string name="settings_lock_title">LingerX is locked</string>
+    <string name="settings_lock_subtitle">Unlock to continue</string>
+    <string name="settings_lock_unlock">Unlock</string>
+
+    <!-- Connect: discovered hosts and relay pairing -->
+    <string name="settings_connect_nearby_count">%1$d nearby</string>
+    <string name="settings_connect_pairing_closed">Pairing closed</string>
+</resources>

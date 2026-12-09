@@ -1,0 +1,326 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Decision card kinds -->
+    <string name="decisions_kind_runtime_permission">权限审批</string>
+    <string name="decisions_kind_connector_write">外发确认</string>
+    <string name="decisions_kind_question">提问确认</string>
+    <string name="decisions_kind_agent_change">智能体变更</string>
+    <string name="decisions_kind_room_creation">新建房间</string>
+    <string name="decisions_kind_connection_auth">应用授权</string>
+    <string name="decisions_kind_provider_key">服务密钥</string>
+    <string name="decisions_kind_search_key">搜索密钥</string>
+    <string name="decisions_kind_browser_connection">浏览器连接</string>
+    <string name="decisions_kind_computer_permission">主机权限</string>
+    <string name="decisions_kind_profile_setup_apps">档案应用</string>
+    <string name="decisions_kind_profile_setup_sources">资料来源</string>
+    <string name="decisions_kind_external_access_request">外部访问请求</string>
+    <string name="decisions_kind_cli_action_confirmation">高危 CLI 确认</string>
+    <string name="decisions_kind_unknown">暂不支持的确认卡</string>
+
+    <!-- Decision status labels -->
+    <string name="decisions_status_pending">待确认</string>
+    <string name="decisions_status_approved">已批准</string>
+    <string name="decisions_status_denied">已拒绝</string>
+    <string name="decisions_status_expired">已过期</string>
+    <string name="decisions_status_answered">已回复</string>
+    <string name="decisions_status_connected">已连接</string>
+    <string name="decisions_status_done">已完成</string>
+    <string name="decisions_status_skipped">已跳过</string>
+    <string name="decisions_status_granted">已授权</string>
+    <string name="decisions_status_executing">执行中</string>
+    <string name="decisions_status_failed">失败</string>
+    <string name="decisions_status_decided">已处理</string>
+
+    <!-- Common decision labels and actions -->
+    <string name="decisions_requested_by">发起人：%1$s</string>
+    <string name="decisions_outcome">结果：%1$s</string>
+    <string name="decisions_approve">批准</string>
+    <string name="decisions_approving">批准中…</string>
+    <string name="decisions_deny">拒绝</string>
+    <string name="decisions_denying">拒绝中…</string>
+    <string name="decisions_decline">拒绝</string>
+    <string name="decisions_declining">拒绝中…</string>
+    <string name="decisions_cancel">取消</string>
+    <string name="decisions_skip">跳过</string>
+    <string name="decisions_done">完成</string>
+    <string name="decisions_saving">保存中…</string>
+    <string name="decisions_details">详情</string>
+    <string name="decisions_tool_label">工具：%1$s</string>
+    <string name="decisions_target_label">目标：%1$s</string>
+    <string name="decisions_script_label">脚本</string>
+    <string name="decisions_rationale_label">理由</string>
+    <string name="decisions_computer_app_target">应用：%1$s</string>
+    <string name="decisions_scope_task">本次任务允许</string>
+    <string name="decisions_scope_always">始终允许该应用</string>
+    <string name="decisions_inspect_screenshot">查看界面截图</string>
+    <string name="decisions_screenshot_failed">截图加载失败，点按重试。</string>
+    <string name="decisions_unsupported_payload">此确认卡数据暂不支持或格式异常，无法批准。</string>
+
+    <!-- Connector write -->
+    <string name="decisions_email_to">收件人：%1$s</string>
+    <string name="decisions_email_cc">抄送：%1$s</string>
+    <string name="decisions_email_bcc">密送：%1$s</string>
+    <string name="decisions_email_channel">频道：%1$s</string>
+    <string name="decisions_email_subject">主题：%1$s</string>
+    <string name="decisions_email_send_approve">发送并批准</string>
+    <string name="decisions_email_dont_send">不发送</string>
+    <string name="decisions_approve_always">批准并始终允许</string>
+
+    <!-- Question -->
+    <string name="decisions_question_placeholder">补充说明或自定义回答</string>
+    <string name="decisions_question_submit">提交回答</string>
+    <string name="decisions_question_submitting">提交中…</string>
+
+    <!-- Agent change -->
+    <string name="decisions_agent_label">智能体：%1$s（%2$s）</string>
+    <string name="decisions_agent_action_create">创建</string>
+    <string name="decisions_agent_action_update">更新</string>
+    <string name="decisions_agent_action_delete">删除</string>
+    <string name="decisions_agent_action_enable">启用</string>
+    <string name="decisions_agent_action_disable">禁用</string>
+    <string name="decisions_approve_change">批准变更</string>
+
+    <!-- Room creation and deny reason -->
+    <string name="decisions_new_room">新建房间：%1$s</string>
+    <string name="decisions_initial_members">初始成员：%1$d 位</string>
+    <string name="decisions_create_room">创建房间</string>
+    <string name="decisions_reason_label">说明原因（如非必填可留空）</string>
+    <string name="decisions_reason_required_label">拒绝原因（必填）</string>
+    <string name="decisions_reason_required_error">拒绝前请填写简要原因。</string>
+    <string name="decisions_reason_placeholder">填写简短说明…</string>
+
+    <!-- Settings / Compute setup cards -->
+    <string name="decisions_app_line">应用：%1$s</string>
+    <string name="decisions_manage_apps">管理已连接应用</string>
+    <string name="decisions_approve_access">批准授权</string>
+    <string name="decisions_connected_apps_default">已连接应用</string>
+    <string name="decisions_provider_key_hint">需要配置 Composio API 密钥才能授权 %1$s。</string>
+    <string name="decisions_configure_provider_key">配置服务密钥</string>
+    <string name="decisions_search_key_hint">需要为 %1$s（%2$s）配置网络搜索密钥。</string>
+    <string name="decisions_configure_search_key">配置搜索密钥</string>
+    <string name="decisions_browser_hint">请先在本地主机 %1$s 上连接 Chrome 浏览器以继续。</string>
+    <string name="decisions_open_browser">打开浏览器连接</string>
+    <string name="decisions_browser_use_builtin">改用内置浏览器</string>
+    <string name="decisions_open_computer_perms">打开主机权限</string>
+    <string name="decisions_configure_on_desktop_toast">请在设置或已配对的桌面端主机中完成配置。</string>
+    <string name="decisions_connected_btn">已连接</string>
+    <string name="decisions_share_links_label">分享链接（逗号分隔）</string>
+    <string name="decisions_share_links_placeholder">https://github.com/...</string>
+
+    <!-- Host OS permission labels -->
+    <string name="decisions_perm_screen_recording">屏幕录制</string>
+    <string name="decisions_perm_accessibility">辅助功能</string>
+    <string name="decisions_perm_microphone">麦克风</string>
+    <string name="decisions_perm_camera">摄像头</string>
+    <string name="decisions_perm_automation">自动化</string>
+    <string name="decisions_perm_full_disk_access">完全磁盘访问</string>
+    <string name="decisions_perm_input_monitoring">输入监控</string>
+
+    <!-- External access request -->
+    <string name="decisions_external_provider_slack">Slack</string>
+    <string name="decisions_external_provider_github">GitHub</string>
+    <string name="decisions_external_provider_linear">Linear</string>
+    <string name="decisions_external_requester">请求人：%1$s</string>
+    <string name="decisions_external_workspace">工作区：%1$s</string>
+    <string name="decisions_external_agent">目标智能体：%1$s</string>
+    <string name="decisions_external_thread">对话线索：%1$s</string>
+    <string name="decisions_external_preview_label">消息预览</string>
+    <string name="decisions_external_open_source">打开原始线程</string>
+    <string name="decisions_external_security_note">批准后会将对方加入 %1$s 的 LingerX 提问白名单，所有外部写入操作仍需你本人确认。</string>
+    <string name="decisions_grant_access">批准访问</string>
+    <string name="decisions_granting_access">批准中…</string>
+
+    <!-- Tier C cli_action_confirmation -->
+    <string name="decisions_cli_risk_critical">极高风险</string>
+    <string name="decisions_cli_risk_high">高风险</string>
+    <string name="decisions_cli_flag_security_downgrade">安全降级</string>
+    <string name="decisions_cli_flag_irreversible">不可逆</string>
+    <string name="decisions_cli_verified_details">服务端冻结详情</string>
+    <string name="decisions_cli_target_label">作用目标</string>
+    <string name="decisions_cli_command_preview">命令预览（已脱敏）</string>
+    <string name="decisions_cli_rationale_title">智能体提供的理由（仅供参考）</string>
+    <string name="decisions_cli_rationale_show">展开</string>
+    <string name="decisions_cli_rationale_hide">收起</string>
+    <string name="decisions_cli_owner_only">仅 %1$s 可确认或拒绝此操作。</string>
+    <string name="decisions_cli_owner_only_generic">仅此确认的负责人可确认或拒绝此操作。</string>
+    <string name="decisions_cli_no_remember_note">仅单次生效，不可设为始终允许。</string>
+    <string name="decisions_cli_arm_confirm_note">请再次确认高危操作：%1$s。确认后将立即执行。</string>
+    <string name="decisions_cli_arm_confirm_btn">确认执行</string>
+    <string name="decisions_cli_invalid_payload">服务端冻结详情不可用，无法批准此操作。</string>
+    <string name="decisions_cli_expires_in_minutes">%1$d 分钟后过期</string>
+    <string name="decisions_cli_expires_soon">不到 1 分钟后过期</string>
+    <string name="decisions_cli_expired_notice">该确认已超时失效，未执行任何操作。</string>
+    <string name="decisions_cli_fallback_title">确认高危 CLI 操作（%1$s）</string>
+    <string name="decisions_cli_fallback_title_empty">确认高危 CLI 操作</string>
+    <string name="decisions_cli_fallback_approve">确认执行</string>
+    <string name="decisions_cli_fallback_deny">拒绝</string>
+
+    <!-- Tier C canonical 16 action titles and buttons -->
+    <string name="decisions_cli_act_privacy_policy_downgrade_title">降低隐私气闸保护级别</string>
+    <string name="decisions_cli_act_privacy_policy_downgrade_approve">降低保护</string>
+    <string name="decisions_cli_act_privacy_policy_downgrade_deny">保持保护</string>
+    <string name="decisions_cli_act_privacy_routing_downgrade_title">降低任务路由隐私保护</string>
+    <string name="decisions_cli_act_privacy_routing_downgrade_approve">降低保护</string>
+    <string name="decisions_cli_act_privacy_routing_downgrade_deny">保持当前路由</string>
+    <string name="decisions_cli_act_privacy_glossary_remove_title">移除受保护词表词条</string>
+    <string name="decisions_cli_act_privacy_glossary_remove_approve">移除词条</string>
+    <string name="decisions_cli_act_privacy_glossary_remove_deny">保留词条</string>
+    <string name="decisions_cli_act_privacy_vault_clear_title">清空当前房间会话映射库</string>
+    <string name="decisions_cli_act_privacy_vault_clear_approve">清空映射库</string>
+    <string name="decisions_cli_act_privacy_vault_clear_deny">保留映射库</string>
+    <string name="decisions_cli_act_models_download_title">下载本地模型</string>
+    <string name="decisions_cli_act_models_download_approve">开始下载</string>
+    <string name="decisions_cli_act_models_download_deny">暂不下载</string>
+    <string name="decisions_cli_act_models_remove_title">删除本地模型</string>
+    <string name="decisions_cli_act_models_remove_approve">删除模型</string>
+    <string name="decisions_cli_act_models_remove_deny">保留模型</string>
+    <string name="decisions_cli_act_models_load_force_memory_title">跳过 24 GB 内存守卫加载模型</string>
+    <string name="decisions_cli_act_models_load_force_memory_approve">仍要加载</string>
+    <string name="decisions_cli_act_models_load_force_memory_deny">保持守卫</string>
+    <string name="decisions_cli_act_models_kit_apply_title">应用本地模型套件更新</string>
+    <string name="decisions_cli_act_models_kit_apply_approve">应用更新</string>
+    <string name="decisions_cli_act_models_kit_apply_deny">保持现状</string>
+    <string name="decisions_cli_act_models_source_switch_title">切换模型推理源</string>
+    <string name="decisions_cli_act_models_source_switch_approve">切换模型源</string>
+    <string name="decisions_cli_act_models_source_switch_deny">保持现状</string>
+    <string name="decisions_cli_act_models_magpie_takeover_title">启用 Magpie 网关接管</string>
+    <string name="decisions_cli_act_models_magpie_takeover_approve">启用接管</string>
+    <string name="decisions_cli_act_models_magpie_takeover_deny">保持现状</string>
+    <string name="decisions_cli_act_models_magpie_restore_title">恢复原有直连路由</string>
+    <string name="decisions_cli_act_models_magpie_restore_approve">恢复直连</string>
+    <string name="decisions_cli_act_models_magpie_restore_deny">保持现状</string>
+    <string name="decisions_cli_act_ambient_recall_enable_title">开启屏幕时光机录制</string>
+    <string name="decisions_cli_act_ambient_recall_enable_approve">开启录制</string>
+    <string name="decisions_cli_act_ambient_recall_enable_deny">保持关闭</string>
+    <string name="decisions_cli_act_ambient_recall_delete_recent_title">删除近期屏幕时光机记录</string>
+    <string name="decisions_cli_act_ambient_recall_delete_recent_approve">确认删除</string>
+    <string name="decisions_cli_act_ambient_recall_delete_recent_deny">保留记录</string>
+    <string name="decisions_cli_act_widgets_desktop_pin_title">置顶桌面悬浮活卡</string>
+    <string name="decisions_cli_act_widgets_desktop_pin_approve">允许置顶</string>
+    <string name="decisions_cli_act_widgets_desktop_pin_deny">暂不置顶</string>
+    <string name="decisions_cli_act_room_archive_title">归档房间</string>
+    <string name="decisions_cli_act_room_archive_approve">归档房间</string>
+    <string name="decisions_cli_act_room_archive_deny">保持活跃</string>
+    <string name="decisions_cli_act_prefs_security_change_title">修改安全偏好设置</string>
+    <string name="decisions_cli_act_prefs_security_change_approve">应用修改</string>
+    <string name="decisions_cli_act_prefs_security_change_deny">保持现状</string>
+
+    <!-- Tier C diff field and value labels -->
+    <string name="decisions_cli_diff_privacy_mode">隐私气闸模式</string>
+    <string name="decisions_cli_diff_mode">保护模式</string>
+    <string name="decisions_cli_diff_task_kind">任务类型</string>
+    <string name="decisions_cli_diff_routing_tier">路由档位</string>
+    <string name="decisions_cli_diff_require_airlock">强制经隐私气闸</string>
+    <string name="decisions_cli_diff_glossary_count">受保护词条数</string>
+    <string name="decisions_cli_diff_vault_entries">会话映射条数</string>
+    <string name="decisions_cli_diff_model_id">本地模型</string>
+    <string name="decisions_cli_diff_disk_size">磁盘占用</string>
+    <string name="decisions_cli_diff_memory_guard">24 GB 内存守卫</string>
+    <string name="decisions_cli_diff_gateway_target">接管目标</string>
+    <string name="decisions_cli_diff_gateway_port">本地端口</string>
+    <string name="decisions_cli_diff_magpie_takeover">Magpie 接管</string>
+    <string name="decisions_cli_diff_runtime">运行时</string>
+    <string name="decisions_cli_diff_screen_recall">屏幕时光机</string>
+    <string name="decisions_cli_diff_time_window">时间范围</string>
+    <string name="decisions_cli_diff_desktop_pinned">桌面置顶悬浮</string>
+    <string name="decisions_cli_diff_room_state">房间状态</string>
+    <string name="decisions_cli_diff_setting_key">安全偏好项</string>
+    <string name="decisions_cli_diff_computer">本地电脑</string>
+    <string name="decisions_cli_diff_model_source">推理源</string>
+    <string name="decisions_cli_diff_kit_version">模型套件</string>
+
+    <string name="decisions_cli_val_strict">严格</string>
+    <string name="decisions_cli_val_balanced">均衡</string>
+    <string name="decisions_cli_val_standard">标准</string>
+    <string name="decisions_cli_val_permissive">宽松</string>
+    <string name="decisions_cli_val_off">关闭</string>
+    <string name="decisions_cli_val_on">开启</string>
+    <string name="decisions_cli_val_local_only">仅本地</string>
+    <string name="decisions_cli_val_local_first_escalate">本地优先（按需升级）</string>
+    <string name="decisions_cli_val_cloud_with_airlock">云端（经隐私气闸）</string>
+    <string name="decisions_cli_val_cloud_direct">云端直连</string>
+    <string name="decisions_cli_val_active">活跃</string>
+    <string name="decisions_cli_val_archived">已归档</string>
+
+    <!-- Mail Canvas -->
+    <string name="decisions_mail_canvas_title">邮件草稿</string>
+    <string name="decisions_mail_draft_fallback">邮件草稿</string>
+    <string name="decisions_mail_open_btn">审核邮件</string>
+    <string name="decisions_mail_to">收件人：%1$s</string>
+    <string name="decisions_mail_cc">抄送：%1$s</string>
+    <string name="decisions_mail_digest">摘要哈希：%1$s</string>
+    <string name="decisions_mail_send">发送邮件</string>
+    <string name="decisions_mail_send_again">再次发送</string>
+    <string name="decisions_mail_sending">发送中…</string>
+    <string name="decisions_mail_send_confirm_generic">确定立即发送这封外部邮件？</string>
+    <string name="decisions_mail_send_confirm_to">确定立即发送这封外部邮件给 %1$s？</string>
+    <string name="decisions_mail_confirm_send">确认发送</string>
+    <string name="decisions_mail_dont_send">不发送</string>
+    <string name="decisions_mail_retry">重试</string>
+    <string name="decisions_mail_status_draft">草稿</string>
+    <string name="decisions_mail_status_sending">发送中</string>
+    <string name="decisions_mail_status_sent">已发送</string>
+    <string name="decisions_mail_status_declined">已拒绝</string>
+    <string name="decisions_mail_status_failed">失败</string>
+    <string name="decisions_mail_sent_toast">邮件已发送</string>
+    <string name="decisions_mail_declined_toast">已取消发送</string>
+
+    <!-- Sandboxed html_fragment preview -->
+    <string name="decisions_html_widget_title">交互式 HTML 卡片</string>
+    <string name="decisions_html_widget_subtitle">沙箱 HTML 片段 · 点按预览</string>
+    <string name="decisions_html_preview_btn">预览</string>
+    <string name="decisions_html_preview_title">HTML 片段预览</string>
+    <string name="decisions_html_sandbox_notice">沙箱预览模式：已禁用脚本、网络请求和外链跳转。</string>
+
+    <!-- Jury Verdict -->
+    <string name="decisions_jury_chip_btn">/jury</string>
+    <string name="decisions_jury_slash_banner_title">/jury 本地评审团</string>
+    <string name="decisions_jury_slash_banner_sub">发起多角色合议并只发一张可折叠表决卡</string>
+    <string name="decisions_jury_open_runner_btn">打开 /jury</string>
+    <string name="decisions_jury_sheet_title">本地 /jury 评审团</string>
+    <string name="decisions_jury_sheet_sub">多角色合议 · 单张折叠表决卡发入对话</string>
+    <string name="decisions_jury_guard_loading">正在读取主机内存守卫…</string>
+    <string name="decisions_jury_guard_badge">%1$d GB 内存守卫</string>
+    <string name="decisions_jury_guard_active_ratio">活跃 %1$d/%2$d · 并发 %3$dx</string>
+    <string name="decisions_jury_guard_24gb_hint">24 GB 统一内存守卫已生效：单本地模型共享前缀缓存（KV 上限 %1$s）。</string>
+    <string name="decisions_jury_topic_label">评审议题</string>
+    <string name="decisions_jury_topic_placeholder">输入需要多角色权衡的技术或产品决策…</string>
+    <string name="decisions_jury_context_label">背景补充（可选）</string>
+    <string name="decisions_jury_context_placeholder">约束条件、截止时间或目标运行环境…</string>
+    <string name="decisions_jury_mode_label">运行模式</string>
+    <string name="decisions_jury_mode_single_local">单本地多角色</string>
+    <string name="decisions_jury_mode_hybrid_cloud">混合 + 气闸</string>
+    <string name="decisions_jury_mode_multi_local">多本地模型</string>
+    <string name="decisions_jury_jurors_label">选择评审角色（2–4 位）</string>
+    <string name="decisions_jury_preset_architect">务实架构师</string>
+    <string name="decisions_jury_preset_pm">犀利产品</string>
+    <string name="decisions_jury_preset_security">安全审计</string>
+    <string name="decisions_jury_preset_cost">成本控制</string>
+    <string name="decisions_jury_run_btn">发起 /jury 评审</string>
+    <string name="decisions_jury_running_btn">合议推演中…</string>
+    <string name="decisions_jury_preview_label">单张表决卡预览</string>
+    <string name="decisions_jury_post_card_btn">发送单张表决卡</string>
+    <string name="decisions_jury_posting_btn">发送中…</string>
+    <string name="decisions_jury_posted_toast">已发送 /jury 表决卡</string>
+    <string name="decisions_jury_single_card_footnote">携带幂等键提交单张默认折叠的表决卡，不在对话流中刷屏。</string>
+    <string name="decisions_jury_err_topic_required">请先输入需要评审的议题。</string>
+    <string name="decisions_jury_err_topic_too_long">议题长度请控制在 %1$d 字以内。</string>
+    <string name="decisions_jury_err_min_jurors">请至少选择 2 位评审角色。</string>
+    <string name="decisions_jury_verdict_consensus">达成共识</string>
+    <string name="decisions_jury_verdict_caution">谨慎推进</string>
+    <string name="decisions_jury_verdict_split">存在分歧</string>
+    <string name="decisions_jury_tally_summary">赞成 %1$d · 谨慎 %2$d · 反对 %3$d · 弃权 %4$d · %5$d tok</string>
+    <string name="decisions_jury_stance_support">支持</string>
+    <string name="decisions_jury_stance_caution">谨慎</string>
+    <string name="decisions_jury_stance_oppose">反对</string>
+    <string name="decisions_jury_stance_abstain">弃权</string>
+    <string name="decisions_jury_provider_local">本地</string>
+    <string name="decisions_jury_provider_cloud">云端</string>
+    <string name="decisions_jury_airlock_redacted_badge">气闸已脱敏 %1$d 处</string>
+    <string name="decisions_jury_expand_details">展开评审明细（%1$d 轮）</string>
+    <string name="decisions_jury_collapse_details">收起评审明细（%1$d 轮）</string>
+    <string name="decisions_jury_section_consensus">共识要点</string>
+    <string name="decisions_jury_section_divergences">主要分歧</string>
+    <string name="decisions_jury_section_next_steps">建议下一步</string>
+    <string name="decisions_jury_guard_card_footnote">%1$s · %2$dx 并发 · KV 增量 %3$s</string>
+</resources>

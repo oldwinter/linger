@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="markdown_code_copy_a11y">Copy code</string>
+    <string name="markdown_code_label">code</string>
+    <string name="markdown_task_done">Completed task</string>
+    <string name="markdown_task_open">Open task</string>
+</resources>

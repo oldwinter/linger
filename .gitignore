@@ -60,7 +60,6 @@ __pycache__/
 # The Desktop app builds TeamHub for a source checkout here.
 .simplexai-runtime/
 
-# Mobile build intermediates and Android E2E artifacts.
-mobile/.mygo/
+# Mobile build intermediates and artifacts.
 mobile/.bin/
 mobile/.artifacts/

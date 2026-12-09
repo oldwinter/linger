@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- More / Settings: connection management -->
+    <string name="settings_section_hosts">电脑</string>
+    <string name="settings_host_active">当前</string>
+    <string name="settings_host_switch">切换</string>
+    <string name="settings_host_actions_title">电脑</string>
+    <string name="settings_host_mode_companion">桌面配对</string>
+    <string name="settings_host_mode_relay">中继</string>
+    <string name="settings_host_mode_direct">直接登录</string>
+    <string name="settings_host_relay_ready">中继可用</string>
+    <string name="settings_route_label">首选线路</string>
+    <string name="settings_route_auto">自动</string>
+    <string name="settings_route_lan">局域网</string>
+    <string name="settings_route_tailscale">Tailscale</string>
+    <string name="settings_route_relay">中继</string>
+    <string name="settings_route_hint">自动模式会选择最快的可用线路，并在线路离线时自动切换。</string>
+    <string name="settings_rotate_token">轮换令牌</string>
+    <string name="settings_rotate_title">轮换访问令牌？</string>
+    <string name="settings_rotate_body">桌面端会为此设备签发新令牌，旧令牌将立即失效。</string>
+    <string name="settings_unpair">取消配对</string>
+    <string name="settings_unpair_title">取消与 %1$s 的配对？</string>
+    <string name="settings_unpair_body">此设备将失去对该电脑的访问权限，需要重新配对才能连接。</string>
+    <string name="settings_diag_export">导出诊断信息</string>
+    <string name="settings_diag_share_title">分享诊断信息</string>
+    <string name="settings_diag_empty">暂无诊断信息</string>
+
+    <!-- Paired devices -->
+    <string name="settings_section_devices">已配对设备</string>
+    <string name="settings_device_this">本机</string>
+    <string name="settings_device_meta">%1$s · %2$d 个连接</string>
+    <string name="settings_device_revoke">撤销</string>
+    <string name="settings_device_revoke_title">撤销 %1$s？</string>
+    <string name="settings_device_revoke_body">该设备将从此电脑登出，需要重新配对才能连接。</string>
+
+    <!-- Preferences -->
+    <string name="settings_return_sends_label">回车键发送</string>
+    <string name="settings_return_sends_hint">关闭后，回车键换行，点击发送按钮发送。</string>
+    <string name="settings_biometric_label">应用锁</string>
+    <string name="settings_biometric_hint">打开 LingerX 时需要指纹、面容或屏幕锁验证。</string>
+    <string name="settings_biometric_unavailable">请先为此设备设置屏幕锁，才能使用应用锁。</string>
+
+    <!-- Offline cache -->
+    <string name="settings_section_cache">离线缓存</string>
+    <string name="settings_cache_items">缓存条目</string>
+    <string name="settings_cache_breakdown">%1$d 个房间 · %2$d 条消息 · %3$d 个文档</string>
+    <string name="settings_cache_clear">清除缓存</string>
+    <string name="settings_cache_clear_title">清除离线缓存？</string>
+    <string name="settings_cache_clear_body">此设备上缓存的房间、消息和媒体将被删除，联网后会重新下载。</string>
+
+    <!-- Updates -->
+    <string name="settings_section_updates">更新</string>
+    <string name="settings_update_check">检查更新</string>
+    <string name="settings_update_checking">正在检查更新</string>
+    <string name="settings_update_up_to_date">已是最新版本</string>
+    <string name="settings_update_available">新版本 %1$s 可用</string>
+    <string name="settings_update_download">下载</string>
+    <string name="settings_update_downloading">正在下载 %1$s</string>
+    <string name="settings_update_verifying">正在校验下载文件</string>
+    <string name="settings_update_permission">请允许 LingerX 安装应用，然后返回此处继续。</string>
+    <string name="settings_update_open_settings">打开设置</string>
+    <string name="settings_update_ready">版本 %1$s 已可安装</string>
+    <string name="settings_update_install">安装</string>
+    <string name="settings_update_unsupported">此版本不支持应用内更新</string>
+    <string name="settings_update_error_network">无法连接更新服务器</string>
+    <string name="settings_update_error_rate_limited">检查更新过于频繁，请稍后再试。</string>
+    <string name="settings_update_error_checksum">下载文件校验失败，已删除</string>
+    <string name="settings_update_error_signature">此版本的签名与已安装版本不同</string>
+    <string name="settings_update_error_no_apk">没有适用于此设备的安装包</string>
+    <string name="settings_update_error_generic">更新失败，请重试。</string>
+
+    <!-- Feedback -->
+    <string name="settings_toast_switched">已切换到 %1$s</string>
+    <string name="settings_toast_token_rotated">访问令牌已轮换</string>
+    <string name="settings_toast_unpaired">已取消配对</string>
+    <string name="settings_toast_cache_cleared">离线缓存已清除</string>
+    <string name="settings_toast_device_revoked">已撤销 %1$s</string>
+    <string name="settings_action_failed">出了点问题，请重试。</string>
+    <string name="settings_core_unavailable">预览模式下不可用</string>
+
+    <!-- Biometric lock screen -->
+    <string name="settings_lock_title">LingerX 已锁定</string>
+    <string name="settings_lock_subtitle">解锁以继续</string>
+    <string name="settings_lock_unlock">解锁</string>
+
+    <!-- Connect: discovered hosts and relay pairing -->
+    <string name="settings_connect_nearby_count">附近 %1$d 台</string>
+    <string name="settings_connect_pairing_closed">未开放配对</string>
+</resources>

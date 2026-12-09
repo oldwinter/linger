@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
-	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/deeplink"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
@@ -54,6 +53,7 @@ type Runtime struct {
 	osLocale   string
 	httpClient *http.Client
 	demo       *demoState
+	work       *workActionState
 	stopOnce   sync.Once
 }
 
@@ -788,6 +788,30 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "work", "library", "settings")
 		return map[string]any{"unpaired": true}, "", nil
 
+	case "companion.devices":
+		devices, err := r.store.FetchCompanionDevices(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("settings")
+		return map[string]any{"devices": nonNilSlice(devices)}, "", nil
+
+	case "companion.revokeDevice":
+		var p struct {
+			DeviceID string `json:"device_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if strings.TrimSpace(p.DeviceID) == "" {
+			return nil, "INVALID_PAYLOAD", errors.New("corebridge: companion.revokeDevice requires device_id")
+		}
+		if err := r.store.RevokeCompanionDevice(ctx, p.DeviceID); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "settings")
+		return map[string]any{"revoked": true, "device_id": p.DeviceID}, "", nil
+
 	// --- Rooms & Chat ---
 	case "rooms.loadMessages":
 		var p struct {
@@ -816,7 +840,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		if msg, ok, err := r.demoSendMessage(p.RoomID, p.Text); ok {
+		if msg, ok, err := r.demoSendMessageWithUploads(p.RoomID, p.Text, p.UploadIDs); ok {
 			if err != nil {
 				return nil, "INVALID_PAYLOAD", err
 			}
@@ -901,6 +925,14 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
+		if p.Status != "joined" && p.Status != "left" {
+			return nil, "INVALID_PAYLOAD", fmt.Errorf("corebridge: participation status must be joined or left, got %q", p.Status)
+		}
+		if d := r.demoRef(); d != nil {
+			d.setParticipation(p.RoomID, p.Status)
+			r.coalescer.MarkDirty("rooms", "room:"+p.RoomID)
+			return map[string]any{"updated": true, "demo": true}, "", nil
+		}
 		if err := r.store.SetRoomParticipation(ctx, p.RoomID, p.Status); err != nil {
 			return nil, "", err
 		}
@@ -938,17 +970,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"room": room}, "", nil
 
 	case "rooms.decideCard":
-		var p struct {
-			RoomID     string              `json:"room_id"`
-			DecisionID string              `json:"decision_id"`
-			Request    api.DecisionRequest `json:"request"`
-			Decision   string              `json:"decision,omitempty"`
-		}
-		if err := decodePayload(payload, &p); err != nil {
+		p, err := decodeDecideCardPayload(payload)
+		if err != nil {
 			return nil, "INVALID_PAYLOAD", err
-		}
-		if p.Request.Decision == "" && p.Decision != "" {
-			p.Request.Decision = p.Decision
 		}
 		if d := r.demoRef(); d != nil {
 			msg, err := d.decideCard(p.RoomID, p.DecisionID, p.Request.Decision)
@@ -1052,6 +1076,23 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		r.coalescer.MarkDirty("live", "room:"+p.RoomID)
 		return map[string]any{"canceled": true}, "", nil
 
+	case "runs.redeliver":
+		var p struct {
+			RoomID string `json:"room_id"`
+			RunID  string `json:"run_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if strings.TrimSpace(p.RoomID) == "" || strings.TrimSpace(p.RunID) == "" {
+			return nil, "INVALID_PAYLOAD", errors.New("room_id and run_id are required")
+		}
+		if err := r.store.RedeliverRunInputs(ctx, p.RoomID, p.RunID); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "run:"+p.RunID)
+		return map[string]any{"redelivered": true}, "", nil
+
 	case "runs.cancelTask":
 		var p struct {
 			RoomID string `json:"room_id"`
@@ -1121,15 +1162,11 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		cs := r.store.Cache()
-		if cs == nil {
-			return map[string]any{"results": []cache.SearchResult{}}, "", nil
-		}
-		hits, err := cs.Search(ctx, p.Query, p.Limit)
+		res, err := r.globalSearch(ctx, p.Query, p.Limit)
 		if err != nil {
 			return nil, "", err
 		}
-		return map[string]any{"results": hits}, "", nil
+		return res, "", nil
 
 	case "media.fetch":
 		var p struct {
@@ -1433,6 +1470,39 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"text": text, "locale": i18n.ActiveLocale()}, "", nil
 
 	default:
+		if data, code, handled, err := r.dispatchChatAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchDecisionAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchRoomAdminAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchDocsAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchWikiMemoryAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchWorkAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchWorkspaceAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchTerminalsAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchOpsAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchCompanionSurfacesAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchSettingsDepthAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
 		return nil, "UNKNOWN_ACTION", fmt.Errorf("corebridge: unknown action %q", actionType)
 	}
 }

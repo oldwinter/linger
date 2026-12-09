@@ -790,26 +790,23 @@ func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		writeJSON(w, http.StatusOK, api.DocumentPage{Items: docs})
 	case path == "/v0/tenants/"+f.TenantID+"/agents" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, api.TenantAgentPage{Items: f.Agents})
+		f.writeJSONSnapshot(w, http.StatusOK, func() any { return api.TenantAgentPage{Items: f.Agents} })
 	case path == "/v0/tenants/"+f.TenantID+"/local-computers" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, api.LocalComputerPage{Items: f.Computers})
+		f.writeJSONSnapshot(w, http.StatusOK, func() any { return api.LocalComputerPage{Items: f.Computers} })
 	case strings.HasSuffix(path, "/local-models") && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, f.LocalModels)
+		f.writeJSONSnapshot(w, http.StatusOK, func() any { return f.LocalModels })
 	case strings.HasSuffix(path, "/model-source") && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, f.ModelSource)
+		f.writeJSONSnapshot(w, http.StatusOK, func() any { return f.ModelSource })
 	case path == "/v0/tenants/"+f.TenantID+"/me/proactive-rules" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, f.ProactiveRules)
+		f.writeJSONSnapshot(w, http.StatusOK, func() any { return f.ProactiveRules })
 	case path == "/v0/external-apps" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, f.ExternalApps)
+		f.writeJSONSnapshot(w, http.StatusOK, func() any { return f.ExternalApps })
 	case path == "/v0/web-search/backends" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, f.WebSearchBackends)
+		f.writeJSONSnapshot(w, http.StatusOK, func() any { return f.WebSearchBackends })
 	case path == "/v0/tenants/"+f.TenantID+"/voice-media-policy" && r.Method == http.MethodGet:
-		f.mu.Lock()
-		pol := f.VoicePolicy
-		f.mu.Unlock()
-		writeJSON(w, http.StatusOK, pol)
+		f.writeJSONSnapshot(w, http.StatusOK, func() any { return f.VoicePolicy })
 	case path == "/v0/tenants/"+f.TenantID+"/account-profile" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, f.AccountProfile)
+		f.writeJSONSnapshot(w, http.StatusOK, func() any { return f.AccountProfile })
 	default:
 		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "route not found: "+path)
 	}
@@ -1064,6 +1061,19 @@ func writeSSEFrame(w http.ResponseWriter, flusher http.Flusher, frame SSEFrame) 
 func extractMiddleSegment(path, prefix, suffix string) string {
 	trimmed := strings.TrimPrefix(path, prefix)
 	return strings.TrimSuffix(trimmed, suffix)
+}
+
+func (f *FakeServer) writeJSONSnapshot(w http.ResponseWriter, status int, snapshot func() any) {
+	f.mu.Lock()
+	data, err := json.Marshal(snapshot())
+	f.mu.Unlock()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "ENCODE_ERROR", err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,7 +23,6 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/herdr"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
-	"github.com/oldwinter/linger/mobile/internal/screens/work"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
@@ -447,35 +445,34 @@ func TestCrossStackGoMobileWithRealNodeCompanionGateway(t *testing.T) {
 	}
 	defer func() { _ = cs.Close() }()
 
-	var onlineFlag atomic.Bool
-	onlineFlag.Store(false)
-	workScr := work.New(work.Deps{
-		Client:   client,
-		Cache:    cs,
-		TenantID: "ten_1",
-		Online:   func() bool { return onlineFlag.Load() },
-	})
-	defer workScr.Close()
-	workScr.SavePocketNoteDraft("Offline note drafted on airplane -> synced via Companion Gateway")
-	outboxDeadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(outboxDeadline) {
-		items, _ := cs.ListOutbox(ctx)
-		if len(items) > 0 {
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
+	const offlineDraft = "Offline note drafted on airplane -> synced via Companion Gateway"
+	if err := cs.EnqueueOutbox(ctx, "e2e-pocket-1", "pocket_note.put", "ten_1", map[string]string{
+		"tenant_id": "ten_1",
+		"text":      offlineDraft,
+	}); err != nil {
+		t.Fatalf("EnqueueOutbox: %v", err)
 	}
 	queuedItems, err := cs.ListOutbox(ctx)
 	if err != nil || len(queuedItems) == 0 {
-		t.Fatalf("expected queued pocket note in SQLite outbox while offline, got %d (%v)", len(queuedItems), err)
+		t.Fatalf("expected queued pocket note in outbox while offline, got %d (%v)", len(queuedItems), err)
 	}
-	onlineFlag.Store(true)
-	if err := workScr.SyncPocketOutbox(ctx); err != nil {
-		t.Fatalf("SyncPocketOutbox via gateway: %v", err)
+	sent, err := cs.DrainOutboxByKind(ctx, "pocket_note.put", func(dCtx context.Context, item cache.OutboxItem) error {
+		var pl struct {
+			TenantID string `json:"tenant_id"`
+			Text     string `json:"text"`
+		}
+		if err := json.Unmarshal([]byte(item.PayloadJSON), &pl); err != nil {
+			return err
+		}
+		_, err := client.PutTodayPocketNoteWithExpected(dCtx, pl.TenantID, pl.Text, nil)
+		return err
+	})
+	if err != nil || sent != 1 {
+		t.Fatalf("DrainOutboxByKind via gateway: sent=%d err=%v", sent, err)
 	}
 	afterItems, _ := cs.ListOutbox(ctx)
 	if len(afterItems) != 0 {
-		t.Fatalf("expected SQLite outbox empty after reconnect sync, got %d", len(afterItems))
+		t.Fatalf("expected outbox empty after reconnect sync, got %d", len(afterItems))
 	}
 
 	// Tab 4: Library Document + FTS5 + Server Search

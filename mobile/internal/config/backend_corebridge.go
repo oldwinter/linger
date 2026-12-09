@@ -1,5 +1,3 @@
-//go:build corebridge
-
 package config
 
 func defaultPreferencesBackend() PreferencesBackend {

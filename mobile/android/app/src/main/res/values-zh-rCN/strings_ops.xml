@@ -1,0 +1,232 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Live root tabs -->
+    <string name="ops_tab_agents">智能体</string>
+    <string name="ops_tab_compute">算力</string>
+
+    <!-- Agents section -->
+    <string name="ops_agents_title">智能体（%1$d）</string>
+    <string name="ops_agents_new_short">新建</string>
+    <string name="ops_agents_create_btn">创建智能体</string>
+    <string name="ops_agents_empty_title">尚未配置智能体</string>
+    <string name="ops_agents_empty_body">创建智能体以自定义模型、提示词指令与工作区技能绑定。</string>
+    <string name="ops_agents_dm_btn">私聊</string>
+    <string name="ops_agents_open_dm_cd">打开与 %1$s 的私聊</string>
+    <string name="ops_agents_skills_count">%1$d 项技能</string>
+    <string name="ops_agents_status_ready">就绪</string>
+    <string name="ops_agents_status_working">运行中</string>
+    <string name="ops_agents_status_busy">忙碌</string>
+    <string name="ops_agents_status_offline">离线</string>
+    <string name="ops_agents_status_error">异常</string>
+    <string name="ops_agents_retry">重试</string>
+
+    <!-- Agent detail / editor / create / delete -->
+    <string name="ops_agents_editor_title">智能体详情</string>
+    <string name="ops_agents_editor_subtitle">编辑角色、模型、提示词指令与技能绑定</string>
+    <string name="ops_agents_name_label">名称</string>
+    <string name="ops_agents_name_placeholder">智能体名称</string>
+    <string name="ops_agents_desc_label">角色 / 简介</string>
+    <string name="ops_agents_desc_placeholder">简要描述职责</string>
+    <string name="ops_agents_model_label">运行时模型</string>
+    <string name="ops_agents_model_placeholder">例如 localmodels/qwen3-4b:Q4_K_M</string>
+    <string name="ops_agents_instructions_label">提示词指令</string>
+    <string name="ops_agents_instructions_placeholder">系统提示词指令</string>
+    <string name="ops_agents_save_changes">保存更改</string>
+    <string name="ops_agents_saving">保存中...</string>
+    <string name="ops_agents_skills_title">技能绑定（共 %1$d 项可用）</string>
+    <string name="ops_agents_skills_subtitle">切换绑定到此智能体的技能（实时保存）</string>
+    <string name="ops_agents_skills_empty">当前工作区未发现技能清单。</string>
+    <string name="ops_agents_skills_loading">正在加载技能绑定...</string>
+    <string name="ops_agents_delete_btn">删除智能体</string>
+    <string name="ops_agents_delete_title">删除 %1$s？</string>
+    <string name="ops_agents_delete_body">将从工作区移除此智能体，已有房间历史记录会保留。</string>
+    <string name="ops_agents_cancel">取消</string>
+    <string name="ops_agents_create_title">新建智能体</string>
+    <string name="ops_agents_create_subtitle">选择起步模板或从零配置</string>
+    <string name="ops_agents_templates_label">起步模板</string>
+    <string name="ops_agents_tpl_blank">空白</string>
+    <string name="ops_agents_tpl_release_reviewer">发布评审</string>
+    <string name="ops_agents_tpl_research_analyst">研究分析</string>
+    <string name="ops_agents_tpl_notes_clerk">笔记整理</string>
+    <string name="ops_agents_tpl_incident_triage">故障排查</string>
+    <string name="ops_agents_create_name_placeholder">例如 发布评审</string>
+    <string name="ops_agents_create_desc_placeholder">这个智能体负责什么工作</string>
+    <string name="ops_agents_create_model_label">模型（可选）</string>
+    <string name="ops_agents_create_instructions_placeholder">输入系统提示词指令</string>
+    <string name="ops_agents_creating">创建中...</string>
+    <string name="ops_agents_toast_created">已创建智能体 %1$s</string>
+    <string name="ops_agents_toast_saved">已保存 %1$s</string>
+    <string name="ops_agents_toast_deleted">已删除智能体 %1$s</string>
+
+    <!-- Compute: Desktop Companion Host -->
+    <string name="ops_compute_desktop_title">桌面伴侣主机</string>
+    <string name="ops_compute_rtt_ms">%1$dms 延迟</string>
+    <string name="ops_compute_daemon_label">守护进程：%1$s</string>
+    <string name="ops_compute_server_label">服务：%1$s</string>
+    <string name="ops_compute_active_ops">%1$d 个活跃任务</string>
+    <string name="ops_compute_url_label">地址：%1$s</string>
+    <string name="ops_compute_url_local">本地</string>
+    <string name="ops_compute_url_remote">远程</string>
+    <string name="ops_compute_url_unconfigured">未配置</string>
+    <string name="ops_compute_awake_guard">防休眠已开启</string>
+    <string name="ops_compute_models_degraded">本地模型已降级</string>
+    <string name="ops_compute_paired_devices">%1$d 台已配对设备</string>
+    <string name="ops_compute_host_telemetry">%1$d 核 CPU · 负载 %2$s · 内存 %3$s / %4$s</string>
+
+    <!-- Compute: Local Computers -->
+    <string name="ops_compute_computers_title">本地电脑（%1$d）</string>
+    <string name="ops_compute_computers_subtitle">本地运行时、主机权限、Chrome 连接与技能扫描</string>
+    <string name="ops_compute_computers_empty">当前工作区尚未接入本地电脑。</string>
+    <string name="ops_compute_computer_meta">%1$d 个活跃任务 · %2$d 个运行时</string>
+    <string name="ops_compute_status_online">在线</string>
+    <string name="ops_compute_status_offline">离线</string>
+    <string name="ops_compute_permissions_btn">权限</string>
+    <string name="ops_compute_chrome_link_btn">Chrome 连接</string>
+    <string name="ops_compute_scan_skills_btn">扫描技能</string>
+    <string name="ops_compute_scanning_skills">扫描中...</string>
+    <string name="ops_compute_scan_done">技能扫描完成（共 %1$d 项）。</string>
+    <string name="ops_compute_remove_computer_btn">移除</string>
+    <string name="ops_compute_remove_computer_title">移除 %1$s？</string>
+    <string name="ops_compute_remove_computer_body">将从工作区移除该本地电脑，后续可在桌面端重新接入。</string>
+    <string name="ops_compute_remove_computer_confirm">移除电脑</string>
+    <string name="ops_compute_toast_computer_removed">已移除电脑 %1$s</string>
+
+    <!-- Compute: Model Source & BYOK -->
+    <string name="ops_compute_source_title">模型来源与 BYOK</string>
+    <string name="ops_compute_source_active">当前：%1$s · %2$s</string>
+    <string name="ops_compute_not_configured">未配置</string>
+    <string name="ops_compute_source_local">本地</string>
+    <string name="ops_compute_source_subscription">云端</string>
+    <string name="ops_compute_source_byok">BYOK</string>
+    <string name="ops_compute_harness_label">运行时框架</string>
+    <string name="ops_compute_harness_pi">Pi</string>
+    <string name="ops_compute_harness_claude">Claude</string>
+    <string name="ops_compute_harness_codex">Codex</string>
+    <string name="ops_compute_configure_byok">配置并测试 BYOK</string>
+    <string name="ops_compute_toast_source_updated">模型来源已切换为 %1$s</string>
+
+    <!-- Compute: BYOK Sheet & Provider Model Browser -->
+    <string name="ops_byok_title">BYOK 服务商配置</string>
+    <string name="ops_byok_subtitle">连接自定义 OpenAI 或 Anthropic 兼容接口</string>
+    <string name="ops_byok_protocol_label">上游协议</string>
+    <string name="ops_byok_protocol_openai_chat">OpenAI Chat</string>
+    <string name="ops_byok_protocol_responses">Responses</string>
+    <string name="ops_byok_protocol_anthropic">Anthropic</string>
+    <string name="ops_byok_base_url">基础地址</string>
+    <string name="ops_byok_base_url_placeholder">https://api.openai.com</string>
+    <string name="ops_byok_path">路径</string>
+    <string name="ops_byok_path_placeholder">/v1</string>
+    <string name="ops_byok_endpoint">接口端点</string>
+    <string name="ops_byok_endpoint_placeholder">/chat/completions</string>
+    <string name="ops_byok_model_id">模型 ID</string>
+    <string name="ops_byok_model_id_placeholder">gpt-4o-mini</string>
+    <string name="ops_byok_api_key">API Key（仅保存在桌面端）</string>
+    <string name="ops_byok_api_key_placeholder">sk-...</string>
+    <string name="ops_byok_api_key_saved_placeholder">已在桌面端保存（留空则沿用）</string>
+    <string name="ops_byok_test_btn">测试连接</string>
+    <string name="ops_byok_browse_models_btn">浏览模型</string>
+    <string name="ops_byok_apply_btn">切换桌面端为 BYOK</string>
+    <string name="ops_byok_test_ok">连接成功 · %1$s（%2$d 上下文）</string>
+    <string name="ops_byok_test_not_ok">接口返回未就绪</string>
+    <string name="ops_byok_browser_title">服务商模型（%1$d）</string>
+    <string name="ops_byok_browser_subtitle">点击选择一个模型</string>
+    <string name="ops_byok_browser_search">筛选模型...</string>
+    <string name="ops_byok_browser_empty">该服务商未返回可用模型。</string>
+    <string name="ops_byok_browser_ctx">%1$d 上下文</string>
+
+    <!-- Compute: Local Models -->
+    <string name="ops_models_title">本地模型</string>
+    <string name="ops_models_subtitle">%1$s · 共 %2$d 个目录模型</string>
+    <string name="ops_models_recheck">重新检测</string>
+    <string name="ops_models_checking">检测中...</string>
+    <string name="ops_models_recheck_done">已请求重新检测硬件</string>
+    <string name="ops_models_empty">该电脑暂无本地模型目录。</string>
+    <string name="ops_models_mem_used">已用 %1$s / %2$s</string>
+    <string name="ops_models_specs">%1$s · 磁盘 %2$s · 显存 %3$s</string>
+    <string name="ops_models_used_by">使用中：%1$s</string>
+    <string name="ops_models_badge_degraded">降级内存模式</string>
+    <string name="ops_models_badge_degraded_ctx">降级（%1$d 上下文）</string>
+    <string name="ops_models_badge_forced">强制加载</string>
+    <string name="ops_models_badge_mem_pressure">内存压力较高</string>
+    <string name="ops_models_downloading_pct">正在下载 %1$d%%（%2$s / %3$s）</string>
+    <string name="ops_models_mem_tight_hint">需要 %1$s 内存（当前空闲 %2$s），可能无法直接加载。</string>
+    <string name="ops_models_mem_make_room_hint">需要 %1$s 内存（当前空闲 %2$s），可使用腾出空间并加载。</string>
+    <string name="ops_models_state_loaded">已加载</string>
+    <string name="ops_models_state_loading">加载中</string>
+    <string name="ops_models_state_downloading">下载中</string>
+    <string name="ops_models_state_idle">就绪</string>
+    <string name="ops_models_state_failed">失败</string>
+    <string name="ops_models_state_absent">未下载</string>
+    <string name="ops_models_download">下载</string>
+    <string name="ops_models_downloading">下载中...</string>
+    <string name="ops_models_cancel_download">取消下载</string>
+    <string name="ops_models_canceling">取消中...</string>
+    <string name="ops_models_load">加载</string>
+    <string name="ops_models_loading">加载中...</string>
+    <string name="ops_models_make_room_load">腾出空间并加载</string>
+    <string name="ops_models_load_anyway">强制加载</string>
+    <string name="ops_models_retry_download">重试下载</string>
+    <string name="ops_models_retry_load">重试加载</string>
+    <string name="ops_models_unload">卸载</string>
+    <string name="ops_models_unloading">卸载中...</string>
+    <string name="ops_models_remove">移除</string>
+    <string name="ops_models_toast_accepted">%1$s：操作已受理</string>
+
+    <!-- Local Model Confirmation Sheets -->
+    <string name="ops_models_make_room_title">腾出空间并加载 %1$s？</string>
+    <string name="ops_models_make_room_body">将先卸载 %1$s 以释放内存，再加载 %2$s。</string>
+    <string name="ops_models_make_room_shortfall">当前内存缺口：%1$s</string>
+    <string name="ops_models_make_room_confirm">卸载并加载</string>
+    <string name="ops_models_force_load_title">强制加载 %1$s？</string>
+    <string name="ops_models_force_load_body">可用内存低于建议预算，强制加载可能触发上下文降级或磁盘交换。</string>
+    <string name="ops_models_force_load_shortfall">可用内存比建议预算少 %1$s，强制加载可能触发上下文降级或磁盘交换。</string>
+    <string name="ops_models_remove_title">移除 %1$s？</string>
+    <string name="ops_models_remove_body">将从桌面端磁盘删除已下载的模型权重文件。</string>
+    <string name="ops_models_delete_weights">删除权重</string>
+
+    <!-- Permissions & App Grants Sheet -->
+    <string name="ops_perms_title">主机权限</string>
+    <string name="ops_perms_subtitle">桌面端系统权限与永久授权应用</string>
+    <string name="ops_perms_subject_title">应用：%1$s</string>
+    <string name="ops_perms_granted">已授权</string>
+    <string name="ops_perms_denied">未授权</string>
+    <string name="ops_perms_prompt_btn">请求授权</string>
+    <string name="ops_perms_settings_btn">打开设置</string>
+    <string name="ops_perms_relaunch_btn">重启生效</string>
+    <string name="ops_perms_screen_recording">录屏权限</string>
+    <string name="ops_perms_accessibility">辅助功能</string>
+    <string name="ops_perms_microphone">麦克风</string>
+    <string name="ops_perms_camera">相机</string>
+    <string name="ops_perms_automation">自动化控制</string>
+    <string name="ops_perms_full_disk_access">完全磁盘访问</string>
+    <string name="ops_perms_input_monitoring">输入监控</string>
+    <string name="ops_grants_title">永久允许的应用（%1$d）</string>
+    <string name="ops_grants_subtitle">已授予智能体的单应用桌面控制权限</string>
+    <string name="ops_grants_empty">该电脑暂无持久化应用授权。</string>
+    <string name="ops_grants_meta">%1$s · %2$s</string>
+    <string name="ops_grants_revoke">撤销</string>
+    <string name="ops_grants_revoked_toast">已撤销应用授权</string>
+
+    <!-- Chrome Browser Link Sheet -->
+    <string name="ops_browser_title">Chrome 浏览器连接</string>
+    <string name="ops_browser_subtitle">配对桌面端 Chrome 扩展或粘贴 Playwright 令牌</string>
+    <string name="ops_browser_state_connected">已连接</string>
+    <string name="ops_browser_state_not_connected">未连接</string>
+    <string name="ops_browser_mode_extension">扩展模式</string>
+    <string name="ops_browser_mode_isolated">隔离模式</string>
+    <string name="ops_browser_mode_user_chrome">用户 Chrome</string>
+    <string name="ops_browser_pairing_title">Chrome 扩展配对码</string>
+    <string name="ops_browser_pairing_hint">请在桌面端 LingerX Chrome 扩展中输入此 4 位配对码，然后点击刷新。</string>
+    <string name="ops_browser_refresh_btn">刷新</string>
+    <string name="ops_browser_cancel_pairing_btn">取消配对</string>
+    <string name="ops_browser_profile_label">Chrome 配置文件</string>
+    <string name="ops_browser_profile_placeholder">Default</string>
+    <string name="ops_browser_start_pairing_btn">发起 4 位 Chrome 配对</string>
+    <string name="ops_browser_token_label">Playwright 扩展令牌</string>
+    <string name="ops_browser_token_placeholder">粘贴扩展令牌...</string>
+    <string name="ops_browser_connect_btn">使用令牌连接</string>
+    <string name="ops_browser_disconnect_btn">断开连接</string>
+    <string name="ops_browser_notice_pairing_started">已发起 Chrome 配对，请在 Chrome 中输入 4 位配对码。</string>
+    <string name="ops_browser_notice_connected">桌面端 Chrome 连接已更新。</string>
+    <string name="ops_browser_dismiss">关闭</string>
+</resources>

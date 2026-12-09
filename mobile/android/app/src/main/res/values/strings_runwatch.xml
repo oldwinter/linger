@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Live Run Watch -->
+    <string name="runwatch_title">Agent Run</string>
+    <string name="runwatch_back_a11y">Back</string>
+    <string name="runwatch_sync_a11y">Sync events</string>
+    <string name="runwatch_header_meta">Run %1$s \u00B7 %2$s</string>
+    <string name="runwatch_live">Live</string>
+    <string name="runwatch_failure">Execution failure: %1$s</string>
+    <string name="runwatch_stop_run">Stop Run</string>
+    <string name="runwatch_redeliver">Resend undelivered messages</string>
+    <string name="runwatch_redelivered_toast">Undelivered messages resent.</string>
+    <string name="runwatch_plan_title">Execution Plan</string>
+    <string name="runwatch_activities_title">Tools and activity</string>
+    <string name="runwatch_activities_empty">Waiting for runtime activities...</string>
+    <string name="runwatch_expand_all">Expand all</string>
+    <string name="runwatch_collapse_all">Collapse all</string>
+    <string name="runwatch_filter_all">All</string>
+    <string name="runwatch_filter_running">Running</string>
+    <string name="runwatch_filter_failed">Failed</string>
+    <string name="runwatch_filter_empty">No activities match this filter.</string>
+    <string name="runwatch_output_title">Streaming output</string>
+    <string name="runwatch_stop_title">Stop Agent Run?</string>
+    <string name="runwatch_stop_body">The active Agent turn will be interrupted immediately.</string>
+    <string name="runwatch_stop_body_named">Stop %1$s in %2$s? The active turn will be interrupted immediately.</string>
+    <string name="runwatch_keep_running">Keep Running</string>
+    <string name="runwatch_stop_now">Stop Run Now</string>
+    <string name="runwatch_stop_requested_toast">Stop requested.</string>
+    <string name="runwatch_status_working">Working</string>
+    <string name="runwatch_status_active">Active</string>
+    <string name="runwatch_status_running">Running</string>
+    <string name="runwatch_status_completed">Completed</string>
+    <string name="runwatch_status_succeeded">Succeeded</string>
+    <string name="runwatch_status_aborted">Aborted</string>
+    <string name="runwatch_status_stopped">Stopped</string>
+    <string name="runwatch_status_failed">Failed</string>
+    <string name="runwatch_elapsed_seconds">%1$ds</string>
+    <string name="runwatch_elapsed_minutes">%1$dm</string>
+    <string name="runwatch_elapsed_hours">%1$dh %2$dm</string>
+
+    <!-- Room Chat run banner -->
+    <string name="runwatch_banner_working">%1$s is working \u00B7 %2$s</string>
+    <string name="runwatch_banner_stopped">%1$s stopped early</string>
+    <string name="runwatch_banner_watch">Watch Live</string>
+    <string name="runwatch_banner_view">View Run</string>
+
+    <!-- Live tab: runs, background tasks, snooze -->
+    <string name="runwatch_live_tab_runs">Runs</string>
+    <string name="runwatch_live_runs_section">Agent runs</string>
+    <string name="runwatch_live_tasks_section">Background tasks</string>
+    <string name="runwatch_live_runs_empty_title">All Agents are idle</string>
+    <string name="runwatch_live_runs_empty_body">Active runs and background tasks across every Room appear here in real time.</string>
+    <string name="runwatch_live_watch">Watch</string>
+    <string name="runwatch_live_stop">Stop</string>
+    <string name="runwatch_live_open_room">Open room</string>
+    <string name="runwatch_live_task_running">Running</string>
+    <string name="runwatch_live_task_waiting">Needs approval</string>
+    <string name="runwatch_live_task_stop_title">Cancel Background Task?</string>
+    <string name="runwatch_live_task_stop_body">Stop background task \"%1$s\" from %2$s? Running work will be cancelled.</string>
+    <string name="runwatch_live_task_stop_confirm">Cancel Task</string>
+    <string name="runwatch_live_task_stopped_toast">Background task cancelled.</string>
+    <string name="runwatch_snooze">Snooze</string>
+    <string name="runwatch_snooze_title">Snooze until</string>
+    <string name="runwatch_snooze_subtitle">Snoozed items stay synced across your devices.</string>
+    <string name="runwatch_snooze_1h">In 1 hour</string>
+    <string name="runwatch_snooze_later">Later today</string>
+    <string name="runwatch_snooze_tomorrow">Tomorrow morning</string>
+    <string name="runwatch_snoozed_toast">Snoozed across your devices.</string>
+    <string name="runwatch_unsnoozed_toast">Moved back to the active inbox.</string>
+    <string name="runwatch_snoozed_section">Snoozed</string>
+    <string name="runwatch_unsnooze">Unsnooze</string>
+    <string name="runwatch_snoozed_until">Until %1$s</string>
+</resources>

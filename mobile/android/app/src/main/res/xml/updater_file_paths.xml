@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Verified update APKs and cached media/shared attachments under cacheDir/linger-core/. -->
+<paths>
+    <cache-path
+        name="updates"
+        path="linger-core/updates/" />
+    <cache-path
+        name="media"
+        path="linger-core/media/" />
+    <cache-path
+        name="shares"
+        path="linger-core/shares/" />
+</paths>
