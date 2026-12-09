@@ -1064,6 +1064,49 @@ async function respond(request: Request): Promise<Response> {
       active_count: 1,
       max_active_suggestions: 5,
     });
+  if (endpoint === "/api/agent/v1/agents/avatars/query")
+    return Response.json({
+      agents: [
+        {
+          actor_id: "actor_anotherme",
+          name: "Linger",
+          agent_type: "anotherme",
+          avatar_key: "figure:panther:3B6969",
+          kind: "figure",
+          figure: "panther",
+          color: "#3B6969",
+          has_avatar_image: false,
+        },
+        {
+          actor_id: "actor_specialist",
+          name: "Scout",
+          agent_type: "general",
+          avatar_key: "figure:fox:356B70",
+          kind: "figure",
+          figure: "fox",
+          color: "#356B70",
+          has_avatar_image: false,
+        },
+      ],
+      available_figures: [
+        { name: "panther", default_color: "#3B6969" },
+        { name: "fox", default_color: "#356B70" },
+      ],
+    });
+  if (endpoint === "/api/agent/v1/agents/avatar")
+    return Response.json({
+      status: "applied",
+      agent: {
+        actor_id: "actor_specialist",
+        name: "Scout",
+        agent_type: "general",
+        avatar_key: "figure:fox:356B70",
+        kind: "figure",
+        figure: "fox",
+        color: "#356B70",
+        has_avatar_image: false,
+      },
+    });
   if (endpoint === "/api/agent/v1/agents/package/export")
     return new Response(Uint8Array.from([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]), {
       status: 200,
