@@ -5,14 +5,19 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_FEED_URL,
   ManifestError,
+  applyUpdateMirrorUrl,
   archivePackageFor,
   compareVersions,
+  desktopFeedUrls,
   feedUrls,
   isAllowedUpdateFeedUrl,
   isRestrictedNetworkHost,
+  isValidUpdateMirrorUrl,
   packageFor,
   packageUrl,
   releasePageUrl,
+  resolveBundleUpdateChannel,
+  resolveDesktopReleaseChannel,
   verifyManifest,
 } from "./update-manifest.js";
 
@@ -243,5 +248,71 @@ describe("update manifest", () => {
     expect(releasePageUrl(DEFAULT_FEED_URL, "0.17.0")).toBe(
       "https://github.com/oldwinter/linger/releases/tag/v0.17.0",
     );
+  });
+
+  it("resolves stable, daily, and latest desktop channel feed URLs and legacy channel mappings", () => {
+    expect(desktopFeedUrls(DEFAULT_FEED_URL, "latest")).toEqual(
+      feedUrls(DEFAULT_FEED_URL),
+    );
+    expect(desktopFeedUrls(DEFAULT_FEED_URL, "daily")).toEqual({
+      manifest: new URL(
+        "https://github.com/oldwinter/linger/releases/download/desktop-channel-daily/manifest.json",
+      ),
+      signature: new URL(
+        "https://github.com/oldwinter/linger/releases/download/desktop-channel-daily/manifest.json.sig",
+      ),
+    });
+    expect(desktopFeedUrls(DEFAULT_FEED_URL, "stable")).toEqual({
+      manifest: new URL(
+        "https://github.com/oldwinter/linger/releases/download/desktop-channel-stable/manifest.json",
+      ),
+      signature: new URL(
+        "https://github.com/oldwinter/linger/releases/download/desktop-channel-stable/manifest.json.sig",
+      ),
+    });
+    expect(
+      desktopFeedUrls(
+        "https://cdn.example.com/linger",
+        "daily",
+      ).manifest.toString(),
+    ).toBe("https://cdn.example.com/linger/channels/daily/manifest.json");
+
+    expect(resolveDesktopReleaseChannel("daily")).toBe("daily");
+    expect(resolveDesktopReleaseChannel("beta")).toBe("daily");
+    expect(resolveDesktopReleaseChannel("latest")).toBe("latest");
+    expect(resolveDesktopReleaseChannel("canary")).toBe("latest");
+    expect(resolveDesktopReleaseChannel("stable")).toBe("stable");
+    expect(resolveDesktopReleaseChannel(undefined)).toBe("stable");
+
+    expect(resolveBundleUpdateChannel("daily")).toBe("beta");
+    expect(resolveBundleUpdateChannel("latest")).toBe("canary");
+    expect(resolveBundleUpdateChannel("beta")).toBe("beta");
+    expect(resolveBundleUpdateChannel("canary")).toBe("canary");
+    expect(resolveBundleUpdateChannel("stable")).toBe("stable");
+  });
+
+  it("validates HTTPS update mirrors and rewrites only github.com URLs", () => {
+    expect(isValidUpdateMirrorUrl("https://mirror.example.com")).toBe(true);
+    expect(isValidUpdateMirrorUrl("http://mirror.example.com")).toBe(false);
+    expect(isValidUpdateMirrorUrl("https://127.0.0.1")).toBe(false);
+    expect(isValidUpdateMirrorUrl("https://user:pass@mirror.example.com")).toBe(
+      false,
+    );
+
+    const gh = new URL(
+      "https://github.com/oldwinter/linger/releases/download/desktop-channel-stable/manifest.json",
+    );
+    expect(
+      applyUpdateMirrorUrl(gh, "https://mirror.example.com").toString(),
+    ).toBe(
+      "https://mirror.example.com/https://github.com/oldwinter/linger/releases/download/desktop-channel-stable/manifest.json",
+    );
+
+    const custom = new URL(
+      "https://releases.example.com/linger/channels/stable/manifest.json",
+    );
+    expect(
+      applyUpdateMirrorUrl(custom, "https://mirror.example.com").toString(),
+    ).toBe(custom.toString());
   });
 });

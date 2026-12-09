@@ -3172,4 +3172,77 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("blocks manual and automatic release transitions while a manual rollback is in progress", async () => {
+    const home = await makeTempDir("linger-orch-rollback-mutex-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      autoInstallUpdatesWhenIdle: true,
+    });
+    const bus = new EventBus();
+    let rollbackInProgress = true;
+    const restartCalls: string[] = [];
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      isRollbackInProgress: () => rollbackInProgress,
+      idleDebounceMs: 10,
+      restartServices: async (release) => {
+        restartCalls.push(release.appVersion);
+      },
+      buildHealthProbes: () => [{ name: "healthz", check: async () => true }],
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      healthGateTimeoutMs: 60,
+      healthGateIntervalMs: 15,
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(makeRelease("0.4.0"));
+      await store.beginPending({
+        appVersion: "0.4.0",
+        releaseFile: "releases/0.4.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      await store.writeReleaseDescriptor(
+        makeRelease("0.4.1", { backend: "2" }),
+      );
+      await orch.onBundleStaged("0.4.1");
+
+      // Both manual applyStaged() and automatic idle timer must refuse to switch.
+      expect(await orch.applyStaged({ force: true, userInitiated: true })).toBe(
+        false,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(restartCalls).toEqual([]);
+      expect((await store.readCurrent())?.appVersion).toBe("0.4.0");
+
+      // Once rollback completes, applyStaged() proceeds normally.
+      rollbackInProgress = false;
+      expect(await orch.applyStaged({ force: true, userInitiated: true })).toBe(
+        true,
+      );
+      expect(restartCalls).toEqual(["0.4.1"]);
+      expect((await store.readCurrent())?.appVersion).toBe("0.4.1");
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

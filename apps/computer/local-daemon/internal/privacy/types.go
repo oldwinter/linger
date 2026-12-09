@@ -118,7 +118,45 @@ const (
 	SourceGlossary DetectionSource = "glossary"
 	// SourceLocalClassifier marks entities returned by the loopback small LLM.
 	SourceLocalClassifier DetectionSource = "local_classifier"
+	// SourceDedicatedNER marks entities returned by the lightweight local ONNX NER model.
+	SourceDedicatedNER DetectionSource = "dedicated_ner"
 )
+
+// ClassifierEngine selects which local L2 semantic privacy engine(s) run alongside L1 rules.
+type ClassifierEngine string
+
+const (
+	// ClassifierEngineL1Only runs deterministic rules, high-entropy checks, and glossary only.
+	ClassifierEngineL1Only ClassifierEngine = "l1_only"
+	// ClassifierEngineHotLLM adds an already-loaded loopback local LLM (oMLX / llama.cpp).
+	ClassifierEngineHotLLM ClassifierEngine = "hot_llm"
+	// ClassifierEngineDedicatedNER adds a dedicated lightweight loopback ONNX PII/NER model.
+	ClassifierEngineDedicatedNER ClassifierEngine = "dedicated_ner"
+	// ClassifierEngineCascade runs Dedicated NER always and augments with Hot LLM when loaded.
+	ClassifierEngineCascade ClassifierEngine = "cascade"
+)
+
+// ValidClassifierEngine reports whether raw is a recognized ClassifierEngine value.
+func ValidClassifierEngine(raw string) bool {
+	switch ClassifierEngine(raw) {
+	case ClassifierEngineL1Only, ClassifierEngineHotLLM, ClassifierEngineDedicatedNER, ClassifierEngineCascade:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeClassifierEngine resolves a ClassifierEngine while preserving backward
+// compatibility with the legacy local_classifier_enabled boolean.
+func NormalizeClassifierEngine(raw string, legacyEnabled bool) ClassifierEngine {
+	if ValidClassifierEngine(raw) {
+		return ClassifierEngine(raw)
+	}
+	if legacyEnabled {
+		return ClassifierEngineHotLLM
+	}
+	return ClassifierEngineL1Only
+}
 
 // Finding describes a single sensitive span inside an inspected text string.
 // Value is kept strictly in memory for pseudonymization and must never be written

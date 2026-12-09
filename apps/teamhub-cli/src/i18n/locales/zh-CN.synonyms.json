@@ -255,6 +255,20 @@
     "agent suggest": ["提交巡检建议", "主动建议"],
     "agent package export": ["导出助手包", "备份机器人"],
     "agent package import": ["导入助手包", "安装机器人"],
+    "agent avatar list": [
+      "查看助手头像",
+      "列出机器人头像",
+      "查看主颜色",
+      "助手配色"
+    ],
+    "agent avatar set": [
+      "更换助手头像",
+      "替换头像",
+      "上传头像",
+      "修改机器人主颜色",
+      "改配色"
+    ],
+    "agent avatar reset": ["重置助手头像", "恢复默认头像"],
     "knowledge search": ["搜知识库", "查个人记忆", "检索历史"],
     "knowledge read": ["读知识库原文", "看证据分段"],
     "tracking-items list": ["查待办清单", "看跟踪事项"],

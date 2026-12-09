@@ -1034,4 +1034,33 @@ describe("DecisionCard", () => {
       screen.queryByRole("button", { name: "Add a reason" }),
     ).not.toBeInTheDocument();
   });
+
+  it("renders connector write message and change cards safely when message.body or field.value is null (#722)", () => {
+    const { unmount } = renderCard(
+      connectorCard(
+        messageDetail({
+          body: null as never,
+          subject: "Empty body mail",
+        }),
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Empty body mail" }));
+    expect(
+      within(messagePreview()).getByText("No message text."),
+    ).toBeInTheDocument();
+    unmount();
+
+    renderCard(
+      connectorCard({
+        ...changeDetail,
+        fields: [
+          { label: "Page", value: null as never },
+          { label: "Notes", value: undefined as never },
+        ],
+      }),
+    );
+    openSummary();
+    expect(screen.getByText("Page")).toBeInTheDocument();
+    expect(screen.getByText("Notes")).toBeInTheDocument();
+  });
 });

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="participation_swipe_leave">退出</string>
+    <string name="participation_swipe_rejoin">重新加入</string>
+    <string name="participation_left_label">已退出</string>
+    <string name="participation_actions_title">房间操作</string>
+    <string name="participation_leave_action">退出房间</string>
+    <string name="participation_rejoin_action">重新加入房间</string>
+    <string name="participation_leave_title">退出“%1$s”？</string>
+    <string name="participation_leave_body">退出后将暂停接收此房间的动态，随时可重新加入。</string>
+    <string name="participation_leave_confirm">退出房间</string>
+    <string name="participation_left_toast">已退出“%1$s”</string>
+    <string name="participation_rejoined_toast">已重新加入“%1$s”</string>
+</resources>

@@ -1,0 +1,326 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Decision card kinds -->
+    <string name="decisions_kind_runtime_permission">Permission</string>
+    <string name="decisions_kind_connector_write">External Send</string>
+    <string name="decisions_kind_question">Question</string>
+    <string name="decisions_kind_agent_change">Agent Update</string>
+    <string name="decisions_kind_room_creation">New Room</string>
+    <string name="decisions_kind_connection_auth">App Auth</string>
+    <string name="decisions_kind_provider_key">Provider Key</string>
+    <string name="decisions_kind_search_key">Search Key</string>
+    <string name="decisions_kind_browser_connection">Browser Link</string>
+    <string name="decisions_kind_computer_permission">Host Permission</string>
+    <string name="decisions_kind_profile_setup_apps">Profile Apps</string>
+    <string name="decisions_kind_profile_setup_sources">Profile Sources</string>
+    <string name="decisions_kind_external_access_request">External Access</string>
+    <string name="decisions_kind_cli_action_confirmation">High-Risk CLI Action</string>
+    <string name="decisions_kind_unknown">Unsupported Decision</string>
+
+    <!-- Decision status labels -->
+    <string name="decisions_status_pending">Pending</string>
+    <string name="decisions_status_approved">Approved</string>
+    <string name="decisions_status_denied">Denied</string>
+    <string name="decisions_status_expired">Expired</string>
+    <string name="decisions_status_answered">Answered</string>
+    <string name="decisions_status_connected">Connected</string>
+    <string name="decisions_status_done">Done</string>
+    <string name="decisions_status_skipped">Skipped</string>
+    <string name="decisions_status_granted">Granted</string>
+    <string name="decisions_status_executing">Executing</string>
+    <string name="decisions_status_failed">Failed</string>
+    <string name="decisions_status_decided">Decided</string>
+
+    <!-- Common decision labels and actions -->
+    <string name="decisions_requested_by">Requested by %1$s</string>
+    <string name="decisions_outcome">Outcome: %1$s</string>
+    <string name="decisions_approve">Approve</string>
+    <string name="decisions_approving">Approving...</string>
+    <string name="decisions_deny">Deny</string>
+    <string name="decisions_denying">Denying...</string>
+    <string name="decisions_decline">Decline</string>
+    <string name="decisions_declining">Declining...</string>
+    <string name="decisions_cancel">Cancel</string>
+    <string name="decisions_skip">Skip</string>
+    <string name="decisions_done">Done</string>
+    <string name="decisions_saving">Saving...</string>
+    <string name="decisions_details">Details</string>
+    <string name="decisions_tool_label">Tool: %1$s</string>
+    <string name="decisions_target_label">Target: %1$s</string>
+    <string name="decisions_script_label">Script</string>
+    <string name="decisions_rationale_label">Rationale</string>
+    <string name="decisions_computer_app_target">App: %1$s</string>
+    <string name="decisions_scope_task">Allow for Task</string>
+    <string name="decisions_scope_always">Always Allow App</string>
+    <string name="decisions_inspect_screenshot">Inspect GUI screenshot</string>
+    <string name="decisions_screenshot_failed">Could not load screenshot. Tap to retry.</string>
+    <string name="decisions_unsupported_payload">This decision payload is unsupported or malformed and cannot be approved.</string>
+
+    <!-- Connector write -->
+    <string name="decisions_email_to">To: %1$s</string>
+    <string name="decisions_email_cc">Cc: %1$s</string>
+    <string name="decisions_email_bcc">Bcc: %1$s</string>
+    <string name="decisions_email_channel">Channel: %1$s</string>
+    <string name="decisions_email_subject">Subject: %1$s</string>
+    <string name="decisions_email_send_approve">Send / Approve</string>
+    <string name="decisions_email_dont_send">Don\'t send</string>
+    <string name="decisions_approve_always">Approve &amp; Always Allow</string>
+
+    <!-- Question -->
+    <string name="decisions_question_placeholder">Optional note or custom answer</string>
+    <string name="decisions_question_submit">Submit Answer</string>
+    <string name="decisions_question_submitting">Submitting...</string>
+
+    <!-- Agent change -->
+    <string name="decisions_agent_label">Agent: %1$s (%2$s)</string>
+    <string name="decisions_agent_action_create">create</string>
+    <string name="decisions_agent_action_update">update</string>
+    <string name="decisions_agent_action_delete">delete</string>
+    <string name="decisions_agent_action_enable">enable</string>
+    <string name="decisions_agent_action_disable">disable</string>
+    <string name="decisions_approve_change">Approve Change</string>
+
+    <!-- Room creation and deny reason -->
+    <string name="decisions_new_room">New Room: %1$s</string>
+    <string name="decisions_initial_members">Initial members: %1$d</string>
+    <string name="decisions_create_room">Create Room</string>
+    <string name="decisions_reason_label">Reason (optional unless required)</string>
+    <string name="decisions_reason_required_label">Reason for declining (required)</string>
+    <string name="decisions_reason_required_error">Please enter a brief reason before declining.</string>
+    <string name="decisions_reason_placeholder">Add a short reason...</string>
+
+    <!-- Settings / Compute setup cards -->
+    <string name="decisions_app_line">App: %1$s</string>
+    <string name="decisions_manage_apps">Manage Connected Apps</string>
+    <string name="decisions_approve_access">Approve Access</string>
+    <string name="decisions_connected_apps_default">connected apps</string>
+    <string name="decisions_provider_key_hint">Composio API key required to authorize %1$s.</string>
+    <string name="decisions_configure_provider_key">Configure Provider Key</string>
+    <string name="decisions_search_key_hint">Web search key needed for %1$s (%2$s).</string>
+    <string name="decisions_configure_search_key">Configure Search Key</string>
+    <string name="decisions_browser_hint">Connect Chrome on Local Computer %1$s to continue.</string>
+    <string name="decisions_open_browser">Open Browser Connection</string>
+    <string name="decisions_browser_use_builtin">Use Built-in Browser</string>
+    <string name="decisions_open_computer_perms">Open Computer Permissions</string>
+    <string name="decisions_configure_on_desktop_toast">Configure this in Settings or on your paired Desktop host.</string>
+    <string name="decisions_connected_btn">Connected</string>
+    <string name="decisions_share_links_label">Share links (comma separated)</string>
+    <string name="decisions_share_links_placeholder">https://github.com/...</string>
+
+    <!-- Host OS permission labels -->
+    <string name="decisions_perm_screen_recording">Screen Recording</string>
+    <string name="decisions_perm_accessibility">Accessibility</string>
+    <string name="decisions_perm_microphone">Microphone</string>
+    <string name="decisions_perm_camera">Camera</string>
+    <string name="decisions_perm_automation">Automation</string>
+    <string name="decisions_perm_full_disk_access">Full Disk Access</string>
+    <string name="decisions_perm_input_monitoring">Input Monitoring</string>
+
+    <!-- External access request -->
+    <string name="decisions_external_provider_slack">Slack</string>
+    <string name="decisions_external_provider_github">GitHub</string>
+    <string name="decisions_external_provider_linear">Linear</string>
+    <string name="decisions_external_requester">Requester: %1$s</string>
+    <string name="decisions_external_workspace">Workspace: %1$s</string>
+    <string name="decisions_external_agent">Target Agent: %1$s</string>
+    <string name="decisions_external_thread">Thread: %1$s</string>
+    <string name="decisions_external_preview_label">Message preview</string>
+    <string name="decisions_external_open_source">Open source thread</string>
+    <string name="decisions_external_security_note">Granting adds this requester to %1$s\'s LingerX Who can ask list. Outbound writes still require your approval.</string>
+    <string name="decisions_grant_access">Grant access</string>
+    <string name="decisions_granting_access">Granting...</string>
+
+    <!-- Tier C cli_action_confirmation -->
+    <string name="decisions_cli_risk_critical">Critical risk</string>
+    <string name="decisions_cli_risk_high">High risk</string>
+    <string name="decisions_cli_flag_security_downgrade">Security downgrade</string>
+    <string name="decisions_cli_flag_irreversible">Irreversible</string>
+    <string name="decisions_cli_verified_details">Server-verified changes</string>
+    <string name="decisions_cli_target_label">Target</string>
+    <string name="decisions_cli_command_preview">Command preview (redacted)</string>
+    <string name="decisions_cli_rationale_title">Agent rationale (for reference only)</string>
+    <string name="decisions_cli_rationale_show">Show</string>
+    <string name="decisions_cli_rationale_hide">Hide</string>
+    <string name="decisions_cli_owner_only">Only %1$s can approve or deny this action.</string>
+    <string name="decisions_cli_owner_only_generic">Only the decision owner can approve or deny this action.</string>
+    <string name="decisions_cli_no_remember_note">One-time confirmation only; never remembered.</string>
+    <string name="decisions_cli_arm_confirm_note">Confirm critical action: %1$s. This runs immediately once confirmed.</string>
+    <string name="decisions_cli_arm_confirm_btn">Confirm action</string>
+    <string name="decisions_cli_invalid_payload">Server-frozen action details are unavailable. This request cannot be approved.</string>
+    <string name="decisions_cli_expires_in_minutes">Expires in %1$dm</string>
+    <string name="decisions_cli_expires_soon">Expires in &lt;1m</string>
+    <string name="decisions_cli_expired_notice">This confirmation expired after 10 minutes and did not run.</string>
+    <string name="decisions_cli_fallback_title">Confirm high-risk CLI action (%1$s)</string>
+    <string name="decisions_cli_fallback_title_empty">Confirm high-risk CLI action</string>
+    <string name="decisions_cli_fallback_approve">Confirm action</string>
+    <string name="decisions_cli_fallback_deny">Deny</string>
+
+    <!-- Tier C canonical 16 action titles and buttons -->
+    <string name="decisions_cli_act_privacy_policy_downgrade_title">Lower Privacy Airlock protection</string>
+    <string name="decisions_cli_act_privacy_policy_downgrade_approve">Lower shield</string>
+    <string name="decisions_cli_act_privacy_policy_downgrade_deny">Keep protection</string>
+    <string name="decisions_cli_act_privacy_routing_downgrade_title">Lower task routing privacy</string>
+    <string name="decisions_cli_act_privacy_routing_downgrade_approve">Lower protection</string>
+    <string name="decisions_cli_act_privacy_routing_downgrade_deny">Keep routing</string>
+    <string name="decisions_cli_act_privacy_glossary_remove_title">Remove protected glossary terms</string>
+    <string name="decisions_cli_act_privacy_glossary_remove_approve">Remove terms</string>
+    <string name="decisions_cli_act_privacy_glossary_remove_deny">Keep terms</string>
+    <string name="decisions_cli_act_privacy_vault_clear_title">Clear session privacy vault</string>
+    <string name="decisions_cli_act_privacy_vault_clear_approve">Clear vault</string>
+    <string name="decisions_cli_act_privacy_vault_clear_deny">Keep vault</string>
+    <string name="decisions_cli_act_models_download_title">Download local model</string>
+    <string name="decisions_cli_act_models_download_approve">Download</string>
+    <string name="decisions_cli_act_models_download_deny">Don\'t download</string>
+    <string name="decisions_cli_act_models_remove_title">Delete local model</string>
+    <string name="decisions_cli_act_models_remove_approve">Delete model</string>
+    <string name="decisions_cli_act_models_remove_deny">Keep model</string>
+    <string name="decisions_cli_act_models_load_force_memory_title">Override 24 GB memory guard</string>
+    <string name="decisions_cli_act_models_load_force_memory_approve">Load anyway</string>
+    <string name="decisions_cli_act_models_load_force_memory_deny">Keep guard</string>
+    <string name="decisions_cli_act_models_kit_apply_title">Apply local model kit update</string>
+    <string name="decisions_cli_act_models_kit_apply_approve">Apply update</string>
+    <string name="decisions_cli_act_models_kit_apply_deny">Keep current</string>
+    <string name="decisions_cli_act_models_source_switch_title">Switch model inference source</string>
+    <string name="decisions_cli_act_models_source_switch_approve">Switch source</string>
+    <string name="decisions_cli_act_models_source_switch_deny">Keep current</string>
+    <string name="decisions_cli_act_models_magpie_takeover_title">Enable Magpie gateway takeover</string>
+    <string name="decisions_cli_act_models_magpie_takeover_approve">Enable takeover</string>
+    <string name="decisions_cli_act_models_magpie_takeover_deny">Keep current</string>
+    <string name="decisions_cli_act_models_magpie_restore_title">Restore direct routing</string>
+    <string name="decisions_cli_act_models_magpie_restore_approve">Restore direct</string>
+    <string name="decisions_cli_act_models_magpie_restore_deny">Keep current</string>
+    <string name="decisions_cli_act_ambient_recall_enable_title">Enable Screen Recall capture</string>
+    <string name="decisions_cli_act_ambient_recall_enable_approve">Enable capture</string>
+    <string name="decisions_cli_act_ambient_recall_enable_deny">Keep off</string>
+    <string name="decisions_cli_act_ambient_recall_delete_recent_title">Delete recent Screen Recall history</string>
+    <string name="decisions_cli_act_ambient_recall_delete_recent_approve">Delete history</string>
+    <string name="decisions_cli_act_ambient_recall_delete_recent_deny">Keep history</string>
+    <string name="decisions_cli_act_widgets_desktop_pin_title">Pin floating desktop widget</string>
+    <string name="decisions_cli_act_widgets_desktop_pin_approve">Pin to desktop</string>
+    <string name="decisions_cli_act_widgets_desktop_pin_deny">Keep in app</string>
+    <string name="decisions_cli_act_room_archive_title">Archive Room</string>
+    <string name="decisions_cli_act_room_archive_approve">Archive Room</string>
+    <string name="decisions_cli_act_room_archive_deny">Keep active</string>
+    <string name="decisions_cli_act_prefs_security_change_title">Change security preference</string>
+    <string name="decisions_cli_act_prefs_security_change_approve">Apply change</string>
+    <string name="decisions_cli_act_prefs_security_change_deny">Keep current</string>
+
+    <!-- Tier C diff field and value labels -->
+    <string name="decisions_cli_diff_privacy_mode">Privacy Airlock mode</string>
+    <string name="decisions_cli_diff_mode">Protection mode</string>
+    <string name="decisions_cli_diff_task_kind">Task kind</string>
+    <string name="decisions_cli_diff_routing_tier">Routing tier</string>
+    <string name="decisions_cli_diff_require_airlock">Require Privacy Airlock</string>
+    <string name="decisions_cli_diff_glossary_count">Protected glossary terms</string>
+    <string name="decisions_cli_diff_vault_entries">Session vault entries</string>
+    <string name="decisions_cli_diff_model_id">Local model</string>
+    <string name="decisions_cli_diff_disk_size">Disk usage</string>
+    <string name="decisions_cli_diff_memory_guard">24 GB memory guard</string>
+    <string name="decisions_cli_diff_gateway_target">Takeover target</string>
+    <string name="decisions_cli_diff_gateway_port">Local port</string>
+    <string name="decisions_cli_diff_magpie_takeover">Magpie takeover</string>
+    <string name="decisions_cli_diff_runtime">Runtime</string>
+    <string name="decisions_cli_diff_screen_recall">Screen Recall</string>
+    <string name="decisions_cli_diff_time_window">Time window</string>
+    <string name="decisions_cli_diff_desktop_pinned">Desktop floating pin</string>
+    <string name="decisions_cli_diff_room_state">Room state</string>
+    <string name="decisions_cli_diff_setting_key">Security preference</string>
+    <string name="decisions_cli_diff_computer">Local computer</string>
+    <string name="decisions_cli_diff_model_source">Inference source</string>
+    <string name="decisions_cli_diff_kit_version">Model kit</string>
+
+    <string name="decisions_cli_val_strict">Strict</string>
+    <string name="decisions_cli_val_balanced">Balanced</string>
+    <string name="decisions_cli_val_standard">Standard</string>
+    <string name="decisions_cli_val_permissive">Permissive</string>
+    <string name="decisions_cli_val_off">Off</string>
+    <string name="decisions_cli_val_on">On</string>
+    <string name="decisions_cli_val_local_only">Local only</string>
+    <string name="decisions_cli_val_local_first_escalate">Local first (escalate)</string>
+    <string name="decisions_cli_val_cloud_with_airlock">Cloud with Airlock</string>
+    <string name="decisions_cli_val_cloud_direct">Cloud direct</string>
+    <string name="decisions_cli_val_active">Active</string>
+    <string name="decisions_cli_val_archived">Archived</string>
+
+    <!-- Mail Canvas -->
+    <string name="decisions_mail_canvas_title">Mail Canvas</string>
+    <string name="decisions_mail_draft_fallback">Email Draft</string>
+    <string name="decisions_mail_open_btn">Review Email</string>
+    <string name="decisions_mail_to">To: %1$s</string>
+    <string name="decisions_mail_cc">Cc: %1$s</string>
+    <string name="decisions_mail_digest">Digest: %1$s</string>
+    <string name="decisions_mail_send">Send Email</string>
+    <string name="decisions_mail_send_again">Send Again</string>
+    <string name="decisions_mail_sending">Sending...</string>
+    <string name="decisions_mail_send_confirm_generic">Send this external email now?</string>
+    <string name="decisions_mail_send_confirm_to">Send this external email to %1$s now?</string>
+    <string name="decisions_mail_confirm_send">Confirm Send</string>
+    <string name="decisions_mail_dont_send">Don\'t send</string>
+    <string name="decisions_mail_retry">Retry</string>
+    <string name="decisions_mail_status_draft">Draft</string>
+    <string name="decisions_mail_status_sending">Sending</string>
+    <string name="decisions_mail_status_sent">Sent</string>
+    <string name="decisions_mail_status_declined">Declined</string>
+    <string name="decisions_mail_status_failed">Failed</string>
+    <string name="decisions_mail_sent_toast">Email sent</string>
+    <string name="decisions_mail_declined_toast">Email declined</string>
+
+    <!-- Sandboxed html_fragment preview -->
+    <string name="decisions_html_widget_title">Interactive HTML Widget</string>
+    <string name="decisions_html_widget_subtitle">Sandboxed HTML fragment - tap to preview</string>
+    <string name="decisions_html_preview_btn">Preview</string>
+    <string name="decisions_html_preview_title">HTML Fragment Preview</string>
+    <string name="decisions_html_sandbox_notice">Sandboxed preview: scripts, network, and links are disabled.</string>
+
+    <!-- Jury Verdict -->
+    <string name="decisions_jury_chip_btn">/jury</string>
+    <string name="decisions_jury_slash_banner_title">/jury Local Panel</string>
+    <string name="decisions_jury_slash_banner_sub">Run a multi-persona panel and post one collapsed verdict card</string>
+    <string name="decisions_jury_open_runner_btn">Open /jury</string>
+    <string name="decisions_jury_sheet_title">Local /jury Panel</string>
+    <string name="decisions_jury_sheet_sub">Multi-persona synthesis - single verdict card</string>
+    <string name="decisions_jury_guard_loading">Checking host memory guard...</string>
+    <string name="decisions_jury_guard_badge">%1$d GB Memory Guard</string>
+    <string name="decisions_jury_guard_active_ratio">%1$d/%2$d active - %3$dx conc</string>
+    <string name="decisions_jury_guard_24gb_hint">24 GB unified-memory guard active: single local model shared across personas (KV ceiling %1$s).</string>
+    <string name="decisions_jury_topic_label">DECISION TOPIC</string>
+    <string name="decisions_jury_topic_placeholder">What trade-off should the panel weigh...</string>
+    <string name="decisions_jury_context_label">BRIEF CONTEXT (OPTIONAL)</string>
+    <string name="decisions_jury_context_placeholder">Constraints, deadline, or target environment...</string>
+    <string name="decisions_jury_mode_label">EXECUTION TOPOLOGY</string>
+    <string name="decisions_jury_mode_single_local">Single local</string>
+    <string name="decisions_jury_mode_hybrid_cloud">Hybrid + Airlock</string>
+    <string name="decisions_jury_mode_multi_local">Multi-local</string>
+    <string name="decisions_jury_jurors_label">JUROR PERSONAS (SELECT 2-4)</string>
+    <string name="decisions_jury_preset_architect">Pragmatic Architect</string>
+    <string name="decisions_jury_preset_pm">Sharp PM</string>
+    <string name="decisions_jury_preset_security">Security Auditor</string>
+    <string name="decisions_jury_preset_cost">Cost Controller</string>
+    <string name="decisions_jury_run_btn">Run /jury panel</string>
+    <string name="decisions_jury_running_btn">Deliberating...</string>
+    <string name="decisions_jury_preview_label">SINGLE-CARD VERDICT PREVIEW</string>
+    <string name="decisions_jury_post_card_btn">Post single card</string>
+    <string name="decisions_jury_posting_btn">Posting...</string>
+    <string name="decisions_jury_posted_toast">Posted /jury verdict card</string>
+    <string name="decisions_jury_single_card_footnote">Commits one collapsed verdict card with an Idempotency-Key.</string>
+    <string name="decisions_jury_err_topic_required">Enter a topic for the /jury panel to weigh.</string>
+    <string name="decisions_jury_err_topic_too_long">Keep the topic within %1$d characters.</string>
+    <string name="decisions_jury_err_min_jurors">Select at least 2 juror personas.</string>
+    <string name="decisions_jury_verdict_consensus">Consensus</string>
+    <string name="decisions_jury_verdict_caution">Caution</string>
+    <string name="decisions_jury_verdict_split">Split</string>
+    <string name="decisions_jury_tally_summary">%1$dS - %2$dC - %3$dO - %4$dA - %5$d tok</string>
+    <string name="decisions_jury_stance_support">Support</string>
+    <string name="decisions_jury_stance_caution">Caution</string>
+    <string name="decisions_jury_stance_oppose">Oppose</string>
+    <string name="decisions_jury_stance_abstain">Abstain</string>
+    <string name="decisions_jury_provider_local">Local</string>
+    <string name="decisions_jury_provider_cloud">Cloud</string>
+    <string name="decisions_jury_airlock_redacted_badge">Airlock redacted %1$d item(s)</string>
+    <string name="decisions_jury_expand_details">Juror breakdown (%1$d rounds)</string>
+    <string name="decisions_jury_collapse_details">Hide breakdown (%1$d rounds)</string>
+    <string name="decisions_jury_section_consensus">CONSENSUS</string>
+    <string name="decisions_jury_section_divergences">DIVERGENCES</string>
+    <string name="decisions_jury_section_next_steps">NEXT STEPS</string>
+    <string name="decisions_jury_guard_card_footnote">%1$s - %2$dx concurrency - KV delta %3$s</string>
+</resources>

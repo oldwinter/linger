@@ -271,6 +271,7 @@ export function RoomChatTimelineSection({
         actorDisplayNames={actions.actorDisplayNames}
         canLoadOlder={messages.hasNextPage}
         currentActorId={currentActorId}
+        directAgentPeer={directAgentPeer}
         documentTitles={documentTitles}
         documentMetadata={documentMetadata}
         loadingDocumentIds={loadingDocumentIds}

@@ -5,13 +5,20 @@ import {
   FolderAddIcon,
   PlusSignIcon,
 } from "@hugeicons/core-free-icons";
-import { type ReactNode, useEffect, useLayoutEffect, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useState,
+} from "react";
 
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Spinner } from "@/components/ui/spinner";
+import { subscribeRevealCurrent } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import type {
   TeamHubDocumentPlacementNode,
   TeamHubDocumentTreeSummary,
@@ -50,16 +57,24 @@ export function MyDocumentsTreeView({
 }) {
   const t = useT();
   const rename = useDocumentRename(model.tenantId);
+  const holdsActiveDocument = model.items.some(
+    (item) =>
+      item.node_kind === "document" &&
+      item.document_id === model.activeDocumentId,
+  );
   const { collectionCollapsed, revealCollection, toggleCollection } =
     useOwnedCollectionCollapsed(
       model.tenantId,
       collapseCollectionInitially,
-      model.items.some(
-        (item) =>
-          item.node_kind === "document" &&
-          item.document_id === model.activeDocumentId,
-      ),
+      holdsActiveDocument,
     );
+
+  useEffect(() => {
+    if (!holdsActiveDocument) return;
+    return subscribeRevealCurrent("library", () => {
+      revealCollection();
+    });
+  }, [holdsActiveDocument, revealCollection]);
 
   const confirmingDeleteFolder = model.confirmingDeleteFolderId
     ? model.folders.find(
@@ -195,10 +210,10 @@ function useOwnedCollectionCollapsed(
     setCollectionCollapsed(next);
   }
 
-  function revealCollection() {
+  const revealCollection = useCallback(() => {
     window.sessionStorage.setItem(collectionCollapsedKey, "false");
     setCollectionCollapsed(false);
-  }
+  }, [collectionCollapsedKey]);
   return { collectionCollapsed, revealCollection, toggleCollection };
 }
 

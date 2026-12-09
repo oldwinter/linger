@@ -1,5 +1,3 @@
-//go:build corebridge
-
 package pushbridge
 
 import (

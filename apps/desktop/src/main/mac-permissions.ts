@@ -79,6 +79,10 @@ export class MacPermissions {
     this.#probes = options.probes ?? nodeProbes;
   }
 
+  hasAsked(id: Exclude<PermissionId, "full-disk">): boolean {
+    return this.#asked().includes(id);
+  }
+
   async statuses(): Promise<PermissionStatuses> {
     const fullDisk = await this.#fullDisk();
     const asked = this.#asked();

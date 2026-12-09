@@ -1,7 +1,15 @@
 import type {
+  DesktopExtendedPermissionId,
   DesktopPermissionId,
+  DesktopPermissionOverview,
+  DesktopPermissionOverviewEntry,
   DesktopPermissionStep,
+  DesktopSigningInfo,
 } from "../shared/api.js";
+import {
+  SETTINGS_URL as MAC_SETTINGS_URL,
+  type MacPermissions,
+} from "./mac-permissions.js";
 
 // The macOS Screen Recording, Accessibility and Microphone permissions of
 // Linger.app itself. Shell commands the daemon starts (screencapture,
@@ -36,6 +44,19 @@ export const SYSTEM_SETTINGS_URL: Readonly<Record<SystemPermissionId, string>> =
     microphone:
       "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
   };
+
+export const APP_MANAGEMENT_SETTINGS_URL =
+  "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles";
+
+export const EXTENDED_SETTINGS_URL: Readonly<
+  Record<DesktopExtendedPermissionId, string>
+> = {
+  ...SYSTEM_SETTINGS_URL,
+  automation: MAC_SETTINGS_URL.automation,
+  folders: MAC_SETTINGS_URL.folders,
+  full_disk: MAC_SETTINGS_URL["full-disk"],
+  app_management: APP_MANAGEMENT_SETTINGS_URL,
+};
 
 // The Electron calls this needs; tests use fakes.
 export interface SystemPermissionApi {
@@ -142,29 +163,137 @@ export class SystemPermissions {
   }
 }
 
-// What a permission step from the page needs from the app.
+// What a permission step or overview read from the page needs from the app.
 export interface DesktopPermissionHost {
-  readonly permissions: Pick<SystemPermissions, "prompt" | "openSettings">;
+  readonly permissions: Pick<
+    SystemPermissions,
+    "status" | "prompt" | "openSettings"
+  >;
+  readonly macPermissions?: Pick<
+    MacPermissions,
+    "statuses" | "request" | "hasAsked"
+  >;
+  readonly signingInfo?: () => Promise<DesktopSigningInfo>;
   openExternal(url: string): Promise<void>;
   // Quits and starts the app again, for a Screen Recording grant to apply.
   relaunch(): void;
 }
 
-// Runs a step the owner took on the permission card of this Mac. Opening
-// CuaDriver's pane bypasses SystemPermissions, which would otherwise count it
-// as this app asking for Screen Recording.
+const isSystemPermissionId = (
+  id: DesktopExtendedPermissionId,
+): id is SystemPermissionId =>
+  id === "screen_recording" || id === "accessibility" || id === "microphone";
+
+function macPromptableEntry(
+  id: "automation" | "folders",
+  rawState: "granted" | "denied" | "unknown",
+  asked: boolean,
+): DesktopPermissionOverviewEntry {
+  if (rawState === "granted") {
+    return {
+      id,
+      state: "granted",
+      prompt: "available",
+      relaunch_required: false,
+    };
+  }
+  if (rawState === "denied") {
+    return {
+      id,
+      state: "denied",
+      prompt: "settings_only",
+      relaunch_required: false,
+    };
+  }
+  return {
+    id,
+    state: asked ? "unknown" : "not_determined",
+    prompt: asked ? "settings_only" : "available",
+    relaunch_required: false,
+  };
+}
+
+export async function readDesktopPermissionOverview(
+  host: DesktopPermissionHost,
+): Promise<DesktopPermissionOverview> {
+  const systemEntries: DesktopPermissionOverviewEntry[] = host.permissions
+    .status()
+    .map((entry) => ({
+      id: entry.id,
+      state: entry.state,
+      prompt: "available",
+      relaunch_required: entry.relaunch_required,
+    }));
+
+  const signing: DesktopSigningInfo = host.signingInfo
+    ? await host.signingInfo().catch(
+        (): DesktopSigningInfo => ({
+          mode: "unknown",
+          stableIdentity: false,
+        }),
+      )
+    : { mode: "unknown", stableIdentity: false };
+
+  const extendedEntries: DesktopPermissionOverviewEntry[] = [];
+  if (host.macPermissions) {
+    const macStatuses = await host.macPermissions.statuses();
+    extendedEntries.push(
+      macPromptableEntry(
+        "automation",
+        macStatuses.automation,
+        host.macPermissions.hasAsked("automation"),
+      ),
+      macPromptableEntry(
+        "folders",
+        macStatuses.folders,
+        host.macPermissions.hasAsked("folders"),
+      ),
+      {
+        id: "full_disk",
+        state: macStatuses["full-disk"],
+        prompt: "settings_only",
+        relaunch_required: false,
+      },
+    );
+  }
+  // macOS exposes no public preflight API for kTCCServiceSystemPolicyAppBundles,
+  // so surface a direct System Settings jump for automatic app replacement.
+  extendedEntries.push({
+    id: "app_management",
+    state: "unknown",
+    prompt: "settings_only",
+    relaunch_required: false,
+  });
+
+  return {
+    signing,
+    permissions: [...systemEntries, ...extendedEntries],
+  };
+}
+
+// Runs a step the owner took on the permission card or permissions center of
+// this Mac. Opening CuaDriver's pane bypasses SystemPermissions, which would
+// otherwise count it as this app asking for Screen Recording.
 export async function runDesktopPermissionStep(
   host: DesktopPermissionHost,
   step: DesktopPermissionStep,
 ): Promise<void> {
   switch (step.action) {
     case "prompt":
-      await host.permissions.prompt(step.permission);
+      if (isSystemPermissionId(step.permission)) {
+        await host.permissions.prompt(step.permission);
+      } else if (host.macPermissions) {
+        await host.macPermissions.request(step.permission);
+      } else {
+        await host.openExternal(EXTENDED_SETTINGS_URL[step.permission]);
+      }
       return;
     case "open_settings":
-      if (step.subject === "linger")
+      if (step.subject === "linger" && isSystemPermissionId(step.permission)) {
         await host.permissions.openSettings(step.permission);
-      else await host.openExternal(SYSTEM_SETTINGS_URL[step.permission]);
+      } else {
+        await host.openExternal(EXTENDED_SETTINGS_URL[step.permission]);
+      }
       return;
     case "relaunch":
       // Let the page get its answer before the app quits.

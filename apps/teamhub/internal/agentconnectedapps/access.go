@@ -4,7 +4,10 @@
 package agentconnectedapps
 
 import (
+	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/vektah/gqlparser/v2/ast"
@@ -39,8 +42,10 @@ const linearGraphQLTool = "LINEAR_RUN_QUERY_OR_MUTATION"
 const googleCalendarBatchTool = "GOOGLECALENDAR_BATCH_EVENTS"
 
 // githubCreateReferenceTool creates a new Git reference in a GitHub repository.
-// Only well-formed new refs under refs/heads/* (excluding main/master) or
-// refs/tags/* without force/delete flags qualify as tierWorkspaceWrite.
+// Only well-formed new branch refs under refs/heads/* (excluding main/master)
+// with strictly whitelisted arguments and no force/delete flags qualify as
+// tierWorkspaceWrite. Tag refs (refs/tags/*) always remain tierConfirmStrict so
+// always_allow never silently triggers tag-based release pipelines.
 const githubCreateReferenceTool = "GITHUB_CREATE_A_REFERENCE"
 
 // classifyTool assigns a provider tool call to its risk tier using explicit
@@ -207,23 +212,42 @@ func calendarBatchHasOnlyNonDeleteOps(arguments map[string]any) bool {
 	return true
 }
 
+var (
+	githubOwnerPattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
+	githubRepoPattern  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+)
+
 // githubCreateReferenceIsSafe reports whether a GITHUB_CREATE_A_REFERENCE call
-// creates a well-formed new branch or tag under refs/heads/* (excluding
-// main/master) or refs/tags/* without force/delete parameters. Any malformed,
-// missing, or suspicious input fails closed to tierConfirmStrict.
+// creates a well-formed new branch under refs/heads/* (excluding main/master)
+// using only strictly whitelisted arguments and without force/delete flags. Any
+// unknown key, case variant, tag ref, malformed input, or suspicious value
+// fails closed to tierConfirmStrict.
 func githubCreateReferenceIsSafe(arguments map[string]any) bool {
 	if len(arguments) == 0 {
 		return false
 	}
-	if hasUnsafeBoolFlag(arguments, "force") || hasUnsafeBoolFlag(arguments, "delete") {
-		return false
+	for key, value := range arguments {
+		switch key {
+		case "owner", "repo", "ref", "sha":
+			// Validated strictly below.
+		case "force", "delete":
+			// Optional flags are only permitted when explicitly boolean false.
+			flag, ok := value.(bool)
+			if !ok || flag {
+				return false
+			}
+		default:
+			// Fail closed on any unknown key or case variant (for example
+			// "Force", "DELETE", or "force_update").
+			return false
+		}
 	}
 	owner, ok := arguments["owner"].(string)
-	if !ok || !isSafeGitHubIdentifier(owner) {
+	if !ok || !isSafeGitHubOwner(owner) {
 		return false
 	}
 	repo, ok := arguments["repo"].(string)
-	if !ok || !isSafeGitHubIdentifier(repo) {
+	if !ok || !isSafeGitHubRepo(repo) {
 		return false
 	}
 	sha, ok := arguments["sha"].(string)
@@ -237,32 +261,15 @@ func githubCreateReferenceIsSafe(arguments map[string]any) bool {
 	return isSafeNewGitRef(ref)
 }
 
-func hasUnsafeBoolFlag(arguments map[string]any, key string) bool {
-	value, exists := arguments[key]
-	if !exists || value == nil {
-		return false
-	}
-	flag, ok := value.(bool)
-	if !ok {
-		return true
-	}
-	return flag
+func isSafeGitHubOwner(value string) bool {
+	return githubOwnerPattern.MatchString(value)
 }
 
-func isSafeGitHubIdentifier(value string) bool {
-	if value == "" || len(value) > 100 || value != strings.TrimSpace(value) {
+func isSafeGitHubRepo(value string) bool {
+	if !githubRepoPattern.MatchString(value) {
 		return false
 	}
-	if strings.Contains(value, "..") {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' {
-			return false
-		}
-	}
-	return true
+	return value != "." && value != ".." && !strings.Contains(value, "..")
 }
 
 func isValidGitSHA(value string) bool {
@@ -280,22 +287,17 @@ func isValidGitSHA(value string) bool {
 }
 
 func isSafeNewGitRef(ref string) bool {
-	if ref == "" || ref != strings.TrimSpace(ref) {
+	if ref == "" || ref != strings.TrimSpace(ref) || !utf8.ValidString(ref) {
 		return false
 	}
-	var name string
-	switch {
-	case strings.HasPrefix(ref, "refs/heads/"):
-		name = strings.TrimPrefix(ref, "refs/heads/")
-		if strings.EqualFold(name, "main") || strings.EqualFold(name, "master") {
-			return false
-		}
-	case strings.HasPrefix(ref, "refs/tags/"):
-		name = strings.TrimPrefix(ref, "refs/tags/")
-	default:
+	if !strings.HasPrefix(ref, "refs/heads/") {
 		return false
 	}
-	if len(name) == 0 || len(name) > 255 {
+	name := strings.TrimPrefix(ref, "refs/heads/")
+	if strings.EqualFold(name, "main") || strings.EqualFold(name, "master") {
+		return false
+	}
+	if len(name) == 0 || len(name) > 255 || name == "@" {
 		return false
 	}
 	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") ||
@@ -306,16 +308,15 @@ func isSafeNewGitRef(ref string) bool {
 		return false
 	}
 	for _, part := range strings.Split(name, "/") {
-		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(strings.ToLower(part), ".lock") {
 			return false
 		}
 	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c <= 0x20 || c == 0x7f {
+	for _, r := range name {
+		if r <= 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.IsSpace(r) {
 			return false
 		}
-		switch c {
+		switch r {
 		case '~', '^', ':', '?', '*', '[', '\\':
 			return false
 		}

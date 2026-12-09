@@ -135,7 +135,7 @@ class HostBridge(
                         put("primary_abi", abis.firstOrNull() ?: "arm64-v8a")
                         put("supported_abis", buildJsonArray { abis.forEach { add(JsonPrimitive(it)) } })
                         put("can_install_packages", canInstall)
-                        put("can_self_install", false)
+                        put("can_self_install", true)
                         put("cache_dir", appContext.cacheDir.absolutePath)
                     },
                 )
@@ -149,6 +149,24 @@ class HostBridge(
                 )
             }
 
+            "updater.openUnknownSources" -> {
+                val granted = ApkInstaller.openUnknownSourcesSettings(appContext)
+                HostCallResponseDto(
+                    ok = true,
+                    data = buildJsonObject { put("can_install_packages", granted) },
+                )
+            }
+
+            "updater.installApk" -> {
+                val path = (req.args["path"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                try {
+                    ApkInstaller.install(appContext, path)
+                    HostCallResponseDto(ok = true, data = buildJsonObject { put("launched", true) })
+                } catch (failure: ApkInstaller.InstallFailure) {
+                    HostCallResponseDto(ok = false, code = failure.code, message = failure.message)
+                }
+            }
+
             "shell.openUrl" -> {
                 val url = (req.args["url"] as? JsonPrimitive)?.contentOrNull.orEmpty()
                 val opened = url.startsWith("https://") && onOpenExternalUrl(url)
@@ -157,6 +175,46 @@ class HostBridge(
                 } else {
                     HostCallResponseDto(ok = false, code = "Unsupported", message = "URL launch declined")
                 }
+            }
+
+            "push.configure" -> {
+                val projectId = (req.args["project_id"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val appId = (req.args["app_id"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val apiKey = (req.args["api_key"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val senderId = (req.args["sender_id"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                PushBridgeHost.ensureChannels(appContext)
+                PushBridgeHost.currentProvider().configure(projectId, appId, apiKey, senderId).fold(
+                    onSuccess = { HostCallResponseDto(ok = true) },
+                    onFailure = { err ->
+                        val code = if (err is UnsupportedOperationException) "Unsupported" else "PUSH_ERROR"
+                        HostCallResponseDto(ok = false, code = code, message = err.message ?: "Push configure failed")
+                    },
+                )
+            }
+
+            "push.register" -> {
+                PushBridgeHost.ensureChannels(appContext)
+                PushBridgeHost.currentProvider().registerToken().fold(
+                    onSuccess = { token ->
+                        HostCallResponseDto(
+                            ok = true,
+                            data = buildJsonObject { put("token", token) },
+                        )
+                    },
+                    onFailure = { err ->
+                        val code = if (err is UnsupportedOperationException) "Unsupported" else "PUSH_ERROR"
+                        HostCallResponseDto(ok = false, code = code, message = err.message ?: "Push register unavailable")
+                    },
+                )
+            }
+
+            "notify.androidProgress" -> {
+                val handled = PushBridgeHost.handleAndroidProgressOp(appContext, req.args)
+                HostCallResponseDto(
+                    ok = handled,
+                    code = if (handled) null else "NOTIFICATION_UNAVAILABLE",
+                    message = if (handled) null else "Android notification permission disabled or invalid payload",
+                )
             }
 
             else -> HostCallResponseDto(

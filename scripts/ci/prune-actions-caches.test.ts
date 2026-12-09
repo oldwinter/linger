@@ -628,7 +628,7 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
 
   it("unifies Mobile CI and Release Linux runners on ubuntu-24.04 with single-writer Go cache (CI-01.4)", () => {
     for (const [jobName, job] of Object.entries(mobileCi.jobs)) {
-      if (jobName === "mobile-ios-sim-build" || jobName === "prune-caches") {
+      if (jobName === "prune-caches") {
         continue;
       }
       expect(job["runs-on"], `mobile-ci.yml ${jobName}`).toBe("ubuntu-24.04");
@@ -650,7 +650,7 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
         .map((step) => ({ source: "release.yml:build-android", step })),
     ];
 
-    expect(allMobileSetupGoSteps.length).toBeGreaterThanOrEqual(6);
+    expect(allMobileSetupGoSteps.length).toBeGreaterThanOrEqual(4);
     for (const { source, step } of allMobileSetupGoSteps) {
       expect(step.with?.cache, `${source} must disable setup-go cache`).toBe(
         false,

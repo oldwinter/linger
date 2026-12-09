@@ -16,10 +16,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -28,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ActorRefDto
+import dev.oldwinter.lingerx.core.AttachmentImageLoader
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.ui.theme.TownNaturePalette
@@ -122,6 +129,37 @@ enum class AvatarPresence {
     WARNING,
 }
 
+private const val AGENT_AVATAR_IMAGE_MAX_SIDE = 256
+
+@Composable
+private fun rememberAgentAvatarBitmap(resolved: ResolvedAvatarDto?): ImageBitmap? {
+    val imageUrl = resolved
+        ?.takeIf { it.kind.equals("image", ignoreCase = true) }
+        ?.imageUrl
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+    var bitmap by remember(imageUrl) {
+        mutableStateOf(
+            imageUrl?.let { AttachmentImageLoader.cached(it, AGENT_AVATAR_IMAGE_MAX_SIDE) },
+        )
+    }
+    LaunchedEffect(imageUrl) {
+        if (imageUrl == null) {
+            bitmap = null
+            return@LaunchedEffect
+        }
+        val cached = AttachmentImageLoader.cached(imageUrl, AGENT_AVATAR_IMAGE_MAX_SIDE)
+        if (cached != null) {
+            bitmap = cached
+            return@LaunchedEffect
+        }
+        AttachmentImageLoader.load(url = imageUrl, maxSide = AGENT_AVATAR_IMAGE_MAX_SIDE)
+            .onSuccess { loaded -> bitmap = loaded }
+            .onFailure { bitmap = null }
+    }
+    return bitmap
+}
+
 @Composable
 fun TownAgentAvatar(
     resolved: ResolvedAvatarDto?,
@@ -134,6 +172,7 @@ fun TownAgentAvatar(
     modifier: Modifier = Modifier,
 ) {
     val (entry, bg) = TownAvatars.resolveEntry(resolved, fallbackSeed)
+    val customBitmap = rememberAgentAvatarBitmap(resolved)
     val shape = if (cornerRadius != null) RoundedCornerShape(cornerRadius) else RoundedCornerShape(percent = 20)
 
     Box(modifier = modifier.size(size)) {
@@ -142,14 +181,28 @@ fun TownAgentAvatar(
                 .fillMaxSize()
                 .clip(shape)
                 .background(bg),
+            contentAlignment = Alignment.Center,
         ) {
-            Image(
-                painter = painterResource(id = entry.drawableRes),
-                contentDescription = contentDescription,
-                contentScale = ContentScale.Crop,
-                alignment = Alignment.BottomCenter,
-                modifier = Modifier.fillMaxSize(),
-            )
+            if (customBitmap != null) {
+                // Match Web's 12% inset so the agent's primary color frames the custom image.
+                Image(
+                    bitmap = customBitmap,
+                    contentDescription = contentDescription,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(size * 0.12f)
+                        .clip(RoundedCornerShape(percent = 14)),
+                )
+            } else {
+                Image(
+                    painter = painterResource(id = entry.drawableRes),
+                    contentDescription = contentDescription,
+                    contentScale = ContentScale.Crop,
+                    alignment = Alignment.BottomCenter,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
         PresenceDotOverlay(presence = presence, cutoutColor = cutoutColor)
     }
@@ -348,19 +401,34 @@ private fun MosaicCell(
             )
         }
     } else {
-        val (entry, bg) = TownAvatars.resolveEntry(actorAvatars[actor.id], actor.id.ifBlank { actor.displayName })
+        val resolved = actorAvatars[actor.id]
+        val (entry, bg) = TownAvatars.resolveEntry(resolved, actor.id.ifBlank { actor.displayName })
+        val customBitmap = rememberAgentAvatarBitmap(resolved)
         Box(
             modifier = modifier
                 .clip(RoundedCornerShape(4.dp))
                 .background(bg),
+            contentAlignment = Alignment.Center,
         ) {
-            Image(
-                painter = painterResource(id = entry.drawableRes),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                alignment = Alignment.BottomCenter,
-                modifier = Modifier.fillMaxSize(),
-            )
+            if (customBitmap != null) {
+                Image(
+                    bitmap = customBitmap,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(1.5.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                )
+            } else {
+                Image(
+                    painter = painterResource(id = entry.drawableRes),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    alignment = Alignment.BottomCenter,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
     }
 }

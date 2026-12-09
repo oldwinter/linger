@@ -45,7 +45,9 @@ const POOL_RUNTIMES: readonly SubscriptionAccountRuntime[] = [
 const inputClassName =
   "h-9 w-full rounded-xl border border-transparent bg-muted/50 px-3 text-sm text-foreground transition-[background-color,border-color,box-shadow] duration-150 placeholder:text-app-placeholder hover:bg-muted/75 focus:border-foreground/15 focus:bg-card focus:shadow-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none";
 
-function accountStatusTone(status: SubscriptionAccountStatus) {
+function accountStatusTone(
+  status: SubscriptionAccountStatus | null | undefined,
+) {
   switch (status) {
     case "ready":
       return "bg-[var(--app-status-success-surface)] text-[var(--app-status-success-text)]";
@@ -54,6 +56,7 @@ function accountStatusTone(status: SubscriptionAccountStatus) {
     case "auth_expired":
       return "bg-[var(--app-status-danger-surface)] text-[var(--app-status-danger-text)]";
     case "disabled":
+    default:
       return "bg-muted text-muted-foreground";
   }
 }
@@ -79,10 +82,18 @@ export function formatCountdown(
   return t(m.subscriptionPoolCountdownSeconds, { seconds });
 }
 
-function formatCompactTokens(value: number): string {
+function formatCompactTokens(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "0";
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
   if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
   return String(value);
+}
+
+function runtimeDisplayName(runtime: string | null | undefined): string {
+  if (runtime && Object.hasOwn(appNames, runtime)) {
+    return appNames[runtime as keyof typeof appNames];
+  }
+  return typeof runtime === "string" ? runtime : "";
 }
 
 function errorMessage(error: unknown, fallback: string): string {
@@ -132,7 +143,9 @@ export function SubscriptionAccountsPanel({
     enabled: Boolean(computerId),
   });
 
-  const accounts = query.data?.accounts ?? [];
+  const accounts = Array.isArray(query.data?.accounts)
+    ? query.data.accounts
+    : [];
   const summary = query.data?.summary;
   const viewerIsOwner = query.data?.viewer_is_owner ?? false;
   const canMutate = Boolean(computerId && viewerIsOwner && !disabled);
@@ -271,7 +284,9 @@ export function SubscriptionAccountsPanel({
     resetMutation.isPending ||
     deleteMutation.isPending;
 
-  const statusLabel = (status: SubscriptionAccountStatus): string => {
+  const statusLabel = (
+    status: SubscriptionAccountStatus | null | undefined,
+  ): string => {
     switch (status) {
       case "ready":
         return t(m.subscriptionPoolStatusReady);
@@ -281,6 +296,11 @@ export function SubscriptionAccountsPanel({
         return t(m.subscriptionPoolStatusAuthExpired);
       case "disabled":
         return t(m.subscriptionPoolStatusDisabled);
+      default: {
+        const rawValue: unknown = status;
+        const raw = typeof rawValue === "string" ? rawValue.trim() : "";
+        return raw || t(m.subscriptionPoolStatusDisabled);
+      }
     }
   };
 
@@ -529,6 +549,15 @@ export function SubscriptionAccountsPanel({
                 account.status === "rate_limited" && account.cooldown_until
                   ? formatCountdown(account.cooldown_until, nowMs, t)
                   : null;
+              const accountStorageLabel = storageModeLabel(
+                account.storage_mode,
+                t,
+              );
+              const usageRequests =
+                typeof account.usage?.requests === "number" &&
+                Number.isFinite(account.usage.requests)
+                  ? account.usage.requests
+                  : 0;
 
               return (
                 <div
@@ -542,11 +571,15 @@ export function SubscriptionAccountsPanel({
                       </span>
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-medium text-foreground">
+                          <span
+                            className="min-w-0 max-w-full truncate text-sm font-medium text-foreground"
+                            title={account.label}
+                          >
                             {account.label}
                           </span>
                           <span className="font-mono text-[11px] text-muted-foreground">
-                            {appNames[account.runtime]} · #{account.priority}
+                            {runtimeDisplayName(account.runtime)} · #
+                            {account.priority}
                           </span>
                           {account.is_native_active ? (
                             <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--app-status-success-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--app-status-success-text)]">
@@ -557,9 +590,9 @@ export function SubscriptionAccountsPanel({
                               {t(m.antigravityVaultActiveBadge)}
                             </span>
                           ) : null}
-                          {account.storage_mode ? (
+                          {accountStorageLabel ? (
                             <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
-                              {storageModeLabel(account.storage_mode, t)}
+                              {accountStorageLabel}
                             </span>
                           ) : null}
                           <span
@@ -592,12 +625,12 @@ export function SubscriptionAccountsPanel({
                           <span>
                             {t(m.subscriptionPoolUsageLine, {
                               input: formatCompactTokens(
-                                account.usage.input_tokens,
+                                account.usage?.input_tokens ?? 0,
                               ),
                               output: formatCompactTokens(
-                                account.usage.output_tokens,
+                                account.usage?.output_tokens ?? 0,
                               ),
-                              requests: String(account.usage.requests),
+                              requests: String(usageRequests),
                             })}
                           </span>
                         </div>
@@ -638,7 +671,11 @@ export function SubscriptionAccountsPanel({
                           </>
                         ) : null}
                         {account.status === "rate_limited" ||
-                        account.status === "auth_expired" ? (
+                        account.status === "auth_expired" ||
+                        minBucketCooldownRemainingMs(
+                          account.bucket_cooldowns,
+                          nowMs,
+                        ) !== null ? (
                           <Button
                             aria-label={t(m.subscriptionPoolResetCooldownAria, {
                               label: account.label,
@@ -720,7 +757,7 @@ export function SubscriptionAccountsPanel({
             confirmLabel={t(m.subscriptionPoolRemoveConfirmAction)}
             description={t(m.subscriptionPoolRemoveConfirmDescription, {
               label: pendingRemoveAccount.label,
-              runtime: appNames[pendingRemoveAccount.runtime],
+              runtime: runtimeDisplayName(pendingRemoveAccount.runtime),
             })}
             error={removeError}
             onCancel={() => {

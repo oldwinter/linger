@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Message long-press action sheet & reactions -->
+    <string name="chat_actions_sheet_title">消息操作</string>
+    <string name="chat_actions_long_press_hint">消息操作</string>
+    <string name="chat_actions_react_a11y">回应 %1$s</string>
+    <string name="chat_actions_reaction_pill_a11y">回应 %1$s，%2$d</string>
+    <string name="chat_actions_reply_thread">在话题中回复</string>
+    <string name="chat_actions_pin_message">置顶消息</string>
+    <string name="chat_actions_unpin_message">取消置顶</string>
+    <string name="chat_actions_forward_message">转发</string>
+    <string name="chat_actions_copy_text">复制文本</string>
+    <string name="chat_actions_pinned_toast">已置顶消息</string>
+    <string name="chat_actions_unpinned_toast">已取消置顶</string>
+    <string name="chat_actions_action_failed">操作失败，请重试。</string>
+
+    <!-- Forward room picker -->
+    <string name="chat_actions_forward_title">转发到房间</string>
+    <string name="chat_actions_forward_empty">暂无其他房间</string>
+    <string name="chat_actions_forwarded_toast">已转发到 %1$s</string>
+    <string name="chat_actions_forward_direct_subtitle">私聊</string>
+    <string name="chat_actions_forward_group_subtitle">%1$d 位成员</string>
+
+    <!-- Threads -->
+    <string name="chat_actions_thread_title">话题</string>
+    <string name="chat_actions_thread_in">来自 %1$s</string>
+    <string name="chat_actions_thread_back_parent">返回 %1$s</string>
+    <string name="chat_actions_thread_reply_one">1 条回复</string>
+    <string name="chat_actions_thread_replies">%1$d 条回复</string>
+    <string name="chat_actions_thread_open_a11y">打开话题</string>
+
+    <!-- Composer photo & file uploads -->
+    <string name="chat_actions_uploading">上传中...</string>
+    <string name="chat_actions_upload_failed">上传失败</string>
+    <string name="chat_actions_upload_too_large">文件超过 25 MB 限制</string>
+    <string name="chat_actions_upload_read_failed">无法读取所选文件</string>
+    <string name="chat_actions_upload_cancel_a11y">取消上传 %1$s</string>
+    <string name="chat_actions_upload_remove_a11y">移除附件 %1$s</string>
+    <string name="chat_actions_upload_retry_a11y">重试上传 %1$s</string>
+    <string name="chat_actions_attach_photo_subtitle">从相册选择</string>
+    <string name="chat_actions_attach_file_subtitle">选择文档或文件</string>
+
+    <!-- Attachment download & share -->
+    <string name="chat_actions_share_attachment">分享</string>
+    <string name="chat_actions_share_attachment_a11y">分享 %1$s</string>
+    <string name="chat_actions_share_chooser_title">分享附件</string>
+    <string name="chat_actions_share_failed">无法下载附件</string>
+    <string name="chat_actions_share_unavailable">分享需要已连接的主机</string>
+</resources>

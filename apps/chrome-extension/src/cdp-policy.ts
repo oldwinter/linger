@@ -7,36 +7,28 @@ const BLOCKED_CDP_METHODS: ReadonlySet<string> = new Set([
   "Network.deleteCookies",
   "Network.clearBrowserCookies",
   "Network.clearBrowserCache",
-  // Browser-wide permissions, downloads, and lifecycle control.
-  "Browser.close",
-  "Browser.crash",
-  "Browser.crashGpuProcess",
-  "Browser.executeBrowserCommand",
-  "Browser.getBrowserCommandLine",
-  "Browser.getWindowBounds",
-  "Browser.getWindowForTarget",
-  "Browser.grantPermissions",
-  "Browser.resetPermissions",
-  "Browser.setPermission",
-  "Browser.setDownloadBehavior",
-  "Browser.cancelDownload",
-  "Browser.setWindowBounds",
-  "Browser.setDockTile",
-  "Browser.addPrivacySandboxEnrollmentOverride",
   // Deprecated Page alias for browser-wide download path redirection.
   "Page.setDownloadBehavior",
-  // Cross-target / browser-context escape primitives.
-  "Target.createTarget",
-  "Target.closeTarget",
-  "Target.attachToTarget",
-  "Target.attachToBrowserTarget",
-  "Target.activateTarget",
-  "Target.createBrowserContext",
-  "Target.disposeBrowserContext",
-  "Target.exposeDevToolsProtocol",
-  "Target.getTargets",
-  "Target.setDiscoverTargets",
-  "Target.setRemoteLocations",
+  // Browser-wide TLS certificate validation bypasses.
+  "Security.setIgnoreCertificateErrors",
+  "Security.setOverrideCertificateErrors",
+  "Security.handleCertificateError",
+]);
+
+// Allowlist for Browser.*: every other Browser.* method inspects or mutates
+// global browser state (permissions, downloads, windows, histograms, lifecycle).
+const ALLOWED_BROWSER_METHODS: ReadonlySet<string> = new Set([
+  "Browser.getVersion",
+]);
+
+// Allowlist for Target.*: blocks cross-target escape primitives such as
+// Target.sendMessageToTarget (arbitrary CDP tunnel), Target.getBrowserContexts,
+// Target.createTarget, Target.attachToTarget, and Target.getTargets while
+// preserving owned-tab target info and child-frame/worker auto-attach.
+const ALLOWED_TARGET_METHODS: ReadonlySet<string> = new Set([
+  "Target.getTargetInfo",
+  "Target.setAutoAttach",
+  "Target.detachFromTarget",
 ]);
 
 const BLOCKED_CDP_DOMAINS: readonly string[] = [
@@ -104,16 +96,34 @@ export function assertAllowedCdpMethod(
     typeof method !== "string" ||
     !CDP_METHOD_PATTERN.test(method) ||
     BLOCKED_CDP_METHODS.has(method) ||
-    BLOCKED_CDP_DOMAINS.some((prefix) => method.startsWith(prefix))
+    BLOCKED_CDP_DOMAINS.some((prefix) => method.startsWith(prefix)) ||
+    (method.startsWith("Browser.") && !ALLOWED_BROWSER_METHODS.has(method)) ||
+    (method.startsWith("Target.") && !ALLOWED_TARGET_METHODS.has(method))
   ) {
     throw new Error(
       `${String(method)} is not allowed: it changes or reads browser-wide state outside the owned tab`,
     );
   }
-  if (method === "Target.getTargetInfo" && params?.["targetId"] !== undefined) {
+  if (
+    (method === "Target.getTargetInfo" ||
+      method === "Target.detachFromTarget") &&
+    params?.["targetId"] !== undefined
+  ) {
     throw new Error(
-      "Target.getTargetInfo with an explicit targetId is not allowed outside the owned tab",
+      `${method} with an explicit targetId is not allowed outside the owned tab`,
     );
+  }
+  if (method === "Page.createIsolatedWorld") {
+    const grantLegacy = params?.["grantUniveralAccess"];
+    const grantModern = params?.["grantUniversalAccess"];
+    if (
+      (grantLegacy !== undefined && grantLegacy !== false) ||
+      (grantModern !== undefined && grantModern !== false)
+    ) {
+      throw new Error(
+        "Page.createIsolatedWorld with universal access is not allowed: it bypasses same-origin isolation",
+      );
+    }
   }
   if (method === "Page.navigate") {
     assertAllowedNavigationUrl(params?.["url"]);

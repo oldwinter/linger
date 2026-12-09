@@ -24,7 +24,14 @@ function makeState(
     hubUrls: [
       "http://mac-mini.tail1234.ts.net:48220",
       "http://100.64.10.1:48220",
+      "http://192.168.1.10:48220",
     ],
+    hubEndpoints: [
+      { url: "http://mac-mini.tail1234.ts.net:48220", kind: "tailscale" },
+      { url: "http://100.64.10.1:48220", kind: "tailscale" },
+      { url: "http://192.168.1.10:48220", kind: "lan" },
+    ],
+    lanAddresses: ["192.168.1.10"],
     currentServerUrl: "http://127.0.0.1:3000",
     hostName: "Mac Mini",
     hasLocalInstance: true,
@@ -46,7 +53,7 @@ function makeState(
         },
       ],
     },
-    config: { enabled: false, port: 48220 },
+    config: { enabled: false, port: 48220, allowLan: true },
     activeConnections: 0,
     ...overrides,
   };
@@ -57,13 +64,21 @@ function makeBridge(initial: DesktopTailscaleMeshState) {
   const listeners = new Set<(state: DesktopTailscaleMeshState) => void>();
   const run = vi.fn(async (command: DesktopTailscaleMeshCommand) => {
     if (command.op === "config.update") {
+      const nextAllowLan =
+        command.patch.allowLan ?? current.config.allowLan ?? false;
+      const nextEndpoints = (current.hubEndpoints ?? []).filter(
+        (endpoint) => nextAllowLan || endpoint.kind !== "lan",
+      );
       current = {
         ...current,
         hubRunning: command.patch.enabled ?? current.hubRunning,
+        hubEndpoints: nextEndpoints,
+        hubUrls: nextEndpoints.map((endpoint) => endpoint.url),
         config: {
           ...current.config,
           enabled: command.patch.enabled ?? current.config.enabled,
           port: command.patch.port ?? current.config.port,
+          allowLan: nextAllowLan,
         },
       };
     } else if (command.op === "invite.create") {
@@ -71,7 +86,8 @@ function makeBridge(initial: DesktopTailscaleMeshState) {
         ...current,
         invite: {
           inviteToken: "linger-mesh-v1.demoToken123",
-          hubUrl: current.hubUrls[0] ?? "http://100.64.10.1:48220",
+          hubUrl:
+            command.hubUrl ?? current.hubUrls[0] ?? "http://100.64.10.1:48220",
           expiresAt: Date.now() + 300_000,
         },
       };
@@ -113,15 +129,16 @@ describe("DesktopTailscaleMeshSection", () => {
     cleanup();
   });
 
-  it("enables Hub mode, creates/revokes an invite, and fills a peer address to join", async () => {
+  it("enables Hub mode, supports LAN endpoint selection & allowLan toggle, creates/revokes an invite, and joins a peer", async () => {
     const { bridge, run } = makeBridge(makeState());
     render(<DesktopTailscaleMeshSection bridge={bridge} />);
 
-    expect(await screen.findByText("Tailscale Mesh")).toBeTruthy();
+    expect(await screen.findByText("Multi-Device Network")).toBeTruthy();
+    expect(screen.getByText("LAN 192.168.1.10")).toBeTruthy();
     expect(screen.getByText("Tailscale Online")).toBeTruthy();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Enable Tailscale Hub" }),
+      screen.getByRole("button", { name: "Enable Multi-Device Hub" }),
     );
     await waitFor(() => {
       expect(run).toHaveBeenCalledWith({
@@ -133,15 +150,40 @@ describe("DesktopTailscaleMeshSection", () => {
     expect(
       await screen.findByText("http://mac-mini.tail1234.ts.net:48220"),
     ).toBeTruthy();
+    expect(screen.getByText("http://192.168.1.10:48220")).toBeTruthy();
 
+    // Select the LAN endpoint and generate an invite targeting that LAN address.
+    const lanRadio = screen.getByLabelText(/http:\/\/192\.168\.1\.10:48220/);
+    fireEvent.click(lanRadio);
     fireEvent.click(
       screen.getByRole("button", { name: "Generate Join Invite" }),
     );
+    await waitFor(() => {
+      expect(run).toHaveBeenCalledWith({
+        op: "invite.create",
+        hubUrl: "http://192.168.1.10:48220",
+      });
+    });
     expect(await screen.findByText("linger-mesh-v1.demoToken123")).toBeTruthy();
+    expect(
+      screen.getByText("Target address: http://192.168.1.10:48220"),
+    ).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Revoke Invite" }));
     await waitFor(() => {
       expect(screen.queryByText("linger-mesh-v1.demoToken123")).toBeNull();
+    });
+
+    // Toggling off Allow LAN updates config.
+    const allowLanCheckbox = screen.getByRole("checkbox", {
+      name: /Allow local network \(LAN\) devices/,
+    });
+    fireEvent.click(allowLanCheckbox);
+    await waitFor(() => {
+      expect(run).toHaveBeenCalledWith({
+        op: "config.update",
+        patch: { allowLan: false },
+      });
     });
 
     // Click discovered peer button to prefill the Join input, then join.
@@ -155,14 +197,44 @@ describe("DesktopTailscaleMeshSection", () => {
     });
 
     // Now in remote spoke mode, user can switch back to local server.
-    expect(
-      await screen.findByText("Connected to Remote Tailscale Hub"),
-    ).toBeTruthy();
+    expect(await screen.findByText("Connected to Remote Hub")).toBeTruthy();
     fireEvent.click(
       screen.getByRole("button", { name: "Switch Back to Local Server" }),
     );
     await waitFor(() => {
       expect(run).toHaveBeenCalledWith({ op: "hub.leaveToLocal" });
+    });
+  });
+
+  it("works in pure LAN mode without Tailscale installed", async () => {
+    const { bridge, run } = makeBridge(
+      makeState({
+        hubRunning: true,
+        hubUrls: ["http://192.168.1.10:48220"],
+        hubEndpoints: [{ url: "http://192.168.1.10:48220", kind: "lan" }],
+        lanAddresses: ["192.168.1.10"],
+        tailscale: {
+          cliAvailable: false,
+          running: false,
+          addresses: [],
+          peers: [],
+        },
+        config: { enabled: true, port: 48220, allowLan: true },
+      }),
+    );
+
+    render(<DesktopTailscaleMeshSection bridge={bridge} />);
+
+    expect(await screen.findByText("LAN 192.168.1.10")).toBeTruthy();
+    expect(screen.getByText("http://192.168.1.10:48220")).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Generate Join Invite" }),
+    );
+    await waitFor(() => {
+      expect(run).toHaveBeenCalledWith({
+        op: "invite.create",
+        hubUrl: "http://192.168.1.10:48220",
+      });
     });
   });
 });

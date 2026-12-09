@@ -109,6 +109,38 @@ func TestAgentRuntimeStartupFailurePersistsPublicPresentation(t *testing.T) {
 			}
 		}
 	})
+	t.Run("failed Run stays visible for 7 days and resolves when status_room_id is NULL", func(t *testing.T) {
+		// Move the failed Run past 24 hours (within 7 days) and clear status_room_id
+		// to verify sidebar/room/activity visibility stays aligned.
+		if _, err := env.pool.Exec(t.Context(), `
+			UPDATE agent_local_runs
+			SET status_room_id=NULL, finished_at=clock_timestamp() - interval '3 days'
+			WHERE run_id=$1`, submitted.RunID); err != nil {
+			t.Fatal(err)
+		}
+		visible, err := query.ListVisibleRoomRunStatusesForAccount(t.Context(), store.ListVisibleRoomRunStatusesForAccountParams{AccountID: accountID, RoomID: roomID})
+		if err != nil || len(visible) != 1 || visible[0].RunID != submitted.RunID {
+			t.Fatalf("3-day NULL status_room_id failed Run missing from visible statuses: %+v err=%v", visible, err)
+		}
+		byID, err := query.ListRuntimePresentationRunsForAccountByRoom(t.Context(), store.ListRuntimePresentationRunsForAccountByRoomParams{
+			AccountID: accountID, RoomID: roomID, RunID: submitted.RunID,
+		})
+		if err != nil || len(byID) != 1 || byID[0].RunID != submitted.RunID {
+			t.Fatalf("NULL status_room_id failed Run lookup by run_id failed: %+v err=%v", byID, err)
+		}
+		current, err := query.GetRoomRunStatusForAccount(t.Context(), store.GetRoomRunStatusForAccountParams{
+			AccountID: accountID, RoomID: roomID, RunID: submitted.RunID,
+		})
+		if err != nil || current.RunID != submitted.RunID {
+			t.Fatalf("GetRoomRunStatusForAccount for NULL status_room_id failed Run: %+v err=%v", current, err)
+		}
+		// Unrelated rooms still cannot read it.
+		if _, err := query.GetRoomRunStatusForAccount(t.Context(), store.GetRoomRunStatusForAccountParams{
+			AccountID: accountID, RoomID: "unrelated-room", RunID: submitted.RunID,
+		}); err == nil {
+			t.Fatal("unrelated room unexpectedly read NULL status_room_id failed Run")
+		}
+	})
 }
 
 // acceptPresentationInboxMessage returns the Run TeamHub queued for env's

@@ -611,7 +611,7 @@ func run(args []string) (resultErr error) {
 	}
 	rejectedModels := provider.NewRejectedModels(runtimeCredentialFiles(providerEnvironment))
 	rejectedModels.SetFingerprint("antigravity", func() string {
-		return localworkspace.AntigravityCredentialRevision(currentProviderEnvironment())
+		return localworkspace.AntigravityAccountIdentityFingerprint(currentProviderEnvironment())
 	})
 	inventory, err := newRuntimeInventory(
 		computer,

@@ -17,11 +17,70 @@ components:
           description: Room IDs whose latest visible Local Run in the last 7 days is failed and that have no running Local Run. An empty array means no visible Room has a current failed run.
           items:
             type: string
+        failed_rooms:
+          type: array
+          description: Structured details for each failed Room in failed_room_ids (latest failed Local Run in the last 7 days with no running Local Run). Optional for backward compatibility with older clients.
+          items:
+            $ref: "#/components/schemas/TenantFailedRoomRun"
         running_tasks:
           type: array
           description: Non-quiet background Tasks currently running (or waiting for approval) for visible Rooms in this Tenant, oldest first. Optional for backward compatibility with older clients.
           items:
             $ref: "#/components/schemas/TenantRunningTask"
+    TenantFailedRoomRun:
+      type: object
+      additionalProperties: false
+      required:
+        - room_id
+        - run_id
+        - agent_actor_id
+        - agent_display_name
+        - failed_at
+        - attempt_count
+        - event_ordinal
+      properties:
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Visible parent Room ID that this failure belongs to (matching failed_room_ids).
+        run_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        status_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Room or Thread ID that recorded this Run's status events, omitted when the Run failed without a status Room.
+        status_room_name:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Display name of the Thread when status_room_id differs from room_id.
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_display_name:
+          type: string
+        failed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        attempt_count:
+          type: integer
+          format: int32
+          minimum: 0
+        event_ordinal:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Ordinal of the Run's last committed public Runtime presentation event; 0 when no presentation events were recorded.
+        visibility_kind:
+          $ref: "./room-agent.yaml#/components/schemas/RoomRunVisibilityKind"
+        visibility_title:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Optional context label for background visibility kinds, such as the Task title for a background_callback Run.
+        failure:
+          $ref: "./agent-runtime-state.yaml#/components/schemas/AgentRuntimeExecutionFailure"
+        latest_activity:
+          type: string
+          minLength: 1
+          maxLength: 300
+          description: Latest public activity, thinking, or plan step summary recorded before the Run failed, omitted when none was recorded.
     TenantRunningTask:
       type: object
       additionalProperties: false

@@ -34,7 +34,7 @@ SELECT id,tenant_id,name,description,created_by_actor_id,
        team_md_raw_markdown,team_md_collaborate_pattern,team_md_document,
        team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
        side_chat_of_room_id,forked_from_message_id,archived_at,auto_title,
-       archived_by_actor_id
+       archived_by_actor_id,quick_ask_ephemeral,reasoning_effort_override
 FROM rooms
 WHERE tenant_id=sqlc.arg(tenant_id)::text
   AND direct_human_actor_id=sqlc.arg(human_actor_id)::text

@@ -166,6 +166,9 @@ data class HostProfileDto(
     @SerialName("primary_url") val primaryUrl: String = "",
     @SerialName("tailscale_url") val tailscaleUrl: String? = null,
     @SerialName("relay_url") val relayUrl: String? = null,
+    @SerialName("relay_urls") val relayUrls: List<String> = emptyList(),
+    @SerialName("lan_noise_urls") val lanNoiseUrls: List<String> = emptyList(),
+    @SerialName("host_public_key") val hostPublicKey: String? = null,
     @SerialName("preferred_route") val preferredRoute: String? = null,
     val tls: Boolean = true,
     @SerialName("tls_fingerprint") val tlsFingerprint: String? = null,
@@ -216,6 +219,7 @@ data class CoreScopeDto(
     @SerialName("active_endpoint") val activeEndpoint: String? = null,
     @SerialName("relay_encrypted") val relayEncrypted: Boolean = false,
     @SerialName("tenant_id") val tenantId: String? = null,
+    val identity: CurrentIdentityDto? = null,
     @SerialName("needs_you_available") val needsYouAvailable: Boolean = false,
     @SerialName("needs_you_counts") val needsYouCounts: NeedsYouInboxCountsDto = NeedsYouInboxCountsDto(),
     @SerialName("pending_decision_count") val pendingDecisionCount: Int = 0,
@@ -230,7 +234,26 @@ data class CoreScopeDto(
 ) {
     val isConnected: Boolean
         get() = phase == "connected" || demoMode
+
+    /**
+     * Resolves the active human actor ID for the current tenant, failing closed
+     * (empty string) when the tenant is known but no actor matches it.
+     */
+    fun currentActorId(): String {
+        val actors = identity?.actors.orEmpty()
+        if (actors.isEmpty()) return if (demoMode) "act_alex" else ""
+        val tid = tenantId?.trim().orEmpty()
+        if (tid.isNotEmpty()) {
+            return actors.firstOrNull { it.tenantId == tid }?.id.orEmpty()
+        }
+        return actors.first().id
+    }
 }
+
+@Serializable
+data class CurrentIdentityDto(
+    val actors: List<ActorDto> = emptyList(),
+)
 
 @Serializable
 data class ActorRefDto(
@@ -276,6 +299,10 @@ data class RoomListItemDto(
     val description: String? = null,
     @SerialName("created_by") val createdBy: ActorRefDto = ActorRefDto(),
     @SerialName("direct_peer") val directPeer: ActorRefDto? = null,
+    @SerialName("parent_room_id") val parentRoomId: String? = null,
+    @SerialName("root_message_id") val rootMessageId: String? = null,
+    @SerialName("direct_peer_active") val directPeerActive: Boolean? = null,
+    @SerialName("side_chat_of_room_id") val sideChatOfRoomId: String? = null,
     @SerialName("member_preview") val memberPreview: List<ActorRefDto> = emptyList(),
     @SerialName("latest_message") val latestMessage: LatestMessageSummaryDto? = null,
     @SerialName("latest_room_seq") val latestRoomSeq: Long = 0L,
@@ -283,12 +310,16 @@ data class RoomListItemDto(
     @SerialName("unread_message_count") val unreadMessageCount: Long = 0L,
     @SerialName("unread_mention_count") val unreadMentionCount: Long = 0L,
     @SerialName("pinned_at") val pinnedAt: String? = null,
+    @SerialName("archived_at") val archivedAt: String? = null,
+    val participation: String? = null,
     @SerialName("created_at") val createdAt: String = "",
     @SerialName("updated_at") val updatedAt: String = "",
 ) {
     val isPinned: Boolean get() = !pinnedAt.isNullOrBlank()
+    val isArchived: Boolean get() = !archivedAt.isNullOrBlank()
+    val isLeft: Boolean get() = participation == RoomParticipation.LEFT
     val isDirect: Boolean get() = kind == "direct"
-    val isGroup: Boolean get() = kind == "group" || kind == "work"
+    val isGroup: Boolean get() = kind == "group" || kind == "room" || kind == "work"
 }
 
 @Serializable
@@ -297,6 +328,8 @@ data class MessageSegmentDto(
     val content: String = "",
     val html: String? = null,
     val actor: ActorRefDto? = null,
+    @SerialName("target_type") val targetType: String? = null,
+    val target: String? = null,
 )
 
 @Serializable
@@ -317,16 +350,27 @@ data class DecisionCardDto(
     val version: Long = 1L,
     val requester: MessageCardActorRefDto = MessageCardActorRefDto(),
     @SerialName("decision_owner") val decisionOwner: MessageCardActorRefDto = MessageCardActorRefDto(),
+    @SerialName("decided_by") val decidedBy: MessageCardActorRefDto? = null,
     val outcome: String? = null,
+    val answer: JsonElement? = null,
     @SerialName("decided_at") val decidedAt: String? = null,
     @SerialName("expires_at") val expiresAt: String? = null,
-    @SerialName("runtime_permission") val runtimePermission: JsonElement? = null,
+    @SerialName("agent_change") val agentChange: JsonElement? = null,
+    @SerialName("browser_connection") val browserConnection: JsonElement? = null,
+    @SerialName("cli_action_confirmation") val cliActionConfirmation: JsonElement? = null,
     @SerialName("computer_permission") val computerPermission: JsonElement? = null,
+    @SerialName("connection_auth") val connectionAuth: JsonElement? = null,
     @SerialName("connector_write") val connectorWrite: JsonElement? = null,
     @SerialName("external_access_request") val externalAccessRequest: JsonElement? = null,
-    @SerialName("cli_action_confirmation") val cliActionConfirmation: JsonElement? = null,
+    @SerialName("profile_setup") val profileSetup: JsonElement? = null,
+    @SerialName("provider_key") val providerKey: JsonElement? = null,
+    val question: JsonElement? = null,
+    @SerialName("room_creation") val roomCreation: JsonElement? = null,
+    @SerialName("runtime_permission") val runtimePermission: JsonElement? = null,
+    @SerialName("search_key") val searchKey: JsonElement? = null,
 ) {
-    val isPending: Boolean get() = status == "pending"
+    val isPending: Boolean
+        get() = status.trim().lowercase() in setOf("pending", "open", "waiting", "requested")
 
     fun extractedCommand(): String? = approvalDetails().command
 
@@ -400,9 +444,13 @@ data class MessageDto(
     @SerialName("message_kind") val messageKind: String = "conversation",
     @SerialName("raw_message") val rawMessage: String = "",
     val segments: List<MessageSegmentDto>? = null,
+    val attachments: List<MessageAttachmentDto> = emptyList(),
     val card: DecisionCardDto? = null,
     @SerialName("card_title") val cardTitle: String? = null,
     @SerialName("card_kind") val cardKind: String? = null,
+    val reactions: List<MessageReactionDto> = emptyList(),
+    @SerialName("reply_to_message_id") val replyToMessageId: String? = null,
+    val thread: MessageThreadSummaryDto? = null,
     @SerialName("created_at") val createdAt: String = "",
 )
 
@@ -415,6 +463,7 @@ data class PendingDecisionDto(
     val card: DecisionCardDto = DecisionCardDto(),
     @SerialName("created_at") val createdAt: String = "",
     val snoozed: Boolean = false,
+    @SerialName("snoozed_until") val snoozedUntil: String? = null,
 )
 
 @Serializable
@@ -437,12 +486,15 @@ data class BlockedTerminalDto(
     @SerialName("block_reason") val blockReason: String? = null,
     val tail: String? = null,
     val snoozed: Boolean = false,
+    @SerialName("snoozed_until") val snoozedUntil: String? = null,
 )
 
 @Serializable
 data class RoomsScopeDto(
     val rooms: List<RoomListItemDto> = emptyList(),
+    val organization: RoomSidebarOrganizationDto = RoomSidebarOrganizationDto(),
     @SerialName("working_room_ids") val workingRoomIds: Map<String, Boolean> = emptyMap(),
+    @SerialName("running_tasks_by_room") val runningTasksByRoom: Map<String, List<TenantRunningTaskDto>> = emptyMap(),
     @SerialName("pending_decisions") val pendingDecisions: List<PendingDecisionDto> = emptyList(),
     @SerialName("actor_avatars") val actorAvatars: Map<String, ResolvedAvatarDto> = emptyMap(),
 )
@@ -455,6 +507,8 @@ data class RoomDetailScopeDto(
     @SerialName("has_more") val hasMore: Boolean = false,
     val draft: String = "",
     @SerialName("actor_avatars") val actorAvatars: Map<String, ResolvedAvatarDto> = emptyMap(),
+    @SerialName("run_statuses") val runStatuses: List<RoomRunStatusDto> = emptyList(),
+    @SerialName("running_tasks") val runningTasks: List<TenantRunningTaskDto> = emptyList(),
 )
 
 @Serializable
@@ -464,6 +518,10 @@ data class LiveScopeDto(
     @SerialName("actor_avatars") val actorAvatars: Map<String, ResolvedAvatarDto> = emptyMap(),
     @SerialName("needs_you_available") val needsYouAvailable: Boolean = false,
     @SerialName("needs_you_counts") val needsYouCounts: NeedsYouInboxCountsDto = NeedsYouInboxCountsDto(),
+    @SerialName("active_runs") val activeRuns: List<RoomRunStatusDto> = emptyList(),
+    @SerialName("running_tasks") val runningTasks: List<TenantRunningTaskDto> = emptyList(),
+    @SerialName("snoozed_decisions") val snoozedDecisions: List<PendingDecisionDto> = emptyList(),
+    @SerialName("snoozed_terminals") val snoozedTerminals: List<BlockedTerminalDto> = emptyList(),
 )
 
 @Serializable
@@ -630,6 +688,7 @@ data class LibraryScopeDto(
     val actors: List<ActorDto> = emptyList(),
     @SerialName("actor_avatars") val actorAvatars: Map<String, ResolvedAvatarDto> = emptyMap(),
     val documents: List<RemoteDocumentDto> = emptyList(),
+    @SerialName("skill_manifests") val skillManifests: List<SkillManifestDto> = emptyList(),
 )
 
 @Serializable
@@ -638,6 +697,9 @@ data class SettingsScopeDto(
     @SerialName("active_locale") val activeLocale: String = "en",
     val hosts: List<HostProfileDto> = emptyList(),
     @SerialName("active_host") val activeHost: HostProfileDto? = null,
+    @SerialName("companion_devices") val companionDevices: List<CompanionDeviceDto> = emptyList(),
+    @SerialName("cache_stats") val cacheStats: CacheStatsDto = CacheStatsDto(),
+    val update: UpdaterSnapshotDto = UpdaterSnapshotDto(),
 )
 
 @Serializable

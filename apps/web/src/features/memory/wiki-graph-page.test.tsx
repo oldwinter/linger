@@ -402,8 +402,8 @@ describe("WikiGraphPage", () => {
     expect(frame).toHaveAttribute("sandbox", "allow-scripts");
     expect(frame).toHaveAttribute("srcdoc", html);
     expect(
-      screen.queryByRole("navigation", { name: "Wiki directory" }),
-    ).toBeNull();
+      screen.getByRole("navigation", { name: "Wiki directory" }),
+    ).toBeVisible();
     expect(screen.queryByLabelText("Upload Wiki source")).toBeNull();
   });
 

@@ -17,13 +17,23 @@ describe("workspaceSection", () => {
     }
   });
 
-  it("maps overview, day, and wiki routes without the file-tree sidebar", () => {
+  it("maps overview, day, and wiki routes with persistent secondary sidebars", () => {
     expect(workspaceSection("/t/tenant-northstar/library")).toBe("overview");
     expect(workspaceSection("/t/tenant-northstar/library/day")).toBe(
       "overview",
     );
     expect(workspaceSection("/t/tenant-northstar/library/wiki")).toBe("wiki");
-    expect(sectionHasSidebar("overview")).toBe(false);
-    expect(sectionHasSidebar("wiki")).toBe(false);
+    expect(workspaceSection("/t/tenant-northstar/library/remembered")).toBe(
+      "wiki",
+    );
+    expect(workspaceSection("/t/tenant-northstar/library/introduction")).toBe(
+      "wiki",
+    );
+    expect(workspaceSection("/t/tenant-northstar/library/life")).toBe("wiki");
+    expect(workspaceSection("/t/tenant-northstar/library/life-alchemy")).toBe(
+      "overview",
+    );
+    expect(sectionHasSidebar("overview")).toBe(true);
+    expect(sectionHasSidebar("wiki")).toBe(true);
   });
 });

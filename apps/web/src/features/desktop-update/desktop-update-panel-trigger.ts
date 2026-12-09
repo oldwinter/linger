@@ -5,6 +5,8 @@
 export const DESKTOP_UPDATE_PANEL_OPEN_EVENT =
   "linger:open-desktop-update-panel";
 
+export const DESKTOP_WHATS_NEW_OPEN_EVENT = "linger:open-desktop-whats-new";
+
 type PanelOpener = () => void;
 
 export function registerDesktopUpdatePanelOpener(
@@ -28,5 +30,27 @@ export function openDesktopUpdatePanel(): boolean {
   if (typeof window === "undefined") return false;
   return !window.dispatchEvent(
     new CustomEvent(DESKTOP_UPDATE_PANEL_OPEN_EVENT, { cancelable: true }),
+  );
+}
+
+export function registerDesktopWhatsNewOpener(opener: PanelOpener): () => void {
+  if (typeof window === "undefined") {
+    return () => {};
+  }
+  const onEvent = (event: Event) => {
+    event.preventDefault();
+    opener();
+  };
+  window.addEventListener(DESKTOP_WHATS_NEW_OPEN_EVENT, onEvent);
+  return () => {
+    window.removeEventListener(DESKTOP_WHATS_NEW_OPEN_EVENT, onEvent);
+  };
+}
+
+/** Replays the What's New Highlight gift card when the desktop update runtime is mounted. */
+export function openDesktopWhatsNewPanel(): boolean {
+  if (typeof window === "undefined") return false;
+  return !window.dispatchEvent(
+    new CustomEvent(DESKTOP_WHATS_NEW_OPEN_EVENT, { cancelable: true }),
   );
 }

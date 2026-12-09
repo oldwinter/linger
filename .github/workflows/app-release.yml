@@ -375,6 +375,8 @@ jobs:
         env:
           MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
           MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+          MACOS_SELF_SIGNED_P12_BASE64: ${{ secrets.MACOS_SELF_SIGNED_P12_BASE64 }}
+          MACOS_SELF_SIGNED_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_PASSWORD }}
         run: |
           set -euo pipefail
           umask 077
@@ -410,6 +412,20 @@ jobs:
               fi
             done < <(find "$stage/deps/darwin-arm64/node_modules" -type f \( -name '*.node' -o -name '*.dylib' \) -print0)
             mac_signed="developer-id"
+          elif [ -n "${MACOS_SELF_SIGNED_P12_BASE64:-}" ] && [ -n "${RCODESIGN:-}" ]; then
+            base64 -d <<<"$MACOS_SELF_SIGNED_P12_BASE64" >"$keys/self-signed.p12"
+            printf '%s' "$MACOS_SELF_SIGNED_PASSWORD" >"$keys/self-signed.password"
+            while IFS= read -r -d '' macho; do
+              if [ -s "$macho" ] && file -b "$macho" | grep -q "Mach-O"; then
+                echo "rcodesign (self-signed): signing ${macho#$stage/deps/darwin-arm64/}"
+                "$RCODESIGN" sign \
+                  --p12-file "$keys/self-signed.p12" \
+                  --p12-password-file "$keys/self-signed.password" \
+                  --timestamp-url none \
+                  "$macho"
+              fi
+            done < <(find "$stage/deps/darwin-arm64/node_modules" -type f \( -name '*.node' -o -name '*.dylib' \) -print0)
+            mac_signed="self-signed"
           fi
 
           for target in darwin-arm64 win32-x64 linux-x64; do
@@ -482,6 +498,8 @@ jobs:
         env:
           MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
           MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+          MACOS_SELF_SIGNED_P12_BASE64: ${{ secrets.MACOS_SELF_SIGNED_P12_BASE64 }}
+          MACOS_SELF_SIGNED_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_PASSWORD }}
           WINDOWS_SIGNING_P12_BASE64: ${{ secrets.WINDOWS_SIGNING_P12_BASE64 }}
           WINDOWS_SIGNING_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
         run: |
@@ -558,6 +576,22 @@ jobs:
                 "$bin"
             done
             mac_signed="developer-id"
+          elif [ -n "${MACOS_SELF_SIGNED_P12_BASE64:-}" ] && [ -n "${RCODESIGN:-}" ]; then
+            base64 -d <<<"$MACOS_SELF_SIGNED_P12_BASE64" >"$keys/self-signed.p12"
+            printf '%s' "$MACOS_SELF_SIGNED_PASSWORD" >"$keys/self-signed.password"
+            for bin in \
+              "$stage/teamhub/darwin-arm64/teamhub" \
+              "$stage/teamhub/darwin-arm64/migrate" \
+              "$stage/teamhub/darwin-arm64/account" \
+              "$stage/daemon/darwin-arm64/linger-computer-daemon"; do
+              echo "rcodesign (self-signed): signing $(basename "$bin")"
+              "$RCODESIGN" sign \
+                --p12-file "$keys/self-signed.p12" \
+                --p12-password-file "$keys/self-signed.password" \
+                --timestamp-url none \
+                "$bin"
+            done
+            mac_signed="self-signed"
           fi
 
           win_signed="none"

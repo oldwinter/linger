@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -558,6 +559,486 @@ func TestRejectedModelsCustomAntigravityFingerprintAndMonitorCredentialDetection
 	}
 	if discoverCalls.Load() == 0 {
 		t.Fatal("expected full discovery refresh after external Antigravity credential change")
+	}
+
+	cancel()
+	<-done
+}
+
+func TestExecutorDefaultModelBucketFailoverEarliestResetAndPartialTextFallback(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	t.Run("subscription_pool_skips_cooling_bucket_profile_and_reports_earliest_reset", func(t *testing.T) {
+		root := t.TempDir()
+		home1 := filepath.Join(root, "agy-p1")
+		home2 := filepath.Join(root, "agy-p2")
+		home3 := filepath.Join(root, "agy-p3")
+
+		pool, err := NewSubscriptionPool(filepath.Join(root, SubscriptionAccountsFilename), clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p1, err := pool.Add(AddSubscriptionProfileInput{Runtime: "antigravity", Label: "P1", HomeDir: home1, Priority: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p2, err := pool.Add(AddSubscriptionProfileInput{Runtime: "antigravity", Label: "P2", HomeDir: home2, Priority: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p3, err := pool.Add(AddSubscriptionProfileInput{Runtime: "antigravity", Label: "P3", HomeDir: home3, Priority: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// P2 is already cooling on gemini until now+5m, while 3p remains healthy
+		// (so P2's overall status is "ready" and "all" bucket is not cooling).
+		p2Reset := now.Add(5 * time.Minute)
+		if _, _, err := pool.MarkRateLimitedForBucket(p2.ID, AntigravityQuotaBucketGemini, p2Reset, "gemini cooling"); err != nil {
+			t.Fatal(err)
+		}
+
+		var mu sync.Mutex
+		var triedHomes []string
+		executor := Executor{
+			SubscriptionPool: pool,
+			Now:              clock,
+			NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+				agyHome := profile.Env["ANTIGRAVITY_HOME"]
+				mu.Lock()
+				triedHomes = append(triedHomes, agyHome)
+				mu.Unlock()
+				return fakeFailoverRuntime{
+					onStart: func(_ context.Context, _ string, _ native.RunSpec) (*native.Run, error) {
+						events := make(chan native.Event)
+						outcome := make(chan native.Outcome, 1)
+						close(events)
+						if agyHome == home1 {
+							outcome <- native.Outcome{
+								Status: "failed",
+								Error:  "RESOURCE_EXHAUSTED: Gemini quota exhausted, try again in 5 hours",
+								Usage:  map[string]native.TokenCount{"gemini-2.5-pro": {Input: 100, Output: 20}},
+							}
+						} else {
+							outcome <- native.Outcome{
+								Status: "completed",
+								Output: "served:" + filepath.Base(agyHome),
+							}
+						}
+						close(outcome)
+						return &native.Run{Events: events, Outcome: outcome}, nil
+					},
+				}, nil
+			},
+		}
+
+		// Default model run (Model==""): P1 fails on gemini-2.5-pro -> failover must skip
+		// P2 (cooling on gemini) and pick healthy P3!
+		exec1, err := executor.Start(context.Background(), OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "antigravity",
+			ExecutablePath:   "/usr/bin/fake-agy",
+			WorkingDirectory: root,
+			Model:            "",
+			Prompt:           "work",
+			TaskID:           "op_default_bucket_failover",
+		}, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		res1 := <-exec1.Result
+		if res1.Status != "completed" || res1.SubscriptionProfileID != p3.ID {
+			t.Fatalf("expected failover to P3 (%s), got %+v", p3.ID, res1)
+		}
+		mu.Lock()
+		gotHomes := append([]string(nil), triedHomes...)
+		mu.Unlock()
+		if len(gotHomes) != 2 || gotHomes[0] != home1 || gotHomes[1] != home3 {
+			t.Fatalf("triedHomes = %v, want [%s %s] (must skip cooling P2)", gotHomes, home1, home3)
+		}
+
+		// Now cool P3 on gemini until now+2h and reset P1 so P1 runs and hits a 5h
+		// gemini limit: all 3 profiles are now cooling on gemini only, so EarliestReset
+		// must report P2's 5m reset (not P1's 5h reset)!
+		if _, _, err := pool.MarkRateLimitedForBucket(p3.ID, AntigravityQuotaBucketGemini, now.Add(2*time.Hour), "gemini cooling"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.ResetCooldown(p1.ID); err != nil {
+			t.Fatal(err)
+		}
+		execExhausted, err := executor.Start(context.Background(), OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "antigravity",
+			ExecutablePath:   "/usr/bin/fake-agy",
+			WorkingDirectory: root,
+			Model:            antigravityDefaultModelID,
+			Prompt:           "work",
+			TaskID:           "op_default_bucket_earliest",
+		}, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		resExhausted := <-execExhausted.Result
+		if resExhausted.FailureCode != "rate_limited" || resExhausted.QuotaLimit == nil {
+			t.Fatalf("expected rate_limited QuotaLimit, got %+v", resExhausted)
+		}
+		if resExhausted.QuotaLimit.ModelBucket != AntigravityQuotaBucketGemini || resExhausted.QuotaLimit.FallbackAvailable {
+			t.Fatalf("unexpected QuotaLimit metadata: %+v", resExhausted.QuotaLimit)
+		}
+		if !resExhausted.QuotaLimit.ResetsAt.Equal(p2Reset) {
+			t.Fatalf("EarliestReset = %s, want P2 reset %s", resExhausted.QuotaLimit.ResetsAt, p2Reset)
+		}
+
+		// Partial streamed text with a healthy fallback available: must NOT retry
+		// mid-stream, and must accurately report FallbackAvailable=true.
+		if _, err := pool.ResetCooldown(p1.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.ResetCooldown(p3.ID); err != nil {
+			t.Fatal(err)
+		}
+		var partialAttempts atomic.Int32
+		partialExecutor := Executor{
+			SubscriptionPool: pool,
+			Now:              clock,
+			NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+				return fakeFailoverRuntime{
+					onStart: func(_ context.Context, _ string, _ native.RunSpec) (*native.Run, error) {
+						partialAttempts.Add(1)
+						events := make(chan native.Event, 2)
+						outcome := make(chan native.Outcome, 1)
+						events <- native.Event{Kind: native.EventStatus, TurnID: "turn-partial-1"}
+						events <- native.Event{Kind: native.EventText, ID: "msg-1", Body: "partial streamed answer"}
+						close(events)
+						outcome <- native.Outcome{
+							Status: "failed",
+							Error:  "RESOURCE_EXHAUSTED: Gemini quota exhausted, try again in 5 hours",
+							Usage:  map[string]native.TokenCount{"gemini-2.5-pro": {Input: 80, Output: 15}},
+						}
+						close(outcome)
+						return &native.Run{Events: events, Outcome: outcome}, nil
+					},
+				}, nil
+			},
+		}
+		execPartial, err := partialExecutor.Start(context.Background(), OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "antigravity",
+			ExecutablePath:   "/usr/bin/fake-agy",
+			WorkingDirectory: root,
+			Model:            "",
+			Prompt:           "stream",
+			TaskID:           "op_pool_partial_fallback",
+		}, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		resPartial := <-execPartial.Result
+		if partialAttempts.Load() != 1 {
+			t.Fatalf("partial streamed turn retried unexpectedly: attempts=%d", partialAttempts.Load())
+		}
+		if resPartial.QuotaLimit == nil || !resPartial.QuotaLimit.FallbackAvailable {
+			t.Fatalf("expected FallbackAvailable=true after partial text with healthy fallback, got %+v", resPartial.QuotaLimit)
+		}
+	})
+
+	t.Run("antigravity_vault_default_model_earliest_reset_and_partial_text_fallback_available", func(t *testing.T) {
+		aliceCred := makeFakeAntigravityCredentialJSON(t, "ya29.vault-fb-a", "1//ref-vfb-a", makeFakeIDToken(t, map[string]any{"sub": "sub-vfb-a", "email": "a@vfb.test"}))
+		bobCred := makeFakeAntigravityCredentialJSON(t, "ya29.vault-fb-b", "1//ref-vfb-b", makeFakeIDToken(t, map[string]any{"sub": "sub-vfb-b", "email": "b@vfb.test"}))
+
+		store := newFakeAntigravityStore(localworkspace.AntigravityStorageKeychain, aliceCred)
+		switcher := NewAntigravityAccountSwitcher(AntigravityAccountSwitcherOptions{
+			ResolveStore:   func(_ map[string]string) (localworkspace.AntigravityCredentialStore, error) { return store, nil },
+			Revision:       store.Revision,
+			EvictResidents: func() error { return nil },
+		})
+		vault, err := NewAntigravityVault(AntigravityVaultOptions{
+			Switcher: switcher,
+			Probe:    store.Probe,
+			Now:      clock,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		aliceSnap, err := vault.SaveCurrent(context.Background(), nil, "Alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.SetExternalPayload(bobCred, "rev-bob")
+		bobSnap, err := vault.SaveCurrent(context.Background(), nil, "Bob")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := vault.Select(context.Background(), nil, aliceSnap.TargetAccountID, ""); err != nil {
+			t.Fatal(err)
+		}
+
+		// Cool Bob on gemini until now+5m so both accounts are gemini-limited after Alice fails with 5h.
+		bobReset := now.Add(5 * time.Minute)
+		if _, _, err := vault.MarkRateLimitedForBucket(bobSnap.TargetAccountID, AntigravityQuotaBucketGemini, bobReset, "bob gemini limit"); err != nil {
+			t.Fatal(err)
+		}
+
+		execVault := Executor{
+			AntigravityVault: vault,
+			Now:              clock,
+			NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+				return fakeFailoverRuntime{
+					onStart: func(_ context.Context, _ string, _ native.RunSpec) (*native.Run, error) {
+						events := make(chan native.Event)
+						outcome := make(chan native.Outcome, 1)
+						close(events)
+						outcome <- native.Outcome{
+							Status: "failed",
+							Error:  "RESOURCE_EXHAUSTED: Gemini quota exhausted, try again in 5 hours",
+							Usage:  map[string]native.TokenCount{"gemini-2.5-pro": {Input: 60, Output: 10}},
+						}
+						close(outcome)
+						return &native.Run{Events: events, Outcome: outcome}, nil
+					},
+				}, nil
+			},
+		}
+		run1, err := execVault.Start(context.Background(), OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "antigravity",
+			ExecutablePath:   "/usr/bin/fake-agy",
+			WorkingDirectory: t.TempDir(),
+			Model:            antigravityDefaultModelID,
+			Prompt:           "hello",
+			TaskID:           "op_vault_default_earliest",
+		}, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		res1 := <-run1.Result
+		if res1.QuotaLimit == nil || res1.QuotaLimit.ModelBucket != AntigravityQuotaBucketGemini || res1.QuotaLimit.FallbackAvailable {
+			t.Fatalf("unexpected vault exhausted QuotaLimit: %+v", res1.QuotaLimit)
+		}
+		if !res1.QuotaLimit.ResetsAt.Equal(bobReset) {
+			t.Fatalf("vault EarliestReset = %s, want Bob 5m reset %s", res1.QuotaLimit.ResetsAt, bobReset)
+		}
+
+		// Reset both accounts; now Alice streams partial text before hitting gemini quota
+		// while Bob is healthy -> Vault switches to Bob, does not retry mid-stream, and
+		// sets FallbackAvailable=true.
+		if _, err := vault.ResetCooldown(context.Background(), nil, aliceSnap.TargetAccountID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := vault.ResetCooldown(context.Background(), nil, bobSnap.TargetAccountID); err != nil {
+			t.Fatal(err)
+		}
+		var vaultPartialAttempts atomic.Int32
+		execVaultPartial := Executor{
+			AntigravityVault: vault,
+			Now:              clock,
+			NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+				return fakeFailoverRuntime{
+					onStart: func(_ context.Context, _ string, _ native.RunSpec) (*native.Run, error) {
+						vaultPartialAttempts.Add(1)
+						events := make(chan native.Event, 2)
+						outcome := make(chan native.Outcome, 1)
+						events <- native.Event{Kind: native.EventStatus, TurnID: "turn-vault-partial"}
+						events <- native.Event{Kind: native.EventText, ID: "msg-vault-1", Body: "partial text already emitted"}
+						close(events)
+						outcome <- native.Outcome{
+							Status: "failed",
+							Error:  "RESOURCE_EXHAUSTED: Gemini quota exhausted, try again in 5 hours",
+							Usage:  map[string]native.TokenCount{"gemini-2.5-pro": {Input: 60, Output: 10}},
+						}
+						close(outcome)
+						return &native.Run{Events: events, Outcome: outcome}, nil
+					},
+				}, nil
+			},
+		}
+		run2, err := execVaultPartial.Start(context.Background(), OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "antigravity",
+			ExecutablePath:   "/usr/bin/fake-agy",
+			WorkingDirectory: t.TempDir(),
+			Model:            "",
+			Prompt:           "hello",
+			TaskID:           "op_vault_partial_fallback",
+		}, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		res2 := <-run2.Result
+		if vaultPartialAttempts.Load() != 1 {
+			t.Fatalf("expected 1 attempt when partial text was emitted, got %d", vaultPartialAttempts.Load())
+		}
+		if res2.QuotaLimit == nil || !res2.QuotaLimit.FallbackAvailable {
+			t.Fatalf("expected FallbackAvailable=true after vault switched on partial text, got %+v", res2.QuotaLimit)
+		}
+		afterSnap, err := vault.List(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterSnap.CurrentAccount.AccountID != bobSnap.TargetAccountID {
+			t.Fatalf("expected active account switched to Bob (%s), got %+v", bobSnap.TargetAccountID, afterSnap.CurrentAccount)
+		}
+	})
+}
+
+func TestAntigravityQuotaCooldownSurvivesRoutineOAuthTokenRefresh(t *testing.T) {
+	now := time.Date(2026, 12, 9, 10, 44, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	root := t.TempDir()
+	userHome := t.TempDir()
+	appDataDir := filepath.Join(userHome, ".gemini", "antigravity-cli")
+	cacheDir := filepath.Join(appDataDir, "cache")
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Force file_store mode deterministically regardless of host OS/Keychain.
+	if err := os.WriteFile(filepath.Join(cacheDir, localworkspace.AntigravityKeyringUnavailableFile), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(appDataDir, "antigravity-oauth-token")
+	writeToken := func(accessToken, refreshToken, email, expiry string) {
+		t.Helper()
+		payload := `{"access_token":"` + accessToken + `","refresh_token":"` + refreshToken + `","id_token_email":"` + email + `","expiry":"` + expiry + `"}`
+		tmpPath := tokenPath + ".tmp"
+		if err := os.WriteFile(tmpPath, []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmpPath, tokenPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeToken("ya29.token-1", "1//refresh-alice", "alice@example.com", "2026-12-09T11:00:00Z")
+
+	env := map[string]string{
+		"HOME":                             userHome,
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+	}
+
+	tracker := NewQuotaCooldownTracker(clock)
+	var backendCalls atomic.Int32
+	executor := Executor{
+		QuotaCooldown: tracker,
+		Now:           clock,
+		// Leave AntigravityCredentialFingerprint nil to exercise the real default.
+		NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+			return fakeFailoverRuntime{
+				onStart: func(_ context.Context, _ string, _ native.RunSpec) (*native.Run, error) {
+					call := backendCalls.Add(1)
+					events := make(chan native.Event)
+					outcome := make(chan native.Outcome, 1)
+					close(events)
+					if call == 1 {
+						outcome <- native.Outcome{
+							Status:      "failed",
+							FailureCode: "rate_limited",
+							Error:       "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 33m27s.",
+							Diagnostics: native.RuntimeFailureDiagnostics{Code: "RESOURCE_EXHAUSTED"},
+						}
+					} else {
+						outcome <- native.Outcome{Status: "completed", Output: "ok"}
+					}
+					close(outcome)
+					return &native.Run{Events: events, Outcome: outcome}, nil
+				},
+			}, nil
+		},
+	}
+
+	run := func(taskID string) Result {
+		t.Helper()
+		exec, err := executor.Start(context.Background(), OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "antigravity",
+			ExecutablePath:   "/usr/bin/fake-agy",
+			WorkingDirectory: root,
+			Environment:      env,
+			Model:            "gemini-4-neon",
+			Prompt:           "dispatch subtasks",
+			TaskID:           taskID,
+		}, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Start(%s): %v", taskID, err)
+		}
+		return <-exec.Result
+	}
+
+	// 1. First run hits Gemini quota limit and enters cooldown.
+	res1 := run("op-1")
+	if res1.Status != "failed" || res1.FailureCode != "rate_limited" || res1.CooldownBlocked {
+		t.Fatalf("run 1 = %+v, want initial failed rate_limited", res1)
+	}
+	if res1.QuotaLimit == nil || res1.QuotaLimit.ModelBucket != AntigravityQuotaBucketGemini {
+		t.Fatalf("run 1 QuotaLimit = %+v, want gemini bucket", res1.QuotaLimit)
+	}
+
+	// 2. Routine OAuth access_token + expiry refresh for the SAME account must NOT
+	// invalidate the active cooldown or trigger MonitorRuntimeDiagnostics OnCredentialsChanged.
+	writeToken("ya29.token-2-refreshed", "1//refresh-alice", "alice@example.com", "2026-12-09T12:00:00Z")
+
+	res2 := run("op-2")
+	if res2.Status != "failed" || res2.FailureCode != "rate_limited" || !res2.CooldownBlocked {
+		t.Fatalf("run 2 after routine OAuth refresh = %+v, want CooldownBlocked=true", res2)
+	}
+	if backendCalls.Load() != 1 {
+		t.Fatalf("backendCalls = %d after routine OAuth refresh, want 1 (must stay blocked by cooldown)", backendCalls.Load())
+	}
+
+	// 3. MonitorRuntimeDiagnostics with default fingerprint must NOT fire OnCredentialsChanged
+	// on a routine access_token/expiry refresh, and MUST fire when the account email switches.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	credChangedCh := make(chan string, 4)
+	initial := DiscoveryResult{
+		Diagnostics: []RuntimeDiagnostic{
+			{Type: "antigravity", Status: "ready", ExecutablePath: "/usr/bin/agy", Version: "1.5.27"},
+		},
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+			Initial:               initial,
+			Discovery:             DiscoveryOptions{Runtimes: []string{"antigravity"}, Environment: env},
+			RefreshInterval:       15 * time.Millisecond,
+			FullRefreshEveryTicks: 1,
+			OnCredentialsChanged: func(rt string) {
+				select {
+				case credChangedCh <- rt:
+				default:
+				}
+			},
+			Discover: func(context.Context, DiscoveryOptions) (DiscoveryResult, error) {
+				return initial, nil
+			},
+			OnChanged: func(DiscoveryResult) error { return nil },
+		})
+	}()
+
+	time.Sleep(35 * time.Millisecond)
+	writeToken("ya29.token-3-refreshed", "1//refresh-alice", "alice@example.com", "2026-12-09T13:00:00Z")
+	select {
+	case rt := <-credChangedCh:
+		t.Fatalf("OnCredentialsChanged(%q) fired on routine OAuth access_token refresh", rt)
+	case <-time.After(75 * time.Millisecond):
+	}
+
+	// 4. Switching to a DIFFERENT account immediately clears/bypasses cooldown and fires OnCredentialsChanged.
+	writeToken("ya29.token-bob", "1//refresh-bob", "bob@example.com", "2026-12-09T13:00:00Z")
+	select {
+	case rt := <-credChangedCh:
+		if rt != "antigravity" {
+			t.Fatalf("OnCredentialsChanged = %q, want antigravity", rt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnCredentialsChanged after real account switch")
+	}
+
+	res3 := run("op-3")
+	if res3.Status != "completed" || res3.Output != "ok" {
+		t.Fatalf("run 3 after real account switch = %+v, want completed", res3)
+	}
+	if backendCalls.Load() != 2 {
+		t.Fatalf("backendCalls = %d after real account switch, want 2", backendCalls.Load())
 	}
 
 	cancel()

@@ -262,10 +262,11 @@ func TestAntigravitySelfHealsUnknownOrUnreadableRetainedSession(t *testing.T) {
 					starts = append(starts, ev)
 				}
 			}
-			// Early-started run emits a single turn-started event before self-healing;
-			// outcome.SessionID carries the replacement session ID.
-			if len(starts) != 1 || starts[0].SessionID != "moved-session" {
-				t.Fatalf("starts=%+v, want single early start on moved-session", starts)
+			// Turn-started must be emitted only after session/resume, session/load,
+			// or stale-session fallback session/new settles the authoritative ID, so
+			// scheduler_yield cancellation persists the replacement session ID (#700).
+			if len(starts) != 1 || starts[0].SessionID != "fake-session" {
+				t.Fatalf("starts=%+v, want single turn-started carrying replacement fake-session", starts)
 			}
 			requests := h.requests(t)
 			if len(requests["session/load"]) != 1 || len(requests["session/new"]) != 1 || len(requests["session/prompt"]) != 1 {
@@ -702,7 +703,7 @@ func TestAntigravityRunCommandMapsToSharedCommandShape(t *testing.T) {
 	}
 }
 
-func TestAntigravityStartsAResumedRunBeforeTheSessionLoads(t *testing.T) {
+func TestAntigravityResumedRunDefersTurnStartedUntilSessionResolvesAndCancelsCleanly(t *testing.T) {
 	h := newAgyHarness(t, "load-hang", nil)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -711,15 +712,15 @@ func TestAntigravityStartsAResumedRunBeforeTheSessionLoads(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case started := <-run.Events:
-		if started.Kind != EventStatus || started.TurnID == "" || started.SessionID != "earlier-session" {
-			t.Fatalf("first event=%+v", started)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the Run did not start while its session was loading")
+	case ev := <-run.Events:
+		t.Fatalf("resumed run emitted premature event before session resolved: %+v", ev)
+	case <-time.After(150 * time.Millisecond):
 	}
 	cancel()
-	drainAgy(t, run)
+	events, outcome := drainAgy(t, run)
+	if len(events) != 0 || outcome.Status != statusAborted || !outcome.ExitConfirmed {
+		t.Fatalf("events=%+v outcome=%+v, want clean abort with zero premature turn-started events", events, outcome)
+	}
 }
 
 func TestAntigravitySelfHealsWhenResumedSessionReplaysNoPrompts(t *testing.T) {
@@ -2802,6 +2803,346 @@ func TestAntigravityModelIDValidationAndFriendlyErrors(t *testing.T) {
 		unknownModelMsg := acpPublicErrorMessage("fallback", &acpError{Code: acpInvalidParams, Message: "Unknown model ID: gemini-4-neon"})
 		if strings.Contains(unknownModelMsg, "-32602") || strings.Contains(unknownModelMsg, "ACP error") {
 			t.Fatalf("unknownModelMsg leaked raw code: %q", unknownModelMsg)
+		}
+	})
+}
+
+const agySelfHealCancelFakeEnv = "LINGER_FAKE_AGY_SELF_HEAL_CANCEL"
+
+func init() {
+	if os.Getenv(agySelfHealCancelFakeEnv) == "1" {
+		os.Exit(agySelfHealCancelFakeMain())
+	}
+}
+
+func agySelfHealCancelFakeMain() int {
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(make([]byte, 0, 64<<10), 4<<20)
+	out := bufio.NewWriter(os.Stdout)
+	writeFrame := func(frame any) {
+		raw, _ := json.Marshal(frame)
+		_, _ = out.Write(raw)
+		_ = out.WriteByte('\n')
+		_ = out.Flush()
+	}
+	for in.Scan() {
+		var msg struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal(in.Bytes(), &msg) != nil {
+			continue
+		}
+		switch msg.Method {
+		case "initialize":
+			writeFrame(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"result": map[string]any{
+					"protocolVersion": 1,
+					"agentCapabilities": map[string]any{
+						"loadSession": true,
+						"sessionCapabilities": map[string]any{
+							"resume": map[string]any{},
+							"list":   map[string]any{},
+						},
+					},
+				},
+			})
+		case "session/resume":
+			writeFrame(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"error": map[string]any{
+					"code":    -32603,
+					"message": "Failed to read session stale-pruned-session-01; retry, or load it with session/load",
+				},
+			})
+		case "session/load":
+			writeFrame(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"error": map[string]any{
+					"code":    -32603,
+					"message": "session could not be loaded",
+				},
+			})
+		case "session/new":
+			writeFrame(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"result":  agyFakeSession("healed-cancel-session-99"),
+			})
+		case "session/prompt":
+			writeFrame(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": "healed-cancel-session-99",
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "working on replacement session"},
+					},
+				},
+			})
+			// Hold the turn open until session/cancel or stdin close (simulating scheduler_yield).
+			for in.Scan() {
+				var cancelMsg struct {
+					Method string `json:"method"`
+				}
+				if json.Unmarshal(in.Bytes(), &cancelMsg) == nil && cancelMsg.Method == "session/cancel" {
+					writeFrame(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      msg.ID,
+						"result":  map[string]any{"stopReason": "cancelled"},
+					})
+					return 0
+				}
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+func TestAntigravityDroppedStaleSessionPersistsNewIDOnSchedulerYieldCancel(t *testing.T) {
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	logger := slog.New(slog.NewTextHandler(&lockedTestWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	rt := newAntigravityRuntime(Profile{
+		Program: program,
+		Env: map[string]string{
+			agySelfHealCancelFakeEnv: "1",
+			"HOME":                   dir,
+		},
+		Logger: logger,
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	run, err := rt.Start(ctx, "continue workitem", RunSpec{
+		Dir:               dir,
+		ResumeID:          "stale-pruned-session-01",
+		ResumeRequired:    true,
+		ExposeTurnStarted: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var starts []Event
+	sawText := false
+	deadline := time.After(10 * time.Second)
+	for !sawText {
+		select {
+		case ev, ok := <-run.Events:
+			if !ok {
+				t.Fatal("events closed before text arrived")
+			}
+			if ev.Kind == EventStatus && ev.TurnID != "" {
+				starts = append(starts, ev)
+			}
+			if ev.Kind == EventText && strings.Contains(ev.Body, "working on replacement session") {
+				sawText = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for replacement session run.started and text")
+		}
+	}
+
+	// Simulate scheduler_yield cancelling the turn after native work started.
+	cancel()
+	for ev := range run.Events {
+		if ev.Kind == EventStatus && ev.TurnID != "" {
+			starts = append(starts, ev)
+		}
+	}
+	outcome := <-run.Outcome
+
+	if len(starts) != 1 || starts[0].SessionID != "healed-cancel-session-99" {
+		t.Fatalf("run.started events = %+v, want single start carrying healed-cancel-session-99", starts)
+	}
+	if outcome.Status != statusAborted || outcome.SessionID != "healed-cancel-session-99" || !outcome.ExitConfirmed {
+		t.Fatalf("outcome = %+v, want aborted with healed-cancel-session-99 and ExitConfirmed=true", outcome)
+	}
+	logMu.Lock()
+	gotLog := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(gotLog, "antigravity.session.dropped_stale_created_new") ||
+		!strings.Contains(gotLog, "stale_session_id=stale-pruned-session-01") ||
+		!strings.Contains(gotLog, "new_session_id=healed-cancel-session-99") {
+		t.Fatalf("expected structured dropped_stale_created_new log, got:\n%s", gotLog)
+	}
+}
+
+func TestAntigravityDetectsMidTurnInlineExecutorErrors(t *testing.T) {
+	t.Run("midturn_quota_429_after_tool_call_fails_with_rate_limited", func(t *testing.T) {
+		h := newAgyHarness(t, "midturn-quota-429", nil)
+		runtimeHome := t.TempDir()
+		run, err := h.runtime.Start(t.Context(), "dispatch wave 49", RunSpec{
+			Dir:         h.dir,
+			RuntimeHome: runtimeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "rate_limited" {
+			t.Fatalf("outcome = %+v, want status=failed failureCode=rate_limited", outcome)
+		}
+		if outcome.Diagnostics.StatusCode == nil || *outcome.Diagnostics.StatusCode != 429 || outcome.Diagnostics.Code != "RESOURCE_EXHAUSTED" {
+			t.Fatalf("diagnostics = %+v, want status=429 code=RESOURCE_EXHAUSTED", outcome.Diagnostics)
+		}
+		if outcome.Output != "" {
+			t.Fatalf("output = %q, want empty on failed turn", outcome.Output)
+		}
+		wantErr := "\u26a0 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 33m27s."
+		if outcome.Error != wantErr || outcome.PublicDetail != wantErr {
+			t.Fatalf("error=%q publicDetail=%q, want %q", outcome.Error, outcome.PublicDetail, wantErr)
+		}
+	})
+
+	t.Run("midturn_quota_429_appended_after_text_fails_with_clean_warning", func(t *testing.T) {
+		h := newAgyHarness(t, "midturn-quota-429-after-text", nil)
+		runtimeHome := t.TempDir()
+		run, err := h.runtime.Start(t.Context(), "check pr", RunSpec{
+			Dir:         h.dir,
+			RuntimeHome: runtimeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "rate_limited" {
+			t.Fatalf("outcome = %+v, want status=failed failureCode=rate_limited", outcome)
+		}
+		wantErr := "\u26a0 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 122h46m56s."
+		if outcome.Error != wantErr || outcome.Output != "" {
+			t.Fatalf("error=%q output=%q, want error=%q output=\"\"", outcome.Error, outcome.Output, wantErr)
+		}
+	})
+
+	t.Run("midturn_network_error_fails_turn", func(t *testing.T) {
+		h := newAgyHarness(t, "midturn-network-error", nil)
+		runtimeHome := t.TempDir()
+		run, err := h.runtime.Start(t.Context(), "run task", RunSpec{
+			Dir:         h.dir,
+			RuntimeHome: runtimeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.Output != "" {
+			t.Fatalf("outcome = %+v, want status=failed with empty output", outcome)
+		}
+		wantErr := "\u26a0 There was a network issue connecting to the server, please try again."
+		if outcome.Error != wantErr {
+			t.Fatalf("error = %q, want %q", outcome.Error, wantErr)
+		}
+	})
+
+	t.Run("midturn_unavailable_503_fails_with_model_service_error", func(t *testing.T) {
+		h := newAgyHarness(t, "midturn-unavailable-503", nil)
+		runtimeHome := t.TempDir()
+		run, err := h.runtime.Start(t.Context(), "run task", RunSpec{
+			Dir:         h.dir,
+			RuntimeHome: runtimeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "model_service_error" {
+			t.Fatalf("outcome = %+v, want status=failed failureCode=model_service_error", outcome)
+		}
+		if outcome.Diagnostics.StatusCode == nil || *outcome.Diagnostics.StatusCode != 503 {
+			t.Fatalf("diagnostics = %+v, want status=503", outcome.Diagnostics)
+		}
+	})
+
+	t.Run("midturn_structured_inline_error_without_log_file_fails", func(t *testing.T) {
+		h := newAgyHarness(t, "midturn-structured-inline-no-log", nil)
+		run, err := h.runtime.Start(t.Context(), "run task", RunSpec{Dir: h.dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "model_service_error" {
+			t.Fatalf("outcome = %+v, want status=failed failureCode=model_service_error", outcome)
+		}
+		if outcome.Diagnostics.StatusCode == nil || *outcome.Diagnostics.StatusCode != 503 {
+			t.Fatalf("diagnostics = %+v, want status=503", outcome.Diagnostics)
+		}
+	})
+
+	t.Run("normal_prose_with_warning_emoji_stays_completed", func(t *testing.T) {
+		h := newAgyHarness(t, "midturn-warning-prose-ok", nil)
+		runtimeHome := t.TempDir()
+		// Seed a stale executor error from an earlier turn before this turn starts;
+		// the offset tracking must ignore prior log lines.
+		acpLog := localworkspace.AntigravityACPLogPath(runtimeHome)
+		if err := os.WriteFile(acpLog, []byte("E1209 18:00:00.000000 1 errorreport.go:282] agent executor error: old turn 429: RESOURCE_EXHAUSTED (code 429)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run, err := h.runtime.Start(t.Context(), "review pr", RunSpec{
+			Dir:         h.dir,
+			RuntimeHome: runtimeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusCompleted {
+			t.Fatalf("outcome = %+v, want completed for normal warning prose", outcome)
+		}
+		if !strings.Contains(outcome.Output, "verify PR #731") {
+			t.Fatalf("output = %q, want normal reply preserved", outcome.Output)
+		}
+	})
+
+	t.Run("resident_reuse_turn1_succeeds_then_turn2_midturn_429_fails_and_retires_resident", func(t *testing.T) {
+		h := newAgyResidentHarness(t, "resident-ok-then-midturn-429", nil)
+		runtimeHome := t.TempDir()
+
+		run1, err := h.runtime().Start(t.Context(), "turn one", RunSpec{
+			Dir:         h.dir,
+			RuntimeHome: runtimeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, out1 := drainAgy(t, run1)
+		if out1.Status != statusCompleted || out1.SessionID == "" {
+			t.Fatalf("turn 1 outcome = %+v, want completed with session ID", out1)
+		}
+		if !ContextHasParkedResident(h.profile.ContextKey) {
+			t.Fatal("expected resident parked after clean turn 1")
+		}
+
+		run2, err := h.runtime().Start(t.Context(), "turn two", RunSpec{
+			Dir:         h.dir,
+			RuntimeHome: runtimeHome,
+			ResumeID:    out1.SessionID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, out2 := drainAgy(t, run2)
+		if out2.Status != statusFailed || out2.FailureCode != "rate_limited" {
+			t.Fatalf("turn 2 outcome = %+v, want failed rate_limited", out2)
+		}
+		if out2.SessionID != out1.SessionID {
+			t.Fatalf("turn 2 sessionID = %q, want %q preserved", out2.SessionID, out1.SessionID)
+		}
+		if ContextHasParkedResident(h.profile.ContextKey) {
+			t.Fatal("errored resident must not remain parked after mid-turn 429 failure")
 		}
 	})
 }

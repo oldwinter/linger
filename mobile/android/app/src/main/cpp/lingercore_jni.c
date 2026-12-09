@@ -16,12 +16,74 @@
 
 #include "liblingercore.h"
 
+#define LINGER_BRIDGE_SLOTS 4
+
+typedef struct {
+    uintptr_t id;
+    jobject host_bridge;
+    jmethodID on_event_mid;
+    jmethodID call_host_mid;
+} LingerBridgeSlot;
+
 static pthread_mutex_t g_lifecycle_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
 static JavaVM* g_jvm = NULL;
-static jobject g_host_bridge = NULL;
-static jmethodID g_on_event_mid = NULL;
-static jmethodID g_call_host_mid = NULL;
+static uintptr_t g_next_bridge_id = 1;
+static uintptr_t g_active_bridge_id = 0;
+static LingerBridgeSlot g_bridge_slots[LINGER_BRIDGE_SLOTS];
+
+static LingerBridgeSlot* find_bridge_slot_locked(uintptr_t id) {
+    if (id == 0) {
+        return NULL;
+    }
+    for (size_t i = 0; i < LINGER_BRIDGE_SLOTS; i++) {
+        if (g_bridge_slots[i].id == id && g_bridge_slots[i].host_bridge != NULL) {
+            return &g_bridge_slots[i];
+        }
+    }
+    return NULL;
+}
+
+static uintptr_t alloc_bridge_slot_locked(
+    jobject bridge,
+    jmethodID on_event_mid,
+    jmethodID call_host_mid
+) {
+    for (size_t i = 0; i < LINGER_BRIDGE_SLOTS; i++) {
+        if (g_bridge_slots[i].id == 0) {
+            uintptr_t id = g_next_bridge_id++;
+            if (id == 0) {
+                id = g_next_bridge_id++;
+            }
+            while (id == 0 || find_bridge_slot_locked(id) != NULL) {
+                id = g_next_bridge_id++;
+            }
+            g_bridge_slots[i].id = id;
+            g_bridge_slots[i].host_bridge = bridge;
+            g_bridge_slots[i].on_event_mid = on_event_mid;
+            g_bridge_slots[i].call_host_mid = call_host_mid;
+            return id;
+        }
+    }
+    return 0;
+}
+
+static jobject remove_bridge_slot_locked(uintptr_t id) {
+    if (id == 0) {
+        return NULL;
+    }
+    for (size_t i = 0; i < LINGER_BRIDGE_SLOTS; i++) {
+        if (g_bridge_slots[i].id == id) {
+            jobject removed = g_bridge_slots[i].host_bridge;
+            g_bridge_slots[i].id = 0;
+            g_bridge_slots[i].host_bridge = NULL;
+            g_bridge_slots[i].on_event_mid = NULL;
+            g_bridge_slots[i].call_host_mid = NULL;
+            return removed;
+        }
+    }
+    return NULL;
+}
 
 static JNIEnv* linger_attach_thread(JavaVM* vm, int* did_attach) {
     *did_attach = 0;
@@ -127,18 +189,18 @@ static char* copy_jbyte_array(JNIEnv* env, jbyteArray arr, size_t* out_len, int*
 }
 
 static void c_on_event(void* ctx, const char* data, size_t len) {
-    (void)ctx;
-    if (data == NULL || len == 0) {
+    uintptr_t bridge_id = (uintptr_t)ctx;
+    if (bridge_id == 0 || data == NULL || len == 0) {
         return;
     }
 
     pthread_mutex_lock(&g_state_mu);
     JavaVM* vm = g_jvm;
-    jobject global_bridge = g_host_bridge;
-    jmethodID mid = g_on_event_mid;
+    LingerBridgeSlot* slot = find_bridge_slot_locked(bridge_id);
+    int has_target = (slot != NULL && slot->on_event_mid != NULL);
     pthread_mutex_unlock(&g_state_mu);
 
-    if (vm == NULL || global_bridge == NULL || mid == NULL) {
+    if (vm == NULL || !has_target) {
         return;
     }
 
@@ -149,10 +211,11 @@ static void c_on_event(void* ctx, const char* data, size_t len) {
     }
 
     pthread_mutex_lock(&g_state_mu);
-    jobject local_bridge = (g_host_bridge != NULL)
-        ? (*env)->NewLocalRef(env, g_host_bridge)
+    slot = find_bridge_slot_locked(bridge_id);
+    jobject local_bridge = (slot != NULL && slot->host_bridge != NULL)
+        ? (*env)->NewLocalRef(env, slot->host_bridge)
         : NULL;
-    mid = g_on_event_mid;
+    jmethodID mid = (slot != NULL) ? slot->on_event_mid : NULL;
     pthread_mutex_unlock(&g_state_mu);
 
     if (local_bridge != NULL && mid != NULL) {
@@ -166,22 +229,27 @@ static void c_on_event(void* ctx, const char* data, size_t len) {
             (*env)->DeleteLocalRef(env, payload);
         }
         (*env)->DeleteLocalRef(env, local_bridge);
+    } else if (local_bridge != NULL) {
+        (*env)->DeleteLocalRef(env, local_bridge);
     }
 
     linger_detach_thread(vm, did_attach);
 }
 
 static LingerBuf c_call_host(void* ctx, const char* req, size_t len) {
-    (void)ctx;
+    uintptr_t bridge_id = (uintptr_t)ctx;
     LingerBuf empty = { NULL, 0 };
+    if (bridge_id == 0) {
+        return empty;
+    }
 
     pthread_mutex_lock(&g_state_mu);
     JavaVM* vm = g_jvm;
-    jobject global_bridge = g_host_bridge;
-    jmethodID mid = g_call_host_mid;
+    LingerBridgeSlot* slot = find_bridge_slot_locked(bridge_id);
+    int has_target = (slot != NULL && slot->call_host_mid != NULL);
     pthread_mutex_unlock(&g_state_mu);
 
-    if (vm == NULL || global_bridge == NULL || mid == NULL) {
+    if (vm == NULL || !has_target) {
         return empty;
     }
 
@@ -192,10 +260,11 @@ static LingerBuf c_call_host(void* ctx, const char* req, size_t len) {
     }
 
     pthread_mutex_lock(&g_state_mu);
-    jobject local_bridge = (g_host_bridge != NULL)
-        ? (*env)->NewLocalRef(env, g_host_bridge)
+    slot = find_bridge_slot_locked(bridge_id);
+    jobject local_bridge = (slot != NULL && slot->host_bridge != NULL)
+        ? (*env)->NewLocalRef(env, slot->host_bridge)
         : NULL;
-    mid = g_call_host_mid;
+    jmethodID mid = (slot != NULL) ? slot->call_host_mid : NULL;
     pthread_mutex_unlock(&g_state_mu);
 
     LingerBuf result = { NULL, 0 };
@@ -228,6 +297,8 @@ static LingerBuf c_call_host(void* ctx, const char* req, size_t len) {
                 }
             }
         }
+        (*env)->DeleteLocalRef(env, local_bridge);
+    } else if (local_bridge != NULL) {
         (*env)->DeleteLocalRef(env, local_bridge);
     }
 
@@ -263,22 +334,43 @@ Java_dev_oldwinter_lingerx_core_CoreBridge_nativeStart(
     jmethodID new_call_host = NULL;
     if (host_bridge != NULL) {
         jclass cls = (*env)->GetObjectClass(env, host_bridge);
-        if (cls == NULL) {
+        if ((*env)->ExceptionCheck(env) || cls == NULL) {
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            }
+            if (cls != NULL) {
+                (*env)->DeleteLocalRef(env, cls);
+            }
             const char* msg = "{\"v\":1,\"ok\":false,\"code\":\"JNI_ERROR\",\"message\":\"HostBridge class lookup failed\"}";
             return bytes_to_jbyte_array(env, msg, strlen(msg));
         }
         new_on_event = (*env)->GetMethodID(env, cls, "onEvent", "([B)V");
-        new_call_host = (*env)->GetMethodID(env, cls, "callHost", "([B)[B");
-        (*env)->DeleteLocalRef(env, cls);
-        if ((*env)->ExceptionCheck(env) || new_on_event == NULL || new_call_host == NULL) {
+        if ((*env)->ExceptionCheck(env) || new_on_event == NULL) {
             if ((*env)->ExceptionCheck(env)) {
                 (*env)->ExceptionClear(env);
             }
+            (*env)->DeleteLocalRef(env, cls);
             const char* msg = "{\"v\":1,\"ok\":false,\"code\":\"JNI_ERROR\",\"message\":\"HostBridge callback methods missing\"}";
             return bytes_to_jbyte_array(env, msg, strlen(msg));
         }
+        new_call_host = (*env)->GetMethodID(env, cls, "callHost", "([B)[B");
+        if ((*env)->ExceptionCheck(env) || new_call_host == NULL) {
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            }
+            (*env)->DeleteLocalRef(env, cls);
+            const char* msg = "{\"v\":1,\"ok\":false,\"code\":\"JNI_ERROR\",\"message\":\"HostBridge callback methods missing\"}";
+            return bytes_to_jbyte_array(env, msg, strlen(msg));
+        }
+        (*env)->DeleteLocalRef(env, cls);
         new_bridge = (*env)->NewGlobalRef(env, host_bridge);
-        if (new_bridge == NULL) {
+        if ((*env)->ExceptionCheck(env) || new_bridge == NULL) {
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            }
+            if (new_bridge != NULL) {
+                (*env)->DeleteGlobalRef(env, new_bridge);
+            }
             const char* msg = "{\"v\":1,\"ok\":false,\"code\":\"JNI_OOM\",\"message\":\"NewGlobalRef failed\"}";
             return bytes_to_jbyte_array(env, msg, strlen(msg));
         }
@@ -297,36 +389,43 @@ Java_dev_oldwinter_lingerx_core_CoreBridge_nativeStart(
 
     pthread_mutex_lock(&g_lifecycle_mu);
 
+    uintptr_t new_bridge_id = 0;
     pthread_mutex_lock(&g_state_mu);
-    jobject prev_bridge = g_host_bridge;
-    jmethodID prev_on_event = g_on_event_mid;
-    jmethodID prev_call_host = g_call_host_mid;
     g_jvm = vm;
-    g_host_bridge = new_bridge;
-    g_on_event_mid = new_on_event;
-    g_call_host_mid = new_call_host;
+    if (new_bridge != NULL) {
+        new_bridge_id = alloc_bridge_slot_locked(new_bridge, new_on_event, new_call_host);
+    }
     pthread_mutex_unlock(&g_state_mu);
+
+    if (new_bridge != NULL && new_bridge_id == 0) {
+        pthread_mutex_unlock(&g_lifecycle_mu);
+        free(cfg_buf);
+        (*env)->DeleteGlobalRef(env, new_bridge);
+        const char* msg = "{\"v\":1,\"ok\":false,\"code\":\"JNI_ERROR\",\"message\":\"No available HostBridge slot\"}";
+        return bytes_to_jbyte_array(env, msg, strlen(msg));
+    }
 
     LingerBuf err_out = { NULL, 0 };
     int32_t rc = linger_start(
         cfg_buf,
         cfg_len,
-        NULL,
-        new_bridge != NULL ? c_on_event : NULL,
-        new_bridge != NULL ? c_call_host : NULL,
+        (void*)new_bridge_id,
+        new_bridge_id != 0 ? c_on_event : NULL,
+        new_bridge_id != 0 ? c_call_host : NULL,
         &err_out
     );
     free(cfg_buf);
 
     if (rc != 0) {
+        jobject dropped_bridge = NULL;
         pthread_mutex_lock(&g_state_mu);
-        g_host_bridge = prev_bridge;
-        g_on_event_mid = prev_on_event;
-        g_call_host_mid = prev_call_host;
+        if (new_bridge_id != 0) {
+            dropped_bridge = remove_bridge_slot_locked(new_bridge_id);
+        }
         pthread_mutex_unlock(&g_state_mu);
         pthread_mutex_unlock(&g_lifecycle_mu);
-        if (new_bridge != NULL) {
-            (*env)->DeleteGlobalRef(env, new_bridge);
+        if (dropped_bridge != NULL) {
+            (*env)->DeleteGlobalRef(env, dropped_bridge);
         }
         if (err_out.ptr != NULL && err_out.len > 0) {
             return consume_linger_buf(env, err_out);
@@ -338,7 +437,13 @@ Java_dev_oldwinter_lingerx_core_CoreBridge_nativeStart(
         return bytes_to_jbyte_array(env, fallback, strlen(fallback));
     }
 
+    pthread_mutex_lock(&g_state_mu);
+    uintptr_t prev_bridge_id = g_active_bridge_id;
+    g_active_bridge_id = new_bridge_id;
+    jobject prev_bridge = remove_bridge_slot_locked(prev_bridge_id);
+    pthread_mutex_unlock(&g_state_mu);
     pthread_mutex_unlock(&g_lifecycle_mu);
+
     if (prev_bridge != NULL) {
         (*env)->DeleteGlobalRef(env, prev_bridge);
     }
@@ -396,10 +501,9 @@ Java_dev_oldwinter_lingerx_core_CoreBridge_nativeStop(
     int32_t rc = linger_stop();
 
     pthread_mutex_lock(&g_state_mu);
-    jobject old_bridge = g_host_bridge;
-    g_host_bridge = NULL;
-    g_on_event_mid = NULL;
-    g_call_host_mid = NULL;
+    uintptr_t old_bridge_id = g_active_bridge_id;
+    g_active_bridge_id = 0;
+    jobject old_bridge = remove_bridge_slot_locked(old_bridge_id);
     pthread_mutex_unlock(&g_state_mu);
     pthread_mutex_unlock(&g_lifecycle_mu);
 

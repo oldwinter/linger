@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { localModelsQueryKey } from "@/features/local-models/local-models-queries";
 import { modelSourceQueryKey } from "@/features/local-models/model-source-queries";
+import { privacyRouterOverviewQueryKey } from "@/features/privacy-router/queries";
 import { teamHubDocumentsQueryKey } from "@/features/teamhub/document-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomEvent } from "@/features/teamhub/teamhub-types";
@@ -329,6 +330,45 @@ describe("TeamHub event signals", () => {
     ).toBe(true);
     rooms.stop();
     documents.stop();
+  });
+
+  it("refreshes active privacy-router queries on agent_run.status_changed, computers hints, and stream.resync", async () => {
+    const queryClient = new QueryClient();
+    const privacy = observe(
+      queryClient,
+      privacyRouterOverviewQueryKey("tenant-a", "comp-1"),
+    );
+    const otherTenantPrivacy = observe(
+      queryClient,
+      privacyRouterOverviewQueryKey("tenant-b", "comp-2"),
+    );
+    await vi.waitFor(() => expect(privacy.fetch).toHaveBeenCalledOnce());
+    await vi.waitFor(() =>
+      expect(otherTenantPrivacy.fetch).toHaveBeenCalledOnce(),
+    );
+
+    await applyTeamHubEventSignal(queryClient, {
+      event: roomEvent("agent_run.status_changed"),
+      type: "room.event",
+    });
+    await vi.waitFor(() => expect(privacy.fetch).toHaveBeenCalledTimes(2));
+    expect(otherTenantPrivacy.fetch).toHaveBeenCalledOnce();
+
+    await applyTeamHubEventSignal(queryClient, {
+      hint: { id: "comp-1", resource: "computers", tenant_id: "tenant-a" },
+      type: "resource.invalidated",
+    });
+    await vi.waitFor(() => expect(privacy.fetch).toHaveBeenCalledTimes(3));
+    expect(otherTenantPrivacy.fetch).toHaveBeenCalledOnce();
+
+    await applyTeamHubEventSignal(queryClient, { type: "stream.resync" });
+    await vi.waitFor(() => expect(privacy.fetch).toHaveBeenCalledTimes(4));
+    await vi.waitFor(() =>
+      expect(otherTenantPrivacy.fetch).toHaveBeenCalledTimes(2),
+    );
+
+    privacy.stop();
+    otherTenantPrivacy.stop();
   });
 });
 

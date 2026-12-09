@@ -448,6 +448,16 @@ export const commandExamples: Record<string, string[]> = {
     "playground/bot.linger-agent.zip",
     "--dry-run",
   ],
+  list_agent_avatars: [],
+  update_agent_avatar: [
+    "--agent-id",
+    "actor_specialist",
+    "--figure",
+    "fox",
+    "--color",
+    "#356B70",
+  ],
+  reset_agent_avatar: ["--agent-id", "actor_specialist"],
   sync_wiki_vault: [
     "--dir",
     "playground/wiki-vault",

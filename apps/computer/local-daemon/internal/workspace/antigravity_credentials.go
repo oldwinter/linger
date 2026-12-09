@@ -177,8 +177,8 @@ func parseAntigravityNativeCredentialNormalized(raw []byte) ([]byte, Antigravity
 	jwtClaims := parseUnverifiedJWTClaims(idToken)
 	email := firstNonEmptyString(
 		jwtClaims.email,
-		firstJSONString(tokenObj, "email", "account", "user_email", "userEmail"),
-		firstJSONString(root, "email", "account", "user_email", "userEmail"),
+		firstJSONString(tokenObj, "email", "id_token_email", "idTokenEmail", "account", "user_email", "userEmail"),
+		firstJSONString(root, "email", "id_token_email", "idTokenEmail", "account", "user_email", "userEmail"),
 	)
 	displayName := firstNonEmptyString(
 		jwtClaims.name,
@@ -741,7 +741,6 @@ func (s *AntigravityCredentialSwitcher) Switch(
 		return result, ErrAntigravityCredentialVerifyFailed
 	}
 
-	bumpAntigravitySwitchGeneration()
 	result := AntigravityCredentialSwitchResult{
 		StorageMode:   mode,
 		Account:       targetSummary,

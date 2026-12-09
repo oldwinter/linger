@@ -1035,7 +1035,7 @@ func (q *Queries) GetAgentLocalRunReplyDelivered(ctx context.Context, arg GetAge
 
 const getAgentRunStatus = `-- name: GetAgentRunStatus :one
 SELECT run.run_id,run.context_key,run.status,run.status_room_id::text AS status_room_id,
-       run.created_at,run.updated_at,
+       run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,
        context.tenant_id,context.agent_actor_id,context.task_id,
        actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
@@ -1058,6 +1058,9 @@ type GetAgentRunStatusRow struct {
 	StatusRoomID     string             `json:"status_room_id"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	FinishedAt       pgtype.Timestamptz `json:"finished_at"`
+	AttemptCount     int32              `json:"attempt_count"`
+	Terminal         []byte             `json:"terminal"`
 	TenantID         string             `json:"tenant_id"`
 	AgentActorID     string             `json:"agent_actor_id"`
 	TaskID           pgtype.Text        `json:"task_id"`
@@ -1083,6 +1086,9 @@ func (q *Queries) GetAgentRunStatus(ctx context.Context, runID string) (GetAgent
 		&i.StatusRoomID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.FinishedAt,
+		&i.AttemptCount,
+		&i.Terminal,
 		&i.TenantID,
 		&i.AgentActorID,
 		&i.TaskID,
@@ -1687,7 +1693,7 @@ func (q *Queries) GetMessageSteerSafety(ctx context.Context, arg GetMessageSteer
 }
 
 const getRoomRunStatusForAccount = `-- name: GetRoomRunStatusForAccount :one
-SELECT run.run_id,run.context_key,run.status,run.created_at,run.updated_at,
+SELECT run.run_id,run.context_key,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,
        context.tenant_id,context.agent_actor_id,context.task_id,
        actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
@@ -1703,16 +1709,20 @@ JOIN actors caller ON caller.tenant_id=room.tenant_id
 JOIN active_room_members membership
   ON membership.room_id=collaboration_membership_room_id(room.id) AND membership.actor_id=caller.id
  AND room_actor_participating(room.id,caller.id)
-JOIN agent_local_runs run ON run.status_room_id=room.id
+JOIN agent_local_runs run ON run.run_id=$2::text
 JOIN agent_execution_contexts context ON context.context_key=run.context_key AND context.tenant_id=room.tenant_id
 JOIN actors actor ON actor.id=context.agent_actor_id AND actor.tenant_id=context.tenant_id
-WHERE room.id=$2::text AND run.run_id=$3::text
+WHERE room.id=$3::text
+  AND (
+    run.status_room_id=room.id
+    OR (run.status_room_id IS NULL AND context.context_kind='meta' AND context.room_id=room.id)
+  )
 `
 
 type GetRoomRunStatusForAccountParams struct {
 	AccountID string `json:"account_id"`
-	RoomID    string `json:"room_id"`
 	RunID     string `json:"run_id"`
+	RoomID    string `json:"room_id"`
 }
 
 type GetRoomRunStatusForAccountRow struct {
@@ -1721,6 +1731,9 @@ type GetRoomRunStatusForAccountRow struct {
 	Status           string             `json:"status"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	FinishedAt       pgtype.Timestamptz `json:"finished_at"`
+	AttemptCount     int32              `json:"attempt_count"`
+	Terminal         []byte             `json:"terminal"`
 	TenantID         string             `json:"tenant_id"`
 	AgentActorID     string             `json:"agent_actor_id"`
 	TaskID           pgtype.Text        `json:"task_id"`
@@ -1735,7 +1748,7 @@ type GetRoomRunStatusForAccountRow struct {
 }
 
 func (q *Queries) GetRoomRunStatusForAccount(ctx context.Context, arg GetRoomRunStatusForAccountParams) (GetRoomRunStatusForAccountRow, error) {
-	row := q.db.QueryRow(ctx, getRoomRunStatusForAccount, arg.AccountID, arg.RoomID, arg.RunID)
+	row := q.db.QueryRow(ctx, getRoomRunStatusForAccount, arg.AccountID, arg.RunID, arg.RoomID)
 	var i GetRoomRunStatusForAccountRow
 	err := row.Scan(
 		&i.RunID,
@@ -1743,6 +1756,9 @@ func (q *Queries) GetRoomRunStatusForAccount(ctx context.Context, arg GetRoomRun
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.FinishedAt,
+		&i.AttemptCount,
+		&i.Terminal,
 		&i.TenantID,
 		&i.AgentActorID,
 		&i.TaskID,
@@ -3437,7 +3453,7 @@ func (q *Queries) ListRuntimeAgentExecutionContextsByManagementID(ctx context.Co
 
 const listRuntimePresentationRunsForAccountByRoom = `-- name: ListRuntimePresentationRunsForAccountByRoom :many
 WITH latest AS (
-  SELECT run.run_id,run.status,run.created_at,run.updated_at,
+  SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,
          context.tenant_id,context.agent_actor_id,
          COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
          coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
@@ -3449,12 +3465,16 @@ WITH latest AS (
   JOIN active_room_members membership
     ON membership.room_id=collaboration_membership_room_id(room.id) AND membership.actor_id=caller.id
    AND room_actor_participating(room.id,caller.id)
-  JOIN agent_local_runs run ON run.status_room_id=room.id
-  JOIN agent_execution_contexts context ON context.context_key=run.context_key AND context.tenant_id=room.tenant_id
-  WHERE room.id=$2::text
-    AND ($3::text='' OR run.run_id=$3::text)
+  JOIN agent_execution_contexts context ON context.tenant_id=room.tenant_id
+  JOIN agent_local_runs run ON run.context_key=context.context_key
+   AND (
+     run.status_room_id=room.id
+     OR ($2::text<>'' AND run.status_room_id IS NULL AND context.context_kind='meta' AND context.room_id=room.id)
+   )
+  WHERE room.id=$3::text
+    AND ($2::text='' OR run.run_id=$2::text)
     AND (
-      $3::text<>''
+      $2::text<>''
       OR run.status IN ('queued','running')
       OR EXISTS (
         SELECT 1 FROM agent_local_run_inputs relation
@@ -3481,7 +3501,7 @@ WITH latest AS (
   ORDER BY (run.status IN ('queued','running')) DESC,run.created_at DESC,run.run_id DESC
   LIMIT 100
 )
-SELECT latest.run_id,latest.status,latest.created_at,latest.updated_at,latest.agent_actor_id,latest.stop_reason,
+SELECT latest.run_id,latest.status,latest.created_at,latest.updated_at,latest.finished_at,latest.attempt_count,latest.terminal,latest.agent_actor_id,latest.stop_reason,
        actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=latest.run_id),0)::bigint AS event_ordinal,
@@ -3494,8 +3514,8 @@ ORDER BY latest.created_at,latest.run_id
 
 type ListRuntimePresentationRunsForAccountByRoomParams struct {
 	AccountID  string   `json:"account_id"`
-	RoomID     string   `json:"room_id"`
 	RunID      string   `json:"run_id"`
+	RoomID     string   `json:"room_id"`
 	MessageIds []string `json:"message_ids"`
 }
 
@@ -3504,6 +3524,9 @@ type ListRuntimePresentationRunsForAccountByRoomRow struct {
 	Status           string             `json:"status"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	FinishedAt       pgtype.Timestamptz `json:"finished_at"`
+	AttemptCount     int32              `json:"attempt_count"`
+	Terminal         []byte             `json:"terminal"`
 	AgentActorID     string             `json:"agent_actor_id"`
 	StopReason       string             `json:"stop_reason"`
 	AgentKind        string             `json:"agent_kind"`
@@ -3517,12 +3540,13 @@ type ListRuntimePresentationRunsForAccountByRoomRow struct {
 
 // At most 100 Runs shown in the Room: unfinished ones first, then finished
 // ones whose sources or published Messages are among the given Messages.
-// With a Run ID, only that Run in any state.
+// With a Run ID, only that Run in any state (including early-failed Meta Runs
+// without a status_room_id).
 func (q *Queries) ListRuntimePresentationRunsForAccountByRoom(ctx context.Context, arg ListRuntimePresentationRunsForAccountByRoomParams) ([]ListRuntimePresentationRunsForAccountByRoomRow, error) {
 	rows, err := q.db.Query(ctx, listRuntimePresentationRunsForAccountByRoom,
 		arg.AccountID,
-		arg.RoomID,
 		arg.RunID,
+		arg.RoomID,
 		arg.MessageIds,
 	)
 	if err != nil {
@@ -3537,6 +3561,9 @@ func (q *Queries) ListRuntimePresentationRunsForAccountByRoom(ctx context.Contex
 			&i.Status,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.FinishedAt,
+			&i.AttemptCount,
+			&i.Terminal,
 			&i.AgentActorID,
 			&i.StopReason,
 			&i.AgentKind,
@@ -3682,7 +3709,7 @@ func (q *Queries) ListUnfinishedAgentContextLocalRuns(ctx context.Context, conte
 }
 
 const listVisibleRoomRunStatusesForAccount = `-- name: ListVisibleRoomRunStatusesForAccount :many
-SELECT run.run_id,run.status,run.created_at,run.updated_at,
+SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,
        context.agent_actor_id,actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=run.run_id),0)::bigint AS event_ordinal,
@@ -3697,8 +3724,12 @@ JOIN actors caller ON caller.tenant_id=room.tenant_id
 JOIN active_room_members membership
   ON membership.room_id=collaboration_membership_room_id(room.id) AND membership.actor_id=caller.id
  AND room_actor_participating(room.id,caller.id)
-JOIN agent_local_runs run ON run.status_room_id=room.id
-JOIN agent_execution_contexts context ON context.context_key=run.context_key AND context.tenant_id=room.tenant_id
+JOIN agent_execution_contexts context ON context.tenant_id=room.tenant_id
+JOIN agent_local_runs run ON run.context_key=context.context_key
+ AND (
+   run.status_room_id=room.id
+   OR (run.status='failed' AND run.status_room_id IS NULL AND context.context_kind='meta' AND context.room_id=room.id)
+ )
 JOIN actors actor ON actor.id=context.agent_actor_id AND actor.tenant_id=context.tenant_id
 WHERE room.id=$2::text
   AND room.deleted_at IS NULL
@@ -3710,12 +3741,20 @@ WHERE room.id=$2::text
       AND agent_member.membership_epoch_id=context.membership_epoch_id
   ))
   AND (run.status IN ('queued','running')
-    OR (run.status IN ('failed','canceled')
+    OR (run.status='canceled'
       AND run.finished_at>clock_timestamp()-interval '24 hours'
       AND NOT EXISTS (
         SELECT 1 FROM agent_local_runs newer
         JOIN agent_execution_contexts newer_context ON newer_context.context_key=newer.context_key
         WHERE newer.status_room_id=run.status_room_id
+          AND newer_context.agent_actor_id=context.agent_actor_id
+          AND (newer.created_at,newer.run_id)>(run.created_at,run.run_id)))
+    OR (run.status='failed'
+      AND run.finished_at>clock_timestamp()-interval '7 days'
+      AND NOT EXISTS (
+        SELECT 1 FROM agent_local_runs newer
+        JOIN agent_execution_contexts newer_context ON newer_context.context_key=newer.context_key
+        WHERE COALESCE(newer.status_room_id, CASE WHEN newer_context.context_kind='meta' THEN newer_context.room_id END)=COALESCE(run.status_room_id, context.room_id)
           AND newer_context.agent_actor_id=context.agent_actor_id
           AND (newer.created_at,newer.run_id)>(run.created_at,run.run_id))))
 ORDER BY run.created_at,run.run_id
@@ -3731,6 +3770,9 @@ type ListVisibleRoomRunStatusesForAccountRow struct {
 	Status           string             `json:"status"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	FinishedAt       pgtype.Timestamptz `json:"finished_at"`
+	AttemptCount     int32              `json:"attempt_count"`
+	Terminal         []byte             `json:"terminal"`
 	AgentActorID     string             `json:"agent_actor_id"`
 	AgentKind        string             `json:"agent_kind"`
 	AgentDisplayName string             `json:"agent_display_name"`
@@ -3742,8 +3784,10 @@ type ListVisibleRoomRunStatusesForAccountRow struct {
 	VisibilityTitle  string             `json:"visibility_title"`
 }
 
-// Unfinished Runs shown in the Room, and failed or canceled ones for a day
-// until the same Agent has a newer Run there. Succeeded Runs leave.
+// Unfinished Runs shown in the Room, canceled ones for a day, and failed ones
+// for 7 days (matching sidebar failed-room retention, including early-failed
+// Meta Runs whose status_room_id was never set) until the same Agent has a
+// newer Run there. Succeeded Runs leave.
 func (q *Queries) ListVisibleRoomRunStatusesForAccount(ctx context.Context, arg ListVisibleRoomRunStatusesForAccountParams) ([]ListVisibleRoomRunStatusesForAccountRow, error) {
 	rows, err := q.db.Query(ctx, listVisibleRoomRunStatusesForAccount, arg.AccountID, arg.RoomID)
 	if err != nil {
@@ -3758,6 +3802,9 @@ func (q *Queries) ListVisibleRoomRunStatusesForAccount(ctx context.Context, arg 
 			&i.Status,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.FinishedAt,
+			&i.AttemptCount,
+			&i.Terminal,
 			&i.AgentActorID,
 			&i.AgentKind,
 			&i.AgentDisplayName,

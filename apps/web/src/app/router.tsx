@@ -477,6 +477,21 @@ export function createAppRoutes(
           path: "studio",
         },
         {
+          ErrorBoundary: PanelRouteErrorSurface,
+          lazy: lazySecondaryRoute("moments"),
+          path: "moments",
+        },
+        {
+          ErrorBoundary: PanelRouteErrorSurface,
+          lazy: lazySecondaryRoute("ideas"),
+          path: "ideas",
+        },
+        {
+          ErrorBoundary: PanelRouteErrorSurface,
+          lazy: lazySecondaryRoute("goals"),
+          path: "goals",
+        },
+        {
           path: "apps/webhooks",
           loader: ({ params }) =>
             redirect(`/t/${params.tenantId}/apps?tab=webhooks`),
@@ -870,6 +885,7 @@ function createLibraryRoute(): RouteObject {
       {
         ErrorBoundary: PanelRouteErrorSurface,
         lazy: lazyLibraryRoute("carry-decision"),
+        loader: requireMeetingEntry,
         path: "carry-decision",
       },
       {
@@ -910,6 +926,7 @@ function createLibraryRoute(): RouteObject {
       {
         ErrorBoundary: PanelRouteErrorSurface,
         lazy: lazyLibraryRoute("meeting-story"),
+        loader: requireMeetingEntry,
         path: "meeting-story",
       },
       {
@@ -1021,6 +1038,7 @@ function createSettingsRoute(): RouteObject {
       // Legacy settings URL redirects to the top-level Briefing workspace.
       { loader: openBriefing, path: "voice-companion" },
       { lazy: lazySettingsRoute("model-arena"), path: "model-arena" },
+      { lazy: lazySettingsRoute("about"), path: "about" },
       { loader: openGeneral, path: "account" },
       { loader: openGeneral, path: "language" },
       { loader: openModels, path: "local-models" },

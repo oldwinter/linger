@@ -5,6 +5,11 @@ import { workItemsMessages as m } from "./work-items.messages";
 
 export const NO_SOURCE_ROOM_FILTER = "!no-source";
 
+export interface WorkItemRoomOption {
+  readonly id: string;
+  readonly label: string;
+}
+
 export function createWorkItemRoomFilterModel(
   visibleRooms: Array<{ id: string; name: string }>,
   items: TeamHubWorkItem[],

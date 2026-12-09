@@ -15,6 +15,7 @@ export function AgentAvatarPortrait({
   avatarKey,
   cheer = 0,
   className = "",
+  fallbackSeed,
   hold = false,
   image,
   presentation = "avatar",
@@ -27,13 +28,15 @@ export function AgentAvatarPortrait({
   /** Each new value plays the character's motion briefly. */
   cheer?: number;
   className?: string;
+  /** Stable per-Agent seed used to choose the fallback mascot when an uploaded image fails. */
+  fallbackSeed?: string;
   /** Keep the character's motion active until released. */
   hold?: boolean;
   /** Uploaded image data URL, shown when the key selects an image. */
   image?: string;
   presentation?: "avatar" | "hero";
 }) {
-  const appearance = agentAvatarAppearance(avatarKey);
+  const appearance = agentAvatarAppearance(avatarKey, fallbackSeed);
   const uploaded = appearance.kind === "image" && image;
   const fallbackFigureSrc = `/agent-avatars/${appearance.figure}.webp`;
   const [failedImageSrc, setFailedImageSrc] = useState<string>();

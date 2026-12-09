@@ -194,6 +194,8 @@ export interface ExecutionSpec {
   ) => void;
   /** Called while waiting behind active/queued work before provider readiness. */
   onQueueWait?: (queueAhead: number) => void;
+  /** Optional per-Run reasoning effort override (same harness and model). */
+  reasoningEffortOverride?: string;
   signal?: AbortSignal;
   resources?: ProviderResourceBundle;
   runContext?: ProviderRunContext;

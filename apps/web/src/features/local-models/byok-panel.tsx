@@ -95,17 +95,17 @@ export interface ByokDraftState {
 }
 
 export function initialByokDraft(status: ModelSourceStatus): ByokDraftState {
-  const saved = status.byok;
-  const initialUrl = formatByokFullUrl(saved);
-  const initialModelId = saved.model_id ?? "";
+  const saved = status.byok ?? { configured: false, key_saved: false };
+  const initialUrl = saved ? formatByokFullUrl(saved) : "";
+  const initialModelId = saved?.model_id ?? "";
   const hasSavedConfig = Boolean(
-    saved.configured && initialUrl && initialModelId,
+    saved?.configured && initialUrl && initialModelId,
   );
   return {
     apiKey: "",
     editing: !hasSavedConfig,
     modelId: initialModelId,
-    replacingKey: !saved.key_saved,
+    replacingKey: !saved?.key_saved,
     urlValue: initialUrl,
   };
 }
@@ -188,7 +188,7 @@ export function ByokPanel({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const saved = status.byok;
+  const saved = status.byok ?? { configured: false, key_saved: false };
   const initialDraft = initialByokDraft(status);
   const initialUrl = initialDraft.urlValue;
   const initialModelId = initialDraft.modelId;

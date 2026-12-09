@@ -607,7 +607,7 @@ export interface paths {
     get?: never;
     /**
      * Replace one Sponsor-owned Agent's avatar.
-     * @description Records the character or uploaded image, and its background, that every Human sees for this Agent. Unlike profile and Runtime updates it needs no configuration revision and succeeds while the Agent works. Builder and Another Me Agents keep their system avatar and answer 409.
+     * @description Records the character or uploaded image, and its background primary color, that every Human sees for this Agent (including Another Me and General Agents owned by the Sponsor). Unlike profile and Runtime updates it needs no configuration revision and succeeds while the Agent works.
      */
     put: operations["updateTenantAgentAvatar"];
     post?: never;
@@ -1673,6 +1673,25 @@ export interface paths {
      * @description Room names are unique among the Rooms the caller is in, so a repeated submission fails with 409 ROOM_NAME_TAKEN instead of creating a second Room.
      */
     post: operations["createRoom"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/side-chats": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List parallel Side Chats across all Direct Rooms of the calling Human in a Tenant. */
+    get: operations["listTenantSideChats"];
+    put?: never;
+    post?: never;
     delete?: never;
     options?: never;
     head?: never;
@@ -6280,6 +6299,87 @@ export interface paths {
     patch: operations["updatePrivacyRouterPolicy"];
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/compare": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Dry-run L1, Hot Local LLM, Dedicated ONNX NER, and Cascade privacy classifiers side-by-side in memory. */
+    post: operations["comparePrivacyClassifiers"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/prepare": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Scrub a Mode A local-to-cloud escalation brief locally via L1 + active L2 classifier (silent on Level 0/1, confirm_required on Level 2). */
+    post: operations["preparePrivacyCloudEscalation"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/{escalationId}/resolve": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        escalationId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Submit an explicit human owner decision for a parked Level 2 Mode A cloud escalation. */
+    post: operations["resolvePrivacyCloudEscalation"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/rehydrate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Restore volatile session placeholders in a cloud response back to original local values on the Local Computer Daemon. */
+    post: operations["rehydratePrivacyCloudEscalation"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/glossary": {
     parameters: {
       query?: never;
@@ -7656,6 +7756,165 @@ export interface paths {
     options?: never;
     head?: never;
     patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-pulse/moments": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read the signed-in Human's private Moments editorial edition and proof-of-work stream. */
+    get: operations["getPersonalMomentsEdition"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-pulse/moments/feedback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Record quiet preference feedback on a Moment card and optionally tune Proactive Rules or Pocket Notes. */
+    post: operations["recordPersonalMomentFeedback"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-pulse/ideas": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List the signed-in Human's local-context Ideas and status counts. */
+    get: operations["listPersonalIdeas"];
+    put?: never;
+    /** Capture a new personal Idea spark. */
+    post: operations["createPersonalIdea"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-pulse/ideas/distill": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Distill actionable Idea sparks from the signed-in Human's local records. */
+    post: operations["distillPersonalIdeas"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ideaId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Permanently delete an Idea card. */
+    delete: operations["deletePersonalIdea"];
+    options?: never;
+    head?: never;
+    /** Update an Idea's status, copy, tags, or last Another Me run room. */
+    patch: operations["updatePersonalIdea"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}/promote": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ideaId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Atomically promote an Idea into a Host-Verified Goal Brief. */
+    post: operations["promotePersonalIdeaToGoal"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-pulse/goals": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List the signed-in Human's Host-Verified Goals and aggregate summary. */
+    get: operations["listPersonalGoals"];
+    put?: never;
+    /** Create a structured Goal Brief with optional host-locked acceptance contract. */
+    post: operations["createPersonalGoal"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        goalId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Permanently delete a Goal. */
+    delete: operations["deletePersonalGoal"];
+    options?: never;
+    head?: never;
+    /** Update Goal fields, toggle Host Contract Lock, verify checkpoints with evidence, or link Work Items. */
+    patch: operations["updatePersonalGoal"];
     trace?: never;
   };
 }
@@ -10833,6 +11092,39 @@ export interface components {
       forked_from_message_id?: components["schemas"]["Id"];
     };
     /**
+     * @description Controls whether unpromoted Quick Ask ephemeral Side Chats are excluded (default), returned exclusively, or included alongside regular Side Chats.
+     * @default exclude
+     * @enum {string}
+     */
+    SideChatEphemeralFilter: "exclude" | "only" | "include";
+    /**
+     * @description Current Meta Agent execution state for this Side Chat.
+     * @enum {string}
+     */
+    SideChatRunState: "running" | "idle";
+    /** @description Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat owns an independent Meta Execution Context so it runs concurrently with the main Direct Room. */
+    SideChatSummary: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      side_chat_of_room_id: components["schemas"]["Id"];
+      title: string;
+      run_state: components["schemas"]["SideChatRunState"];
+      /** Format: int64 */
+      unread_message_count: number;
+      forked_from_message_id?: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      archived_at?: components["schemas"]["Timestamp"];
+      /** @description True while this Side Chat is an unpromoted Quick Ask preview hidden from normal Side Chat lists. */
+      ephemeral?: boolean;
+      /** @description Optional per-Side-Chat reasoning effort override applied on top of the Agent's primary model and harness. Omitted when using the Agent's default effort. */
+      reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
+      latest_message?: components["schemas"]["LatestMessageSummary"];
+    };
+    SideChatList: {
+      items: components["schemas"]["SideChatSummary"][];
+    };
+    /**
      * @description Product-level Message rendering and behavior category. conversation is Human-visible and Agent-inbox material. agent_runtime is Agent Inbox material and must not appear in the Human timeline, unread, latest_message, or room summary. room_notice is a Human-only timeline line about an Agent creation, a new member, or an Agent identity change; it never reaches an Agent and is not counted as unread or shown as latest_message.
      * @enum {string}
      */
@@ -11025,7 +11317,8 @@ export interface components {
       | "computer_permission"
       | "search_key"
       | "external_access_request"
-      | "cli_action_confirmation";
+      | "cli_action_confirmation"
+      | "cloud_escalation_privacy";
     /**
      * @description For connector_write and agent_change, approved and executing mean TeamHub is running the approved request, and unknown means a run stopped midway and may have taken effect; TeamHub does not run it again. A question or AnotherMe setup card ends answered. An approved runtime_permission lets the Agent retry that one call until expires_at, and ends consumed once it does. An approved connection_auth is authorizing until the OAuth it started completes (succeeded), fails, or expires. A provider_key ends answered when someone saves a Composio key, denied when its Human declines. A browser_connection ends answered when its owner connects or skips to the built-in browser, denied when they decline. A room_creation ends succeeded with its Room created, or denied. A computer_permission ends answered once every permission it asks for is granted, denied when its owner declines. A search_key ends answered when someone saves any web search key, denied when its Human declines.
      * @enum {string}
@@ -11296,6 +11589,41 @@ export interface components {
       command_preview?: string;
       risk_flags?: components["schemas"]["CliActionRiskFlag"][];
     };
+    CloudEscalationPrivacyFindingItem: {
+      index: number;
+      category: string;
+      label: string;
+      placeholder: string;
+      /** @enum {string} */
+      risk: "low" | "medium" | "high" | "critical";
+      source: string;
+      confidence?: number;
+      redacted_preview: string;
+      masked_by_default: boolean;
+      snippet_index?: number;
+    };
+    /** @description Secret-free Level 2 cloud escalation privacy confirmation card shown inline in a Room. Raw secrets remain strictly in volatile Local Computer Daemon RAM and are never stored in TeamHub. */
+    CloudEscalationPrivacyDecisionView: {
+      escalation_id: string;
+      computer_id: string;
+      route_from: string;
+      route_to: string;
+      target_model?: string;
+      reason?: string;
+      /** @enum {string} */
+      channel_kind: "protected" | "direct";
+      workspace_risk_warning: boolean;
+      /** @enum {string} */
+      engine_used: "l1_only" | "hot_llm" | "dedicated_ner" | "cascade";
+      block_reason?: string;
+      sanitized_brief_preview: string;
+      total_masked: number;
+      entity_counts?: {
+        [key: string]: number;
+      };
+      items: components["schemas"]["CloudEscalationPrivacyFindingItem"][];
+      can_remember: boolean;
+    };
     /** @description A request waiting on one Human's decision. TeamHub runs what the decision approves and reports the result to the requesting Agent. Exactly the view property named by kind is present; both AnotherMe setup kinds use profile_setup. */
     DecisionRequestedMessageCard: {
       /** @constant */
@@ -11334,6 +11662,7 @@ export interface components {
       search_key?: components["schemas"]["SearchKeyDecisionView"];
       external_access_request?: components["schemas"]["ExternalAccessRequestDecisionView"];
       cli_action_confirmation?: components["schemas"]["CliActionConfirmationDecisionView"];
+      cloud_escalation_privacy?: components["schemas"]["CloudEscalationPrivacyDecisionView"];
     };
     /** @description The Message author, an Agent, created this General Agent. Without approved_by it was created here and joined this Room; with approved_by it was created after that Human approved the confirmation card and joined no Room. */
     AgentCreatedNotice: {
@@ -11666,6 +11995,80 @@ export interface components {
       item_kind: components["schemas"]["NeedsYouInboxItemKind"];
       item_id: string;
     };
+    /**
+     * @description Presentation classification for a Room Run status dock: foreground for active human chat or human-steered work, starting while queued or cold-starting before provider readiness, and background_* for quiet special wakes.
+     * @enum {string}
+     */
+    RoomRunVisibilityKind:
+      | "foreground"
+      | "starting"
+      | "background_callback"
+      | "background_check"
+      | "background_proactive"
+      | "background_routine";
+    /** @description Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one. */
+    AgentRuntimeExecutionFailure: {
+      /** @enum {string} */
+      code:
+        | "session_not_found"
+        | "protocol_incompatible"
+        | "authentication_required"
+        | "byok_authentication_failed"
+        | "network_error"
+        | "rate_limited"
+        | "model_unavailable"
+        | "model_not_offered"
+        | "local_model_unavailable"
+        | "model_gateway_unavailable"
+        | "context_too_long"
+        | "model_service_error"
+        | "timeout"
+        | "execution_failed"
+        | "execution_outcome_unknown"
+        | "reply_undelivered"
+        | "reply_not_sent"
+        | "interrupted"
+        | "computer_unavailable"
+        | "cleanup_unconfirmed"
+        | "response_too_large"
+        | "unclassified";
+      runtime_type?: components["schemas"]["LocalRuntimeType"];
+      runtime_version?: string;
+      /** @description Optional redacted, single-line diagnostic detail explaining why the Run failed, for display in the Activity log. Must contain no credentials or control characters. */
+      detail?: string;
+      /**
+       * Format: date-time
+       * @description Optional RFC 3339 UTC timestamp indicating when a rate-limited subscription quota resets.
+       */
+      quota_resets_at?: string;
+      /** @description Optional subscription account profile identifier associated with the failure. */
+      profile_id?: string;
+    };
+    TenantFailedRoomRun: {
+      /** @description Visible parent Room ID that this failure belongs to (matching failed_room_ids). */
+      room_id: components["schemas"]["Id"];
+      run_id: components["schemas"]["Id"];
+      /** @description Room or Thread ID that recorded this Run's status events, omitted when the Run failed without a status Room. */
+      status_room_id?: components["schemas"]["Id"];
+      /** @description Display name of the Thread when status_room_id differs from room_id. */
+      status_room_name?: string;
+      agent_actor_id: components["schemas"]["Id"];
+      agent_display_name: string;
+      failed_at: components["schemas"]["Timestamp"];
+      /** Format: int32 */
+      attempt_count: number;
+      /**
+       * Format: int64
+       * @description Ordinal of the Run's last committed public Runtime presentation event; 0 when no presentation events were recorded.
+       */
+      event_ordinal: number;
+      visibility_kind?: components["schemas"]["RoomRunVisibilityKind"];
+      /** @description Optional context label for background visibility kinds, such as the Task title for a background_callback Run. */
+      visibility_title?: string;
+      failure?: components["schemas"]["AgentRuntimeExecutionFailure"];
+      /** @description Latest public activity, thinking, or plan step summary recorded before the Run failed, omitted when none was recorded. */
+      latest_activity?: string;
+    };
     TenantRunningTask: {
       task_id: components["schemas"]["Id"];
       title: string;
@@ -11689,6 +12092,8 @@ export interface components {
       running_room_ids: string[];
       /** @description Room IDs whose latest visible Local Run in the last 7 days is failed and that have no running Local Run. An empty array means no visible Room has a current failed run. */
       failed_room_ids: string[];
+      /** @description Structured details for each failed Room in failed_room_ids (latest failed Local Run in the last 7 days with no running Local Run). Optional for backward compatibility with older clients. */
+      failed_rooms?: components["schemas"]["TenantFailedRoomRun"][];
       /** @description Non-quiet background Tasks currently running (or waiting for approval) for visible Rooms in this Tenant, oldest first. Optional for backward compatibility with older clients. */
       running_tasks?: components["schemas"]["TenantRunningTask"][];
     };
@@ -12377,17 +12782,6 @@ export interface components {
      * @enum {string}
      */
     RoomRunStatusState: "active" | "completed" | "aborted";
-    /**
-     * @description Presentation classification for a Room Run status dock: foreground for active human chat or human-steered work, starting while queued or cold-starting before provider readiness, and background_* for quiet special wakes.
-     * @enum {string}
-     */
-    RoomRunVisibilityKind:
-      | "foreground"
-      | "starting"
-      | "background_callback"
-      | "background_check"
-      | "background_proactive"
-      | "background_routine";
     RoomRunStatus: {
       run_id: components["schemas"]["Id"];
       /** @description The Room or Thread that shows this Run's status. */
@@ -12413,6 +12807,15 @@ export interface components {
       event_ordinal: number;
       /** @description The reason TeamHub recorded when the Run was canceled, such as task_terminal. */
       stop_reason?: string;
+      /**
+       * Format: int32
+       * @description Number of execution attempts recorded for this Run.
+       */
+      attempt_count?: number;
+      /** @description Timestamp when this Run reached a terminal state, omitted while active. */
+      finished_at?: components["schemas"]["Timestamp"];
+      /** @description Structured public failure recorded on a failed Run's terminal state, omitted for non-failed Runs or when no structured failure is present. */
+      failure?: components["schemas"]["AgentRuntimeExecutionFailure"];
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
     };
@@ -12498,44 +12901,6 @@ export interface components {
       queue_ahead?: number;
       /** @description Optional public queue label for queued, or the full provider-visible reasoning summary title for thinking. Omit for working and waiting_background; raw reasoning is never allowed. */
       title?: string;
-    };
-    /** @description Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one. */
-    AgentRuntimeExecutionFailure: {
-      /** @enum {string} */
-      code:
-        | "session_not_found"
-        | "protocol_incompatible"
-        | "authentication_required"
-        | "byok_authentication_failed"
-        | "network_error"
-        | "rate_limited"
-        | "model_unavailable"
-        | "model_not_offered"
-        | "local_model_unavailable"
-        | "model_gateway_unavailable"
-        | "context_too_long"
-        | "model_service_error"
-        | "timeout"
-        | "execution_failed"
-        | "execution_outcome_unknown"
-        | "reply_undelivered"
-        | "reply_not_sent"
-        | "interrupted"
-        | "computer_unavailable"
-        | "cleanup_unconfirmed"
-        | "response_too_large"
-        | "unclassified";
-      runtime_type?: components["schemas"]["LocalRuntimeType"];
-      runtime_version?: string;
-      /** @description Optional redacted, single-line diagnostic detail explaining why the Run failed, for display in the Activity log. Must contain no credentials or control characters. */
-      detail?: string;
-      /**
-       * Format: date-time
-       * @description Optional RFC 3339 UTC timestamp indicating when a rate-limited subscription quota resets.
-       */
-      quota_resets_at?: string;
-      /** @description Optional subscription account profile identifier associated with the failure. */
-      profile_id?: string;
     };
     AgentRuntimeStoppedStatusChangedEvent: {
       /** @constant */
@@ -14152,29 +14517,6 @@ export interface components {
     CreateRoomHistoryShare: {
       web_version?: string;
     };
-    /**
-     * @description Current Meta Agent execution state for this Side Chat.
-     * @enum {string}
-     */
-    SideChatRunState: "running" | "idle";
-    /** @description Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat owns an independent Meta Execution Context so it runs concurrently with the main Direct Room. */
-    SideChatSummary: {
-      id: components["schemas"]["Id"];
-      tenant_id: components["schemas"]["Id"];
-      side_chat_of_room_id: components["schemas"]["Id"];
-      title: string;
-      run_state: components["schemas"]["SideChatRunState"];
-      /** Format: int64 */
-      unread_message_count: number;
-      forked_from_message_id?: components["schemas"]["Id"];
-      created_at: components["schemas"]["Timestamp"];
-      updated_at: components["schemas"]["Timestamp"];
-      archived_at?: components["schemas"]["Timestamp"];
-      latest_message?: components["schemas"]["LatestMessageSummary"];
-    };
-    SideChatList: {
-      items: components["schemas"]["SideChatSummary"][];
-    };
     SideChatCreateRequest: {
       /** @description Optional custom title. When omitted, a title is derived or auto-filled from the first prompt. */
       title?: string;
@@ -14182,10 +14524,20 @@ export interface components {
       forked_from_message_id?: components["schemas"]["Id"];
       /** @description Optional opening Human message posted immediately into the new Side Chat to wake its Agent. */
       initial_prompt?: string;
+      /** @description When true, creates an unpromoted Quick Ask Side Chat hidden from default Side Chat listings and mobile push alerts until promoted. */
+      ephemeral?: boolean;
+      /** @description Optional per-Side-Chat reasoning effort override while keeping the Agent's primary model and harness. */
+      reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
     };
     SideChatUpdateRequest: {
       title?: string;
       archived?: boolean;
+      /** @description When true, promotes an ephemeral Quick Ask Side Chat into a regular visible Side Chat, clears any reasoning_effort_override so follow-up turns use the Agent's primary effort, and restores it if archived. */
+      promote?: boolean;
+      /** @description Sets a per-Side-Chat reasoning effort override. Cannot be combined with promote=true or clear_reasoning_effort_override=true. */
+      reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
+      /** @description When true, clears any per-Side-Chat reasoning effort override so subsequent turns use the Agent's primary effort. */
+      clear_reasoning_effort_override?: boolean;
     };
     SideChatRecapRequest: {
       /** @description Optional edited summary text. When omitted, TeamHub extracts a concise recap from recent Side Chat messages. */
@@ -15794,12 +16146,28 @@ export interface components {
     ComputeMeshGameModeRequest: {
       enabled: boolean;
     };
+    /** @enum {string} */
+    PrivacyClassifierEngine:
+      | "l1_only"
+      | "hot_llm"
+      | "dedicated_ner"
+      | "cascade";
+    PrivacyHybridEscalationPolicy: {
+      enabled: boolean;
+      cloud_partner_runtime?: string;
+      cloud_partner_model?: string;
+      auto_escalate_complex: boolean;
+      silent_level1: boolean;
+    };
     PrivacyPolicyState: {
       /** @enum {string} */
       mode: "standard" | "strict" | "permissive" | "off";
       block_categories: string[];
       max_high_risk_before_block: number;
       local_classifier_enabled: boolean;
+      classifier_engine?: components["schemas"]["PrivacyClassifierEngine"];
+      ner_endpoint?: string;
+      hybrid_escalation?: components["schemas"]["PrivacyHybridEscalationPolicy"];
     } & {
       [key: string]: unknown;
     };
@@ -15843,6 +16211,19 @@ export interface components {
     } & {
       [key: string]: unknown;
     };
+    PrivacyClassifierStatus: {
+      active_engine: components["schemas"]["PrivacyClassifierEngine"];
+      hot_llm_available: boolean;
+      hot_llm_model?: string;
+      ner_available: boolean;
+      ner_model?: string;
+      ner_backend?: string;
+      ner_rss_mb?: number;
+      ner_endpoint?: string;
+      ner_detail?: string;
+    } & {
+      [key: string]: unknown;
+    };
     PrivacyRouterOverview: {
       computer_id: string;
       policy: components["schemas"]["PrivacyPolicyState"];
@@ -15860,6 +16241,7 @@ export interface components {
       pricing_models: {
         [key: string]: unknown;
       }[];
+      classifier_status?: components["schemas"]["PrivacyClassifierStatus"];
     } & {
       [key: string]: unknown;
     };
@@ -15869,6 +16251,144 @@ export interface components {
       block_categories?: string[];
       max_high_risk_before_block?: number;
       local_classifier_enabled?: boolean;
+      classifier_engine?: components["schemas"]["PrivacyClassifierEngine"];
+      ner_endpoint?: string;
+      hybrid_escalation?: components["schemas"]["PrivacyHybridEscalationPolicy"];
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyClassifierCompareRequest: {
+      text: string;
+    };
+    PrivacyClassifierCompareSpan: {
+      start_utf16: number;
+      end_utf16: number;
+      category: string;
+      label: string;
+      placeholder: string;
+      risk: string;
+      confidence: number;
+      source: string;
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyClassifierCompareTrack: {
+      engine: components["schemas"]["PrivacyClassifierEngine"];
+      available: boolean;
+      degraded: boolean;
+      model_id?: string;
+      detail?: string;
+      latency_ms: number;
+      finding_count: number;
+      entity_counts: {
+        [key: string]: number;
+      };
+      spans: components["schemas"]["PrivacyClassifierCompareSpan"][];
+      masked_text: string;
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyClassifierCompareDiff: {
+      agreed_count: number;
+      only_hot_llm_count: number;
+      only_dedicated_ner_count: number;
+      l1_baseline_count: number;
+    };
+    PrivacyClassifierCompareResponse: {
+      input_chars: number;
+      tracks: {
+        [key: string]: components["schemas"]["PrivacyClassifierCompareTrack"];
+      };
+      diff: components["schemas"]["PrivacyClassifierCompareDiff"];
+      classifier_status: components["schemas"]["PrivacyClassifierStatus"];
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyEscalationPrepareRequest: {
+      session_id?: string;
+      brief: string;
+      context_snippets?: string[];
+      target_runtime?: string;
+      target_model?: string;
+      reason?: string;
+      allow_workspace_access?: boolean;
+      silent_level1?: boolean;
+    };
+    PrivacyEscalationFindingItem: {
+      index: number;
+      category: string;
+      label: string;
+      placeholder: string;
+      risk: string;
+      source: string;
+      confidence: number;
+      redacted_preview: string;
+      masked_by_default: boolean;
+      snippet_index: number;
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyEscalationPrepareResponse: {
+      /** @enum {string} */
+      status: "ready" | "confirm_required" | "fallback_local";
+      escalation_id?: string;
+      /** Format: date-time */
+      expires_at?: string;
+      risk_tier: number;
+      route_from: string;
+      route_to: string;
+      target_model?: string;
+      reason?: string;
+      /** @enum {string} */
+      channel_kind: "protected" | "direct";
+      workspace_risk_warning: boolean;
+      engine_used: components["schemas"]["PrivacyClassifierEngine"];
+      classifier_degraded?: boolean;
+      vault_session_id: string;
+      scrubbed_brief: string;
+      scrubbed_snippets?: string[];
+      total_masked: number;
+      entity_counts: {
+        [key: string]: number;
+      };
+      items: components["schemas"]["PrivacyEscalationFindingItem"][];
+      block_reason?: string;
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyEscalationResolveRequest: {
+      /** @enum {string} */
+      choice: "mask_and_escalate" | "fallback_local" | "send_original_once";
+      unmasked_indices?: number[];
+    };
+    PrivacyEscalationResolveResponse: {
+      /** @enum {string} */
+      status: "ready" | "fallback_local";
+      escalation_id: string;
+      /** @enum {string} */
+      choice: "mask_and_escalate" | "fallback_local" | "send_original_once";
+      route_from: string;
+      route_to: string;
+      target_model?: string;
+      engine_used?: components["schemas"]["PrivacyClassifierEngine"];
+      vault_session_id: string;
+      scrubbed_brief?: string;
+      scrubbed_snippets?: string[];
+      total_masked: number;
+      entity_counts: {
+        [key: string]: number;
+      };
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyEscalationRehydrateRequest: {
+      session_id?: string;
+      text: string;
+    };
+    PrivacyEscalationRehydrateResponse: {
+      vault_session_id: string;
+      rehydrated_text: string;
+      rehydrated_count: number;
     } & {
       [key: string]: unknown;
     };
@@ -16976,6 +17496,295 @@ export interface components {
       action: components["schemas"]["LifeUndercurrentActionKind"];
       /** @description Optional quiet reflection note saved alongside the zero-penalty action. */
       feedback_note?: string;
+    };
+    /** @enum {string} */
+    PersonalMomentsEditionSlot: "morning" | "midday" | "evening" | "late";
+    PersonalMomentsMetrics: {
+      active_goals: number;
+      locked_contracts: number;
+      verified_checkpoints: number;
+      fresh_ideas: number;
+      completed_work_items: number;
+      active_proactive_rules: number;
+    };
+    PersonalMomentsFocusPriority: {
+      rank: number;
+      /** @enum {string} */
+      kind: "goal" | "work_item" | "idea";
+      title: string;
+      subtitle: string;
+      status_label: string;
+      route_path?: string;
+    };
+    /** @enum {string} */
+    PersonalMomentCategory:
+      | "agent_work"
+      | "goal_proof"
+      | "needs_you"
+      | "reflections";
+    /** @enum {string} */
+    PersonalMomentKind:
+      | "work_completed"
+      | "work_running"
+      | "goal_checkpoint"
+      | "goal_drift"
+      | "dreaming_rule"
+      | "idea_spark"
+      | "meeting_digest"
+      | "pocket_reflection"
+      | "undercurrent";
+    PersonalMomentProof: {
+      label: string;
+      status: string;
+      digest?: string;
+      detail?: string;
+    };
+    /** @enum {string} */
+    PersonalMomentFeedbackAction:
+      | "tell_sooner"
+      | "follow_up_later"
+      | "stay_silent"
+      | "keep_note"
+      | "acknowledge";
+    PersonalMomentItem: {
+      key: string;
+      category: components["schemas"]["PersonalMomentCategory"];
+      kind: components["schemas"]["PersonalMomentKind"];
+      title: string;
+      summary: string;
+      timestamp: components["schemas"]["Timestamp"];
+      source_label: string;
+      source_ref?: string;
+      route_path?: string;
+      proof?: components["schemas"]["PersonalMomentProof"];
+      feedback_action?: components["schemas"]["PersonalMomentFeedbackAction"];
+      feedback_rule_id?: string;
+    };
+    PersonalMomentsDreamingRule: {
+      id: string;
+      text: string;
+      status: string;
+      source: string;
+      created_at?: components["schemas"]["Timestamp"];
+    };
+    PersonalMomentsEditionResponse: {
+      edition_slot: components["schemas"]["PersonalMomentsEditionSlot"];
+      reference_day: string;
+      generated_at: components["schemas"]["Timestamp"];
+      headline: string;
+      summary_narration: string;
+      metrics: components["schemas"]["PersonalMomentsMetrics"];
+      focus_priorities: components["schemas"]["PersonalMomentsFocusPriority"][];
+      moments: components["schemas"]["PersonalMomentItem"][];
+      dreaming_rules: components["schemas"]["PersonalMomentsDreamingRule"][];
+    };
+    PersonalMomentFeedbackRequest: {
+      moment_key: string;
+      action: components["schemas"]["PersonalMomentFeedbackAction"];
+      subject_title?: string;
+      note?: string;
+    };
+    PersonalMomentFeedbackResponse: {
+      moment_key: string;
+      action: components["schemas"]["PersonalMomentFeedbackAction"];
+      applied_rule_id?: string;
+      applied_rule_text?: string;
+      saved_to_pocket_note: boolean;
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    /**
+     * @description Local context source that sparked an Idea.
+     * @enum {string}
+     */
+    PersonalIdeaOriginKind:
+      | "manual"
+      | "wiki_collision"
+      | "local_pattern"
+      | "pocket_note"
+      | "unmet_promise"
+      | "undercurrent"
+      | "meeting";
+    /**
+     * @description Lifecycle state of an Idea card.
+     * @enum {string}
+     */
+    PersonalIdeaStatus: "fresh" | "incubating" | "promoted" | "dismissed";
+    PersonalIdeaEvidenceItem: {
+      label: string;
+      kind: string;
+      ref?: string;
+      date?: string;
+    };
+    PersonalIdea: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      source_key?: string;
+      origin_kind: components["schemas"]["PersonalIdeaOriginKind"];
+      status: components["schemas"]["PersonalIdeaStatus"];
+      title: string;
+      summary: string;
+      why_now: string;
+      suggested_first_step: string;
+      evidence: components["schemas"]["PersonalIdeaEvidenceItem"][];
+      tags: string[];
+      confidence: number;
+      promoted_goal_id?: components["schemas"]["Id"];
+      last_run_room_id?: string;
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    PersonalIdeaCounts: {
+      fresh: number;
+      incubating: number;
+      promoted: number;
+      dismissed: number;
+    };
+    PersonalIdeaListResponse: {
+      items: components["schemas"]["PersonalIdea"][];
+      counts: components["schemas"]["PersonalIdeaCounts"];
+      last_distilled_at?: components["schemas"]["Timestamp"];
+    };
+    CreatePersonalIdeaRequest: {
+      title: string;
+      summary?: string;
+      why_now?: string;
+      suggested_first_step?: string;
+      origin_kind?: components["schemas"]["PersonalIdeaOriginKind"];
+      tags?: string[];
+      evidence?: components["schemas"]["PersonalIdeaEvidenceItem"][];
+    };
+    DistillPersonalIdeasResponse: {
+      created_count: number;
+      items: components["schemas"]["PersonalIdea"][];
+      counts: components["schemas"]["PersonalIdeaCounts"];
+      scanned_sources: string[];
+      last_distilled_at?: components["schemas"]["Timestamp"];
+    };
+    UpdatePersonalIdeaRequest: {
+      status?: components["schemas"]["PersonalIdeaStatus"];
+      title?: string;
+      summary?: string;
+      why_now?: string;
+      suggested_first_step?: string;
+      tags?: string[];
+      last_run_room_id?: string;
+    };
+    /** @enum {string} */
+    PersonalGoalCadence: "daily" | "weekly" | "on_change" | "manual";
+    /** @enum {string} */
+    PersonalGoalCheckpointKind: "manual" | "work_item" | "local_evidence";
+    PersonalGoalCheckpointInput: {
+      id?: string;
+      title: string;
+      kind?: components["schemas"]["PersonalGoalCheckpointKind"];
+      verified?: boolean;
+      evidence_note?: string;
+      work_item_id?: components["schemas"]["Id"];
+    };
+    PersonalGoalBoundaries: {
+      write_policy?: string;
+      budget_cap?: string;
+      quiet_hours?: string;
+      notes?: string;
+    };
+    PromotePersonalIdeaRequest: {
+      title?: string;
+      outcome?: string;
+      cadence?: components["schemas"]["PersonalGoalCadence"];
+      target_date?: string;
+      contract_locked?: boolean;
+      checkpoints?: components["schemas"]["PersonalGoalCheckpointInput"][];
+      boundaries?: components["schemas"]["PersonalGoalBoundaries"];
+    };
+    /** @enum {string} */
+    PersonalGoalStatus: "active" | "paused" | "achieved" | "archived";
+    /** @enum {string} */
+    PersonalGoalHealth:
+      | "on_track"
+      | "drifting"
+      | "waiting_on_you"
+      | "achieved"
+      | "paused";
+    PersonalGoalCheckpoint: {
+      id: string;
+      title: string;
+      kind: components["schemas"]["PersonalGoalCheckpointKind"];
+      verified: boolean;
+      verified_at?: components["schemas"]["Timestamp"];
+      evidence_note?: string;
+      /** @description Host-computed SHA-256 prefix over verified evidence text so completion stays auditable. */
+      evidence_digest?: string;
+      work_item_id?: components["schemas"]["Id"];
+    };
+    PersonalGoal: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      source_idea_id?: components["schemas"]["Id"];
+      title: string;
+      outcome: string;
+      status: components["schemas"]["PersonalGoalStatus"];
+      health: components["schemas"]["PersonalGoalHealth"];
+      cadence: components["schemas"]["PersonalGoalCadence"];
+      target_date?: string;
+      /** @description When true, acceptance criteria are host-locked; agents cannot edit or weaken checkpoints. */
+      contract_locked: boolean;
+      contract_revision: number;
+      contract_locked_at?: components["schemas"]["Timestamp"];
+      checkpoints: components["schemas"]["PersonalGoalCheckpoint"][];
+      boundaries: components["schemas"]["PersonalGoalBoundaries"];
+      linked_work_item_ids: components["schemas"]["Id"][];
+      progress_percent: number;
+      last_checkin_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    PromotePersonalIdeaResponse: {
+      idea: components["schemas"]["PersonalIdea"];
+      goal: components["schemas"]["PersonalGoal"];
+    };
+    PersonalGoalSummary: {
+      active: number;
+      achieved: number;
+      locked_contracts: number;
+      total_checkpoints: number;
+      verified_checkpoints: number;
+    };
+    PersonalGoalListResponse: {
+      items: components["schemas"]["PersonalGoal"][];
+      summary: components["schemas"]["PersonalGoalSummary"];
+    };
+    CreatePersonalGoalRequest: {
+      title: string;
+      outcome?: string;
+      cadence?: components["schemas"]["PersonalGoalCadence"];
+      target_date?: string;
+      contract_locked?: boolean;
+      checkpoints?: components["schemas"]["PersonalGoalCheckpointInput"][];
+      boundaries?: components["schemas"]["PersonalGoalBoundaries"];
+    };
+    PersonalGoalCheckpointVerificationInput: {
+      checkpoint_id: string;
+      verified: boolean;
+      evidence_note?: string;
+      work_item_id?: components["schemas"]["Id"];
+    };
+    UpdatePersonalGoalRequest: {
+      title?: string;
+      outcome?: string;
+      status?: components["schemas"]["PersonalGoalStatus"];
+      health?: components["schemas"]["PersonalGoalHealth"];
+      cadence?: components["schemas"]["PersonalGoalCadence"];
+      target_date?: string;
+      contract_locked?: boolean;
+      expected_contract_revision?: number;
+      checkpoints?: components["schemas"]["PersonalGoalCheckpointInput"][];
+      checkpoint_verification?: components["schemas"]["PersonalGoalCheckpointVerificationInput"];
+      boundaries?: components["schemas"]["PersonalGoalBoundaries"];
+      link_work_item_id?: components["schemas"]["Id"];
+      unlink_work_item_id?: components["schemas"]["Id"];
+      record_checkin?: boolean;
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -20230,6 +21039,34 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  listTenantSideChats: {
+    parameters: {
+      query?: {
+        include_archived?: boolean;
+        ephemeral?: components["schemas"]["SideChatEphemeralFilter"];
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Side Chats belonging to the calling Human in this Tenant. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SideChatList"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   searchTenantMessages: {
@@ -24624,6 +25461,7 @@ export interface operations {
     parameters: {
       query?: {
         include_archived?: boolean;
+        ephemeral?: components["schemas"]["SideChatEphemeralFilter"];
       };
       header?: never;
       path: {
@@ -28459,6 +29297,131 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
+  comparePrivacyClassifiers: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PrivacyClassifierCompareRequest"];
+      };
+    };
+    responses: {
+      /** @description Side-by-side comparison tracks and diff summary (never logged or persisted). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PrivacyClassifierCompareResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  preparePrivacyCloudEscalation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PrivacyEscalationPrepareRequest"];
+      };
+    };
+    responses: {
+      /** @description Scrubbed brief ready for dispatch or secret-free Level 2 confirmation payload. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PrivacyEscalationPrepareResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  resolvePrivacyCloudEscalation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        escalationId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PrivacyEscalationResolveRequest"];
+      };
+    };
+    responses: {
+      /** @description Resolved escalation brief or local fallback confirmation. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PrivacyEscalationResolveResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  rehydratePrivacyCloudEscalation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PrivacyEscalationRehydrateRequest"];
+      };
+    };
+    responses: {
+      /** @description Rehydrated text and restored placeholder count. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PrivacyEscalationRehydrateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   updatePrivacyRouterGlossary: {
     parameters: {
       query?: never;
@@ -30813,6 +31776,348 @@ export interface operations {
           "application/json": components["schemas"]["ErrorResponse"];
         };
       };
+    };
+  };
+  getPersonalMomentsEdition: {
+    parameters: {
+      query?: {
+        category?:
+          | "all"
+          | "agent_work"
+          | "goal_proof"
+          | "needs_you"
+          | "reflections";
+        day?: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Live Moments edition payload for the signed-in Human. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalMomentsEditionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  recordPersonalMomentFeedback: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PersonalMomentFeedbackRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved feedback result and any rule or pocket note side effect. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalMomentFeedbackResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  listPersonalIdeas: {
+    parameters: {
+      query?: {
+        status?: "all" | "fresh" | "incubating" | "promoted" | "dismissed";
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Personal Ideas list and status counters. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalIdeaListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createPersonalIdea: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreatePersonalIdeaRequest"];
+      };
+    };
+    responses: {
+      /** @description Created Idea card. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalIdea"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  distillPersonalIdeas: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Newly distilled and existing Ideas. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DistillPersonalIdeasResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deletePersonalIdea: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ideaId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updatePersonalIdea: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ideaId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdatePersonalIdeaRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Idea card. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalIdea"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  promotePersonalIdeaToGoal: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ideaId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["PromotePersonalIdeaRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated promoted Idea and newly created Goal. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PromotePersonalIdeaResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  listPersonalGoals: {
+    parameters: {
+      query?: {
+        status?: "all" | "active" | "paused" | "achieved" | "archived";
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Personal Goals list and summary counters. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalGoalListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createPersonalGoal: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreatePersonalGoalRequest"];
+      };
+    };
+    responses: {
+      /** @description Created Goal. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalGoal"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  deletePersonalGoal: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        goalId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updatePersonalGoal: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        goalId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdatePersonalGoalRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Goal. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalGoal"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
     };
   };
 }

@@ -111,6 +111,43 @@ export function isRfc1918Ipv4(ip: string): boolean {
   );
 }
 
+// Private LAN IPv6 Unique Local Addresses (`fc00::/7`), excluding Tailscale's
+// `fd7a:115c:a1e0::/48` overlay prefix which is matched by `isTailscaleIpv6`.
+export function isPrivateLanIpv6(ip: string): boolean {
+  if (!net.isIPv6(ip)) return false;
+  const lower = ip.toLowerCase();
+  if (isTailscaleIpv6(lower)) return false;
+  return lower.startsWith("fc") || lower.startsWith("fd");
+}
+
+// Multicast DNS local hostnames (`<host>.local`).
+export function isLocalMdnsName(hostname: string): boolean {
+  const bare = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/gu, "")
+    .replace(/\.$/u, "");
+  if (!bare.endsWith(".local") || !isValidDnsName(bare)) return false;
+  const labels = bare.slice(0, -".local".length).split(".");
+  return labels.length >= 1 && labels.every((label) => label.length > 0);
+}
+
+// Matches private LAN addresses (RFC 1918 IPv4, IPv6 ULA excluding Tailscale,
+// or mDNS `<host>.local` names). Excludes public internet hosts and proxy
+// fake-IP ranges (198.18.0.0/15).
+export function isPrivateLanHost(hostname: string): boolean {
+  const bare = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/gu, "")
+    .replace(/\.$/u, "");
+  return isRfc1918Ipv4(bare) || isPrivateLanIpv6(bare) || isLocalMdnsName(bare);
+}
+
+export function isMeshReachableHost(hostname: string): boolean {
+  return isTailscaleHost(hostname) || isPrivateLanHost(hostname);
+}
+
 function isIpv6LinkLocalOrLoopback(ip: string): boolean {
   const lower = ip.toLowerCase();
   return (

@@ -51,6 +51,8 @@ type sideChatSummaryRow struct {
 	SideChatOfRoomID         string
 	Title                    string
 	ForkedFromMessageID      string
+	QuickAskEphemeral        bool
+	ReasoningEffortOverride  string
 	CreatedAt                pgtype.Timestamptz
 	UpdatedAt                pgtype.Timestamptz
 	ArchivedAt               pgtype.Timestamptz
@@ -64,6 +66,39 @@ type sideChatSummaryRow struct {
 	LatestMessageAuthorID    string
 	LatestMessageAuthorKind  string
 	LatestMessageAuthorTitle string
+}
+
+func isValidReasoningEffortOverride(value string) bool {
+	if len(value) == 0 || len(value) > 20 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		isAlphaNum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeSideChatEphemeralFilter(filter string) (string, error) {
+	switch strings.TrimSpace(filter) {
+	case "", string(httpapi.Exclude):
+		return string(httpapi.Exclude), nil
+	case string(httpapi.Only):
+		return string(httpapi.Only), nil
+	case string(httpapi.Include):
+		return string(httpapi.Include), nil
+	default:
+		return "", ErrSideChatInvalidInput
+	}
 }
 
 func sideChatSummaryModel(row sideChatSummaryRow) httpapi.SideChatSummary {
@@ -84,6 +119,14 @@ func sideChatSummaryModel(row sideChatSummaryRow) httpapi.SideChatSummary {
 	if row.ForkedFromMessageID != "" {
 		forked := row.ForkedFromMessageID
 		model.ForkedFromMessageId = &forked
+	}
+	if row.QuickAskEphemeral {
+		ephemeral := true
+		model.Ephemeral = &ephemeral
+	}
+	if row.ReasoningEffortOverride != "" {
+		effort := row.ReasoningEffortOverride
+		model.ReasoningEffortOverride = &effort
 	}
 	if row.ArchivedAt.Valid {
 		archived := row.ArchivedAt.Time
@@ -113,6 +156,33 @@ func sideChatSummaryFromListRow(row store.ListSideChatsForDirectRoomRow) httpapi
 		SideChatOfRoomID:         row.SideChatOfRoomID,
 		Title:                    row.Title,
 		ForkedFromMessageID:      row.ForkedFromMessageID,
+		QuickAskEphemeral:        row.QuickAskEphemeral,
+		ReasoningEffortOverride:  row.ReasoningEffortOverride,
+		CreatedAt:                row.CreatedAt,
+		UpdatedAt:                row.UpdatedAt,
+		ArchivedAt:               row.ArchivedAt,
+		IsRunning:                row.IsRunning,
+		UnreadMessageCount:       row.UnreadMessageCount,
+		LatestMessagePresent:     row.LatestMessagePresent,
+		LatestMessageID:          row.LatestMessageID,
+		LatestMessageRoomSeq:     row.LatestMessageRoomSeq,
+		LatestMessageRawMessage:  row.LatestMessageRawMessage,
+		LatestMessageCreatedAt:   row.LatestMessageCreatedAt,
+		LatestMessageAuthorID:    row.LatestMessageAuthorID,
+		LatestMessageAuthorKind:  row.LatestMessageAuthorKind,
+		LatestMessageAuthorTitle: row.LatestMessageAuthorDisplayName,
+	})
+}
+
+func sideChatSummaryFromTenantListRow(row store.ListSideChatsForTenantAccountRow) httpapi.SideChatSummary {
+	return sideChatSummaryModel(sideChatSummaryRow{
+		ID:                       row.ID,
+		TenantID:                 row.TenantID,
+		SideChatOfRoomID:         row.SideChatOfRoomID,
+		Title:                    row.Title,
+		ForkedFromMessageID:      row.ForkedFromMessageID,
+		QuickAskEphemeral:        row.QuickAskEphemeral,
+		ReasoningEffortOverride:  row.ReasoningEffortOverride,
 		CreatedAt:                row.CreatedAt,
 		UpdatedAt:                row.UpdatedAt,
 		ArchivedAt:               row.ArchivedAt,
@@ -136,6 +206,8 @@ func sideChatSummaryFromGetRow(row store.GetSideChatSummaryForAccountRow) httpap
 		SideChatOfRoomID:         row.SideChatOfRoomID,
 		Title:                    row.Title,
 		ForkedFromMessageID:      row.ForkedFromMessageID,
+		QuickAskEphemeral:        row.QuickAskEphemeral,
+		ReasoningEffortOverride:  row.ReasoningEffortOverride,
 		CreatedAt:                row.CreatedAt,
 		UpdatedAt:                row.UpdatedAt,
 		ArchivedAt:               row.ArchivedAt,
@@ -272,7 +344,11 @@ func authorizeDirectRoomParent(ctx context.Context, queries *store.Queries, acco
 }
 
 // ListSideChats lists the calling Human's Side Chats for a 1:1 Direct Room.
-func (s *Service) ListSideChats(ctx context.Context, accountID, roomID string, includeArchived bool) (httpapi.SideChatList, error) {
+func (s *Service) ListSideChats(ctx context.Context, accountID, roomID string, includeArchived bool, ephemeralFilter string) (httpapi.SideChatList, error) {
+	normalizedEphemeral, err := normalizeSideChatEphemeralFilter(ephemeralFilter)
+	if err != nil {
+		return httpapi.SideChatList{}, err
+	}
 	if _, _, err := authorizeDirectRoomParent(ctx, s.queries, accountID, roomID); err != nil {
 		return httpapi.SideChatList{}, err
 	}
@@ -280,6 +356,7 @@ func (s *Service) ListSideChats(ctx context.Context, accountID, roomID string, i
 		ParentRoomID:    roomID,
 		AccountID:       accountID,
 		IncludeArchived: includeArchived,
+		EphemeralFilter: normalizedEphemeral,
 	})
 	if err != nil {
 		return httpapi.SideChatList{}, internal("list Side Chats", err)
@@ -287,6 +364,29 @@ func (s *Service) ListSideChats(ctx context.Context, accountID, roomID string, i
 	items := make([]httpapi.SideChatSummary, 0, len(rows))
 	for _, row := range rows {
 		items = append(items, sideChatSummaryFromListRow(row))
+	}
+	return httpapi.SideChatList{Items: items}, nil
+}
+
+// ListTenantSideChats lists the calling Human's Side Chats across all Direct
+// Rooms in a Tenant.
+func (s *Service) ListTenantSideChats(ctx context.Context, accountID, tenantID string, includeArchived bool, ephemeralFilter string) (httpapi.SideChatList, error) {
+	normalizedEphemeral, err := normalizeSideChatEphemeralFilter(ephemeralFilter)
+	if err != nil {
+		return httpapi.SideChatList{}, err
+	}
+	rows, err := s.queries.ListSideChatsForTenantAccount(ctx, store.ListSideChatsForTenantAccountParams{
+		TenantID:        tenantID,
+		AccountID:       accountID,
+		IncludeArchived: includeArchived,
+		EphemeralFilter: normalizedEphemeral,
+	})
+	if err != nil {
+		return httpapi.SideChatList{}, internal("list tenant Side Chats", err)
+	}
+	items := make([]httpapi.SideChatSummary, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, sideChatSummaryFromTenantListRow(row))
 	}
 	return httpapi.SideChatList{Items: items}, nil
 }
@@ -314,6 +414,15 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 		if forkedMessageID == "" {
 			return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
 		}
+	}
+	ephemeral := request.Ephemeral != nil && *request.Ephemeral
+	var reasoningEffortOverride pgtype.Text
+	if request.ReasoningEffortOverride != nil {
+		trimmedEffort := strings.TrimSpace(*request.ReasoningEffortOverride)
+		if !isValidReasoningEffortOverride(trimmedEffort) {
+			return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
+		}
+		reasoningEffortOverride = pgtype.Text{String: trimmedEffort, Valid: true}
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -397,11 +506,13 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 		forkedIDParam = pgtype.Text{String: forkedSource.ID, Valid: true}
 	}
 	if _, err := queries.MarkSideChatRoom(ctx, store.MarkSideChatRoomParams{
-		RoomID:              created.Room.ID,
-		TenantID:            parent.TenantID,
-		SideChatOfRoomID:    parent.ID,
-		ForkedFromMessageID: forkedIDParam,
-		AutoTitle:           autoTitle,
+		RoomID:                  created.Room.ID,
+		TenantID:                parent.TenantID,
+		SideChatOfRoomID:        parent.ID,
+		ForkedFromMessageID:     forkedIDParam,
+		AutoTitle:               autoTitle,
+		QuickAskEphemeral:       ephemeral,
+		ReasoningEffortOverride: reasoningEffortOverride,
 	}); err != nil {
 		return httpapi.SideChatSummary{}, internal("mark Side Chat Room", err)
 	}
@@ -468,9 +579,40 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 	return sideChatSummaryFromGetRow(summaryRow), nil
 }
 
-// UpdateSideChat renames, archives, or restores a Side Chat of a Direct Room.
+// UpdateSideChat renames, archives, restores, promotes, or adjusts the
+// reasoning effort override of a Side Chat of a Direct Room.
 func (s *Service) UpdateSideChat(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatUpdateRequest) (httpapi.SideChatSummary, error) {
-	if request.Title == nil && request.Archived == nil {
+	promote := false
+	if request.Promote != nil {
+		if !*request.Promote {
+			return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
+		}
+		promote = true
+	}
+	clearEffort := false
+	if request.ClearReasoningEffortOverride != nil {
+		if !*request.ClearReasoningEffortOverride {
+			return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
+		}
+		clearEffort = true
+	}
+	setEffort := false
+	nextEffort := ""
+	if request.ReasoningEffortOverride != nil {
+		trimmedEffort := strings.TrimSpace(*request.ReasoningEffortOverride)
+		if !isValidReasoningEffortOverride(trimmedEffort) {
+			return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
+		}
+		setEffort = true
+		nextEffort = trimmedEffort
+	}
+	if setEffort && (promote || clearEffort) {
+		return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
+	}
+	if promote && request.Archived != nil && *request.Archived {
+		return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
+	}
+	if request.Title == nil && request.Archived == nil && !promote && !setEffort && !clearEffort {
 		return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
 	}
 	nextTitle := ""
@@ -500,13 +642,17 @@ func (s *Service) UpdateSideChat(ctx context.Context, accountID, roomID, sideCha
 		return httpapi.SideChatSummary{}, err
 	}
 	updated, err := queries.UpdateSideChatRoom(ctx, store.UpdateSideChatRoomParams{
-		SideChatID:        sideChatID,
-		ParentRoomID:      parent.ID,
-		SetTitle:          setTitle,
-		Title:             nextTitle,
-		SetArchived:       setArchived,
-		Archived:          archivedValue,
-		ArchivedByActorID: parent.DirectHumanActorID.String,
+		SideChatID:                   sideChatID,
+		ParentRoomID:                 parent.ID,
+		SetTitle:                     setTitle,
+		Title:                        nextTitle,
+		Promote:                      promote,
+		ClearReasoningEffortOverride: clearEffort,
+		SetReasoningEffortOverride:   setEffort,
+		ReasoningEffortOverride:      nextEffort,
+		SetArchived:                  setArchived,
+		Archived:                     archivedValue,
+		ArchivedByActorID:            parent.DirectHumanActorID.String,
 	})
 	if err != nil {
 		return httpapi.SideChatSummary{}, err

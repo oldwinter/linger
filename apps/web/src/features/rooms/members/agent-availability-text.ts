@@ -44,9 +44,18 @@ export function availabilityLabel(
 ): string {
   const reason = knownReason(availability.reason);
   if (reason) return t(labels[reason]);
-  return availability.status === "online"
-    ? t(agentInfoMessages.online)
-    : availability.label;
+  if (availability.status === "online") {
+    return !availability.label || availability.label === "Online"
+      ? t(agentInfoMessages.online)
+      : availability.label;
+  }
+  if (
+    availability.status === "offline" &&
+    (!availability.label || availability.label === "Offline")
+  ) {
+    return t(agentAvailabilityMessages.offline);
+  }
+  return availability.label;
 }
 
 /** Why the Agent has its status, falling back to TeamHub's English summary. */

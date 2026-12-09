@@ -18,6 +18,7 @@ import {
   ProviderRunCleanupError,
   ProviderRunInterruptedError,
   ProviderRunStartError,
+  ProviderRunYieldedError,
 } from "../../../src/agent/executor/provider.js";
 import type {
   OperationResult,
@@ -1679,6 +1680,71 @@ describe("RemoteCodexProvider", () => {
     expect(
       dispatcher.requests.filter(({ request }) => request.kind === "run.start"),
     ).toHaveLength(1);
+  });
+
+  it("persists a self-healed Antigravity session ID from run.started even when the run is cancelled or yielded (#700)", async () => {
+    const startedEvents: readonly WireRunEvent[] = [
+      {
+        type: "run.started",
+        turn_id: "turn-healed",
+        session: { threadId: "healed-session-id", canYield: true },
+      },
+    ];
+    const yieldedDispatcher: RunnerOperationDispatcher = {
+      startOperation: async () => ({
+        operationId: "op-yield",
+        events: iterate(startedEvents),
+        result: Promise.reject(
+          new ProviderRunYieldedError({ threadId: "healed-session-id" }),
+        ),
+        input: async () => ({ turnId: "turn-healed" }),
+        cancel: async () => undefined,
+      }),
+    };
+    const yieldedProvider = createProvider(yieldedDispatcher, "antigravity");
+    const yieldedSession = await yieldedProvider.resumeSession(
+      { threadId: "stale-session-id" },
+      sessionOptions(),
+    );
+    const yieldedRun = await yieldedProvider.startRun(
+      yieldedSession,
+      { type: "text", text: "Resume workitem" },
+      runSpec,
+    );
+    await expect(yieldedRun.wait()).rejects.toBeInstanceOf(
+      ProviderRunYieldedError,
+    );
+    expect(yieldedSession).toEqual({ threadId: "healed-session-id" });
+
+    // Even a non-yield cancellation after run.started updates the in-memory session checkpoint.
+    const cancelledDispatcher: RunnerOperationDispatcher = {
+      startOperation: async () => ({
+        operationId: "op-cancel",
+        events: iterate(startedEvents),
+        result: Promise.reject(
+          new RunnerOperationError("cancelled", "user_cancelled", false),
+        ),
+        input: async () => ({ turnId: "turn-healed" }),
+        cancel: async () => undefined,
+      }),
+    };
+    const cancelledProvider = createProvider(
+      cancelledDispatcher,
+      "antigravity",
+    );
+    const cancelledSession = await cancelledProvider.resumeSession(
+      { threadId: "stale-session-id" },
+      sessionOptions(),
+    );
+    const cancelledRun = await cancelledProvider.startRun(
+      cancelledSession,
+      { type: "text", text: "Resume workitem" },
+      runSpec,
+    );
+    await expect(cancelledRun.wait()).rejects.toBeInstanceOf(
+      ProviderRunInterruptedError,
+    );
+    expect(cancelledSession).toEqual({ threadId: "healed-session-id" });
   });
 });
 

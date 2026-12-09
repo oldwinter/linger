@@ -75,6 +75,16 @@ const notActions: Record<string, string> = {
     "raises privacy protection to the strictest level; 'Block high-risk credentials & keys' describes local secret blocking, not a destructive block action",
   "/src/features/wiki/wiki-refresh-status.tsx: wiki.diagHideDetails":
     "folds the inline refresh diagnostics panel in place; it closes nothing",
+  "/src/features/rooms/room-navigation.tsx: navigation.hideInMore":
+    "tucks a rail destination into the More overflow menu; it closes no dialog or panel",
+  "/src/features/personal-pulse/goals-page.tsx: personalPulse.goalsTabArchived":
+    "filters the Goals list to view archived goals; it archives nothing",
+  "/src/features/personal-pulse/ideas-page.tsx: personalPulse.whyNowHide":
+    "folds the inline Idea evidence drawer in place; it closes nothing",
+  "/src/features/personal-pulse/ideas-page.tsx: personalPulse.dismissIdea":
+    "dismisses the Idea card (marked data-voice-risk='never'); it closes no dialog or panel",
+  "/src/features/personal-pulse/moments-page.tsx: personalPulse.proofCollapse":
+    "folds the inline proof detail in place; it closes nothing",
 };
 
 type Need = "confirm" | "never" | "close";

@@ -1,57 +1,127 @@
 import { defineMessages } from "@/i18n/messages";
 
 export const localJuryMessages = defineMessages("localJury", {
-  // Composer light shield trigger & popover
-  shieldTriggerAria: "Privacy Airlock and savings controls",
-  shieldTriggerLabel: "Shield",
-  shieldTriggerOff: "Off",
-  shieldTriggerMasked: "{count} masked",
-  shieldTriggerPending: "{count} pending",
-  shieldPopoverTitle: "Privacy Airlock & Savings",
-  shieldTabAirlock: "Airlock",
-  shieldTabSavings: "Savings",
-  shieldTabJury: "/jury",
-  shieldScopeNotice:
-    "Protects Pi BYOK and loopback HTTP proxy outbound requests. External closed OAuth clients are outside this proxy.",
-  shieldDraftPreviewTitle: "Draft dual view",
-  shieldDraftClean:
-    "No sensitive tokens matched in the current draft. Type or paste to preview redaction.",
+  // Composer quiet Privacy Shield trigger & single-card popover
+  shieldTriggerAria: "Privacy protection status and controls",
+  shieldTriggerLabel: "Privacy",
+  shieldTriggerOff: "Paused",
+  shieldTriggerMasked: "{count} protected",
+  shieldTriggerPending: "{count} needs review",
+  shieldTriggerDirectWarn: "Direct · {count} found",
+  shieldTriggerTooltipProtected:
+    "Local privacy protection is active for this chat",
+  shieldTriggerTooltipLocal:
+    "Running on a local model — content stays on this computer",
+  shieldTriggerTooltipDirect:
+    "{runtime} connects directly — pre-send sensitive check is active",
+  shieldTriggerTooltipMixed:
+    "Local privacy protection is active for proxied cloud requests",
+  shieldTriggerTooltipOff: "Privacy protection is paused",
+  shieldPopoverTitle: "Privacy protection",
+  shieldChannelLocalTitle: "Private on this computer",
+  shieldChannelLocalBody:
+    "This chat uses a local model. Your messages stay on this computer and never go to a cloud provider.",
+  shieldChannelProtectedTitle: "Protecting this chat",
+  shieldChannelProtectedBody:
+    "Phone numbers, keys, and protected words are replaced locally before reaching the cloud, then restored in replies.",
+  shieldChannelDirectTitle: "Direct via {runtime}",
+  shieldChannelDirectBody:
+    "{runtime} connects directly and cannot auto-replace traffic. Sensitive items in your draft still trigger a pre-send reminder so you can mask them in one click.",
+  shieldChannelMixedTitle: "Protecting supported cloud traffic",
+  shieldChannelMixedBody:
+    "Requests sent through local proxy or BYOK are masked on this computer before reaching the cloud, then restored automatically.",
+  shieldChannelOffTitle: "Privacy protection is paused",
+  shieldChannelOffBody:
+    "Sensitive items and keys will be sent as-is until you turn protection back on.",
+  shieldDraftPreviewTitle: "Current draft preview",
   shieldDraftCount: {
-    one: "{count} item will be masked",
-    other: "{count} items will be masked",
+    one: "{count} item will be protected before sending",
+    other: "{count} items will be protected before sending",
   },
   shieldDraftBlocked: {
-    one: "{count} blocked by policy",
-    other: "{count} blocked by policy",
+    one: "{count} needs confirmation",
+    other: "{count} need confirmation",
   },
+  shieldDraftDirectWarning: {
+    one: "{count} sensitive item found · {runtime} sends directly",
+    other: "{count} sensitive items found · {runtime} sends directly",
+  },
+  shieldDraftMaskInPlace: "Mask in draft",
+  shieldDraftSettingsLink: "Rules",
   shieldViewCloud: "Cloud sees",
   shieldViewOriginal: "My view",
-  shieldHoverHint: "Hover or click to switch raw / redacted view",
-  shieldRecentSentTitle: "Sent in this tab (RAM only)",
-  shieldRecentSentEmpty: "No redacted messages sent in this tab session yet.",
-  shieldOpenFullSettings: "Open full routing & pricing settings",
-  shieldBubbleToggleAria: "Toggle original and cloud-redacted message view",
+  shieldHoverHint: "Hover or click to switch between your view and cloud view",
+  shieldRecentSentTitle: "Protected in this tab (memory only)",
+  shieldOpenFullSettings: "Routing & savings settings",
+  shieldSavingsBadge: "Saved {amount} this month",
+  shieldBubbleToggleAria: "Toggle original and cloud-masked message view",
   shieldBubbleBadge: {
-    one: "Airlock · {count} masked",
-    other: "Airlock · {count} masked",
+    one: "Protected · {count} masked",
+    other: "Protected · {count} masked",
   },
-  shieldBubbleCloudTag: "Cloud view (masked)",
-  shieldBubbleOriginalTag: "My view (original)",
-  shieldBubbleHoverPrompt: "Click or hover to peek cloud view",
+  shieldBubbleCloudTag: "Sent to cloud (masked)",
+  shieldBubbleHoverPrompt: "Click or hover to see what the cloud received",
   shieldDraftTruncated: "Preview scanned first 32,000 characters.",
-
-  // Compact Savings Ledger inside composer popover
-  savingsCompactTitle: "Monthly savings ledger",
-  savingsCompactSaved: "Saved this month",
-  savingsCompactSpent: "Cloud spent: {amount}",
-  savingsCompactLocalRatio: "{pct}% local offload",
-  savingsCompactCalls: "{local} local · {cloud} cloud · {escalated} escalated",
-  savingsCompactEmpty:
-    "No metered local or cloud calls recorded yet this month.",
-  savingsRuntimeLocalReady: "Local model active",
-  savingsRuntimeYielded: "Memory arbiter yielded → cloud fallback",
-  savingsRuntimeCloudOnly: "Local unavailable → cloud fallback",
-  savingsRuntimeModel: "Active: {model}",
+  shieldReplyReceiptToggleAria:
+    "Toggle local proxy protection details for this reply",
+  shieldReplyReceiptProtectedAndRestored: {
+    one: "Protected {count} item before cloud send & restored locally",
+    other: "Protected {count} items before cloud send & restored locally",
+  },
+  shieldReplyReceiptProtectedOnly: {
+    one: "Protected {count} item before cloud send",
+    other: "Protected {count} items before cloud send",
+  },
+  shieldReplyReceiptDetailMeta: {
+    one: "Verified by local proxy ({count} request) · includes context read by Agent tools · originals stay in local memory",
+    other:
+      "Verified by local proxy ({count} requests) · includes context read by Agent tools · originals stay in local memory",
+  },
+  shieldBackendEventsTitle: "Verified local proxy activity",
+  shieldBackendEventMasked: {
+    one: "Hidden {count} item",
+    other: "Hidden {count} items",
+  },
+  shieldBackendEventRestored: {
+    one: "Restored {count}",
+    other: "Restored {count}",
+  },
+  shieldBackendEventBlocked: "Paused for confirmation",
+  shieldSendGuardTitleProtected: {
+    one: "Paused before sending · {count} high-risk item detected",
+    other: "Paused before sending · {count} high-risk items detected",
+  },
+  shieldSendGuardBodyProtected:
+    "Sending this as-is will be blocked by your privacy rules. Mask it in one click before sending, or edit your draft.",
+  shieldSendGuardTitleDirect: {
+    one: "{count} high-risk item detected · {runtime} connects directly",
+    other: "{count} high-risk items detected · {runtime} connects directly",
+  },
+  shieldSendGuardBodyDirect:
+    "{runtime} cannot auto-mask traffic on this computer. Mask these items in one click before sending so the raw values never leave.",
+  shieldSendGuardMaskAndSend: "Mask & send",
+  shieldSendGuardEditDraft: "Back to edit",
+  shieldSendGuardSendAnyway: "Send original anyway",
+  shieldInlineDecisionInFlightTitle: "Cloud request paused for confirmation",
+  shieldInlineDecisionInFlightBody:
+    "High-risk sensitive content was found before leaving this computer. Approving masks it locally and seamlessly resumes this reply.",
+  shieldInlineDecisionBlockedTitle: "High-risk cloud request blocked",
+  shieldInlineDecisionBlockedBody:
+    "Approve local masking to automatically resume the Agent without exposing raw secrets.",
+  shieldInlineDecisionInFlightBadge: "Live · waiting",
+  shieldInlineDecisionResumeInFlight: "Mask & continue",
+  shieldInlineDecisionApproveAndResume: "Mask & auto-resume",
+  shieldInlineDecisionFallbackLocal: "Use local model",
+  shieldInlineDecisionAbort: "Cancel request",
+  shieldInlineDecisionResumedToast:
+    "Approved with local masking — continuing response.",
+  shieldInlineDecisionAutoResumeToast:
+    "Approved with local masking — resuming automatically.",
+  shieldInlineDecisionFallbackToast:
+    "Blocked from cloud — switch to a local model to continue privately.",
+  shieldInlineDecisionAbortedToast: "Blocked request cancelled.",
+  shieldInlineDecisionAutoResumePrompt:
+    "Continue the previous response now that privacy masking is approved.",
 
   // Slash command layered menu
   slashSectionRoomActions: "Room actions",
@@ -61,12 +131,6 @@ export const localJuryMessages = defineMessages("localJury", {
   slashJuryDescription:
     "Run a 1-card traffic-light verdict across perspectives without spamming the room",
   slashJuryHint: "Tip: type /jury followed by a topic and press Enter",
-
-  // Quick launcher tab in popover
-  juryQuickIntro:
-    "Convene up to 4 viewpoints in one round and post a single collapsed verdict card to this room.",
-  juryQuickLaunch: "Open /jury panel",
-  juryQuickLaunchWithDraft: "Convene /jury with current draft",
 
   // Jury Composer Dialog
   juryDialogTitle: "Convene /jury verdict",
@@ -92,7 +156,7 @@ export const localJuryMessages = defineMessages("localJury", {
   juryModeMultiLocal: "Multi-local",
   juryModeHybrid: "Hybrid · 1 local + Airlock cloud",
   juryModeHybridAirlockOffWarn:
-    "Privacy Airlock is currently off. Switch Airlock to Standard or Strict before sending sensitive context to a cloud juror.",
+    "Privacy protection is currently off. Switch to Standard or Strict before sending sensitive context to a cloud juror.",
   juryModelLabel: "Local model ID",
   juryModelPlaceholder: "Leave empty to use the active local model",
   juryCloudModelLabel: "Cloud juror model ID",
@@ -148,8 +212,8 @@ export const localJuryMessages = defineMessages("localJury", {
   verdictProviderLocal: "Local",
   verdictProviderCloud: "Cloud",
   verdictAirlockMasked: {
-    one: "Airlock masked {count}",
-    other: "Airlock masked {count}",
+    one: "Protected {count}",
+    other: "Protected {count}",
   },
   verdictKvDelta: "KV +{mib} MiB",
   verdictDetailsToggle: "Expand consensus, divergences & next steps",
@@ -158,4 +222,66 @@ export const localJuryMessages = defineMessages("localJury", {
   verdictNextStepsHeading: "Recommended next steps",
   verdictMetaSummary: "{rounds}r · {tokens} tok",
   verdictBudgetTruncated: "budget capped",
+
+  // Mode A Smart Hybrid Escalation & Level 2 Privacy Check Card
+  slashCloudCommand: "/cloud",
+  slashCloudTitle: "Escalate to cloud partner",
+  slashCloudDescription:
+    "Run privacy check locally, auto-mask sensitive info, and delegate a complex task to your cloud partner",
+  slashCloudHint: "Tip: type /cloud followed by your task",
+  shieldReplyReceiptEscalatedAndRestored: {
+    one: "Protected {count} item via {target} · restored",
+    other: "Protected {count} items via {target} · restored",
+  },
+  shieldReplyReceiptEscalatedOnly: {
+    one: "Protected {count} item via {target}",
+    other: "Protected {count} items via {target}",
+  },
+  shieldReplyReceiptRouteBadge: "Local → {target}",
+  shieldSilentEscalationToast: {
+    one: "Protected {count} item silently → {target}",
+    other: "Protected {count} items silently → {target}",
+  },
+  smartHybridSectionTitle: "Smart Hybrid (Local-First)",
+  smartHybridSectionDesc:
+    "Routine chats stay 100% local; complex tasks or /cloud auto-mask PII and escalate to your cloud partner.",
+  smartHybridToggleOn: "On",
+  smartHybridToggleOff: "Off",
+  smartHybridPartnerLabel: "Cloud partner",
+  smartHybridPartnerAria:
+    "Select cloud partner runtime for Smart Hybrid escalation",
+  smartHybridAutoComplexLabel: "Auto-escalate complex tasks",
+  smartHybridSilentLevel1Label: "Silent auto-mask for standard PII",
+  smartHybridSilentLevel1Hint:
+    "Mask phones, emails, and names silently; pause only for critical secrets or strict mode.",
+  smartHybridTriggerBadge: "Hybrid",
+  escalationCardTitle: "Privacy check before escalating to {target}",
+  escalationCardSubtitle:
+    "Detected {count} sensitive items before routing from your local model. Review what will be masked.",
+  escalationChannelProtected: "Airlock dual-protected",
+  escalationChannelDirect: "Brief-only direct channel",
+  escalationWorkspaceWarning:
+    "This direct runtime cannot be proxied if granted workspace access. Only the scrubbed brief is protected.",
+  escalationReasonUserRequested: "Requested via /cloud",
+  escalationReasonDeepCoding: "Complex multi-block code task",
+  escalationReasonLongContext: "Long-context analysis",
+  escalationReasonMultiDoc: "Multi-document synthesis",
+  escalationReasonDefault: "Complex task escalation",
+  escalationChecklistHeading: "Matched items ({masked}/{total} will be masked)",
+  escalationChecklistHint:
+    "Uncheck false positives if you want them sent as-is.",
+  escalationPreviewHeading: "Cloud inbox preview (what {target} receives)",
+  escalationUnmaskedTag: "unmasked",
+  escalationActionMaskAndEscalate: {
+    one: "Mask {count} item & escalate",
+    other: "Mask {count} items & escalate",
+  },
+  escalationActionEscalateClean: "Escalate to {target}",
+  escalationActionStayLocal: "Stay local",
+  escalationActionSendOriginalOnce: "Send original once",
+  escalationDoneMasked: "Approved · masked and escalated to {target}",
+  escalationDoneOriginal: "Approved · sent original once to {target}",
+  escalationDoneStayLocal: "Declined · kept on local model",
+  escalationDoneExpired: "Expired · kept on local model",
+  escalationPreparingLabel: "Checking privacy before escalating to {target}…",
 });

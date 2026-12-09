@@ -32,6 +32,7 @@ describe("trayMenu", () => {
     expect(actions).toEqual([
       "open-action-center-running",
       "open",
+      "quick-panel",
       "quick-note",
       "enroll",
       "toggle-prevent-sleep",
@@ -54,10 +55,15 @@ describe("trayMenu", () => {
     );
     expect(idleItems[open + 1]).toEqual({
       kind: "action",
+      action: "quick-panel",
+      label: "Quick Ask Another Me",
+    });
+    expect(idleItems[open + 2]).toEqual({
+      kind: "action",
       action: "quick-note",
       label: "New Note",
     });
-    expect(idleItems[open + 2]).toEqual({
+    expect(idleItems[open + 3]).toEqual({
       kind: "action",
       action: "open-action-center",
       label: "Action Center…",

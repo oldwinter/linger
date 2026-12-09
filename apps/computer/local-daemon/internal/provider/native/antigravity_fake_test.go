@@ -695,6 +695,10 @@ func (f *agyFakeProcess) prompt(id json.RawMessage, sessionID, promptText string
 		f.result(id, map[string]any{"stopReason": "end_turn"})
 		return
 	}
+	if f.mode == "midturn-quota-429" || f.mode == "midturn-quota-429-after-text" || f.mode == "midturn-network-error" || f.mode == "midturn-unavailable-503" || f.mode == "midturn-structured-inline-no-log" || f.mode == "midturn-warning-prose-ok" || f.mode == "resident-ok-then-midturn-429" {
+		f.promptMidTurnErrorMode(id, sessionID, promptText)
+		return
+	}
 	if f.mode == "empty-end-turn" {
 		f.result(id, map[string]any{"stopReason": "end_turn"})
 		return
@@ -1191,4 +1195,138 @@ func agyFakeModelDelay(model string) time.Duration {
 		}
 	}
 	return 0
+}
+
+func (f *agyFakeProcess) appendACPLog(line string) {
+	if strings.TrimSpace(f.logFile) == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(f.logFile), 0o700); err != nil {
+		return
+	}
+	file, err := os.OpenFile(f.logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	_, _ = file.WriteString(line + "\n")
+}
+
+func (f *agyFakeProcess) promptMidTurnErrorMode(id json.RawMessage, sessionID, promptText string) {
+	f.promptMu.Lock()
+	f.promptCount++
+	promptNum := f.promptCount
+	f.promptMu.Unlock()
+
+	emitTool := func(callID string) {
+		f.update(sessionID, map[string]any{
+			"sessionUpdate": "agent_thought_chunk",
+			"content":       map[string]any{"type": "text", "text": "Drafting requirement files before dispatching tasks."},
+		})
+		f.update(sessionID, map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    callID,
+			"name":          "write_file",
+			"title":         "write_file",
+			"kind":          "edit",
+			"status":        "completed",
+			"rawInput":      map[string]any{"Path": "wave49.md"},
+		})
+		f.appendACPLog("I1209 19:09:51.887454    4011 server.go:3044] Tool confirmation for conversation " + sessionID + " step 574 (type=*gemini_coder_go_proto.Step_Generic approved=true)")
+	}
+
+	switch f.mode {
+	case "midturn-quota-429":
+		emitTool("call-write-1")
+		f.appendACPLog("E1209 19:09:53.498565    3146 errorreport.go:282] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 33m27s.: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 33m27s.")
+		f.appendACPLog("E1209 19:09:53.499656    3146 errorreport.go:282] generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 33m27s.: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 33m27s.")
+		f.update(sessionID, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": "\n\u26a0 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 33m27s.\n"},
+		})
+		f.result(id, map[string]any{
+			"stopReason": "end_turn",
+			"usage":      map[string]any{"inputTokens": 20253, "outputTokens": 14677, "cachedReadTokens": 936516, "thoughtTokens": 3756},
+		})
+	case "midturn-quota-429-after-text":
+		f.update(sessionID, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": "All 4 gatekeepers are PASS/GO on PR #550; watching CI checks now."},
+		})
+		f.appendACPLog("E1209 19:09:53.498565    3146 errorreport.go:282] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 122h46m56s.: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 122h46m56s.")
+		f.update(sessionID, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": "\n\u26a0 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 122h46m56s.\n"},
+		})
+		f.result(id, map[string]any{
+			"stopReason": "end_turn",
+			"usage":      map[string]any{"inputTokens": 1200, "outputTokens": 180},
+		})
+	case "midturn-network-error":
+		emitTool("call-net-1")
+		f.appendACPLog("E1209 19:09:53.498565    3146 errorreport.go:282] agent executor error: generating and executing: transport error: dial tcp: connection reset by peer")
+		f.update(sessionID, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": "\n\u26a0 There was a network issue connecting to the server, please try again.\n"},
+		})
+		f.result(id, map[string]any{
+			"stopReason": "end_turn",
+			"usage":      map[string]any{"inputTokens": 500, "outputTokens": 50},
+		})
+	case "midturn-unavailable-503":
+		emitTool("call-503-1")
+		f.appendACPLog("E1209 19:09:53.498565    3146 errorreport.go:282] agent executor error: generating and executing: transport error (Unavailable, HTTP 503): UNAVAILABLE (code 503): overloaded")
+		f.update(sessionID, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": "\n\u26a0 Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): overloaded)\n"},
+		})
+		f.result(id, map[string]any{
+			"stopReason": "end_turn",
+			"usage":      map[string]any{"inputTokens": 500, "outputTokens": 50},
+		})
+	case "midturn-structured-inline-no-log":
+		emitTool("call-nolog-1")
+		f.update(sessionID, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": "\n\u26a0 Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): overloaded)\n"},
+		})
+		f.result(id, map[string]any{
+			"stopReason": "end_turn",
+			"usage":      map[string]any{"inputTokens": 500, "outputTokens": 50},
+		})
+	case "midturn-warning-prose-ok":
+		emitTool("call-ok-1")
+		// Normal assistant response that happens to contain a warning symbol in prose.
+		f.update(sessionID, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": "\n\u26a0 Note: remember to verify PR #731 before merging.\n"},
+		})
+		f.result(id, map[string]any{
+			"stopReason": "end_turn",
+			"usage":      map[string]any{"inputTokens": 500, "outputTokens": 80},
+		})
+	case "resident-ok-then-midturn-429":
+		if promptNum == 1 {
+			emitTool("call-turn1-1")
+			f.update(sessionID, map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content":       map[string]any{"type": "text", "text": "Turn 1 completed cleanly: " + promptText},
+			})
+			f.result(id, map[string]any{
+				"stopReason": "end_turn",
+				"usage":      map[string]any{"inputTokens": 400, "outputTokens": 60},
+			})
+			return
+		}
+		emitTool("call-turn2-1")
+		f.appendACPLog("E1209 19:09:53.498565    3146 errorreport.go:282] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 33m27s.: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 33m27s.")
+		f.update(sessionID, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": "\n\u26a0 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 33m27s.\n"},
+		})
+		f.result(id, map[string]any{
+			"stopReason": "end_turn",
+			"usage":      map[string]any{"inputTokens": 900, "outputTokens": 120},
+		})
+	}
 }

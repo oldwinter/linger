@@ -218,7 +218,7 @@ describe("JuryVerdictCardView", () => {
     expect(
       within(header).getByText("Single local · multi-persona"),
     ).toBeInTheDocument();
-    expect(within(header).getByText("Airlock masked 2")).toBeInTheDocument();
+    expect(within(header).getByText("Protected 2")).toBeInTheDocument();
     expect(within(header).queryByText("oMLX prefix cache")).toBeNull();
     expect(within(header).queryByText("1r · 510 tok")).toBeNull();
 
@@ -431,48 +431,140 @@ describe("JuryComposerDialog", () => {
 });
 
 describe("ComposerPrivacyShield and dual-view previews", () => {
-  it("opens upward popover with Airlock dual view, Savings ledger, and /jury trigger", async () => {
-    const onOpenJury = vi.fn();
+  it("stays a quiet icon when idle and expands into a single-card privacy popover when sensitive text appears", async () => {
     const overview = makeOverview();
     const client = makePrivacyClient(overview);
 
-    render(
+    const { rerender } = render(
       wrap(
         <ComposerPrivacyShield
+          channelOverride={{ kind: "protected", via: "byok" }}
           client={client}
           computerId="comp_1"
-          draftBody="Share Northstar plan with alice@example.com"
-          onOpenJury={onOpenJury}
+          draftBody=""
           roomId="room_1"
           tenantId="tenant_1"
         />,
       ),
     );
 
-    const trigger = await screen.findByRole("button", {
-      name: /Privacy Airlock and savings controls/i,
+    // Idle state renders a quiet borderless icon with no permanent green pill text.
+    const idleTrigger = await screen.findByRole("button", {
+      name: /Privacy protection status and controls/i,
     });
-    expect(trigger).toHaveTextContent("2 masked");
+    expect(idleTrigger).toHaveAttribute(
+      "data-composer-privacy-shield-state",
+      "ambient",
+    );
+    expect(idleTrigger.textContent).toBe("");
+
+    // Typing sensitive content expands the trigger and shows live {{CATEGORY_N}} preview.
+    rerender(
+      wrap(
+        <ComposerPrivacyShield
+          channelOverride={{ kind: "protected", via: "byok" }}
+          client={client}
+          computerId="comp_1"
+          draftBody="Share Northstar plan with alice@example.com"
+          roomId="room_1"
+          tenantId="tenant_1"
+        />,
+      ),
+    );
+
+    expect(idleTrigger).toHaveAttribute(
+      "data-composer-privacy-shield-state",
+      "active",
+    );
+    expect(idleTrigger).toHaveTextContent("2 protected");
+
+    fireEvent.click(idleTrigger);
+    expect(screen.getByText("Protecting this chat")).toBeInTheDocument();
+    expect(screen.getByText("{{EMAIL_1}}")).toBeInTheDocument();
+    expect(screen.getByText("{{COMPANY_1}}")).toBeInTheDocument();
+    // Single-card popover keeps Savings link compact instead of 3 cluttered tabs.
+    expect(screen.queryByRole("tab")).toBeNull();
+    expect(screen.getByText(/Saved \$18\.42 this month/i)).toBeInTheDocument();
+  });
+
+  it("stays honest on direct runtimes like Antigravity and supports one-click draft masking without recording fake sent badges", async () => {
+    const overview = makeOverview();
+    const client = makePrivacyClient(overview);
+    const onReplaceDraftBody = vi.fn();
+
+    render(
+      wrap(
+        <>
+          <ComposerPrivacyShield
+            channelOverride={{ kind: "direct", runtimeLabel: "Antigravity" }}
+            client={client}
+            computerId="comp_1"
+            draftBody=""
+            onReplaceDraftBody={onReplaceDraftBody}
+            roomId="room_direct"
+            tenantId="tenant_1"
+          />
+          <ComposerLiveAirlockBar
+            channel={{ kind: "direct", runtimeLabel: "Antigravity" }}
+            draftBody="Test key sk-proj-abcdefghijklmnop123456"
+            onMaskInDraft={onReplaceDraftBody}
+            overview={overview}
+          />
+        </>,
+      ),
+    );
+
+    const trigger = await screen.findByRole("button", {
+      name: /Privacy protection status and controls/i,
+    });
+    expect(trigger).toHaveAttribute(
+      "data-composer-privacy-shield-state",
+      "ambient-direct",
+    );
+    expect(trigger.textContent).toBe("");
 
     fireEvent.click(trigger);
-    expect(
-      screen.getByText(/Protects Pi BYOK and loopback HTTP proxy/i),
-    ).toBeInTheDocument();
-    expect(screen.getByText("[EMAIL_1]")).toBeInTheDocument();
+    expect(screen.getByText("Direct via Antigravity")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("tab", { name: "Savings" }));
-    expect(screen.getByText("$18.42")).toBeInTheDocument();
-    expect(screen.getByText("Local model active")).toBeInTheDocument();
+    // Direct channel draft bar warns honestly and lets the user mask in place.
+    const maskButton = screen.getByRole("button", { name: "Mask in draft" });
+    fireEvent.click(maskButton);
+    expect(onReplaceDraftBody).toHaveBeenCalledWith("Test key {{API_KEY_1}}");
 
-    fireEvent.click(screen.getByRole("tab", { name: "/jury" }));
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: /Convene \/jury with current draft/i,
-      }),
+    // Sent messages over direct or local channels must not record fake Airlock badges.
+    recordSentAirlockPreview({
+      channel: { kind: "direct", runtimeLabel: "Antigravity" },
+      messageId: "msg_direct_1",
+      roomId: "room_direct",
+      originalText: "Ping alice@example.com",
+      overview,
+    });
+    recordSentAirlockPreview({
+      channel: { kind: "local" },
+      messageId: "msg_local_1",
+      roomId: "room_direct",
+      originalText: "Ping alice@example.com",
+      overview,
+    });
+    const { container } = render(
+      <>
+        <MessageAirlockDualViewBadge messageId="msg_direct_1" />
+        <MessageAirlockDualViewBadge messageId="msg_local_1" />
+      </>,
     );
-    expect(onOpenJury).toHaveBeenCalledWith(
-      "Share Northstar plan with alice@example.com",
+    expect(container.textContent).toBe("");
+  });
+
+  it("stays silent on local models without showing false-alarm draft redaction bars", () => {
+    const overview = makeOverview();
+    const { container } = render(
+      <ComposerLiveAirlockBar
+        channel={{ kind: "local" }}
+        draftBody="Call 13800138000 with sk-proj-abcdefghijklmnop123456"
+        overview={overview}
+      />,
     );
+    expect(container.innerHTML).toBe("");
   });
 
   it("switches ComposerAirlockDraftBar and MessageAirlockDualViewBadge cleanly without hover/click XOR inversion", () => {
@@ -482,7 +574,7 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
     const { container, unmount } = render(
       <ComposerAirlockDraftBar preview={preview} />,
     );
-    expect(screen.getByText("[EMAIL_1]")).toBeInTheDocument();
+    expect(screen.getByText("{{EMAIL_1}}")).toBeInTheDocument();
 
     const bar = container.querySelector('[data-airlock-draft-bar="true"]')!;
     const previewBox = container.querySelector(
@@ -494,14 +586,14 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
 
     // Hovering the bar header/toggle must not flip the preview.
     fireEvent.mouseEnter(bar);
-    expect(screen.getByText("[EMAIL_1]")).toBeInTheDocument();
+    expect(screen.getByText("{{EMAIL_1}}")).toBeInTheDocument();
     fireEvent.mouseLeave(bar);
 
     // Hovering the preview text peeks original, and leaving restores cloud-masked.
     fireEvent.mouseEnter(previewBox);
     expect(screen.getByText("alice@example.com")).toBeInTheDocument();
     fireEvent.mouseLeave(previewBox);
-    expect(screen.getByText("[EMAIL_1]")).toBeInTheDocument();
+    expect(screen.getByText("{{EMAIL_1}}")).toBeInTheDocument();
 
     // Clicking toggle pins original, and hovering the preview stays original (no XOR flip).
     fireEvent.click(toggle);
@@ -515,7 +607,7 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
     // Clicking toggle again unpins cleanly back to cloud-masked.
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-pressed", "false");
-    expect(screen.getByText("[EMAIL_1]")).toBeInTheDocument();
+    expect(screen.getByText("{{EMAIL_1}}")).toBeInTheDocument();
     unmount();
 
     recordVolatileAirlockMessage({
@@ -526,10 +618,10 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
     });
     render(<MessageAirlockDualViewBadge messageId="msg_sent_1" />);
     const badge = screen.getByRole("button", {
-      name: /Toggle original and cloud-redacted message view/i,
+      name: /Toggle original and cloud-masked message view/i,
     });
     fireEvent.click(badge);
-    expect(screen.getByText("Ping [EMAIL_1]")).toBeInTheDocument();
+    expect(screen.getByText("Ping {{EMAIL_1}}")).toBeInTheDocument();
   });
 
   it("clamps the Privacy Shield popover within a narrow composer column without right-edge overflow", async () => {
@@ -571,10 +663,10 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
         wrap(
           <div className="message-composer-box">
             <ComposerPrivacyShield
+              channelOverride={{ kind: "protected", via: "byok" }}
               client={client}
               computerId="comp_1"
               draftBody="Ping alice@example.com"
-              onOpenJury={vi.fn()}
               roomId="room_narrow"
               tenantId="tenant_1"
             />
@@ -583,7 +675,7 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
       );
 
       const trigger = await screen.findByRole("button", {
-        name: /Privacy Airlock and savings controls/i,
+        name: /Privacy protection status and controls/i,
       });
       fireEvent.click(trigger);
 
@@ -591,9 +683,9 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
         '[data-composer-privacy-shield-popover="true"]',
       )!;
       expect(popover).not.toBeNull();
-      // Trigger sits at x=560 inside [300..720]; a 400px popover must shift left to x=320 (-240px).
-      expect(popover.style.left).toBe("-240px");
-      expect(popover.style.width).toBe("400px");
+      // Trigger sits at x=560 inside [300..720]; a 368px popover must shift left to x=352 (-208px).
+      expect(popover.style.left).toBe("-208px");
+      expect(popover.style.width).toBe("368px");
 
       // Popover draft preview also avoids XOR inversion when pinned and hovered.
       const popoverToggle = container.querySelector(
@@ -619,11 +711,11 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
       const sentPreview = container.querySelector<HTMLElement>(
         '[data-airlock-sent-preview="true"]',
       )!;
-      expect(sentPreview).toHaveTextContent("Email [EMAIL_1]");
+      expect(sentPreview).toHaveTextContent("Email {{EMAIL_1}}");
       fireEvent.mouseEnter(sentPreview);
       expect(sentPreview).toHaveTextContent("Email bob@example.com");
       fireEvent.mouseLeave(sentPreview);
-      expect(sentPreview).toHaveTextContent("Email [EMAIL_1]");
+      expect(sentPreview).toHaveTextContent("Email {{EMAIL_1}}");
       fireEvent.click(sentToggle);
       expect(sentToggle).toHaveAttribute("aria-pressed", "true");
       expect(sentPreview).toHaveTextContent("Email bob@example.com");
@@ -638,10 +730,16 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
     }
   });
 
-  it("hides fake $0.00 hero and progress bar when monthly savings usage is zero", async () => {
+  it("hides fake $0.00 savings badge and destructive clear button when session is clean", async () => {
     const baseOverview = makeOverview();
     const zeroOverview: PrivacyRouterOverview = {
       ...baseOverview,
+      session_audit: {
+        ...baseOverview.session_audit,
+        total_masked: 0,
+        total_rehydrated: 0,
+        entity_counts: {},
+      },
       savings: {
         ...baseOverview.savings,
         month_saved_usd: 0,
@@ -659,10 +757,10 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
     render(
       wrap(
         <ComposerPrivacyShield
+          channelOverride={{ kind: "protected", via: "byok" }}
           client={client}
           computerId="comp_1"
           draftBody=""
-          onOpenJury={vi.fn()}
           roomId="room_zero"
           tenantId="tenant_1"
         />,
@@ -670,18 +768,14 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
     );
 
     const trigger = await screen.findByRole("button", {
-      name: /Privacy Airlock and savings controls/i,
+      name: /Privacy protection status and controls/i,
     });
     fireEvent.click(trigger);
-    fireEvent.click(screen.getByRole("tab", { name: "Savings" }));
 
-    expect(screen.queryByText("$0.00")).toBeNull();
-    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.queryByText(/\$0\.00/)).toBeNull();
     expect(
-      screen.getAllByText(
-        "No metered local or cloud calls recorded yet this month.",
-      ),
-    ).toHaveLength(1);
+      document.querySelector('[data-privacy-purge-vault="true"]'),
+    ).toBeNull();
   });
 
   it("survives overview responses omitting policy across ComposerPrivacyShield, ComposerLiveAirlockBar, and recordSentAirlockPreview (#631)", async () => {
@@ -699,7 +793,6 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
             client={client}
             computerId="comp_1"
             draftBody="Ping alice@example.com"
-            onOpenJury={vi.fn()}
             roomId="room_no_policy"
             tenantId="tenant_1"
           />
@@ -712,7 +805,7 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
     );
 
     const trigger = await screen.findByRole("button", {
-      name: /Privacy Airlock and savings controls/i,
+      name: /Privacy protection status and controls/i,
     });
     expect(trigger).toBeVisible();
     expect(() =>
@@ -815,5 +908,19 @@ describe("MessageComposer layered slash menu", () => {
     expect(screen.getByText("Multi-local")).toBeInTheDocument();
     expect(screen.getByText("deadlock")).toBeInTheDocument();
     expect(screen.getByText("undecided")).toBeInTheDocument();
+  });
+
+  it("keeps draft intact when onSend returns false for a pre-send high-risk guard", async () => {
+    const onSend = vi.fn().mockReturnValue(false);
+    render(<MessageComposer onSend={onSend} />);
+
+    const editor = screen.getByRole("textbox");
+    fireEvent.change(editor, {
+      target: { value: "Secret draft body", selectionStart: 17 },
+    });
+    fireEvent.keyDown(editor, { key: "Enter" });
+
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(editor).toHaveValue("Secret draft body");
   });
 });

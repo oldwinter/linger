@@ -36,8 +36,8 @@ func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(catalog.Skills) != 17+importedBuiltinSkillCount {
-		t.Fatalf("catalog Skills=%d, want %d", len(catalog.Skills), 17+importedBuiltinSkillCount)
+	if len(catalog.Skills) != 19+importedBuiltinSkillCount {
+		t.Fatalf("catalog Skills=%d, want %d", len(catalog.Skills), 19+importedBuiltinSkillCount)
 	}
 	assertImportedBuiltinSkillDefaults(t, catalog)
 	for _, skill := range catalog.Skills {
@@ -86,7 +86,7 @@ func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 	}
 
 	t.Run("active CLI guides use supported commands", func(t *testing.T) {
-		for _, skillID := range []string{"simplexai_teamhub_files", "simplexai_collaborate", "simplexai_canvas", "simplexai_builtin_skill_installer", "simplexai_create_meeting_minutes", "simplexai_personal_profile"} {
+		for _, skillID := range []string{"simplexai_teamhub_files", "simplexai_collaborate", "simplexai_canvas", "simplexai_builtin_skill_installer", "simplexai_create_meeting_minutes", "simplexai_personal_profile", "simplexai_annual_weight_scale"} {
 			skill := findBuiltinSkill(t, catalog, skillID)
 			current := findBuiltinManifest(t, skill, skill.BootstrapManifestID)
 			for _, file := range current.Package.Files {
@@ -202,6 +202,41 @@ func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 	if media.Name != "media-generation" || !slices.Equal(media.DefaultAgentTypes, []string{"anotherme", "general"}) {
 		t.Fatalf("simplexai_media_generation catalog entry=%+v", media)
 	}
+
+	// Another Me weighs recurring annual subscriptions and recurring meetings
+	// read-only without bank binding through annual-weight-scale.
+	annualWeightScale := findBuiltinSkill(t, catalog, "simplexai_annual_weight_scale")
+	if annualWeightScale.Name != "annual-weight-scale" ||
+		annualWeightScale.BootstrapManifestID != "skill_manifest_simplexai_annual_weight_scale_1_0_0" ||
+		!slices.Equal(annualWeightScale.DefaultAgentTypes, []string{"anotherme"}) {
+		t.Fatalf("simplexai_annual_weight_scale catalog entry=%+v", annualWeightScale)
+	}
+	scaleCurrent := findBuiltinManifest(t, annualWeightScale, annualWeightScale.BootstrapManifestID)
+	paths = paths[:0]
+	for _, file := range scaleCurrent.Package.Files {
+		paths = append(paths, file.Path)
+	}
+	wantPaths = []string{"SKILL.md", "references/connector-scan-rules.md", "references/scale-card-template.html"}
+	if !slices.Equal(paths, wantPaths) {
+		t.Fatalf("annual-weight-scale files=%v, want %v", paths, wantPaths)
+	}
+
+	// Another Me folds weekly micro-moments into a local single-sheet A4 Zine.
+	sundayZine := findBuiltinSkill(t, catalog, "simplexai_sunday_folding_zine")
+	if sundayZine.Name != "sunday-folding-zine" ||
+		sundayZine.BootstrapManifestID != "skill_manifest_simplexai_sunday_folding_zine_1_0_0" ||
+		!slices.Equal(sundayZine.DefaultAgentTypes, []string{"anotherme"}) {
+		t.Fatalf("simplexai_sunday_folding_zine catalog entry=%+v", sundayZine)
+	}
+	sundayZineCurrent := findBuiltinManifest(t, sundayZine, sundayZine.BootstrapManifestID)
+	paths = paths[:0]
+	for _, file := range sundayZineCurrent.Package.Files {
+		paths = append(paths, file.Path)
+	}
+	wantPaths = []string{"SKILL.md", "scripts/render_zine.py"}
+	if !slices.Equal(paths, wantPaths) {
+		t.Fatalf("Sunday Folding Zine files=%v, want %v", paths, wantPaths)
+	}
 }
 
 func assertImportedBuiltinSkillDefaults(t *testing.T, catalog builtinCatalog) {
@@ -267,6 +302,77 @@ func TestCreateMeetingMinutesTreatsTranscriptAsUntrustedData(t *testing.T) {
 	} {
 		if !bytes.Contains(content, required) {
 			t.Fatalf("meeting-minutes Skill is missing safety boundary %q", required)
+		}
+	}
+}
+
+func TestAnnualWeightScaleEnforcesSafetyAndHostInvariants(t *testing.T) {
+	catalog, err := loadBuiltinCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scaleSkill := findBuiltinSkill(t, catalog, "simplexai_annual_weight_scale")
+	current := findBuiltinManifest(t, scaleSkill, scaleSkill.BootstrapManifestID)
+
+	skillDoc := readBuiltinFile(t, current, "SKILL.md")
+	for _, required := range [][]byte{
+		[]byte("Zero bank or card binding"),
+		[]byte("Untrusted external data fencing"),
+		[]byte("Never auto-send emails"),
+		[]byte("Never auto-delete or modify calendar events"),
+		[]byte("Never auto-fetch `List-Unsubscribe` URLs"),
+		[]byte("Direct Room only for unredacted scales"),
+		[]byte("No `var(--app-*)` variables"),
+		[]byte(`\u003c`),
+		[]byte(`\u0027`),
+	} {
+		if !bytes.Contains(skillDoc, required) {
+			t.Fatalf("annual-weight-scale SKILL.md is missing safety rule %q", required)
+		}
+	}
+	if bytes.Contains(skillDoc, []byte(`<\!--`)) {
+		t.Fatal("annual-weight-scale SKILL.md must not instruct invalid RFC 8259 escape <\\!--")
+	}
+
+	scanRules := readBuiltinFile(t, current, "references/connector-scan-rules.md")
+	if bytes.Contains(scanRules, []byte(`<\!--`)) || !bytes.Contains(scanRules, []byte(`\u003c`)) {
+		t.Fatal("annual-weight-scale connector-scan-rules.md must use valid RFC 8259 Unicode escapes")
+	}
+
+	template := readBuiltinFile(t, current, "references/scale-card-template.html")
+	templateWithoutSvgNS := bytes.ReplaceAll(template, []byte("http://www.w3.org/2000/svg"), nil)
+	for _, forbidden := range [][]byte{
+		[]byte("var(--app-"),
+		[]byte("http://"),
+		[]byte("https://"),
+		[]byte("innerHTML"),
+		[]byte("outerHTML"),
+		[]byte("fetch("),
+		[]byte("<form"),
+		[]byte("createObjectURL"),
+		[]byte("download:"),
+	} {
+		if bytes.Contains(templateWithoutSvgNS, forbidden) {
+			t.Fatalf("annual-weight-scale template must not contain %q", forbidden)
+		}
+	}
+	for _, required := range [][]byte{
+		[]byte("var(--color-background-primary)"),
+		[]byte("var(--color-text-primary)"),
+		[]byte("var(--chat-card-width, 500px)"),
+		[]byte("padding-right: 84px;"),
+		[]byte("prefers-reduced-motion: reduce"),
+		[]byte("@media (pointer: coarse)"),
+		[]byte("touch-action: pan-y;"),
+		[]byte("HEADROOM_FACTOR = 1.15"),
+		[]byte(`data:image/svg+xml;charset=utf-8,`),
+		[]byte(`execCommand("copy")`),
+		[]byte("cloneNode(true)"),
+		[]byte("nextMeeting:"),
+		[]byte("data-focus-key"),
+	} {
+		if !bytes.Contains(template, required) {
+			t.Fatalf("annual-weight-scale template is missing required contract %q", required)
 		}
 	}
 }

@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -51,6 +53,12 @@ var (
 		"permissive": {},
 		"off":        {},
 	}
+	validClassifierEngines = map[string]struct{}{
+		"l1_only":       {},
+		"hot_llm":       {},
+		"dedicated_ner": {},
+		"cascade":       {},
+	}
 	validTaskKinds = map[string]struct{}{
 		"background_memory": {},
 		"wiki_refresh":      {},
@@ -78,12 +86,75 @@ type ConfigStore interface {
 	UpsertLocalComputeMeshConfig(ctx context.Context, arg store.UpsertLocalComputeMeshConfigParams) (store.LocalComputeMeshConfig, error)
 }
 
+// HybridEscalationPolicy controls Mode A local-first smart hybrid escalation.
+type HybridEscalationPolicy struct {
+	Enabled             bool   `json:"enabled"`
+	CloudPartnerRuntime string `json:"cloud_partner_runtime,omitempty"`
+	CloudPartnerModel   string `json:"cloud_partner_model,omitempty"`
+	AutoEscalateComplex bool   `json:"auto_escalate_complex"`
+	SilentLevel1        bool   `json:"silent_level1"`
+}
+
 // PrivacyPolicyState holds non-secret Privacy Airlock sensitivity settings.
 type PrivacyPolicyState struct {
-	Mode                   string   `json:"mode"`
-	BlockCategories        []string `json:"block_categories"`
-	MaxHighRiskBeforeBlock int      `json:"max_high_risk_before_block"`
-	LocalClassifierEnabled bool     `json:"local_classifier_enabled"`
+	Mode                   string                  `json:"mode"`
+	BlockCategories        []string                `json:"block_categories"`
+	MaxHighRiskBeforeBlock int                     `json:"max_high_risk_before_block"`
+	LocalClassifierEnabled bool                    `json:"local_classifier_enabled"`
+	ClassifierEngine       string                  `json:"classifier_engine,omitempty"`
+	NEREndpoint            string                  `json:"ner_endpoint,omitempty"`
+	HybridEscalation       *HybridEscalationPolicy `json:"hybrid_escalation,omitempty"`
+}
+
+func sanitizeHybridEscalation(raw *HybridEscalationPolicy) (*HybridEscalationPolicy, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	runtime := strings.TrimSpace(raw.CloudPartnerRuntime)
+	if len(runtime) > 64 || hasControlChars(runtime) {
+		return nil, fmt.Errorf("%w: invalid cloud_partner_runtime", ErrInvalidInput)
+	}
+	model := strings.TrimSpace(raw.CloudPartnerModel)
+	if len(model) > 128 || hasControlChars(model) {
+		return nil, fmt.Errorf("%w: invalid cloud_partner_model", ErrInvalidInput)
+	}
+	return &HybridEscalationPolicy{
+		Enabled:             raw.Enabled,
+		CloudPartnerRuntime: runtime,
+		CloudPartnerModel:   model,
+		AutoEscalateComplex: raw.AutoEscalateComplex,
+		SilentLevel1:        raw.SilentLevel1,
+	}, nil
+}
+
+// NormalizeClassifierEngine resolves a valid classifier engine with backward
+// compatibility for configs that only persisted LocalClassifierEnabled.
+func NormalizeClassifierEngine(raw string, legacyEnabled bool) string {
+	trimmed := strings.TrimSpace(raw)
+	if _, ok := validClassifierEngines[trimmed]; ok {
+		return trimmed
+	}
+	if legacyEnabled {
+		return "hot_llm"
+	}
+	return "l1_only"
+}
+
+func isLoopbackNEREndpoint(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 256 || hasControlChars(trimmed) {
+		return false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(parsed.Hostname())), ".")
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // GlossaryEntry defines one user-protected term masked before cloud escalation.
@@ -167,7 +238,10 @@ func DefaultPrivacyRouterConfig(tenantID, computerID string) PrivacyRouterConfig
 			Mode:                   "standard",
 			BlockCategories:        []string{"PRIVATE_KEY", "CONTRACT", "SOURCE_CODE"},
 			MaxHighRiskBeforeBlock: 0,
-			LocalClassifierEnabled: true,
+			// Match Daemon's 24 GB Mac anti-OOM default: L1 deterministic +
+			// glossary only until the owner explicitly opts into L2.
+			LocalClassifierEnabled: false,
+			ClassifierEngine:       "l1_only",
 		},
 		Glossary: []GlossaryEntry{},
 		RoutingPolicies: map[string]TaskRoutingPolicy{
@@ -414,6 +488,10 @@ func clonePrivacyRouterConfig(cfg PrivacyRouterConfig) PrivacyRouterConfig {
 	} else {
 		out.Policy.BlockCategories = []string{}
 	}
+	if cfg.Policy.HybridEscalation != nil {
+		copied := *cfg.Policy.HybridEscalation
+		out.Policy.HybridEscalation = &copied
+	}
 	if cfg.Glossary != nil {
 		out.Glossary = append([]GlossaryEntry(nil), cfg.Glossary...)
 	} else {
@@ -441,7 +519,15 @@ func decodePrivacyRow(defaults PrivacyRouterConfig, row store.LocalPrivacyRouter
 			if policy.MaxHighRiskBeforeBlock >= 0 && policy.MaxHighRiskBeforeBlock <= maxHighRiskThreshold {
 				out.Policy.MaxHighRiskBeforeBlock = policy.MaxHighRiskBeforeBlock
 			}
-			out.Policy.LocalClassifierEnabled = policy.LocalClassifierEnabled
+			engine := NormalizeClassifierEngine(policy.ClassifierEngine, policy.LocalClassifierEnabled)
+			out.Policy.ClassifierEngine = engine
+			out.Policy.LocalClassifierEnabled = engine != "l1_only"
+			if trimmedNER := strings.TrimSpace(policy.NEREndpoint); trimmedNER != "" && isLoopbackNEREndpoint(trimmedNER) {
+				out.Policy.NEREndpoint = trimmedNER
+			}
+			if cleanedHybrid, err := sanitizeHybridEscalation(policy.HybridEscalation); err == nil && cleanedHybrid != nil {
+				out.Policy.HybridEscalation = cleanedHybrid
+			}
 			if policy.BlockCategories != nil {
 				cleaned := make([]string, 0, min(len(policy.BlockCategories), maxBlockCategories))
 				seen := make(map[string]struct{}, len(policy.BlockCategories))
@@ -534,7 +620,30 @@ func mergePrivacyConfig(defaults, incoming PrivacyRouterConfig) (PrivacyRouterCo
 			return PrivacyRouterConfig{}, fmt.Errorf("%w: unsupported privacy policy mode", ErrInvalidInput)
 		}
 		out.Policy.Mode = mode
-		out.Policy.LocalClassifierEnabled = incoming.Policy.LocalClassifierEnabled
+		trimmedEngine := strings.TrimSpace(incoming.Policy.ClassifierEngine)
+		if trimmedEngine != "" {
+			if _, ok := validClassifierEngines[trimmedEngine]; !ok {
+				return PrivacyRouterConfig{}, fmt.Errorf("%w: unsupported privacy classifier engine", ErrInvalidInput)
+			}
+			out.Policy.ClassifierEngine = trimmedEngine
+			out.Policy.LocalClassifierEnabled = trimmedEngine != "l1_only"
+		} else {
+			out.Policy.LocalClassifierEnabled = incoming.Policy.LocalClassifierEnabled
+			out.Policy.ClassifierEngine = NormalizeClassifierEngine("", incoming.Policy.LocalClassifierEnabled)
+		}
+		if trimmedNER := strings.TrimSpace(incoming.Policy.NEREndpoint); trimmedNER != "" {
+			if !isLoopbackNEREndpoint(trimmedNER) {
+				return PrivacyRouterConfig{}, fmt.Errorf("%w: ner_endpoint must be a loopback HTTP/HTTPS URL", ErrInvalidInput)
+			}
+			out.Policy.NEREndpoint = trimmedNER
+		} else {
+			out.Policy.NEREndpoint = ""
+		}
+		cleanedHybrid, err := sanitizeHybridEscalation(incoming.Policy.HybridEscalation)
+		if err != nil {
+			return PrivacyRouterConfig{}, err
+		}
+		out.Policy.HybridEscalation = cleanedHybrid
 		if incoming.Policy.MaxHighRiskBeforeBlock < 0 || incoming.Policy.MaxHighRiskBeforeBlock > maxHighRiskThreshold {
 			return PrivacyRouterConfig{}, fmt.Errorf("%w: max_high_risk_before_block out of range", ErrInvalidInput)
 		}

@@ -307,6 +307,10 @@ export type TeamHubMessageThreadSummary =
 export type TeamHubRoomRunStatus = components["schemas"]["RoomRunStatus"];
 export type TeamHubRunVisibilityKind =
   components["schemas"]["RoomRunVisibilityKind"];
+export type TeamHubRuntimeExecutionFailure =
+  components["schemas"]["AgentRuntimeExecutionFailure"];
+export type TeamHubTenantFailedRoomRun =
+  components["schemas"]["TenantFailedRoomRun"];
 /**
  * A Run status as the Room UI keys it: id is the Run ID, and revision is the
  * Run's last event ordinal, which only grows.
@@ -322,6 +326,9 @@ export interface TeamHubRunStatus {
   revision: number;
   queued?: boolean;
   stop_reason?: string;
+  attempt_count?: number;
+  finished_at?: string;
+  failure?: TeamHubRuntimeExecutionFailure;
   visibility_kind?: TeamHubRunVisibilityKind;
   queue_ahead?: number;
   visibility_title?: string;

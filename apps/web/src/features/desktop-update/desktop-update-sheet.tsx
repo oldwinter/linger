@@ -586,7 +586,11 @@ export function DesktopUpdateSheet({
                   data-voice-risk="confirm"
                   onClick={() => {
                     onInstall();
-                    onClose();
+                    if (
+                      !(state?.kind === "available" && state.downloadPending)
+                    ) {
+                      onClose();
+                    }
                   }}
                   type="button"
                 >

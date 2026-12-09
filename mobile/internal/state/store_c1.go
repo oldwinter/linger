@@ -529,9 +529,21 @@ func (s *AppStore) OpenDirectRoom(ctx context.Context, peerActorID string) (api.
 	return rm, nil
 }
 
-// DecideCard submits a decision for any of the 13 TeamHub Decision Card kinds
+// DecideCard submits a decision for any of the 14 TeamHub Decision Card kinds
 // and updates both Room Chat and Tab 2's Pending Approvals Inbox immediately.
 func (s *AppStore) DecideCard(ctx context.Context, roomID, decisionID string, req api.DecisionRequest) (api.Message, error) {
+	s.mu.RLock()
+	cachedCard := s.lookupDecisionCardLocked(decisionID)
+	curActorID := s.currentActorIDForTenantLocked()
+	s.mu.RUnlock()
+
+	sanitizedReq, gateErr := enforceCliActionDecisionGate(cachedCard, curActorID, time.Now(), req)
+	if gateErr != nil {
+		s.SetTransientError(gateErr.Error())
+		return api.Message{}, gateErr
+	}
+	req = sanitizedReq
+
 	client := s.Client()
 	if client == nil {
 		err := errors.New(i18n.T("state.err.not_connected"))
@@ -598,6 +610,101 @@ func (s *AppStore) DecideCard(ctx context.Context, roomID, decisionID string, re
 	s.mu.Unlock()
 	s.notify()
 	return updated, nil
+}
+
+func (s *AppStore) lookupDecisionCardLocked(decisionID string) *api.DecisionRequestedMessageCard {
+	id := strings.TrimSpace(decisionID)
+	if id == "" {
+		return nil
+	}
+	for i := range s.needsYouDecisions {
+		if s.needsYouDecisions[i].Card.DecisionID == id {
+			c := s.needsYouDecisions[i].Card
+			return &c
+		}
+	}
+	for i := range s.snoozedDecisions {
+		if s.snoozedDecisions[i].Card.DecisionID == id {
+			c := s.snoozedDecisions[i].Card
+			return &c
+		}
+	}
+	for i := range s.pendingDecisions {
+		if s.pendingDecisions[i].Card.DecisionID == id {
+			c := s.pendingDecisions[i].Card
+			return &c
+		}
+	}
+	for _, msgs := range s.roomMessages {
+		for i := range msgs {
+			if msgs[i].Card != nil && msgs[i].Card.DecisionID == id {
+				c := *msgs[i].Card
+				return &c
+			}
+		}
+	}
+	return nil
+}
+
+// currentActorIDForTenantLocked returns the active human actor ID for the current
+// tenant, failing closed ("") when tenantID is set but no actor matches it.
+func (s *AppStore) currentActorIDForTenantLocked() string {
+	if s.identity == nil || len(s.identity.Actors) == 0 {
+		return ""
+	}
+	tid := strings.TrimSpace(s.tenantID)
+	if tid != "" {
+		for _, a := range s.identity.Actors {
+			if a.TenantID == tid {
+				return strings.TrimSpace(a.ID)
+			}
+		}
+		return ""
+	}
+	return strings.TrimSpace(s.identity.Actors[0].ID)
+}
+
+// enforceCliActionDecisionGate provides defense-in-depth enforcement for Tier C
+// cli_action_confirmation decisions inside the Go core layer regardless of UI caller.
+func enforceCliActionDecisionGate(
+	card *api.DecisionRequestedMessageCard,
+	currentActorID string,
+	now time.Time,
+	req api.DecisionRequest,
+) (api.DecisionRequest, error) {
+	if card == nil || !strings.EqualFold(strings.TrimSpace(card.Kind), "cli_action_confirmation") {
+		return req, nil
+	}
+	verb := strings.ToLower(strings.TrimSpace(req.Decision))
+	if verb != "approve" && verb != "deny" {
+		return api.DecisionRequest{}, fmt.Errorf("cli_action_confirmation: unsupported decision verb %q", req.Decision)
+	}
+	ownerID := strings.TrimSpace(card.DecisionOwner.ID)
+	actorID := strings.TrimSpace(currentActorID)
+	if actorID == "" || ownerID == "" || actorID != ownerID {
+		return api.DecisionRequest{}, errors.New("cli_action_confirmation: only the decision owner can act on this confirmation")
+	}
+	if !IsDecisionPending(card.Status) {
+		return api.DecisionRequest{}, errors.New("cli_action_confirmation: confirmation is no longer pending")
+	}
+	if card.ExpiresAt != nil && !now.Before(*card.ExpiresAt) {
+		return api.DecisionRequest{}, errors.New("cli_action_confirmation: confirmation expired")
+	}
+	if verb == "approve" {
+		var view api.CliActionConfirmationDecisionView
+		if len(card.CliActionConfirmation) == 0 ||
+			json.Unmarshal(card.CliActionConfirmation, &view) != nil ||
+			strings.TrimSpace(view.ActionCode) == "" ||
+			strings.TrimSpace(view.Domain) == "" ||
+			strings.TrimSpace(view.ActionDigest) == "" {
+			return api.DecisionRequest{}, errors.New("cli_action_confirmation: server-frozen details unavailable")
+		}
+	}
+	// Never allow persistent remember/approval_scope on Tier C confirmations.
+	req.Decision = verb
+	req.Remember = false
+	req.ApprovalScope = ""
+	return req, nil
 }
 
 // RefreshNeedsYouInbox fetches the unified Needs You / Waiting / Snoozed inbox

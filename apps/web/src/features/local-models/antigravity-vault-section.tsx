@@ -36,7 +36,7 @@ const renameInputClassName =
   "h-8 w-full max-w-xs rounded-lg border border-border/70 bg-muted/45 px-2.5 text-sm text-foreground transition-[background-color,border-color,box-shadow] duration-150 placeholder:text-app-placeholder focus:border-foreground/20 focus:bg-card focus:shadow-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none";
 
 export function storageModeLabel(
-  mode: SubscriptionAccountStorageMode,
+  mode: SubscriptionAccountStorageMode | null | undefined,
   t: Translate,
 ): string {
   switch (mode) {
@@ -48,6 +48,10 @@ export function storageModeLabel(
       return t(m.subscriptionPoolStorageFileStore);
     case "isolated_home":
       return t(m.subscriptionPoolStorageIsolatedHome);
+    default: {
+      const raw: unknown = mode;
+      return typeof raw === "string" ? raw.trim() : "";
+    }
   }
 }
 
@@ -88,7 +92,9 @@ export function minBucketCooldownRemainingMs(
   return minRemaining;
 }
 
-function accountStatusTone(status: SubscriptionAccountStatus): string {
+function accountStatusTone(
+  status: SubscriptionAccountStatus | null | undefined,
+): string {
   switch (status) {
     case "ready":
       return "bg-[var(--app-status-success-surface)] text-[var(--app-status-success-text)]";
@@ -97,11 +103,13 @@ function accountStatusTone(status: SubscriptionAccountStatus): string {
     case "auth_expired":
       return "bg-[var(--app-status-danger-surface)] text-[var(--app-status-danger-text)]";
     case "disabled":
+    default:
       return "bg-muted text-muted-foreground";
   }
 }
 
-function formatCompactTokens(value: number): string {
+function formatCompactTokens(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "0";
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
   if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
   return String(value);
@@ -192,6 +200,8 @@ export function AntigravityNativeVaultCard({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const cardRef = useRef<HTMLDivElement>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
+  const isRenameComposingRef = useRef(false);
   const activeGuardHintId = useId();
 
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
@@ -203,14 +213,21 @@ export function AntigravityNativeVaultCard({
   const [removeError, setRemoveError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  useEffect(() => {
+    if (!renamingId) return;
+    isRenameComposingRef.current = false;
+    renameInputRef.current?.focus();
+    renameInputRef.current?.select();
+  }, [renamingId]);
+
   const query = useQuery({
     ...antigravityAccountsQueryOptions(client, tenantId, computerId),
     enabled: Boolean(computerId),
   });
 
   const vault = query.data;
-  const accounts = vault?.accounts ?? [];
-  const currentAccount = vault?.current_account;
+  const accounts = Array.isArray(vault?.accounts) ? vault.accounts : [];
+  const currentAccount = vault?.current_account ?? null;
   const canMutate = Boolean(computerId && !disabled && !offline);
 
   const activeCooldownRemainingMs = accounts.reduce<number | null>(
@@ -278,15 +295,18 @@ export function AntigravityNativeVaultCard({
     onSuccess: (updated) => {
       setFeedbackError(null);
       applyUpdatedVault(updated);
-      const savedAccount = updated.accounts.find(
-        (acct) => acct.id === updated.target_account_id || acct.is_active,
+      const updatedAccounts = Array.isArray(updated?.accounts)
+        ? updated.accounts
+        : [];
+      const savedAccount = updatedAccounts.find(
+        (acct) => acct.id === updated?.target_account_id || acct.is_active,
       );
       const accountLabel =
         savedAccount?.display_name ??
-        updated.current_account.display_name ??
-        updated.current_account.email ??
+        updated?.current_account?.display_name ??
+        updated?.current_account?.email ??
         t(m.antigravityVaultCurrentUnknown);
-      const notice = updated.deduplicated
+      const notice = updated?.deduplicated
         ? t(m.antigravityVaultUpdatedSnapshotNotice, { label: accountLabel })
         : t(m.antigravityVaultSavedNotice, { label: accountLabel });
       setStatusNotice(notice);
@@ -412,7 +432,9 @@ export function AntigravityNativeVaultCard({
     updateMutation.isPending ||
     deleteMutation.isPending;
 
-  const statusLabel = (status: SubscriptionAccountStatus): string => {
+  const statusLabel = (
+    status: SubscriptionAccountStatus | null | undefined,
+  ): string => {
     switch (status) {
       case "ready":
         return t(m.subscriptionPoolStatusReady);
@@ -422,6 +444,11 @@ export function AntigravityNativeVaultCard({
         return t(m.subscriptionPoolStatusAuthExpired);
       case "disabled":
         return t(m.subscriptionPoolStatusDisabled);
+      default: {
+        const rawValue: unknown = status;
+        const raw = typeof rawValue === "string" ? rawValue.trim() : "";
+        return raw || t(m.subscriptionPoolStatusDisabled);
+      }
     }
   };
 
@@ -452,7 +479,14 @@ export function AntigravityNativeVaultCard({
     query.error instanceof TeamHubError &&
     query.error.code === "ANTIGRAVITY_VAULT_UNSUPPORTED";
 
-  const activeStorageMode = currentAccount?.storage_mode ?? vault?.storage_mode;
+  const activeStorageModeLabel = storageModeLabel(
+    currentAccount?.storage_mode ?? vault?.storage_mode,
+    t,
+  );
+  const currentStorageModeLabel = storageModeLabel(
+    currentAccount?.storage_mode,
+    t,
+  );
 
   const currentAccountTitle =
     currentAccount?.display_name ??
@@ -474,9 +508,9 @@ export function AntigravityNativeVaultCard({
               <h3 className="text-base font-medium text-foreground">
                 {t(m.antigravityVaultHeading)}
               </h3>
-              {activeStorageMode ? (
+              {activeStorageModeLabel ? (
                 <span className="rounded-full bg-muted px-2.5 py-0.5 font-mono text-[11px] font-medium text-muted-foreground">
-                  {storageModeLabel(activeStorageMode, t)}
+                  {activeStorageModeLabel}
                 </span>
               ) : null}
             </div>
@@ -533,12 +567,15 @@ export function AntigravityNativeVaultCard({
               </div>
               {currentAccount.present ? (
                 <div className="mt-1 flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-medium text-foreground">
+                  <span
+                    className="min-w-0 max-w-full truncate text-sm font-medium text-foreground"
+                    title={currentAccountTitle ?? undefined}
+                  >
                     {currentAccountTitle}
                   </span>
                   {currentAccount.email &&
                   currentAccount.email !== currentAccountTitle ? (
-                    <span className="text-xs text-muted-foreground">
+                    <span className="break-all text-xs text-muted-foreground">
                       {currentAccount.email}
                     </span>
                   ) : null}
@@ -561,9 +598,11 @@ export function AntigravityNativeVaultCard({
                 </p>
               )}
             </div>
-            <span className="shrink-0 rounded-full bg-card px-2.5 py-0.5 font-mono text-[11px] text-muted-foreground shadow-outline">
-              {storageModeLabel(currentAccount.storage_mode, t)}
-            </span>
+            {currentStorageModeLabel ? (
+              <span className="shrink-0 rounded-full bg-card px-2.5 py-0.5 font-mono text-[11px] text-muted-foreground shadow-outline">
+                {currentStorageModeLabel}
+              </span>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -635,6 +674,15 @@ export function AntigravityNativeVaultCard({
             const isSwitchingThis =
               selectMutation.isPending &&
               selectMutation.variables?.id === account.id;
+            const accountStorageLabel = storageModeLabel(
+              account.storage_mode,
+              t,
+            );
+            const usageRequests =
+              typeof account.usage?.requests === "number" &&
+              Number.isFinite(account.usage.requests)
+                ? account.usage.requests
+                : 0;
 
             return (
               <div
@@ -660,7 +708,32 @@ export function AntigravityNativeVaultCard({
                           onChange={(event) =>
                             setRenameValue(event.target.value)
                           }
+                          onCompositionEnd={() => {
+                            isRenameComposingRef.current = false;
+                          }}
+                          onCompositionStart={() => {
+                            isRenameComposingRef.current = true;
+                          }}
+                          onKeyDown={(event) => {
+                            if (
+                              isRenameComposingRef.current ||
+                              event.nativeEvent.isComposing ||
+                              event.keyCode === 229
+                            ) {
+                              if (event.key === "Enter") {
+                                event.preventDefault();
+                              }
+                              return;
+                            }
+                            if (event.key === "Escape") {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              setRenamingId(null);
+                              setRenameValue("");
+                            }
+                          }}
                           placeholder={t(m.antigravityVaultRenamePlaceholder)}
+                          ref={renameInputRef}
                           required
                           type="text"
                           value={renameValue}
@@ -690,7 +763,10 @@ export function AntigravityNativeVaultCard({
                       </form>
                     ) : (
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-medium text-foreground">
+                        <span
+                          className="min-w-0 max-w-full truncate text-sm font-medium text-foreground"
+                          title={account.display_name}
+                        >
                           {account.display_name}
                         </span>
                         <span className="font-mono text-[11px] text-muted-foreground">
@@ -716,9 +792,11 @@ export function AntigravityNativeVaultCard({
                             {statusLabel(account.status)}
                           </span>
                         ) : null}
-                        <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
-                          {storageModeLabel(account.storage_mode, t)}
-                        </span>
+                        {accountStorageLabel ? (
+                          <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                            {accountStorageLabel}
+                          </span>
+                        ) : null}
                       </div>
                     )}
 
@@ -729,12 +807,12 @@ export function AntigravityNativeVaultCard({
                       <span>
                         {t(m.subscriptionPoolUsageLine, {
                           input: formatCompactTokens(
-                            account.usage.input_tokens,
+                            account.usage?.input_tokens ?? 0,
                           ),
                           output: formatCompactTokens(
-                            account.usage.output_tokens,
+                            account.usage?.output_tokens ?? 0,
                           ),
-                          requests: String(account.usage.requests),
+                          requests: String(usageRequests),
                         })}
                       </span>
                     </div>

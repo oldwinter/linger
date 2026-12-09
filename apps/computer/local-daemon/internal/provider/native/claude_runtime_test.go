@@ -1,15 +1,19 @@
 package native
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -176,13 +180,16 @@ func TestClaudeFailureCodeComesFromTheAssistantAPIError(t *testing.T) {
 
 func TestClaudeResumeRefusalIsStructural(t *testing.T) {
 	const id = "12345678-1234-4234-8234-123456789012"
-	missing := `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"stop_reason":null,"session_id":"` + id + `","errors":["No conversation found with session ID: ` + id + `"]}`
-	_, outcome := claudeFinish(t, claudeStart(t, claudeFramesProfile(t, "frames", []string{missing}, nil), "hello", RunSpec{ResumeID: id}), 10*time.Second)
+	// Structural refusal before init (without the missing-session self-heal text)
+	// still surfaces ResumeRefused + FailureCode=session_not_found.
+	refused := `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"stop_reason":null,"session_id":"` + id + `","errors":["Session state rejected before init"]}`
+	_, outcome := claudeFinish(t, claudeStart(t, claudeFramesProfile(t, "frames", []string{refused}, nil), "hello", RunSpec{ResumeID: id}), 10*time.Second)
 	if outcome.Status != statusFailed || !outcome.ResumeRefused || outcome.SessionID != "" || outcome.FailureCode != "session_not_found" {
-		t.Fatalf("missing conversation = %+v", outcome)
+		t.Fatalf("refused conversation = %+v", outcome)
 	}
 	// Once init confirmed the resumed session, a later failure is ordinary
-	// whatever its text says.
+	// whatever its text says (including "No conversation found with session ID").
+	missing := `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"stop_reason":null,"session_id":"` + id + `","errors":["No conversation found with session ID: ` + id + `"]}`
 	confirmed := []string{`{"type":"system","subtype":"init","session_id":"` + id + `"}`, missing}
 	_, outcome = claudeFinish(t, claudeStart(t, claudeFramesProfile(t, "frames", confirmed, nil), "hello", RunSpec{ResumeID: id}), 10*time.Second)
 	if outcome.Status != statusFailed || outcome.ResumeRefused || outcome.SessionID != id || outcome.FailureCode != "" {
@@ -508,4 +515,274 @@ func TestClaudeReadOnlySweepArgvAndManagedSettings(t *testing.T) {
 	if string(decoded.Request.Skills) != "[]" {
 		t.Fatalf("read_only_sweep initialize skills = %s, want []", decoded.Request.Skills)
 	}
+}
+
+const claudeSelfHealFakeKey = "CLAUDE_SELF_HEAL_FAKE_MODE"
+
+func init() {
+	if mode := os.Getenv(claudeSelfHealFakeKey); mode != "" {
+		os.Exit(claudeSelfHealFakeMain(mode))
+	}
+}
+
+func claudeSelfHealFakeMain(mode string) int {
+	dir := os.Getenv("CLAUDE_SELF_HEAL_DIR")
+	if dir != "" {
+		if f, err := os.OpenFile(filepath.Join(dir, "spawns.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+			raw, _ := json.Marshal(os.Args[1:])
+			_, _ = fmt.Fprintln(f, string(raw))
+			_ = f.Close()
+		}
+	}
+	resumeVals := claudeFlagValue(os.Args[1:], "--resume")
+	sessionVals := claudeFlagValue(os.Args[1:], "--session-id")
+
+	switch mode {
+	case "stderr-session-not-found":
+		if len(resumeVals) > 0 {
+			fmt.Fprintf(os.Stderr, "No conversation found with session ID: %s\n", resumeVals[0])
+			return 1
+		}
+	case "json-and-stderr-session-not-found":
+		if len(resumeVals) > 0 {
+			fmt.Fprintf(os.Stderr, "No conversation found with session ID: %s\n", resumeVals[0])
+			out := bufio.NewWriter(os.Stdout)
+			in := bufio.NewReaderSize(os.Stdin, 1<<20)
+			if line, err := in.ReadString('\n'); err == nil && line != "" {
+				var req claudeFakeFrame
+				if json.Unmarshal([]byte(line), &req) == nil && req.Type == "control_request" {
+					resp, _ := json.Marshal(map[string]any{
+						"type": "control_response",
+						"response": map[string]any{
+							"subtype":    "success",
+							"request_id": req.RequestID,
+							"response":   map[string]any{},
+						},
+					})
+					_, _ = out.Write(resp)
+					_ = out.WriteByte('\n')
+					_ = out.Flush()
+				}
+			}
+			_, _ = in.ReadString('\n')
+			errFrame, _ := json.Marshal(map[string]any{
+				"type":        "result",
+				"subtype":     "error_during_execution",
+				"is_error":    true,
+				"num_turns":   0,
+				"stop_reason": nil,
+				"session_id":  resumeVals[0],
+				"errors":      []string{"No conversation found with session ID: " + resumeVals[0]},
+			})
+			_, _ = out.Write(errFrame)
+			_ = out.WriteByte('\n')
+			_ = out.Flush()
+			return 1
+		}
+	case "always-fail-session-not-found":
+		fmt.Fprintln(os.Stderr, "No conversation found with session ID: permanent-failure")
+		return 1
+	case "non-session-error":
+		fmt.Fprintln(os.Stderr, "fatal: authentication failed")
+		return 1
+	default:
+		return 2
+	}
+
+	// Fresh --session-id attempt succeeds.
+	assignedID := ""
+	if len(sessionVals) > 0 {
+		assignedID = sessionVals[0]
+	}
+	in := bufio.NewReaderSize(os.Stdin, 1<<20)
+	out := bufio.NewWriter(os.Stdout)
+	emit := func(v any) {
+		raw, _ := json.Marshal(v)
+		_, _ = out.Write(raw)
+		_ = out.WriteByte('\n')
+		_ = out.Flush()
+	}
+	for {
+		line, err := in.ReadString('\n')
+		if err != nil && line == "" {
+			return 0
+		}
+		var frame claudeFakeFrame
+		if json.Unmarshal([]byte(line), &frame) != nil {
+			continue
+		}
+		switch frame.Type {
+		case "control_request":
+			emit(map[string]any{
+				"type": "control_response",
+				"response": map[string]any{
+					"subtype":    "success",
+					"request_id": frame.RequestID,
+					"response":   map[string]any{},
+				},
+			})
+		case "user":
+			emit(map[string]any{
+				"type":       "system",
+				"subtype":    "init",
+				"session_id": assignedID,
+			})
+			emit(map[string]any{
+				"type": "assistant",
+				"message": map[string]any{
+					"id":      "msg-recovered",
+					"role":    "assistant",
+					"content": []any{map[string]any{"type": "text", "text": "recovered after prune"}},
+				},
+			})
+			emit(map[string]any{
+				"type":            "result",
+				"subtype":         "success",
+				"is_error":        false,
+				"terminal_reason": "completed",
+				"result":          "recovered after prune",
+				"session_id":      assignedID,
+			})
+			return 0
+		}
+	}
+}
+
+func claudeSelfHealProfile(t *testing.T, mode, spawnDir, sessionRoot string, logger *slog.Logger) Profile {
+	t.Helper()
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		claudeSelfHealFakeKey:  mode,
+		"CLAUDE_SELF_HEAL_DIR": spawnDir,
+	}
+	if sessionRoot != "" {
+		env[claudeSessionRoot] = sessionRoot
+	}
+	return Profile{Program: program, Env: env, Logger: logger}
+}
+
+func claudeReadSpawnArgvs(t *testing.T, spawnDir string) [][]string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(spawnDir, "spawns.jsonl"))
+	if err != nil {
+		t.Fatalf("read spawns.jsonl: %v", err)
+	}
+	var out [][]string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var argv []string
+		if err := json.Unmarshal([]byte(line), &argv); err != nil {
+			t.Fatalf("decode spawn argv %q: %v", line, err)
+		}
+		out = append(out, argv)
+	}
+	return out
+}
+
+func TestClaudeSelfHealsSessionNotFoundWithFreshSession(t *testing.T) {
+	const staleID = "774cea04-2c61-4e4d-8b55-49c5a94d5b0f"
+
+	for _, mode := range []string{"stderr-session-not-found", "json-and-stderr-session-not-found"} {
+		t.Run(mode, func(t *testing.T) {
+			spawnDir := t.TempDir()
+			sessionRoot := claudePrivateRoot(t)
+			if err := claudeWriteMarker(sessionRoot, staleID, "old prompt"); err != nil {
+				t.Fatal(err)
+			}
+			var logBuf bytes.Buffer
+			var logMu sync.Mutex
+			logger := slog.New(slog.NewTextHandler(&lockedTestWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+			profile := claudeSelfHealProfile(t, mode, spawnDir, sessionRoot, logger)
+			run := claudeStart(t, profile, "hello after restart", RunSpec{
+				ResumeID:          staleID,
+				ResumeRequired:    true,
+				SystemPrompt:      "fresh prompt",
+				ExposeTurnStarted: true,
+			})
+			events, outcome := claudeFinish(t, run, 15*time.Second)
+
+			if outcome.Status != statusCompleted || outcome.Output != "recovered after prune" || outcome.FailureCode != "" || outcome.ResumeRefused || !outcome.ExitConfirmed {
+				t.Fatalf("outcome = %+v, want completed self-healed run", outcome)
+			}
+			if outcome.SessionID == "" || outcome.SessionID == staleID || !claudeCanonicalUUID(outcome.SessionID) {
+				t.Fatalf("outcome.SessionID = %q, want new canonical UUID != %q", outcome.SessionID, staleID)
+			}
+			var starts []Event
+			for _, ev := range events {
+				if ev.Kind == EventStatus && ev.TurnID != "" {
+					starts = append(starts, ev)
+				}
+			}
+			if len(starts) != 1 || starts[0].SessionID != outcome.SessionID {
+				t.Fatalf("turn-started events = %+v, want single start on %q", starts, outcome.SessionID)
+			}
+
+			spawns := claudeReadSpawnArgvs(t, spawnDir)
+			if len(spawns) != 2 {
+				t.Fatalf("spawn count = %d, want 2 (stale resume + fresh retry)", len(spawns))
+			}
+			if got := claudeFlagValue(spawns[0], "--resume"); len(got) != 1 || got[0] != staleID {
+				t.Fatalf("attempt 1 --resume = %v, want [%s]", got, staleID)
+			}
+			if got := claudeFlagValue(spawns[1], "--resume"); len(got) != 0 {
+				t.Fatalf("attempt 2 unexpectedly passed --resume = %v", got)
+			}
+			if got := claudeFlagValue(spawns[1], "--session-id"); len(got) != 1 || got[0] != outcome.SessionID {
+				t.Fatalf("attempt 2 --session-id = %v, want [%s]", got, outcome.SessionID)
+			}
+			if _, err := os.Lstat(claudeMarkerPath(sessionRoot, staleID)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("stale marker was not cleaned up: err=%v", err)
+			}
+			if marker, err := claudeReadMarker(sessionRoot, outcome.SessionID); err != nil || !marker.exists || marker.prompt != "fresh prompt" {
+				t.Fatalf("new marker = %+v err=%v", marker, err)
+			}
+			logMu.Lock()
+			gotLog := logBuf.String()
+			logMu.Unlock()
+			if !strings.Contains(gotLog, "claude.session.dropped_stale_created_new") ||
+				!strings.Contains(gotLog, "stale_session_id="+staleID) ||
+				!strings.Contains(gotLog, "new_session_id="+outcome.SessionID) ||
+				!strings.Contains(gotLog, "reason=session_not_found") {
+				t.Fatalf("expected structured WARN log, got:\n%s", gotLog)
+			}
+		})
+	}
+
+	t.Run("retries_at_most_once_if_fallback_also_fails", func(t *testing.T) {
+		spawnDir := t.TempDir()
+		profile := claudeSelfHealProfile(t, "always-fail-session-not-found", spawnDir, "", claudeQuietLogger())
+		run := claudeStart(t, profile, "hello", RunSpec{
+			ResumeID:       staleID,
+			ResumeRequired: true,
+		})
+		_, outcome := claudeFinish(t, run, 15*time.Second)
+		if outcome.Status != statusFailed || !outcome.ExitConfirmed {
+			t.Fatalf("outcome = %+v, want failed with confirmed exit", outcome)
+		}
+		if spawns := claudeReadSpawnArgvs(t, spawnDir); len(spawns) != 2 {
+			t.Fatalf("spawn count = %d, want exactly 2 (one fallback retry)", len(spawns))
+		}
+	})
+
+	t.Run("non_session_not_found_error_does_not_retry", func(t *testing.T) {
+		spawnDir := t.TempDir()
+		profile := claudeSelfHealProfile(t, "non-session-error", spawnDir, "", claudeQuietLogger())
+		run := claudeStart(t, profile, "hello", RunSpec{
+			ResumeID:       staleID,
+			ResumeRequired: true,
+		})
+		_, outcome := claudeFinish(t, run, 15*time.Second)
+		if outcome.Status != statusFailed || !outcome.ExitConfirmed {
+			t.Fatalf("outcome = %+v, want failed with confirmed exit", outcome)
+		}
+		if spawns := claudeReadSpawnArgvs(t, spawnDir); len(spawns) != 1 {
+			t.Fatalf("spawn count = %d, want 1 (must not retry non-session error)", len(spawns))
+		}
+	})
 }

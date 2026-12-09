@@ -10,8 +10,14 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type MouseEvent, useEffect, useReducer, useRef } from "react";
-import { useNavigate } from "react-router";
+import {
+  type MouseEvent,
+  useEffect,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+} from "react";
+import { useLocation, useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -83,6 +89,7 @@ interface RenameState {
 
 interface RecapState {
   archive: boolean;
+  directRoomId: string;
   error: string | null;
   summary: string;
   target: SideChatTarget;
@@ -104,7 +111,7 @@ type StripUiAction =
   | { kind: "set-rename-draft"; draft: string }
   | { kind: "cancel-rename" }
   | { kind: "clear-rename-if-archived"; ids: ReadonlySet<string> }
-  | { kind: "open-recap"; target: SideChatTarget }
+  | { kind: "open-recap"; directRoomId: string; target: SideChatTarget }
   | { kind: "set-recap-summary"; summary: string }
   | { kind: "set-recap-archive"; archive: boolean }
   | { kind: "set-recap-error"; error: string | null }
@@ -171,6 +178,7 @@ function stripUiReducer(
         contextMenu: null,
         recap: {
           archive: true,
+          directRoomId: action.directRoomId,
           error: null,
           summary: "",
           target: action.target,
@@ -197,6 +205,16 @@ function roomChatHref(tenantId: string, roomId: string) {
   return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`;
 }
 
+function roomIdFromPathname(pathname: string): string | null {
+  const match = pathname.match(/^\/t\/[^/]+\/rooms\/([^/]+)(?:\/|$)/);
+  if (!match?.[1]) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
 export function SideChatStrip({
   canCreate,
   creating,
@@ -209,6 +227,7 @@ export function SideChatStrip({
 }: SideChatStripProps) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const location = useLocation();
   const navigate = useNavigate();
   const t = useT();
   const isSideChat = Boolean(currentRoom.side_chat_of_room_id);
@@ -229,11 +248,39 @@ export function SideChatStrip({
   const [ui, dispatch] = useReducer(stripUiReducer, INITIAL_STRIP_UI_STATE);
   const archivedMenuRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
+  const currentRoomIdRef = useRef(currentRoom.id);
+  const currentPathnameRef = useRef(location.pathname);
+  const activeItemsRef = useRef(activeItems);
+  const renameSubmittingRef = useRef(false);
+
+  useLayoutEffect(() => {
+    currentRoomIdRef.current = currentRoom.id;
+    currentPathnameRef.current = location.pathname;
+    activeItemsRef.current = activeItems;
+  });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  function resolveLiveRoomId(): string | null {
+    if (!mountedRef.current) return null;
+    const pathname = currentPathnameRef.current;
+    const fromPath = roomIdFromPathname(pathname);
+    if (fromPath) return fromPath;
+    if (pathname.startsWith("/t/")) return null;
+    return currentRoomIdRef.current;
+  }
 
   const archivedOpen = ui.archivedMenuRoomId === currentRoom.id;
   const activeRename = ui.rename?.roomId === currentRoom.id ? ui.rename : null;
   const activeContextMenu =
     ui.contextMenu?.roomId === currentRoom.id ? ui.contextMenu : null;
+  const activeRecap = ui.recap?.directRoomId === directRoomId ? ui.recap : null;
   const renameTargetId = activeRename?.target.id ?? null;
 
   useEffect(() => {
@@ -294,12 +341,15 @@ export function SideChatStrip({
           message: t(sideChatMessages.archivedNotice),
           tone: "neutral",
         });
-        const nextRoomId = resolveNextRoomIdAfterClose(
-          activeItems,
-          new Set([updated.id]),
-          currentRoom.id,
-          directRoomId,
-        );
+        const liveRoomId = resolveLiveRoomId();
+        const nextRoomId = liveRoomId
+          ? resolveNextRoomIdAfterClose(
+              activeItemsRef.current,
+              new Set([updated.id]),
+              liveRoomId,
+              directRoomId,
+            )
+          : null;
         if (nextRoomId) {
           void navigate(roomChatHref(tenantId, nextRoomId));
         }
@@ -309,6 +359,9 @@ export function SideChatStrip({
           tone: "success",
         });
       }
+    },
+    onSettled: () => {
+      renameSubmittingRef.current = false;
     },
     onError: () => {
       showToast({
@@ -348,12 +401,15 @@ export function SideChatStrip({
             queryKey: roomQueryKey(tenantId, id),
           });
         }
-        const nextRoomId = resolveNextRoomIdAfterClose(
-          activeItems,
-          archivedSet,
-          currentRoom.id,
-          directRoomId,
-        );
+        const liveRoomId = resolveLiveRoomId();
+        const nextRoomId = liveRoomId
+          ? resolveNextRoomIdAfterClose(
+              activeItemsRef.current,
+              archivedSet,
+              liveRoomId,
+              directRoomId,
+            )
+          : null;
         if (nextRoomId) {
           void navigate(roomChatHref(tenantId, nextRoomId));
         }
@@ -414,9 +470,11 @@ export function SideChatStrip({
         message: t(sideChatMessages.recapSuccess),
         tone: "success",
       });
+      const liveRoomId = resolveLiveRoomId();
       if (
         result.side_chat.archived_at &&
-        variables.sideChatId === currentRoom.id
+        liveRoomId &&
+        variables.sideChatId === liveRoomId
       ) {
         void navigate(roomChatHref(tenantId, directRoomId));
       }
@@ -436,7 +494,7 @@ export function SideChatStrip({
     },
   });
 
-  if (!isSideChat && allItems.length === 0) {
+  if (!isSideChat && activeItems.length === 0) {
     return null;
   }
 
@@ -444,12 +502,19 @@ export function SideChatStrip({
   const mutating = updateMutation.isPending || batchArchiveMutation.isPending;
 
   function submitRename() {
-    if (!activeRename) return;
+    if (
+      !activeRename ||
+      updateMutation.isPending ||
+      renameSubmittingRef.current
+    ) {
+      return;
+    }
     const trimmed = activeRename.draft.trim();
     if (!trimmed || trimmed === activeRename.target.title) {
       dispatch({ kind: "cancel-rename" });
       return;
     }
+    renameSubmittingRef.current = true;
     updateMutation.mutate({
       sideChatId: activeRename.target.id,
       title: trimmed,
@@ -563,6 +628,7 @@ export function SideChatStrip({
         label: t(sideChatMessages.recapAction),
         onSelect: () =>
           dispatch({
+            directRoomId,
             kind: "open-recap",
             target: { id: item.id, title: item.title },
           }),
@@ -631,7 +697,7 @@ export function SideChatStrip({
           <button
             aria-current={!isSideChat ? "page" : undefined}
             className={cn(
-              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:h-7 pointer-coarse:h-9",
               !isSideChat
                 ? "bg-primary/12 text-foreground shadow-xs ring-1 ring-primary/25"
                 : "bg-transparent text-app-muted hover:bg-app-hover hover:text-foreground",
@@ -733,7 +799,7 @@ export function SideChatStrip({
         {canCreate ? (
           <button
             aria-label={t(sideChatMessages.newSideChatAria)}
-            className="inline-flex size-7 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+            className="inline-flex size-9 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 sm:size-7 pointer-coarse:size-9"
             data-testid="side-chat-strip-add"
             disabled={creating}
             onClick={onCreateSideChat}
@@ -843,6 +909,8 @@ export function SideChatStrip({
                       return;
                     }
                     if (event.key === "Escape") {
+                      event.preventDefault();
+                      event.stopPropagation();
                       dispatch({ kind: "cancel-rename" });
                     }
                   }}
@@ -903,6 +971,7 @@ export function SideChatStrip({
                   disabled={currentRoom.direct_peer_active === false}
                   onClick={() =>
                     dispatch({
+                      directRoomId,
                       kind: "open-recap",
                       target: {
                         id: currentRoom.id,
@@ -974,7 +1043,7 @@ export function SideChatStrip({
         />
       ) : null}
 
-      {ui.recap ? (
+      {activeRecap ? (
         <ModalDialog
           description={t(sideChatMessages.recapDialogDescription)}
           footer={
@@ -991,11 +1060,10 @@ export function SideChatStrip({
                 disabled={recapMutation.isPending}
                 loading={recapMutation.isPending}
                 onClick={() => {
-                  if (!ui.recap) return;
                   recapMutation.mutate({
-                    archive: ui.recap.archive,
-                    sideChatId: ui.recap.target.id,
-                    summary: ui.recap.summary,
+                    archive: activeRecap.archive,
+                    sideChatId: activeRecap.target.id,
+                    summary: activeRecap.summary,
                   });
                 }}
                 tone="primary"
@@ -1008,13 +1076,13 @@ export function SideChatStrip({
           size="sm"
           title={t(sideChatMessages.recapDialogTitle)}
         >
-          <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-3 px-5 py-4">
             <p
               className="truncate text-xs font-medium text-app-muted"
               data-testid="side-chat-recap-target"
-              title={ui.recap.target.title}
+              title={activeRecap.target.title}
             >
-              {ui.recap.target.title}
+              {activeRecap.target.title}
             </p>
             <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
               <span>{t(sideChatMessages.recapSummaryLabel)}</span>
@@ -1029,12 +1097,12 @@ export function SideChatStrip({
                   })
                 }
                 placeholder={t(sideChatMessages.recapSummaryPlaceholder)}
-                value={ui.recap.summary}
+                value={activeRecap.summary}
               />
             </label>
             <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
               <input
-                checked={ui.recap.archive}
+                checked={activeRecap.archive}
                 className="size-4 rounded border-border accent-primary"
                 data-testid="side-chat-recap-archive-checkbox"
                 onChange={(event) =>
@@ -1047,9 +1115,9 @@ export function SideChatStrip({
               />
               <span>{t(sideChatMessages.recapArchiveCheckbox)}</span>
             </label>
-            {ui.recap.error ? (
+            {activeRecap.error ? (
               <p className="text-xs text-destructive" role="alert">
-                {ui.recap.error}
+                {activeRecap.error}
               </p>
             ) : null}
           </div>
@@ -1087,7 +1155,7 @@ function SideChatTabPill({
   return (
     <div
       className={cn(
-        "group relative inline-flex h-7 shrink-0 items-center rounded-full text-xs font-medium transition-colors duration-150",
+        "group relative inline-flex h-9 shrink-0 items-center rounded-full text-xs font-medium transition-colors duration-150 sm:h-7 pointer-coarse:h-9",
         active
           ? "bg-primary/12 text-foreground shadow-xs ring-1 ring-primary/25"
           : "bg-muted/50 text-app-muted hover:bg-app-hover hover:text-foreground",
@@ -1154,10 +1222,10 @@ function SideChatTabPill({
         <button
           aria-label={t(sideChatMessages.closeTabAria, { title: item.title })}
           className={cn(
-            "mr-1 inline-flex size-4 shrink-0 items-center justify-center rounded-full text-app-muted transition-[opacity,background-color,color] duration-150 hover:bg-foreground/10 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40",
+            "inline-flex size-9 shrink-0 items-center justify-center rounded-full text-app-muted transition-[opacity,background-color,color] duration-150 hover:bg-foreground/10 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40 sm:size-7 pointer-coarse:size-9",
             active
-              ? "opacity-75 hover:opacity-100"
-              : "opacity-0 group-hover:opacity-80 group-focus-within:opacity-80 hover:!opacity-100",
+              ? "opacity-80 hover:opacity-100"
+              : "opacity-80 sm:opacity-0 sm:group-hover:opacity-80 sm:group-focus-within:opacity-80 pointer-coarse:opacity-80 hover:!opacity-100",
           )}
           data-testid={`side-chat-tab-close-${item.id}`}
           data-voice-close=""
@@ -1171,7 +1239,7 @@ function SideChatTabPill({
           title={t(sideChatMessages.closeAction)}
           type="button"
         >
-          <Icon icon={Cancel01Icon} size={11} />
+          <Icon icon={Cancel01Icon} size={12} />
         </button>
       ) : null}
     </div>

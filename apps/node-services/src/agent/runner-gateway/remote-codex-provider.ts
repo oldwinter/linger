@@ -111,6 +111,8 @@ export interface RemoteRuntimeProviderOptions {
   readonly logger?: AgentLogger;
   readonly target: RemoteRuntimeTarget;
   readonly runtime: RuntimeConfig;
+  /** Initial per-Side-Chat reasoning effort override for pre-run preparation. */
+  readonly reasoningEffortOverride?: RuntimeConfig["reasoning_effort"];
   /** Selected prompt sizing tier for Runtime wrappers. */
   readonly instructionTier?: InstructionTier;
   /** Enables Runtime stop-hook checks on this Context's Runs and prepares. */
@@ -160,6 +162,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
     options: ProviderCompactOptions,
   ) => Promise<ProviderCompactResult>;
   #sessionOptions?: SessionOptions;
+  #prepareReasoningEffortOverride?: RuntimeConfig["reasoning_effort"];
   #capacityPermit?: RunnerCapacityPermit;
   readonly #closed = new AbortController();
 
@@ -200,6 +203,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
     this.#logger = options.logger;
     this.#target = options.target;
     this.#runtime = options.runtime;
+    this.#prepareReasoningEffortOverride = options.reasoningEffortOverride;
     this.#instructionTier = options.instructionTier;
     this.#stopHook = options.stopHook === true;
     this.#contextRunResources = options.contextRunResources;
@@ -509,10 +513,11 @@ export class RemoteRuntimeProvider implements AgentProvider {
         ...spec,
         signal,
       });
+      this.#prepareReasoningEffortOverride = spec.reasoningEffortOverride;
       operation = await this.#start(
         {
           kind: "run.start",
-          runtime: this.#runtime,
+          runtime: this.#runtimeForEffort(spec.reasoningEffortOverride),
           session_options: this.#requireSessionOptions(),
           session: mutableSession,
           ...(spec.previousSession
@@ -581,6 +586,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
         throw localRunFailure(error, false, this.#runtime.type);
       }
     }
+    let replacedSession: OpaqueObject | undefined;
     if (mutableSession.threadId === "") {
       const checkpoint = first.value.session;
       if (
@@ -599,6 +605,29 @@ export class RemoteRuntimeProvider implements AgentProvider {
         });
       }
       replaceOpaqueObject(mutableSession, checkpoint);
+    } else if (
+      first.value.session?.canYield === true &&
+      typeof first.value.session.threadId === "string" &&
+      first.value.session.threadId.trim()
+    ) {
+      const reportedId = first.value.session.threadId;
+      if (
+        this.#runtime.type === "antigravity" &&
+        typeof mutableSession.threadId === "string" &&
+        reportedId !== mutableSession.threadId
+      ) {
+        replacedSession = { threadId: reportedId };
+      } else if (
+        this.#runtime.type === "claude" &&
+        typeof mutableSession.sessionId === "string" &&
+        reportedId !== mutableSession.sessionId
+      ) {
+        replacedSession = {
+          provider: "claude",
+          sessionId: reportedId,
+          lingerMaterialized: true,
+        };
+      }
     }
     const reviewPermission = this.#onPermissionReview;
     const stopHook = spec.onStopHook;
@@ -727,6 +756,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
         ? {}
         : { dispatchedAtUnixMs: first.value.dispatched_at_unix_ms }),
       session: mutableSession,
+      ...(replacedSession ? { replacedSession } : {}),
       cancel: (reason) => this.#cancel(operation, reason),
       inputContextViewRef: () =>
         this.#contextRunResources.currentContextViewRef(),
@@ -976,7 +1006,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
         runtimeInstanceId: target.runtimeInstanceId,
       },
       {
-        runtime: this.#runtime,
+        runtime: this.#runtimeForEffort(this.#prepareReasoningEffortOverride),
         sessionOptions: this.#sessionOptions,
         session: structuredClone(retained),
         contextViewRef: this.#contextRunResources.currentContextViewRef(),
@@ -985,6 +1015,18 @@ export class RemoteRuntimeProvider implements AgentProvider {
     );
     if (!prepared) return "computer_unavailable";
     return { prepareId: prepared.prepareId, executionContextKey };
+  }
+
+  #runtimeForEffort(
+    reasoningEffortOverride?: RuntimeConfig["reasoning_effort"],
+  ): RuntimeConfig {
+    if (!reasoningEffortOverride) {
+      return this.#runtime;
+    }
+    return {
+      ...this.#runtime,
+      reasoning_effort: reasoningEffortOverride,
+    };
   }
 
   #track(operation: RunnerOperation): void {
@@ -1068,6 +1110,7 @@ class RemoteAgentRun implements AgentRun {
   readonly #stream: StreamingAgentRun;
   readonly #streamAbortController: AbortController;
   readonly #session: OpaqueObject;
+  readonly #replacedSession?: OpaqueObject;
   readonly #cancelOperation: (reason: string) => Promise<void>;
   readonly #inputContextViewRef: () => ContextViewRef;
   readonly #withContextView?: RemoteContextRunResourceResolver["withContextView"];
@@ -1083,6 +1126,7 @@ class RemoteAgentRun implements AgentRun {
     processReused?: boolean;
     dispatchedAtUnixMs?: number;
     session: OpaqueObject;
+    replacedSession?: OpaqueObject;
     cancel(reason: string): Promise<void>;
     inputContextViewRef(): ContextViewRef;
     withContextView?: RemoteContextRunResourceResolver["withContextView"];
@@ -1093,6 +1137,7 @@ class RemoteAgentRun implements AgentRun {
     if (options.dispatchedAtUnixMs !== undefined)
       this.dispatchedAtUnixMs = options.dispatchedAtUnixMs;
     this.#session = options.session;
+    this.#replacedSession = options.replacedSession;
     this.#cancelOperation = options.cancel;
     this.#inputContextViewRef = options.inputContextViewRef;
     this.#withContextView = options.withContextView;
@@ -1194,6 +1239,8 @@ class RemoteAgentRun implements AgentRun {
     } catch (error) {
       if (error instanceof ProviderRunYieldedError)
         replaceOpaqueObject(this.#session, error.session);
+      else if (this.#replacedSession)
+        replaceOpaqueObject(this.#session, this.#replacedSession);
       throw localRunFailure(error, true);
     }
   }

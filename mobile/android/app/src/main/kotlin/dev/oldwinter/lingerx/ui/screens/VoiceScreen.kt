@@ -1,12 +1,23 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -33,10 +44,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -46,6 +60,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -53,15 +68,23 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.PreviewVoiceMediaController
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.VoiceLiveState
 import dev.oldwinter.lingerx.core.VoiceMediaController
 import dev.oldwinter.lingerx.core.VoicePreparedSessionDto
+import dev.oldwinter.lingerx.core.VoiceSessionPhase
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import java.util.Locale
@@ -71,9 +94,10 @@ import kotlin.math.sin
 
 /**
  * Locked Hybrid v2 Live Voice screen (Arm A + Arm B):
- * Scout portrait over canonical terracotta ground, 3 whisper-thin warm concentric Canvas
- * rings, fine botanical lake-green hairline waveform, 21sp editorial live captions with
- * localized demo copy and smooth AnimatedContent transitions, minimize-without-hangup chrome,
+ * Agent portrait over warm Town Paper canvas, 3 whisper-thin warm concentric Canvas
+ * rings, fine botanical lake-green hairline waveform driven by real WebRTC audio energy,
+ * 21sp editorial live captions (real LiveKit data-channel transcript or localized demo copy),
+ * runtime RECORD_AUDIO permission & policy/error recovery, minimize-without-hangup chrome,
  * and a balanced Android 15 floating call dock with symmetric 4-column micro-labels and haptics.
  */
 @Composable
@@ -88,10 +112,23 @@ fun VoiceScreen(
     onSwitchToKeyboard: () -> Unit,
     onEndCall: () -> Unit,
     modifier: Modifier = Modifier,
+    onRetry: () -> Unit = {},
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val liveState by mediaController.state.collectAsState()
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val permanentlyDenied = !granted && !shouldShowMicPermissionRationale(context)
+        mediaController.onMicrophonePermissionResult(
+            granted = granted,
+            permanentlyDenied = permanentlyDenied,
+        )
+    }
 
     LaunchedEffect(preparedSession) {
         if (preparedSession != null) {
@@ -99,16 +136,88 @@ fun VoiceScreen(
         }
     }
 
+    // Automatically request RECORD_AUDIO once per real prepared session when needed.
+    var promptedForSessionKey by remember { mutableStateOf<String?>(null) }
+    val sessionPromptKey = "${preparedSession?.sessionId.orEmpty()}:${preparedSession?.roomId.orEmpty()}"
+    LaunchedEffect(liveState.phase, sessionPromptKey) {
+        if (liveState.phase == VoiceSessionPhase.PERMISSION_REQUIRED && promptedForSessionKey != sessionPromptKey) {
+            promptedForSessionKey = sessionPromptKey
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    // If the user enabled Microphone in System Settings and returned, resume seamlessly.
+    DisposableEffect(lifecycleOwner, liveState.phase) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME &&
+                (liveState.phase == VoiceSessionPhase.PERMISSION_DENIED ||
+                    liveState.phase == VoiceSessionPhase.PERMISSION_REQUIRED)
+            ) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    mediaController.onMicrophonePermissionResult(granted = true)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val safeSeconds = liveState.elapsedSeconds.coerceAtLeast(0)
     val timerText = String.format(Locale.US, "%02d:%02d", safeSeconds / 60, safeSeconds % 60)
 
-    val statusText = when {
-        liveState.muted -> stringResource(R.string.voice_status_muted)
-        liveState.agentSpeaking -> stringResource(R.string.voice_status_speaking)
-        else -> stringResource(R.string.voice_status_listening)
+    val isDemo = liveState.isDemo || preparedSession?.demo == true
+    val statusText = when (liveState.phase) {
+        VoiceSessionPhase.PREPARING, VoiceSessionPhase.CONNECTING ->
+            stringResource(R.string.voice_live_status_connecting)
+        VoiceSessionPhase.RECONNECTING ->
+            stringResource(R.string.voice_live_status_reconnecting)
+        VoiceSessionPhase.PERMISSION_REQUIRED, VoiceSessionPhase.PERMISSION_DENIED ->
+            stringResource(R.string.voice_live_status_permission)
+        VoiceSessionPhase.POLICY_BLOCKED ->
+            stringResource(R.string.voice_live_status_policy_blocked)
+        VoiceSessionPhase.ERROR ->
+            stringResource(R.string.voice_live_status_error)
+        VoiceSessionPhase.CONNECTED -> when {
+            liveState.muted -> stringResource(R.string.voice_status_muted)
+            liveState.agentSpeaking -> stringResource(R.string.voice_status_speaking)
+            liveState.localSpeaking -> stringResource(R.string.voice_live_status_you_speaking)
+            else -> stringResource(R.string.voice_status_listening)
+        }
+        VoiceSessionPhase.IDLE -> when {
+            liveState.muted -> stringResource(R.string.voice_status_muted)
+            isDemo && liveState.agentSpeaking -> stringResource(R.string.voice_status_speaking)
+            isDemo -> stringResource(R.string.voice_status_listening)
+            else -> stringResource(R.string.voice_live_status_connecting)
+        }
     }
 
-    val useLocalizedDemoCaptions = liveState.isDemo || preparedSession?.demo == true || !liveState.connected
+    val statusDotColor = when (liveState.phase) {
+        VoiceSessionPhase.ERROR, VoiceSessionPhase.PERMISSION_DENIED -> colors.dangerDot
+        VoiceSessionPhase.RECONNECTING,
+        VoiceSessionPhase.POLICY_BLOCKED,
+        VoiceSessionPhase.PERMISSION_REQUIRED,
+        VoiceSessionPhase.PREPARING,
+        VoiceSessionPhase.CONNECTING,
+        -> colors.warn
+        VoiceSessionPhase.CONNECTED, VoiceSessionPhase.IDLE ->
+            if (liveState.muted) colors.dangerDot else colors.successDot
+    }
+
+    val statusTextColor = when {
+        liveState.phase == VoiceSessionPhase.ERROR ||
+            liveState.phase == VoiceSessionPhase.PERMISSION_DENIED ||
+            liveState.muted -> colors.danger
+        liveState.phase == VoiceSessionPhase.RECONNECTING ||
+            liveState.phase == VoiceSessionPhase.POLICY_BLOCKED ||
+            liveState.phase == VoiceSessionPhase.PERMISSION_REQUIRED -> colors.warnText
+        else -> colors.inkMuted
+    }
+
+    val interruptedSuffix = stringResource(R.string.voice_live_interrupted_suffix)
     val userCaptionRes = when (liveState.demoCaptionStep % VoiceLiveState.DEMO_CAPTION_COUNT) {
         1 -> R.string.voice_demo_user_caption_2
         2 -> R.string.voice_demo_user_caption_3
@@ -119,15 +228,20 @@ fun VoiceScreen(
         2 -> R.string.voice_demo_agent_caption_3
         else -> R.string.voice_demo_agent_caption
     }
-    val userCaption = if (useLocalizedDemoCaptions) {
+    val userCaption = if (isDemo) {
         stringResource(userCaptionRes)
     } else {
         liveState.previousUserUtterance
     }
-    val agentCaption = if (useLocalizedDemoCaptions) {
+    val agentCaption = if (isDemo) {
         stringResource(agentCaptionRes)
     } else {
-        liveState.activeAgentCaption
+        val raw = liveState.activeAgentCaption
+        if (raw.isNotBlank() && liveState.agentReplyInterrupted) {
+            "$raw $interruptedSuffix"
+        } else {
+            raw
+        }
     }
 
     val ringPulse = rememberInfiniteTransition(label = "voice_pulse")
@@ -140,6 +254,21 @@ fun VoiceScreen(
         ),
         label = "ring_phase",
     )
+
+    val effectiveEnergyTarget = when {
+        liveState.muted -> 0f
+        liveState.phase != VoiceSessionPhase.CONNECTED && !isDemo -> 0f
+        isDemo -> if (liveState.agentSpeaking) 0.55f else 0.12f
+        else -> liveState.audioLevel.coerceIn(0f, 1f)
+    }
+    val animatedEnergy by animateFloatAsState(
+        targetValue = effectiveEnergyTarget,
+        animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing),
+        label = "voice_audio_energy",
+    )
+    val waveformActive = (liveState.connected || isDemo) &&
+        !liveState.muted &&
+        (liveState.agentSpeaking || liveState.localSpeaking || animatedEnergy > 0.04f)
 
     Column(
         modifier = modifier
@@ -180,7 +309,7 @@ fun VoiceScreen(
                     modifier = Modifier
                         .size(6.dp)
                         .clip(CircleShape)
-                        .background(if (liveState.muted) colors.dangerDot else colors.successDot),
+                        .background(statusDotColor),
                 )
                 Text(
                     text = roomName,
@@ -209,7 +338,7 @@ fun VoiceScreen(
             )
         }
 
-        // Centered Scout portrait + 3 whisper-thin warm concentric rings + hairline waveform
+        // Centered Agent portrait + 3 whisper-thin warm concentric rings + hairline waveform
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -222,15 +351,25 @@ fun VoiceScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 val outerRingColor = when {
-                    liveState.muted -> colors.dangerDot.copy(alpha = 0.24f)
-                    liveState.agentSpeaking -> colors.ok.copy(alpha = 0.28f)
+                    liveState.phase == VoiceSessionPhase.ERROR ||
+                        liveState.phase == VoiceSessionPhase.PERMISSION_DENIED ||
+                        liveState.muted -> colors.dangerDot.copy(alpha = 0.24f)
+                    liveState.phase == VoiceSessionPhase.RECONNECTING ||
+                        liveState.phase == VoiceSessionPhase.POLICY_BLOCKED ||
+                        liveState.phase == VoiceSessionPhase.PERMISSION_REQUIRED -> colors.warn.copy(alpha = 0.26f)
+                    waveformActive -> colors.ok.copy(alpha = 0.28f + 0.16f * animatedEnergy)
                     else -> colors.borderHairline
                 }
                 val baseRingColor = colors.borderHairline
 
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val center = Offset(size.width / 2f, size.height / 2f)
-                    val scale = 1f + (if (liveState.agentSpeaking && !liveState.muted) phase * 0.04f else 0f)
+                    val energyBoost = if (waveformActive) {
+                        0.02f * phase + 0.06f * animatedEnergy
+                    } else {
+                        0f
+                    }
+                    val scale = 1f + energyBoost
                     val radii = listOf(66.dp.toPx(), 86.dp.toPx(), 106.dp.toPx())
                     radii.forEachIndexed { idx, r ->
                         val strokeAlpha = when (idx) {
@@ -272,15 +411,20 @@ fun VoiceScreen(
                     Text(
                         text = "· $statusText",
                         style = TownTheme.typography.meta,
-                        color = if (liveState.muted) colors.danger else colors.inkMuted,
+                        color = statusTextColor,
                     )
                 }
 
-                // 19 fine 2dp vertical acoustic lines in botanical Lake green
+                // 19 fine 2dp vertical acoustic lines driven by real WebRTC audio energy
                 AcousticWaveformStrip(
-                    active = liveState.agentSpeaking && !liveState.muted,
+                    active = waveformActive,
                     phase = phase,
-                    barColor = if (liveState.muted) colors.inkSubtle else colors.ok,
+                    energy = animatedEnergy,
+                    barColor = when {
+                        liveState.muted || liveState.phase == VoiceSessionPhase.ERROR -> colors.inkSubtle
+                        liveState.phase == VoiceSessionPhase.RECONNECTING -> colors.warn
+                        else -> colors.ok
+                    },
                     modifier = Modifier
                         .width(176.dp)
                         .height(26.dp),
@@ -288,7 +432,7 @@ fun VoiceScreen(
             }
         }
 
-        // Large editorial live captions (Arm B graft — zero card box, smooth AnimatedContent)
+        // State recovery surface (permission / policy / error) or large editorial live captions
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -296,29 +440,126 @@ fun VoiceScreen(
                 .padding(horizontal = 24.dp, vertical = 12.dp),
             contentAlignment = Alignment.BottomStart,
         ) {
-            androidx.compose.animation.AnimatedVisibility(visible = liveState.captionsVisible) {
-                AnimatedContent(
-                    targetState = userCaption to agentCaption,
-                    transitionSpec = {
-                        fadeIn(tween(220)) togetherWith fadeOut(tween(160))
-                    },
-                    label = "voice_live_captions",
-                ) { (prevUser, activeAgent) ->
-                    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                        if (prevUser.isNotBlank()) {
-                            Text(
-                                text = prevUser,
-                                style = TownTheme.typography.voiceCaptionPrev,
-                                color = colors.ink,
-                                modifier = Modifier.alpha(0.50f),
-                            )
-                        }
-                        if (activeAgent.isNotBlank()) {
-                            Text(
-                                text = activeAgent,
-                                style = TownTheme.typography.voiceCaptionLive,
-                                color = colors.ink,
-                            )
+            when (liveState.phase) {
+                VoiceSessionPhase.PERMISSION_REQUIRED, VoiceSessionPhase.PERMISSION_DENIED -> {
+                    val denied = liveState.phase == VoiceSessionPhase.PERMISSION_DENIED
+                    VoiceRecoveryCard(
+                        iconRes = R.drawable.ic_town_mic_off,
+                        accentColor = if (denied) colors.danger else colors.warnText,
+                        title = stringResource(
+                            if (denied) R.string.voice_live_perm_denied_title else R.string.voice_live_perm_title,
+                        ),
+                        body = stringResource(
+                            if (denied) R.string.voice_live_perm_denied_body else R.string.voice_live_perm_body,
+                        ),
+                        primaryLabel = stringResource(
+                            if (denied) R.string.common_retry else R.string.voice_live_perm_allow,
+                        ),
+                        onPrimary = {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        secondaryLabel = if (denied) {
+                            stringResource(R.string.voice_live_perm_open_settings)
+                        } else {
+                            null
+                        },
+                        onSecondary = if (denied) {
+                            { openAppSystemSettings(context) }
+                        } else {
+                            null
+                        },
+                    )
+                }
+
+                VoiceSessionPhase.POLICY_BLOCKED -> {
+                    VoiceRecoveryCard(
+                        iconRes = R.drawable.ic_town_shield,
+                        accentColor = colors.warnText,
+                        title = stringResource(R.string.voice_live_policy_title),
+                        body = stringResource(voicePolicyReasonRes(liveState.policyReason)),
+                        primaryLabel = stringResource(R.string.voice_live_switch_to_chat),
+                        onPrimary = onSwitchToKeyboard,
+                        secondaryLabel = stringResource(R.string.common_retry),
+                        onSecondary = onRetry,
+                    )
+                }
+
+                VoiceSessionPhase.ERROR -> {
+                    val baseErr = stringResource(voiceErrorMessageRes(liveState.errorCode))
+                    val detail = liveState.errorMessage?.trim().orEmpty()
+                    val fullBody = if (detail.isNotEmpty() && !baseErr.contains(detail, ignoreCase = true)) {
+                        "$baseErr\n$detail"
+                    } else {
+                        baseErr
+                    }
+                    VoiceRecoveryCard(
+                        iconRes = R.drawable.ic_town_alert,
+                        accentColor = colors.danger,
+                        title = stringResource(R.string.voice_live_err_title),
+                        body = fullBody,
+                        primaryLabel = stringResource(R.string.common_retry),
+                        onPrimary = {
+                            if (preparedSession != null && preparedSession.allowed && !preparedSession.endpoint.isNullOrBlank()) {
+                                mediaController.retryConnect()
+                            } else {
+                                onRetry()
+                            }
+                        },
+                        secondaryLabel = stringResource(R.string.voice_live_switch_to_chat),
+                        onSecondary = onSwitchToKeyboard,
+                    )
+                }
+
+                VoiceSessionPhase.PREPARING, VoiceSessionPhase.CONNECTING -> {
+                    Text(
+                        text = stringResource(R.string.voice_live_captions_connecting),
+                        style = TownTheme.typography.voiceCaptionPrev,
+                        color = colors.inkMuted,
+                    )
+                }
+
+                VoiceSessionPhase.RECONNECTING -> {
+                    Text(
+                        text = stringResource(R.string.voice_live_captions_reconnecting),
+                        style = TownTheme.typography.voiceCaptionPrev,
+                        color = colors.warnText,
+                    )
+                }
+
+                VoiceSessionPhase.CONNECTED, VoiceSessionPhase.IDLE -> {
+                    androidx.compose.animation.AnimatedVisibility(visible = liveState.captionsVisible) {
+                        AnimatedContent(
+                            targetState = userCaption to agentCaption,
+                            transitionSpec = {
+                                fadeIn(tween(220)) togetherWith fadeOut(tween(160))
+                            },
+                            label = "voice_live_captions",
+                        ) { (prevUser, activeAgent) ->
+                            if (prevUser.isBlank() && activeAgent.isBlank() && !isDemo) {
+                                Text(
+                                    text = stringResource(R.string.voice_live_captions_waiting),
+                                    style = TownTheme.typography.voiceCaptionPrev,
+                                    color = colors.inkMuted,
+                                )
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                                    if (prevUser.isNotBlank()) {
+                                        Text(
+                                            text = prevUser,
+                                            style = TownTheme.typography.voiceCaptionPrev,
+                                            color = colors.ink,
+                                            modifier = Modifier.alpha(0.50f),
+                                        )
+                                    }
+                                    if (activeAgent.isNotBlank()) {
+                                        Text(
+                                            text = activeAgent,
+                                            style = TownTheme.typography.voiceCaptionLive,
+                                            color = colors.ink,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -355,9 +596,118 @@ fun VoiceScreen(
 }
 
 @Composable
+private fun VoiceRecoveryCard(
+    @DrawableRes iconRes: Int,
+    accentColor: Color,
+    title: String,
+    body: String,
+    primaryLabel: String,
+    onPrimary: () -> Unit,
+    secondaryLabel: String? = null,
+    onSecondary: (() -> Unit)? = null,
+) {
+    val colors = TownTheme.colors
+    val shape = RoundedCornerShape(14.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(colors.surface)
+            .border(0.5.dp, colors.borderHairline, shape)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TownIcon(
+                resId = iconRes,
+                contentDescription = null,
+                size = 18.dp,
+                tint = accentColor,
+            )
+            Text(
+                text = title,
+                style = TownTheme.typography.cardTitle,
+                color = colors.ink,
+            )
+        }
+        Text(
+            text = body,
+            style = TownTheme.typography.meta,
+            color = colors.inkSecondary,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            TownPrimaryButton(
+                label = primaryLabel,
+                onClick = onPrimary,
+                modifier = Modifier.weight(1f),
+            )
+            if (!secondaryLabel.isNullOrBlank() && onSecondary != null) {
+                TownSecondaryButton(
+                    label = secondaryLabel,
+                    onClick = onSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@StringRes
+private fun voicePolicyReasonRes(reason: String?): Int = when (reason?.trim()) {
+    "voice_unavailable" -> R.string.voice_live_policy_unavailable
+    "live_disabled" -> R.string.voice_live_policy_live_disabled
+    "xai_key_missing" -> R.string.voice_live_policy_xai_missing
+    "soniox_key_missing" -> R.string.voice_live_policy_soniox_missing
+    "no_room_agent" -> R.string.voice_live_policy_no_room_agent
+    else -> R.string.voice_live_policy_blocked_generic
+}
+
+@StringRes
+private fun voiceErrorMessageRes(code: String?): Int = when (code?.trim()) {
+    "NOT_CONNECTED" -> R.string.voice_live_err_not_connected
+    "LIVEKIT_LOOPBACK_UNREACHABLE" -> R.string.voice_live_err_loopback
+    "INVALID_LIVEKIT_ENDPOINT" -> R.string.voice_live_err_invalid_endpoint
+    "MISSING_CREDENTIALS" -> R.string.voice_live_err_missing_credentials
+    "LIVEKIT_CONNECT_FAILED" -> R.string.voice_live_err_connect_failed
+    "CONNECTION_LOST" -> R.string.voice_live_err_connection_lost
+    "RUNTIME_DISCONNECTED" -> R.string.voice_live_err_runtime_disconnected
+    "LIVE_UNAVAILABLE" -> R.string.voice_live_policy_no_room_agent
+    else -> R.string.voice_live_err_generic
+}
+
+private fun shouldShowMicPermissionRationale(context: Context): Boolean {
+    val activity = context.findHostActivity() ?: return false
+    return ActivityCompat.shouldShowRequestPermissionRationale(
+        activity,
+        Manifest.permission.RECORD_AUDIO,
+    )
+}
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
+}
+
+private fun openAppSystemSettings(context: Context) {
+    val intent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.fromParts("package", context.packageName, null),
+    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    runCatching { context.startActivity(intent) }
+}
+
+@Composable
 private fun AcousticWaveformStrip(
     active: Boolean,
     phase: Float,
+    energy: Float,
     barColor: Color,
     modifier: Modifier = Modifier,
 ) {
@@ -367,14 +717,17 @@ private fun AcousticWaveformStrip(
         val centerY = size.height / 2f
         val maxHalf = size.height * 0.44f
         val minHalf = 2.dp.toPx()
+        val clampedEnergy = energy.coerceIn(0f, 1f)
 
         for (i in 0 until barCount) {
             val norm = (i - (barCount - 1) / 2f) / ((barCount - 1) / 2f)
             val envelope = (1f - norm * norm).coerceIn(0.15f, 1f)
             val wave = if (active) {
-                0.45f + 0.55f * abs(sin((phase * 2f * PI + i * 0.55).toFloat()))
+                val amp = 0.25f + 0.75f * clampedEnergy.coerceAtLeast(0.28f)
+                val harmonic = 0.42f + 0.58f * abs(sin((phase * 2f * PI + i * 0.55).toFloat()))
+                (amp * harmonic).coerceIn(0.18f, 1f)
             } else {
-                0.18f
+                0.16f
             }
             val halfH = (minHalf + (maxHalf - minHalf) * envelope * wave).coerceAtLeast(minHalf)
             val x = i * spacing
@@ -557,7 +910,7 @@ private fun VoiceScreenDarkPreview() {
             agentId = "act_scout",
             agentName = "Scout",
             agentAvatar = ResolvedAvatarDto("figure:polar_bear:BA4734", "figure", "polar_bear", "avatar_polar_bear", "#BA4734"),
-            preparedSession = null,
+            preparedSession = VoicePreparedSessionDto(allowed = true, roomId = "room_acme", demo = true),
             mediaController = controller,
             onMinimize = {},
             onSwitchToKeyboard = {},

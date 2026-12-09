@@ -3,7 +3,9 @@ package agentruntimestate
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -147,5 +149,46 @@ func TestNormalizeOfferedQueuedStatusWithQueueAhead(t *testing.T) {
 		if _, err := normalizeOfferedPresentationEvent(json.RawMessage(invalid)); err == nil {
 			t.Fatalf("expected %s to fail validation", invalid)
 		}
+	}
+}
+
+func TestRoomRunStatusIncludesValidatedFailureAndTerminalMetadata(t *testing.T) {
+	attempts := int32(2)
+	finishedAt := pgtype.Timestamptz{Time: time.Date(2026, 12, 9, 11, 20, 0, 0, time.UTC), Valid: true}
+	failed := RoomRunStatus(RoomRunStatusFields{
+		RunID: "run-failed", RoomID: "room-1", RunStatus: "failed",
+		AgentActorID: "actor-1", AgentKind: "agent", AgentDisplayName: "Codex",
+		AttemptCount: &attempts, FinishedAt: finishedAt,
+		Terminal: json.RawMessage(`{"type":"failed","error":"private native trace","failure":{"code":"rate_limited","runtime_type":"codex","runtime_version":"0.170.0","detail":"HTTP 429 quota exceeded","quota_resets_at":"2026-12-09T11:43:00Z","profile_id":"sub_work"}}`),
+	})
+	if failed.AttemptCount == nil || *failed.AttemptCount != 2 {
+		t.Fatalf("AttemptCount = %v, want 2", failed.AttemptCount)
+	}
+	if failed.FinishedAt == nil || !failed.FinishedAt.Equal(finishedAt.Time) {
+		t.Fatalf("FinishedAt = %v, want %v", failed.FinishedAt, finishedAt.Time)
+	}
+	if failed.Failure == nil || failed.Failure.Code != "rate_limited" || failed.Failure.Detail == nil || *failed.Failure.Detail != "HTTP 429 quota exceeded" {
+		t.Fatalf("Failure = %+v", failed.Failure)
+	}
+	if failed.Failure.QuotaResetsAt == nil || failed.Failure.ProfileId == nil || *failed.Failure.ProfileId != "sub_work" {
+		t.Fatalf("QuotaResetsAt/ProfileId = %+v", failed.Failure)
+	}
+
+	rawOnly := RoomRunStatus(RoomRunStatusFields{
+		RunID: "run-raw-only", RoomID: "room-1", RunStatus: "failed",
+		AgentActorID: "actor-1", AgentKind: "agent", AgentDisplayName: "Codex",
+		Terminal: json.RawMessage(`{"type":"failed","error":"private secret error"}`),
+	})
+	if rawOnly.Failure != nil {
+		t.Fatalf("raw terminal.error without failure struct must not fabricate Failure: %+v", rawOnly.Failure)
+	}
+
+	succeeded := RoomRunStatus(RoomRunStatusFields{
+		RunID: "run-ok", RoomID: "room-1", RunStatus: "succeeded",
+		AgentActorID: "actor-1", AgentKind: "agent", AgentDisplayName: "Codex",
+		Terminal: json.RawMessage(`{"type":"failed","error":"ignored","failure":{"code":"timeout"}}`),
+	})
+	if succeeded.Failure != nil {
+		t.Fatalf("non-failed Run must omit Failure, got %+v", succeeded.Failure)
 	}
 }

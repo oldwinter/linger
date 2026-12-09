@@ -100,6 +100,8 @@ build_abi() {
   mkdir -p "${out_dir}" "${HEADER_DIR}"
 
   echo "Building liblingercore.so (${abi}, api=${ANDROID_API})..."
+  # -soname: without it the NDK linker records this file's absolute host path
+  # as DT_NEEDED in liblingercore_jni.so, so dlopen fails on every device.
   (
     cd "${MOBILE_DIR}"
     GOTOOLCHAIN="${GOTOOLCHAIN:-auto}" \
@@ -110,9 +112,8 @@ build_abi() {
       CGO_LDFLAGS="-Wl,-z,max-page-size=16384" \
       go build \
         -trimpath \
-        -tags corebridge \
         -buildmode=c-shared \
-        -ldflags "-s -w -extldflags '-Wl,-z,max-page-size=16384'" \
+        -ldflags "-s -w -extldflags '-Wl,-z,max-page-size=16384 -Wl,-soname,liblingercore.so'" \
         -o "${out_so}" \
         ./cmd/liblingercore
   )

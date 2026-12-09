@@ -1,9 +1,20 @@
-import { useEffect, useId, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import type {
+  DesktopChangelogFeed,
+  DesktopRollbackResult,
+  DesktopUpdateGuardReport,
+} from "@/features/auth/desktop-update";
 import { useT } from "@/i18n/use-translation";
 
 import { desktopUpdatesSettingsMessages as m } from "./desktop-updates-settings.messages";
+
+const LazyDesktopUpdateTimeMachinePanel = lazy(() =>
+  import("./desktop-update-time-machine-panel").then((mod) => ({
+    default: mod.DesktopUpdateTimeMachinePanel,
+  })),
+);
 
 interface DesktopSettingsSnapshot {
   readonly autoInstallUpdatesWhenIdle?: boolean;
@@ -28,6 +39,10 @@ interface DesktopUpdateBridge {
   onState?(callback: (state: DesktopUpdateSnapshot) => void): () => void;
   installNow?(): Promise<void>;
   cancelWait?(): Promise<void>;
+  getGuardReport?(): Promise<DesktopUpdateGuardReport>;
+  rollbackToPreviousVersion?(): Promise<DesktopRollbackResult>;
+  getChangelog?(): Promise<DesktopChangelogFeed | null>;
+  markChangelogSeen?(version: string): Promise<unknown>;
 }
 
 interface DesktopBridgeWindow {
@@ -231,6 +246,14 @@ export function DesktopUpdatesSettings() {
         >
           {t(m.autoInstallFailed)}
         </p>
+      ) : null}
+      {typeof bridges.update?.getGuardReport === "function" ? (
+        <Suspense fallback={null}>
+          <LazyDesktopUpdateTimeMachinePanel
+            updateApi={bridges.update}
+            updateStateKind={updateState?.kind}
+          />
+        </Suspense>
       ) : null}
     </section>
   );

@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Room Inspector -->
+    <string name="room_admin_inspector_title">房间信息</string>
+    <string name="room_admin_inspector_open_action">房间信息</string>
+    <string name="room_admin_inspector_loading">正在加载房间详情…</string>
+    <string name="room_admin_inspect_failed">无法加载房间详情。</string>
+    <string name="room_admin_action_failed">操作失败，请重试。</string>
+
+    <string name="room_admin_tab_settings">设置</string>
+    <string name="room_admin_tab_members">成员</string>
+    <string name="room_admin_tab_pins_docs">置顶与文档</string>
+    <string name="room_admin_tab_charter_shares">章程与分享</string>
+
+    <string name="room_admin_settings_section">房间设置</string>
+    <string name="room_admin_settings_name_label">名称</string>
+    <string name="room_admin_settings_name_placeholder">房间名称</string>
+    <string name="room_admin_settings_topic_label">主题或描述</string>
+    <string name="room_admin_settings_topic_placeholder">添加简短主题或目标</string>
+    <string name="room_admin_settings_save">保存更改</string>
+    <string name="room_admin_settings_lifecycle_section">归档</string>
+    <string name="room_admin_settings_archive_hint">归档后房间将变为只读并从主列表隐藏，随时可恢复。</string>
+    <string name="room_admin_settings_archived_hint">此房间已归档且为只读，恢复后可继续对话。</string>
+
+    <string name="room_admin_members_title">成员（%1$d）</string>
+    <string name="room_admin_members_empty">暂无成员。</string>
+    <string name="room_admin_members_add_title">添加成员与智能体</string>
+    <string name="room_admin_members_add_search">筛选工作区成员和智能体</string>
+    <string name="room_admin_members_add_btn">添加</string>
+    <string name="room_admin_members_remove_btn">移除</string>
+    <string name="room_admin_members_remove_title">移除 %1$s？</string>
+    <string name="room_admin_members_remove_body">%1$s 将不再查看此房间的消息或参与讨论。</string>
+    <string name="room_admin_members_remove_confirm">移除成员</string>
+    <string name="room_admin_role_owner">所有者</string>
+    <string name="room_admin_role_member">成员</string>
+    <string name="room_admin_kind_human">成员</string>
+    <string name="room_admin_kind_agent">智能体</string>
+
+    <string name="room_admin_pins_title">置顶消息（%1$d）</string>
+    <string name="room_admin_pins_empty">暂无置顶消息。</string>
+    <string name="room_admin_pins_copy_a11y">复制置顶消息</string>
+    <string name="room_admin_pins_jump">跳转</string>
+    <string name="room_admin_pins_not_loaded_toast">置顶消息不在当前已加载的消息范围内。</string>
+
+    <string name="room_admin_docs_title">房间文档（%1$d）</string>
+    <string name="room_admin_docs_empty">此房间暂未关联文档。</string>
+    <string name="room_admin_docs_reader_soon">文档阅读器将在 Wave 3 上线。</string>
+
+    <string name="room_admin_charter_title">team.md 协作章程</string>
+    <string name="room_admin_charter_empty">此房间尚未配置 team.md 章程。</string>
+    <string name="room_admin_charter_pattern">协作模式：%1$s</string>
+    <string name="room_admin_charter_goal">目标：%1$s</string>
+    <string name="room_admin_charter_orchestrator">协调者：%1$s</string>
+
+    <string name="room_admin_shares_title">历史记录分享（%1$d）</string>
+    <string name="room_admin_shares_empty">暂无分享链接。</string>
+    <string name="room_admin_shares_create_btn">创建分享链接</string>
+    <string name="room_admin_shares_created_title">分享链接已生成</string>
+    <string name="room_admin_shares_copy_link">复制链接</string>
+    <string name="room_admin_shares_dismiss">收起</string>
+    <string name="room_admin_shares_revoke_btn">撤销</string>
+    <string name="room_admin_shares_revoke_title">撤销分享链接？</string>
+    <string name="room_admin_shares_revoke_body">撤销后，持有 %1$s 链接的访客将立即失去访问权限。</string>
+    <string name="room_admin_shares_revoke_confirm">确认撤销</string>
+    <string name="room_admin_shares_status_active">有效</string>
+    <string name="room_admin_shares_status_revoked">已撤销</string>
+    <string name="room_admin_shares_msg_count">%1$d 条消息</string>
+
+    <!-- Room Organization & Archive -->
+    <string name="room_admin_org_open_a11y">整理房间</string>
+    <string name="room_admin_org_sheet_title">整理房间</string>
+    <string name="room_admin_org_sort_heading">排序方式</string>
+    <string name="room_admin_org_sort_default">最近活跃</string>
+    <string name="room_admin_org_sort_running_first">运行中优先</string>
+    <string name="room_admin_org_sort_manual">手动排序</string>
+    <string name="room_admin_org_active_sort_pill">排序：%1$s</string>
+    <string name="room_admin_org_reset_sort">重置</string>
+    <string name="room_admin_org_sections_heading">自定义分组</string>
+    <string name="room_admin_org_sections_empty">创建分组以归类相关房间。</string>
+    <string name="room_admin_org_new_section">新建分组</string>
+    <string name="room_admin_org_section_count">%1$d 个房间</string>
+    <string name="room_admin_org_section_running">运行中</string>
+    <string name="room_admin_org_section_pinned">已置顶</string>
+    <string name="room_admin_org_section_other">其他房间</string>
+    <string name="room_admin_org_section_empty_hint">长按任意房间可移动到此分组。</string>
+    <string name="room_admin_org_section_actions_a11y">%1$s 分组操作</string>
+    <string name="room_admin_org_rename_section">重命名分组</string>
+    <string name="room_admin_org_delete_section">删除分组</string>
+    <string name="room_admin_org_delete_confirm_title">删除分组「%1$s」？</string>
+    <string name="room_admin_org_delete_confirm_body">分组中的房间会回到主列表，不会删除任何消息。</string>
+    <string name="room_admin_org_editor_create_title">新建分组</string>
+    <string name="room_admin_org_editor_rename_title">重命名分组</string>
+    <string name="room_admin_org_editor_name_label">分组名称</string>
+    <string name="room_admin_org_editor_name_placeholder">例如：发布、研究</string>
+    <string name="room_admin_org_err_name_empty">请输入分组名称。</string>
+    <string name="room_admin_org_err_name_duplicate">已存在同名分组。</string>
+    <string name="room_admin_org_err_limit_reached">自定义分组数量已达上限。</string>
+    <string name="room_admin_org_err_not_found">该分组已不存在。</string>
+
+    <string name="room_admin_org_move_up">上移</string>
+    <string name="room_admin_org_move_down">下移</string>
+    <string name="room_admin_org_move_to_section">移动到分组</string>
+    <string name="room_admin_org_remove_from_section">移出分组</string>
+    <string name="room_admin_org_move_sheet_title">移动 %1$s</string>
+
+    <string name="room_admin_filter_archived">已归档</string>
+    <string name="room_admin_archived_section_title">已归档（%1$d）</string>
+    <string name="room_admin_archived_badge">已归档</string>
+    <string name="room_admin_archive_action">归档房间</string>
+    <string name="room_admin_restore_action">恢复房间</string>
+    <string name="room_admin_restore_short">恢复</string>
+
+    <!-- /Skill Picker -->
+    <string name="room_admin_skill_picker_title">插入 /Skill</string>
+    <string name="room_admin_skill_picker_search">按名称或描述筛选技能</string>
+    <string name="room_admin_skill_picker_empty">没有匹配的技能。</string>
+    <string name="room_admin_skill_picker_browse">浏览全部技能（%1$d）</string>
+    <string name="room_admin_skill_picker_inline_label">技能</string>
+
+    <!-- Toasts -->
+    <string name="room_admin_toast_saved">房间已更新</string>
+    <string name="room_admin_toast_member_added">已添加成员</string>
+    <string name="room_admin_toast_member_removed">已移除成员</string>
+    <string name="room_admin_toast_share_created">已创建分享链接</string>
+    <string name="room_admin_toast_share_revoked">已撤销分享链接</string>
+    <string name="room_admin_toast_archived">已归档 %1$s</string>
+    <string name="room_admin_toast_restored">已恢复 %1$s</string>
+    <string name="room_admin_toast_section_created">已创建分组 %1$s</string>
+    <string name="room_admin_toast_section_renamed">已重命名为 %1$s</string>
+    <string name="room_admin_toast_section_deleted">已删除分组 %1$s</string>
+    <string name="room_admin_toast_moved_to_section">已移动到 %1$s</string>
+    <string name="room_admin_toast_removed_from_section">已移出分组</string>
+    <string name="room_admin_toast_switched_manual">已切换为手动排序</string>
+</resources>

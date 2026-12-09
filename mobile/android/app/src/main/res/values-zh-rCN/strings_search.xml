@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="search_title">搜索</string>
+    <string name="search_open_a11y">全局搜索</string>
+    <string name="search_placeholder">搜索消息、房间、文档</string>
+    <string name="search_everywhere">搜索全部消息</string>
+    <string name="search_hint_title">在整个工作区中搜索</string>
+    <string name="search_hint_body">查找消息、房间、文档和工作项。离线时仍可搜索已缓存的内容。</string>
+    <string name="search_unavailable">搜索需要 LingerX 核心并连接主机。</string>
+    <string name="search_section_messages">消息</string>
+    <string name="search_section_rooms">房间</string>
+    <string name="search_section_documents">文档</string>
+    <string name="search_section_work">工作</string>
+    <string name="search_section_other">其他</string>
+    <string name="search_source_cached">缓存</string>
+    <string name="search_offline_banner">当前离线，仅显示缓存结果。</string>
+    <string name="search_live_error">在线搜索失败（%1$s），显示缓存结果。</string>
+    <string name="search_error_title">搜索失败</string>
+    <string name="search_empty">没有找到“%1$s”的结果</string>
+    <string name="search_empty_body">换个关键词或检查拼写后再试。</string>
+    <string name="search_clear">清除搜索</string>
+</resources>

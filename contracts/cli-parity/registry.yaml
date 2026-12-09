@@ -1732,9 +1732,14 @@ operations:
     path: /v0/tenants/{tenantId}/agents/{agentId}/avatar
     operation_id: updateTenantAgentAvatar
     domain: agent
-    status: exempt
-    exemption_reason: binary_or_media_transport
-    notes: Binary avatar image upload from human settings UI.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - agent
+      - avatar
+      - set
+    server_action: update_agent_avatar
+    notes: Replaces mascot figure, uploaded custom image, or primary brand color for any Sponsor-owned Agent (Another Me or General).
   - method: GET
     path: /v0/tenants/{tenantId}/agents/{agentId}/avatar-image
     operation_id: getTenantAgentAvatarImage
@@ -2514,6 +2519,13 @@ operations:
     server_action: privacy_status
     notes: Default suppresses raw glossary plaintext and returns glossary_count only.
   - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/compare
+    operation_id: comparePrivacyClassifiers
+    domain: privacy
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive Privacy Classifier Comparison Lab dry-run endpoint; never logs or persists input text.
+  - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/decisions/{decisionId}
     operation_id: submitPrivacyRouterDecision
     domain: privacy
@@ -2523,6 +2535,30 @@ operations:
     notes:
       "Hard DENY: privacy intercept decisions are strictly human-UI-only; never exposed to Agent
       API or CLI."
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/prepare
+    operation_id: preparePrivacyCloudEscalation
+    domain: privacy
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Mode A pre-flight brief scrubbing workflow invoked by human UI before cloud escalation.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/rehydrate
+    operation_id: rehydratePrivacyCloudEscalation
+    domain: privacy
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Local RAM placeholder rehydration for Mode A cloud escalation replies.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/{escalationId}/resolve
+    operation_id: resolvePrivacyCloudEscalation
+    domain: privacy
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes:
+      "Hard DENY: Mode A Level 2 privacy escalation approval is strictly human-UI-only; never
+      exposed to Agent API or CLI."
   - method: PUT
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/glossary
     operation_id: updatePrivacyRouterGlossary
@@ -2934,6 +2970,90 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human Personal Profile UI workflow endpoint.
   - method: GET
+    path: /v0/tenants/{tenantId}/personal-pulse/goals
+    operation_id: listPersonalGoals
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Goals command deck UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-pulse/goals
+    operation_id: createPersonalGoal
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Host-owned Goal Brief creation is human-only so agents cannot author or weaken acceptance contracts.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/personal-pulse/goals/{goalId}
+    operation_id: updatePersonalGoal
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Host-owned Goal Contract locks and checkpoint verifications are strictly human-only.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/personal-pulse/goals/{goalId}
+    operation_id: deletePersonalGoal
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Deleting a host-owned Goal is strictly human-only.
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-pulse/ideas
+    operation_id: listPersonalIdeas
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Ideas index desk UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-pulse/ideas
+    operation_id: createPersonalIdea
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Ideas spark capture UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-pulse/ideas/distill
+    operation_id: distillPersonalIdeas
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-triggered local signal distillation UI workflow endpoint.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}
+    operation_id: updatePersonalIdea
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Idea triage (incubate/dismiss/restore) UI workflow endpoint.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}
+    operation_id: deletePersonalIdea
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Idea deletion UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}/promote
+    operation_id: promotePersonalIdeaToGoal
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Promoting an Idea into a Host-Locked Goal Contract is strictly human-only.
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-pulse/moments
+    operation_id: getPersonalMomentsEdition
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Moments editorial edition UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-pulse/moments/feedback
+    operation_id: recordPersonalMomentFeedback
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Tuning Proactive Dreaming rules from Moments feedback is strictly human-only.
+  - method: GET
     path: /v0/tenants/{tenantId}/personal-profile
     operation_id: getPersonalProfile
     domain: personal-profile
@@ -3200,6 +3320,13 @@ operations:
       - room
       - create
     server_action: create_room
+  - method: GET
+    path: /v0/tenants/{tenantId}/side-chats
+    operation_id: listTenantSideChats
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room sidebar navigation listing parallel side chats across Direct Rooms.
   - method: GET
     path: /v0/tenants/{tenantId}/sidebar-organization
     operation_id: getRoomSidebarOrganization

@@ -7,6 +7,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
+import { availabilityLabel } from "./members/agent-availability-text";
 import { roomActionsMessages as m } from "./room-actions.messages";
 import {
   tenantAgentAvailabilityQueryOptions,
@@ -51,8 +52,9 @@ export function WhoIsAwakePage() {
       return [
         {
           actorId: agent.actor.id,
-          label:
-            snapshot?.availability?.label ?? t(m.whoIsAwakeStatusUnavailable),
+          label: snapshot?.availability
+            ? availabilityLabel(snapshot.availability, t)
+            : t(m.whoIsAwakeStatusUnavailable),
           name: agent.actor.display_name,
           online: snapshot?.availability?.status === "online",
           roomId: roomByActor.get(agent.actor.id),

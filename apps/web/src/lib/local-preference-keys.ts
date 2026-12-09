@@ -4,6 +4,7 @@ export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
   lastRoom: "last-room.v1:",
   meetingPlaybackSpeed: "meeting-playback-speed.v1:",
   meetingResume: "meeting-resume.v1:",
+  primaryNavigation: "primary-navigation.v1:",
   roomMentionMute: "room-mention-mute.v1:",
   roomMentionSnooze: "room-mention-snooze.v1:",
   roomSidebarOrganization: "room-sidebar-organization.v1:",

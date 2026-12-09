@@ -42,6 +42,21 @@ interface ManageStateReply {
   readonly error?: string;
 }
 
+interface ManageActionReply {
+  readonly ok: boolean;
+  readonly error?: string;
+}
+
+function formatError(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+  if (typeof error === "string" && error) {
+    return error;
+  }
+  return fallback;
+}
+
 function byId<T extends HTMLElement>(id: string): T {
   const element = document.getElementById(id);
   if (!element) {
@@ -50,7 +65,7 @@ function byId<T extends HTMLElement>(id: string): T {
   return element as T;
 }
 
-async function renderManagePage(): Promise<void> {
+export async function renderManagePage(): Promise<void> {
   const pillEl = byId<HTMLSpanElement>("bridge-pill");
   const pendingCard = byId<HTMLElement>("pending-card");
   const pendingDesc = byId<HTMLParagraphElement>("pending-desc");
@@ -62,14 +77,59 @@ async function renderManagePage(): Promise<void> {
   const fileAccessActions = byId<HTMLDivElement>("file-access-actions");
   const openExtSettingsBtn = byId<HTMLButtonElement>("open-ext-settings-btn");
 
-  const state = (await chrome.runtime.sendMessage({
-    type: "getManageState",
-  })) as ManageStateReply;
+  const showActionError = (error: unknown, fallback: string): void => {
+    pillEl.className = "pill warn";
+    pillEl.textContent = formatError(error, fallback);
+  };
 
-  if (!state.ok) {
+  const runManageAction = (
+    trigger: HTMLButtonElement,
+    idleLabel: string,
+    payload: Record<string, unknown>,
+    fallbackError: string,
+    busyLabel?: string,
+  ): void => {
+    trigger.disabled = true;
+    if (busyLabel !== undefined) {
+      trigger.textContent = busyLabel;
+    }
+    void chrome.runtime
+      .sendMessage(payload)
+      .then((reply) => {
+        const res = reply as ManageActionReply | undefined;
+        if (res && !res.ok) {
+          throw new Error(res.error ?? fallbackError);
+        }
+        return renderManagePage();
+      })
+      .catch((error: unknown) => {
+        showActionError(error, fallbackError);
+      })
+      .finally(() => {
+        trigger.disabled = false;
+        trigger.textContent = idleLabel;
+      });
+  };
+
+  let state: ManageStateReply | undefined;
+  try {
+    state = (await chrome.runtime.sendMessage({
+      type: "getManageState",
+    })) as ManageStateReply | undefined;
+  } catch (error) {
     pillEl.className = "pill warn";
     pillEl.textContent = "Error";
-    grantsList.textContent = state.error ?? "Could not load extension state.";
+    grantsList.textContent = formatError(
+      error,
+      "Could not load extension state.",
+    );
+    return;
+  }
+
+  if (!state || !state.ok) {
+    pillEl.className = "pill warn";
+    pillEl.textContent = "Error";
+    grantsList.textContent = state?.error ?? "Could not load extension state.";
     return;
   }
 
@@ -89,10 +149,14 @@ async function renderManagePage(): Promise<void> {
     pendingDesc.textContent = `${pairing.computer_name} is waiting to pair with this Chrome profile.`;
     pendingCode.textContent = pairing.code;
     openPairBtn.onclick = () => {
-      void chrome.runtime.sendMessage({
-        type: "openPairingPage",
-        requestId: pairing.request_id,
-      });
+      void chrome.runtime
+        .sendMessage({
+          type: "openPairingPage",
+          requestId: pairing.request_id,
+        })
+        .catch((error: unknown) => {
+          showActionError(error, "Could not open pairing request.");
+        });
     };
   } else {
     pendingCard.classList.add("hidden");
@@ -126,11 +190,13 @@ async function renderManagePage(): Promise<void> {
       revokeBtn.type = "button";
       revokeBtn.textContent = "Revoke";
       revokeBtn.addEventListener("click", () => {
-        revokeBtn.disabled = true;
-        revokeBtn.textContent = "Revoking…";
-        void chrome.runtime
-          .sendMessage({ type: "revokeGrant", grantId: grant.grantId })
-          .then(() => renderManagePage());
+        runManageAction(
+          revokeBtn,
+          "Revoke",
+          { type: "revokeGrant", grantId: grant.grantId },
+          "Could not revoke access.",
+          "Revoking…",
+        );
       });
 
       row.append(info, revokeBtn);
@@ -207,16 +273,16 @@ async function renderManagePage(): Promise<void> {
         resumeBtn.type = "button";
         resumeBtn.textContent = "Hand back";
         resumeBtn.addEventListener("click", () => {
-          resumeBtn.disabled = true;
-          void chrome.runtime
-            .sendMessage({
+          runManageAction(
+            resumeBtn,
+            "Hand back",
+            {
               type: "resumeHumanTakeover",
               sessionId: session.id,
               grantId: session.grantId,
-            })
-            .finally(() => {
-              void renderManagePage();
-            });
+            },
+            "Could not hand control back.",
+          );
         });
 
         const extendBtn = document.createElement("button");
@@ -225,17 +291,17 @@ async function renderManagePage(): Promise<void> {
         extendBtn.textContent = `+${String(TAKEOVER_EXTEND_STEP_SEC)}s`;
         extendBtn.disabled = remainingSec >= MAX_TAKEOVER_DURATION_SEC;
         extendBtn.addEventListener("click", () => {
-          extendBtn.disabled = true;
-          void chrome.runtime
-            .sendMessage({
+          runManageAction(
+            extendBtn,
+            `+${String(TAKEOVER_EXTEND_STEP_SEC)}s`,
+            {
               type: "extendHumanTakeover",
               sessionId: session.id,
               grantId: session.grantId,
               addSec: TAKEOVER_EXTEND_STEP_SEC,
-            })
-            .finally(() => {
-              void renderManagePage();
-            });
+            },
+            "Could not extend takeover timer.",
+          );
         });
 
         const stopBtn = document.createElement("button");
@@ -243,16 +309,16 @@ async function renderManagePage(): Promise<void> {
         stopBtn.type = "button";
         stopBtn.textContent = "Stop";
         stopBtn.addEventListener("click", () => {
-          stopBtn.disabled = true;
-          void chrome.runtime
-            .sendMessage({
+          runManageAction(
+            stopBtn,
+            "Stop",
+            {
               type: "disconnectSession",
               sessionId: session.id,
               grantId: session.grantId,
-            })
-            .finally(() => {
-              void renderManagePage();
-            });
+            },
+            "Could not stop session.",
+          );
         });
 
         actions.append(resumeBtn, extendBtn, stopBtn);
@@ -289,34 +355,34 @@ async function renderManagePage(): Promise<void> {
       takeoverBtn.type = "button";
       takeoverBtn.textContent = `Take over ${String(DEFAULT_TAKEOVER_DURATION_SEC)}s`;
       takeoverBtn.addEventListener("click", () => {
-        takeoverBtn.disabled = true;
-        void chrome.runtime
-          .sendMessage({
+        runManageAction(
+          takeoverBtn,
+          `Take over ${String(DEFAULT_TAKEOVER_DURATION_SEC)}s`,
+          {
             type: "startHumanTakeover",
             sessionId: session.id,
             grantId: session.grantId,
             durationSec: DEFAULT_TAKEOVER_DURATION_SEC,
             focusTab: true,
-          })
-          .finally(() => {
-            void renderManagePage();
-          });
+          },
+          "Could not start human takeover.",
+        );
       });
 
       const stopBtn = document.createElement("button");
       stopBtn.type = "button";
       stopBtn.textContent = "Stop";
       stopBtn.addEventListener("click", () => {
-        stopBtn.disabled = true;
-        void chrome.runtime
-          .sendMessage({
+        runManageAction(
+          stopBtn,
+          "Stop",
+          {
             type: "disconnectSession",
             sessionId: session.id,
             grantId: session.grantId,
-          })
-          .finally(() => {
-            void renderManagePage();
-          });
+          },
+          "Could not stop session.",
+        );
       });
 
       actions.append(takeoverBtn, stopBtn);
@@ -362,10 +428,12 @@ async function renderManagePage(): Promise<void> {
       stopAllBtn.type = "button";
       stopAllBtn.textContent = "Stop All Sessions";
       stopAllBtn.addEventListener("click", () => {
-        stopAllBtn.disabled = true;
-        void chrome.runtime
-          .sendMessage({ type: "disconnectAllSessions" })
-          .then(() => renderManagePage());
+        runManageAction(
+          stopAllBtn,
+          "Stop All Sessions",
+          { type: "disconnectAllSessions" },
+          "Could not stop sessions.",
+        );
       });
       stopAllRow.appendChild(stopAllBtn);
       sessionsList.appendChild(stopAllRow);
@@ -381,9 +449,15 @@ async function renderManagePage(): Promise<void> {
       "Disabled. Turn on 'Allow access to file URLs' in Chrome extension settings if an Agent needs to upload local files.";
     fileAccessActions.classList.remove("hidden");
     openExtSettingsBtn.onclick = () => {
-      void chrome.runtime.sendMessage({ type: "openExtensionSettings" });
+      void chrome.runtime
+        .sendMessage({ type: "openExtensionSettings" })
+        .catch((error: unknown) => {
+          showActionError(error, "Could not open extension settings.");
+        });
     };
   }
 }
 
-void renderManagePage();
+if (typeof document !== "undefined" && document.getElementById("bridge-pill")) {
+  void renderManagePage();
+}

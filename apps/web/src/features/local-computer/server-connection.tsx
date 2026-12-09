@@ -19,7 +19,14 @@ const base64url = (bytes: Uint8Array) =>
     .replaceAll("/", "_")
     .replace(/=+$/, "");
 
-export function ServerConnection({ tenantId }: { tenantId: string }) {
+export function ServerConnection({
+  tenantId,
+  originOverride,
+}: {
+  tenantId: string;
+  /** Reachable LAN/Tailscale Hub origin to embed instead of window.location.origin. */
+  originOverride?: string;
+}) {
   const { client } = useTeamHubRuntime();
   const { language, t } = useTranslation();
   const [name, setName] = useState("");
@@ -29,7 +36,8 @@ export function ServerConnection({ tenantId }: { tenantId: string }) {
   const tokenRef = useRef<HTMLElement>(null);
   const commandRef = useRef<HTMLElement>(null);
   const requestPending = useRef(false);
-  const command = `${computerCommand()} login --token-stdin`;
+  const targetOrigin = originOverride ?? window.location.origin;
+  const command = `${computerCommand(targetOrigin)} login --token-stdin`;
 
   async function generate() {
     if (requestPending.current || !name.trim()) return;
@@ -56,7 +64,7 @@ export function ServerConnection({ tenantId }: { tenantId: string }) {
         base64url(
           new TextEncoder().encode(
             JSON.stringify({
-              origin: window.location.origin,
+              origin: targetOrigin,
               display_name: name.trim(),
               enrollment_id: authorization.enrollment_id,
               computer_id: authorization.computer_id,

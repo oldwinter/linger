@@ -82,6 +82,10 @@ renumbered_collision_migrations = {
         f"{migration_directory}/00934_allow_byor_local_runtimes.sql",
         "73917fe3c274b8b36771e90455341ca1f0da88bc",
     ),
+    f"{migration_directory}/00960_side_chat_quick_ask.sql": (
+        f"{migration_directory}/00961_side_chat_quick_ask.sql",
+        "f66a077a0b228037bc60d7d796ee3e45cffe8249",
+    ),
 }
 
 

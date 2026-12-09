@@ -117,14 +117,26 @@ const api: LingerDesktopApi = {
     cancelWait: () => ipcRenderer.invoke(IPC.updateCancelWait),
     cancelDownload: () => ipcRenderer.invoke(IPC.updateCancelDownload),
     openDownloadPage: () => ipcRenderer.invoke(IPC.updateOpenDownloadPage),
+    download: () => ipcRenderer.invoke(IPC.updateDownload),
     check: () => ipcRenderer.invoke(IPC.updateCheck),
     getInfo: () => ipcRenderer.invoke(IPC.updateInfo),
     setChannel: (channel) => ipcRenderer.invoke(IPC.updateSetChannel, channel),
+    setPreferences: (patch) =>
+      ipcRenderer.invoke(IPC.updateSetPreferences, patch),
     reloadPage: () => ipcRenderer.invoke(IPC.updateReloadPage),
     dismissRollbackNotice: () => ipcRenderer.invoke(IPC.updateDismissRollback),
     getChangelog: () => ipcRenderer.invoke(IPC.updateChangelog),
     markChangelogSeen: (version) =>
       ipcRenderer.invoke(IPC.updateMarkChangelogSeen, version),
+    getGuardReport: () => ipcRenderer.invoke(IPC.updateGetGuardReport),
+    rollbackToPreviousVersion: () =>
+      ipcRenderer.invoke(IPC.updateRollbackToVersion),
+  },
+  about: {
+    getInfo: () => ipcRenderer.invoke(IPC.aboutInfo),
+    revealPath: (target) => ipcRenderer.invoke(IPC.aboutRevealPath, target),
+    openExternal: (target) => ipcRenderer.invoke(IPC.aboutOpenExternal, target),
+    restartApp: () => ipcRenderer.invoke(IPC.aboutRestartApp),
   },
   connectorOAuth: {
     prepare: () => ipcRenderer.invoke(IPC.connectorOAuthPrepare),
@@ -315,6 +327,7 @@ const api: LingerDesktopApi = {
     ? {
         permissions: {
           act: (step) => ipcRenderer.invoke(IPC.permissionAct, step),
+          getOverview: () => ipcRenderer.invoke(IPC.permissionOverview),
         },
       }
     : {}),

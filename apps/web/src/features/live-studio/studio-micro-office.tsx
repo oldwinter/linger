@@ -430,7 +430,7 @@ export function StudioMicroOffice({
   useEffect(() => {
     if (hoveredActorId === null && activeLaneIndex === null) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.defaultPrevented) {
         setHoveredActorId(null);
         setActiveLaneIndex(null);
       }
@@ -482,7 +482,10 @@ export function StudioMicroOffice({
       data-whip-mode={whip?.whipMode ? "true" : "false"}
     >
       {/* Top studio bar: lighting mode, quota countdown, active status pills, handoff lane toggle, and Supervisor Whip */}
-      <div className="relative z-10 mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-app-surface/90 px-3.5 py-2.5 backdrop-blur-sm">
+      <div
+        className="relative z-10 mb-14 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-app-surface/90 px-3.5 py-2.5 backdrop-blur-sm"
+        data-testid="live-studio-top-bar"
+      >
         <div className="flex flex-wrap items-center gap-2">
           <StatusPill tone={isNightQuota ? "warning" : "neutral"}>
             <span className="inline-flex items-center gap-1.5">
@@ -758,9 +761,9 @@ function StudioAgentDeskCard({
             : t(m.deskCardAria, { name: agent.display_name, state: label })
         }
         aria-pressed={whipMode ? undefined : selected}
-        className={`live-studio-desk group flex h-full min-w-0 w-full cursor-pointer flex-col gap-3 p-3.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-          selected ? "ring-2 ring-ring" : ""
-        }`}
+        className={`live-studio-desk group flex h-full min-w-0 w-full cursor-pointer flex-col gap-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+          hasQuickWhip ? "px-3.5 pt-3.5 pb-12" : "p-3.5"
+        } ${selected ? "ring-2 ring-ring" : ""}`}
         data-actor-id={agent.actor_id}
         data-compacting={agent.compacting ? "true" : "false"}
         data-has-quick-whip={hasQuickWhip ? "true" : "false"}
@@ -1138,7 +1141,7 @@ function StudioAgentDeskCard({
                 })
               : t(m.whipDeskQuickAria, { name: agent.display_name })
           }
-          className="live-studio-desk-whip-btn absolute right-2.5 bottom-2.5 z-20 opacity-0 group-hover/desk:opacity-100 group-focus-within/desk:opacity-100 focus-visible:opacity-100"
+          className="live-studio-desk-whip-btn absolute right-2.5 bottom-1.5 z-20 opacity-0 group-hover/desk:opacity-100 group-focus-within/desk:opacity-100 focus-visible:opacity-100"
           data-testid={`studio-desk-whip-${agent.actor_id}`}
           data-voice-risk="never"
           onBlur={(event) => {

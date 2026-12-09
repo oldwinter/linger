@@ -1156,7 +1156,14 @@ const parseByokEndpointInput = (value: unknown): ByokConfigInput => {
 const isModelSourceRuntime = (
   value: unknown,
 ): value is NonNullable<LocalModelSourceCommand["runtime"]> =>
-  value === "claude" || value === "codex" || value === "pi";
+  value === "claude" ||
+  value === "codex" ||
+  value === "pi" ||
+  value === "antigravity" ||
+  value === "gemini" ||
+  value === "cursor" ||
+  value === "opencode" ||
+  value === "hermes";
 
 const parseByokTestRequest = (value: unknown): ByokConfigInput => {
   if (!isRecord(value) || Object.keys(value).some((key) => key !== "byok")) {
@@ -1425,6 +1432,10 @@ const VALID_LOCAL_AI_CONTROL_ACTIONS = new Set<LocalAiControlActionName>([
   "update_glossary",
   "purge_vault",
   "submit_decision",
+  "privacy_compare",
+  "escalation_prepare",
+  "escalation_resolve",
+  "escalation_rehydrate",
   "local_gateway_status",
   "local_gateway_models",
   "local_gateway_takeover",

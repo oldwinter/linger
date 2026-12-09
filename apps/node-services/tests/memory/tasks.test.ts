@@ -648,4 +648,73 @@ describe("runMemoryTask", () => {
     ).rejects.toThrow("All 2 AnotherMe refreshes failed");
     expect(taskSteps.wiki).toHaveBeenCalledTimes(2);
   });
+
+  it("runs nightly Wiki lint after nightly Wiki sync and skips it on non-nightly runs", async () => {
+    const taskSteps = steps();
+    const wikiLint = vi.fn().mockResolvedValue({
+      scannedPages: 2,
+      skippedUnchangedPages: 1,
+      lintedPages: 1,
+      updatedPages: 1,
+      warningsWritten: 1,
+      failedPages: 0,
+      localOnlySkipped: false,
+    });
+
+    await runMemoryTask(
+      memoryRoot,
+      {
+        task: "wiki",
+        date: "2026-12-09",
+        concurrency: 1,
+        memorySubjectKey: "agent_1",
+      },
+      taskSteps,
+      taskState(),
+      { nightly: false, wikiLint },
+    );
+    expect(wikiLint).not.toHaveBeenCalled();
+
+    await runMemoryTask(
+      memoryRoot,
+      {
+        task: "wiki",
+        date: "2026-12-09",
+        concurrency: 1,
+        memorySubjectKey: "agent_1",
+      },
+      taskSteps,
+      taskState(),
+      { nightly: true, wikiLint },
+    );
+    expect(wikiLint).toHaveBeenCalledExactlyOnceWith({
+      memoryRoot,
+      date: "2026-12-09",
+      memorySubjectKey: "agent_1",
+    });
+  });
+
+  it("isolates nightly Wiki lint failures so the primary Wiki refresh still succeeds", async () => {
+    const taskSteps = steps();
+    const wikiLint = vi
+      .fn()
+      .mockRejectedValue(new Error("local lint model timed out"));
+
+    await expect(
+      runMemoryTask(
+        memoryRoot,
+        {
+          task: "wiki",
+          date: "2026-12-09",
+          concurrency: 1,
+          memorySubjectKey: "agent_1",
+        },
+        taskSteps,
+        taskState(),
+        { nightly: true, wikiLint },
+      ),
+    ).resolves.toBeUndefined();
+    expect(taskSteps.wikiSync).toHaveBeenCalledTimes(1);
+    expect(wikiLint).toHaveBeenCalledTimes(1);
+  });
 });

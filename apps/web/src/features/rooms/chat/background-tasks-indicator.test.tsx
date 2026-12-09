@@ -198,6 +198,12 @@ describe("RoomExecutionDock", () => {
 
     const popover = screen.getByRole("region", { name: "Background tasks" });
     expect(popover).toBeVisible();
+    // Regression guard: BackgroundTasksPopover sits at `bottom-full` and must
+    // never live inside `.room-notice-enter` or an `overflow-hidden` wrapper.
+    expect(popover.closest(".room-notice-enter")).toBeNull();
+    expect(popover.parentElement).toBe(dock);
+    expect(dock).not.toHaveClass("room-notice-enter");
+    expect(dock).not.toHaveClass("overflow-hidden");
     expect(within(popover).getByText("Background tasks (2)")).toBeVisible();
     expect(
       within(popover).getByText("Summarize last week's competitor table"),
@@ -207,6 +213,101 @@ describe("RoomExecutionDock", () => {
     ).toBeVisible();
     expect(within(popover).getByText("26 min")).toBeVisible();
     expect(within(popover).getByText("4 min")).toBeVisible();
+
+    const collapseButton = screen.getByRole("button", {
+      name: "Collapse background tasks",
+    });
+    expect(collapseButton).toHaveAttribute("aria-expanded", "true");
+    expect(collapseButton).toHaveAttribute("aria-controls", popover.id);
+    fireEvent.click(collapseButton);
+    expect(screen.queryByTestId("background-tasks-popover")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Expand background tasks" }),
+    ).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("resets open popover state when background tasks clear while foreground stays active", () => {
+    const runtime = createTestTeamHubRuntime();
+    const run = makeActiveRun();
+    const { rerender } = renderWithQuery(
+      <RoomExecutionDock
+        backgroundTaskControls={{
+          now,
+          onOpenTask: vi.fn(),
+          roomId: "room-1",
+          tenantId: "tenant-1",
+        }}
+        backgroundTasks={tasks}
+        liveRunControls={{
+          client: runtime.client,
+          onSendSteer: vi.fn(),
+          roomId: "room-1",
+          roomKind: "room",
+          tenantId: "tenant-1",
+        }}
+        runStatuses={[run]}
+        runtimePresentationEventsByRunStatusId={{ [run.id]: planEvents }}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("room-execution-bg-chip"));
+    expect(screen.getByTestId("background-tasks-popover")).toBeVisible();
+
+    rerender(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <RoomExecutionDock
+          backgroundTaskControls={{
+            now,
+            onOpenTask: vi.fn(),
+            roomId: "room-1",
+            tenantId: "tenant-1",
+          }}
+          backgroundTasks={[]}
+          liveRunControls={{
+            client: runtime.client,
+            onSendSteer: vi.fn(),
+            roomId: "room-1",
+            roomKind: "room",
+            tenantId: "tenant-1",
+          }}
+          runStatuses={[run]}
+          runtimePresentationEventsByRunStatusId={{ [run.id]: planEvents }}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByTestId("background-tasks-popover")).toBeNull();
+
+    rerender(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <RoomExecutionDock
+          backgroundTaskControls={{
+            now,
+            onOpenTask: vi.fn(),
+            roomId: "room-1",
+            tenantId: "tenant-1",
+          }}
+          backgroundTasks={tasks}
+          liveRunControls={{
+            client: runtime.client,
+            onSendSteer: vi.fn(),
+            roomId: "room-1",
+            roomKind: "room",
+            tenantId: "tenant-1",
+          }}
+          runStatuses={[run]}
+          runtimePresentationEventsByRunStatusId={{ [run.id]: planEvents }}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByTestId("background-tasks-popover")).toBeNull();
   });
 
   it("renders State D waiting_for_approval amber override and pins waiting tasks at the top of the popover", () => {

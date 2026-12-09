@@ -1,10 +1,15 @@
 import { globalShortcut } from "electron";
 
 import {
+  DEFAULT_QUICK_ASK_REASONING_EFFORT,
   DEFAULT_QUICK_NOTE_ACCELERATOR,
+  DEFAULT_QUICK_PANEL_ACCELERATOR,
+  isValidReasoningEffortPreference,
+  type DesktopGlobalShortcutBindingState,
   type DesktopQuickNoteShortcutPatch,
   type DesktopQuickNoteShortcutState,
 } from "../shared/api.js";
+export { isValidReasoningEffortPreference };
 import { headlessDisplay } from "./headless.js";
 import type { Module, ModuleContext } from "./modules.js";
 import type { QuickNoteModule } from "./quick-note.js";
@@ -13,6 +18,10 @@ import type { QuickNoteModule } from "./quick-note.js";
  * standard OS/browser shortcuts (Finder new folder, Chrome incognito, VS Code
  * new window all claim CommandOrControl+Shift+N). */
 export const QUICK_NOTE_ACCELERATOR = DEFAULT_QUICK_NOTE_ACCELERATOR;
+
+/** Default global accelerator that opens the unified Quick Panel in Ask mode
+ * without conflicting with macOS Spotlight (Cmd+Space) or IME (Ctrl+Space). */
+export const QUICK_PANEL_ACCELERATOR = DEFAULT_QUICK_PANEL_ACCELERATOR;
 
 const MODIFIER_TOKENS = new Set([
   "command",
@@ -54,90 +63,213 @@ export function isValidGlobalAccelerator(value: string): boolean {
   return hasPrimaryModifier;
 }
 
-// Opens the tray's New Note window while another application is in front.
+function normalizeAcceleratorKey(accelerator: string): string {
+  return accelerator
+    .trim()
+    .split("+")
+    .map((part) => part.toLowerCase())
+    .join("+");
+}
+
+interface ShortcutSlot {
+  enabled: boolean;
+  accelerator: string;
+  readonly defaultAccelerator: string;
+  registeredAccelerator: string | undefined;
+  conflict: boolean;
+}
+
+// Registers the Desktop's configurable global shortcuts: Quick Panel (unified
+// Ask / Dispatch / Note) and direct Quick Note capture.
 export class GlobalShortcutModule implements Module {
   readonly name = "GlobalShortcut";
   readonly dependsOn = ["QuickNote"];
   #ctx: ModuleContext | undefined;
-  #enabled = true;
-  #accelerator = QUICK_NOTE_ACCELERATOR;
-  #registeredAccelerator: string | undefined;
-  #conflict = false;
+  readonly #quickNote: ShortcutSlot = {
+    enabled: true,
+    accelerator: QUICK_NOTE_ACCELERATOR,
+    defaultAccelerator: QUICK_NOTE_ACCELERATOR,
+    registeredAccelerator: undefined,
+    conflict: false,
+  };
+  readonly #quickPanel: ShortcutSlot = {
+    enabled: true,
+    accelerator: QUICK_PANEL_ACCELERATOR,
+    defaultAccelerator: QUICK_PANEL_ACCELERATOR,
+    registeredAccelerator: undefined,
+    conflict: false,
+  };
+  #quickAskReasoningEffort = DEFAULT_QUICK_ASK_REASONING_EFFORT;
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     const saved = ctx.config.get().shortcuts;
-    this.#enabled = saved?.quickNoteEnabled ?? true;
-    const candidate = saved?.quickNoteAccelerator;
-    this.#accelerator =
-      candidate && isValidGlobalAccelerator(candidate)
-        ? candidate
+    this.#quickNote.enabled = saved?.quickNoteEnabled ?? true;
+    const noteCandidate = saved?.quickNoteAccelerator;
+    this.#quickNote.accelerator =
+      noteCandidate && isValidGlobalAccelerator(noteCandidate)
+        ? noteCandidate
         : QUICK_NOTE_ACCELERATOR;
-    this.#applyRegistration();
+
+    this.#quickPanel.enabled = saved?.quickPanelEnabled ?? true;
+    const panelCandidate = saved?.quickPanelAccelerator;
+    this.#quickPanel.accelerator =
+      panelCandidate && isValidGlobalAccelerator(panelCandidate)
+        ? panelCandidate
+        : QUICK_PANEL_ACCELERATOR;
+
+    const effortCandidate = saved?.quickAskReasoningEffort;
+    this.#quickAskReasoningEffort =
+      effortCandidate && isValidReasoningEffortPreference(effortCandidate)
+        ? effortCandidate.trim()
+        : DEFAULT_QUICK_ASK_REASONING_EFFORT;
+
+    this.#applyRegistrations();
   }
 
   async stop(): Promise<void> {
-    this.#unregisterCurrent();
+    this.#unregisterAll();
   }
 
   state(): DesktopQuickNoteShortcutState {
     return {
-      enabled: this.#enabled,
-      accelerator: this.#accelerator,
-      defaultAccelerator: QUICK_NOTE_ACCELERATOR,
-      registered: this.#registeredAccelerator !== undefined,
-      conflict: this.#conflict,
+      ...this.#slotState(this.#quickNote),
+      quickPanel: this.#slotState(this.#quickPanel),
+      quickAskReasoningEffort: this.#quickAskReasoningEffort,
     };
   }
 
   update(patch: DesktopQuickNoteShortcutPatch): DesktopQuickNoteShortcutState {
-    if (patch.enabled !== undefined) this.#enabled = patch.enabled;
-    if (patch.accelerator === null) {
-      this.#accelerator = QUICK_NOTE_ACCELERATOR;
-    } else if (patch.accelerator !== undefined) {
-      const trimmed = patch.accelerator.trim();
-      if (!isValidGlobalAccelerator(trimmed)) {
-        throw new Error("Invalid global shortcut accelerator");
+    const nextNoteEnabled = patch.enabled ?? this.#quickNote.enabled;
+    const nextNoteAccelerator = this.#resolvePatchedAccelerator(
+      this.#quickNote,
+      patch.accelerator,
+    );
+    const nextPanelEnabled =
+      patch.quickPanel?.enabled ?? this.#quickPanel.enabled;
+    const nextPanelAccelerator = this.#resolvePatchedAccelerator(
+      this.#quickPanel,
+      patch.quickPanel?.accelerator,
+    );
+    let nextEffort = this.#quickAskReasoningEffort;
+    if (patch.quickAskReasoningEffort === null) {
+      nextEffort = "default";
+    } else if (patch.quickAskReasoningEffort !== undefined) {
+      const trimmed = patch.quickAskReasoningEffort.trim();
+      if (!isValidReasoningEffortPreference(trimmed)) {
+        throw new Error("Invalid Quick Ask reasoning effort preference");
       }
-      this.#accelerator = trimmed;
+      nextEffort = trimmed;
     }
+
+    this.#quickNote.enabled = nextNoteEnabled;
+    this.#quickNote.accelerator = nextNoteAccelerator;
+    this.#quickPanel.enabled = nextPanelEnabled;
+    this.#quickPanel.accelerator = nextPanelAccelerator;
+    this.#quickAskReasoningEffort = nextEffort;
+
     this.#ctx?.config.update({
       shortcuts: {
-        quickNoteEnabled: this.#enabled,
-        quickNoteAccelerator: this.#accelerator,
+        quickNoteEnabled: this.#quickNote.enabled,
+        quickNoteAccelerator: this.#quickNote.accelerator,
+        quickPanelEnabled: this.#quickPanel.enabled,
+        quickPanelAccelerator: this.#quickPanel.accelerator,
+        quickAskReasoningEffort: this.#quickAskReasoningEffort,
       },
     });
-    this.#applyRegistration();
+    this.#applyRegistrations();
     this.#ctx?.bus.emit("shortcuts.changed");
     return this.state();
   }
 
-  #unregisterCurrent(): void {
-    if (!this.#registeredAccelerator) return;
-    globalShortcut.unregister(this.#registeredAccelerator);
-    this.#registeredAccelerator = undefined;
+  #resolvePatchedAccelerator(
+    slot: ShortcutSlot,
+    patched: string | null | undefined,
+  ): string {
+    if (patched === null) return slot.defaultAccelerator;
+    if (patched === undefined) return slot.accelerator;
+    const trimmed = patched.trim();
+    if (!isValidGlobalAccelerator(trimmed)) {
+      throw new Error("Invalid global shortcut accelerator");
+    }
+    return trimmed;
   }
 
-  #applyRegistration(): void {
-    this.#unregisterCurrent();
-    this.#conflict = false;
-    if (!this.#enabled || headlessDisplay() || !this.#ctx) return;
-    const accelerator = this.#accelerator;
-    try {
-      const ok = globalShortcut.register(accelerator, () =>
-        this.#ctx?.get<QuickNoteModule>("QuickNote").show(),
-      );
-      if (ok) {
-        this.#registeredAccelerator = accelerator;
+  #slotState(slot: ShortcutSlot): DesktopGlobalShortcutBindingState {
+    return {
+      enabled: slot.enabled,
+      accelerator: slot.accelerator,
+      defaultAccelerator: slot.defaultAccelerator,
+      registered: slot.registeredAccelerator !== undefined,
+      conflict: slot.conflict,
+    };
+  }
+
+  #unregisterSlot(slot: ShortcutSlot): void {
+    if (!slot.registeredAccelerator) return;
+    globalShortcut.unregister(slot.registeredAccelerator);
+    slot.registeredAccelerator = undefined;
+  }
+
+  #unregisterAll(): void {
+    this.#unregisterSlot(this.#quickPanel);
+    this.#unregisterSlot(this.#quickNote);
+  }
+
+  #applyRegistrations(): void {
+    this.#unregisterAll();
+    this.#quickNote.conflict = false;
+    this.#quickPanel.conflict = false;
+    if (headlessDisplay() || !this.#ctx) return;
+
+    // Register Quick Note first when enabled so legacy tests and existing
+    // Quick Note behavior remain deterministic; if Quick Panel uses the same
+    // accelerator, surface a conflict on the colliding slot rather than
+    // silently overwriting it.
+    this.#registerSlot(this.#quickNote, () =>
+      this.#ctx?.get<QuickNoteModule>("QuickNote").show("note"),
+    );
+
+    const collidesWithNote =
+      this.#quickPanel.enabled &&
+      this.#quickNote.registeredAccelerator !== undefined &&
+      normalizeAcceleratorKey(this.#quickPanel.accelerator) ===
+        normalizeAcceleratorKey(this.#quickNote.registeredAccelerator);
+    if (collidesWithNote) {
+      this.#quickPanel.conflict = true;
+      this.#ctx.log.warn("global_shortcut.unavailable", {
+        accelerator: this.#quickPanel.accelerator,
+        reason: "duplicate_shortcut",
+      });
+      return;
+    }
+
+    this.#registerSlot(this.#quickPanel, () => {
+      const quickNote = this.#ctx?.get<QuickNoteModule>("QuickNote");
+      if (typeof quickNote?.toggle === "function") {
+        quickNote.toggle("ask");
       } else {
-        this.#conflict = true;
+        quickNote?.show("ask");
+      }
+    });
+  }
+
+  #registerSlot(slot: ShortcutSlot, handler: () => void): void {
+    if (!slot.enabled || !this.#ctx) return;
+    const accelerator = slot.accelerator;
+    try {
+      const ok = globalShortcut.register(accelerator, handler);
+      if (ok) {
+        slot.registeredAccelerator = accelerator;
+      } else {
+        slot.conflict = true;
         this.#ctx.log.warn("global_shortcut.unavailable", { accelerator });
       }
     } catch (error) {
       // Electron throws for an accelerator it cannot parse; a combination
       // another application already holds returns false. Neither is fatal,
-      // and the tray's New Note item still opens the window.
-      this.#conflict = true;
+      // and the tray menu still opens the window.
+      slot.conflict = true;
       this.#ctx.log.warn("global_shortcut.unavailable", {
         accelerator,
         error: String(error),

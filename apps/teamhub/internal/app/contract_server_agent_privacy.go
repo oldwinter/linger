@@ -119,6 +119,7 @@ func (a *App) getAgentPrivacyStatus(c *gin.Context) {
 			if rawPending, ok := airlock["pending_decisions"].([]any); ok {
 				pendingCount = len(rawPending)
 			}
+			a.reconcileDaemonAirlockConfig(c.Request.Context(), computer, cfg, airlock)
 		}
 	}
 
@@ -817,6 +818,8 @@ func (a *App) applyPrivacyPolicyUpdate(ctx context.Context, computer agentruntim
 			"block_categories":           saved.Policy.BlockCategories,
 			"max_high_risk_before_block": saved.Policy.MaxHighRiskBeforeBlock,
 			"local_classifier_enabled":   saved.Policy.LocalClassifierEnabled,
+			"classifier_engine":          saved.Policy.ClassifierEngine,
+			"ner_endpoint":               saved.Policy.NEREndpoint,
 		})
 	}
 	return saved.Policy, nil

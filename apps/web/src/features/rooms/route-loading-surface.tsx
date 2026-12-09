@@ -129,6 +129,15 @@ function classifyRoute(
   if (segments.includes("studio")) {
     return { kind: "page", label: t(navigationMessages.studio) };
   }
+  if (segments.includes("moments")) {
+    return { kind: "page", label: t(navigationMessages.moments) };
+  }
+  if (segments.includes("ideas")) {
+    return { kind: "page", label: t(navigationMessages.ideas) };
+  }
+  if (segments.includes("goals")) {
+    return { kind: "page", label: t(navigationMessages.goals) };
+  }
   if (segments.includes("dashboard")) {
     return { kind: "dashboard", label: t(roomSurfaceMessages.routeDashboard) };
   }
@@ -184,22 +193,38 @@ function RoomLoading() {
 
 function DashboardLoading() {
   return (
-    <div className="flex min-h-0 flex-1 flex-col" aria-hidden="true">
-      <header className="shrink-0 px-5 py-4 sm:px-8">
-        <Skeleton className="h-6 w-32" />
-        <Skeleton className="mt-2 h-3 w-20" />
-      </header>
-      <div className="grid min-h-0 flex-1 grid-cols-2 gap-3 overflow-hidden p-4 lg:grid-cols-5">
-        {[0, 1, 2, 3, 4].map((column) => (
-          <section
-            className="min-w-0 rounded-xl bg-app-sidebar p-3"
-            key={column}
-          >
-            <Skeleton className="h-4 w-20" />
-            <Skeleton className="mt-4 h-20 w-full" />
-            <Skeleton className="mt-2 h-16 w-full" />
-          </section>
-        ))}
+    <div className="flex min-h-0 flex-1 overflow-hidden" aria-hidden="true">
+      <aside className="hidden w-[240px] shrink-0 bg-app-sidebar px-3 py-4 md:block">
+        <Skeleton className="h-5 w-24" />
+        <div className="mt-5 space-y-2">
+          {["w-28", "w-24", "w-20"].map((width) => (
+            <Skeleton className={`h-6 ${width}`} key={width} />
+          ))}
+        </div>
+        <div className="mt-6 space-y-2">
+          {["w-32", "w-24", "w-28"].map((width) => (
+            <Skeleton className={`h-6 ${width}`} key={width} />
+          ))}
+        </div>
+      </aside>
+      <div className="hidden w-px shrink-0 bg-border/60 md:block" />
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <header className="shrink-0 px-5 py-4 sm:px-8">
+          <Skeleton className="h-6 w-32" />
+          <Skeleton className="mt-2 h-3 w-20" />
+        </header>
+        <div className="grid min-h-0 flex-1 grid-cols-2 gap-3 overflow-hidden p-4 lg:grid-cols-5">
+          {[0, 1, 2, 3, 4].map((column) => (
+            <section
+              className="min-w-0 rounded-xl bg-app-sidebar p-3"
+              key={column}
+            >
+              <Skeleton className="h-4 w-20" />
+              <Skeleton className="mt-4 h-20 w-full" />
+              <Skeleton className="mt-2 h-16 w-full" />
+            </section>
+          ))}
+        </div>
       </div>
     </div>
   );
@@ -243,7 +268,7 @@ function WorkspaceSidebarLoading() {
 }
 
 /**
- * The Library overview and Wiki have no sidebar; an open meeting keeps it.
+ * Library overview, Wiki, and open Meetings all keep the secondary sidebar.
  * The overview mirrors its page so the content lands where its shapes were.
  */
 function LibraryLoading({ pathname }: { pathname: string }) {
@@ -251,6 +276,7 @@ function LibraryLoading({ pathname }: { pathname: string }) {
   if (section === "overview") {
     return (
       <div className="flex min-h-0 flex-1 overflow-hidden" aria-hidden="true">
+        {sectionHasSidebar(section) ? <WorkspaceSidebarLoading /> : null}
         <LibraryOverviewSkeleton />
       </div>
     );

@@ -63,6 +63,8 @@ tags:
     description: Human-private pinned live chat cards synced across Web, Desktop floating windows, and Mobile companion widgets.
   - name: Life Alchemy
     description: Human-private monthly perforated receipt stubs, single cross-time slow flashback cards, and silent 14-day undercurrent observations with permanent secret and path redaction.
+  - name: Personal Pulse
+    description: Local-first Moments editorial editions, Ideas signal alchemy desk, and Host-Verified Autonomous Goals wired to Work Items, Proactive Rules, and Another Me.
 security:
   - sessionCookie: []
 paths:
@@ -661,10 +663,10 @@ paths:
       operationId: updateTenantAgentAvatar
       summary: Replace one Sponsor-owned Agent's avatar.
       description: >-
-        Records the character or uploaded image, and its background, that every Human sees for
-        this Agent. Unlike profile and Runtime updates it needs no configuration revision and
-        succeeds while the Agent works.
-        Builder and Another Me Agents keep their system avatar and answer 409.
+        Records the character or uploaded image, and its background primary color, that every Human
+        sees for this Agent (including Another Me and General Agents owned by the Sponsor). Unlike
+        profile and Runtime updates it needs no configuration revision and succeeds while the Agent
+        works.
       requestBody:
         required: true
         content:
@@ -2237,6 +2239,8 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '409':
           $ref: '../components/common.yaml#/components/responses/Conflict'
+  /v0/tenants/{tenantId}/side-chats:
+    $ref: '../paths/room-side-chats.yaml#/tenantCollection'
   /v0/tenants/{tenantId}/messages/search:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -6864,6 +6868,14 @@ paths:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterOverview'
   /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/policy:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterPolicy'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/compare:
+    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterCompare'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/prepare:
+    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterEscalationPrepare'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/{escalationId}/resolve:
+    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterEscalationResolve'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/rehydrate:
+    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterEscalationRehydrate'
   /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/glossary:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterGlossary'
   /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/sessions/{sessionId}/vault:
@@ -7002,6 +7014,22 @@ paths:
     $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyFlashbackAction'
   /v0/tenants/{tenantId}/life-alchemy/undercurrents/{experimentId}/action:
     $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyUndercurrentAction'
+  /v0/tenants/{tenantId}/personal-pulse/moments:
+    $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalMomentsEdition'
+  /v0/tenants/{tenantId}/personal-pulse/moments/feedback:
+    $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalMomentFeedback'
+  /v0/tenants/{tenantId}/personal-pulse/ideas:
+    $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalIdeas'
+  /v0/tenants/{tenantId}/personal-pulse/ideas/distill:
+    $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalIdeasDistill'
+  /v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}:
+    $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalIdea'
+  /v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}/promote:
+    $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalIdeaPromote'
+  /v0/tenants/{tenantId}/personal-pulse/goals:
+    $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalGoals'
+  /v0/tenants/{tenantId}/personal-pulse/goals/{goalId}:
+    $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalGoal'
 components:
   schemas:
     VoiceLiveClientEvent:

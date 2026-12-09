@@ -129,8 +129,8 @@ describe("safe stderr head/tail slicing invariants (0a7d404d0)", () => {
           const headLimit = headPrefix.length + safeCut;
           const headOut = sliceSafeStderrHead(headInput, headLimit);
           expect(headOut.length).toBeLessThanOrEqual(headLimit);
-          // Partial prefix of the bisected secret must not survive.
-          expect(headOut).not.toContain(fullSecret.slice(0, safeCut));
+          // The entire bisected secret must be dropped, leaving only the intact prefix.
+          expect(headOut).toBe("diagnostic line ok");
 
           // Tail cut right inside fullSecret before a valid trailing line/token.
           const tailSuffix = `${sep}final diagnostic line`;
@@ -138,10 +138,16 @@ describe("safe stderr head/tail slicing invariants (0a7d404d0)", () => {
           const tailLimit = fullSecret.length - safeCut + tailSuffix.length;
           const tailOut = sliceSafeStderrTail(tailInput, tailLimit);
           expect(tailOut.length).toBeLessThanOrEqual(tailLimit);
-          expect(tailOut).not.toContain(fullSecret.slice(safeCut));
+          // The entire bisected secret must be dropped, leaving only the intact suffix.
+          expect(tailOut).toBe("final diagnostic line");
         },
       ),
-      { numRuns: 60 },
+      {
+        numRuns: 60,
+        // Pin the CI counterexample where a 2-char secret suffix ("fi")
+        // collided with "final diagnostic line" under a substring assertion.
+        examples: [["secaaaaaaaaaaaaaafi", 20, false]],
+      },
     );
   });
 });
