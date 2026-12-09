@@ -8,7 +8,7 @@
 .PHONY: check-web-build check-node-services-build check-build check-voice-runtime-build
 .PHONY: check-release-cache-core check-release-cache
 .PHONY: check-container-web check-container-node-services check-container-other check-containers
-.PHONY: check-e2e-room-document check-e2e check-all
+.PHONY: check-e2e-smoke check-e2e-web check-e2e-real check-e2e-room-document check-e2e check-all
 
 BASE ?=
 # Pin non-mobile Go checks to apps/teamhub/go.mod's Go 1.26 toolchain when a
@@ -317,6 +317,17 @@ check-container-other:
 
 check-containers: check-container-web check-container-node-services check-container-other
 
+check-e2e-smoke:
+	pnpm test:e2e:smoke
+
+check-e2e-web:
+	pnpm test:e2e:config
+	pnpm test:e2e:web
+
+check-e2e-real:
+	pnpm test:e2e:config
+	pnpm test:e2e:real
+
 check-e2e-room-document:
 	@if [ -z "$${ROOM_DOCUMENT_E2E_SHARD:-}" ] || [ "$${ROOM_DOCUMENT_E2E_SHARD%%/*}" = "1" ]; then \
 		pnpm test:e2e:config; \
@@ -325,6 +336,7 @@ check-e2e-room-document:
 
 check-e2e:
 	pnpm test:e2e:config
+	pnpm test:e2e:web
 	pnpm test:e2e:room-document
 
 check-all:
