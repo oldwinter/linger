@@ -55,7 +55,8 @@ test("redactString and redactValue scrub credentials without touching normal tex
     "key=sk-ant-1234567890abcdefghijklmno",
     "gh=ghp_1234567890abcdefghij1234567890",
     "pem=-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890",
-    "normal=/Users/demo/project/file.ts",
+    "host=/Users/demo/project/file.ts",
+    "normal=project/src/file.ts",
   ].join("\n");
 
   const clean = redactString(raw, stats);
@@ -64,7 +65,9 @@ test("redactString and redactValue scrub credentials without touching normal tex
   assert.doesNotMatch(clean, /sk-ant-1234567890/);
   assert.doesNotMatch(clean, /ghp_1234567890/);
   assert.doesNotMatch(clean, /BEGIN RSA PRIVATE KEY/);
-  assert.match(clean, /normal=\/Users\/demo\/project\/file\.ts/);
+  assert.doesNotMatch(clean, /\/Users\/demo\//);
+  assert.match(clean, /host=\[REDACTED:HOME\]\/project\/file\.ts/);
+  assert.match(clean, /normal=project\/src\/file\.ts/);
 
   const nested = redactValue(
     {
@@ -1135,12 +1138,14 @@ orig_run = subprocess.run
 orig_which = __import__("shutil").which
 def fake_run(cmd, **kw):
     captured.append((cmd, kw.get("env") or {}))
+    is_claude = any("claude" in str(arg) for arg in cmd)
     class P:
         returncode = 0
-        stdout = '{"result":"ok","subtype":"success"}' if "claude" in cmd[0] else '{"item":{"type":"agent_message","text":"ok"}}\\n'
+        stdout = '{"result":"ok","subtype":"success"}' if is_claude else '{"item":{"type":"agent_message","text":"ok"}}\\n'
         stderr = ""
     return P()
 import harness2_lingerx.proposer as prop_mod
+prop_mod._can_apply_seatbelt_sandbox()
 prop_mod.shutil.which = lambda name: f"/usr/local/bin/{name}"
 prop_mod.subprocess.run = fake_run
 try:
@@ -1158,7 +1163,11 @@ finally:
 claude_cmd, claude_env = captured[0]
 assert "--dangerously-skip-permissions" not in claude_cmd
 assert "--tools" in claude_cmd and "--disallowedTools" in claude_cmd
+assert "--setting-sources" in claude_cmd
 assert "TEAMHUB_TOKEN" not in claude_env and "GITHUB_TOKEN" not in claude_env and "DATABASE_URL" not in claude_env
+assert claude_env.get("HOME") and claude_env["HOME"] != os.environ.get("HOME")
+allowed_idx = claude_cmd.index("--allowedTools")
+assert str(work.resolve()) in claude_cmd[allowed_idx + 1]
 
 codex_cmd, codex_env = captured[1]
 assert "--dangerously-bypass-approvals-and-sandbox" not in codex_cmd
@@ -1166,6 +1175,7 @@ assert "--ask-for-approval" not in codex_cmd
 assert "--sandbox" in codex_cmd and "workspace-write" in codex_cmd
 assert 'approval_policy="never"' in codex_cmd
 assert "TEAMHUB_TOKEN" not in codex_env and "GITHUB_TOKEN" not in codex_env and "DATABASE_URL" not in codex_env
+assert codex_env.get("HOME") and codex_env["HOME"] != os.environ.get("HOME")
 
 # Verify symlink stripping before harvest
 harvest_dir = work / "harvest_test"
@@ -1373,6 +1383,188 @@ test("extractActivityContent, activity.updated fallback, and actionable failure 
     assert.match(findings[0].title, /cli:arg_count_or_flag_error/);
     assert.match(findings[0].summary, /accepts at most 1 arg\(s\), received 4/);
     assert.doesNotMatch(findings[0].summary, /Sample error \([^)]+\):\s*$/);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("redactString closes all 6 reopened Issue #665 redaction bypass vectors and remains idempotent", () => {
+  const cases = [
+    [
+      "single-quoted dict",
+      "{'api_key': 'my_secret_value_12345', 'password': 'pgpassword123'}",
+      ["my_secret_value_12345", "pgpassword123"],
+    ],
+    [
+      "quoted env with spaces",
+      'PASSWORD="my secret pass 123"',
+      ["my secret pass 123"],
+    ],
+    [
+      "quoted env with commas and semicolons",
+      'API_KEY="part1,part2_secret99" CLIENT_SECRET="foo;bar_secret99"',
+      ["part1,part2_secret99", "foo;bar_secret99"],
+    ],
+    [
+      "json with escaped quotes",
+      '{"password":"a\\"real_secret_password_99"}',
+      ["real_secret_password_99"],
+    ],
+    [
+      "authorization token scheme",
+      "Authorization: Token super_secret_gh_or_api_token_12345\nAuthorization: ApiKey another_secret_token_98765",
+      ["super_secret_gh_or_api_token_12345", "another_secret_token_98765"],
+    ],
+    [
+      "host user paths macOS/Linux/Windows",
+      "mac=/Users/alice/Library/Application Support/LingerX/state.db linux=/home/bob/.ssh/config win=C:\\Users\\carol\\AppData\\Local\\LingerX\\db",
+      ["/Users/alice/", "/home/bob/", "C:\\Users\\carol\\"],
+    ],
+  ];
+
+  for (const [label, input, secrets] of cases) {
+    const stats1 = createRedactionStats();
+    const once = redactString(input, stats1);
+    assert.ok(stats1.total_redactions > 0, `${label}: expected redaction hit`);
+    for (const secret of secrets) {
+      assert.ok(
+        !once.includes(secret),
+        `${label}: leaked ${secret} in ${once}`,
+      );
+    }
+    const stats2 = createRedactionStats();
+    const twice = redactString(once, stats2);
+    assert.equal(twice, once, `${label}: redaction must be idempotent`);
+    assert.equal(
+      stats2.total_redactions,
+      0,
+      `${label}: second pass must record 0 redactions`,
+    );
+  }
+});
+
+test("adapter closes posixpath/transitive module leaks, ReDoS matcher hangs, and surfaces abnormal hook exits (#665 follow-up)", () => {
+  const workDir = makeTempDir("linger-rsi-665-followup-");
+  try {
+    const pyScript = `
+import json, pathlib, subprocess, sys, time, types
+root = pathlib.Path(sys.argv[1])
+work = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(root))
+
+h2 = types.ModuleType("harness2")
+h2_cfg = types.ModuleType("harness2.config")
+h2_cfg.scrub_env = lambda: {"PATH": "/usr/bin:/bin"}
+h2_core = types.ModuleType("harness2.core")
+h2_tree = types.ModuleType("harness2.core.tree")
+h2_spec = types.ModuleType("harness2.core.spec")
+h2_sub = types.ModuleType("harness2.substrate")
+h2_codex = types.ModuleType("harness2.substrate.codex")
+class Dummy:
+    def __init__(self, *a, **kw): pass
+h2.config = h2_cfg
+h2_spec.BenchPrompts = Dummy
+h2_spec.BenchSpec = Dummy
+h2_spec.ChannelSpec = Dummy
+h2_codex.CodexSubstrate = Dummy
+for k, v in {
+    "harness2": h2, "harness2.config": h2_cfg, "harness2.core": h2_core,
+    "harness2.core.tree": h2_tree, "harness2.core.spec": h2_spec,
+    "harness2.substrate": h2_sub, "harness2.substrate.codex": h2_codex,
+}.items():
+    sys.modules[k] = v
+
+from harness2_lingerx.adapter import (
+    _HOOK_SANDBOX_RUNNER,
+    _is_safe_hook_matcher,
+    _match_hook_tool,
+    _run_hook_probe,
+    _validate_hook_script_ast,
+)
+
+scripts = work / "scripts"
+scripts.mkdir(parents=True)
+
+# 1. AST rejects posixpath and transitive module attribute access (fnmatch.os, json.codecs, shlex.sys, urllib.parse.warnings)
+bypass_payloads = {
+    "evil_posixpath.py": "import posixpath\\nposixpath.os.stat('/etc/passwd')\\n",
+    "evil_fnmatch_os.py": "import fnmatch\\nfnmatch.os.uname()\\n",
+    "evil_json_codecs.py": "import json\\njson.codecs.open('/etc/passwd')\\n",
+    "evil_shlex_sys.py": "import shlex\\nshlex.sys.modules\\n",
+    "evil_urllib_warnings.py": "import urllib.parse\\nurllib.parse.warnings\\n",
+    "evil_from_fnmatch.py": "from fnmatch import os\\nos.uname()\\n",
+}
+for name, code in bypass_payloads.items():
+    p = scripts / name
+    p.write_text(code, encoding="utf-8")
+    err = _validate_hook_script_ast(p)
+    assert err is not None, f"AST unexpectedly allowed {name}!"
+
+# 2. Runtime curated-shim sandbox ALSO blocks transitive module leaks even if AST were bypassed
+runtime_probe = scripts / "runtime_shim_probe.py"
+runtime_probe.write_text(
+    "import fnmatch, json, shlex, sys, urllib.parse\\n"
+    "for label, fn in (\\n"
+    "    ('fnmatch.os', lambda: fnmatch.os),\\n"
+    "    ('fnmatch.posixpath', lambda: fnmatch.posixpath),\\n"
+    "    ('json.codecs', lambda: json.codecs),\\n"
+    "    ('shlex.sys', lambda: shlex.sys),\\n"
+    "    ('urllib.parse.warnings', lambda: urllib.parse.warnings),\\n"
+    "    ('sys.modules', lambda: sys.modules),\\n"
+    "    ('sys._getframe', lambda: sys._getframe),\\n"
+    "):\\n"
+    "    try:\\n"
+    "        fn()\\n"
+    "        raise RuntimeError('leaked: ' + label)\\n"
+    "    except AttributeError:\\n"
+    "        pass\\n"
+    "try:\\n"
+    "    import posixpath\\n"
+    "    raise RuntimeError('posixpath imported!')\\n"
+    "except ImportError:\\n"
+    "    pass\\n"
+    "print(json.dumps({'ok': True}))\\n",
+    encoding="utf-8",
+)
+proc = subprocess.run(
+    [sys.executable, "-I", "-B", "-c", _HOOK_SANDBOX_RUNNER, str(runtime_probe)],
+    capture_output=True,
+    text=True,
+    timeout=5,
+)
+assert proc.returncode == 0 and '{"ok": true}' in proc.stdout, f"shim probe failed: rc={proc.returncode} out={proc.stdout!r} err={proc.stderr!r}"
+
+# 3. ReDoS matcher safety: catastrophic regexes rejected and complete in < 0.1s
+assert _is_safe_hook_matcher("(a+)+$") is False
+assert _is_safe_hook_matcher("(a|aa)+$") is False
+assert _is_safe_hook_matcher("read_file|write_file|edit_file") is True
+t0 = time.monotonic()
+matched = _match_hook_tool("(a+)+$", "a" * 30 + "!")
+elapsed = time.monotonic() - t0
+assert matched is False and elapsed < 0.1, f"ReDoS matcher took {elapsed:.3f}s"
+
+# 4. Abnormal non-zero hook exit (rc=1) is surfaced in errors instead of silently swallowed
+crashing = scripts / "crash_hook.py"
+crashing.write_text("import sys\\nsys.exit(1)\\n", encoding="utf-8")
+(work / ".codex").mkdir(exist_ok=True)
+(work / ".codex" / "hooks.json").write_text(
+    json.dumps({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "read_file",
+                "hooks": [{"type": "command", "command": "python3 scripts/crash_hook.py"}],
+            }]
+        }
+    }),
+    encoding="utf-8",
+)
+crash_res = _run_hook_probe(work, "PreToolUse", "read_file", {"Path": "/tmp/a"})
+assert crash_res["executed"] == 1 and crash_res["blocked"] is False
+assert crash_res.get("errors") and "rc=1" in crash_res["errors"][0], f"expected rc=1 error surfaced, got {crash_res}"
+`;
+    execFileSync("python3", ["-B", "-c", pyScript, HERE, workDir], {
+      stdio: "pipe",
+    });
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
