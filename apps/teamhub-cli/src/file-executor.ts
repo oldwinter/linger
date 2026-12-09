@@ -5,6 +5,7 @@ import { isExcludedPublicationEntry } from "./files/publication-filter.js";
 import { createFileBackend } from "./file-backend.js";
 import type { TeamHubHttpClient } from "./http-client.js";
 import { CliError } from "./errors.js";
+import { fileFailure, fileSystemError } from "./input-issues.js";
 import type { CliTiming } from "./timing.js";
 
 export async function executeFileCommand(
@@ -100,14 +101,21 @@ export async function executeFileCommand(
       signal,
     });
   const runStatelessExport = async () => {
-    const base = await exportReadOnlyDocument({
-      name: String(command.body.name),
-      targetPath,
-      format: requestedFormat,
-      raw: command.body.raw === true,
-      files: createWorkspaceFiles(),
-      backend,
-    });
+    let base;
+    try {
+      base = await exportReadOnlyDocument({
+        name: String(command.body.name),
+        targetPath,
+        format: requestedFormat,
+        raw: command.body.raw === true,
+        files: createWorkspaceFiles(),
+        backend,
+      });
+    } catch (error) {
+      if (fileSystemError(error))
+        throw fileFailure(error, "file", requestedPath, true);
+      throw error;
+    }
     await emit({
       status: "downloaded",
       document_id: base.documentId,
@@ -180,19 +188,26 @@ export async function executeFileCommand(
       const copies = new TeamHubWorkingCopies(options);
       if (command.route === "docs/get") {
         let receiptRecorded = true;
-        const base = await copies.get(
-          String(command.body.name),
-          targetPath,
-          requestedFormat,
-          command.body.raw === true,
-          {
-            ignoreReceiptWriteError: (error) => {
-              if (!isUnwritableStateError(error)) return false;
-              receiptRecorded = false;
-              return true;
+        let base;
+        try {
+          base = await copies.get(
+            String(command.body.name),
+            targetPath,
+            requestedFormat,
+            command.body.raw === true,
+            {
+              ignoreReceiptWriteError: (error) => {
+                if (!isUnwritableStateError(error)) return false;
+                receiptRecorded = false;
+                return true;
+              },
             },
-          },
-        );
+          );
+        } catch (error) {
+          if (fileSystemError(error))
+            throw fileFailure(error, "file", requestedPath, true);
+          throw error;
+        }
         const saveArguments = ["docs", "replace", base.documentId, targetPath];
         await emit({
           status: "downloaded",

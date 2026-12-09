@@ -14,7 +14,8 @@ import {
   requiredOption,
   oneOf,
 } from "./command-input.js";
-import { stat } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { access, lstat, stat } from "node:fs/promises";
 import path from "node:path";
 import { CliError } from "./errors.js";
 import {
@@ -489,24 +490,64 @@ export const documentCommandDefinitions: readonly CommandDefinition[] = [
       )
         throw inputError("Provide a local output file path.");
       const targetPath = reader.localPath(filename);
-      // A missing output folder is the caller's to fix, before any request.
+      // A missing or unwritable output path is the caller's to fix, before any request.
       const flag =
         output !== undefined
           ? "--output"
           : shortOutput !== undefined
             ? "-o"
             : "";
+      const errorFlag = flag || "file";
+      const errorMessage = flag
+        ? `The ${flag} path could not be written.`
+        : "A local file could not be written.";
+      if (/[\\/]+$/u.test(filename))
+        throw invalidInput(errorMessage, [
+          inputIssue(errorFlag, "unwritable", `${filename}: is a directory.`),
+        ]);
       const folder = path.dirname(filename);
-      const parent = flag
-        ? await stat(path.dirname(targetPath)).catch((error: unknown) => {
-            if (fileSystemError(error))
-              throw fileFailure(error, flag, folder, true);
-            throw error;
-          })
-        : undefined;
-      if (parent && !parent.isDirectory())
-        throw invalidInput(`The ${flag} path could not be written.`, [
-          inputIssue(flag, "unwritable", `${folder}: not a directory.`),
+      const parentDir = path.dirname(targetPath);
+      if (flag) {
+        const parent = await stat(parentDir).catch((error: unknown) => {
+          if (fileSystemError(error))
+            throw fileFailure(error, flag, folder, true);
+          throw error;
+        });
+        if (!parent.isDirectory())
+          throw invalidInput(errorMessage, [
+            inputIssue(flag, "unwritable", `${folder}: not a directory.`),
+          ]);
+        await access(parentDir, fsConstants.W_OK).catch((error: unknown) => {
+          if (fileSystemError(error))
+            throw fileFailure(error, flag, folder, true);
+          throw error;
+        });
+      } else {
+        await access(parentDir, fsConstants.W_OK).catch((error: unknown) => {
+          if (
+            fileSystemError(error) &&
+            (error.code === "EACCES" ||
+              error.code === "EPERM" ||
+              error.code === "EROFS")
+          )
+            throw fileFailure(error, "file", folder, true);
+          if (
+            fileSystemError(error) &&
+            (error.code === "ENOENT" || error.code === "ENOTDIR")
+          )
+            return;
+          throw error;
+        });
+      }
+      const existing = await lstat(targetPath).catch((error: unknown) => {
+        if (fileSystemError(error) && error.code === "ENOENT") return undefined;
+        if (flag && fileSystemError(error))
+          throw fileFailure(error, flag, filename, true);
+        return undefined;
+      });
+      if (existing?.isDirectory())
+        throw invalidInput(errorMessage, [
+          inputIssue(errorFlag, "unwritable", `${filename}: is a directory.`),
         ]);
       return {
         input: {
