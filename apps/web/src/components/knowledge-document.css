@@ -59,12 +59,20 @@
   text-underline-offset: 3px;
 }
 
-[data-knowledge-presentation] .bn-editor a[href]:not([href*=":"]) {
+[data-knowledge-presentation]
+  .bn-editor
+  a[href]:not([href*=":"]):not([data-provenance-chip="true"]):not(
+    [href^="#L"]
+  ):not([href*="/chat?message="]) {
   color: var(--app-link);
   text-decoration-line: none;
 }
 
-[data-knowledge-presentation] .bn-editor a[href]:not([href*=":"]):hover {
+[data-knowledge-presentation]
+  .bn-editor
+  a[href]:not([href*=":"]):not([data-provenance-chip="true"]):not(
+    [href^="#L"]
+  ):not([href*="/chat?message="]):hover {
   text-decoration-line: underline;
 }
 
@@ -154,41 +162,45 @@
 }
 
 /* Inline provenance chips (`[R1]`, `^[page.md:L18-27]`) in knowledge views. */
-[data-knowledge-presentation] .bn-editor a[data-provenance-chip="true"],
+[data-knowledge-presentation] .bn-editor a[href][data-provenance-chip="true"],
 [data-knowledge-presentation] .bn-editor a[href^="#L"],
 [data-knowledge-presentation] .bn-editor a[href*="/chat?message="] {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
+  display: inline-block;
+  max-width: 100%;
   margin-inline: 2px;
   padding: 1px 7px;
+  overflow: hidden;
   border: 1px solid hsl(var(--town-border));
   border-radius: 999px;
   background: var(--app-surface-soft);
-  color: var(--app-muted);
+  color: hsl(var(--town-secondary-foreground));
   font-size: 12px;
   font-weight: 500;
   line-height: 1.45;
-  text-decoration-line: none;
-  vertical-align: baseline;
+  text-decoration: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: -0.15em;
   transition:
     background-color 140ms ease,
     border-color 140ms ease,
     color 140ms ease;
 }
 
-[data-knowledge-presentation] .bn-editor a[data-provenance-chip="true"]:hover,
+[data-knowledge-presentation]
+  .bn-editor
+  a[href][data-provenance-chip="true"]:hover,
 [data-knowledge-presentation] .bn-editor a[href^="#L"]:hover,
 [data-knowledge-presentation] .bn-editor a[href*="/chat?message="]:hover {
   border-color: hsl(var(--town-border-hover));
   background: var(--app-hover);
   color: var(--app-ink);
-  text-decoration-line: none;
+  text-decoration: none;
 }
 
 [data-knowledge-presentation]
   .bn-editor
-  a[data-provenance-chip="true"]:focus-visible,
+  a[href][data-provenance-chip="true"]:focus-visible,
 [data-knowledge-presentation] .bn-editor a[href^="#L"]:focus-visible,
 [data-knowledge-presentation]
   .bn-editor
@@ -199,8 +211,19 @@
 
 .read-only-blocknote-document
   .bn-block-outer.read-only-provenance-target-highlight {
+  padding: 4px 10px 4px 12px;
   border-radius: 6px;
   background: var(--app-status-warning-surface);
   box-shadow: inset 3px 0 0 var(--app-comment-highlight);
   transition: background-color 240ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-knowledge-presentation] .bn-editor a[href][data-provenance-chip="true"],
+  [data-knowledge-presentation] .bn-editor a[href^="#L"],
+  [data-knowledge-presentation] .bn-editor a[href*="/chat?message="],
+  .read-only-blocknote-document
+    .bn-block-outer.read-only-provenance-target-highlight {
+    transition: none;
+  }
 }

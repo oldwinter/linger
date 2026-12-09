@@ -22,12 +22,21 @@ import { wikiMessages as m } from "./wiki.messages";
 
 type WikiDocument = Pick<TeamHubDocument, "id" | "tenant_id" | "from">;
 
+const WIKI_ROOT_COLLECTION_PREFIX =
+  /^(?:projects|topics|contacts|clients|people|sessions)\//iu;
+
 export function resolveWikiPageReference(reference: string, pageKey: string) {
   const value = reference.trim();
   if (!value || /^(?:#|\\|\/\/|\/t\/|[a-z][a-z\d+.-]*:)/i.test(value))
     return null;
+  const normalizedValue = WIKI_ROOT_COLLECTION_PREFIX.test(value)
+    ? `/${value}`
+    : value;
   try {
-    const url = new URL(value, new URL(pageKey, "https://wiki.invalid/"));
+    const url = new URL(
+      normalizedValue,
+      new URL(pageKey, "https://wiki.invalid/"),
+    );
     const pathname = decodeURIComponent(url.pathname.slice(1));
     const path =
       !pathname || pathname.endsWith("/") ? `${pathname}index.md` : pathname;

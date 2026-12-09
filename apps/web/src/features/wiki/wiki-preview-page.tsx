@@ -87,7 +87,7 @@ export function WikiPreviewPage() {
       if (!target) return null;
       const targetKey = wikiPageKey(target.pageKey);
       if (previewKeys.has(targetKey))
-        return wikiPreviewPath(tenantId, target.pageKey);
+        return `${wikiPreviewPath(tenantId, target.pageKey)}${target.hash}`;
       const id = documentsByKey.get(targetKey);
       return id ? `${wikiDocumentPath(tenantId, id)}${target.hash}` : null;
     },
@@ -180,6 +180,7 @@ export function WikiPreviewPage() {
                 ariaLabel={page.name}
                 documentTitle={page.name}
                 markdown={page.markdown}
+                pageResource={path}
                 presentation="knowledge"
                 resolveLink={resolveLink}
               />

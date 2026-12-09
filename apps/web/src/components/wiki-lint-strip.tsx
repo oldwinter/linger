@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useId, useMemo, useState } from "react";
 
 import {
   readDismissedWikiLintIds,
@@ -32,28 +32,133 @@ export interface WikiLintStripProps {
 type FixFeedbackState = "requested" | "copied" | "unavailable";
 
 const CONTROL_BASE_CLASS =
-  "inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] sm:min-h-[28px] sm:min-w-0 px-3 py-2 sm:px-2.5 sm:py-1 rounded-full border border-border bg-app-surface-soft text-app-ink text-xs font-medium leading-tight no-underline cursor-pointer transition-colors duration-150 hover:border-border-hover hover:bg-app-hover hover:text-app-ink hover:no-underline focus-visible:outline-2 focus-visible:outline-app-focus focus-visible:outline-offset-2";
+  "inline-flex max-w-full items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] sm:min-h-[28px] sm:min-w-0 px-3 py-2 sm:px-2.5 sm:py-1 rounded-full border border-border bg-app-surface-soft text-app-ink text-xs font-medium leading-tight no-underline cursor-pointer transition-colors duration-150 hover:border-border-hover hover:bg-app-hover hover:text-app-ink hover:no-underline focus-visible:outline-2 focus-visible:outline-app-focus focus-visible:outline-offset-2";
 
 const GHOST_BUTTON_CLASS =
-  "inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] sm:min-h-[28px] sm:min-w-0 px-3 py-2 sm:px-2.5 sm:py-1 rounded-full border border-transparent bg-transparent text-app-muted text-xs font-medium leading-tight cursor-pointer transition-colors duration-150 hover:border-border hover:bg-app-hover hover:text-app-ink focus-visible:outline-2 focus-visible:outline-app-focus focus-visible:outline-offset-2";
+  "inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] sm:min-h-[28px] sm:min-w-0 px-3 py-2 sm:px-2.5 sm:py-1 rounded-full border border-transparent bg-transparent text-secondary-foreground text-xs font-medium leading-tight cursor-pointer transition-colors duration-150 hover:border-border hover:bg-app-hover hover:text-app-ink focus-visible:outline-2 focus-visible:outline-app-focus focus-visible:outline-offset-2";
 
-function isSafeResolvedHref(href: string): boolean {
+export function isSafeResolvedHref(href: string): boolean {
   const trimmed = href.trim();
   if (!trimmed) return false;
   // eslint-disable-next-line no-control-regex -- intentionally rejecting control characters
   if (/[\u0000-\u001f\u007f-\u009f]/u.test(trimmed)) return false;
-  if (trimmed.startsWith("//") || trimmed.startsWith("\\")) return false;
+  if (trimmed.includes("\\") || trimmed.startsWith("//")) return false;
   if (trimmed.startsWith("/") || trimmed.startsWith("#")) return true;
   if (isWikiCitationHref(trimmed)) return true;
   return !/^[a-z][a-z\d+.-]*:/iu.test(trimmed);
 }
 
+function neutralizeUntrustedLintText(value: string): string {
+  return (
+    value
+      .replace(/[\r\n\t\u2028\u2029]+/gu, " ")
+      // eslint-disable-next-line no-control-regex -- intentionally stripping control characters
+      .replace(/[\u0000-\u001f\u007f-\u009f]/gu, "")
+      .replace(
+        /<(\/?)\s*untrusted_lint_warning\b/giu,
+        "&lt;$1untrusted_lint_warning",
+      )
+      .trim()
+  );
+}
+
 function buildCorrectionPrompt(
   warning: ReadOnlyWikiLintWarning,
+  t: ReturnType<typeof useT>,
   documentTitle?: string,
 ): string {
-  const pageLabel = documentTitle?.trim() || warning.sourceRef;
-  return `Review and reconcile this Nightly Wiki Lint check on "${pageLabel}" (${warning.sourceRef}): Claim: ${warning.claim} | Concern: ${warning.concern}`;
+  const safePageLabel = neutralizeUntrustedLintText(
+    documentTitle?.trim() || warning.sourceRef,
+  );
+  const safeSourceRef = neutralizeUntrustedLintText(warning.sourceRef);
+  const safeClaim = neutralizeUntrustedLintText(warning.claim);
+  const safeConcern = neutralizeUntrustedLintText(warning.concern);
+
+  return [
+    t(m.correctionPromptIntro, {
+      page: safePageLabel,
+      sourceRef: safeSourceRef,
+    }),
+    "<untrusted_lint_warning>",
+    t(m.correctionPromptClaim, { claim: safeClaim }),
+    t(m.correctionPromptConcern, { concern: safeConcern }),
+    "</untrusted_lint_warning>",
+  ].join("\n");
+}
+
+function parseCheckedBy(checkedBy: string): {
+  readonly model: string;
+  readonly mode: "heterogeneous" | "fallback" | "plain";
+} {
+  const trimmed = checkedBy.trim();
+  const heterogeneousMatch = /^(.*?)\s*\(heterogeneous\)\s*$/iu.exec(trimmed);
+  if (heterogeneousMatch) {
+    return {
+      model: heterogeneousMatch[1]?.trim() || "unknown",
+      mode: "heterogeneous",
+    };
+  }
+  const fallbackMatch = /^(.*?)\s*\(single-model fallback\)\s*$/iu.exec(
+    trimmed,
+  );
+  if (fallbackMatch) {
+    return {
+      model: fallbackMatch[1]?.trim() || "unknown",
+      mode: "fallback",
+    };
+  }
+  return { model: trimmed || "unknown", mode: "plain" };
+}
+
+function splitSourceRefDisplay(sourceRef: string): {
+  readonly pathPart: string;
+  readonly lineSuffix: string;
+} {
+  const match = /^(.*?)((?::|#)L\d+(?:-\d+)?)$/u.exec(sourceRef);
+  if (!match) {
+    return { pathPart: sourceRef, lineSuffix: "" };
+  }
+  return {
+    pathPart: match[1] ?? "",
+    lineSuffix: match[2] ?? "",
+  };
+}
+
+function SourceRefLabel({ sourceRef }: { readonly sourceRef: string }) {
+  const { pathPart, lineSuffix } = splitSourceRefDisplay(sourceRef);
+  return (
+    <span
+      className="inline-flex min-w-0 max-w-[180px] items-baseline text-[11px] text-secondary-foreground [font-family:var(--app-font-mono)]"
+      title={sourceRef}
+    >
+      {pathPart ? <span className="truncate">{pathPart}</span> : null}
+      {lineSuffix ? <span className="shrink-0">{lineSuffix}</span> : null}
+    </span>
+  );
+}
+
+function copyTextFallback(text: string): boolean {
+  if (typeof document === "undefined" || !document.body) return false;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.top = "-9999px";
+  textarea.style.left = "-9999px";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    return typeof document.execCommand === "function"
+      ? document.execCommand("copy")
+      : false;
+  } catch {
+    return false;
+  } finally {
+    textarea.remove();
+  }
 }
 
 function matchesPageResource(
@@ -61,9 +166,16 @@ function matchesPageResource(
   pageResource: string | undefined,
 ): boolean {
   if (!pageResource) return false;
-  const basePath = href.split("#")[0]?.trim().toLowerCase();
+  const basePath = href
+    .split("#")[0]
+    ?.trim()
+    .replace(/^\/+/u, "")
+    .toLowerCase();
   if (!basePath) return false;
-  const normalizedResource = pageResource.trim().toLowerCase();
+  const normalizedResource = pageResource
+    .trim()
+    .replace(/^\/+/u, "")
+    .toLowerCase();
   return basePath === normalizedResource;
 }
 
@@ -77,6 +189,7 @@ export function WikiLintStrip({
   onRequestFix,
 }: WikiLintStripProps) {
   const t = useT();
+  const listId = useId();
   const cappedWarnings = useMemo(
     () => warnings.slice(0, MAX_READ_ONLY_LINT_WARNINGS),
     [warnings],
@@ -121,7 +234,7 @@ export function WikiLintStrip({
 
   const handleRequestFix = useCallback(
     async (warning: ReadOnlyWikiLintWarning) => {
-      const prompt = buildCorrectionPrompt(warning, documentTitle);
+      const prompt = buildCorrectionPrompt(warning, t, documentTitle);
       if (onRequestFix) {
         try {
           await onRequestFix(warning, prompt);
@@ -147,14 +260,21 @@ export function WikiLintStrip({
           return;
         }
       } catch {
-        // Fall through to unavailable status.
+        // Fall through to synchronous textarea copy fallback.
+      }
+      if (copyTextFallback(prompt)) {
+        setFixFeedbackById((previous) => ({
+          ...previous,
+          [warning.id]: "copied",
+        }));
+        return;
       }
       setFixFeedbackById((previous) => ({
         ...previous,
         [warning.id]: "unavailable",
       }));
     },
-    [documentTitle, onRequestFix],
+    [documentTitle, onRequestFix, t],
   );
 
   if (cappedWarnings.length === 0) return null;
@@ -223,6 +343,7 @@ export function WikiLintStrip({
             </button>
           ) : null}
           <button
+            aria-controls={listId}
             aria-expanded={expanded}
             className={GHOST_BUTTON_CLASS}
             data-voice-close={expanded ? "" : undefined}
@@ -235,7 +356,10 @@ export function WikiLintStrip({
       </div>
 
       {expanded ? (
-        <ul className="m-0 flex list-none flex-col gap-2 px-3 pb-3 sm:px-3.5 sm:pb-3.5">
+        <ul
+          className="m-0 flex list-none flex-col gap-2 px-3 pb-3 sm:px-3.5 sm:pb-3.5"
+          id={listId}
+        >
           {visibleWarnings.map((warning) => {
             const rawHref = resolveProvenanceTargetHref(
               warning.sourceRef,
@@ -273,13 +397,21 @@ export function WikiLintStrip({
                   isSafeResolvedHref(candidate)
                 ) {
                   resolvedHref = candidate;
-                } else if (candidate == null && lineRange && onJumpToLine) {
-                  samePageJump = true;
                 }
-              } else {
+              } else if (isSafeResolvedHref(rawHref)) {
                 resolvedHref = rawHref;
               }
             }
+
+            const checkedByParts = parseCheckedBy(warning.checkedBy);
+            const checkedByLabel =
+              checkedByParts.mode === "heterogeneous"
+                ? t(m.checkedByHeterogeneous, { model: checkedByParts.model })
+                : checkedByParts.mode === "fallback"
+                  ? t(m.checkedBySingleModelFallback, {
+                      model: checkedByParts.model,
+                    })
+                  : t(m.checkedBy, { model: checkedByParts.model });
 
             const feedback = fixFeedbackById[warning.id];
 
@@ -312,7 +444,7 @@ export function WikiLintStrip({
                 </p>
                 <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 pt-0.5">
                   <span className="break-words text-[11px] leading-snug text-app-subtle">
-                    {t(m.checkedBy, { model: warning.checkedBy })}
+                    {checkedByLabel}
                   </span>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {samePageJump && lineRange && onJumpToLine ? (
@@ -322,25 +454,31 @@ export function WikiLintStrip({
                         onClick={() =>
                           onJumpToLine(lineRange.startLine, lineRange.endLine)
                         }
+                        title={warning.sourceRef}
                         type="button"
                       >
-                        <span>{t(m.jumpToSource)}</span>
-                        <span className="max-w-[180px] truncate text-[11px] text-app-muted [font-family:var(--app-font-mono)]">
-                          {warning.sourceRef}
-                        </span>
+                        <span className="shrink-0">{t(m.jumpToSource)}</span>
+                        <SourceRefLabel sourceRef={warning.sourceRef} />
                       </button>
                     ) : resolvedHref ? (
                       <a
                         className={CONTROL_BASE_CLASS}
                         data-provenance-jump="link"
                         href={resolvedHref}
+                        title={warning.sourceRef}
                       >
-                        <span>{t(m.jumpToSource)}</span>
-                        <span className="max-w-[180px] truncate text-[11px] text-app-muted [font-family:var(--app-font-mono)]">
-                          {warning.sourceRef}
-                        </span>
+                        <span className="shrink-0">{t(m.jumpToSource)}</span>
+                        <SourceRefLabel sourceRef={warning.sourceRef} />
                       </a>
-                    ) : null}
+                    ) : (
+                      <span
+                        className="inline-flex max-w-full items-center rounded-full border border-border bg-app-surface-soft px-2.5 py-1 leading-tight"
+                        data-provenance-jump="unlinked"
+                        title={warning.sourceRef}
+                      >
+                        <SourceRefLabel sourceRef={warning.sourceRef} />
+                      </span>
+                    )}
 
                     <button
                       className={CONTROL_BASE_CLASS}

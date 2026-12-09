@@ -27,6 +27,12 @@ describe("Wiki page references", () => {
     ["./jenny?view=read#bio", "people/jenny", "#bio"],
     ["../topics/v1.2", "topics/v1.2", ""],
     ["/projects/#active", "projects/index.md", "#active"],
+    ["topics/architecture.md#L18-27", "topics/architecture.md", "#L18-27"],
+    ["projects/alpha.md#L3", "projects/alpha.md", "#L3"],
+    ["clients/contactout.md#L5", "clients/contactout.md", "#L5"],
+    ["contacts/alice.md", "contacts/alice.md", ""],
+    ["people/bob.md#L12", "people/bob.md", "#L12"],
+    ["sessions/2026-12-09/cap.md#L2", "sessions/2026-12-09/cap.md", "#L2"],
   ])(
     "resolves %s relative to the Wiki page, not the browser route",
     (href, pageKey, hash) => {

@@ -1142,10 +1142,21 @@ export function inferModelFamily(
   return undefined;
 }
 
-function isByokPiModel(model: RuntimeModelInfo): boolean {
+function isLocalPiModel(model: RuntimeModelInfo): boolean {
+  const idSource = managedPiModelSource(model.id?.trim().toLowerCase());
+  const runtimeSource = managedPiModelSource(
+    model.runtimeModel?.trim().toLowerCase(),
+  );
+  if (idSource === "byok" || runtimeSource === "byok") {
+    return false;
+  }
+  return idSource === "local" || runtimeSource === "local";
+}
+
+function isAddressableLocalPiModel(model: RuntimeModelInfo): boolean {
   return (
-    managedPiModelSource(model.id) === "byok" ||
-    managedPiModelSource(model.runtimeModel) === "byok"
+    isLocalPiModel(model) &&
+    (model.runtimeModel !== undefined || model.isDefault === true)
   );
 }
 
@@ -1166,13 +1177,17 @@ function pickHeterogeneousModel(
   models: readonly RuntimeModelInfo[],
   avoidFamily: string | undefined,
   options: {
-    readonly excludeByok: boolean;
+    readonly requireLocalPi: boolean;
     readonly requireAddressable: boolean;
   },
 ): RuntimeModelInfo | undefined {
   if (!avoidFamily) return undefined;
   const eligible = models.filter((model) => {
-    if (options.excludeByok && runtimeType === "pi" && isByokPiModel(model)) {
+    if (
+      options.requireLocalPi &&
+      runtimeType === "pi" &&
+      !isLocalPiModel(model)
+    ) {
       return false;
     }
     if (
@@ -1267,9 +1282,8 @@ export function resolveTarget(
     return baseResult;
   }
 
-  const enforceLocalOnly =
-    preferHeterogeneousFrom.localOnly === true ||
-    placement.runtimeType === "pi";
+  const strictLocalOnly = preferHeterogeneousFrom.localOnly === true;
+  const enforceLocalOnly = strictLocalOnly || placement.runtimeType === "pi";
   const avoidFamily = resolveAvoidFamily(
     preferHeterogeneousFrom,
     runtimeType,
@@ -1285,7 +1299,7 @@ export function resolveTarget(
   for (const candidateRuntime of candidateRuntimes) {
     const isBaselineRuntime = candidateRuntime === runtimeType;
     if (
-      !isBaselineRuntime &&
+      (!isBaselineRuntime || strictLocalOnly) &&
       !gateway.supportsModelInvoke(placement.computerId, candidateRuntime)
     ) {
       continue;
@@ -1302,8 +1316,9 @@ export function resolveTarget(
         candidateModels,
         avoidFamily,
         {
-          excludeByok: enforceLocalOnly,
-          requireAddressable: isBaselineRuntime || candidateModels.length > 1,
+          requireLocalPi: enforceLocalOnly,
+          requireAddressable:
+            strictLocalOnly || isBaselineRuntime || candidateModels.length > 1,
         },
       );
       if (picked) {
@@ -1333,56 +1348,18 @@ export function resolveTarget(
     }
   }
 
-  if (enforceLocalOnly) {
-    if (runtimeType === "pi") {
-      const configuredIsByok =
-        (model !== undefined && isByokPiModel(model)) ||
-        (model === undefined &&
-          managedPiModelSource(placement.model) === "byok");
-      if (preferHeterogeneousFrom.localOnly === true && configuredIsByok) {
-        const localModels = (models ?? []).filter(
-          (entry) => !isByokPiModel(entry),
-        );
-        const localFallback =
-          defaultRuntimeModel(localModels) ?? localModels[0];
-        if (!localFallback) {
-          return {
-            runtimeType: "pi",
-            offline: models === undefined,
-            heterogeneous: false,
-            localOnlyBlocked: true,
-          };
-        }
-        const fallbackFamily =
-          inferModelFamily("pi", localFallback.id) ??
-          inferModelFamily("pi", localFallback.runtimeModel);
-        return {
-          runtimeType: "pi",
-          offline: false,
-          model: localFallback,
-          ...(localFallback.runtimeModel
-            ? { wireModel: localFallback.runtimeModel }
-            : {}),
-          heterogeneous: Boolean(
-            avoidFamily && fallbackFamily && fallbackFamily !== avoidFamily,
-          ),
-        };
-      }
-      return {
-        ...baseResult,
-        heterogeneous: false,
-      };
-    }
-
+  if (strictLocalOnly) {
     const piReady = gateway.supportsModelInvoke(placement.computerId, "pi");
     const piModels = piReady
       ? gateway.runtimeModels(placement.computerId, "pi")
       : undefined;
-    const localPiModels = (piModels ?? []).filter(
-      (entry) => !isByokPiModel(entry),
-    );
+    const localPiModels = (piModels ?? []).filter(isAddressableLocalPiModel);
+    const localConfigured =
+      runtimeType === "pi" && model && isAddressableLocalPiModel(model)
+        ? model
+        : undefined;
     const localPiFallback =
-      defaultRuntimeModel(localPiModels) ?? localPiModels[0];
+      localConfigured ?? defaultRuntimeModel(localPiModels) ?? localPiModels[0];
     if (piReady && localPiFallback) {
       const fallbackFamily =
         inferModelFamily("pi", localPiFallback.id) ??
@@ -1401,9 +1378,19 @@ export function resolveTarget(
     }
     return {
       runtimeType: "pi",
-      offline: piModels === undefined && baseResult.offline,
+      offline:
+        runtimeType === "pi"
+          ? models === undefined
+          : piModels === undefined && baseResult.offline,
       heterogeneous: false,
       localOnlyBlocked: true,
+    };
+  }
+
+  if (enforceLocalOnly) {
+    return {
+      ...baseResult,
+      heterogeneous: false,
     };
   }
 

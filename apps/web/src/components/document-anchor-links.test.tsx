@@ -125,14 +125,32 @@ describe("document section navigation", () => {
     view.unmount();
     expect(disconnect.mock.calls.length).toBeGreaterThan(1);
   });
+
+  it("bypasses provenance line anchors (#L18-27) in URL hash and clicks without raising a section-unavailable alert", async () => {
+    const bubbleSpy = vi.fn();
+    render(
+      <MemoryRouter initialEntries={["/reader#L18-27"]}>
+        <Reader identity="document-one" onLineAnchorClick={bubbleSpy} />
+      </MemoryRouter>,
+    );
+    await act(() => Promise.resolve());
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    const lineLink = screen.getByRole("link", { name: "Jump to line" });
+    fireEvent.click(lineLink);
+    expect(bubbleSpy).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });
 
 function Reader({
   identity,
   pending = false,
+  onLineAnchorClick,
 }: {
   identity: string;
   pending?: boolean;
+  onLineAnchorClick?: () => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const links = useDocumentAnchorLinks(root, identity);
@@ -153,6 +171,15 @@ function Reader({
             Go to section
           </a>
           <a href="#missing">Missing section</a>
+          <a
+            href="#L18-27"
+            onClick={(event) => {
+              event.preventDefault();
+              onLineAnchorClick?.();
+            }}
+          >
+            Jump to line
+          </a>
           <div data-id="section">
             <h4>Direction: Test</h4>
           </div>
