@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
@@ -6,6 +7,7 @@ import type { ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { serviceCredential, type JsonLogger } from "@linger/service-kit/node";
 import {
+  resolveCompanionLocalAsrEnv,
   resolveCompanionLocalLlmEnv,
   startVoiceService,
   VOICE_READY_WAIT_MS,
@@ -1045,6 +1047,158 @@ describe("voice worker reconcile", () => {
       expect(explicit.LINGER_OMLX_DESCRIPTOR_FILE).toBe(descriptorPath);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("injects loopback VOICE_LOCAL_ASR_URL relay for companion and rejects non-loopback overrides (#712)", () => {
+    const relayEnv = resolveCompanionLocalAsrEnv({
+      httpUrl: "http://127.0.0.1:4319",
+      token: "test-asr-relay-token",
+      environment: {},
+    });
+    expect(relayEnv).toEqual({
+      VOICE_LOCAL_ASR_URL:
+        "http://127.0.0.1:4319/internal/v1/voice-companion/local-asr/test-asr-relay-token/v1/audio/transcriptions",
+    });
+
+    const explicitLoopback = resolveCompanionLocalAsrEnv({
+      httpUrl: "http://127.0.0.1:4319",
+      token: "test-asr-relay-token",
+      environment: { VOICE_LOCAL_ASR_URL: "http://127.0.0.1:18775" },
+    });
+    expect(explicitLoopback).toEqual({
+      VOICE_LOCAL_ASR_URL: "http://127.0.0.1:18775/",
+    });
+
+    const rejectedRemote = resolveCompanionLocalAsrEnv({
+      httpUrl: "http://127.0.0.1:4319",
+      token: "test-asr-relay-token",
+      environment: { VOICE_LOCAL_ASR_URL: "https://remote.example.com/asr" },
+    });
+    expect(rejectedRemote).toEqual({
+      VOICE_LOCAL_ASR_URL:
+        "http://127.0.0.1:4319/internal/v1/voice-companion/local-asr/test-asr-relay-token/v1/audio/transcriptions",
+    });
+  });
+
+  it("mounts the companion local ASR relay on HttpHost and forwards PTT audio to reconciled local_asr_url (#712)", async () => {
+    let seenUpstreamUrl = "";
+    let seenCacheStore: string | string[] | undefined;
+    const mockAsr = http.createServer((req, res) => {
+      seenUpstreamUrl = req.url ?? "";
+      seenCacheStore = req.headers["x-omlx-cache-store"];
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            text: "Reconciled local ASR transcript",
+            language: "en",
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => {
+      mockAsr.listen(0, "127.0.0.1", resolve);
+    });
+    const asrAddr = mockAsr.address();
+    if (!asrAddr || typeof asrAddr === "string") {
+      throw new Error("Mock local ASR server did not bind");
+    }
+    const reconciledAsrBase = `http://127.0.0.1:${asrAddr.port}`;
+
+    const host = await startHttpHost({ host: "127.0.0.1", port: 0 });
+    const children: {
+      worker: VoiceWorker;
+      spec: VoiceWorkerSpawn;
+      child: Worker;
+    }[] = [];
+    let nextPort = 43_000;
+    const realFetch = globalThis.fetch;
+    const service = await startVoiceService({
+      logger: { log: vi.fn() } as unknown as JsonLogger,
+      http: host,
+      environment,
+      fetch: async (input, init) => {
+        const target =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (target.startsWith("http://teamhub.test/")) {
+          return Response.json({
+            local_asr_enabled: true,
+            local_asr_url: reconciledAsrBase,
+          });
+        }
+        return realFetch(input, init);
+      },
+      installModels: async () => undefined,
+      modelsInstalled: () => true,
+      probeWorker: async () => true,
+      allocatePort: async () => nextPort++,
+      superviseCompanion: true,
+      spawnWorker: (worker, spec) => {
+        const child = new Worker();
+        children.push({ worker, spec, child });
+        return child as unknown as ChildProcess;
+      },
+    });
+    host.finishStartup();
+
+    try {
+      await service.reconcile();
+      const deadline = Date.now() + 2_000;
+      while (
+        Date.now() < deadline &&
+        !children.some((entry) => entry.worker === "companion")
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const companion = children.find((entry) => entry.worker === "companion");
+      expect(companion).toBeDefined();
+      const relayUrl = companion!.spec.env.VOICE_LOCAL_ASR_URL;
+      expect(relayUrl).toBeDefined();
+      expect(relayUrl).toContain(
+        `${host.url}/internal/v1/voice-companion/local-asr/`,
+      );
+      expect(relayUrl!.endsWith("/v1/audio/transcriptions")).toBe(true);
+
+      const form = new FormData();
+      form.append(
+        "file",
+        new Blob([Buffer.from("RIFFxxxxWAVEfmt ", "ascii")], {
+          type: "audio/wav",
+        }),
+        "clip.wav",
+      );
+      form.append("model", "whisper-local");
+      form.append("language", "en");
+
+      const okRes = await fetch(relayUrl!, { method: "POST", body: form });
+      expect(okRes.status).toBe(200);
+      expect(await okRes.json()).toEqual({
+        text: "Reconciled local ASR transcript",
+        language: "en",
+      });
+      expect(seenUpstreamUrl).toBe("/v1/audio/transcriptions");
+      expect(seenCacheStore).toBe("off");
+
+      // Invalid capability token is rejected with 401.
+      const badRes = await fetch(
+        `${host.url}/internal/v1/voice-companion/local-asr/wrong-token/v1/audio/transcriptions`,
+        { method: "POST", body: form },
+      );
+      expect(badRes.status).toBe(401);
+    } finally {
+      const stopped = service.stop();
+      for (const { child } of children) child.emit("exit", 0, null);
+      await stopped;
+      await host.close();
+      mockAsr.closeAllConnections?.();
+      await new Promise<void>((resolve) => mockAsr.close(() => resolve()));
     }
   });
 });

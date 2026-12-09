@@ -18,6 +18,14 @@ export {
   type HybridRouterRouteServices,
 } from "./routes.js";
 export {
+  DEFAULT_OMLX_AVAILABILITY_POLL_INTERVAL_MS,
+  probeLoopbackOmlxAvailability,
+  startOmlxAvailabilitySync,
+  type OmlxAvailabilitySyncHandle,
+  type OmlxAvailabilitySyncOptions,
+  type ProbedOmlxAvailability,
+} from "./omlx-availability-sync.js";
+export {
   classifyExecutionTarget,
   createHybridRouterRuntimeBridge,
   HybridRouterRuntimeBridge,
