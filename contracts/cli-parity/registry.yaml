@@ -2,7 +2,7 @@
 # Every public OpenAPI operation in contracts/openapi/teamhub-public/teamhub-api.openapi.yaml
 # must be classified here as mapped, planned (ratchet: only decreases), or exempt (closed enum).
 schema_version: 1
-planned_max_count: 43
+planned_max_count: 40
 exemption_reasons:
   - human_decider_only
   - human_auth_or_credentials
@@ -820,19 +820,23 @@ operations:
     path: /v0/local-arena/debates
     operation_id: runLocalArenaDebate
     domain: jury
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: B
-    planned_cli: jury run
+    mapped_cli:
+      - jury
+      - run
+    server_action: jury_run
     notes: Defaults to <700-token verdict_card; full transcript requires --include-transcript.
   - method: GET
     path: /v0/local-arena/guard
     operation_id: getLocalArenaGuard
     domain: jury
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: A
-    planned_cli: jury guard
+    mapped_cli:
+      - jury
+      - guard
+    server_action: jury_guard
   - method: GET
     path: /v0/local-arena/scoreboard
     operation_id: getLocalArenaScoreboard
@@ -1209,10 +1213,12 @@ operations:
     path: /v0/rooms/{roomId}/jury-verdicts
     operation_id: postRoomJuryVerdict
     domain: jury
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: B
-    planned_cli: jury post
+    mapped_cli:
+      - jury
+      - post-verdict
+    server_action: jury_post_verdict
   - method: GET
     path: /v0/rooms/{roomId}/members
     operation_id: listRoomMembers

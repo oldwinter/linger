@@ -16,14 +16,23 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 129 {
-		t.Fatalf("expected 129 actions (96 legacy + 33 Wave 1A+) in policy table, got %d", len(all))
+	if len(all) != 132 {
+		t.Fatalf("expected 132 actions (96 legacy + 33 Wave 1A+ + 3 Wave 1B jury) in policy table, got %d", len(all))
 	}
 	if policy, ok := LookupActionPolicy("list_agent_avatars"); !ok || policy.Tier != ActionTierA || !policy.GeneralAgentAllowed || !policy.ReadOnlySweepAllowed || policy.TaskContextAllowed {
 		t.Fatalf("unexpected list_agent_avatars policy: ok=%v policy=%+v", ok, policy)
 	}
 	if policy, ok := LookupActionPolicy("update_agent_avatar"); !ok || policy.Tier != ActionTierLegacy || !policy.GeneralAgentAllowed || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.Stage1SensitiveWrite {
 		t.Fatalf("unexpected update_agent_avatar policy: ok=%v policy=%+v", ok, policy)
+	}
+	if policy, ok := LookupActionPolicy("jury_guard"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || policy.ExternalNonOwnerAllowed {
+		t.Fatalf("unexpected jury_guard policy: ok=%v policy=%+v", ok, policy)
+	}
+	for _, juryWrite := range []string{"jury_run", "jury_post_verdict"} {
+		policy, ok := LookupActionPolicy(juryWrite)
+		if !ok || policy.Tier != ActionTierB || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
+			t.Fatalf("unexpected Tier B policy for %q: ok=%v policy=%+v", juryWrite, ok, policy)
+		}
 	}
 	for _, w1aByok := range []string{"models_byok_list", "models_byok_test"} {
 		policy, ok := LookupActionPolicy(w1aByok)

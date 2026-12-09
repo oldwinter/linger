@@ -125,7 +125,7 @@ printf "evolution/policy.json\n" | node evolution/evaluator-guard.mjs --files-fr
 
 ## Protection Guarantees
 
-Protected paths listed in `evolution/policy.json` (`protected_evaluator_paths`) mirror `.github/CODEOWNERS` and are enforced in `.github/workflows/evolution-ratchet.yml`:
+Protected paths listed in `evolution/policy.json` (`protected_evaluator_paths`) mirror `.github/CODEOWNERS` (verification maps under `.agents/skills/` are excluded, and `evaluator-guard.mjs` is available as an optional CLI check rather than a blocking PR label gate in `.github/workflows/evolution-ratchet.yml`):
 
 - Diffs use `--no-renames` against the merge-base so moving or deleting a protected file still triggers the guard.
 - Approval label parsing matches the exact `evolution-evaluator-approved` token (boolean `true`, delimited label list, or JSON array) and rejects substring lookalikes.

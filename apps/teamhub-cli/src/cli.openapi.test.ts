@@ -1567,6 +1567,129 @@ async function respond(request: Request): Promise<Response> {
       active_models_count: 1,
     });
   }
+  if (endpoint === "/api/agent/v1/local-arena/guard") {
+    return Response.json({
+      host_total_memory_bytes: 25769803776,
+      constrained_16gb: false,
+      constrained_24gb: true,
+      max_active_debates: 1,
+      active_debates: 0,
+      max_concurrency: 2,
+      max_distinct_local_models: 1,
+      active_local_model_bytes: 6442450944,
+      heavy_model_single_concurrency: false,
+      default_max_tokens_per_turn: 384,
+      hard_max_tokens_per_turn: 512,
+      default_max_total_tokens: 6000,
+      hard_max_total_tokens: 8000,
+      estimated_kv_budget_ceiling_mib: 307,
+    });
+  }
+  if (endpoint === "/api/agent/v1/local-arena/debates") {
+    return Response.json({
+      debate_id: "debate_magi_1",
+      topic: "Adaptive KV Compression Paper",
+      moderator_model_id: "qwen3.5-9b",
+      requested_rounds: 1,
+      completed_rounds: 1,
+      total_tokens: 610,
+      budget_exhausted: false,
+      verdict_card: {
+        schema_version: 1,
+        debate_id: "debate_magi_1",
+        topic: "Adaptive KV Compression Paper",
+        jury_mode: "single_local_multi_persona",
+        summary: "2/3 Consensus · 1 Divergence on 32k context recall.",
+        verdict_label: "split",
+        tallies: { support: 2, caution: 0, oppose: 1, abstain: 0 },
+        jurors: [
+          {
+            persona_id: "magi_melchior",
+            name: "MELCHIOR",
+            role_label: "Empirical Verifier",
+            model_id: "qwen3.5-9b",
+            provider: "local",
+            stance: "support",
+            light: "green",
+            headline: "Verified throughput gain in section 4.2.",
+            latency_ms: 480,
+          },
+          {
+            persona_id: "magi_balthasar",
+            name: "BALTHASAR",
+            role_label: "Personal Vault Skeptic",
+            model_id: "qwen3.5-9b",
+            provider: "local",
+            stance: "oppose",
+            light: "red",
+            headline: "Contradicts [[2026-11-oMLX-Bench]] recall test.",
+            latency_ms: 510,
+          },
+          {
+            persona_id: "magi_casper",
+            name: "CASPER",
+            role_label: "Migration Architect",
+            model_id: "qwen3.5-9b",
+            provider: "local",
+            stance: "support",
+            light: "green",
+            headline: "Run a bounded 16k replay tomorrow morning.",
+            latency_ms: 470,
+          },
+        ],
+        consensus: ["Keep read-only isolation with zero auto Wiki writes."],
+        divergences: [
+          {
+            topic: "Recall above 24k context",
+            positions: [
+              {
+                personaId: "magi_balthasar",
+                stance: "Matches [[2026-11-oMLX-Bench]] drop.",
+              },
+            ],
+          },
+        ],
+        recommended_next_steps: [
+          "[Adopt into Wiki] Record section 4.2 throughput benchmarks.",
+          "[Mark for Experiment] Replay 16k recall test.",
+          "[Reject & Archive] Skip CUDA kernel patch.",
+        ],
+        rounds_completed: 1,
+        total_tokens: 610,
+        budget_exhausted: false,
+        parse_mode: "structured",
+        memory_guard: {
+          constrained_24gb: true,
+          max_active_debates: 1,
+          effective_concurrency: 2,
+          active_local_model_id: "qwen3.5-9b",
+          multi_local_blocked: true,
+          shared_prefix_cache_enabled: true,
+          estimated_kv_delta_mib: 148,
+        },
+        details_collapsed_by_default: true,
+        created_at: "2026-12-09T06:30:00Z",
+      },
+    });
+  }
+  if (endpoint === "/api/agent/v1/rooms/jury-verdicts") {
+    const body = (await request.json()) as {
+      verdict_card: Record<string, unknown>;
+      format?: string;
+    };
+    return Response.json(
+      {
+        accepted: true,
+        room_id: "room_one",
+        inbox_id: "room:room_one",
+        message_id: "message_magi_1",
+        format: body.format ?? "html_card",
+        verdict_card: body.verdict_card,
+        duplicate_request: false,
+      },
+      { status: 201 },
+    );
+  }
   if (endpoint.endsWith("/web/connect"))
     return Response.json({
       status: "connection_requested",
@@ -1610,6 +1733,52 @@ async function fixture(
   await writeFile(
     path.join(cwd, "playground/bot.linger-agent.zip"),
     Uint8Array.from([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]),
+  );
+  await writeFile(
+    path.join(cwd, "playground/magi-verdict.json"),
+    JSON.stringify({
+      schema_version: 1,
+      debate_id: "debate_magi_1",
+      topic: "Adaptive KV Compression Paper",
+      jury_mode: "single_local_multi_persona",
+      summary: "2/3 Consensus · 1 Divergence on 32k context recall.",
+      verdict_label: "split",
+      tallies: { support: 2, caution: 0, oppose: 1, abstain: 0 },
+      jurors: [
+        {
+          persona_id: "magi_melchior",
+          name: "MELCHIOR",
+          role_label: "Empirical Verifier",
+          model_id: "qwen3.5-9b",
+          provider: "local",
+          stance: "support",
+          light: "green",
+          headline: "Verified throughput gain in section 4.2.",
+          latency_ms: 480,
+        },
+      ],
+      consensus: ["Keep read-only isolation with zero auto Wiki writes."],
+      divergences: [],
+      recommended_next_steps: [
+        "[Adopt into Wiki] Record section 4.2 throughput benchmarks.",
+      ],
+      rounds_completed: 1,
+      total_tokens: 610,
+      budget_exhausted: false,
+      parse_mode: "structured",
+      memory_guard: {
+        constrained_24gb: true,
+        max_active_debates: 1,
+        effective_concurrency: 2,
+        active_local_model_id: "qwen3.5-9b",
+        multi_local_blocked: true,
+        shared_prefix_cache_enabled: true,
+        estimated_kv_delta_mib: 148,
+      },
+      details_collapsed_by_default: true,
+      created_at: "2026-12-09T06:30:00Z",
+    }),
+    "utf8",
   );
   const operations: string[] = [];
   const requests: Request[] = [];

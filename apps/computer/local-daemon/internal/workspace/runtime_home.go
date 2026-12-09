@@ -293,9 +293,10 @@ func claimRuntimeHomePathWithCreate(homePath string, create bool) (*RuntimeHome,
 		}
 
 		if create {
-			// If another process evicted/renamed homePath while AcquireLock opened
-			// and fstat'd .runtime_lock (e.g., Nlink dropped to 0 before fstat),
-			// retry claiming a freshly created homePath.
+			// If another process evicted/renamed homePath while opening or
+			// verifying .runtime_lock (e.g., Nlink dropped to 0 before fstat,
+			// or Darwin APFS returned EINVAL on open(O_CREAT) as the parent
+			// vnode was torn down), retry claiming a freshly created homePath.
 			dirAfter, statErr := os.Lstat(homePath)
 			if errors.Is(statErr, fs.ErrNotExist) || (dirBefore != nil && statErr == nil && !os.SameFile(dirBefore, dirAfter)) {
 				if time.Now().Before(deadline) {
@@ -907,16 +908,23 @@ func pruneProviderRuntimeHomes(
 	var evict []runtimeHomeCandidate
 	for _, c := range idle {
 		age := now.Sub(c.lastUsed)
-		recentProtected := opts.RecentProtectAge > 0 && age <= opts.RecentProtectAge
+		idleExpired := opts.MaxIdleAge > 0 && age > opts.MaxIdleAge
+		overByteBudget := opts.MaxBytesPerProvider > 0 && keptBytes+c.bytes > opts.MaxBytesPerProvider
+		recentProtected := opts.RecentProtectAge > 0 && !idleExpired && age <= opts.RecentProtectAge
 		switch {
-		case opts.MaxDirsPerProvider > 0 && keptDirs >= opts.MaxDirsPerProvider && !recentProtected:
-			evict = append(evict, c)
+		case opts.MaxDirsPerProvider > 0 && keptDirs >= opts.MaxDirsPerProvider:
+			if recentProtected && !overByteBudget {
+				keptDirs++
+				keptBytes += c.bytes
+			} else {
+				evict = append(evict, c)
+			}
 		case opts.MinKeepPerProvider > 0 && keptDirs < opts.MinKeepPerProvider:
 			keptDirs++
 			keptBytes += c.bytes
-		case opts.MaxIdleAge > 0 && age > opts.MaxIdleAge:
+		case idleExpired:
 			evict = append(evict, c)
-		case opts.MaxBytesPerProvider > 0 && keptBytes+c.bytes > opts.MaxBytesPerProvider:
+		case overByteBudget:
 			evict = append(evict, c)
 		default:
 			keptDirs++

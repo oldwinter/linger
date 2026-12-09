@@ -6,6 +6,7 @@ import {
   Loading03Icon,
   PlayIcon,
   ShieldAlertIcon,
+  ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
 import {
   type KeyboardEvent,
@@ -21,7 +22,6 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { StatusPill } from "@/components/ui/status-pill";
-import type { BuiltInPersonaPresetId } from "@/features/model-arena-forge/types";
 import type { PrivacyPolicyMode } from "@/features/privacy-router/api";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
@@ -33,6 +33,7 @@ import {
   createLocalJuryClient,
   guardHostMemoryGiB,
   LocalJuryApiError,
+  MAGI_READING_PRESET_IDS,
   MAX_JURY_TOPIC_RUNES,
   MIN_JURY_PERSONAS,
   normalizeVerdictCardForRoom,
@@ -42,18 +43,19 @@ import {
   type JuryRoomCardFormat,
   type JuryVerdictCard,
   type LocalJuryClient,
+  type LocalJuryPresetId,
   type RunJuryPersonaInput,
 } from "./jury-api";
 import { JuryVerdictCardView } from "./jury-verdict-card";
 import { localJuryMessages as m } from "./local-jury.messages";
 
 interface PersonaPresetMeta {
-  readonly id: BuiltInPersonaPresetId;
+  readonly id: LocalJuryPresetId;
   readonly nameMsg: Message<string>;
   readonly roleMsg: Message<string>;
 }
 
-const PERSONA_PRESETS: readonly PersonaPresetMeta[] = [
+const STANDARD_PERSONA_PRESETS: readonly PersonaPresetMeta[] = [
   {
     id: "sharp_pm",
     nameMsg: m.personaSharpPmName,
@@ -76,6 +78,25 @@ const PERSONA_PRESETS: readonly PersonaPresetMeta[] = [
   },
 ];
 
+const MAGI_PERSONA_PRESETS: readonly PersonaPresetMeta[] = [
+  {
+    id: "magi_melchior",
+    nameMsg: m.personaMagiMelchiorName,
+    roleMsg: m.personaMagiMelchiorRole,
+  },
+  {
+    id: "magi_balthasar",
+    nameMsg: m.personaMagiBalthasarName,
+    roleMsg: m.personaMagiBalthasarRole,
+  },
+  {
+    id: "magi_casper",
+    nameMsg: m.personaMagiCasperName,
+    roleMsg: m.personaMagiCasperRole,
+  },
+];
+
+type ComposerPresetPack = "standard" | "magi";
 type ComposerJuryMode = "single_local" | "hybrid";
 
 export interface JuryComposerDialogProps {
@@ -106,6 +127,7 @@ export function JuryComposerDialog({
 }: JuryComposerDialogProps) {
   const t = useT();
   const topicId = useId();
+  const groundingScopeId = useId();
   const contextId = useId();
   const localModelFieldId = useId();
   const cloudModelFieldId = useId();
@@ -119,6 +141,10 @@ export function JuryComposerDialog({
   const [guardLoading, setGuardLoading] = useState(true);
   const [guardUnavailable, setGuardUnavailable] = useState(false);
 
+  const [presetPack, setPresetPack] = useState<ComposerPresetPack>("standard");
+  const [groundingScope, setGroundingScope] = useState(() =>
+    t(m.juryMagiGroundingDefault),
+  );
   const [topic, setTopic] = useState(() =>
     sanitizeAndClipRunes(initialTopic, MAX_JURY_TOPIC_RUNES),
   );
@@ -129,10 +155,10 @@ export function JuryComposerDialog({
   );
   const [cloudModelId, setCloudModelId] = useState("");
   const [selectedPresets, setSelectedPresets] = useState<
-    readonly BuiltInPersonaPresetId[]
+    readonly LocalJuryPresetId[]
   >(["sharp_pm", "paranoid_security", "pragmatic_architect"]);
   const [cloudPresetId, setCloudPresetId] =
-    useState<BuiltInPersonaPresetId>("paranoid_security");
+    useState<LocalJuryPresetId>("paranoid_security");
   const [rounds, setRounds] = useState<1 | 2 | 3>(1);
   const [format, setFormat] = useState<JuryRoomCardFormat>("html_card");
 
@@ -197,12 +223,29 @@ export function JuryComposerDialog({
     return t(m.juryErrorMissingCard);
   }
 
-  function togglePreset(presetId: BuiltInPersonaPresetId) {
+  function selectPresetPack(pack: ComposerPresetPack) {
+    setPresetPack(pack);
+    setErrorText(null);
+    if (pack === "magi") {
+      setMode("single_local");
+      setSelectedPresets([...MAGI_READING_PRESET_IDS]);
+      setCloudPresetId("paranoid_security");
+      return;
+    }
+    setSelectedPresets([
+      "sharp_pm",
+      "paranoid_security",
+      "pragmatic_architect",
+    ]);
+    setCloudPresetId("paranoid_security");
+  }
+
+  function togglePreset(presetId: LocalJuryPresetId) {
     if (selectedPresets.includes(presetId)) {
       if (selectedPresets.length <= MIN_JURY_PERSONAS) return;
       const next = selectedPresets.filter((item) => item !== presetId);
       setSelectedPresets(next);
-      if (cloudPresetId === presetId && next[0]) {
+      if (presetPack !== "magi" && cloudPresetId === presetId && next[0]) {
         setCloudPresetId(next[0]);
       }
       return;
@@ -232,11 +275,21 @@ export function JuryComposerDialog({
     setVerdictCard(null);
     setIsRunning(true);
 
+    const isMagiPack = presetPack === "magi";
+    const resolvedMode: ComposerJuryMode = isMagiPack ? "single_local" : mode;
+    const useFullMagiPack =
+      isMagiPack &&
+      selectedPresets.length === MAGI_READING_PRESET_IDS.length &&
+      MAGI_READING_PRESET_IDS.every((id) => selectedPresets.includes(id));
+
     const activeCloudPreset = selectedPresets.includes(cloudPresetId)
       ? cloudPresetId
       : selectedPresets[0];
     const personas: RunJuryPersonaInput[] = selectedPresets.map((presetId) => {
-      const useCloud = mode === "hybrid" && presetId === activeCloudPreset;
+      const useCloud =
+        !isMagiPack &&
+        resolvedMode === "hybrid" &&
+        presetId === activeCloudPreset;
       return {
         presetId,
         provider: useCloud ? "cloud" : "local",
@@ -246,12 +299,28 @@ export function JuryComposerDialog({
       };
     });
 
+    const trimmedContext = contextText.trim();
+    const trimmedScope = groundingScope.trim();
+    const combinedContext = isMagiPack
+      ? [
+          trimmedScope ? `Personal Notes Context Scope: ${trimmedScope}` : null,
+          trimmedContext || null,
+        ]
+          .filter(Boolean)
+          .join("\n\n")
+      : trimmedContext;
+
     try {
       const response = await client.runDebate(
         {
           topic: trimmedTopic,
-          ...(contextText.trim() ? { context: contextText.trim() } : {}),
-          personas,
+          ...(combinedContext ? { context: combinedContext } : {}),
+          ...(useFullMagiPack
+            ? {
+                presetPack: "magi_reading_club" as const,
+                modelId: effectiveLocalModel,
+              }
+            : { personas }),
           rounds,
           moderatorModelId: effectiveLocalModel,
           moderatorProvider: "local",
@@ -312,6 +381,8 @@ export function JuryComposerDialog({
     }
   }
 
+  const isMagiPack = presetPack === "magi";
+  const effectiveMode: ComposerJuryMode = isMagiPack ? "single_local" : mode;
   const singleLocalLocked =
     guard?.max_distinct_local_models === 1 || Boolean(guard?.constrained_24gb);
   const canRunDeliberation =
@@ -320,7 +391,13 @@ export function JuryComposerDialog({
     !topicTooLong &&
     selectedPresets.length >= MIN_JURY_PERSONAS;
 
-  function handleTextareaKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+  const visiblePresets = isMagiPack
+    ? MAGI_PERSONA_PRESETS
+    : STANDARD_PERSONA_PRESETS;
+
+  function handleFieldKeyDown(
+    event: KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>,
+  ) {
     if (event.nativeEvent.isComposing || event.keyCode === 229) {
       return;
     }
@@ -435,7 +512,7 @@ export function JuryComposerDialog({
                   {t(m.juryGuardSingleLocalLock)}
                 </StatusPill>
               ) : null}
-              {mode === "single_local" &&
+              {effectiveMode === "single_local" &&
               selectedPresets.length >= MIN_JURY_PERSONAS ? (
                 <StatusPill tone="success">
                   {t(m.juryGuardPrefixCacheOn)}
@@ -508,6 +585,51 @@ export function JuryComposerDialog({
         ) : (
           <div className="flex flex-col gap-3.5">
             <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium text-app-ink">
+                {t(m.juryPackLabel)}
+              </span>
+              <div
+                aria-label={t(m.juryPackLabel)}
+                className="flex flex-wrap gap-1.5"
+                data-jury-preset-pack="true"
+                role="group"
+              >
+                {(
+                  [
+                    { id: "standard", label: t(m.juryPackStandard) },
+                    { id: "magi", label: t(m.juryPackMagi) },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    aria-pressed={presetPack === opt.id}
+                    className={cn(
+                      "min-h-11 rounded-full border px-3 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8",
+                      presetPack === opt.id
+                        ? "border-app-ink bg-app-ink text-background"
+                        : "border-border bg-background text-app-muted hover:text-app-ink",
+                    )}
+                    disabled={isRunning}
+                    key={opt.id}
+                    onClick={() => selectPresetPack(opt.id)}
+                    type="button"
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {presetPack === "magi" ? (
+              <div
+                className="flex items-center gap-2 rounded-xl border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-2 text-xs text-(--app-status-success-text)"
+                data-jury-magi-isolation="true"
+              >
+                <Icon className="shrink-0" icon={ShieldCheckIcon} size={14} />
+                <span>{t(m.juryMagiIsolationHint)}</span>
+              </div>
+            ) : null}
+
+            <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between gap-2">
                 <label
                   className="text-xs font-medium text-app-ink"
@@ -537,7 +659,7 @@ export function JuryComposerDialog({
                   setTopic(event.target.value);
                   if (errorText) setErrorText(null);
                 }}
-                onKeyDown={handleTextareaKeyDown}
+                onKeyDown={handleFieldKeyDown}
                 placeholder={t(m.juryTopicPlaceholder)}
                 rows={3}
                 value={topic}
@@ -559,23 +681,29 @@ export function JuryComposerDialog({
                       { id: "single_local", label: t(m.juryModeSingleLocal) },
                       { id: "hybrid", label: t(m.juryModeHybrid) },
                     ] as const
-                  ).map((opt) => (
-                    <button
-                      aria-pressed={mode === opt.id}
-                      className={cn(
-                        "rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        mode === opt.id
-                          ? "border-(--app-status-success-border) bg-(--app-status-success-surface) text-(--app-status-success-text)"
-                          : "border-border bg-background text-app-muted hover:text-app-ink",
-                      )}
-                      disabled={isRunning}
-                      key={opt.id}
-                      onClick={() => setMode(opt.id)}
-                      type="button"
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
+                  ).map((opt) => {
+                    const lockedByMagi = isMagiPack && opt.id === "hybrid";
+                    return (
+                      <button
+                        aria-pressed={effectiveMode === opt.id}
+                        className={cn(
+                          "min-h-11 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8",
+                          effectiveMode === opt.id
+                            ? "border-(--app-status-success-border) bg-(--app-status-success-surface) text-(--app-status-success-text)"
+                            : "border-border bg-background text-app-muted hover:text-app-ink",
+                        )}
+                        disabled={isRunning || lockedByMagi}
+                        key={opt.id}
+                        onClick={() => {
+                          if (lockedByMagi) return;
+                          setMode(opt.id);
+                        }}
+                        type="button"
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -592,7 +720,7 @@ export function JuryComposerDialog({
                     <button
                       aria-pressed={rounds === count}
                       className={cn(
-                        "rounded-full border px-3 py-1 text-xs font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        "min-h-11 rounded-full border px-3 py-1 text-xs font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8",
                         rounds === count
                           ? "border-app-ink bg-app-ink text-background"
                           : "border-border bg-background text-app-muted hover:text-app-ink",
@@ -609,7 +737,7 @@ export function JuryComposerDialog({
               </div>
             </div>
 
-            {mode === "hybrid" && airlockPolicyMode === "off" ? (
+            {effectiveMode === "hybrid" && airlockPolicyMode === "off" ? (
               <div className="flex items-start gap-2 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-(--app-status-warning-text)">
                 <Icon
                   className="mt-0.5 shrink-0"
@@ -625,10 +753,10 @@ export function JuryComposerDialog({
                 {t(m.juryPersonasLabel, { count: selectedPresets.length })}
               </span>
               <div className="grid gap-1.5 sm:grid-cols-2">
-                {PERSONA_PRESETS.map((preset) => {
+                {visiblePresets.map((preset) => {
                   const selected = selectedPresets.includes(preset.id);
                   const isCloudSlot =
-                    mode === "hybrid" &&
+                    effectiveMode === "hybrid" &&
                     selected &&
                     cloudPresetId === preset.id;
                   return (
@@ -643,7 +771,7 @@ export function JuryComposerDialog({
                     >
                       <button
                         aria-pressed={selected}
-                        className="flex min-w-0 flex-1 flex-col text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className="flex min-h-11 min-w-0 flex-1 flex-col justify-center text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-0"
                         disabled={isRunning}
                         onClick={() => togglePreset(preset.id)}
                         type="button"
@@ -655,11 +783,11 @@ export function JuryComposerDialog({
                           {t(preset.roleMsg)}
                         </span>
                       </button>
-                      {mode === "hybrid" && selected ? (
+                      {effectiveMode === "hybrid" && selected ? (
                         <button
                           aria-pressed={isCloudSlot}
                           className={cn(
-                            "shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            "min-h-11 shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-6",
                             isCloudSlot
                               ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
                               : "border-border bg-muted/60 text-app-muted hover:text-app-ink",
@@ -682,7 +810,7 @@ export function JuryComposerDialog({
             <div
               className={cn(
                 "grid gap-3",
-                mode === "hybrid" ? "sm:grid-cols-2" : "grid-cols-1",
+                effectiveMode === "hybrid" ? "sm:grid-cols-2" : "grid-cols-1",
               )}
             >
               <div className="flex flex-col gap-1">
@@ -704,7 +832,7 @@ export function JuryComposerDialog({
                   value={localModelId}
                 />
               </div>
-              {mode === "hybrid" ? (
+              {effectiveMode === "hybrid" ? (
                 <div className="flex flex-col gap-1">
                   <label
                     className="text-xs font-medium text-app-muted"
@@ -725,6 +853,27 @@ export function JuryComposerDialog({
               ) : null}
             </div>
 
+            {presetPack === "magi" ? (
+              <div className="flex flex-col gap-1">
+                <label
+                  className="text-xs font-medium text-app-muted"
+                  htmlFor={groundingScopeId}
+                >
+                  {t(m.juryMagiGroundingLabel)}
+                </label>
+                <input
+                  className="min-h-11 rounded-lg border border-border bg-background px-2.5 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                  disabled={isRunning}
+                  id={groundingScopeId}
+                  onChange={(event) => setGroundingScope(event.target.value)}
+                  onKeyDown={handleFieldKeyDown}
+                  placeholder={t(m.juryMagiGroundingPlaceholder)}
+                  type="text"
+                  value={groundingScope}
+                />
+              </div>
+            ) : null}
+
             <div className="flex flex-col gap-1">
               <label
                 className="text-xs font-medium text-app-muted"
@@ -737,7 +886,7 @@ export function JuryComposerDialog({
                 disabled={isRunning}
                 id={contextId}
                 onChange={(event) => setContextText(event.target.value)}
-                onKeyDown={handleTextareaKeyDown}
+                onKeyDown={handleFieldKeyDown}
                 placeholder={t(m.juryContextPlaceholder)}
                 rows={2}
                 value={contextText}

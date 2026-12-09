@@ -115,15 +115,21 @@ export function sanitizeSingleLine(value: string, maxLength: number): string {
   return out.replaceAll(/\s+/gu, " ").trim();
 }
 
+const UNTRUSTED_DATA_TAG_PATTERN = /<\/?\s*untrusted_[a-z0-9_]*/giu;
+
 /**
  * Wraps untrusted text inside explicit XML data delimiters while neutralizing
- * any embedded delimiter tags so user content cannot break out of data fences.
+ * any embedded delimiter tags (including whitespace and cross-tag breakouts
+ * across all `untrusted_*` fences) so user content cannot escape data fences.
  */
 export function wrapUntrustedData(tagName: string, raw: string): string {
+  const escapedTagName = tagName.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const specificTagPattern = new RegExp(`<\\/?\\s*${escapedTagName}\\b`, "giu");
   const escaped = raw
-    .replaceAll(new RegExp(`</?${tagName}\\b`, "giu"), (match) =>
+    .replaceAll(UNTRUSTED_DATA_TAG_PATTERN, (match) =>
       match.replace("<", "&lt;"),
     )
+    .replaceAll(specificTagPattern, (match) => match.replace("<", "&lt;"))
     .trim();
   return `<${tagName}>\n${escaped}\n</${tagName}>`;
 }

@@ -102,6 +102,12 @@ const templates: Record<RemoteCode, string> = {
     "The connected application returned incomplete data; no complete result is available.",
   dependency_unavailable:
     "A service TeamHub depends on is temporarily unavailable; run this command again later.",
+  sensitive_verdict_blocked:
+    "The jury verdict card contained potential secrets and was blocked from posting; redact credentials and rerun.",
+  jury_busy:
+    "Another local jury deliberation is active under the 24 GB unified-memory guard; wait for it to finish and retry.",
+  multi_local_model_blocked:
+    "The 24 GB unified-memory guard allows at most 1 distinct local model per debate; reuse one local model across personas.",
   internal_error:
     "TeamHub could not complete the request; run this command again later.",
   tracking_item_conflict:
@@ -183,6 +189,9 @@ const exitCodes: Record<ErrorCode, 1 | 2 | 3 | 4 | 5> = {
   tool_execution_failed: 1,
   incomplete_response: 1,
   dependency_unavailable: 1,
+  sensitive_verdict_blocked: 2,
+  jury_busy: 3,
+  multi_local_model_blocked: 3,
   tracking_item_conflict: 3,
   tracking_item_not_found: 5,
   path_conflict: 3,

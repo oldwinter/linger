@@ -162,6 +162,15 @@ export const localJuryMessages = defineMessages("localJury", {
   juryCloudModelLabel: "Cloud juror model ID",
   juryCloudModelPlaceholder: "e.g. claude-sonnet-4-6",
   juryPersonasLabel: "Jurors ({count} selected)",
+  juryPackLabel: "Preset pack",
+  juryPackStandard: "Standard jury",
+  juryPackMagi: "Nightly MAGI Reading",
+  juryMagiGroundingLabel: "Personal Wiki & Obsidian grounding scope",
+  juryMagiGroundingPlaceholder:
+    "e.g. Personal Wiki, Obsidian architecture and benchmark notes…",
+  juryMagiGroundingDefault: "Personal Wiki & Obsidian notes",
+  juryMagiIsolationHint:
+    "Read-only isolation · local 24 GB prefix cache · no automatic Wiki writes",
   juryRoundsLabel: "Rounds",
   juryRoundOption: {
     one: "{count} round",
@@ -200,8 +209,29 @@ export const localJuryMessages = defineMessages("localJury", {
   personaPragmaticArchitectRole: "Architecture",
   personaCostControllerName: "Cost Controller",
   personaCostControllerRole: "Cost & Memory",
+  personaMagiMelchiorName: "MELCHIOR",
+  personaMagiMelchiorRole: "Empirical Verifier",
+  personaMagiBalthasarName: "BALTHASAR",
+  personaMagiBalthasarRole: "Personal Vault Skeptic",
+  personaMagiCasperName: "CASPER",
+  personaMagiCasperRole: "Migration Architect",
 
   // Verdict card component
+  verdictMagiBadge: "Nightly MAGI Reading",
+  verdictMagiSyncAligned: "{leading}/{total} aligned ({stance})",
+  verdictMagiSyncAlignedWithDivergence: {
+    one: "{leading}/{total} aligned ({stance}) · {count} Divergence",
+    other: "{leading}/{total} aligned ({stance}) · {count} Divergences",
+  },
+  verdictMagiSyncConsensus: "{leading}/{total} Consensus",
+  verdictMagiSyncNoConsensus: "No consensus",
+  verdictMagiSyncNoVotes: "No votes",
+  verdictMagiSyncWithDivergence: {
+    one: "{leading}/{total} Consensus · {count} Divergence",
+    other: "{leading}/{total} Consensus · {count} Divergences",
+  },
+  verdictMagiPropositionsHeading:
+    "Decision propositions (read-only until you choose)",
   verdictConsensus: "Consensus",
   verdictCaution: "Caution",
   verdictSplit: "Split",

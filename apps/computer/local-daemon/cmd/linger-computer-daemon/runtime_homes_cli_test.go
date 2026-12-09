@@ -83,6 +83,19 @@ func TestRunRuntimeHomesCLIStatsAndPrune(t *testing.T) {
 	// Real prune deletes 4 oldest antigravity homes and leaves codex untouched.
 	out.Reset()
 	errBuf.Reset()
+	if code := runRuntimeHomesCLI([]string{"prune", "--root", root, "--provider", "antigravity", "--max-dirs", "2", "--protect-recent", "24h", "--dry-run", "--json"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("protect-recent dry-run prune exit = %d stderr=%s", code, errBuf.String())
+	}
+	var protectedDry localworkspace.RuntimeHomePruneReport
+	if err := json.Unmarshal(out.Bytes(), &protectedDry); err != nil {
+		t.Fatalf("decode protect-recent dry-run JSON: %v", err)
+	}
+	if protectedDry.TotalRemovedDirs != 0 || protectedDry.TotalAfterDirs != 6 {
+		t.Fatalf("unexpected protect-recent dry-run report: %+v", protectedDry)
+	}
+
+	out.Reset()
+	errBuf.Reset()
 	if code := runRuntimeHomesCLI([]string{"prune", "--root", root, "--provider", "antigravity", "--max-dirs", "2"}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("prune exit = %d stderr=%s", code, errBuf.String())
 	}

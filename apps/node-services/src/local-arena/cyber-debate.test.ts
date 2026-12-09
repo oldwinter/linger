@@ -198,6 +198,9 @@ describe("CyberDebateOrchestrator", () => {
       "paranoid_security",
       "pragmatic_architect",
       "cost_controller",
+      "magi_melchior",
+      "magi_balthasar",
+      "magi_casper",
     ]);
 
     const pm = createBuiltInPersona("sharp_pm", "qwen3-8b");

@@ -1,0 +1,121 @@
+guard:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentLocalArenaGuard
+    summary: Read the live 24 GB unified-memory guard status before running a local jury or MAGI reading debate.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    responses:
+      "200":
+        description: Live local-arena 24 GB unified-memory guard limits and active usage.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/jury-verdict.yaml#/components/schemas/JuryMemoryGuardStatus"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+debates:
+  post:
+    tags: [Agent Business API]
+    operationId: runAgentLocalArenaDebate
+    summary: Run a bounded, read-only local multi-persona jury or MAGI reading deliberation.
+    description: >-
+      Proxies a validated debate request to the host-owner-scoped local-arena
+      engine under the 24 GB unified-memory guard. Returns the compact
+      verdict_card by default and omits raw turn transcripts unless
+      include_transcript is explicitly set to true.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 120000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-jury.yaml#/components/schemas/AgentLocalArenaDebateRequest"
+    responses:
+      "200":
+        description: Completed debate verdict card and optional transcript.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-jury.yaml#/components/schemas/AgentLocalArenaDebateResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "429":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/TooManyRequests"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+roomVerdicts:
+  post:
+    tags: [Agent Business API]
+    operationId: postAgentRoomJuryVerdict
+    summary: Commit one validated jury or MAGI reading verdict as a single collapsed card Message in an authorized Room.
+    description: >-
+      Validates the JuryVerdictCard (schema_version 1), rejects potential
+      credentials with HTTP 422 sensitive_verdict_blocked (zero plaintext echo),
+      renders a server-escaped collapsed HTML card (or plain-text summary), and
+      commits one idempotent conversation Message into the authorized Room.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-jury.yaml#/components/schemas/AgentPostRoomJuryVerdictRequest"
+    responses:
+      "201":
+        description: Single collapsed jury verdict Message committed to the Room.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-jury.yaml#/components/schemas/AgentPostRoomJuryVerdictResponse"
+      "200":
+        description: Replayed idempotent receipt for an already committed verdict Message.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-jury.yaml#/components/schemas/AgentPostRoomJuryVerdictResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "422":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/UnprocessableEntity"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

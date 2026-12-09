@@ -10,11 +10,14 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import type {
-  JuryVerdictCard,
-  JuryVerdictLabel,
-  JuryVoteLight,
-  JuryVoteStance,
+import {
+  getMagiSyncMetrics,
+  isMagiReadingCard,
+  MAGI_MAX_PROPOSITIONS,
+  type JuryVerdictCard,
+  type JuryVerdictLabel,
+  type JuryVoteLight,
+  type JuryVoteStance,
 } from "./jury-api";
 import { localJuryMessages as m } from "./local-jury.messages";
 
@@ -113,8 +116,14 @@ export function JuryVerdictCardView({
   const jurorNameById = new Map(
     jurors.map((juror) => [juror.persona_id, juror.name] as const),
   );
+  const isMagi = isMagiReadingCard(card);
+  const magiSync = isMagi ? getMagiSyncMetrics(card) : null;
+  const magiPropositions = isMagi
+    ? nextSteps.slice(0, MAGI_MAX_PROPOSITIONS)
+    : [];
+  const showDetailsNextSteps = nextSteps.length > 0 && !isMagi;
   const hasDetails =
-    consensus.length > 0 || divergences.length > 0 || nextSteps.length > 0;
+    consensus.length > 0 || divergences.length > 0 || showDetailsNextSteps;
   const rawKvDelta = card.memory_guard?.estimated_kv_delta_mib;
   const kvDelta =
     typeof rawKvDelta === "number" && Number.isFinite(rawKvDelta)
@@ -124,6 +133,43 @@ export function JuryVerdictCardView({
   const resolvedVerdictMsg = verdictMessage(card.verdict_label);
   const resolvedModeMsg = modeLabelMessage(card.jury_mode);
 
+  const magiSyncText = (() => {
+    if (!magiSync) return null;
+    if (magiSync.kind === "no_votes") return t(m.verdictMagiSyncNoVotes);
+    if (magiSync.kind === "no_consensus") {
+      return t(m.verdictMagiSyncNoConsensus);
+    }
+    if (magiSync.kind === "aligned") {
+      const stanceLabel = (
+        magiSync.leadingStance === "caution"
+          ? t(m.verdictCautionLabel)
+          : t(m.verdictOpposeLabel)
+      ).toLocaleLowerCase();
+      return magiSync.divergences > 0
+        ? t(m.verdictMagiSyncAlignedWithDivergence, {
+            leading: magiSync.leading,
+            total: magiSync.total,
+            stance: stanceLabel,
+            count: magiSync.divergences,
+          })
+        : t(m.verdictMagiSyncAligned, {
+            leading: magiSync.leading,
+            total: magiSync.total,
+            stance: stanceLabel,
+          });
+    }
+    return magiSync.divergences > 0
+      ? t(m.verdictMagiSyncWithDivergence, {
+          leading: magiSync.leading,
+          total: magiSync.total,
+          count: magiSync.divergences,
+        })
+      : t(m.verdictMagiSyncConsensus, {
+          leading: magiSync.leading,
+          total: magiSync.total,
+        });
+  })();
+
   return (
     <article
       className={cn(
@@ -131,6 +177,7 @@ export function JuryVerdictCardView({
         className,
       )}
       data-jury-verdict-card="true"
+      data-magi-reading-verdict={isMagi ? "true" : undefined}
     >
       <header className="flex flex-wrap items-center gap-2">
         <StatusPill tone={verdictTone(card.verdict_label)}>
@@ -139,6 +186,14 @@ export function JuryVerdictCardView({
             ? t(resolvedVerdictMsg)
             : String(card.verdict_label ?? "")}
         </StatusPill>
+        {isMagi && magiSyncText ? (
+          <span
+            className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 font-mono text-[11px] font-medium text-app-ink tabular-nums"
+            data-magi-sync-badge="true"
+          >
+            {t(m.verdictMagiBadge)} · {magiSyncText}
+          </span>
+        ) : null}
         <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px] font-medium text-app-muted">
           <Icon icon={CpuIcon} size={11} />
           {resolvedModeMsg ? t(resolvedModeMsg) : String(card.jury_mode ?? "")}
@@ -270,11 +325,31 @@ export function JuryVerdictCardView({
         })}
       </ul>
 
+      {magiPropositions.length > 0 ? (
+        <div
+          className="rounded-xl border border-border/80 bg-muted/25 px-3 py-2 text-xs"
+          data-magi-propositions-list="true"
+        >
+          <p className="mb-1 text-[11px] font-semibold text-app-muted">
+            {t(m.verdictMagiPropositionsHeading)}
+          </p>
+          <ol className="list-decimal space-y-1 pl-4 text-app-ink">
+            {magiPropositions.map((step, idx) => (
+              <li className="[overflow-wrap:anywhere]" key={idx}>
+                {step}
+              </li>
+            ))}
+          </ol>
+        </div>
+      ) : null}
+
       {hasDetails ? (
         <details
           className="group rounded-xl border border-border/80 bg-muted/20 px-3 py-2 text-xs"
           data-jury-verdict-details="true"
-          open={!card.details_collapsed_by_default ? true : undefined}
+          open={
+            !isMagi && !card.details_collapsed_by_default ? true : undefined
+          }
         >
           <summary className="cursor-pointer select-none font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
             {t(m.verdictDetailsToggle)}
@@ -336,7 +411,7 @@ export function JuryVerdictCardView({
               </div>
             ) : null}
 
-            {nextSteps.length > 0 ? (
+            {showDetailsNextSteps ? (
               <div>
                 <h4 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-app-muted">
                   {t(m.verdictNextStepsHeading)}

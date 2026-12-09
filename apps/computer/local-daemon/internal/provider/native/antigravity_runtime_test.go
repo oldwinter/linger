@@ -264,7 +264,7 @@ func TestAntigravitySelfHealsUnknownOrUnreadableRetainedSession(t *testing.T) {
 			}
 			// Turn-started must be emitted only after session/resume, session/load,
 			// or stale-session fallback session/new settles the authoritative ID, so
-			// scheduler_yield cancellation persists the replacement session ID (#700).
+			// scheduler_yield cancellation and checkpoints persist the replacement ID (#700).
 			if len(starts) != 1 || starts[0].SessionID != "fake-session" {
 				t.Fatalf("starts=%+v, want single turn-started carrying replacement fake-session", starts)
 			}
@@ -720,6 +720,67 @@ func TestAntigravityResumedRunDefersTurnStartedUntilSessionResolvesAndCancelsCle
 	events, outcome := drainAgy(t, run)
 	if len(events) != 0 || outcome.Status != statusAborted || !outcome.ExitConfirmed {
 		t.Fatalf("events=%+v outcome=%+v, want clean abort with zero premature turn-started events", events, outcome)
+	}
+}
+
+func TestAntigravityDroppedStaleSessionReportsNewIDOnRunStartedAndCancel(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "prompt.gate")
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	h := newAgyHarness(t, "resume-and-load-missing", map[string]string{
+		agyFakeGateEnv:      gate,
+		agyFakeSessionIDEnv: "healed-session-1",
+	})
+	base := h.runtime.(*antigravityRuntime).profile
+	base.Logger = slog.New(slog.NewTextHandler(&lockedTestWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	rt := newAntigravityRuntime(base)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	run, err := rt.Start(ctx, "work item", RunSpec{
+		Dir:               h.dir,
+		ResumeID:          "stale-deleted-session",
+		ResumeRequired:    true,
+		ExposeTurnStarted: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var started Event
+	select {
+	case ev, ok := <-run.Events:
+		if !ok {
+			t.Fatal("events closed before run.started")
+		}
+		started = ev
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for run.started after stale session recovery")
+	}
+	if started.Kind != EventStatus || started.TurnID == "" || started.SessionID != "healed-session-1" {
+		t.Fatalf("run.started = %+v, want TurnID set and SessionID=healed-session-1 (not stale-deleted-session)", started)
+	}
+
+	// Simulate scheduler_yield cancelling the turn mid-prompt after session/new
+	// replaced the stale session. Both run.started and outcome.SessionID must
+	// carry the new session ID so the next segment never retries stale-deleted-session.
+	cancel()
+	rest, outcome := drainAgy(t, run)
+	if outcome.Status != statusAborted || !outcome.ExitConfirmed || outcome.SessionID != "healed-session-1" {
+		t.Fatalf("outcome = %+v, want aborted ExitConfirmed=true SessionID=healed-session-1", outcome)
+	}
+	for _, ev := range rest {
+		if ev.Kind == EventStatus && ev.TurnID != "" {
+			t.Fatalf("duplicate run.started emitted: %+v", ev)
+		}
+	}
+	logMu.Lock()
+	gotLog := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(gotLog, "antigravity.session.dropped_stale_created_new") ||
+		!strings.Contains(gotLog, "stale_session_id=stale-deleted-session") ||
+		!strings.Contains(gotLog, "new_session_id=healed-session-1") {
+		t.Fatalf("expected structured stale-session drop log, got:\n%s", gotLog)
 	}
 }
 

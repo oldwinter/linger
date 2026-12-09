@@ -1,7 +1,26 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
-import type { BuiltInPersonaPresetId } from "@/features/model-arena-forge/types";
+import type { BuiltInPersonaPresetId as StandardArenaPresetId } from "@/features/model-arena-forge/types";
 import { resolveTeamHubBaseUrl } from "@/features/teamhub/teamhub-base-url";
+
+/** Local MAGI Reading Club preset IDs defined locally to avoid cross-feature coupling. */
+export const MAGI_READING_PRESET_IDS = [
+  "magi_melchior",
+  "magi_balthasar",
+  "magi_casper",
+] as const;
+
+export const STANDARD_JURY_PRESET_IDS = [
+  "sharp_pm",
+  "paranoid_security",
+  "pragmatic_architect",
+  "cost_controller",
+] as const;
+
+export type MagiReadingPresetId = (typeof MAGI_READING_PRESET_IDS)[number];
+export type LocalJuryPresetId = StandardArenaPresetId | MagiReadingPresetId;
+
+export const MAGI_MAX_PROPOSITIONS = 3;
 
 /** Matches TeamHub `internal/juryverdict.MaxTopicRunes` (PR #519). */
 export const MAX_JURY_TOPIC_RUNES = 500;
@@ -103,7 +122,7 @@ export interface JuryVerdictCard {
 }
 
 export interface RunJuryPersonaInput {
-  readonly presetId: BuiltInPersonaPresetId;
+  readonly presetId: LocalJuryPresetId;
   readonly modelId: string;
   readonly provider: JuryPersonaProvider;
 }
@@ -111,10 +130,102 @@ export interface RunJuryPersonaInput {
 export interface RunJuryDebateInput {
   readonly topic: string;
   readonly context?: string;
-  readonly personas: readonly RunJuryPersonaInput[];
+  readonly presetPack?: "magi_reading_club";
+  readonly modelId?: string;
+  readonly personas?: readonly RunJuryPersonaInput[];
   readonly rounds: number;
   readonly moderatorModelId?: string;
   readonly moderatorProvider?: JuryPersonaProvider;
+}
+
+const MAGI_PRESET_ID_SET = new Set<string>(MAGI_READING_PRESET_IDS);
+
+/** Reports whether a verdict card was produced by the 3 MAGI Reading Club Sages. */
+export function isMagiReadingCard(card: JuryVerdictCard): boolean {
+  return (
+    Array.isArray(card.jurors) &&
+    card.jurors.some((juror) => MAGI_PRESET_ID_SET.has(juror.persona_id))
+  );
+}
+
+export type MagiSyncKind =
+  | "consensus"
+  | "aligned"
+  | "no_consensus"
+  | "no_votes";
+
+export interface MagiSyncMetrics {
+  readonly kind: MagiSyncKind;
+  readonly leading: number;
+  readonly total: number;
+  readonly leadingStance: "support" | "caution" | "oppose" | null;
+  readonly divergences: number;
+}
+
+/** Computes sync-rate summary numbers and truthful wording kind for a MAGI verdict card. */
+export function getMagiSyncMetrics(card: JuryVerdictCard): MagiSyncMetrics {
+  const total = Array.isArray(card.jurors) ? card.jurors.length : 0;
+  if (total === 0) {
+    return {
+      kind: "no_votes",
+      leading: 0,
+      total: 0,
+      leadingStance: null,
+      divergences: 0,
+    };
+  }
+  const support = Math.max(0, card.tallies?.support ?? 0);
+  const caution = Math.max(0, card.tallies?.caution ?? 0);
+  const oppose = Math.max(0, card.tallies?.oppose ?? 0);
+
+  let rawLeading = support;
+  let leadingStance: "support" | "caution" | "oppose" = "support";
+  if (caution > rawLeading) {
+    rawLeading = caution;
+    leadingStance = "caution";
+  }
+  if (oppose > rawLeading) {
+    rawLeading = oppose;
+    leadingStance = "oppose";
+  }
+  const leading = Math.min(total, rawLeading);
+  if (leading === 0) {
+    return {
+      kind: "no_votes",
+      leading: 0,
+      total,
+      leadingStance: null,
+      divergences: 0,
+    };
+  }
+
+  const ties =
+    (support === rawLeading ? 1 : 0) +
+    (caution === rawLeading ? 1 : 0) +
+    (oppose === rawLeading ? 1 : 0);
+  const explicitDivs = Array.isArray(card.divergences)
+    ? card.divergences.length
+    : 0;
+  const divergences =
+    explicitDivs > 0 ? explicitDivs : Math.max(0, total - leading);
+
+  if (leading < 2 || ties > 1) {
+    return {
+      kind: "no_consensus",
+      leading,
+      total,
+      leadingStance: null,
+      divergences,
+    };
+  }
+
+  return {
+    kind: leadingStance === "support" ? "consensus" : "aligned",
+    leading,
+    total,
+    leadingStance,
+    divergences,
+  };
 }
 
 export interface RunJuryDebateResponse {
@@ -219,10 +330,13 @@ export function normalizeVerdictCardForRoom(
     .filter(Boolean)
     .slice(0, MAX_JURY_LIST_ITEMS);
 
+  const maxNextSteps = isMagiReadingCard(card)
+    ? MAGI_MAX_PROPOSITIONS
+    : MAX_JURY_LIST_ITEMS;
   const recommendedNextSteps = card.recommended_next_steps
     .map((item) => sanitizeAndClipRunes(item, MAX_JURY_LIST_ITEM_RUNES))
     .filter(Boolean)
-    .slice(0, MAX_JURY_LIST_ITEMS);
+    .slice(0, maxNextSteps);
 
   const divergences = card.divergences
     .slice(0, MAX_JURY_DIVERGENCES)
