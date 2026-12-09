@@ -606,7 +606,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
         });
       }
       replaceOpaqueObject(mutableSession, checkpoint);
-    } else if (checkpointId) {
+    } else if (checkpoint?.canYield === true && checkpointId) {
       if (
         typeof mutableSession.threadId === "string" &&
         mutableSession.threadId !== "" &&
