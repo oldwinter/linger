@@ -398,6 +398,39 @@ func (q *Queries) DeleteTrackingItemRoomReminders(ctx context.Context, arg Delet
 	return items, nil
 }
 
+const finishActiveQuotaResetRemindersForTask = `-- name: FinishActiveQuotaResetRemindersForTask :execrows
+UPDATE room_reminders
+SET enabled = false,
+    next_run_at = NULL,
+    last_fire_status = 'skipped_closed',
+    last_fire_at = clock_timestamp(),
+    last_fire_detail = $1::text,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $2::text
+  AND cadence_kind = 'once_wait'
+  AND enabled
+  AND wait_event_source = 'quota_reset'
+  AND wait_event_key = lower(btrim($3::text))
+`
+
+type FinishActiveQuotaResetRemindersForTaskParams struct {
+	Detail   string `json:"detail"`
+	TenantID string `json:"tenant_id"`
+	TaskID   string `json:"task_id"`
+}
+
+// Closes any active automated quota_reset once_wait Routines belonging to a
+// Task when that Task leaves waiting (resumed, stopped, resolved, or archived)
+// so orphaned quota reminders cannot linger until their original deadline.
+func (q *Queries) FinishActiveQuotaResetRemindersForTask(ctx context.Context, arg FinishActiveQuotaResetRemindersForTaskParams) (int64, error) {
+	result, err := q.db.Exec(ctx, finishActiveQuotaResetRemindersForTask, arg.Detail, arg.TenantID, arg.TaskID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const finishOnceWaitReminder = `-- name: FinishOnceWaitReminder :one
 UPDATE room_reminders
 SET enabled = false,
