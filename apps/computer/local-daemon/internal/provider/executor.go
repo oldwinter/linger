@@ -636,26 +636,35 @@ func (e Executor) startWithSubscriptionPool(ctx context.Context, spec OperationS
 			if isQuota {
 				failureModel := effectiveQuotaFailureModel(spec, result)
 				failureBucket := QuotaModelBucket(spec.Provider, failureModel)
+				if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") &&
+					failureBucket == AntigravityQuotaBucketAll &&
+					(event.ModelBucket == AntigravityQuotaBucketGemini || event.ModelBucket == AntigravityQuotaBucket3P) {
+					failureBucket = event.ModelBucket
+				}
 				event.ModelBucket = failureBucket
-				_, fallbackAvail, _ := e.SubscriptionPool.MarkRateLimitedForModel(currentProfile.ID, failureModel, event.ResetsAt, event.RawMessage)
+				_, fallbackAvail, _ := e.SubscriptionPool.MarkRateLimitedForBucket(currentProfile.ID, failureBucket, event.ResetsAt, event.RawMessage)
 				tried = append(tried, currentProfile.ID)
-				if fallbackAvail && !emittedText.Load() && ctx.Err() == nil {
-					if nextProfile, hasNext := e.SubscriptionPool.SelectHealthyForModel(spec.Provider, targetModel, tried...); hasNext {
-						logger.Info("runtime.subscription.failover",
-							"runtime", spec.Provider,
-							"model_bucket", failureBucket,
-							"from_profile_id", currentProfile.ID,
-							"to_profile_id", nextProfile.ID,
-							"resets_at", event.ResetsAt.Format(time.RFC3339),
-						)
-						currentProfile = nextProfile
-						continue
+				fallbackAvailable := false
+				if fallbackAvail && ctx.Err() == nil {
+					if nextProfile, hasNext := e.SubscriptionPool.SelectHealthyForBucket(spec.Provider, failureBucket, tried...); hasNext {
+						if !emittedText.Load() {
+							logger.Info("runtime.subscription.failover",
+								"runtime", spec.Provider,
+								"model_bucket", failureBucket,
+								"from_profile_id", currentProfile.ID,
+								"to_profile_id", nextProfile.ID,
+								"resets_at", event.ResetsAt.Format(time.RFC3339),
+							)
+							currentProfile = nextProfile
+							continue
+						}
+						fallbackAvailable = true
 					}
 				}
-				if earliest, hasReset := e.SubscriptionPool.EarliestResetForModel(spec.Provider, targetModel); hasReset && earliest.Before(event.ResetsAt) {
+				if earliest, hasReset := e.SubscriptionPool.EarliestResetForBucket(spec.Provider, failureBucket); hasReset && earliest.Before(event.ResetsAt) {
 					event.ResetsAt = *earliest
 				}
-				event.FallbackAvailable = false
+				event.FallbackAvailable = fallbackAvailable
 				result.FailureCode = "rate_limited"
 				result.QuotaLimit = &event
 				result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
@@ -798,9 +807,14 @@ func (e Executor) startWithAntigravityVault(ctx context.Context, spec OperationS
 			if isQuota {
 				failureModel := effectiveQuotaFailureModel(spec, result)
 				failureBucket := AntigravityModelBucket(failureModel)
+				if failureBucket == AntigravityQuotaBucketAll &&
+					(event.ModelBucket == AntigravityQuotaBucketGemini || event.ModelBucket == AntigravityQuotaBucket3P) {
+					failureBucket = event.ModelBucket
+				}
 				event.ModelBucket = failureBucket
 				_, _, _ = e.AntigravityVault.MarkRateLimitedForBucket(currentAcct.ID, failureBucket, event.ResetsAt, event.RawMessage)
 				tried = append(tried, currentAcct.ID)
+				fallbackAvailable := false
 				if ctx.Err() == nil {
 					nextAcct, switched, switchErr := e.AntigravityVault.SwitchAntigravityAfterLimit(ctx, spec.Environment, failureBucket, tried...)
 					if switchErr == nil && switched {
@@ -816,6 +830,7 @@ func (e Executor) startWithAntigravityVault(ctx context.Context, spec OperationS
 							accountSwitched = true
 							continue
 						}
+						fallbackAvailable = true
 					} else if switchErr != nil {
 						logger.Warn("runtime.antigravity_vault.failover_failed",
 							"model_bucket", failureBucket,
@@ -823,10 +838,10 @@ func (e Executor) startWithAntigravityVault(ctx context.Context, spec OperationS
 						)
 					}
 				}
-				if earliest, hasReset := e.AntigravityVault.EarliestResetForBucket(targetBucket); hasReset && earliest.Before(event.ResetsAt) {
+				if earliest, hasReset := e.AntigravityVault.EarliestResetForBucket(failureBucket); hasReset && earliest.Before(event.ResetsAt) {
 					event.ResetsAt = *earliest
 				}
-				event.FallbackAvailable = false
+				event.FallbackAvailable = fallbackAvailable
 				result.FailureCode = "rate_limited"
 				result.QuotaLimit = &event
 				result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
@@ -877,7 +892,7 @@ func isAssistantResponseEvent(event protocol.Event) bool {
 		return false
 	}
 	switch head.Type {
-	case "message.created", "message.updated", "message.completed", "response.delta", "response.completed":
+	case "message.delta", "message.created", "message.updated", "message.completed", "response.delta", "response.completed":
 		return true
 	default:
 		return false
