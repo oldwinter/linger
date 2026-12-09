@@ -185,6 +185,7 @@ export interface ChromeApi {
       properties: { focused?: boolean; state?: string },
     ): Promise<ChromeWindow>;
     readonly onFocusChanged?: ChromeEvent<[number]>;
+    readonly onRemoved?: ChromeEvent<[number]>;
   };
   readonly debugger: {
     attach(target: ChromeDebuggee, requiredVersion: string): Promise<void>;

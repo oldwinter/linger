@@ -35,12 +35,24 @@ describe("cdp-policy", () => {
       "Browser.cancelDownload",
       "Browser.setWindowBounds",
       "Browser.setDockTile",
+      "Browser.setContentsSize",
+      "Browser.getHistograms",
+      "Browser.getHistogram",
+      "Browser.addPrivacySandboxCoordinatorKeyConfig",
+      "Browser.unknownFutureMethod",
       "Page.setDownloadBehavior",
+      "Security.setIgnoreCertificateErrors",
+      "Security.setOverrideCertificateErrors",
+      "Security.handleCertificateError",
       "Target.createTarget",
       "Target.attachToTarget",
       "Target.attachToBrowserTarget",
       "Target.getTargets",
       "Target.setDiscoverTargets",
+      "Target.sendMessageToTarget",
+      "Target.getBrowserContexts",
+      "Target.autoAttachRelated",
+      "Target.openDevTools",
       "Extensions.loadUnpacked",
       "SystemInfo.getInfo",
       "Tracing.start",
@@ -49,12 +61,62 @@ describe("cdp-policy", () => {
       expect(() => assertAllowedCdpMethod(blocked)).toThrow(/not allowed/u);
     }
 
-    // Target.getTargetInfo without targetId is used by Playwright on the owned
-    // tab, whereas an explicit targetId could inspect other browser targets.
+    // Only Browser.getVersion is allowed in Browser.*; Target.* is strictly
+    // allowlisted and explicit targetId is blocked on Target.getTargetInfo and
+    // Target.detachFromTarget.
+    expect(() => assertAllowedCdpMethod("Browser.getVersion")).not.toThrow();
     expect(() => assertAllowedCdpMethod("Target.getTargetInfo")).not.toThrow();
+    expect(() =>
+      assertAllowedCdpMethod("Target.setAutoAttach", {
+        autoAttach: true,
+        waitForDebuggerOnStart: true,
+        flatten: true,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertAllowedCdpMethod("Target.detachFromTarget", { sessionId: "s-1" }),
+    ).not.toThrow();
     expect(() =>
       assertAllowedCdpMethod("Target.getTargetInfo", { targetId: "other-tab" }),
     ).toThrow(/not allowed/u);
+    expect(() =>
+      assertAllowedCdpMethod("Target.detachFromTarget", {
+        targetId: "other-tab",
+      }),
+    ).toThrow(/not allowed/u);
+
+    // Page.createIsolatedWorld must refuse universal cross-origin access under
+    // both Chromium's legacy typo and the corrected spelling while still
+    // allowing same-origin isolated worlds.
+    expect(() =>
+      assertAllowedCdpMethod("Page.createIsolatedWorld", {
+        frameId: "frame-1",
+        grantUniveralAccess: true,
+      }),
+    ).toThrow(/not allowed/u);
+    expect(() =>
+      assertAllowedCdpMethod("Page.createIsolatedWorld", {
+        frameId: "frame-1",
+        grantUniversalAccess: true,
+      }),
+    ).toThrow(/not allowed/u);
+    expect(() =>
+      assertAllowedCdpMethod("Page.createIsolatedWorld", {
+        frameId: "frame-1",
+        grantUniveralAccess: 1,
+      }),
+    ).toThrow(/not allowed/u);
+    expect(() =>
+      assertAllowedCdpMethod("Page.createIsolatedWorld", {
+        frameId: "frame-1",
+        grantUniveralAccess: false,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertAllowedCdpMethod("Page.createIsolatedWorld", {
+        frameId: "frame-1",
+      }),
+    ).not.toThrow();
 
     for (const allowed of [
       "Page.navigate",
