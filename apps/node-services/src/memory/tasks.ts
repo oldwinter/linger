@@ -1,11 +1,20 @@
+import path from "node:path";
+import {
+  runWikiDirectoryLint,
+  type NightlyWikiLintTaskInput,
+  type WikiLintRunResult,
+} from "../wiki-lint-core.js";
 import { loadAnotherMeSubjects } from "./collector.js";
 import { concurrencyLimit } from "./concurrency.js";
 import { runDailyCli } from "./daily-cli.js";
+import { runMemoryModelChain } from "./llm.js";
+import { agentMemoryRoot } from "./paths.js";
 import { localDate } from "./date.js";
 import {
   describeSubjectFailure,
   recordSubjectFailure,
   recordWikiRefresh,
+  writeMemoryLog,
   type MemorySubjectFailure,
 } from "./run-telemetry.js";
 import type { MemoryScheduledTask, SubjectLane } from "./scheduler.js";
@@ -16,7 +25,15 @@ import {
 } from "./task-state.js";
 import { runWikiSyncCli, type WikiSyncResult } from "./wiki-sync-cli.js";
 
-const taskSteps = {
+export interface MemoryTaskSteps {
+  daily: typeof runDailyCli;
+  wiki: typeof runWikiSessionSources;
+  weekly: typeof runWeeklyCli;
+  wikiSync: typeof runWikiSyncCli;
+  wikiLint?: (input: NightlyWikiLintTaskInput) => Promise<WikiLintRunResult>;
+}
+
+const taskSteps: MemoryTaskSteps = {
   daily: runDailyCli,
   wiki: runWikiSessionSources,
   weekly: runWeeklyCli,
@@ -32,6 +49,8 @@ export interface MemoryTaskRuntime {
     memorySubjectKey: string,
     kind: "daily" | "weekly",
   ) => Promise<void>;
+  /** Runs nightly heterogeneous Wiki lint after the nightly Wiki sync completes. */
+  wikiLint?: (input: NightlyWikiLintTaskInput) => Promise<WikiLintRunResult>;
   /** The task is a rebuild step; see WikiSyncRuntime.subjectResult. */
   rebuild?: boolean;
   /** The scheduled midnight slot, including delayed or recovered attempts. */
@@ -43,7 +62,7 @@ export interface MemoryTaskRuntime {
 export async function runMemoryTask(
   memoryRoot: string,
   input: MemoryScheduledTask,
-  steps: typeof taskSteps = taskSteps,
+  steps: MemoryTaskSteps = taskSteps,
   taskState: MemoryTaskState = filesystemMemoryTaskState,
   runtime: MemoryTaskRuntime = {},
 ): Promise<void> {
@@ -135,6 +154,13 @@ export async function runMemoryTask(
               ? []
               : ["--index-only"]),
         ]);
+        if (runtime.nightly) {
+          await runNightlyWikiLintStep(steps, runtime, {
+            memoryRoot,
+            date: input.date,
+            memorySubjectKey: input.memorySubjectKey,
+          });
+        }
         // A Session that arrives for a closed date brings that date's Daily
         // up to date. Calendar hourly work does not re-run Daily here.
         if (
@@ -188,7 +214,7 @@ export async function runMemoryTask(
 }
 
 async function runWikiSyncStep(
-  steps: typeof taskSteps,
+  steps: MemoryTaskSteps,
   runtime: MemoryTaskRuntime,
   args: string[],
 ): Promise<void> {
@@ -205,6 +231,103 @@ async function runWikiSyncStep(
       memory_subject_key: result.memory_subject_key,
       status: result.refresh_status,
     });
+  }
+}
+
+/**
+ * Nightly scheduler entry point for one Another Me subject. Resolves the
+ * subject's published knowledge pages and runs incremental local-only
+ * heterogeneous Wiki lint without ever failing the parent Wiki refresh.
+ */
+export async function runNightlyWikiLintForSubject(
+  input: NightlyWikiLintTaskInput,
+): Promise<WikiLintRunResult> {
+  const wikiRoot = path.join(
+    agentMemoryRoot(input.memoryRoot, input.memorySubjectKey),
+    "knowledge",
+  );
+  const stateFilePath = path.join(
+    input.memoryRoot,
+    "updates",
+    "task-state",
+    "wiki-lint",
+    `${input.memorySubjectKey}.json`,
+  );
+
+  let owner = input.owner;
+  if (!owner) {
+    try {
+      const subjects = await loadAnotherMeSubjects();
+      const matched = subjects.find(
+        (subject) => subject.memorySubjectKey === input.memorySubjectKey,
+      );
+      if (matched) {
+        owner = {
+          tenantId: matched.tenantId,
+          ownerActorId: matched.representedHumanActorId,
+        };
+      }
+    } catch (error) {
+      return {
+        scannedPages: 0,
+        skippedUnchangedPages: 0,
+        lintedPages: 0,
+        updatedPages: 0,
+        warningsWritten: 0,
+        failedPages: 0,
+        localOnlySkipped: true,
+        skippedReason: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  return runWikiDirectoryLint({
+    wikiRoot,
+    stateFilePath,
+    ...(owner ? { owner } : {}),
+    ...(input.modelCall
+      ? { modelCall: input.modelCall }
+      : { runModelChain: runMemoryModelChain }),
+    onLog: writeMemoryLog,
+    localOnly: input.localOnly ?? true,
+  });
+}
+
+async function runNightlyWikiLintStep(
+  steps: MemoryTaskSteps,
+  runtime: MemoryTaskRuntime,
+  input: NightlyWikiLintTaskInput,
+): Promise<void> {
+  const lintHandler =
+    runtime.wikiLint ??
+    steps.wikiLint ??
+    (steps === taskSteps ? runNightlyWikiLintForSubject : undefined);
+  if (!lintHandler) return;
+  try {
+    const result = await lintHandler(input);
+    writeMemoryLog("memory_nightly_wiki_lint_completed", {
+      memory_subject_key: input.memorySubjectKey,
+      date: input.date,
+      scanned_pages: result.scannedPages,
+      skipped_unchanged_pages: result.skippedUnchangedPages,
+      linted_pages: result.lintedPages,
+      updated_pages: result.updatedPages,
+      warnings_written: result.warningsWritten,
+      failed_pages: result.failedPages,
+      local_only_skipped: result.localOnlySkipped,
+      ...(result.skippedReason ? { skipped_reason: result.skippedReason } : {}),
+    });
+  } catch (error) {
+    // Fault isolation: a nightly lint failure must never fail the primary Wiki refresh.
+    writeMemoryLog(
+      "memory_nightly_wiki_lint_failed",
+      {
+        memory_subject_key: input.memorySubjectKey,
+        date: input.date,
+        error: error instanceof Error ? error.message : String(error),
+      },
+      "ERROR",
+    );
   }
 }
 

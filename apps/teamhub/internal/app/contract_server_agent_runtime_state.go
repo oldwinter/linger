@@ -308,6 +308,10 @@ func (a *App) claimAgentLocalRun(c *gin.Context) {
 			CancellationRequested: &result.Run.CancellationRequested,
 			ContinuesContext:      result.Run.ContinuesContext,
 		}
+		if result.Run.ReasoningEffortOverride != "" {
+			effort := result.Run.ReasoningEffortOverride
+			response.Run.ReasoningEffortOverride = &effort
+		}
 		if update := result.Run.ProfileUpdate; update != nil {
 			response.Run.ProfileUpdate = &teamhubinternal.AgentProfileUpdate{
 				ConfigurationRevision: update.ConfigurationRevision, Name: update.Name, Instructions: update.Instructions,
@@ -858,6 +862,10 @@ func agentExecutionContextToContract(value agentruntimestate.Context) (teamhubin
 	}
 	if value.TaskThinkingEffort != "" {
 		result.TaskThinkingEffort = ptr(teamhubinternal.TaskSkillThinkingEffort(value.TaskThinkingEffort))
+	}
+	if value.ReasoningEffortOverride != "" {
+		effort := value.ReasoningEffortOverride
+		result.ReasoningEffortOverride = &effort
 	}
 	if scope := value.SharedTaskScope; scope != nil {
 		result.SharedTaskScope = &teamhubinternal.AgentRuntimeSharedTaskScope{

@@ -77,7 +77,9 @@ import dev.oldwinter.lingerx.core.RoomParticipation
 import dev.oldwinter.lingerx.core.RoomSectionKind
 import dev.oldwinter.lingerx.core.RoomSectionUi
 import dev.oldwinter.lingerx.core.RoomsScopeDto
+import dev.oldwinter.lingerx.core.decodeTyped
 import dev.oldwinter.lingerx.ui.components.AvatarPresence
+import dev.oldwinter.lingerx.ui.components.decisionCardDisplayTitle
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
@@ -1218,13 +1220,15 @@ private fun AmbientApprovalWhisperBar(
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
-    val requesterName = decision.card.requester.displayName.ifBlank { decision.roomName }
-    val summary = decision.card.extractedCommand() ?: decision.card.title
+    val decoded = remember(decision.card) { decision.card.decodeTyped() }
+    val requesterName = decoded.safeRequesterDisplayName(fallback = decision.roomName)
+    val summary = decoded.safeNonCliSummary(preferCommand = true) ?: decisionCardDisplayTitle(decoded)
     val shape = RoundedCornerShape(14.dp)
 
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .heightIn(min = TownTheme.spacing.touchTarget)
             .shadow(
                 elevation = if (colors.isDark) 10.dp else 5.dp,
                 shape = shape,

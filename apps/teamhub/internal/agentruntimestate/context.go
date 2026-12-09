@@ -701,8 +701,9 @@ func contextFromRow(ctx context.Context, queries *store.Queries, row contextReco
 }
 
 type sideChatOriginInfo struct {
-	sideChatOfRoomID    string
-	forkedFromMessageID string
+	sideChatOfRoomID        string
+	forkedFromMessageID     string
+	reasoningEffortOverride string
 }
 
 func readSideChatOrigins(ctx context.Context, queries *store.Queries, rows []contextRecord) (map[string]sideChatOriginInfo, error) {
@@ -722,8 +723,9 @@ func readSideChatOrigins(ctx context.Context, queries *store.Queries, rows []con
 	}
 	for _, item := range found {
 		origins[item.RoomID] = sideChatOriginInfo{
-			sideChatOfRoomID:    item.SideChatOfRoomID,
-			forkedFromMessageID: item.ForkedFromMessageID,
+			sideChatOfRoomID:        item.SideChatOfRoomID,
+			forkedFromMessageID:     item.ForkedFromMessageID,
+			reasoningEffortOverride: item.ReasoningEffortOverride,
 		}
 	}
 	return origins, nil
@@ -736,6 +738,7 @@ func applySideChatOrigin(context *Context, origins map[string]sideChatOriginInfo
 	if origin, found := origins[context.Ref.RoomID]; found {
 		context.SideChatOfRoomID = origin.sideChatOfRoomID
 		context.ForkedFromMessageID = origin.forkedFromMessageID
+		context.ReasoningEffortOverride = origin.reasoningEffortOverride
 	}
 }
 

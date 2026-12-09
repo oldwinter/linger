@@ -371,6 +371,53 @@ class OpsController(
         }
     }
 
+    fun updateAgentAvatar(
+        agent: OpsAgentDto,
+        avatarKey: String,
+        avatarImage: String?,
+        successToast: (String) -> String = { it },
+    ) {
+        val cleanKey = avatarKey.trim()
+        if (!gateway.isActive || cleanKey.isEmpty()) return
+        _state.update { it.copy(agentBusy = true, agentSheetError = null) }
+        val payload = buildJsonObject {
+            put("agent_id", agent.id)
+            put("avatar_key", cleanKey)
+            if (avatarImage != null) {
+                put("avatar_image", avatarImage)
+            }
+        }
+        scope.launch(ioDispatcher) {
+            val resp = gateway.dispatch("ops.agents.updateAvatar", payload)
+            withContext(mainDispatcher) {
+                if (!resp.ok || resp.data == null) {
+                    val msg = resp.message ?: "Failed to update avatar"
+                    _state.update { it.copy(agentBusy = false, agentSheetError = msg) }
+                    onToast(msg)
+                    return@withContext
+                }
+                val dto = decodeOrNull<OpsAgentMutationDto>(resp.data)
+                val updated = dto?.agent
+                _state.update { st ->
+                    val nextAgents = if (updated != null) {
+                        st.agents.map { if (it.id == updated.id) updated else it }
+                    } else {
+                        st.agents
+                    }
+                    st.copy(
+                        agents = nextAgents,
+                        selectedAgent = updated ?: st.selectedAgent,
+                        actorAvatars = st.actorAvatars + dto?.actorAvatars.orEmpty(),
+                        agentBusy = false,
+                        agentSheetError = null,
+                    )
+                }
+                onToast(successToast(updated?.displayName ?: agent.displayName))
+                refreshAgents(silent = true)
+            }
+        }
+    }
+
     fun deleteSelectedAgent(successToast: (String) -> String = { it }) {
         val target = _state.value.selectedAgent ?: return
         if (!gateway.isActive) return

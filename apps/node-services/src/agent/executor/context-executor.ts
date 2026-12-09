@@ -1886,6 +1886,9 @@ export class ContextExecutor<TRuntimeSettings> {
         ...(this.record.sharedTaskScope
           ? { sharedTaskScope: this.record.sharedTaskScope }
           : {}),
+        ...(this.record.reasoningEffortOverride
+          ? { reasoningEffortOverride: this.record.reasoningEffortOverride }
+          : {}),
         tenantId: this.#ghost.tenantId,
         actorId: this.#ghost.actorId,
         agentType: this.identity.agentType,

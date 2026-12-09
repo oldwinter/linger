@@ -27,7 +27,13 @@ export interface ComposerTextareaInput {
 
 /** Exposes the composer handle and keeps the editor's size and caret in sync. */
 export function useComposerTextarea({
-  attachments: { addFiles, canAcceptFiles },
+  attachments: {
+    addFiles,
+    attachmentIntentKeyRef,
+    canAcceptFiles,
+    setAttachmentError,
+    updateSelectedFiles,
+  },
   draft: {
     body,
     bodyRef,
@@ -36,6 +42,7 @@ export function useComposerTextarea({
     selectedDocumentsRef,
     selectedMentionsRef,
     selectedSkillsRef,
+    setDocumentContexts,
     setMessageError,
     textareaRef,
     updateBody,
@@ -60,6 +67,19 @@ export function useComposerTextarea({
       selectedDocumentsRef.current = [];
       selectedSkillsRef.current = [];
     },
+    clearDraft: () => {
+      setDocumentContexts([]);
+      updateBody("", []);
+      setAttachmentError(null);
+      setMessageError(null);
+      updateSelectedFiles(() => []);
+      attachmentIntentKeyRef.current = undefined;
+      applyMentionQuery(null);
+      setSkillQuery(null);
+      selectedMentionsRef.current = [];
+      selectedDocumentsRef.current = [];
+      selectedSkillsRef.current = [];
+    },
     focus: (options) => {
       const textarea = textareaRef.current;
       textarea?.focus(options);
@@ -69,6 +89,13 @@ export function useComposerTextarea({
     insertMention: insertMentionAtCursor,
     insertMentionQuietly: (actor) =>
       insertMentionAtCursor(actor, { focus: false }),
+    replaceBody: (nextBody) => {
+      applyMentionQuery(null);
+      setSkillQuery(null);
+      pendingCaretRef.current = nextBody.length;
+      updateBody(nextBody);
+      textareaRef.current?.focus();
+    },
     restoreDraft: ({ body: restoredBody, mentions: restoredMentions = [] }) => {
       const current = bodyRef.current;
       const nextBody = current.trim()

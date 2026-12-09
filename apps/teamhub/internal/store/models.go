@@ -2003,6 +2003,8 @@ type Room struct {
 	ArchivedAt               pgtype.Timestamptz `json:"archived_at"`
 	AutoTitle                bool               `json:"auto_title"`
 	ArchivedByActorID        pgtype.Text        `json:"archived_by_actor_id"`
+	QuickAskEphemeral        bool               `json:"quick_ask_ephemeral"`
+	ReasoningEffortOverride  pgtype.Text        `json:"reasoning_effort_override"`
 }
 
 type RoomAgentMessageCancellation struct {

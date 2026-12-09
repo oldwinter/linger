@@ -298,6 +298,7 @@ interface LocalRunExecution {
   readonly continuesContext: boolean | undefined;
   readonly recentMessages: RecentContextMessages | undefined;
   readonly profileUpdate: ProfileUpdate | undefined;
+  readonly reasoningEffortOverride: string | undefined;
   readonly startedFreshSession: boolean;
   readonly priorAttemptInterrupted: boolean;
   hadPriorProgress: boolean;
@@ -1099,6 +1100,7 @@ export class RunLoop {
                 claimed.continuesContext,
                 claimed.recentMessages,
                 claimed.profileUpdate,
+                claimed.reasoningEffortOverride,
               );
             } catch (error) {
               this.#executionFailure = { error };
@@ -1167,6 +1169,7 @@ export class RunLoop {
     continuesContext?: boolean,
     recentMessages?: RecentContextMessages,
     profileUpdate?: ProfileUpdate,
+    reasoningEffortOverride?: string,
   ): Promise<void> {
     const { controller } = intent;
     let execution: LocalRunExecution | undefined;
@@ -1224,6 +1227,7 @@ export class RunLoop {
         continuesContext,
         recentMessages,
         profileUpdate,
+        reasoningEffortOverride,
         startedFreshSession: this.#firstSessionRun,
         priorAttemptInterrupted:
           this.#firstSessionRun &&
@@ -1579,6 +1583,9 @@ export class RunLoop {
             void this.#publishPreStartStatus(execution, event);
           },
           ...(onQueueWait ? { onQueueWait } : {}),
+          ...(execution.reasoningEffortOverride
+            ? { reasoningEffortOverride: execution.reasoningEffortOverride }
+            : {}),
           ...(this.#onRunBeforeStop
             ? {
                 onStopHook: async (event, signal) => {

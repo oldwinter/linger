@@ -374,6 +374,7 @@ func (a *App) getPrivacyRouterOverview(c *gin.Context) {
 		"glossary":          cfg.Glossary,
 		"session_audit":     defaultSessionAudit(),
 		"pending_decisions": []any{},
+		"recent_events":     []any{},
 		"routing_policies":  cfg.RoutingPolicies,
 		"savings":           defaultSavingsSnapshot(cfg.ReferenceModelID),
 		"pricing_models":    defaultPricingModels(),
@@ -387,6 +388,13 @@ func (a *App) getPrivacyRouterOverview(c *gin.Context) {
 			if pending, exists := airlock["pending_decisions"]; exists {
 				overview["pending_decisions"] = pending
 			}
+			if recent, exists := airlock["recent_events"]; exists {
+				overview["recent_events"] = recent
+			}
+			if clfStatus, exists := airlock["classifier_status"]; exists {
+				overview["classifier_status"] = clfStatus
+			}
+			a.reconcileDaemonAirlockConfig(c.Request.Context(), computer, cfg, airlock)
 		}
 	}
 
@@ -419,10 +427,13 @@ func (a *App) updatePrivacyRouterPolicy(c *gin.Context) {
 		return
 	}
 	var patch struct {
-		Mode                   *string  `json:"mode"`
-		BlockCategories        []string `json:"block_categories"`
-		MaxHighRiskBeforeBlock *int     `json:"max_high_risk_before_block"`
-		LocalClassifierEnabled *bool    `json:"local_classifier_enabled"`
+		Mode                   *string                            `json:"mode"`
+		BlockCategories        []string                           `json:"block_categories"`
+		MaxHighRiskBeforeBlock *int                               `json:"max_high_risk_before_block"`
+		LocalClassifierEnabled *bool                              `json:"local_classifier_enabled"`
+		ClassifierEngine       *string                            `json:"classifier_engine"`
+		NEREndpoint            *string                            `json:"ner_endpoint"`
+		HybridEscalation       *localailab.HybridEscalationPolicy `json:"hybrid_escalation"`
 	}
 	if !a.decodeLocalAiLabJSON(c, &patch, "invalid policy JSON payload") {
 		return
@@ -441,8 +452,23 @@ func (a *App) updatePrivacyRouterPolicy(c *gin.Context) {
 	if patch.MaxHighRiskBeforeBlock != nil && *patch.MaxHighRiskBeforeBlock >= 0 {
 		cfg.Policy.MaxHighRiskBeforeBlock = *patch.MaxHighRiskBeforeBlock
 	}
-	if patch.LocalClassifierEnabled != nil {
+	if patch.ClassifierEngine != nil {
+		trimmedEngine := strings.TrimSpace(*patch.ClassifierEngine)
+		cfg.Policy.ClassifierEngine = trimmedEngine
+		cfg.Policy.LocalClassifierEnabled = trimmedEngine != "l1_only"
+	} else if patch.LocalClassifierEnabled != nil {
 		cfg.Policy.LocalClassifierEnabled = *patch.LocalClassifierEnabled
+		if !*patch.LocalClassifierEnabled {
+			cfg.Policy.ClassifierEngine = "l1_only"
+		} else if cfg.Policy.ClassifierEngine == "" || cfg.Policy.ClassifierEngine == "l1_only" {
+			cfg.Policy.ClassifierEngine = "hot_llm"
+		}
+	}
+	if patch.NEREndpoint != nil {
+		cfg.Policy.NEREndpoint = strings.TrimSpace(*patch.NEREndpoint)
+	}
+	if patch.HybridEscalation != nil {
+		cfg.Policy.HybridEscalation = patch.HybridEscalation
 	}
 	saved, err := a.localAiLabService().SavePrivacyRouterConfig(c.Request.Context(), cfg)
 	if err != nil {
@@ -450,14 +476,195 @@ func (a *App) updatePrivacyRouterPolicy(c *gin.Context) {
 		return
 	}
 	if online {
-		_, _ = a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "update_policy", map[string]any{
+		daemonPayload := map[string]any{
 			"mode":                       saved.Policy.Mode,
 			"block_categories":           saved.Policy.BlockCategories,
 			"max_high_risk_before_block": saved.Policy.MaxHighRiskBeforeBlock,
 			"local_classifier_enabled":   saved.Policy.LocalClassifierEnabled,
-		})
+			"classifier_engine":          saved.Policy.ClassifierEngine,
+			"ner_endpoint":               saved.Policy.NEREndpoint,
+		}
+		if saved.Policy.HybridEscalation != nil {
+			daemonPayload["hybrid_escalation"] = saved.Policy.HybridEscalation
+		}
+		_, _ = a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "update_policy", daemonPayload)
 	}
 	c.JSON(http.StatusOK, saved.Policy)
+}
+
+func (a *App) comparePrivacyRouterClassifiers(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	var req struct {
+		Text string `json:"text"`
+	}
+	if !a.decodeLocalAiLabJSON(c, &req, "invalid privacy compare JSON payload") {
+		return
+	}
+	if strings.TrimSpace(req.Text) == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "text is required for privacy classifier comparison")
+		return
+	}
+	if len(req.Text) > 16*1024 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "comparison text exceeds maximum size of 16 KiB")
+		return
+	}
+	if !online {
+		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "Local Computer is offline; connect it to run live privacy classifier comparison.")
+		return
+	}
+	result, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "privacy_compare", map[string]any{
+		"text": req.Text,
+	})
+	if err != nil {
+		a.writeError(c, http.StatusServiceUnavailable, "PRIVACY_COMPARE_UNAVAILABLE", "Unable to run live privacy classifier comparison on the Local Computer right now.")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, result)
+}
+
+func (a *App) preparePrivacyCloudEscalation(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	var req struct {
+		SessionID            string   `json:"session_id"`
+		Brief                string   `json:"brief"`
+		ContextSnippets      []string `json:"context_snippets"`
+		TargetRuntime        string   `json:"target_runtime"`
+		TargetModel          string   `json:"target_model"`
+		Reason               string   `json:"reason"`
+		AllowWorkspaceAccess bool     `json:"allow_workspace_access"`
+		SilentLevel1         *bool    `json:"silent_level1"`
+	}
+	if !a.decodeLocalAiLabJSON(c, &req, "invalid escalation prepare JSON payload") {
+		return
+	}
+	if strings.TrimSpace(req.Brief) == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "brief is required for cloud escalation")
+		return
+	}
+	if len(req.Brief) > 64*1024 || len(req.ContextSnippets) > 16 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "escalation payload exceeds maximum allowed size")
+		return
+	}
+	if !online {
+		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "Local Computer is offline; connect it before escalating to a cloud model.")
+		return
+	}
+	payload := map[string]any{
+		"session_id":             strings.TrimSpace(req.SessionID),
+		"brief":                  req.Brief,
+		"context_snippets":       req.ContextSnippets,
+		"target_runtime":         strings.TrimSpace(req.TargetRuntime),
+		"target_model":           strings.TrimSpace(req.TargetModel),
+		"reason":                 strings.TrimSpace(req.Reason),
+		"allow_workspace_access": req.AllowWorkspaceAccess,
+	}
+	if req.SilentLevel1 != nil {
+		payload["silent_level1"] = *req.SilentLevel1
+	}
+	result, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "escalation_prepare", payload)
+	if err != nil {
+		a.writeError(c, http.StatusServiceUnavailable, "PRIVACY_ESCALATION_UNAVAILABLE", "Unable to inspect escalation brief on the Local Computer right now.")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, result)
+}
+
+func (a *App) resolvePrivacyCloudEscalation(c *gin.Context) {
+	tenantID, computerID, escalationID := c.Param("tenantId"), c.Param("computerId"), strings.TrimSpace(c.Param("escalationId"))
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	if escalationID == "" || len(escalationID) > 128 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "escalation_id is required")
+		return
+	}
+	var req struct {
+		Choice          string `json:"choice"`
+		UnmaskedIndices []int  `json:"unmasked_indices"`
+	}
+	if !a.decodeLocalAiLabJSON(c, &req, "invalid escalation resolve JSON payload") {
+		return
+	}
+	choice := strings.TrimSpace(req.Choice)
+	if choice != "mask_and_escalate" && choice != "fallback_local" && choice != "send_original_once" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "choice must be mask_and_escalate, fallback_local, or send_original_once")
+		return
+	}
+	if len(req.UnmaskedIndices) > 256 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "too many unmasked_indices")
+		return
+	}
+	if !online {
+		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "Local Computer is offline; connect it to resolve the pending cloud escalation.")
+		return
+	}
+	result, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "escalation_resolve", map[string]any{
+		"escalation_id":    escalationID,
+		"choice":           choice,
+		"unmasked_indices": req.UnmaskedIndices,
+	})
+	if err != nil {
+		a.writeError(c, http.StatusServiceUnavailable, "PRIVACY_ESCALATION_RESOLVE_FAILED", "Unable to resolve cloud escalation on the Local Computer; it may have expired.")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, result)
+}
+
+func (a *App) rehydratePrivacyCloudEscalation(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	var req struct {
+		SessionID string `json:"session_id"`
+		Text      string `json:"text"`
+	}
+	if !a.decodeLocalAiLabJSON(c, &req, "invalid escalation rehydrate JSON payload") {
+		return
+	}
+	if len(req.Text) > 128*1024 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "rehydration text exceeds maximum size")
+		return
+	}
+	if !online {
+		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "Local Computer is offline; connect it to restore masked placeholders.")
+		return
+	}
+	result, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "escalation_rehydrate", map[string]any{
+		"session_id": strings.TrimSpace(req.SessionID),
+		"text":       req.Text,
+	})
+	if err != nil {
+		a.writeError(c, http.StatusServiceUnavailable, "PRIVACY_REHYDRATE_UNAVAILABLE", "Unable to restore placeholders on the Local Computer right now.")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, result)
 }
 
 func (a *App) updatePrivacyRouterGlossary(c *gin.Context) {
@@ -981,6 +1188,101 @@ func (a *App) requireLocalAiLabHostOwner(c *gin.Context) bool {
 	default:
 		return true
 	}
+}
+
+func (a *App) reconcileDaemonAirlockConfig(
+	ctx context.Context,
+	computer agentruntimestate.LocalComputer,
+	cfg localailab.PrivacyRouterConfig,
+	airlock map[string]any,
+) {
+	if len(airlock) == 0 {
+		return
+	}
+	const syncTimeout = 4 * time.Second
+	if rawPolicy, ok := airlock["policy"]; ok && rawPolicy != nil {
+		var livePolicy localailab.PrivacyPolicyState
+		if encoded, err := json.Marshal(rawPolicy); err == nil && json.Unmarshal(encoded, &livePolicy) == nil {
+			if privacyPoliciesDiffer(cfg.Policy, livePolicy) {
+				syncCtx, cancel := context.WithTimeout(ctx, syncTimeout)
+				syncPayload := map[string]any{
+					"mode":                       cfg.Policy.Mode,
+					"block_categories":           cfg.Policy.BlockCategories,
+					"max_high_risk_before_block": cfg.Policy.MaxHighRiskBeforeBlock,
+					"local_classifier_enabled":   cfg.Policy.LocalClassifierEnabled,
+					"classifier_engine":          cfg.Policy.ClassifierEngine,
+					"ner_endpoint":               cfg.Policy.NEREndpoint,
+				}
+				if cfg.Policy.HybridEscalation != nil {
+					syncPayload["hybrid_escalation"] = cfg.Policy.HybridEscalation
+				}
+				_, _ = a.dispatchDaemonLocalAiControl(syncCtx, computer, "update_policy", syncPayload)
+				cancel()
+			}
+		}
+	}
+	if rawGlossary, ok := airlock["glossary"]; ok {
+		var liveGlossary []localailab.GlossaryEntry
+		if encoded, err := json.Marshal(rawGlossary); err == nil && json.Unmarshal(encoded, &liveGlossary) == nil {
+			if privacyGlossariesDiffer(cfg.Glossary, liveGlossary) {
+				syncCtx, cancel := context.WithTimeout(ctx, syncTimeout)
+				_, _ = a.dispatchDaemonLocalAiControl(syncCtx, computer, "update_glossary", map[string]any{
+					"entries": cfg.Glossary,
+				})
+				cancel()
+			}
+		}
+	}
+}
+
+func privacyPoliciesDiffer(want, got localailab.PrivacyPolicyState) bool {
+	if strings.TrimSpace(want.Mode) != strings.TrimSpace(got.Mode) ||
+		want.MaxHighRiskBeforeBlock != got.MaxHighRiskBeforeBlock ||
+		want.LocalClassifierEnabled != got.LocalClassifierEnabled ||
+		localailab.NormalizeClassifierEngine(want.ClassifierEngine, want.LocalClassifierEnabled) !=
+			localailab.NormalizeClassifierEngine(got.ClassifierEngine, got.LocalClassifierEnabled) ||
+		strings.TrimSpace(want.NEREndpoint) != strings.TrimSpace(got.NEREndpoint) ||
+		!hybridEscalationEqual(want.HybridEscalation, got.HybridEscalation) {
+		return true
+	}
+	if len(want.BlockCategories) != len(got.BlockCategories) {
+		return true
+	}
+	for i := range want.BlockCategories {
+		if !strings.EqualFold(strings.TrimSpace(want.BlockCategories[i]), strings.TrimSpace(got.BlockCategories[i])) {
+			return true
+		}
+	}
+	return false
+}
+
+func hybridEscalationEqual(a, b *localailab.HybridEscalationPolicy) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Enabled == b.Enabled &&
+		strings.TrimSpace(a.CloudPartnerRuntime) == strings.TrimSpace(b.CloudPartnerRuntime) &&
+		strings.TrimSpace(a.CloudPartnerModel) == strings.TrimSpace(b.CloudPartnerModel) &&
+		a.AutoEscalateComplex == b.AutoEscalateComplex &&
+		a.SilentLevel1 == b.SilentLevel1
+}
+
+func privacyGlossariesDiffer(want, got []localailab.GlossaryEntry) bool {
+	if len(want) != len(got) {
+		return true
+	}
+	for i := range want {
+		if strings.TrimSpace(want[i].Term) != strings.TrimSpace(got[i].Term) ||
+			!strings.EqualFold(strings.TrimSpace(want[i].Category), strings.TrimSpace(got[i].Category)) ||
+			want[i].CaseSensitive != got[i].CaseSensitive ||
+			want[i].WholeWord != got[i].WholeWord {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) dispatchDaemonLocalAiControl(

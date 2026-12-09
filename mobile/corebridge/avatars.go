@@ -94,28 +94,34 @@ func AvatarKeyFromSeed(seed string) string {
 // ResolveAgentAvatar returns the resolved appearance for an agent actor, preferring
 // a valid configuredKey before hashing actorID (or displayName / "agent").
 func ResolveAgentAvatar(configuredKey, imageURL, actorID, displayName string) ResolvedAvatar {
+	seed := strings.TrimSpace(actorID)
+	if seed == "" {
+		seed = strings.TrimSpace(displayName)
+	}
+	if seed == "" {
+		seed = "agent"
+	}
 	key := strings.TrimSpace(configuredKey)
 	if !IsValidAgentAvatarKey(key) {
-		seed := strings.TrimSpace(actorID)
-		if seed == "" {
-			seed = strings.TrimSpace(displayName)
-		}
-		if seed == "" {
-			seed = "agent"
-		}
 		key = AvatarKeyFromSeed(seed)
 	}
-	return parseResolvedAvatar(key, strings.TrimSpace(imageURL))
+	return parseResolvedAvatar(key, strings.TrimSpace(imageURL), seed)
 }
 
-func parseResolvedAvatar(key, imageURL string) ResolvedAvatar {
+func parseResolvedAvatar(key, imageURL, fallbackSeed string) ResolvedAvatar {
 	parts := strings.Split(key, ":")
 	if len(parts) == 2 && parts[0] == "image" && hexColorRegexp.MatchString(parts[1]) {
+		fallbackFigure := "panther"
+		if seeded := strings.Split(AvatarKeyFromSeed(fallbackSeed), ":"); len(seeded) == 3 {
+			if _, ok := knownFigures[seeded[1]]; ok {
+				fallbackFigure = seeded[1]
+			}
+		}
 		return ResolvedAvatar{
 			Key:      "image:" + strings.ToUpper(parts[1]),
 			Kind:     "image",
-			Figure:   "panther",
-			Drawable: "avatar_panther",
+			Figure:   fallbackFigure,
+			Drawable: "avatar_" + fallbackFigure,
 			BgHex:    "#" + strings.ToUpper(parts[1]),
 			ImageURL: imageURL,
 		}
@@ -134,7 +140,7 @@ func parseResolvedAvatar(key, imageURL string) ResolvedAvatar {
 		}
 	}
 	fallback := AvatarKeyFromSeed(key)
-	return parseResolvedAvatar(fallback, imageURL)
+	return parseResolvedAvatar(fallback, imageURL, fallbackSeed)
 }
 
 // BuildActorAvatarMap builds an actor_id -> ResolvedAvatar index by joining
@@ -188,6 +194,8 @@ func BuildActorAvatarMap(
 		for _, seg := range m.Segments {
 			if seg.Actor != nil {
 				ensureAgent(seg.Actor.ID, seg.Actor.Kind, seg.Actor.DisplayName)
+			} else if strings.EqualFold(strings.TrimSpace(seg.TargetType), "agent") && strings.TrimSpace(seg.Target) != "" {
+				ensureAgent(seg.Target, "agent", seg.Content)
 			}
 		}
 	}

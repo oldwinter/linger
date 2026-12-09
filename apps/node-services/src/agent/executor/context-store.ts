@@ -804,6 +804,9 @@ function contextRecord(context: RuntimeContext): ExecutionContextRecord {
           ),
         }),
     ...(taskThinkingEffort === undefined ? {} : { taskThinkingEffort }),
+    ...(context.reasoning_effort_override !== undefined
+      ? { reasoningEffortOverride: context.reasoning_effort_override }
+      : {}),
     ...(sharedTaskScope === undefined ? {} : { sharedTaskScope }),
     targetResidency: context.target_residency,
     ...(context.terminal_reason !== undefined

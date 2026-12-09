@@ -440,6 +440,66 @@ describe("Room shell Account menu", () => {
     }
   });
 
+  it("navigates to a promoted Side Chat room and refreshes side-chat queries when Desktop sends window.onNavigate('/t/:tenantId/rooms/...')", async () => {
+    let navListener: ((path: string) => void) | undefined;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      window: {
+        onNavigate: (cb: (path: string) => void) => {
+          navListener = cb;
+          return () => {
+            navListener = undefined;
+          };
+        },
+      },
+    };
+    try {
+      const { queryClient, router } = await renderAccountShell({
+        initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+      });
+      const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+      queryClient.setQueryData(
+        [
+          "teamhub",
+          "tenant-northstar",
+          "room",
+          "room-another-me",
+          "side-chats",
+        ],
+        [],
+      );
+
+      act(() =>
+        navListener?.("/t/tenant-northstar/rooms/room-side-chat-1/chat"),
+      );
+      await waitFor(() =>
+        expect(router.state.location.pathname).toBe(
+          "/t/tenant-northstar/rooms/room-side-chat-1/chat",
+        ),
+      );
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ["teamhub", "tenant-northstar", "side-chats"],
+      });
+      expect(
+        queryClient.getQueryState([
+          "teamhub",
+          "tenant-northstar",
+          "room",
+          "room-another-me",
+          "side-chats",
+        ])?.isInvalidated,
+      ).toBe(true);
+
+      invalidateSpy.mockClear();
+      act(() => navListener?.("/t/other-tenant/rooms/room-foreign/chat"));
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/rooms/room-side-chat-1/chat",
+      );
+      expect(invalidateSpy).not.toHaveBeenCalled();
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
+  });
+
   it("opens Action Center over any route without changing the URL when Desktop sends window.onNavigate('/__action-center')", async () => {
     let navListener: ((path: string) => void) | undefined;
     (window as { lingerDesktop?: unknown }).lingerDesktop = {
@@ -887,7 +947,7 @@ async function renderAccountShell({
     { name: "Open Room navigation" },
     { timeout: 10_000 },
   );
-  return { anotherMe, listRooms, runtime, router, identity };
+  return { anotherMe, listRooms, queryClient, runtime, router, identity };
 }
 
 describe("Room shell Tenant transition", () => {

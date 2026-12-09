@@ -192,10 +192,12 @@ export interface MessageComposerHandle {
   addFiles: (files: File[]) => boolean;
   canAcceptFiles: () => boolean;
   clearCommittedBody: (body: string) => void;
+  clearDraft: () => void;
   insertMention: (actor: TeamHubActorRef) => void;
   /** Places a mention without moving focus into the composer. */
   insertMentionQuietly: (actor: TeamHubActorRef) => void;
   focus: (options?: FocusOptions) => void;
+  replaceBody: (body: string) => void;
   restoreDraft: (draft: { body: string; mentions?: TeamHubActorRef[] }) => void;
   stageQuoteReply: (reply: StagedQuoteReply) => void;
 }
@@ -247,7 +249,9 @@ export interface MessageComposerProps {
   onOpenProfile?: (actorId: string) => void;
   onRemoveContextMessage?: (messageId: string) => void;
   onCancel?: () => void;
-  onSend: (composition: MessageComposition) => Promise<void> | void;
+  onSend: (
+    composition: MessageComposition,
+  ) => Promise<boolean | void> | boolean | void;
   onStageAttachment?: (input: {
     attachment: TeamHubCompositionAttachmentInput;
     idempotencyKey: string;

@@ -2232,6 +2232,8 @@ export interface components {
       task_skills?: components["schemas"]["AgentRuntimeTaskSkill"][];
       /** @description Highest thinking effort declared by the AlterEgo's selected Skills. */
       task_thinking_effort?: components["schemas"]["TaskSkillThinkingEffort"];
+      /** @description Optional per-Side-Chat reasoning effort override applied to Meta Runs in this Room while preserving the Agent's primary model and harness. */
+      reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
       /** @enum {string} */
       target_residency: "active" | "suspended";
       state_revision: components["schemas"]["AgentRuntimePositiveInt64"];
@@ -2436,6 +2438,8 @@ export interface components {
       /** @description The Context received input before this Run's first input. */
       continues_context: boolean;
       recent_messages?: components["schemas"]["AgentLocalRunRecentMessages"];
+      /** @description Optional per-Side-Chat reasoning effort override read atomically when this Local Run was claimed. Omitted when using the Agent's primary effort. */
+      reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
     };
     ClaimAgentLocalRunResult: {
       claimed: boolean;

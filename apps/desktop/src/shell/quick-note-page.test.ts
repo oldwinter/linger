@@ -271,4 +271,101 @@ describe("quick-note.html draft safety, UX controls, and live language update", 
     expect(cancelBtn.textContent).toBe(zhCN.quickNote.cancel);
     expect(clearBtn.textContent).toBe(zhCN.quickNote.clearDraft);
   });
+
+  it("supports Ask mode preview with safe Markdown rendering and Cmd+O promote to Side Chat", async () => {
+    let modeListener: ((mode: "ask" | "dispatch" | "note") => void) | undefined;
+    const askStart = vi.fn(async () => ({
+      ok: true as const,
+      snapshot: {
+        sideChatId: "sc-preview-1",
+        title: "Explain build error",
+        reasoningEffortOverride: "low",
+        runStatus: "idle" as const,
+        messages: [
+          {
+            id: "m1",
+            authorKind: "human" as const,
+            authorName: "You",
+            body: "Explain build error",
+            createdAt: "2026-12-09T12:00:00Z",
+          },
+          {
+            id: "m2",
+            authorKind: "agent" as const,
+            authorName: "Another Me",
+            body: "Check `<img src=x onerror=alert(1)>` and **main.ts**.",
+            createdAt: "2026-12-09T12:00:01Z",
+          },
+        ],
+      },
+    }));
+    const askPromote = vi.fn(async () => ({ ok: true as const }));
+    const getContext = vi.fn(async () => ({
+      connected: true,
+      signedIn: true,
+      anotherMeAvailable: true,
+      anotherMeName: "Another Me",
+      anotherMeRoomId: "room-am",
+      model: "claude-opus-4-6",
+      allowedReasoningEfforts: ["low", "medium", "high"],
+      askReasoningEffort: "low",
+      recentQuickAsks: [],
+    }));
+    const resize = vi.fn();
+
+    mountQuickNote({ platform: "darwin" });
+    Object.assign(
+      (
+        window as unknown as {
+          lingerQuickNote: Record<string, unknown>;
+        }
+      ).lingerQuickNote,
+      {
+        getContext,
+        askStart,
+        askPromote,
+        resize,
+        askStopPolling: vi.fn(),
+        onModeChanged: (cb: (mode: "ask" | "dispatch" | "note") => void) => {
+          modeListener = cb;
+          return () => {
+            modeListener = undefined;
+          };
+        },
+      },
+    );
+    // Switch to Ask mode via tab click (triggers refreshContext & Ask UI).
+    document.getElementById("tab-ask")!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getContext).toHaveBeenCalled();
+
+    const textarea = document.getElementById("note") as HTMLTextAreaElement;
+    textarea.value = "Explain build error";
+    textarea.focus();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(askStart).toHaveBeenCalledWith({
+      prompt: "Explain build error",
+      reasoningEffort: "low",
+    });
+    expect(document.getElementById("preview-pane")?.hidden).toBe(false);
+    // Safe DOM rendering: no <img> injected from Markdown.
+    expect(document.querySelectorAll("#preview-messages img")).toHaveLength(0);
+    expect(document.getElementById("preview-messages")?.textContent).toContain(
+      "main.ts",
+    );
+
+    // Cmd+O promotes the preview into Another Me Side Chat.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "o", metaKey: true, bubbles: true }),
+    );
+    await Promise.resolve();
+    expect(askPromote).toHaveBeenCalledWith("sc-preview-1");
+    expect(modeListener).toBeUndefined();
+  });
 });

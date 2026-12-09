@@ -647,6 +647,15 @@ func New(options Options) (*Daemon, error) {
 		})
 	}
 	if d.localAiControl != nil {
+		d.localAiControl.SetDecisionWaitTimeout(defaultLocalAiDecisionWaitTimeout)
+		d.localAiControl.SetHasActiveOperation(func() bool {
+			d.activeMu.Lock()
+			defer d.activeMu.Unlock()
+			return len(d.activeOperations) > 0
+		})
+		if d.stateDirectory != "" {
+			d.localAiControl.SetStateDir(d.stateDirectory)
+		}
 		if d.localMedia != nil {
 			d.localAiControl.SetLocalMedia(d.localMedia)
 		}

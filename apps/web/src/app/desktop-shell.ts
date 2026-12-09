@@ -182,7 +182,7 @@ export function markDesktopShell(root: HTMLElement = document.documentElement) {
   }
 }
 
-export interface DesktopQuickNoteShortcutState {
+export interface DesktopGlobalShortcutBindingState {
   readonly enabled: boolean;
   readonly accelerator: string;
   readonly defaultAccelerator: string;
@@ -190,9 +190,19 @@ export interface DesktopQuickNoteShortcutState {
   readonly conflict: boolean;
 }
 
-export interface DesktopQuickNoteShortcutPatch {
+export interface DesktopGlobalShortcutBindingPatch {
   readonly enabled?: boolean;
   readonly accelerator?: string | null;
+}
+
+export interface DesktopQuickNoteShortcutState extends DesktopGlobalShortcutBindingState {
+  readonly quickPanel?: DesktopGlobalShortcutBindingState;
+  readonly quickAskReasoningEffort?: string;
+}
+
+export interface DesktopQuickNoteShortcutPatch extends DesktopGlobalShortcutBindingPatch {
+  readonly quickPanel?: DesktopGlobalShortcutBindingPatch;
+  readonly quickAskReasoningEffort?: string | null;
 }
 
 export interface DesktopShortcutsApi {

@@ -104,6 +104,8 @@ interface MessageTimelineProps {
   agentRuntimeUpdatedAtByActorId?: Readonly<Record<string, string>>;
   canLoadOlder: boolean;
   currentActorId?: string;
+  /** Direct Room or Side Chat peer Agent whose primary color tints outgoing own bubbles. */
+  directAgentPeer?: TeamHubActorRef;
   documentTitles?: Readonly<Record<string, string>>;
   documentMetadata?: Readonly<Record<string, DocumentCardMetadata>>;
   emptyState?: ReactNode;
@@ -181,6 +183,7 @@ export function MessageTimeline({
   agentRuntimeUpdatedAtByActorId = EMPTY_AGENT_RUNTIME_UPDATED_AT,
   canLoadOlder,
   currentActorId,
+  directAgentPeer,
   documentTitles = EMPTY_LABELS,
   documentMetadata = EMPTY_DOCUMENT_METADATA,
   emptyState,
@@ -467,6 +470,7 @@ export function MessageTimeline({
         }
         actorDisplayNames={actorDisplayNames}
         currentActorId={currentActorId}
+        directAgentPeer={directAgentPeer}
         documentTitles={referenceTitles}
         documentMetadata={documentMetadata}
         loadingDocumentIds={loadingDocumentIds}
@@ -524,6 +528,7 @@ export function MessageTimeline({
         <LinkedSourceMessagePanel
           actorDisplayNames={actorDisplayNames}
           currentActorId={currentActorId}
+          directAgentPeer={directAgentPeer}
           documentTitles={referenceTitles}
           documentMetadata={documentMetadata}
           loadingDocumentIds={loadingDocumentIds}
@@ -652,6 +657,7 @@ export function MessageTimeline({
                       actorDisplayNames[currentActorId ?? ""] ??
                       t(commonMessages.you)
                     }
+                    directAgentPeer={directAgentPeer}
                     hasReply={hasReplyAction}
                     startsGroup={
                       startsConversation || (index === 0 && startsOwnGroup)
@@ -720,6 +726,7 @@ export function MessageTimeline({
                     ) : null}
                     <VoiceLiveDraftRow
                       animateEnter={entry.animateEnter}
+                      directAgentPeer={directAgentPeer}
                       draft={entry.draft}
                       hasReply={hasReplyAction}
                       startsGroup={startsGroup}
@@ -770,6 +777,7 @@ export {
 function LinkedSourceMessagePanel({
   actorDisplayNames,
   currentActorId,
+  directAgentPeer,
   documentTitles,
   documentMetadata,
   loadingDocumentIds,
@@ -794,6 +802,7 @@ function LinkedSourceMessagePanel({
 }: {
   actorDisplayNames: Readonly<Record<string, string>>;
   currentActorId?: string;
+  directAgentPeer?: TeamHubActorRef;
   documentTitles: Readonly<Record<string, string>>;
   documentMetadata: Readonly<Record<string, DocumentCardMetadata>>;
   loadingDocumentIds: ReadonlySet<string>;
@@ -873,6 +882,7 @@ function LinkedSourceMessagePanel({
           <MessageRow
             actorDisplayNames={actorDisplayNames}
             currentActorId={currentActorId}
+            directAgentPeer={directAgentPeer}
             documentTitles={documentTitles}
             documentMetadata={documentMetadata}
             loadingDocumentIds={loadingDocumentIds}

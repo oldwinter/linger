@@ -35,20 +35,21 @@ import (
 // any web search key; a Room creation runs in its decision; a Document access
 // card follows the Document access request it shows.
 const (
-	DecisionKindConnectorWrite        = "connector_write"
-	DecisionKindAgentChange           = "agent_change"
-	DecisionKindQuestion              = "question"
-	DecisionKindRuntimePermission     = "runtime_permission"
-	DecisionKindProfileSetupApps      = "profile_setup_apps"
-	DecisionKindProfileSetupSources   = "profile_setup_sources"
-	DecisionKindConnectionAuth        = "connection_auth"
-	DecisionKindProviderKey           = "provider_key"
-	DecisionKindBrowserConnection     = "browser_connection"
-	DecisionKindRoomCreation          = "room_creation"
-	DecisionKindComputerPermission    = "computer_permission"
-	DecisionKindSearchKey             = "search_key"
-	DecisionKindExternalAccessRequest = "external_access_request"
-	DecisionKindCliActionConfirmation = "cli_action_confirmation"
+	DecisionKindConnectorWrite         = "connector_write"
+	DecisionKindAgentChange            = "agent_change"
+	DecisionKindQuestion               = "question"
+	DecisionKindRuntimePermission      = "runtime_permission"
+	DecisionKindProfileSetupApps       = "profile_setup_apps"
+	DecisionKindProfileSetupSources    = "profile_setup_sources"
+	DecisionKindConnectionAuth         = "connection_auth"
+	DecisionKindProviderKey            = "provider_key"
+	DecisionKindBrowserConnection      = "browser_connection"
+	DecisionKindRoomCreation           = "room_creation"
+	DecisionKindComputerPermission     = "computer_permission"
+	DecisionKindSearchKey              = "search_key"
+	DecisionKindExternalAccessRequest  = "external_access_request"
+	DecisionKindCliActionConfirmation  = "cli_action_confirmation"
+	DecisionKindCloudEscalationPrivacy = "cloud_escalation_privacy"
 )
 
 // decisionTTL bounds how long a Connector write or Agent change waits for its
@@ -77,16 +78,17 @@ type DecisionCommand struct {
 	// permission card of an AlterEgo Context sets it from the Context.
 	AlterEgoTaskID string
 	// Exactly one kind is set.
-	ConnectorWrite        *ConnectorWriteDecision
-	AgentChange           *AgentChangeDecision
-	Question              *QuestionDecision
-	RuntimePermission     *RuntimePermissionDecision
-	ConnectionAuth        *ConnectionAuthDecision
-	ProviderKey           *ProviderKeyDecision
-	BrowserConnection     *BrowserConnectionDecision
-	ComputerPermission    *ComputerPermissionDecision
-	SearchKey             *SearchKeyDecision
-	CliActionConfirmation *CliActionConfirmationDecision
+	ConnectorWrite         *ConnectorWriteDecision
+	AgentChange            *AgentChangeDecision
+	Question               *QuestionDecision
+	RuntimePermission      *RuntimePermissionDecision
+	ConnectionAuth         *ConnectionAuthDecision
+	ProviderKey            *ProviderKeyDecision
+	BrowserConnection      *BrowserConnectionDecision
+	ComputerPermission     *ComputerPermissionDecision
+	SearchKey              *SearchKeyDecision
+	CliActionConfirmation  *CliActionConfirmationDecision
+	CloudEscalationPrivacy *CloudEscalationPrivacyDecision
 }
 
 // decisionDraft is a command's card before it is stored.
@@ -108,7 +110,7 @@ func (command DecisionCommand) draft() (decisionDraft, error) {
 	for _, present := range []bool{command.ConnectorWrite != nil, command.AgentChange != nil, command.Question != nil,
 		command.RuntimePermission != nil, command.ConnectionAuth != nil, command.ProviderKey != nil,
 		command.BrowserConnection != nil, command.ComputerPermission != nil, command.SearchKey != nil,
-		command.CliActionConfirmation != nil} {
+		command.CliActionConfirmation != nil, command.CloudEscalationPrivacy != nil} {
 		if present {
 			set++
 		}
@@ -162,6 +164,8 @@ func (command DecisionCommand) draft() (decisionDraft, error) {
 		return command.SearchKey.draft()
 	case command.CliActionConfirmation != nil:
 		return command.CliActionConfirmation.draft()
+	case command.CloudEscalationPrivacy != nil:
+		return command.CloudEscalationPrivacy.draft()
 	default:
 		permission := command.RuntimePermission
 		if permission.ContextKey == "" || permission.ActionDigest == "" || len(permission.Runtime) == 0 || strings.TrimSpace(permission.Card.Title) == "" {
@@ -249,6 +253,12 @@ func (s *Service) CreateDecision(
 			return CreateResult{}, ErrForbidden
 		}
 	}
+	if command.CloudEscalationPrivacy != nil {
+		if strings.TrimSpace(command.DeciderActorID) == "" ||
+			command.DeciderActorID != command.CloudEscalationPrivacy.Request.SponsorActorID {
+			return CreateResult{}, ErrForbidden
+		}
+	}
 	if permission := command.RuntimePermission; permission != nil {
 		if ref, err := agentruntimestate.DecodeContextKey(permission.ContextKey); err == nil && ref.Kind == "alter_ego" {
 			command.AlterEgoTaskID = ref.TaskID
@@ -318,7 +328,7 @@ func (s *Service) CreateDecision(
 	if err != nil {
 		return CreateResult{}, err
 	}
-	if command.CliActionConfirmation != nil {
+	if command.CliActionConfirmation != nil || command.CloudEscalationPrivacy != nil {
 		var actualSponsor string
 		err := tx.QueryRow(ctx, `SELECT created_by_actor_id FROM agent_registrations
  WHERE actor_id=$1 AND tenant_id=$2 AND status='active'`,
@@ -329,7 +339,13 @@ func (s *Service) CreateDecision(
 		if err != nil {
 			return CreateResult{}, err
 		}
-		if actualSponsor != decider.ID || actualSponsor != command.CliActionConfirmation.Request.SponsorActorID {
+		wantSponsor := ""
+		if command.CliActionConfirmation != nil {
+			wantSponsor = command.CliActionConfirmation.Request.SponsorActorID
+		} else if command.CloudEscalationPrivacy != nil {
+			wantSponsor = command.CloudEscalationPrivacy.Request.SponsorActorID
+		}
+		if actualSponsor != decider.ID || actualSponsor != wantSponsor {
 			return CreateResult{}, ErrForbidden
 		}
 	}
@@ -461,7 +477,7 @@ type decisionAnswer struct {
 func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCommand) (decisionAnswer, string, error) {
 	command.Comment = strings.TrimSpace(command.Comment)
 	if utf8.RuneCountInString(command.Comment) > 10000 ||
-		kind != DecisionKindQuestion && len(command.Answers) > 0 ||
+		(kind != DecisionKindQuestion && kind != DecisionKindCloudEscalationPrivacy) && len(command.Answers) > 0 ||
 		kind != DecisionKindConnectionAuth && command.ConnectionID != "" ||
 		kind != DecisionKindConnectorWrite && command.Remember ||
 		kind != DecisionKindRuntimePermission && command.ApprovalScope != "" ||
@@ -551,6 +567,8 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 			status = "approved"
 		}
 		return decisionAnswer{Decision: command.Decision, Comment: command.Comment}, status, nil
+	case DecisionKindCloudEscalationPrivacy:
+		return normalizeCloudEscalationPrivacyAnswer(view, command)
 	case DecisionKindConnectorWrite, DecisionKindAgentChange, DecisionKindRuntimePermission:
 		if command.Decision != "approve" && command.Decision != "deny" || command.Decision == "approve" && command.Comment != "" {
 			return decisionAnswer{}, "", ErrInvalid
@@ -772,7 +790,7 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 		if status == "authorizing" {
 			lifetime = connectionAuthorizationTTL.Seconds()
 		}
-	case authority.Kind == DecisionKindCliActionConfirmation:
+	case authority.Kind == DecisionKindCliActionConfirmation || authority.Kind == DecisionKindCloudEscalationPrivacy:
 		var sponsorActorID string
 		err := tx.QueryRow(ctx, `SELECT created_by_actor_id FROM agent_registrations
  WHERE actor_id=$1 AND tenant_id=$2 AND status='active'`,
@@ -1217,6 +1235,12 @@ func decisionNoticeText(decisionID string, decision decisionRecord) (string, err
 			return "", err
 		}
 		return cliActionConfirmationNoticeText(decisionID, view, decision.Status, answer.Comment, result), nil
+	case DecisionKindCloudEscalationPrivacy:
+		var view CloudEscalationPrivacyView
+		if err := json.Unmarshal(decision.View, &view); err != nil {
+			return "", err
+		}
+		return cloudEscalationPrivacyNoticeText(decisionID, view, decision.Status, answer), nil
 	case DecisionKindProfileSetupApps, DecisionKindProfileSetupSources, DecisionKindRoomCreation, DecisionKindExternalAccessRequest:
 		return "", nil
 	default:
@@ -1250,19 +1274,20 @@ type decisionCard struct {
 	DecidedAt     *time.Time      `json:"decided_at,omitempty"`
 	// Exactly the view named by Kind is set; both AnotherMe setup kinds use
 	// ProfileSetup.
-	ConnectorWrite        json.RawMessage `json:"connector_write,omitempty"`
-	AgentChange           json.RawMessage `json:"agent_change,omitempty"`
-	Question              json.RawMessage `json:"question,omitempty"`
-	RuntimePermission     json.RawMessage `json:"runtime_permission,omitempty"`
-	ProfileSetup          json.RawMessage `json:"profile_setup,omitempty"`
-	ConnectionAuth        json.RawMessage `json:"connection_auth,omitempty"`
-	ProviderKey           json.RawMessage `json:"provider_key,omitempty"`
-	BrowserConnection     json.RawMessage `json:"browser_connection,omitempty"`
-	RoomCreation          json.RawMessage `json:"room_creation,omitempty"`
-	ComputerPermission    json.RawMessage `json:"computer_permission,omitempty"`
-	SearchKey             json.RawMessage `json:"search_key,omitempty"`
-	ExternalAccessRequest json.RawMessage `json:"external_access_request,omitempty"`
-	CliActionConfirmation json.RawMessage `json:"cli_action_confirmation,omitempty"`
+	ConnectorWrite         json.RawMessage `json:"connector_write,omitempty"`
+	AgentChange            json.RawMessage `json:"agent_change,omitempty"`
+	Question               json.RawMessage `json:"question,omitempty"`
+	RuntimePermission      json.RawMessage `json:"runtime_permission,omitempty"`
+	ProfileSetup           json.RawMessage `json:"profile_setup,omitempty"`
+	ConnectionAuth         json.RawMessage `json:"connection_auth,omitempty"`
+	ProviderKey            json.RawMessage `json:"provider_key,omitempty"`
+	BrowserConnection      json.RawMessage `json:"browser_connection,omitempty"`
+	RoomCreation           json.RawMessage `json:"room_creation,omitempty"`
+	ComputerPermission     json.RawMessage `json:"computer_permission,omitempty"`
+	SearchKey              json.RawMessage `json:"search_key,omitempty"`
+	ExternalAccessRequest  json.RawMessage `json:"external_access_request,omitempty"`
+	CliActionConfirmation  json.RawMessage `json:"cli_action_confirmation,omitempty"`
+	CloudEscalationPrivacy json.RawMessage `json:"cloud_escalation_privacy,omitempty"`
 }
 
 // encodeDecisionCard projects one decision card. decidedBy is the Human who
@@ -1371,6 +1396,13 @@ func encodeDecisionCard(
 		}
 		card.Title = cliActionConfirmationTitle(view)
 		card.CliActionConfirmation = decision.View
+	case DecisionKindCloudEscalationPrivacy:
+		var view CloudEscalationPrivacyView
+		if err := json.Unmarshal(decision.View, &view); err != nil {
+			return nil, err
+		}
+		card.Title = cloudEscalationPrivacyTitle(view)
+		card.CloudEscalationPrivacy = decision.View
 	default:
 		return nil, fmt.Errorf("unsupported decision kind %q", decision.Kind)
 	}

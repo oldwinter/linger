@@ -225,6 +225,7 @@ export interface ExecutionContextRecord {
   readonly forkedFromMessageId?: string;
   readonly taskSkills?: readonly TaskSkill[];
   readonly taskThinkingEffort?: TaskThinkingEffort;
+  readonly reasoningEffortOverride?: string;
   readonly sharedTaskScope?: SharedTaskScope;
   readonly targetResidency: ContextTargetResidency;
   readonly terminalReason?: "room_deleted" | "context_deleted";

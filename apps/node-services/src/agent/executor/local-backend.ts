@@ -640,6 +640,9 @@ async function activateLocalContextRuntime(
       ...(request.instructionTier
         ? { instructionTier: request.instructionTier }
         : {}),
+      ...(request.reasoningEffortOverride
+        ? { reasoningEffortOverride: request.reasoningEffortOverride }
+        : {}),
       ...(request.stopHook ? { stopHook: true } : {}),
       ...(cliRuntimeConfiguration
         ? { beforePresencePrepare: cliRuntimeConfiguration.refresh }

@@ -38,6 +38,68 @@ Acts on the Human who owns this Agent (AnotherMe only), never on another Human.
 {"command":["account-profile","update"],"description":"Set the name, bio or organization of the Human who owns this Agent.","read_only":false,"input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":120,"description":"Display name, up to 120 bytes."},"bio":{"type":"string","maxLength":2000,"description":"Short bio, up to 2000 bytes."},"organization":{"type":"string","maxLength":200,"description":"Organization, up to 200 bytes."}},"additionalProperties":false,"description":"Set Account fields of the Human who owns this Agent."},"output_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["name","bio","organization"],"properties":{"name":{"type":"string","minLength":1,"maxLength":120,"description":"Display name, up to 120 bytes."},"bio":{"type":"string","maxLength":2000,"description":"Short bio, up to 2000 bytes."},"organization":{"type":"string","maxLength":200,"description":"Organization, up to 200 bytes."}},"additionalProperties":false,"description":"The owner's Account fields after the update."},"cli":{"usage":["teamhub account-profile update [flags]"],"arguments":[],"options":{"--name":{"description":"Display name."},"--bio":{"description":"Short bio."},"--organization":{"description":"Organization."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Acts on the Human who owns this Agent (AnotherMe only), never on another Human."]}}
 ",
   },
+  "agent avatar list": {
+    "help": "exit 0
+teamhub agent avatar list [--json]
+List avatars and primary colors of all active Sponsor-owned Agents (Another Me and General), plus built-in mascot figures.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["agent","avatar","list"],"description":"List avatars and primary colors of all active Sponsor-owned Agents (Another Me and General), plus built-in mascot figures.","read_only":true,"input_schema":{"type":"object","properties":{},"additionalProperties":false},"output_schema":{"type":"object","required":["agents","available_figures"],"properties":{"agents":{"type":"array"},"available_figures":{"type":"array"}}},"cli":{"usage":["teamhub agent avatar list [--json]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "agent avatar reset": {
+    "help": "exit 0
+teamhub agent avatar reset [--agent-id <actor_id>]
+Reset an Agent's avatar and primary color back to its deterministic default mascot and remove any custom uploaded image.
+
+Options:
+  --agent-id <value>  Target Agent Actor ID owned by your Sponsor (Another Me or General); omit to reset yourself.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+",
+    "schema": "exit 0
+{"command":["agent","avatar","reset"],"description":"Reset an Agent's avatar and primary color back to its deterministic default mascot and remove any custom uploaded image.","read_only":false,"input_schema":{"type":"object","properties":{"actor_id":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false},"output_schema":{"type":"object","required":["status","agent"],"properties":{"status":{"type":"string"},"agent":{"type":"object"}}},"cli":{"usage":["teamhub agent avatar reset [--agent-id <actor_id>]"],"arguments":[],"options":{"--agent-id":{"description":"Target Agent Actor ID owned by your Sponsor (Another Me or General); omit to reset yourself."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+",
+  },
+  "agent avatar set": {
+    "help": "exit 0
+teamhub agent avatar set [--agent-id <actor_id>] [--file <image-path>] [--figure <name>] [--color <#RRGGBB>] [--auto-color] [--avatar-key <key>] [--clear-image]
+Replace the avatar image, built-in mascot figure, or primary brand color of yourself or any active Sponsor-owned Agent (Another Me or General).
+
+Options:
+  --agent-id <value>  Target Agent Actor ID owned by your Sponsor (Another Me or General); omit to update yourself.
+  --file <value>  Path to a local PNG, JPEG, or WebP avatar image file (up to 5 MiB; PNG/JPEG are auto center-cropped and optimized).
+  -f <value>  Alias for --file.
+  --figure <value>  Built-in curated mascot name (run teamhub agent avatar list for all 24 names).
+  --color <value>  Primary brand color hex (#RRGGBB or RRGGBB) used for the avatar background and outgoing chat bubbles addressed to this Agent.
+  --auto-color  When uploading --file without --color, derive the Agent's primary brand color from the image.
+  --avatar-key <value>  Explicit avatar key (figure:<name>:RRGGBB or image:RRGGBB).
+  --clear-image  Remove any custom uploaded image and fall back to the Agent's mascot figure.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Applies immediately to Web, Desktop, and Mobile clients without interrupting active tasks.
+Every Agent with a custom image keeps its deterministic built-in mascot fallback for older clients or offline renders.
+Examples:
+teamhub agent avatar set --agent-id actor_specialist --file ./avatar.png --auto-color
+teamhub agent avatar set --agent-id actor_anotherme --figure fox --color '#356B70'
+teamhub agent avatar set --color '#AC5E4F'
+",
+    "schema": "exit 0
+{"command":["agent","avatar","set"],"description":"Replace the avatar image, built-in mascot figure, or primary brand color of yourself or any active Sponsor-owned Agent (Another Me or General).","read_only":false,"input_schema":{"type":"object","properties":{"actor_id":{"type":"string","minLength":1,"maxLength":128},"file":{"type":"string","minLength":1},"figure":{"type":"string","minLength":1,"maxLength":32},"color":{"type":"string","pattern":"^#[0-9A-F]{6}$"},"auto_color":{"type":"boolean"},"avatar_key":{"type":"string","minLength":1,"maxLength":64},"clear_image":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["status","agent"],"properties":{"status":{"type":"string"},"agent":{"type":"object"}}},"cli":{"usage":["teamhub agent avatar set [--agent-id <actor_id>] [--file <image-path>] [--figure <name>] [--color <#RRGGBB>] [--auto-color] [--avatar-key <key>] [--clear-image]"],"arguments":[],"options":{"--agent-id":{"description":"Target Agent Actor ID owned by your Sponsor (Another Me or General); omit to update yourself."},"--file":{"description":"Path to a local PNG, JPEG, or WebP avatar image file (up to 5 MiB; PNG/JPEG are auto center-cropped and optimized)."},"-f":{"description":"Alias for --file."},"--figure":{"description":"Built-in curated mascot name (run teamhub agent avatar list for all 24 names)."},"--color":{"description":"Primary brand color hex (#RRGGBB or RRGGBB) used for the avatar background and outgoing chat bubbles addressed to this Agent."},"--auto-color":{"description":"When uploading --file without --color, derive the Agent's primary brand color from the image.","boolean":true},"--avatar-key":{"description":"Explicit avatar key (figure:<name>:RRGGBB or image:RRGGBB)."},"--clear-image":{"description":"Remove any custom uploaded image and fall back to the Agent's mascot figure.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Applies immediately to Web, Desktop, and Mobile clients without interrupting active tasks.","Every Agent with a custom image keeps its deterministic built-in mascot fallback for older clients or offline renders."]}}
+",
+  },
   "agent create": {
     "help": "exit 0
 teamhub agent create [flags]
@@ -6196,6 +6258,50 @@ Options:
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
+
+teamhub agent avatar list [--json]
+List avatars and primary colors of all active Sponsor-owned Agents (Another Me and General), plus built-in mascot figures.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+
+teamhub agent avatar set [--agent-id <actor_id>] [--file <image-path>] [--figure <name>] [--color <#RRGGBB>] [--auto-color] [--avatar-key <key>] [--clear-image]
+Replace the avatar image, built-in mascot figure, or primary brand color of yourself or any active Sponsor-owned Agent (Another Me or General).
+
+Options:
+  --agent-id <value>  Target Agent Actor ID owned by your Sponsor (Another Me or General); omit to update yourself.
+  --file <value>  Path to a local PNG, JPEG, or WebP avatar image file (up to 5 MiB; PNG/JPEG are auto center-cropped and optimized).
+  -f <value>  Alias for --file.
+  --figure <value>  Built-in curated mascot name (run teamhub agent avatar list for all 24 names).
+  --color <value>  Primary brand color hex (#RRGGBB or RRGGBB) used for the avatar background and outgoing chat bubbles addressed to this Agent.
+  --auto-color  When uploading --file without --color, derive the Agent's primary brand color from the image.
+  --avatar-key <value>  Explicit avatar key (figure:<name>:RRGGBB or image:RRGGBB).
+  --clear-image  Remove any custom uploaded image and fall back to the Agent's mascot figure.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Applies immediately to Web, Desktop, and Mobile clients without interrupting active tasks.
+Every Agent with a custom image keeps its deterministic built-in mascot fallback for older clients or offline renders.
+Examples:
+teamhub agent avatar set --agent-id actor_specialist --file ./avatar.png --auto-color
+teamhub agent avatar set --agent-id actor_anotherme --figure fox --color '#356B70'
+teamhub agent avatar set --color '#AC5E4F'
+
+teamhub agent avatar reset [--agent-id <actor_id>]
+Reset an Agent's avatar and primary color back to its deterministic default mascot and remove any custom uploaded image.
+
+Options:
+  --agent-id <value>  Target Agent Actor ID owned by your Sponsor (Another Me or General); omit to reset yourself.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
 
 teamhub agent package export --output <file.linger-agent.zip> [--agent-id <actor_id>] [--no-memory] [--no-skills] [--no-schedules] [--no-mcp] [--force]
 Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip archive.

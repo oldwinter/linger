@@ -10,6 +10,10 @@ import { VoiceCapabilitiesContext } from "@/features/rooms/voice-control/voice-c
 import { VoiceLocalSpeechCtaButton } from "@/features/rooms/voice-control/voice-local-speech-cta";
 import { canOfferSwitchToLocalSpeech } from "@/features/rooms/voice-control/voice-speech-switch";
 import { ActorAvatar } from "../../members/actor-avatar";
+import {
+  resolveTargetBotForMessage,
+  useOwnBotBubblePresentation,
+} from "../bot-bubble-theme";
 import { useT } from "@/i18n/use-translation";
 import { MessageBubble } from "../message-bubble";
 import type { VoiceLiveLine } from "./live/voice-live-arbiter";
@@ -391,12 +395,14 @@ export function VoiceLiveReplyRow({
 
 export function VoiceLiveDraftRow({
   animateEnter = true,
+  directAgentPeer,
   draft,
   hasReply = false,
   startsGroup = true,
   tenantId,
 }: {
   animateEnter?: boolean;
+  directAgentPeer?: TeamHubActorRef;
   draft: VoiceLiveDraft;
   /** Reserves the same action-button lane width as committed MessageRow. */
   hasReply?: boolean;
@@ -404,6 +410,9 @@ export function VoiceLiveDraftRow({
   tenantId?: string;
 }) {
   const t = useT();
+  const botBubble = useOwnBotBubblePresentation(
+    resolveTargetBotForMessage({ directAgentPeer }),
+  );
   const runtime = useOptionalTeamHubRuntime();
   const voiceSession = useOptionalVoiceModeSession();
   const policy = use(VoiceCapabilitiesContext)?.policy;
@@ -450,7 +459,10 @@ export function VoiceLiveDraftRow({
                     : "room-message-bubble min-w-0"
                 }
                 contentKey={draft.text}
+                data-bot-bubble={botBubble ? "true" : undefined}
+                data-bubble-tone={botBubble?.tone}
                 streaming={animateEnter}
+                style={botBubble?.style}
               >
                 <div className="message-row-body text-app-ink">
                   <div className="message-markdown min-w-0 max-w-full [overflow-wrap:anywhere]">

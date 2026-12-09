@@ -50,6 +50,8 @@ export interface ClaimedLocalRun {
    * older one; it precedes this Run's input once.
    */
   readonly profileUpdate?: ProfileUpdate;
+  /** Optional per-Side-Chat reasoning effort override read when this Run was claimed. */
+  readonly reasoningEffortOverride?: string;
   runId: string;
   attemptCount: number;
   messages: NonEmptyReadonlyArray<Message>;
@@ -616,6 +618,9 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
               instructions: result.run.profile_update.instructions,
             },
           }
+        : {}),
+      ...(result.run.reasoning_effort_override
+        ? { reasoningEffortOverride: result.run.reasoning_effort_override }
         : {}),
       messages: asNonEmpty(
         result.run.inputs.map((input) => toMessage(input.payload)),

@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,17 +31,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.BlockedTerminalDto
+import dev.oldwinter.lingerx.core.DecisionKind
 import dev.oldwinter.lingerx.core.PendingDecisionDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomRunStatusDto
 import dev.oldwinter.lingerx.core.SnoozePreset
 import dev.oldwinter.lingerx.core.TenantRunningTaskDto
+import dev.oldwinter.lingerx.core.decodeTyped
+import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
+import dev.oldwinter.lingerx.ui.components.decisionCardDisplayTitle
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 
@@ -382,9 +387,17 @@ fun LazyListScope.snoozedSection(
     if (!expanded) return
     decisions.forEach { item ->
         item(key = "snoozed_dec_${item.card.decisionId}") {
+            val decoded = remember(item.card) { item.card.decodeTyped() }
+            val title = decoded.safeNonCliSummary(preferCommand = false) ?: decisionCardDisplayTitle(decoded)
+            val requester = decoded.safeRequesterDisplayName()
+            val roomLabel = if (decoded.kind == DecisionKind.CLI_ACTION_CONFIRMATION) {
+                sanitizeCliActionSingleLine(item.roomName, 80)
+            } else {
+                item.roomName
+            }
             SnoozedRow(
-                title = item.card.title.ifBlank { item.card.intent },
-                subtitle = listOf(item.card.requester.displayName, item.roomName).filter { it.isNotBlank() }
+                title = title,
+                subtitle = listOf(requester, roomLabel).filter { it.isNotBlank() }
                     .joinToString(" \u00B7 "),
                 snoozedUntil = item.snoozedUntil,
                 onUnsnooze = { onUnsnoozeDecision(item) },

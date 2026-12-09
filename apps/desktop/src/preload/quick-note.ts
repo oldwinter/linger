@@ -5,9 +5,17 @@ import {
   type LingerQuickNoteApi,
   type QuickNoteLocalePayload,
   type QuickNoteResult,
+  type QuickPanelAskFollowUpInput,
+  type QuickPanelAskResult,
+  type QuickPanelAskSnapshot,
+  type QuickPanelAskStartInput,
+  type QuickPanelContext,
+  type QuickPanelDispatchResult,
+  type QuickPanelMode,
+  type QuickPanelPromoteResult,
 } from "../shared/quick-note.js";
 
-// Sandboxed preload for the local quick note window only.
+// Sandboxed preload for the unified local Quick Panel window only.
 const api: LingerQuickNoteApi = {
   platform: process.platform as LingerQuickNoteApi["platform"],
   submit: (text) =>
@@ -21,6 +29,53 @@ const api: LingerQuickNoteApi = {
       callback(payload);
     ipcRenderer.on(QUICK_NOTE_IPC.languageChanged, listener);
     return () => ipcRenderer.off(QUICK_NOTE_IPC.languageChanged, listener);
+  },
+  getContext: () =>
+    ipcRenderer.invoke(QUICK_NOTE_IPC.getContext) as Promise<QuickPanelContext>,
+  setAskEffort: (effort: string) =>
+    ipcRenderer.invoke(QUICK_NOTE_IPC.setAskEffort, effort) as Promise<{
+      readonly askReasoningEffort: string;
+    }>,
+  askStart: (input: QuickPanelAskStartInput) =>
+    ipcRenderer.invoke(
+      QUICK_NOTE_IPC.askStart,
+      input,
+    ) as Promise<QuickPanelAskResult>,
+  askFollowUp: (input: QuickPanelAskFollowUpInput) =>
+    ipcRenderer.invoke(
+      QUICK_NOTE_IPC.askFollowUp,
+      input,
+    ) as Promise<QuickPanelAskResult>,
+  askOpenRecent: (sideChatId: string) =>
+    ipcRenderer.invoke(
+      QUICK_NOTE_IPC.askOpenRecent,
+      sideChatId,
+    ) as Promise<QuickPanelAskResult>,
+  askPromote: (sideChatId: string) =>
+    ipcRenderer.invoke(
+      QUICK_NOTE_IPC.askPromote,
+      sideChatId,
+    ) as Promise<QuickPanelPromoteResult>,
+  askStopPolling: () => ipcRenderer.send(QUICK_NOTE_IPC.askStopPolling),
+  dispatch: (prompt: string) =>
+    ipcRenderer.invoke(
+      QUICK_NOTE_IPC.dispatch,
+      prompt,
+    ) as Promise<QuickPanelDispatchResult>,
+  openRoom: (roomId: string) =>
+    ipcRenderer.send(QUICK_NOTE_IPC.openRoom, roomId),
+  resize: (height: number) => ipcRenderer.send(QUICK_NOTE_IPC.resize, height),
+  onModeChanged: (callback) => {
+    const listener = (_event: unknown, mode: QuickPanelMode): void =>
+      callback(mode);
+    ipcRenderer.on(QUICK_NOTE_IPC.modeChanged, listener);
+    return () => ipcRenderer.off(QUICK_NOTE_IPC.modeChanged, listener);
+  },
+  onAskSnapshot: (callback) => {
+    const listener = (_event: unknown, snapshot: QuickPanelAskSnapshot): void =>
+      callback(snapshot);
+    ipcRenderer.on(QUICK_NOTE_IPC.askSnapshot, listener);
+    return () => ipcRenderer.off(QUICK_NOTE_IPC.askSnapshot, listener);
   },
 };
 

@@ -1,5 +1,11 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.util.Base64
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -35,12 +42,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -61,6 +70,7 @@ import dev.oldwinter.lingerx.core.OpsUiState
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.SkillManifestDto
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
+import dev.oldwinter.lingerx.ui.components.TownAvatars
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
@@ -71,6 +81,10 @@ import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 
 @Composable
@@ -85,7 +99,9 @@ fun LiveAgentsSection(
 
     val createdToastPattern = stringResource(R.string.ops_agents_toast_created)
     val savedToastPattern = stringResource(R.string.ops_agents_toast_saved)
+    val avatarSavedToastPattern = stringResource(R.string.ops_agents_toast_avatar_saved)
     val deletedToastPattern = stringResource(R.string.ops_agents_toast_deleted)
+    var avatarEditorOpen by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -238,10 +254,29 @@ fun LiveAgentsSection(
                     successToast = { String.format(savedToastPattern, it) },
                 )
             },
+            onEditAvatar = { avatarEditorOpen = true },
             onToggleSkill = { skill, enable ->
                 controller.toggleAgentSkill(selectedAgent, skill, enable)
             },
             onRequestDelete = { controller.setDeleteAgentConfirmOpen(true) },
+        )
+    }
+
+    if (avatarEditorOpen && selectedAgent != null) {
+        AgentAvatarPickerSheet(
+            agent = selectedAgent,
+            currentAvatar = ui.actorAvatars[selectedAgent.id],
+            busy = ui.agentBusy,
+            onDismiss = { avatarEditorOpen = false },
+            onSave = { avatarKey, avatarImage ->
+                avatarEditorOpen = false
+                controller.updateAgentAvatar(
+                    agent = selectedAgent,
+                    avatarKey = avatarKey,
+                    avatarImage = avatarImage,
+                    successToast = { String.format(avatarSavedToastPattern, it) },
+                )
+            },
         )
     }
 
@@ -455,6 +490,7 @@ private fun AgentDetailEditorSheet(
     onDismiss: () -> Unit,
     onOpenDm: () -> Unit,
     onSave: (name: String, desc: String, model: String, instructions: String) -> Unit,
+    onEditAvatar: () -> Unit,
     onToggleSkill: (SkillManifestDto, Boolean) -> Unit,
     onRequestDelete: () -> Unit,
 ) {
@@ -503,10 +539,18 @@ private fun AgentDetailEditorSheet(
                     resolved = avatar,
                     fallbackSeed = agent.id,
                     contentDescription = agent.displayName,
-                    size = 44.dp,
-                    cornerRadius = 10.dp,
+                    size = 48.dp,
+                    cornerRadius = 11.dp,
+                    modifier = Modifier.clickable(
+                        enabled = !busy,
+                        role = Role.Button,
+                        onClick = onEditAvatar,
+                    ),
                 )
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
                     Text(
                         text = agent.displayName,
                         style = TownTheme.typography.cardTitle,
@@ -520,6 +564,12 @@ private fun AgentDetailEditorSheet(
                         color = colors.inkMuted,
                     )
                 }
+                OpsCompactHeaderAction(
+                    label = stringResource(R.string.ops_agents_avatar_edit_btn),
+                    iconRes = R.drawable.ic_town_plus,
+                    primary = false,
+                    onClick = onEditAvatar,
+                )
             }
 
             if (!error.isNullOrBlank()) {
@@ -1031,3 +1081,297 @@ internal fun OpsInlineNoticeBanner(
         }
     }
 }
+
+private const val AVATAR_UPLOAD_EDGE_PX = 256
+private const val AVATAR_DATA_URL_MAX_CHARS = 131_072
+
+private val AVATAR_COLOR_SWATCHES: List<String> = listOf(
+    "3B6969", "3D618B", "AC5E4F", "5A7D7B", "BA8C3E", "BA4734",
+    "4E6488", "356B70", "35558A", "415E4A", "576C88", "3C5C44",
+    "4B6188", "744C3B", "317277", "69898C", "7C4B56", "8B4543",
+    "D2A356", "216A7A", "A6483D", "4D747B", "3A629A", "4A644E",
+)
+
+@Composable
+private fun AgentAvatarPickerSheet(
+    agent: OpsAgentDto,
+    currentAvatar: ResolvedAvatarDto?,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (avatarKey: String, avatarImage: String?) -> Unit,
+) {
+    val colors = TownTheme.colors
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val readErrorText = stringResource(R.string.ops_agents_avatar_read_error)
+
+    val (initialEntry, initialColor) = remember(currentAvatar, agent.id) {
+        TownAvatars.resolveEntry(currentAvatar, agent.id)
+    }
+    val initialHex = remember(currentAvatar, initialColor) {
+        currentAvatar?.bgHex?.trim()?.removePrefix("#")?.uppercase(Locale.ROOT)
+            ?.takeIf { it.length == 6 }
+            ?: String.format(
+                Locale.ROOT,
+                "%02X%02X%02X",
+                (initialColor.red * 255f).toInt(),
+                (initialColor.green * 255f).toInt(),
+                (initialColor.blue * 255f).toInt(),
+            )
+    }
+    var selectedFigure by remember(agent.id) { mutableStateOf(initialEntry.figure) }
+    var selectedHex by remember(agent.id) { mutableStateOf(initialHex) }
+    var useCustomImage by remember(agent.id) {
+        mutableStateOf(
+            currentAvatar?.kind.equals("image", ignoreCase = true) &&
+                !currentAvatar?.imageUrl.isNullOrBlank(),
+        )
+    }
+    var uploadedImageDataUrl by remember(agent.id) { mutableStateOf<String?>(null) }
+    var imageReadError by remember(agent.id) { mutableStateOf<String?>(null) }
+
+    val imagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        imageReadError = null
+        scope.launch {
+            val encoded = withContext(Dispatchers.IO) { encodePickedAvatarDataUrl(context, uri) }
+            if (encoded != null) {
+                uploadedImageDataUrl = encoded
+                useCustomImage = true
+            } else {
+                imageReadError = readErrorText
+            }
+        }
+    }
+
+    val previewResolved = remember(useCustomImage, selectedFigure, selectedHex, uploadedImageDataUrl, currentAvatar) {
+        val activeImageUrl = uploadedImageDataUrl ?: currentAvatar?.imageUrl.orEmpty()
+        if (useCustomImage && activeImageUrl.isNotBlank()) {
+            ResolvedAvatarDto(
+                key = "image:$selectedHex",
+                kind = "image",
+                figure = selectedFigure,
+                drawable = "avatar_$selectedFigure",
+                bgHex = "#$selectedHex",
+                imageUrl = activeImageUrl,
+            )
+        } else {
+            ResolvedAvatarDto(
+                key = "figure:$selectedFigure:$selectedHex",
+                kind = "figure",
+                figure = selectedFigure,
+                drawable = "avatar_$selectedFigure",
+                bgHex = "#$selectedHex",
+                imageUrl = "",
+            )
+        }
+    }
+
+    TownModalSheet(
+        onDismissRequest = onDismiss,
+        title = stringResource(R.string.ops_agents_avatar_sheet_title),
+        subtitle = stringResource(R.string.ops_agents_avatar_sheet_subtitle),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                TownAgentAvatar(
+                    resolved = previewResolved,
+                    fallbackSeed = agent.id,
+                    contentDescription = agent.displayName,
+                    size = 64.dp,
+                    cornerRadius = 14.dp,
+                )
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    TownSecondaryButton(
+                        label = stringResource(R.string.ops_agents_avatar_upload_btn),
+                        enabled = !busy,
+                        onClick = { imagePicker.launch("image/*") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (useCustomImage) {
+                        TownSecondaryButton(
+                            label = stringResource(R.string.ops_agents_avatar_clear_photo_btn),
+                            enabled = !busy,
+                            onClick = {
+                                useCustomImage = false
+                                uploadedImageDataUrl = null
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+
+            if (!imageReadError.isNullOrBlank()) {
+                OpsInlineNoticeBanner(message = imageReadError!!, isError = true)
+            }
+
+            // Primary color swatches
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(R.string.ops_agents_avatar_color_label),
+                    style = TownTheme.typography.cardTitle,
+                    color = colors.ink,
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                ) {
+                    AVATAR_COLOR_SWATCHES.forEach { hex ->
+                        val isSelected = selectedHex.equals(hex, ignoreCase = true)
+                        val swatchColor = Color(0xFF000000L or hex.toLong(16))
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(swatchColor)
+                                .then(
+                                    if (isSelected) {
+                                        Modifier.border(2.5.dp, colors.ink, CircleShape)
+                                    } else {
+                                        Modifier.border(0.75.dp, colors.borderHairline, CircleShape)
+                                    },
+                                )
+                                .clickable(enabled = !busy, role = Role.RadioButton) {
+                                    selectedHex = hex
+                                },
+                        )
+                    }
+                }
+            }
+
+            // 24 curated mascots in 6-column rows
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(R.string.ops_agents_avatar_figures_label),
+                    style = TownTheme.typography.cardTitle,
+                    color = colors.ink,
+                )
+                TownAvatars.gallery.chunked(6).forEach { rowEntries ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        rowEntries.forEach { entry ->
+                            val entryHex = String.format(
+                                Locale.ROOT,
+                                "%02X%02X%02X",
+                                (entry.defaultBg.red * 255f).toInt(),
+                                (entry.defaultBg.green * 255f).toInt(),
+                                (entry.defaultBg.blue * 255f).toInt(),
+                            )
+                            val isSelected = !useCustomImage && selectedFigure == entry.figure
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .aspectRatio(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .then(
+                                        if (isSelected) {
+                                            Modifier.border(2.dp, colors.ink, RoundedCornerShape(10.dp))
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
+                                    .clickable(enabled = !busy, role = Role.RadioButton) {
+                                        selectedFigure = entry.figure
+                                        selectedHex = entryHex
+                                        useCustomImage = false
+                                        uploadedImageDataUrl = null
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TownAgentAvatar(
+                                    resolved = ResolvedAvatarDto(
+                                        key = "figure:${entry.figure}:$entryHex",
+                                        kind = "figure",
+                                        figure = entry.figure,
+                                        drawable = "avatar_${entry.figure}",
+                                        bgHex = "#$entryHex",
+                                    ),
+                                    fallbackSeed = entry.figure,
+                                    contentDescription = entry.figure,
+                                    size = 44.dp,
+                                    cornerRadius = 9.dp,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            TownPrimaryButton(
+                label = stringResource(R.string.ops_agents_avatar_save_btn),
+                loading = busy,
+                enabled = !busy,
+                onClick = {
+                    if (useCustomImage) {
+                        onSave("image:$selectedHex", uploadedImageDataUrl)
+                    } else {
+                        val clearExisting = currentAvatar?.imageUrl?.isNotBlank() == true
+                        onSave(
+                            "figure:$selectedFigure:$selectedHex",
+                            if (clearExisting) "" else null,
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+private fun encodePickedAvatarDataUrl(context: android.content.Context, uri: Uri): String? =
+    runCatching {
+        val rawBitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream)
+        } ?: return@runCatching null
+        val side = minOf(rawBitmap.width, rawBitmap.height)
+        if (side <= 0) {
+            rawBitmap.recycle()
+            return@runCatching null
+        }
+        val cropX = (rawBitmap.width - side) / 2
+        val cropY = (rawBitmap.height - side) / 2
+        val cropped = Bitmap.createBitmap(rawBitmap, cropX, cropY, side, side)
+        if (cropped !== rawBitmap) rawBitmap.recycle()
+
+        val scaled = if (side > AVATAR_UPLOAD_EDGE_PX) {
+            Bitmap.createScaledBitmap(cropped, AVATAR_UPLOAD_EDGE_PX, AVATAR_UPLOAD_EDGE_PX, true).also {
+                if (it !== cropped) cropped.recycle()
+            }
+        } else {
+            cropped
+        }
+
+        try {
+            for (quality in intArrayOf(88, 76, 65, 52)) {
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                val url = "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                if (url.length <= AVATAR_DATA_URL_MAX_CHARS) {
+                    return@runCatching url
+                }
+            }
+            null
+        } finally {
+            scaled.recycle()
+        }
+    }.getOrNull()

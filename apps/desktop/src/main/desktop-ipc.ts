@@ -43,6 +43,7 @@ import type { DriverUpdaterHost } from "./driver-updater.js";
 import type { EnrollmentModule } from "./enrollment.js";
 import {
   isValidGlobalAccelerator,
+  isValidReasoningEffortPreference,
   type GlobalShortcutModule,
 } from "./global-shortcut.js";
 import type { HerdrCoreBridgeHost } from "./herdr-core/module.js";
@@ -312,7 +313,7 @@ const settingsPatchInput = z
   })
   .strict();
 
-const shortcutsPatchInput = z
+const shortcutBindingPatchInput = z
   .object({
     enabled: z.boolean().optional(),
     accelerator: z
@@ -324,6 +325,26 @@ const shortcutsPatchInput = z
           .min(1)
           .max(64)
           .refine(isValidGlobalAccelerator, "Invalid shortcut accelerator"),
+      ])
+      .optional(),
+  })
+  .strict();
+
+const shortcutsPatchInput = shortcutBindingPatchInput
+  .extend({
+    quickPanel: shortcutBindingPatchInput.optional(),
+    quickAskReasoningEffort: z
+      .union([
+        z.null(),
+        z
+          .string()
+          .trim()
+          .min(1)
+          .max(20)
+          .refine(
+            isValidReasoningEffortPreference,
+            "Invalid Quick Ask reasoning effort",
+          ),
       ])
       .optional(),
   })

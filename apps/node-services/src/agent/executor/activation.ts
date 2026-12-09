@@ -90,6 +90,7 @@ export interface ContextRuntimeBackendRequest<TRuntimeSettings> {
   readonly viewPlan: RuntimeViewPlan;
   readonly agent: AgentDefinition;
   readonly runtime: TRuntimeSettings;
+  readonly reasoningEffortOverride?: string;
   readonly resources: {
     readonly skills: readonly ContextRuntimeSkillDescriptor[];
     readonly mcpServers?: readonly McpDescriptor[];
@@ -224,6 +225,8 @@ export interface ContextRuntimeActivationRequest<TRuntimeSettings> {
   readonly taskThinkingEffort?: TaskThinkingEffort;
   /** TeamHub-trusted shared Task directory identity of this Context. */
   readonly sharedTaskScope?: SharedTaskScope;
+  /** Initial per-Side-Chat reasoning effort override for pre-run preparation. */
+  readonly reasoningEffortOverride?: string;
   readonly tenantId: string;
   readonly actorId: string;
   /**
@@ -783,6 +786,9 @@ const activationBackendRequest = <TRuntimeSettings>(
     : {}),
   agent: activation.agent,
   runtime: request.runtime,
+  ...(request.reasoningEffortOverride
+    ? { reasoningEffortOverride: request.reasoningEffortOverride }
+    : {}),
   resources: activation.executionResources
     ? Object.freeze({
         skills: activation.executionResources.skills,

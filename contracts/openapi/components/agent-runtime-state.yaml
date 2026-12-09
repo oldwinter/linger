@@ -380,6 +380,11 @@ components:
           description: Highest thinking effort declared by the AlterEgo's selected Skills.
           allOf:
             - $ref: "#/components/schemas/TaskSkillThinkingEffort"
+        reasoning_effort_override:
+          $ref: "./domain.yaml#/components/schemas/AgentReasoningEffort"
+          description: >-
+            Optional per-Side-Chat reasoning effort override applied to Meta
+            Runs in this Room while preserving the Agent's primary model and harness.
         target_residency:
           type: string
           enum: [active, suspended]
@@ -845,6 +850,12 @@ components:
           description: The Context received input before this Run's first input.
         recent_messages:
           $ref: "#/components/schemas/AgentLocalRunRecentMessages"
+        reasoning_effort_override:
+          $ref: "./domain.yaml#/components/schemas/AgentReasoningEffort"
+          description: >-
+            Optional per-Side-Chat reasoning effort override read atomically
+            when this Local Run was claimed. Omitted when using the Agent's
+            primary effort.
     AgentLocalRunRecentMessage:
       type: object
       additionalProperties: false

@@ -17,6 +17,8 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"GET", "/v0/mobile/relays"},
 		{"POST", "/v0/mobile/relays"},
 		{"GET", "/v0/tenants/tenant_1/inbox/needs-you"},
+		{"PUT", "/v0/tenants/tenant_1/agents/actor_agent_1/avatar"},
+		{"GET", "/v0/tenants/tenant_1/agents/actor_agent_1/avatar-image"},
 		{"POST", "/v0/tenants/tenant_1/inbox/needs-you/snooze"},
 		{"POST", "/v0/tenants/tenant_1/inbox/needs-you/unsnooze"},
 		{"POST", "/v0/decisions/dec_1"},

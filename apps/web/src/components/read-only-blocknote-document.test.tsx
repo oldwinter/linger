@@ -219,4 +219,106 @@ describe("ReadOnlyBlockNoteDocument", () => {
       }),
     ).toBeVisible();
   });
+
+  it("renders inline provenance chips, lazy-loads the Nightly Wiki Lint strip, and highlights in-page line jumps", async () => {
+    localStorage.clear();
+    const scrollIntoView = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+
+    const markdown = [
+      "---",
+      'type: "Project"',
+      'title: "Alpha"',
+      'resource: "projects/alpha.md"',
+      "sources:",
+      "  - id: R1",
+      '    href: "architecture-lessons.md:L18-27"',
+      '    label: "Architecture Lessons"',
+      "  - id: R2",
+      '    href: "/t/t1/rooms/r1/chat?message=m42"',
+      '    label: "Launch Room"',
+      "lint_warnings:",
+      "  - id: lint_date_conflict",
+      '    claim: "Launch date conflict"',
+      '    concern: "States both May 1 and July 9"',
+      '    source_ref: "projects/alpha.md:L3"',
+      "    source_line: 3",
+      "    severity: high",
+      '    checked_by: "llama-3.3-8b (heterogeneous)"',
+      "---",
+      "",
+      "Intro paragraph.",
+      "",
+      "Launch target is May 1 [R1] and confirmed in chat [R2].",
+      "",
+      "Follow-up references ^[projects/alpha.md:L3] and safe [blocked](javascript:alert(1)).",
+    ].join("\n");
+
+    const view = render(
+      <ReadOnlyBlockNoteDocument
+        ariaLabel="Alpha Wiki"
+        documentTitle="Alpha"
+        markdown={markdown}
+        presentation="knowledge"
+        resolveLink={(ref) =>
+          ref.startsWith("architecture-lessons.md")
+            ? "/t/t1/documents/doc_arch#L18-27"
+            : null
+        }
+      />,
+    );
+
+    // Lazy-loaded Nightly Wiki Lint strip appears in knowledge presentation.
+    expect(
+      await screen.findByRole("heading", { name: "Nightly Wiki Lint" }),
+    ).toBeVisible();
+    expect(screen.getByText("Launch date conflict")).toBeVisible();
+
+    // Resolvable provenance chips render as clickable links with data-provenance-chip.
+    const r1Link = screen.getByRole("link", { name: "R1" });
+    expect(r1Link).toHaveAttribute("href", "/t/t1/documents/doc_arch#L18-27");
+    expect(r1Link).toHaveAttribute("data-provenance-chip", "true");
+
+    const r2Link = screen.getByRole("link", { name: "R2" });
+    expect(r2Link).toHaveAttribute("href", "/t/t1/rooms/r1/chat?message=m42");
+    expect(r2Link).toHaveAttribute("data-provenance-chip", "true");
+
+    // Unsafe javascript: protocol link is stripped to plain text.
+    expect(screen.queryByRole("link", { name: "blocked" })).toBeNull();
+    expect(screen.getByText("blocked", { exact: false })).toBeVisible();
+
+    // Clicking Jump to source highlights and scrolls the referenced block.
+    const jumpButton = screen.getByRole("button", {
+      name: /Jump to source.*projects\/alpha\.md:L3/u,
+    });
+    act(() => {
+      jumpButton.click();
+    });
+    expect(
+      view.container.querySelector('[data-provenance-highlighted="true"]'),
+    ).not.toBeNull();
+    expect(scrollIntoView).toHaveBeenCalled();
+  });
+
+  it("does not render Nightly Wiki Lint strip in default presentation", () => {
+    const markdown = [
+      "---",
+      "lint_warnings:",
+      "  - id: lint_1",
+      '    claim: "Conflict"',
+      '    concern: "Detail"',
+      '    source_ref: "projects/alpha.md:L1"',
+      "    severity: high",
+      '    checked_by: "llama-3.3-8b"',
+      "---",
+      "",
+      "Default view text.",
+    ].join("\n");
+
+    render(
+      <ReadOnlyBlockNoteDocument ariaLabel="Plain doc" markdown={markdown} />,
+    );
+    expect(
+      screen.queryByRole("heading", { name: "Nightly Wiki Lint" }),
+    ).toBeNull();
+  });
 });

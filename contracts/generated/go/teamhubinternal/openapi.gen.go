@@ -3314,9 +3314,10 @@ type AgentExecutionContext struct {
 	ForkedFromMessageId *Id `json:"forked_from_message_id,omitempty"`
 
 	// MembershipEpochId The Room membership a Room-bound Meta Context is bound to. A new membership rebinds the Context; the Agent Service restarts what it prepared under the previous one.
-	MembershipEpochId *string                `json:"membership_epoch_id,omitempty"`
-	NextInputSequence AgentRuntimeInt64      `json:"next_input_sequence"`
-	Ref               AgentRuntimeContextRef `json:"ref"`
+	MembershipEpochId       *string                `json:"membership_epoch_id,omitempty"`
+	NextInputSequence       AgentRuntimeInt64      `json:"next_input_sequence"`
+	ReasoningEffortOverride *AgentReasoningEffort  `json:"reasoning_effort_override,omitempty"`
+	Ref                     AgentRuntimeContextRef `json:"ref"`
 
 	// RoomKind Trusted TeamHub Room shape. Present only for a Room-bound Meta Context and derived from TeamHub Room authority.
 	RoomKind *AgentExecutionContextRoomKind `json:"room_kind,omitempty"`
@@ -4188,7 +4189,8 @@ type ClaimedAgentLocalRun struct {
 	Inputs           []StoredAgentRuntimeInput `json:"inputs"`
 
 	// ProfileUpdate The Agent's current profile, present when this Context's Runtime Session was started under an older profile. Agent Service puts it before the Run's inputs as one hidden update; TeamHub returns each profile revision to a Session once.
-	ProfileUpdate *AgentProfileUpdate `json:"profile_update,omitempty"`
+	ProfileUpdate           *AgentProfileUpdate   `json:"profile_update,omitempty"`
+	ReasoningEffortOverride *AgentReasoningEffort `json:"reasoning_effort_override,omitempty"`
 
 	// RecentMessages Bounded slice of recent product messages preceding a Run's first input, returned only when the Context currently has no persisted Runtime Session and continues earlier work.
 	RecentMessages *AgentLocalRunRecentMessages `json:"recent_messages,omitempty"`

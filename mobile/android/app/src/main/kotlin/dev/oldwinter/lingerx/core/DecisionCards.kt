@@ -425,10 +425,16 @@ data class DecodedDecisionCard(
     val payload: DecisionCardPayload,
     val renderable: Boolean,
     val expiresAtInstant: Instant?,
+    val hasMalformedExpiresAt: Boolean = false,
 ) {
     fun effectiveStatus(now: Instant = Instant.now()): String {
-        if (isPendingStatus(raw.status) && expiresAtInstant != null && !now.isBefore(expiresAtInstant)) {
-            return "expired"
+        if (isPendingStatus(raw.status)) {
+            if (kind == DecisionKind.CLI_ACTION_CONFIRMATION && hasMalformedExpiresAt) {
+                return "expired"
+            }
+            if (expiresAtInstant != null && !now.isBefore(expiresAtInstant)) {
+                return "expired"
+            }
         }
         return raw.status
     }
@@ -496,7 +502,7 @@ data class DecodedDecisionCard(
 
     /** Delay in ms until the next countdown/expiry transition, or null if not pending/no expiry. */
     fun nextExpirationTickDelayMs(now: Instant = Instant.now()): Long? {
-        if (!isPendingStatus(raw.status)) return null
+        if (!isPending(now)) return null
         val exp = expiresAtInstant ?: return null
         if (!now.isBefore(exp)) return null
         val remMs = Duration.between(now, exp).toMillis()
@@ -507,6 +513,32 @@ data class DecodedDecisionCard(
             return (remMs - prevMinuteMs).coerceAtLeast(25L)
         }
         return (remMs - warnMs).coerceAtLeast(25L)
+    }
+
+    /**
+     * Resolves a safe requester display name for cards, banners, and snoozed rows.
+     * Tier C cards strip control/Bidi characters to prevent spoofing.
+     */
+    fun safeRequesterDisplayName(fallback: String = ""): String {
+        if (kind == DecisionKind.CLI_ACTION_CONFIRMATION) {
+            val primary = sanitizeCliActionSingleLine(raw.requester.displayName, 80)
+            if (primary.isNotEmpty()) return primary
+            return sanitizeCliActionSingleLine(fallback, 80)
+        }
+        return raw.requester.displayName.ifBlank { fallback }
+    }
+
+    /**
+     * Resolves a display summary for non-Tier-C cards, returning null for Tier C cards
+     * so callers MUST render the authoritative localized action title and never fall back
+     * to untrusted [DecisionCardDto.title] or [DecisionCardDto.intent].
+     */
+    fun safeNonCliSummary(preferCommand: Boolean = false): String? {
+        if (kind == DecisionKind.CLI_ACTION_CONFIRMATION) return null
+        if (preferCommand) {
+            raw.extractedCommand()?.let { return it }
+        }
+        return raw.title.ifBlank { raw.intent }
     }
 }
 
@@ -603,7 +635,9 @@ data class DecisionSubmission(
 /** Decodes [DecisionCardDto] into a typed [DecodedDecisionCard] with fail-closed gates. */
 fun DecisionCardDto.decodeTyped(): DecodedDecisionCard {
     val kind = DecisionKind.fromWire(this.kind)
-    val expiresInstant = parseDecisionInstant(this.expiresAt)
+    val rawExpiresAt = this.expiresAt?.trim().orEmpty()
+    val expiresInstant = parseDecisionInstant(rawExpiresAt)
+    val malformedExpires = rawExpiresAt.isNotEmpty() && expiresInstant == null
     return when (kind) {
         DecisionKind.CLI_ACTION_CONFIRMATION -> {
             val cli = parseCliActionConfirmation(this.cliActionConfirmation)
@@ -613,6 +647,7 @@ fun DecisionCardDto.decodeTyped(): DecodedDecisionCard {
                 payload = cli,
                 renderable = cli.parseValid,
                 expiresAtInstant = expiresInstant,
+                hasMalformedExpiresAt = malformedExpires,
             )
         }
 
@@ -622,6 +657,7 @@ fun DecisionCardDto.decodeTyped(): DecodedDecisionCard {
             payload = DecisionCardPayload.UnknownPayload(rawKind = this.kind),
             renderable = false,
             expiresAtInstant = expiresInstant,
+            hasMalformedExpiresAt = malformedExpires,
         )
 
         DecisionKind.RUNTIME_PERMISSION -> decodeObjectOrFailClosed(

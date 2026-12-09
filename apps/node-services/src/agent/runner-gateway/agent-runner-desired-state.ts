@@ -310,11 +310,8 @@ export class AgentRunnerDesiredState {
     const effort = placement.runtime.reasoning_effort;
     if (
       record.workspaceGrantId !== placement.workspaceGrantId ||
-      record.runtime?.type !== placement.runtime.type ||
-      record.runtime.model !== placement.runtime.model ||
-      (model
-        ? effort !== resolveSupportedReasoningEffort(model, effort)
-        : effort !== record.runtime.reasoning_effort) ||
+      !sameRunnerRuntimePlacement(record.runtime, placement.runtime) ||
+      (model && effort !== resolveSupportedReasoningEffort(model, effort)) ||
       record.registrationId === undefined ||
       record.assignmentRevision === undefined
     ) {
@@ -465,6 +462,21 @@ const nextRevision = (current: number): number => {
 
 export const agentRunnerKey = (identity: AgentRunnerIdentity): string =>
   `${identity.computerId}\0${identity.tenantId}\0${identity.agentId}`;
+
+/**
+ * Runner placement pins the harness type and model on the Computer; per-Run
+ * reasoning_effort overrides (such as Quick Ask Side Chats) vary per Operation
+ * while sharing the same Agent Runner assignment and native session.
+ */
+const sameRunnerRuntimePlacement = (
+  left: RuntimeConfig | undefined,
+  right: RuntimeConfig | undefined,
+): boolean => {
+  if (!left || !right) return false;
+  const { reasoning_effort: _leftEffort, ...leftBase } = left;
+  const { reasoning_effort: _rightEffort, ...rightBase } = right;
+  return isDeepStrictEqual(leftBase, rightBase);
+};
 
 const compareRecords = (
   left: AgentRunnerIdentity,

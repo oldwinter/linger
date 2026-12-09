@@ -85,22 +85,34 @@ object TownMarkdownDefaults {
         )
     }
 
-    /** Own bubble on the dark ink surface. */
+    /** Own bubble on the dark ink or bot primary color surface. */
     @Composable
-    fun own(): TownMarkdownStyle {
+    fun own(
+        bubbleBg: Color? = null,
+        bubbleInk: Color? = null,
+        isLightSurface: Boolean? = null,
+    ): TownMarkdownStyle {
         val colors = TownTheme.colors
+        val surface = bubbleBg ?: colors.bubbleOwn
+        val ink = bubbleInk ?: colors.bubbleOwnInk
+        val useCustom = bubbleBg != null && bubbleInk != null
+        val lightSurface = isLightSurface ?: false
         return TownMarkdownStyle(
             body = TownTheme.typography.body,
-            ink = colors.bubbleOwnInk,
-            muted = colors.bubbleOwnInk.copy(alpha = 0.78f),
-            link = colors.bubbleOwnInk,
-            inlineCodeBg = colors.bubbleOwnInk.copy(alpha = 0.14f),
-            inlineCodeInk = colors.bubbleOwnInk,
-            quoteBar = colors.bubbleOwnInk.copy(alpha = 0.35f),
-            surface = colors.bubbleOwn,
+            ink = ink,
+            muted = ink.copy(alpha = 0.78f),
+            link = ink,
+            inlineCodeBg = ink.copy(alpha = if (useCustom && lightSurface) 0.10f else 0.14f),
+            inlineCodeInk = ink,
+            quoteBar = ink.copy(alpha = 0.35f),
+            surface = surface,
             mention = SpanStyle(
-                background = colors.mentionOwnBg,
-                color = colors.mentionOwnInk,
+                background = if (useCustom) {
+                    ink.copy(alpha = if (lightSurface) 0.12f else 0.18f)
+                } else {
+                    colors.mentionOwnBg
+                },
+                color = if (useCustom) ink else colors.mentionOwnInk,
                 fontWeight = FontWeight.Medium,
             ),
         )

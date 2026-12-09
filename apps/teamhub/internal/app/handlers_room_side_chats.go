@@ -29,28 +29,44 @@ func (a *App) listTenantSideChats(c *gin.Context) {
 	}
 	params := contractParams[httpapi.ListTenantSideChatsParams](c)
 	includeArchived := params.IncludeArchived != nil && *params.IncludeArchived
+	ephemeralFilter := ""
+	if params.Ephemeral != nil {
+		ephemeralFilter = string(*params.Ephemeral)
+	}
 	result, err := a.collaboration.ListTenantSideChats(
 		c.Request.Context(),
 		currentPrincipal(c).Session.AccountID,
 		tenantID,
 		includeArchived,
+		ephemeralFilter,
 	)
-	if a.notFoundOrError(c, "list tenant Side Chats", err) {
-		return
+	switch {
+	case errors.Is(err, collaboration.ErrSideChatInvalidInput):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Side Chat filter is invalid")
+	case err != nil:
+		a.notFoundOrError(c, "list tenant Side Chats", err)
+	default:
+		c.JSON(http.StatusOK, result)
 	}
-	c.JSON(http.StatusOK, result)
 }
 
 func (a *App) listRoomSideChats(c *gin.Context) {
 	params := contractParams[httpapi.ListRoomSideChatsParams](c)
 	includeArchived := params.IncludeArchived != nil && *params.IncludeArchived
+	ephemeralFilter := ""
+	if params.Ephemeral != nil {
+		ephemeralFilter = string(*params.Ephemeral)
+	}
 	result, err := a.collaboration.ListSideChats(
 		c.Request.Context(),
 		currentPrincipal(c).Session.AccountID,
 		c.Param("roomId"),
 		includeArchived,
+		ephemeralFilter,
 	)
 	switch {
+	case errors.Is(err, collaboration.ErrSideChatInvalidInput):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Side Chat filter is invalid")
 	case errors.Is(err, collaboration.ErrSideChatParentNotDirect):
 		a.writeError(c, http.StatusConflict, "SIDE_CHAT_PARENT_NOT_DIRECT", "Side Chats are only available for 1:1 Direct Rooms")
 	case err != nil:

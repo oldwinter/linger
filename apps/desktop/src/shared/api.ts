@@ -113,8 +113,19 @@ export interface DesktopSettings {
 }
 
 export const DEFAULT_QUICK_NOTE_ACCELERATOR = "CommandOrControl+Alt+Shift+N";
+export const DEFAULT_QUICK_PANEL_ACCELERATOR = "CommandOrControl+Alt+Space";
+export const DEFAULT_QUICK_ASK_REASONING_EFFORT = "low";
 
-export interface DesktopQuickNoteShortcutState {
+const REASONING_EFFORT_PREFERENCE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$/u;
+
+/** Validates a Quick Ask reasoning effort preference: `"default"` (follow
+ * Another Me) or a valid runtime reasoning effort token. */
+export function isValidReasoningEffortPreference(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed === "default" || REASONING_EFFORT_PREFERENCE_RE.test(trimmed);
+}
+
+export interface DesktopGlobalShortcutBindingState {
   readonly enabled: boolean;
   readonly accelerator: string;
   readonly defaultAccelerator: string;
@@ -122,10 +133,21 @@ export interface DesktopQuickNoteShortcutState {
   readonly conflict: boolean;
 }
 
-export interface DesktopQuickNoteShortcutPatch {
+export interface DesktopGlobalShortcutBindingPatch {
   readonly enabled?: boolean;
   // Pass null to reset the accelerator back to the non-conflicting default.
   readonly accelerator?: string | null;
+}
+
+export interface DesktopQuickNoteShortcutState extends DesktopGlobalShortcutBindingState {
+  readonly quickPanel: DesktopGlobalShortcutBindingState;
+  readonly quickAskReasoningEffort: string;
+}
+
+export interface DesktopQuickNoteShortcutPatch extends DesktopGlobalShortcutBindingPatch {
+  readonly quickPanel?: DesktopGlobalShortcutBindingPatch;
+  // Pass "default" or null to follow Another Me's primary reasoning effort.
+  readonly quickAskReasoningEffort?: string | null;
 }
 
 export interface DesktopPocketNoteUpdateEvent {

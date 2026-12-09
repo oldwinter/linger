@@ -879,3 +879,483 @@ func TestDaemonAirlockPolicyToggleReconcilesModelSourceWithoutDeadlockOrLeak(t *
 	d.Drain()
 	d.WaitForOperations()
 }
+
+func TestLocalAiControllerPersistsPolicyAndGlossaryAcrossRestartWithoutVaultSecrets(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	ctrl1 := NewLocalAiController("comp-persist")
+	ctrl1.SetStateDir(stateDir)
+
+	// Populate volatile vault with a secret that must never be written to disk.
+	vaultSecret := "sk-proj-neverwritetodisk999999999"
+	ctrl1.Vault().GetOrCreatePlaceholder("sess-1", privacy.CategoryAPIKey, vaultSecret)
+
+	if _, err := ctrl1.Execute("update_policy", mustJSON(map[string]any{
+		"mode":                     "strict",
+		"local_classifier_enabled": true,
+	})); err != nil {
+		t.Fatalf("update_policy: %v", err)
+	}
+	if _, err := ctrl1.Execute("update_glossary", mustJSON(map[string]any{
+		"entries": []map[string]any{
+			{"term": "Project Orion", "category": "COMPANY", "whole_word": true},
+		},
+	})); err != nil {
+		t.Fatalf("update_glossary: %v", err)
+	}
+
+	rawDisk, err := os.ReadFile(filepath.Join(stateDir, airlockConfigFileName))
+	if err != nil {
+		t.Fatalf("expected persisted config file: %v", err)
+	}
+	if strings.Contains(string(rawDisk), vaultSecret) {
+		t.Fatalf("persisted airlock config leaked volatile vault secret")
+	}
+
+	// Simulate daemon restart with a fresh controller bound to the same state dir.
+	ctrl2 := NewLocalAiController("comp-persist")
+	ctrl2.SetStateDir(stateDir)
+	status, err := ctrl2.Execute("airlock_status", nil)
+	if err != nil {
+		t.Fatalf("airlock_status after restart: %v", err)
+	}
+	pol := status["policy"].(LocalAiPolicyState)
+	if pol.Mode != string(privacy.PolicyModeStrict) {
+		t.Fatalf("reloaded mode = %q, want strict", pol.Mode)
+	}
+	if !pol.LocalClassifierEnabled {
+		t.Fatalf("reloaded LocalClassifierEnabled = false, want true")
+	}
+	glossary := status["glossary"].([]LocalAiGlossaryEntry)
+	if len(glossary) != 1 || glossary[0].Term != "Project Orion" {
+		t.Fatalf("reloaded glossary = %+v, want Project Orion", glossary)
+	}
+
+	// Reloaded detector must actively match the persisted glossary term.
+	detected := ctrl2.AirlockConfig().Detector.Detect(context.Background(), "Discuss Project Orion roadmap")
+	foundOrion := false
+	for _, f := range detected.Findings {
+		if f.Value == "Project Orion" && f.Category == privacy.CategoryCompany {
+			foundOrion = true
+		}
+	}
+	if !foundOrion {
+		t.Fatalf("expected reloaded detector to match persisted glossary term, got %+v", detected.Findings)
+	}
+}
+
+func TestLocalAiControllerInFlightDecisionHoldResumeTimeoutAndAuditEvents(t *testing.T) {
+	t.Parallel()
+
+	var upstreamCalls atomic.Int32
+	var upstreamSeen atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		upstreamSeen.Store(string(raw))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Audited {{PRIVATE_KEY_1}} safely"}}]}`)
+	}))
+	defer upstream.Close()
+
+	ctrl := NewLocalAiController("comp-inflight")
+	ctrl.SetDecisionWaitTimeout(2 * time.Second)
+	var activeOp atomic.Bool
+	activeOp.Store(true)
+	ctrl.SetHasActiveOperation(activeOp.Load)
+
+	rt := privacy.NewAirlockRoundTripper(upstream.Client().Transport, *ctrl.AirlockConfig())
+	client := &http.Client{Transport: rt}
+
+	pemBody := "-----BEGIN " + "PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END " + "PRIVATE KEY-----"
+	payload, _ := json.Marshal(map[string]any{
+		"model":    "gpt-5",
+		"messages": []map[string]any{{"role": "user", "content": pemBody}},
+	})
+
+	type reqResult struct {
+		status int
+		body   string
+		err    error
+	}
+
+	// 1. Live in-flight request holds until owner approves via submit_decision,
+	//    then resumes seamlessly without HTTP 403 and records a secret-free recent event.
+	doneCh := make(chan reqResult, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			doneCh <- reqResult{err: err}
+			return
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		doneCh <- reqResult{status: resp.StatusCode, body: string(raw)}
+	}()
+
+	var decisionID string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		status, err := ctrl.Execute("airlock_status", nil)
+		if err != nil {
+			t.Fatalf("airlock_status: %v", err)
+		}
+		pending := status["pending_decisions"].([]LocalAiPendingDecision)
+		if len(pending) == 1 && pending[0].InFlight {
+			decisionID = pending[0].DecisionID
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if decisionID == "" {
+		t.Fatal("expected an in-flight pending decision while request is held")
+	}
+
+	submitRes, err := ctrl.Execute("submit_decision", mustJSON(map[string]any{
+		"decision_id": decisionID,
+		"choice":      string(privacy.DecisionPseudonymizeAndSend),
+	}))
+	if err != nil {
+		t.Fatalf("submit_decision in-flight: %v", err)
+	}
+	if resumed, _ := submitRes["resumed_in_flight"].(bool); !resumed {
+		t.Fatalf("expected resumed_in_flight=true, got %+v", submitRes)
+	}
+
+	res := <-doneCh
+	if res.err != nil {
+		t.Fatalf("in-flight resumed request error: %v", res.err)
+	}
+	if res.status != http.StatusOK {
+		t.Fatalf("expected HTTP 200 after in-flight approval, got %d body=%s", res.status, res.body)
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("expected 1 upstream call, got %d", upstreamCalls.Load())
+	}
+	if seen, _ := upstreamSeen.Load().(string); strings.Contains(seen, "MIIEvQIBADAN") {
+		t.Fatalf("upstream received raw private key after in-flight approval: %s", seen)
+	}
+	if !strings.Contains(res.body, "MIIEvQIBADAN") {
+		t.Fatalf("resumed response was not rehydrated: %s", res.body)
+	}
+
+	// Verify recent_events records the real masked + rehydrated event with zero secret leakage.
+	statusAfter, err := ctrl.Execute("airlock_status", nil)
+	if err != nil {
+		t.Fatalf("airlock_status after resume: %v", err)
+	}
+	recent := statusAfter["recent_events"].([]LocalAiAuditEvent)
+	if len(recent) != 1 || recent[0].Action != string(privacy.ActionPseudonymize) || recent[0].TotalMasked < 1 || recent[0].RehydratedCount < 1 {
+		t.Fatalf("unexpected recent_events: %+v", recent)
+	}
+	if recent[0].EntityCounts["PRIVATE_KEY"] != 1 {
+		t.Fatalf("expected PRIVATE_KEY count=1 in recent event, got %+v", recent[0].EntityCounts)
+	}
+	recentJSON, _ := json.Marshal(recent)
+	if strings.Contains(string(recentJSON), "MIIEvQIBADAN") {
+		t.Fatalf("recent_events leaked raw secret: %s", string(recentJSON))
+	}
+
+	// 2. When wait timeout elapses without an approval, request returns 403,
+	//    pending decision flips to in_flight=false, and later submit_decision arms an override.
+	ctrl.SetDecisionWaitTimeout(40 * time.Millisecond)
+	req2, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", bytes.NewReader(payload))
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := client.Do(req2)
+	if err != nil {
+		t.Fatalf("timed-out blocked request error: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected HTTP 403 after wait timeout, got %d", resp2.StatusCode)
+	}
+
+	statusTimedOut, _ := ctrl.Execute("airlock_status", nil)
+	pendingAfterTimeout := statusTimedOut["pending_decisions"].([]LocalAiPendingDecision)
+	if len(pendingAfterTimeout) != 1 || pendingAfterTimeout[0].InFlight {
+		t.Fatalf("expected 1 non-in-flight pending decision after timeout, got %+v", pendingAfterTimeout)
+	}
+	submitLate, err := ctrl.Execute("submit_decision", mustJSON(map[string]any{
+		"decision_id": pendingAfterTimeout[0].DecisionID,
+		"choice":      string(privacy.DecisionPseudonymizeAndSend),
+	}))
+	if err != nil {
+		t.Fatalf("late submit_decision failed: %v", err)
+	}
+	if resumed, _ := submitLate["resumed_in_flight"].(bool); resumed {
+		t.Fatalf("expected resumed_in_flight=false for timed-out decision, got %+v", submitLate)
+	}
+
+	// Retry consumes the armed override immediately.
+	req3, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", bytes.NewReader(payload))
+	req3.Header.Set("Content-Type", "application/json")
+	resp3, err := client.Do(req3)
+	if err != nil {
+		t.Fatalf("override retry error: %v", err)
+	}
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK || upstreamCalls.Load() != 2 {
+		t.Fatalf("expected HTTP 200 and 2 upstream calls after override retry, got status=%d calls=%d", resp3.StatusCode, upstreamCalls.Load())
+	}
+
+	// 3. purge_vault clears recent_events and unblocks any active waiters cleanly.
+	if _, err := ctrl.Execute("purge_vault", mustJSON(map[string]any{"session_id": "all"})); err != nil {
+		t.Fatalf("purge_vault: %v", err)
+	}
+	statusPurged, _ := ctrl.Execute("airlock_status", nil)
+	if got := statusPurged["recent_events"].([]LocalAiAuditEvent); len(got) != 0 {
+		t.Fatalf("expected empty recent_events after purge, got %+v", got)
+	}
+}
+
+func TestLocalAiControllerDualClassifierAndPrivacyCompare(t *testing.T) {
+	t.Parallel()
+
+	// Mock loopback Hot LLM (oMLX OpenAI-compatible server).
+	hotLLMServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"{\"entities\":[{\"text\":\"Dr. Elena Rostova\",\"category\":\"PERSON\",\"risk\":\"medium\"},{\"text\":\"Project Helios\",\"category\":\"CUSTOM_TERM\",\"risk\":\"high\"}]}"}}]}`)
+	}))
+	defer hotLLMServer.Close()
+
+	// Mock loopback Dedicated ONNX NER sidecar.
+	nerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/health":
+			_, _ = io.WriteString(w, `{"ready":true,"model_id":"gliner-multi-pii-v1-onnx","backend":"gliner_onnx","rss_mb":218.5,"detail":"ready"}`)
+		case "/v1/detect":
+			_, _ = io.WriteString(w, `{"model_id":"gliner-multi-pii-v1-onnx","entities":[{"text":"Dr. Elena Rostova","category":"PERSON","label":"NER_PERSON","risk":"medium","confidence":0.94},{"text":"Northstar Holdings","category":"COMPANY","label":"NER_COMPANY","risk":"medium","confidence":0.91}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer nerServer.Close()
+
+	stateDir := t.TempDir()
+	ctrl := NewLocalAiController("comp-dual-clf")
+	ctrl.SetStateDir(stateDir)
+	ctrl.SetLocalModelsSnapshotter(func() *wire.LocalModelsSnapshot {
+		return &wire.LocalModelsSnapshot{
+			Available: true,
+			Models: []wire.LocalModel{
+				{
+					ID:      "qwen3.5-9b-mlx",
+					Engine:  localmodels.EngineOMLX,
+					State:   "loaded",
+					PiModel: "omlx/qwen3.5-9b-mlx",
+					Endpoint: &wire.LocalModelEndpoint{
+						BaseURL: hotLLMServer.URL,
+					},
+				},
+			},
+		}
+	})
+
+	// Reject invalid engine and non-loopback NER endpoint.
+	if _, err := ctrl.Execute("update_policy", mustJSON(map[string]any{"classifier_engine": "cloud_gpt"})); err == nil {
+		t.Fatal("expected invalid classifier_engine to fail")
+	}
+	if _, err := ctrl.Execute("update_policy", mustJSON(map[string]any{"ner_endpoint": "https://evil.example.com:8443"})); err == nil {
+		t.Fatal("expected non-loopback ner_endpoint to fail")
+	}
+
+	// Switch to dedicated_ner with loopback NER sidecar endpoint.
+	updated, err := ctrl.Execute("update_policy", mustJSON(map[string]any{
+		"classifier_engine": "dedicated_ner",
+		"ner_endpoint":      nerServer.URL,
+	}))
+	if err != nil {
+		t.Fatalf("update_policy(dedicated_ner): %v", err)
+	}
+	if updated["classifier_engine"] != "dedicated_ner" || updated["local_classifier_enabled"] != true {
+		t.Fatalf("unexpected update_policy response: %+v", updated)
+	}
+
+	// airlock_status surfaces live classifier_status for both engines.
+	statusPayload, err := ctrl.Execute("airlock_status", nil)
+	if err != nil {
+		t.Fatalf("airlock_status: %v", err)
+	}
+	clfStatus, ok := statusPayload["classifier_status"].(LocalAiClassifierStatus)
+	if !ok {
+		t.Fatalf("expected LocalAiClassifierStatus, got %T", statusPayload["classifier_status"])
+	}
+	if clfStatus.ActiveEngine != "dedicated_ner" || !clfStatus.HotLLMAvailable || clfStatus.HotLLMModel != "qwen3.5-9b-mlx" || !clfStatus.NERAvailable || clfStatus.NERModel != "gliner-multi-pii-v1-onnx" {
+		t.Fatalf("unexpected classifier_status: %+v", clfStatus)
+	}
+
+	// Live detector uses dedicated NER when classifier_engine=dedicated_ner.
+	detRes := ctrl.detector.Detect(context.Background(), "Contact Dr. Elena Rostova at Northstar Holdings (13800138000).")
+	foundCompany := false
+	for _, f := range detRes.Findings {
+		if f.Value == "Northstar Holdings" && f.Source == privacy.SourceDedicatedNER {
+			foundCompany = true
+		}
+	}
+	if !foundCompany {
+		t.Fatalf("expected active dedicated_ner detector to catch Northstar Holdings, got %+v", detRes.Findings)
+	}
+
+	// Restart persistence preserves classifier_engine and ner_endpoint.
+	ctrl2 := NewLocalAiController("comp-dual-clf")
+	ctrl2.SetStateDir(stateDir)
+	status2, err := ctrl2.Execute("airlock_status", nil)
+	if err != nil {
+		t.Fatalf("airlock_status after restart: %v", err)
+	}
+	pol2 := status2["policy"].(LocalAiPolicyState)
+	if pol2.ClassifierEngine != "dedicated_ner" || !pol2.LocalClassifierEnabled || pol2.NEREndpoint != nerServer.URL {
+		t.Fatalf("reloaded policy = %+v, want dedicated_ner + nerServer.URL", pol2)
+	}
+
+	// privacy_compare validates input without echoing secrets.
+	if _, err := ctrl.Execute("privacy_compare", mustJSON(map[string]any{"text": "   "})); err == nil {
+		t.Fatal("expected empty privacy_compare text to fail")
+	}
+	if _, err := ctrl.Execute("privacy_compare", mustJSON(map[string]any{"text": strings.Repeat("SECRET", 4000)})); err == nil || strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("expected oversized privacy_compare error without secret echo, got %v", err)
+	}
+
+	// privacy_compare executes all 4 tracks in parallel and returns diff summary.
+	sample := "Share Project Helios terms with Dr. Elena Rostova at Northstar Holdings (13800138000)."
+	cmpRes, err := ctrl.Execute("privacy_compare", mustJSON(map[string]any{"text": sample}))
+	if err != nil {
+		t.Fatalf("privacy_compare: %v", err)
+	}
+	tracks := cmpRes["tracks"].(map[privacy.ClassifierEngine]privacy.EngineCompareTrack)
+	diff := cmpRes["diff"].(privacy.CompareDiffSummary)
+	if tracks[privacy.ClassifierEngineL1Only].FindingCount != 1 {
+		t.Fatalf("L1 finding count = %d, want 1", tracks[privacy.ClassifierEngineL1Only].FindingCount)
+	}
+	if !tracks[privacy.ClassifierEngineHotLLM].Available || tracks[privacy.ClassifierEngineHotLLM].FindingCount != 3 {
+		t.Fatalf("HotLLM track = %+v, want available + 3 findings", tracks[privacy.ClassifierEngineHotLLM])
+	}
+	if !tracks[privacy.ClassifierEngineDedicatedNER].Available || tracks[privacy.ClassifierEngineDedicatedNER].FindingCount != 3 {
+		t.Fatalf("DedicatedNER track = %+v, want available + 3 findings", tracks[privacy.ClassifierEngineDedicatedNER])
+	}
+	if tracks[privacy.ClassifierEngineCascade].FindingCount != 4 {
+		t.Fatalf("Cascade finding count = %d, want 4", tracks[privacy.ClassifierEngineCascade].FindingCount)
+	}
+	if diff.AgreedCount != 1 || diff.OnlyHotLLMCount != 1 || diff.OnlyDedicatedNERCount != 1 || diff.L1BaselineCount != 1 {
+		t.Fatalf("unexpected diff summary: %+v", diff)
+	}
+}
+
+func TestLocalAiControllerModeAEscalationLifecycle(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	ctrl := NewLocalAiController("comp-mode-a")
+	ctrl.SetStateDir(stateDir)
+
+	// Persist hybrid_escalation config and confirm reload across restart.
+	if _, err := ctrl.Execute("update_policy", mustJSON(map[string]any{
+		"hybrid_escalation": map[string]any{
+			"enabled":               true,
+			"cloud_partner_runtime": "claude",
+			"cloud_partner_model":   "claude-sonnet-4-5",
+			"auto_escalate_complex": true,
+			"silent_level1":         true,
+		},
+	})); err != nil {
+		t.Fatalf("update_policy hybrid_escalation: %v", err)
+	}
+	ctrlReloaded := NewLocalAiController("comp-mode-a")
+	ctrlReloaded.SetStateDir(stateDir)
+	reloadedStatus, _ := ctrlReloaded.Execute("airlock_status", nil)
+	reloadedPol := reloadedStatus["policy"].(LocalAiPolicyState)
+	if reloadedPol.HybridEscalation == nil || !reloadedPol.HybridEscalation.Enabled || reloadedPol.HybridEscalation.CloudPartnerRuntime != "claude" {
+		t.Fatalf("expected persisted hybrid_escalation, got %+v", reloadedPol.HybridEscalation)
+	}
+
+	// Level 1 silent prepare -> ready immediately, emits route_from/route_to audit event, rehydrates cleanly.
+	prep1, err := ctrl.Execute("escalation_prepare", mustJSON(map[string]any{
+		"brief":          "Review alert for phone 13800138000 on 10.24.8.15.",
+		"target_runtime": "claude",
+		"reason":         "complex_reasoning",
+	}))
+	if err != nil {
+		t.Fatalf("escalation_prepare level 1: %v", err)
+	}
+	if prep1["status"] != "ready" || prep1["risk_tier"] != 1 || prep1["total_masked"] != 2 {
+		t.Fatalf("unexpected level 1 prepare result: %+v", prep1)
+	}
+	scrubbed1 := prep1["scrubbed_brief"].(string)
+	if strings.Contains(scrubbed1, "13800138000") || strings.Contains(scrubbed1, "10.24.8.15") {
+		t.Fatalf("level 1 scrubbed brief leaked PII: %q", scrubbed1)
+	}
+
+	// Rehydrate cloud reply back to original local values.
+	rehyd, err := ctrl.Execute("escalation_rehydrate", mustJSON(map[string]any{
+		"session_id": prep1["vault_session_id"],
+		"text":       "Check {{PHONE_1}} and restart {{INTERNAL_IP_1}}.",
+	}))
+	if err != nil {
+		t.Fatalf("escalation_rehydrate: %v", err)
+	}
+	if rehyd["rehydrated_count"] != 2 || !strings.Contains(rehyd["rehydrated_text"].(string), "13800138000") {
+		t.Fatalf("unexpected rehydrate result: %+v", rehyd)
+	}
+
+	// airlock_status recent_events includes route_from=local and route_to=claude.
+	st, _ := ctrl.Execute("airlock_status", nil)
+	recent := st["recent_events"].([]LocalAiAuditEvent)
+	sawRoute := false
+	for _, ev := range recent {
+		if ev.RouteFrom == "local" && ev.RouteTo == "claude" && ev.TotalMasked == 2 {
+			sawRoute = true
+		}
+	}
+	if !sawRoute {
+		t.Fatalf("expected Mode A route provenance in recent_events, got %+v", recent)
+	}
+
+	// Level 2 private key -> confirm_required, zero raw key in response JSON, resolve with mask_and_escalate.
+	pem := "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ==\n-----END PRIVATE KEY-----"
+	prep2, err := ctrl.Execute("escalation_prepare", mustJSON(map[string]any{
+		"brief":                  "Debug 13911112222 with key:\n" + pem,
+		"target_runtime":         "antigravity",
+		"allow_workspace_access": true,
+	}))
+	if err != nil {
+		t.Fatalf("escalation_prepare level 2: %v", err)
+	}
+	if prep2["status"] != "confirm_required" || prep2["channel_kind"] != "direct" || prep2["workspace_risk_warning"] != true {
+		t.Fatalf("unexpected level 2 prepare result: %+v", prep2)
+	}
+	encodedPrep2, _ := json.Marshal(prep2)
+	if strings.Contains(string(encodedPrep2), "MIIEvQIBADAN") {
+		t.Fatalf("level 2 prepare leaked raw private key: %s", string(encodedPrep2))
+	}
+
+	escID := prep2["escalation_id"].(string)
+	resolved, err := ctrl.Execute("escalation_resolve", mustJSON(map[string]any{
+		"escalation_id":    escID,
+		"choice":           "mask_and_escalate",
+		"unmasked_indices": []int{0},
+	}))
+	if err != nil {
+		t.Fatalf("escalation_resolve: %v", err)
+	}
+	if resolved["status"] != "ready" || resolved["total_masked"] != 1 {
+		t.Fatalf("unexpected resolve result: %+v", resolved)
+	}
+	if !strings.Contains(resolved["scrubbed_brief"].(string), "13911112222") || strings.Contains(resolved["scrubbed_brief"].(string), "MIIEvQIBADAN") {
+		t.Fatalf("resolve did not honor unmasked_indices cleanly: %q", resolved["scrubbed_brief"])
+	}
+	// Replay must fail closed.
+	if _, err := ctrl.Execute("escalation_resolve", mustJSON(map[string]any{
+		"escalation_id": escID,
+		"choice":        "mask_and_escalate",
+	})); err == nil {
+		t.Fatal("expected replayed escalation_resolve to fail")
+	}
+}

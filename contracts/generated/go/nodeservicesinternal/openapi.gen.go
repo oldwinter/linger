@@ -953,11 +953,15 @@ func (e InternalErrorCode) Valid() bool {
 // Defines values for LocalAiControlRequestAction.
 const (
 	AirlockStatus        LocalAiControlRequestAction = "airlock_status"
+	EscalationPrepare    LocalAiControlRequestAction = "escalation_prepare"
+	EscalationRehydrate  LocalAiControlRequestAction = "escalation_rehydrate"
+	EscalationResolve    LocalAiControlRequestAction = "escalation_resolve"
 	LocalGatewayModels   LocalAiControlRequestAction = "local_gateway_models"
 	LocalGatewayRestore  LocalAiControlRequestAction = "local_gateway_restore"
 	LocalGatewayStatus   LocalAiControlRequestAction = "local_gateway_status"
 	LocalGatewayTakeover LocalAiControlRequestAction = "local_gateway_takeover"
 	MeshStatus           LocalAiControlRequestAction = "mesh_status"
+	PrivacyCompare       LocalAiControlRequestAction = "privacy_compare"
 	PurgeVault           LocalAiControlRequestAction = "purge_vault"
 	SetGameMode          LocalAiControlRequestAction = "set_game_mode"
 	SubmitDecision       LocalAiControlRequestAction = "submit_decision"
@@ -970,6 +974,12 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	switch e {
 	case AirlockStatus:
 		return true
+	case EscalationPrepare:
+		return true
+	case EscalationRehydrate:
+		return true
+	case EscalationResolve:
+		return true
 	case LocalGatewayModels:
 		return true
 	case LocalGatewayRestore:
@@ -979,6 +989,8 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case LocalGatewayTakeover:
 		return true
 	case MeshStatus:
+		return true
+	case PrivacyCompare:
 		return true
 	case PurgeVault:
 		return true

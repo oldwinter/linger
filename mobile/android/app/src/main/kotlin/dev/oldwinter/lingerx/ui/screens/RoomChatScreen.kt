@@ -101,6 +101,7 @@ import dev.oldwinter.lingerx.ui.components.MessageAttachments
 import dev.oldwinter.lingerx.ui.components.MessageDecisionSurfaces
 import dev.oldwinter.lingerx.ui.components.SkillPickerSheet
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
+import dev.oldwinter.lingerx.ui.components.TownAvatars
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
@@ -112,6 +113,8 @@ import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.components.rememberComposerAttachmentPickers
+import dev.oldwinter.lingerx.ui.theme.BotBubblePalette
+import dev.oldwinter.lingerx.ui.theme.BotBubbleTheme
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -516,8 +519,34 @@ fun RoomChatScreen(
                                 nextStartsNewDivider ||
                                 next.author.id != msg.author.id ||
                                 next.card != null
+                            val targetBotId = remember(detail.room?.directPeer, msg.segments) {
+                                BotBubbleTheme.resolveTargetBotActorId(
+                                    directPeer = detail.room?.directPeer,
+                                    segments = msg.segments,
+                                )
+                            }
+                            val targetBotHex = remember(targetBotId, detail.actorAvatars) {
+                                targetBotId?.let { botId ->
+                                    val resolved = detail.actorAvatars[botId]
+                                    resolved?.bgHex?.takeIf { it.isNotBlank() }
+                                        ?: TownAvatars.resolveEntry(null, botId).first.let { entry ->
+                                            val argb = entry.defaultBg
+                                            String.format(
+                                                java.util.Locale.ROOT,
+                                                "#%02X%02X%02X",
+                                                (argb.red * 255f).toInt(),
+                                                (argb.green * 255f).toInt(),
+                                                (argb.blue * 255f).toInt(),
+                                            )
+                                        }
+                                }
+                            }
+                            val botBubblePalette = remember(targetBotHex, colors.isDark) {
+                                BotBubbleTheme.computePalette(targetBotHex, colors.isDark)
+                            }
                             OwnMessageBubble(
                                 message = msg,
+                                botPalette = botBubblePalette,
                                 reactions = chatActionsState.effectiveReactions(msg),
                                 isThreadView = isThreadView,
                                 currentActorId = currentActorId,
@@ -1161,6 +1190,7 @@ private fun QuickInsertChip(
 @Composable
 private fun OwnMessageBubble(
     message: MessageDto,
+    botPalette: BotBubblePalette?,
     reactions: List<MessageReactionDto>,
     isThreadView: Boolean,
     currentActorId: String,
@@ -1177,6 +1207,9 @@ private fun OwnMessageBubble(
 ) {
     val colors = TownTheme.colors
     val mentions = remember(message.segments) { messageMentions(message) }
+    val bubbleBg = botPalette?.background ?: colors.bubbleOwn
+    val bubbleInk = botPalette?.ink ?: colors.bubbleOwnInk
+    val bubbleBorder = botPalette?.borderColor
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1190,7 +1223,14 @@ private fun OwnMessageBubble(
                 modifier = Modifier
                     .widthIn(max = 286.dp)
                     .clip(TownTheme.shapes.bubble) // Uniform 12dp radius per DESIGN.md 8.1
-                    .background(colors.bubbleOwn)
+                    .background(bubbleBg)
+                    .then(
+                        if (bubbleBorder != null) {
+                            Modifier.border(0.75.dp, bubbleBorder, TownTheme.shapes.bubble)
+                        } else {
+                            Modifier
+                        },
+                    )
                     .combinedClickable(
                         onClick = {},
                         onLongClickLabel = longPressHint,
@@ -1200,9 +1240,13 @@ private fun OwnMessageBubble(
             ) {
                 MessageBody(
                     message = message,
-                    markdownStyle = TownMarkdownDefaults.own(),
+                    markdownStyle = TownMarkdownDefaults.own(
+                        bubbleBg = botPalette?.background,
+                        bubbleInk = botPalette?.ink,
+                        isLightSurface = botPalette?.isLightSurface,
+                    ),
                     mentions = mentions,
-                    attachmentTile = colors.bubbleOwnInk.copy(alpha = 0.12f),
+                    attachmentTile = bubbleInk.copy(alpha = 0.12f),
                     onShareAttachment = onShareAttachment,
                     sharingAttachmentIds = sharingAttachmentIds,
                     onOpenMailCanvas = onOpenMailCanvas,

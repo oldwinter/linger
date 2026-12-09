@@ -56,7 +56,17 @@
     <string name="ops_agents_creating">创建中...</string>
     <string name="ops_agents_toast_created">已创建智能体 %1$s</string>
     <string name="ops_agents_toast_saved">已保存 %1$s</string>
+    <string name="ops_agents_toast_avatar_saved">已更新 %1$s 的头像</string>
     <string name="ops_agents_toast_deleted">已删除智能体 %1$s</string>
+    <string name="ops_agents_avatar_edit_btn">更换头像</string>
+    <string name="ops_agents_avatar_sheet_title">智能体头像与主颜色</string>
+    <string name="ops_agents_avatar_sheet_subtitle">上传自定义图片、选择形象，或设置聊天气泡主颜色</string>
+    <string name="ops_agents_avatar_upload_btn">上传图片</string>
+    <string name="ops_agents_avatar_clear_photo_btn">改用内置形象</string>
+    <string name="ops_agents_avatar_color_label">主颜色</string>
+    <string name="ops_agents_avatar_figures_label">内置形象</string>
+    <string name="ops_agents_avatar_save_btn">保存头像</string>
+    <string name="ops_agents_avatar_read_error">无法读取所选图片。</string>
 
     <!-- Compute: Desktop Companion Host -->
     <string name="ops_compute_desktop_title">桌面伴侣主机</string>
@@ -120,7 +130,7 @@
     <string name="ops_byok_endpoint_placeholder">/chat/completions</string>
     <string name="ops_byok_model_id">模型 ID</string>
     <string name="ops_byok_model_id_placeholder">gpt-4o-mini</string>
-    <string name="ops_byok_api_key">API Key（仅保存在桌面端）</string>
+    <string name="ops_byok_api_key">API 密钥（仅保存在桌面端）</string>
     <string name="ops_byok_api_key_placeholder">sk-...</string>
     <string name="ops_byok_api_key_saved_placeholder">已在桌面端保存（留空则沿用）</string>
     <string name="ops_byok_test_btn">测试连接</string>

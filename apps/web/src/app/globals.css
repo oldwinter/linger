@@ -3116,7 +3116,10 @@ a[href][aria-disabled="true"],
   background: var(--room-bubble-background);
   padding: var(--chat-bubble-padding-y) var(--chat-bubble-padding-x);
   overflow-wrap: anywhere;
-  transition: padding-bottom 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  transition:
+    padding-bottom 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 220ms ease,
+    color 220ms ease;
 }
 
 /* Room under the text for Reaction chips straddling the bottom edge. */
@@ -3160,6 +3163,13 @@ a[href][aria-disabled="true"],
 }
 
 .room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bot-bubble="true"] {
+  --room-bubble-background: var(--bot-bubble-bg, var(--chat-own-bubble-bg));
+  color: var(--bot-bubble-text, var(--chat-own-bubble-text));
+  box-shadow: var(--bot-bubble-border, none);
+}
+
+.room-message-card[data-current-actor="true"]
   .room-message-bubble
   + .message-reactions {
   align-items: flex-end;
@@ -3183,6 +3193,14 @@ a[href][aria-disabled="true"],
   .message-markdown
   :is(:not(pre) > code, pre) {
   background: hsl(0 0% 100% / 0.14);
+  color: inherit;
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bot-bubble="true"]
+  .message-markdown
+  :is(:not(pre) > code, pre) {
+  background: var(--bot-bubble-code-bg, hsl(0 0% 100% / 0.14));
   color: inherit;
 }
 
@@ -7083,6 +7101,12 @@ button.question-choice:focus-visible {
   .room-message-card[data-current-actor="true"]
   .room-message-bubble {
   box-shadow: var(--town-shadow-outline);
+}
+
+:root[data-theme="dark"]
+  .room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bot-bubble="true"] {
+  box-shadow: var(--bot-bubble-border, var(--town-shadow-outline));
 }
 
 :root[data-theme="dark"] .room-avatar-empty {
