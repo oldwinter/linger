@@ -19,6 +19,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { HighlightedText } from "@/features/search/search-highlight";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -136,6 +137,17 @@ export function RoomMembersSection({
     refetchOnMount: "always",
     retry: false,
   });
+  const localComputers = useQuery({
+    ...localComputersQueryOptions(client, tenantId),
+    retry: false,
+  });
+  const computerNameById = useMemo(() => {
+    const items = localComputers.data?.items ?? [];
+    if (items.length < 2) return undefined;
+    return new Map(
+      items.map((computer) => [computer.computer_id, computer.display_name]),
+    );
+  }, [localComputers.data?.items]);
   const availabilityByActorId = useMemo(
     () =>
       new Map(
@@ -270,6 +282,11 @@ export function RoomMembersSection({
             const agent = agentDirectory.data?.items.find(
               (candidate) => candidate.actor.id === member.actor.id,
             );
+            const agentComputerName =
+              agent?.runtime.placement?.type === "local" &&
+              agent.runtime.placement.computer_id
+                ? computerNameById?.get(agent.runtime.placement.computer_id)
+                : undefined;
             const role = ROLE_LABELS[member.role];
             const status =
               member.actor.kind === "agent" && agent
@@ -328,6 +345,11 @@ export function RoomMembersSection({
                     {member.actor.kind === "agent" ? (
                       <span className="shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
                         {t(agentInfoMessages.agent)}
+                      </span>
+                    ) : null}
+                    {agentComputerName ? (
+                      <span className="shrink-0 rounded-sm bg-muted/70 px-1.5 py-0.5 text-2xs text-muted-foreground">
+                        {agentComputerName}
                       </span>
                     ) : null}
                   </span>

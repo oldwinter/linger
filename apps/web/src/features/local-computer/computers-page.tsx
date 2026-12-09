@@ -38,6 +38,8 @@ import {
 } from "./computer-empty-states";
 import { computerSetupMessages } from "./computer-setup.messages";
 import { computersMessages } from "./computers.messages";
+import { desktopTailscaleMesh } from "./desktop-tailscale-mesh";
+import { DesktopTailscaleMeshSection } from "./desktop-tailscale-mesh-section";
 import { useCliInstallAvailable, useDesktopComputer } from "./desktop-computer";
 import { subscribeLocalComputerEnrollment } from "./local-computer-enrollment-events";
 import {
@@ -87,6 +89,7 @@ export function ComputersPage() {
   // flushes cannot have its directory navigation overwritten by a stale render.
   const showingDirectoryRef = useRef(false);
   const desktop = useDesktopComputer();
+  const tailscaleMeshBridge = desktopTailscaleMesh();
   const { data: inventory } = useSuspenseQuery(
     localComputersQueryOptions(client, tenantId),
   );
@@ -351,6 +354,9 @@ export function ComputersPage() {
               onSelect={selectComputer}
             />
           )}
+          {tailscaleMeshBridge ? (
+            <DesktopTailscaleMeshSection bridge={tailscaleMeshBridge} />
+          ) : null}
         </div>
       </div>
 

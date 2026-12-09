@@ -2884,4 +2884,42 @@ describe("MessageComposer history", () => {
     expect(groupLeftTools).toHaveClass("min-w-0", "max-w-full");
     expect(groupLeftTools).not.toHaveClass("flex-1");
   });
+
+  it("shows each Agent's host computer name in the @ mention picker when multiple computers are connected", () => {
+    render(
+      <MessageComposer
+        mentionComputerLabels={
+          new Map([
+            ["agent-mac-mini", "Mac Mini"],
+            ["agent-macbook", "MacBook Pro"],
+          ])
+        }
+        mentionOptions={[
+          {
+            id: "agent-mac-mini",
+            tenant_id: "tenant-1",
+            display_name: "Mini Coder",
+            kind: "agent",
+          },
+          {
+            id: "agent-macbook",
+            tenant_id: "tenant-1",
+            display_name: "Laptop Helper",
+            kind: "agent",
+          },
+        ]}
+        onSend={vi.fn()}
+      />,
+    );
+
+    const editor = screen.getByRole("textbox");
+    fireEvent.change(editor, {
+      target: { value: "@", selectionStart: 1, selectionEnd: 1 },
+    });
+
+    expect(screen.getByText("Mini Coder")).toBeVisible();
+    expect(screen.getByText("Mac Mini")).toBeVisible();
+    expect(screen.getByText("Laptop Helper")).toBeVisible();
+    expect(screen.getByText("MacBook Pro")).toBeVisible();
+  });
 });

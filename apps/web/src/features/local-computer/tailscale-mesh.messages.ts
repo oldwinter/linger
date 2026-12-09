@@ -1,0 +1,56 @@
+import { defineMessages } from "@linger/service-kit/messages";
+
+export const tailscaleMeshMessages = defineMessages("tailscaleMesh", {
+  title: "Tailscale Mesh",
+  description:
+    "Connect multiple LingerX devices over Tailscale so Agents on each machine share one live workspace and can @mention each other.",
+  modeLocalHub: "Local Hub",
+  modeRemoteSpoke: "Connected to Hub",
+  modeUnconfigured: "Not Configured",
+  statusHubActive: "Hub Live",
+  statusHubOff: "Hub Off",
+  statusTailscaleOnline: "Tailscale Online",
+  statusTailscaleOffline: "Tailscale Not Detected",
+  refresh: "Refresh",
+  hubSectionTitle: "Host This Device as Hub",
+  hubSectionHint:
+    "Accepts connections only from peers on your Tailscale Tailnet. Keep this machine awake so connected devices stay synced.",
+  enableHub: "Enable Tailscale Hub",
+  disableHub: "Stop Tailscale Hub",
+  portLabel: "Mesh Port",
+  customHostLabel: "Custom Host (optional)",
+  customHostPlaceholder: "e.g. mac-mini.tail1234.ts.net",
+  saveSettings: "Save",
+  hubAddressLabel: "Hub Address",
+  copyUrl: "Copy URL",
+  copied: "Copied",
+  inviteTitle: "One-Time Join Invite",
+  inviteHint:
+    "Paste this single-use invite token on another device running LingerX Desktop to sign in and connect automatically.",
+  createInvite: "Generate Join Invite",
+  revokeInvite: "Revoke Invite",
+  copyInvite: "Copy Invite Token",
+  inviteExpiresIn: "Expires in {seconds}s",
+  activeConnections: {
+    one: "{count} active peer connection",
+    other: "{count} active peer connections",
+  },
+  joinSectionTitle: "Join Another Device's Hub",
+  joinSectionHint:
+    "Paste a join invite token (linger-mesh-v1…) or enter another device's Tailscale Hub URL. Your local installation is preserved.",
+  joinInputLabel: "Invite Token or Hub URL",
+  joinInputPlaceholder: "linger-mesh-v1… or http://100.x.y.z:48220",
+  joinButton: "Join Hub",
+  joiningButton: "Connecting…",
+  peersHeading: "Online Tailnet Peers",
+  peerUseAddress: "Use {host}",
+  remoteConnectedHeading: "Connected to Remote Tailscale Hub",
+  remoteConnectedAddress: "Active Hub: {url}",
+  remoteConnectedHint:
+    "All Rooms, Documents, Wiki pages, and Agent memory stay live-synced with this Hub, while Agents placed on this computer run locally.",
+  switchToLocal: "Switch Back to Local Server",
+  switchingToLocal: "Switching…",
+  invalidPort: "Port must be an integer between 1024 and 65535.",
+  joinTargetRequired: "Enter a join invite token or Tailscale Hub URL.",
+  actionFailed: "Tailscale Mesh action failed.",
+});
