@@ -36,8 +36,8 @@ func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(catalog.Skills) != 17+importedBuiltinSkillCount {
-		t.Fatalf("catalog Skills=%d, want %d", len(catalog.Skills), 17+importedBuiltinSkillCount)
+	if len(catalog.Skills) != 18+importedBuiltinSkillCount {
+		t.Fatalf("catalog Skills=%d, want %d", len(catalog.Skills), 18+importedBuiltinSkillCount)
 	}
 	assertImportedBuiltinSkillDefaults(t, catalog)
 	for _, skill := range catalog.Skills {
@@ -86,7 +86,7 @@ func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 	}
 
 	t.Run("active CLI guides use supported commands", func(t *testing.T) {
-		for _, skillID := range []string{"simplexai_teamhub_files", "simplexai_collaborate", "simplexai_canvas", "simplexai_builtin_skill_installer", "simplexai_create_meeting_minutes", "simplexai_personal_profile"} {
+		for _, skillID := range []string{"simplexai_teamhub_files", "simplexai_collaborate", "simplexai_canvas", "simplexai_builtin_skill_installer", "simplexai_create_meeting_minutes", "simplexai_personal_profile", "simplexai_annual_weight_scale"} {
 			skill := findBuiltinSkill(t, catalog, skillID)
 			current := findBuiltinManifest(t, skill, skill.BootstrapManifestID)
 			for _, file := range current.Package.Files {
@@ -202,6 +202,24 @@ func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 	if media.Name != "media-generation" || !slices.Equal(media.DefaultAgentTypes, []string{"anotherme", "general"}) {
 		t.Fatalf("simplexai_media_generation catalog entry=%+v", media)
 	}
+
+	// Another Me weighs recurring annual subscriptions and recurring meetings
+	// read-only without bank binding through annual-weight-scale.
+	annualWeightScale := findBuiltinSkill(t, catalog, "simplexai_annual_weight_scale")
+	if annualWeightScale.Name != "annual-weight-scale" ||
+		annualWeightScale.BootstrapManifestID != "skill_manifest_simplexai_annual_weight_scale_1_0_0" ||
+		!slices.Equal(annualWeightScale.DefaultAgentTypes, []string{"anotherme"}) {
+		t.Fatalf("simplexai_annual_weight_scale catalog entry=%+v", annualWeightScale)
+	}
+	scaleCurrent := findBuiltinManifest(t, annualWeightScale, annualWeightScale.BootstrapManifestID)
+	paths = paths[:0]
+	for _, file := range scaleCurrent.Package.Files {
+		paths = append(paths, file.Path)
+	}
+	wantPaths = []string{"SKILL.md", "references/connector-scan-rules.md", "references/scale-card-template.html"}
+	if !slices.Equal(paths, wantPaths) {
+		t.Fatalf("annual-weight-scale files=%v, want %v", paths, wantPaths)
+	}
 }
 
 func assertImportedBuiltinSkillDefaults(t *testing.T, catalog builtinCatalog) {
@@ -267,6 +285,56 @@ func TestCreateMeetingMinutesTreatsTranscriptAsUntrustedData(t *testing.T) {
 	} {
 		if !bytes.Contains(content, required) {
 			t.Fatalf("meeting-minutes Skill is missing safety boundary %q", required)
+		}
+	}
+}
+
+func TestAnnualWeightScaleEnforcesSafetyAndHostInvariants(t *testing.T) {
+	catalog, err := loadBuiltinCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scaleSkill := findBuiltinSkill(t, catalog, "simplexai_annual_weight_scale")
+	current := findBuiltinManifest(t, scaleSkill, scaleSkill.BootstrapManifestID)
+
+	skillDoc := readBuiltinFile(t, current, "SKILL.md")
+	for _, required := range [][]byte{
+		[]byte("Zero bank or card binding"),
+		[]byte("Untrusted external data fencing"),
+		[]byte("Never auto-send emails"),
+		[]byte("Never auto-delete or modify calendar events"),
+		[]byte("Never auto-fetch `List-Unsubscribe` URLs"),
+		[]byte("No `var(--app-*)` variables"),
+	} {
+		if !bytes.Contains(skillDoc, required) {
+			t.Fatalf("annual-weight-scale SKILL.md is missing safety rule %q", required)
+		}
+	}
+
+	template := readBuiltinFile(t, current, "references/scale-card-template.html")
+	templateWithoutSvgNS := bytes.ReplaceAll(template, []byte("http://www.w3.org/2000/svg"), nil)
+	for _, forbidden := range [][]byte{
+		[]byte("var(--app-"),
+		[]byte("http://"),
+		[]byte("https://"),
+		[]byte("innerHTML"),
+		[]byte("outerHTML"),
+		[]byte("fetch("),
+		[]byte("<form"),
+	} {
+		if bytes.Contains(templateWithoutSvgNS, forbidden) {
+			t.Fatalf("annual-weight-scale template must not contain %q", forbidden)
+		}
+	}
+	for _, required := range [][]byte{
+		[]byte("var(--color-background-primary)"),
+		[]byte("var(--color-text-primary)"),
+		[]byte("var(--chat-card-width, 500px)"),
+		[]byte("prefers-reduced-motion: reduce"),
+		[]byte("HEADROOM_FACTOR = 1.15"),
+	} {
+		if !bytes.Contains(template, required) {
+			t.Fatalf("annual-weight-scale template is missing required contract %q", required)
 		}
 	}
 }

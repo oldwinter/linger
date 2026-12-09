@@ -318,3 +318,11 @@ skills:
       - manifest_id: skill_manifest_simplexai_herdr_core_1_0_0
         version: 1.0.0
         package_path: builtin/herdr-core/1.0.0
+  - skill_id: simplexai_annual_weight_scale
+    bootstrap_manifest_id: skill_manifest_simplexai_annual_weight_scale_1_0_0
+    default_agent_types:
+      - anotherme
+    manifests:
+      - manifest_id: skill_manifest_simplexai_annual_weight_scale_1_0_0
+        version: 1.0.0
+        package_path: builtin/annual-weight-scale/1.0.0
