@@ -15,6 +15,7 @@ import {
 } from "../../shared/tailscale-mesh.js";
 import {
   discoverAddresses,
+  hasHostControlChars,
   isMeshReachableHost,
   normalizeCustomHost,
   type DiscoveredAddresses,
@@ -35,6 +36,7 @@ import {
 import { MeshInviteManager, parseMeshJoinTarget } from "./invite.js";
 import {
   buildHubReachableEndpoints,
+  formatMeshUrl,
   probeTailscaleStatus,
   type TailscaleProbeOptions,
 } from "./tailscale-status.js";
@@ -55,7 +57,7 @@ const commandSchema = z.discriminatedUnion("op", [
       enabled: z.boolean().optional(),
       port: z.number().int().min(1024).max(65535).optional(),
       allowLan: z.boolean().optional(),
-      customHost: z.string().trim().max(255).nullable().optional(),
+      customHost: z.string().max(255).nullable().optional(),
     }),
   }),
   z.object({
@@ -120,6 +122,46 @@ function isLoopbackUrl(rawUrl: string): boolean {
   }
 }
 
+function normalizeUrlHost(rawUrl: string): string | undefined {
+  try {
+    const parsed = new URL(rawUrl);
+    const bare = parsed.hostname
+      .trim()
+      .toLowerCase()
+      .replace(/^\[|\]$/gu, "")
+      .replace(/\.$/u, "");
+    return bare || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function createAbortSignal(
+  timeoutMs: number,
+  stopSignal: AbortSignal,
+): { readonly signal: AbortSignal; readonly cleanup: () => void } {
+  const controller = new AbortController();
+  const onStop = (): void => {
+    controller.abort(stopSignal.reason);
+  };
+  if (stopSignal.aborted) {
+    controller.abort(stopSignal.reason);
+  } else {
+    stopSignal.addEventListener("abort", onStop, { once: true });
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new Error("Request timed out"));
+  }, timeoutMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      stopSignal.removeEventListener("abort", onStop);
+    },
+  };
+}
+
 export class TailscaleMeshModule implements Module {
   readonly name = "TailscaleMesh";
   readonly dependsOn = ["Config", "WindowManager"];
@@ -136,7 +178,6 @@ export class TailscaleMeshModule implements Module {
     | {
         readonly port: number;
         readonly allowLan: boolean;
-        readonly customHost?: string;
       }
     | undefined;
   #localEndpoints: ResolvedLocalEndpoints | undefined;
@@ -146,6 +187,7 @@ export class TailscaleMeshModule implements Module {
   #hubError: string | undefined;
   #inviteTimer: NodeJS.Timeout | undefined;
   #reconcileChain: Promise<void> = Promise.resolve();
+  #stopAbortController = new AbortController();
   #stopping = false;
 
   constructor(options: TailscaleMeshModuleOptions = {}) {
@@ -183,6 +225,7 @@ export class TailscaleMeshModule implements Module {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#stopping = false;
+    this.#stopAbortController = new AbortController();
 
     const onServerChange = (): void => {
       void this.#enqueueReconcile(async () => {
@@ -210,6 +253,7 @@ export class TailscaleMeshModule implements Module {
 
   async stop(): Promise<void> {
     this.#stopping = true;
+    this.#stopAbortController.abort(new Error("Tailscale Mesh stopping"));
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#clearInviteTimer();
     this.#invites.revoke();
@@ -261,28 +305,55 @@ export class TailscaleMeshModule implements Module {
     const command = commandSchema.parse(rawCommand);
     switch (command.op) {
       case "config.update": {
-        const current = this.#config();
-        const nextPort = command.patch.port ?? current.port;
-        const nextEnabled = command.patch.enabled ?? current.enabled;
-        const nextAllowLan = command.patch.allowLan ?? current.allowLan;
-        const nextCustomHost =
-          command.patch.customHost === null
-            ? undefined
-            : command.patch.customHost !== undefined
-              ? normalizeCustomHost(command.patch.customHost)
-              : current.customHost;
-
-        const updated: TailscaleMeshConfigState = {
-          enabled: nextEnabled,
-          port: nextPort,
-          allowLan: nextAllowLan,
-          ...(nextCustomHost ? { customHost: nextCustomHost } : {}),
-        };
-        this.#ctx?.config.update({ tailscaleMesh: updated });
-        if (!nextEnabled) {
-          this.#invites.revoke();
+        let customHostPatch:
+          | { readonly kind: "keep" }
+          | { readonly kind: "clear" }
+          | { readonly kind: "set"; readonly value: string };
+        if (command.patch.customHost === undefined) {
+          customHostPatch = { kind: "keep" };
+        } else if (command.patch.customHost === null) {
+          customHostPatch = { kind: "clear" };
+        } else {
+          if (hasHostControlChars(command.patch.customHost)) {
+            throw new Error("Custom host must not contain control characters.");
+          }
+          const trimmed = command.patch.customHost.trim();
+          if (!trimmed) {
+            customHostPatch = { kind: "clear" };
+          } else {
+            const normalized = normalizeCustomHost(trimmed);
+            if (!normalized || !isMeshReachableHost(normalized)) {
+              throw new Error(
+                "Custom host must be a valid LAN (192.168.x.x, 10.x.x.x, 172.16-31.x.x, *.local) or Tailscale host (100.64.0.0/10, fd7a:115c:a1e0::/48, or *.ts.net) without a URL scheme.",
+              );
+            }
+            customHostPatch = { kind: "set", value: normalized };
+          }
         }
+
         await this.#enqueueReconcile(async () => {
+          if (this.#stopping) return;
+          const current = this.#config();
+          const nextPort = command.patch.port ?? current.port;
+          const nextEnabled = command.patch.enabled ?? current.enabled;
+          const nextAllowLan = command.patch.allowLan ?? current.allowLan;
+          const nextCustomHost =
+            customHostPatch.kind === "clear"
+              ? undefined
+              : customHostPatch.kind === "set"
+                ? customHostPatch.value
+                : current.customHost;
+
+          const updated: TailscaleMeshConfigState = {
+            enabled: nextEnabled,
+            port: nextPort,
+            allowLan: nextAllowLan,
+            ...(nextCustomHost ? { customHost: nextCustomHost } : {}),
+          };
+          this.#ctx?.config.update({ tailscaleMesh: updated });
+          if (!nextEnabled) {
+            this.#invites.revoke();
+          }
           await Promise.all([
             this.#refreshLocalEndpoints(),
             this.#refreshTailscale(),
@@ -309,41 +380,41 @@ export class TailscaleMeshModule implements Module {
             this.#refreshTailscale(),
           ]);
           await this.#reconcileGateway();
-        });
-        const current = this.state();
-        if (current.mode !== "local_hub") {
-          throw new Error(
-            "Only a device hosting its own local LingerX Hub can create join invites.",
-          );
-        }
-        if (!current.hubRunning) {
-          throw new Error(
-            "Enable Multi-Device Hub before creating a join invite.",
-          );
-        }
-        let hubUrl: string | undefined;
-        if (command.hubUrl) {
-          hubUrl = current.hubUrls.find((candidate) =>
-            sameOrigin(candidate, command.hubUrl!),
-          );
-          if (!hubUrl) {
+          const current = this.state();
+          if (current.mode !== "local_hub") {
             throw new Error(
-              "The selected Hub address is not active on this device.",
+              "Only a device hosting its own local LingerX Hub can create join invites.",
             );
           }
-        } else {
-          hubUrl = current.hubUrls[0];
-        }
-        if (!hubUrl) {
-          throw new Error(
-            current.config.allowLan
-              ? "No LAN or Tailscale address was detected on this device. Connect to a local network or set a custom host first."
-              : "No Tailscale address was detected on this device. Enable LAN access, connect Tailscale, or set a custom host first.",
-          );
-        }
-        this.#invites.create({
-          hubUrl,
-          hostName: this.#hostName(),
+          if (!current.hubRunning) {
+            throw new Error(
+              "Enable Multi-Device Hub before creating a join invite.",
+            );
+          }
+          let hubUrl: string | undefined;
+          if (command.hubUrl) {
+            hubUrl = current.hubUrls.find((candidate) =>
+              sameOrigin(candidate, command.hubUrl!),
+            );
+            if (!hubUrl) {
+              throw new Error(
+                "The selected Hub address is not active on this device.",
+              );
+            }
+          } else {
+            hubUrl = current.hubUrls[0];
+          }
+          if (!hubUrl) {
+            throw new Error(
+              current.config.allowLan
+                ? "No LAN or Tailscale address was detected on this device. Connect to a local network or set a custom host first."
+                : "No Tailscale address was detected on this device. Enable LAN access, connect Tailscale, or set a custom host first.",
+            );
+          }
+          this.#invites.create({
+            hubUrl,
+            hostName: this.#hostName(),
+          });
         });
         return this.state();
       }
@@ -366,12 +437,12 @@ export class TailscaleMeshModule implements Module {
       }
 
       case "hub.join": {
-        await this.#joinHub(command.target);
+        await this.#enqueueReconcile(() => this.#joinHub(command.target));
         return this.state();
       }
 
       case "hub.leaveToLocal": {
-        await this.#leaveToLocal();
+        await this.#enqueueReconcile(() => this.#leaveToLocal());
         return this.state();
       }
     }
@@ -379,11 +450,18 @@ export class TailscaleMeshModule implements Module {
 
   #config(): TailscaleMeshConfigState {
     const stored = this.#ctx?.config.get().tailscaleMesh;
+    const normalizedCustomHost = stored?.customHost
+      ? normalizeCustomHost(stored.customHost)
+      : undefined;
+    const validCustomHost =
+      normalizedCustomHost && isMeshReachableHost(normalizedCustomHost)
+        ? normalizedCustomHost
+        : undefined;
     return {
       enabled: stored?.enabled ?? DEFAULT_TAILSCALE_MESH_CONFIG.enabled,
       port: stored?.port ?? DEFAULT_TAILSCALE_MESH_CONFIG.port,
       allowLan: stored?.allowLan ?? DEFAULT_TAILSCALE_MESH_CONFIG.allowLan,
-      ...(stored?.customHost ? { customHost: stored.customHost } : {}),
+      ...(validCustomHost ? { customHost: validCustomHost } : {}),
     };
   }
 
@@ -497,8 +575,7 @@ export class TailscaleMeshModule implements Module {
     if (
       this.#gateway &&
       this.#gateway.port() === config.port &&
-      this.#gatewayConfig?.allowLan === config.allowLan &&
-      this.#gatewayConfig?.customHost === config.customHost
+      this.#gatewayConfig?.allowLan === config.allowLan
     ) {
       return;
     }
@@ -514,7 +591,7 @@ export class TailscaleMeshModule implements Module {
       ...(this.#options.bindHost ? { bindHost: this.#options.bindHost } : {}),
       port: config.port,
       hostName: () => this.#hostName(),
-      ...(config.customHost ? { customHost: config.customHost } : {}),
+      getCustomHost: () => this.#config().customHost,
       getUpstreamOrigin: () => this.#upstreamOrigin(),
       ...(this.#options.discoverAddresses
         ? { getAddresses: this.#options.discoverAddresses }
@@ -546,7 +623,6 @@ export class TailscaleMeshModule implements Module {
       this.#gatewayConfig = {
         port: config.port,
         allowLan: config.allowLan,
-        ...(config.customHost ? { customHost: config.customHost } : {}),
       };
       this.#hubError = undefined;
       this.#ctx?.log.info("tailscale_mesh.hub_started", {
@@ -608,7 +684,39 @@ export class TailscaleMeshModule implements Module {
     }
   }
 
+  #ownHubHosts(currentState: TailscaleMeshState): ReadonlySet<string> {
+    const hosts = new Set<string>();
+    const addUrl = (rawUrl: string): void => {
+      const host = normalizeUrlHost(rawUrl);
+      if (host) hosts.add(host);
+    };
+    const addHost = (rawHost: string | undefined): void => {
+      if (!rawHost) return;
+      addUrl(formatMeshUrl(rawHost.trim(), 80, "http"));
+    };
+
+    if (currentState.hubRunning) {
+      for (const ownUrl of currentState.hubUrls) {
+        addUrl(ownUrl);
+      }
+    }
+    if (currentState.hubRunning || currentState.mode === "local_hub") {
+      addHost(this.#tailscale.dnsName);
+      for (const ip of this.#tailscale.addresses) {
+        addHost(ip);
+      }
+      for (const ip of this.#lanAddresses) {
+        addHost(ip);
+      }
+      addHost(currentState.config.customHost);
+    }
+    return hosts;
+  }
+
   async #joinHub(rawTarget: string): Promise<void> {
+    if (this.#stopping) {
+      throw new Error("Tailscale Mesh module is stopping.");
+    }
     const parsed = parseMeshJoinTarget(rawTarget);
     if (!parsed) {
       throw new Error(
@@ -628,10 +736,9 @@ export class TailscaleMeshModule implements Module {
       );
     }
     const currentState = this.state();
-    if (
-      currentState.hubRunning &&
-      currentState.hubUrls.some((ownUrl) => sameOrigin(ownUrl, hubUrl))
-    ) {
+    const targetHost = normalizeUrlHost(hubUrl);
+    const ownHosts = this.#ownHubHosts(currentState);
+    if (targetHost && ownHosts.has(targetHost)) {
       throw new Error("This address belongs to this device's own LingerX Hub.");
     }
 
@@ -640,6 +747,9 @@ export class TailscaleMeshModule implements Module {
         hubUrl,
         parsed.kind === "invite" ? parsed.invite.hostName : undefined,
       );
+      if (this.#stopping) {
+        throw new Error("Tailscale Mesh module is stopping.");
+      }
       if (!confirmed) {
         return;
       }
@@ -647,16 +757,25 @@ export class TailscaleMeshModule implements Module {
 
     // Verify reachability over Tailscale before switching the active server.
     let healthOk: boolean;
+    const healthAbort = createAbortSignal(
+      DEFAULT_HEALTH_TIMEOUT_MS,
+      this.#stopAbortController.signal,
+    );
     try {
       const response = await this.#fetcher(new URL("/healthz", hubUrl), {
         method: "GET",
         redirect: "error",
-        signal: AbortSignal.timeout(DEFAULT_HEALTH_TIMEOUT_MS),
+        signal: healthAbort.signal,
       });
       healthOk = response.ok;
       await response.body?.cancel();
     } catch {
       healthOk = false;
+    } finally {
+      healthAbort.cleanup();
+    }
+    if (this.#stopping) {
+      throw new Error("Tailscale Mesh module is stopping.");
     }
     if (!healthOk) {
       throw new Error(
@@ -666,19 +785,32 @@ export class TailscaleMeshModule implements Module {
 
     let mintedCookie: string | undefined;
     if (parsed.kind === "invite") {
-      const redeemResponse = await this.#fetcher(
-        new URL("/__mesh/redeem", hubUrl),
-        {
-          method: "POST",
-          headers: {
-            accept: "application/json",
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ code: parsed.invite.code }),
-          redirect: "error",
-          signal: AbortSignal.timeout(DEFAULT_REDEEM_TIMEOUT_MS),
-        },
+      const redeemAbort = createAbortSignal(
+        DEFAULT_REDEEM_TIMEOUT_MS,
+        this.#stopAbortController.signal,
       );
+      let redeemResponse: Response;
+      try {
+        redeemResponse = await this.#fetcher(
+          new URL("/__mesh/redeem", hubUrl),
+          {
+            method: "POST",
+            headers: {
+              accept: "application/json",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ code: parsed.invite.code }),
+            redirect: "error",
+            signal: redeemAbort.signal,
+          },
+        );
+      } finally {
+        redeemAbort.cleanup();
+      }
+      if (this.#stopping) {
+        await redeemResponse.body?.cancel();
+        throw new Error("Tailscale Mesh module is stopping.");
+      }
       if (!redeemResponse.ok) {
         await redeemResponse.body?.cancel();
         throw new Error(
@@ -701,6 +833,10 @@ export class TailscaleMeshModule implements Module {
       mintedCookie = payload.session_cookie.trim();
     }
 
+    if (this.#stopping) {
+      throw new Error("Tailscale Mesh module is stopping.");
+    }
+
     // Stop sharing this machine as a Hub while acting as a remote Spoke.
     const currentConfig = this.#config();
     if (currentConfig.enabled) {
@@ -709,12 +845,13 @@ export class TailscaleMeshModule implements Module {
       });
     }
     this.#invites.revoke();
-    await this.#enqueueReconcile(async () => {
-      await this.#reconcileGateway();
-    });
+    await this.#reconcileGateway();
 
     if (mintedCookie && this.#options.setSessionCookie) {
       await this.#options.setSessionCookie(hubUrl, mintedCookie);
+    }
+    if (this.#stopping) {
+      throw new Error("Tailscale Mesh module is stopping.");
     }
 
     const windows = this.#ctx?.get<WindowManagerModule>("WindowManager");
@@ -726,25 +863,27 @@ export class TailscaleMeshModule implements Module {
       this.#options.triggerEnroll?.();
     }
 
-    await this.#enqueueReconcile(async () => {
-      await this.#refreshLocalEndpoints();
-      this.#notifyState();
-    });
+    await this.#refreshLocalEndpoints();
+    this.#notifyState();
   }
 
   async #leaveToLocal(): Promise<void> {
+    if (this.#stopping) {
+      throw new Error("Tailscale Mesh module is stopping.");
+    }
     const local = this.#options.localServer;
     if (!local || !(await local.hasLocalInstance())) {
       throw new Error(
         "No local LingerX installation was found on this device.",
       );
     }
+    if (this.#stopping) {
+      throw new Error("Tailscale Mesh module is stopping.");
+    }
     await local.switchToLocalServer();
-    await this.#enqueueReconcile(async () => {
-      await this.#refreshLocalEndpoints();
-      await this.#reconcileGateway();
-      this.#notifyState();
-    });
+    await this.#refreshLocalEndpoints();
+    await this.#reconcileGateway();
+    this.#notifyState();
   }
 
   #syncInviteTimer(): void {

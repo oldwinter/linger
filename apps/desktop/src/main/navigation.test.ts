@@ -6,6 +6,7 @@ import {
   allowDefaultSessionRequest,
   allowSubframeNavigation,
   framableHeaders,
+  isLocalNetworkHost,
   refusesFraming,
   navigationDecision,
   parseServerUrl,
@@ -206,6 +207,33 @@ describe("window policy", () => {
     expect(parseServerUrl("http://onlyone.ts.net:48220")).toBeUndefined();
     expect(parseServerUrl("http://linger.example.com")).toBeUndefined();
     expect(parseServerUrl("http://127.0.0.1:3000/\r\n")).toBeUndefined();
+
+    // IPv6 ULA (0xfc00..0xfdff) and link-local (0xfe80..0xfebf) must be parsed as 16-bit groups,
+    // not string prefixes: fc::1 (0x00fc), fd::1 (0x00fd), fe8::1 (0x0fe8), and fec0::1 are NOT local.
+    expect(isLocalNetworkHost("fd::1")).toBe(false);
+    expect(isLocalNetworkHost("fc::1")).toBe(false);
+    expect(isLocalNetworkHost("fc0::1")).toBe(false);
+    expect(isLocalNetworkHost("fd7::1")).toBe(false);
+    expect(isLocalNetworkHost("fe8::1")).toBe(false);
+    expect(isLocalNetworkHost("fec0::1")).toBe(false);
+    expect(isLocalNetworkHost("fc00::1")).toBe(true);
+    expect(isLocalNetworkHost("fd12:3456::1")).toBe(true);
+    expect(isLocalNetworkHost("fdff::1")).toBe(true);
+    expect(isLocalNetworkHost("fe80::1")).toBe(true);
+    expect(isLocalNetworkHost("febf::1")).toBe(true);
+    expect(isLocalNetworkHost("::1")).toBe(true);
+    expect(parseServerUrl("http://[fd::1]:8080")).toBeUndefined();
+    expect(parseServerUrl("http://[fc::1]:8080")).toBeUndefined();
+    expect(parseServerUrl("http://[fec0::1]:8080")).toBeUndefined();
+    expect(parseServerUrl("http://[fd12:3456::1]:8080")).toBe(
+      "http://[fd12:3456::1]:8080",
+    );
+    expect(parseServerUrl("http://[fe80::1]:8080")).toBe(
+      "http://[fe80::1]:8080",
+    );
+    expect(parseServerUrl("http://[febf::1]:8080")).toBe(
+      "http://[febf::1]:8080",
+    );
   });
 
   it("never treats opaque origins or control characters as same-origin", () => {

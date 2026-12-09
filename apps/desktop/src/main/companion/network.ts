@@ -14,12 +14,40 @@ export interface HostValidationOptions {
 }
 
 const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+// Rejects C0 controls (\x00-\x1f), DEL (\x7f), and C1 controls (\x80-\x9f).
+// eslint-disable-next-line no-control-regex
+const HOST_CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f-\x9f]/u;
+
+export function hasHostControlChars(value: string): boolean {
+  return HOST_CONTROL_CHAR_PATTERN.test(value);
+}
 
 export function isValidDnsName(value: string): boolean {
   if (!value || value.length > 253) return false;
   const trimmed = value.endsWith(".") ? value.slice(0, -1) : value;
   if (!trimmed) return false;
   return trimmed.split(".").every((label) => DNS_LABEL_PATTERN.test(label));
+}
+
+function parseIpv6FirstHextet(ip: string): number | undefined {
+  if (!net.isIPv6(ip)) return undefined;
+  const lower = ip.toLowerCase();
+  if (lower.startsWith("::")) return 0;
+  const first = lower.split(":", 1)[0];
+  if (!first || !/^[0-9a-f]{1,4}$/u.test(first)) return undefined;
+  return Number.parseInt(first, 16);
+}
+
+// IPv6 Unique Local Addresses (`fc00::/7`: first 16-bit group `0xfc00`–`0xfdff`).
+export function isIpv6Ula(ip: string): boolean {
+  const first = parseIpv6FirstHextet(ip);
+  return first !== undefined && first >= 0xfc00 && first <= 0xfdff;
+}
+
+// IPv6 Link-Local Unicast (`fe80::/10`: first 16-bit group `0xfe80`–`0xfebf`).
+export function isIpv6LinkLocal(ip: string): boolean {
+  const first = parseIpv6FirstHextet(ip);
+  return first !== undefined && first >= 0xfe80 && first <= 0xfebf;
 }
 
 export function isIpv4Loopback(ip: string): boolean {
@@ -117,7 +145,7 @@ export function isPrivateLanIpv6(ip: string): boolean {
   if (!net.isIPv6(ip)) return false;
   const lower = ip.toLowerCase();
   if (isTailscaleIpv6(lower)) return false;
-  return lower.startsWith("fc") || lower.startsWith("fd");
+  return isIpv6Ula(lower);
 }
 
 // Multicast DNS local hostnames (`<host>.local`).
@@ -150,13 +178,7 @@ export function isMeshReachableHost(hostname: string): boolean {
 
 function isIpv6LinkLocalOrLoopback(ip: string): boolean {
   const lower = ip.toLowerCase();
-  return (
-    lower === "::1" ||
-    lower.startsWith("fe80:") ||
-    lower.startsWith("fe90:") ||
-    lower.startsWith("fea0:") ||
-    lower.startsWith("feb0:")
-  );
+  return lower === "::1" || isIpv6LinkLocal(lower);
 }
 
 function lanPriority(ip: string): number {
@@ -212,8 +234,12 @@ export function discoverAddresses(
   return { lan, tailscale, allIps };
 }
 
+function isValidHostToken(host: string): boolean {
+  return net.isIPv4(host) || isValidDnsName(host);
+}
+
 export function extractHostName(rawHost: string | undefined): string | null {
-  if (!rawHost) return null;
+  if (!rawHost || hasHostControlChars(rawHost)) return null;
   const trimmed = rawHost.trim();
   if (!trimmed || trimmed.length > 260) return null;
   if (/[\s/@\\?#,]/u.test(trimmed)) return null;
@@ -237,10 +263,11 @@ export function extractHostName(rawHost: string | undefined): string | null {
     const portSuffix = trimmed.slice(colonIdx);
     if (!isValidPortSuffix(portSuffix)) return null;
     const hostPart = trimmed.slice(0, colonIdx).toLowerCase();
-    return hostPart || null;
+    return hostPart && isValidHostToken(hostPart) ? hostPart : null;
   }
 
-  return trimmed.toLowerCase();
+  const hostPart = trimmed.toLowerCase();
+  return isValidHostToken(hostPart) ? hostPart : null;
 }
 
 function isValidPortSuffix(suffix: string): boolean {
@@ -254,9 +281,16 @@ function isValidPortSuffix(suffix: string): boolean {
 export function normalizeCustomHost(
   raw: string | undefined,
 ): string | undefined {
-  if (!raw) return undefined;
-  const extracted = extractHostName(raw);
-  return extracted ?? undefined;
+  if (!raw || hasHostControlChars(raw)) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 260) return undefined;
+  if (net.isIPv6(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  const extracted = extractHostName(trimmed);
+  if (!extracted) return undefined;
+  const bare = extracted.endsWith(".") ? extracted.slice(0, -1) : extracted;
+  return bare || undefined;
 }
 
 export function isAllowedHostHeader(

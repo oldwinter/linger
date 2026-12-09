@@ -4,6 +4,8 @@
 import { isIP } from "node:net";
 
 import {
+  isIpv6LinkLocal,
+  isIpv6Ula,
   isLocalMdnsName,
   isTailscaleDnsName,
   isTailscaleIpv4,
@@ -470,12 +472,7 @@ export const isLocalNetworkHost = (hostname: string): boolean => {
     );
   }
   if (isIP(host) === 6) {
-    return (
-      host === "::1" ||
-      host.startsWith("fc") ||
-      host.startsWith("fd") ||
-      host.startsWith("fe80")
-    );
+    return host === "::1" || isIpv6Ula(host) || isIpv6LinkLocal(host);
   }
   return false;
 };

@@ -4,12 +4,16 @@ import { describe, expect, it } from "vitest";
 
 import {
   discoverAddresses,
+  extractHostName,
   isBenchmarkOrProxyTunIpv4,
+  isIpv6LinkLocal,
+  isIpv6Ula,
   isLocalMdnsName,
   isMeshReachableHost,
   isPrivateLanHost,
   isPrivateLanIpv6,
   isVirtualOrNonLanInterface,
+  normalizeCustomHost,
 } from "./network.js";
 
 function iface(
@@ -136,5 +140,85 @@ describe("companion network address discovery", () => {
     expect(isMeshReachableHost("mac-mini.tail1234.ts.net")).toBe(true);
     expect(isMeshReachableHost("example.com")).toBe(false);
     expect(isMeshReachableHost("1.1.1.1")).toBe(false);
+  });
+
+  it("enforces strict DNS/IP and control-character validation in extractHostName and normalizeCustomHost", () => {
+    // Valid DNS hostnames, IPv4, and bracketed IPv6 with optional ports.
+    expect(extractHostName("mac-mini.tail1234.ts.net")).toBe(
+      "mac-mini.tail1234.ts.net",
+    );
+    expect(extractHostName("MAC-MINI.LOCAL.:48220")).toBe("mac-mini.local.");
+    expect(extractHostName("100.64.10.1:48220")).toBe("100.64.10.1");
+    expect(extractHostName("[fd7a:115c:a1e0::1]:48220")).toBe(
+      "fd7a:115c:a1e0::1",
+    );
+    // Unbracketed IPv6 is invalid in HTTP Host headers, but allowed in normalizeCustomHost.
+    expect(extractHostName("fd7a:115c:a1e0::1")).toBeNull();
+    expect(normalizeCustomHost("fd7a:115c:a1e0::1")).toBe("fd7a:115c:a1e0::1");
+    expect(normalizeCustomHost("[fd7a:115c:a1e0::1]:48220")).toBe(
+      "fd7a:115c:a1e0::1",
+    );
+    expect(normalizeCustomHost("Mac-Mini.Tail1234.ts.net.")).toBe(
+      "mac-mini.tail1234.ts.net",
+    );
+
+    // Rejects shell/PowerShell metacharacters, URL schemes, control chars (C0/C1/DEL), and malformed DNS labels.
+    for (const malicious of [
+      "hub';id;echo'",
+      "hub$(id)",
+      "hub`id`",
+      "hub|id",
+      "hub&whoami",
+      'hub"quote"',
+      "hub\x00.ts.net",
+      "hub\x1f.ts.net",
+      "hub\x7f.ts.net",
+      "hub\u0080.ts.net",
+      "hub\u0085.ts.net",
+      "hub\u009f.ts.net",
+      "mac.tail123.ts.net\r\n",
+      "\tmac.tail123.ts.net",
+      "https://mac.tail123.ts.net",
+      "http://100.64.10.1:48220",
+      "100.64.10.1:48220;id",
+      "-leading-dash.ts.net",
+      "trailing-dash-.ts.net",
+      "double..dot.ts.net",
+      "under_score.ts.net",
+      ".",
+    ]) {
+      expect(extractHostName(malicious)).toBeNull();
+      expect(normalizeCustomHost(malicious)).toBeUndefined();
+    }
+  });
+
+  it("parses IPv6 first 16-bit group for ULA (fc00::/7) and link-local (fe80::/10)", () => {
+    // True ULA (0xfc00..0xfdff)
+    expect(isIpv6Ula("fc00::1")).toBe(true);
+    expect(isIpv6Ula("fd00::1")).toBe(true);
+    expect(isIpv6Ula("fdff:ffff::1")).toBe(true);
+    expect(isIpv6Ula("fd7a:115c:a1e0::1")).toBe(true);
+
+    // Non-ULA addresses whose first hextet only starts with "fc"/"fd" as strings (0x00fc, 0x00fd, 0x0fc0, 0x0fd0)
+    for (const nonUla of [
+      "fc::1",
+      "fd::1",
+      "fc0::1",
+      "fd0::1",
+      "fe00::1",
+      "::fc00:1",
+    ]) {
+      expect(isIpv6Ula(nonUla)).toBe(false);
+      expect(isPrivateLanIpv6(nonUla)).toBe(false);
+      expect(isPrivateLanHost(nonUla)).toBe(false);
+      expect(isMeshReachableHost(nonUla)).toBe(false);
+    }
+
+    // Link-local (0xfe80..0xfebf)
+    expect(isIpv6LinkLocal("fe80::1")).toBe(true);
+    expect(isIpv6LinkLocal("febf:ffff::1")).toBe(true);
+    expect(isIpv6LinkLocal("fe8::1")).toBe(false);
+    expect(isIpv6LinkLocal("fe7f::1")).toBe(false);
+    expect(isIpv6LinkLocal("fec0::1")).toBe(false);
   });
 });

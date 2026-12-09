@@ -12,6 +12,7 @@ import {
   isTailscaleDnsName,
   isTailscaleIpv4,
   isTailscaleIpv6,
+  normalizeCustomHost,
   type DiscoveredAddresses,
 } from "../companion/network.js";
 
@@ -126,7 +127,7 @@ function parseNode(
   fallbackId: string,
   self: boolean,
 ): TailscalePeerView | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const ip = pickTailscaleIp(raw.TailscaleIPs);
   if (!ip) return undefined;
   const rawDns = stripTrailingDot(raw.DNSName);
@@ -157,7 +158,9 @@ export function parseTailscaleStatusJson(
   let parsed: RawTailscaleStatus;
   try {
     const json: unknown = JSON.parse(stdout);
-    if (!json || typeof json !== "object") return undefined;
+    if (!json || typeof json !== "object" || Array.isArray(json)) {
+      return undefined;
+    }
     parsed = json;
   } catch {
     return undefined;
@@ -182,7 +185,11 @@ export function parseTailscaleStatusJson(
   });
 
   const peers: TailscalePeerView[] = [];
-  if (parsed.Peer && typeof parsed.Peer === "object") {
+  if (
+    parsed.Peer &&
+    typeof parsed.Peer === "object" &&
+    !Array.isArray(parsed.Peer)
+  ) {
     for (const [key, rawPeer] of Object.entries(parsed.Peer)) {
       const peer = parseNode(rawPeer, key, false);
       if (peer) peers.push(peer);
@@ -283,7 +290,7 @@ export function buildHubReachableEndpoints(input: {
       endpoints.push({ url, kind });
     }
   };
-  add(input.customHost, "custom");
+  add(normalizeCustomHost(input.customHost), "custom");
   add(input.tailscale.dnsName, "tailscale");
   for (const ip of input.tailscale.addresses) {
     add(ip, "tailscale");

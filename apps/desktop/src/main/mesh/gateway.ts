@@ -6,6 +6,7 @@ import type { Duplex } from "node:stream";
 import {
   discoverAddresses,
   extractHostName,
+  hasHostControlChars,
   isAllowedHostHeader,
   isPrivateLanIpv6,
   isRfc1918Ipv4,
@@ -30,10 +31,13 @@ export interface TailscaleMeshGatewayOptions {
   readonly port: number;
   readonly hostName: () => string;
   readonly customHost?: string;
+  readonly getCustomHost?: () => string | undefined;
   readonly hostname?: string;
   readonly getUpstreamOrigin: () => string | undefined;
   readonly getAddresses?: () => DiscoveredAddresses;
   readonly getTailscaleDnsName?: () => string | undefined;
+  /** Test-only override for resolving the remote peer IP of an incoming request. */
+  readonly getPeerIp?: (req: IncomingMessage) => string | undefined;
   readonly invites: MeshInviteManager;
   readonly mintSession: () => Promise<string | undefined>;
   readonly onConnectionsChanged?: () => void;
@@ -48,11 +52,17 @@ export interface TailscaleMeshGatewayOptions {
 export function normalizeRemoteIp(raw: string | undefined): string {
   if (!raw) return "";
   const trimmed = raw.trim().toLowerCase();
-  if (trimmed.startsWith("::ffff:")) {
-    return trimmed.slice("::ffff:".length);
-  }
   const zoneIdx = trimmed.indexOf("%");
-  return zoneIdx === -1 ? trimmed : trimmed.slice(0, zoneIdx);
+  const withoutZone = zoneIdx === -1 ? trimmed : trimmed.slice(0, zoneIdx);
+  if (withoutZone.startsWith("::ffff:")) {
+    return withoutZone.slice("::ffff:".length);
+  }
+  return withoutZone;
+}
+
+export function isLoopbackPeerIp(rawIp: string | undefined): boolean {
+  const ip = normalizeRemoteIp(rawIp);
+  return ip === "127.0.0.1" || ip === "::1";
 }
 
 export interface MeshPeerIpPolicy {
@@ -86,7 +96,19 @@ function isLoopbackHostname(hostname: string): boolean {
   return LOOPBACK_HOSTS.has(hostname.trim().toLowerCase());
 }
 
-function incomingScheme(req: IncomingMessage): "http" | "https" {
+/**
+ * Determines the effective external scheme for an incoming request.
+ * Only trusts `X-Forwarded-Proto: https` when the TCP peer is loopback
+ * (`127.0.0.1` / `::1` / `::ffff:127.0.0.1`, e.g. local `tailscale serve`).
+ * Direct remote peers on the plain-HTTP gateway are always treated as `http`.
+ */
+export function incomingScheme(
+  req: Pick<IncomingMessage, "headers">,
+  peerIp: string,
+): "http" | "https" {
+  if (!isLoopbackPeerIp(peerIp)) {
+    return "http";
+  }
   const forwardedProto = req.headers["x-forwarded-proto"];
   const raw = Array.isArray(forwardedProto)
     ? forwardedProto[0]
@@ -141,6 +163,32 @@ export function rewriteEnrollmentGatewayUrl(
   return JSON.stringify(record);
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function normalizeSafePublicOrigin(rawOrigin: string): string | undefined {
+  if (!rawOrigin || hasHostControlChars(rawOrigin)) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawOrigin);
+  } catch {
+    return undefined;
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname !== "/" ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    !extractHostName(parsed.host)
+  ) {
+    return undefined;
+  }
+  return parsed.origin;
+}
+
 /**
  * Rewrites loopback web origins inside `/install/linger-computer.{sh,ps1}`
  * scripts fetched over the Tailscale Mesh Gateway so headless CLI computers
@@ -157,18 +205,33 @@ export function rewriteInstallScriptOrigin(
   } catch {
     return scriptText;
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return scriptText;
+  }
+  const safePublicOrigin = normalizeSafePublicOrigin(publicOrigin);
+  if (!safePublicOrigin) {
+    return scriptText;
+  }
+  const portSuffix = parsed.port !== "" ? `:${parsed.port}` : "";
   const variants = new Set<string>([
     parsed.origin,
-    `http://localhost:${parsed.port}`,
-    `http://127.0.0.1:${parsed.port}`,
+    `${parsed.protocol}//localhost${portSuffix}`,
+    `${parsed.protocol}//127.0.0.1${portSuffix}`,
   ]);
-  let rewritten = scriptText;
-  for (const variant of variants) {
-    if (variant) {
-      rewritten = rewritten.replaceAll(variant, publicOrigin);
-    }
+  if (parsed.port === "") {
+    const defaultPort = parsed.protocol === "https:" ? "443" : "80";
+    variants.add(`${parsed.protocol}//localhost:${defaultPort}`);
+    variants.add(`${parsed.protocol}//127.0.0.1:${defaultPort}`);
   }
-  return rewritten;
+  const orderedVariants = [...variants]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  if (orderedVariants.length === 0) return scriptText;
+  const pattern = new RegExp(
+    `(?:${orderedVariants.map(escapeRegExp).join("|")})(?![A-Za-z0-9._:-])`,
+    "gu",
+  );
+  return scriptText.replace(pattern, () => safePublicOrigin);
 }
 
 const ENROLLMENT_EXCHANGE_RE =
@@ -217,15 +280,19 @@ async function readBoundedBody(
   });
 }
 
+type UpstreamBodyResult =
+  | { readonly ok: true; readonly body: Buffer }
+  | { readonly ok: false; readonly reason: "too_large" | "aborted" };
+
 function readUpstreamBody(
   reply: IncomingMessage,
   maxBytes: number,
-): Promise<Buffer | undefined> {
+): Promise<UpstreamBodyResult> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
-    const finish = (value: Buffer | undefined): void => {
+    const finish = (value: UpstreamBodyResult): void => {
       if (settled) return;
       settled = true;
       resolve(value);
@@ -234,13 +301,25 @@ function readUpstreamBody(
       total += chunk.length;
       if (total > maxBytes) {
         reply.destroy();
-        finish(undefined);
+        finish({ ok: false, reason: "too_large" });
         return;
       }
       chunks.push(chunk);
     });
-    reply.on("end", () => finish(Buffer.concat(chunks)));
-    reply.on("error", () => finish(undefined));
+    reply.on("end", () => {
+      if (reply.complete) {
+        finish({ ok: true, body: Buffer.concat(chunks) });
+      } else {
+        finish({ ok: false, reason: "aborted" });
+      }
+    });
+    reply.on("aborted", () => finish({ ok: false, reason: "aborted" }));
+    reply.on("error", () => finish({ ok: false, reason: "aborted" }));
+    reply.on("close", () => {
+      if (!reply.complete) {
+        finish({ ok: false, reason: "aborted" });
+      }
+    });
   });
 }
 
@@ -381,17 +460,19 @@ export class TailscaleMeshGateway {
     const probedDns = this.#options
       .getTailscaleDnsName?.()
       ?.trim()
-      .toLowerCase();
+      .toLowerCase()
+      .replace(/\.$/u, "");
     if (probedDns && bareHost === probedDns) {
       return true;
     }
+    const customHost = this.#options.getCustomHost
+      ? this.#options.getCustomHost()
+      : this.#options.customHost;
     if (
       isAllowedHostHeader(hostHeader, {
         localIps: this.#localIps(),
         hostname: this.#hostname,
-        ...(this.#options.customHost
-          ? { customHost: this.#options.customHost }
-          : {}),
+        ...(customHost ? { customHost } : {}),
       })
     ) {
       return true;
@@ -407,7 +488,9 @@ export class TailscaleMeshGateway {
     readonly peerIp: string;
     readonly requestHost: string;
   } {
-    const peerIp = normalizeRemoteIp(req.socket.remoteAddress);
+    const peerIp = normalizeRemoteIp(
+      this.#options.getPeerIp?.(req) ?? req.socket.remoteAddress,
+    );
     if (
       !isAllowedMeshPeerIp(peerIp, {
         allowLoopback: this.#allowLoopbackPeers,
@@ -468,6 +551,9 @@ export class TailscaleMeshGateway {
     headers["x-forwarded-for"] = peerIp;
     headers["x-forwarded-host"] = requestHost;
     headers["x-forwarded-proto"] = scheme;
+    if (!isLoopbackPeerIp(peerIp)) {
+      delete headers.forwarded;
+    }
 
     // Normalize strictly same-origin `Origin` headers to the local upstream
     // origin so TeamHub's internal WS/CSRF checks accept genuine same-origin
@@ -529,7 +615,7 @@ export class TailscaleMeshGateway {
       return;
     }
 
-    const scheme = incomingScheme(req);
+    const scheme = incomingScheme(req, gate.peerIp);
     const publicOrigin = `${scheme}://${gate.requestHost}`;
     const shouldRewriteEnrollment =
       req.method === "POST" && ENROLLMENT_EXCHANGE_RE.test(pathname);
@@ -556,21 +642,33 @@ export class TailscaleMeshGateway {
       headers,
     });
 
+    const destroyDownstream = (): void => {
+      if (!res.destroyed) {
+        res.destroy();
+      }
+    };
+
     proxyReq.on("response", (reply) => {
       if (shouldRewriteEnrollment && reply.statusCode === 200) {
         void readUpstreamBody(reply, MAX_ENROLLMENT_EXCHANGE_BYTES).then(
-          (buffer) => {
-            if (!buffer) {
+          (result) => {
+            if (res.destroyed || res.writableEnded) return;
+            if (!result.ok) {
               if (!res.headersSent) {
                 sendJson(res, 502, {
                   ok: false,
-                  error: "UPSTREAM_RESPONSE_TOO_LARGE",
+                  error:
+                    result.reason === "too_large"
+                      ? "UPSTREAM_RESPONSE_TOO_LARGE"
+                      : "HUB_UPSTREAM_ABORTED",
                 });
+              } else {
+                destroyDownstream();
               }
               return;
             }
             const rewritten = rewriteEnrollmentGatewayUrl(
-              buffer.toString("utf8"),
+              result.body.toString("utf8"),
               gate.requestHost,
               scheme,
             );
@@ -589,16 +687,19 @@ export class TailscaleMeshGateway {
 
       if (shouldRewriteInstallScript && reply.statusCode === 200) {
         void readUpstreamBody(reply, MAX_INSTALL_SCRIPT_BYTES).then(
-          (buffer) => {
-            if (!buffer) {
+          (result) => {
+            if (res.destroyed || res.writableEnded) return;
+            if (!result.ok) {
               if (!res.headersSent) {
                 res.writeHead(502);
                 res.end();
+              } else {
+                destroyDownstream();
               }
               return;
             }
             const rewritten = rewriteInstallScriptOrigin(
-              buffer.toString("utf8"),
+              result.body.toString("utf8"),
               upstream.origin,
               publicOrigin,
             );
@@ -615,6 +716,19 @@ export class TailscaleMeshGateway {
         return;
       }
 
+      if (res.destroyed || res.writableEnded) {
+        reply.destroy();
+        return;
+      }
+
+      reply.on("aborted", destroyDownstream);
+      reply.on("error", destroyDownstream);
+      reply.on("close", () => {
+        if (!reply.complete) {
+          destroyDownstream();
+        }
+      });
+
       res.writeHead(
         reply.statusCode ?? 502,
         reply.statusMessage,
@@ -624,11 +738,26 @@ export class TailscaleMeshGateway {
     });
 
     proxyReq.on("error", () => {
+      if (res.destroyed || res.writableEnded) return;
       if (!res.headersSent) {
         sendJson(res, 502, { ok: false, error: "HUB_UPSTREAM_UNREACHABLE" });
       } else {
-        res.end();
+        destroyDownstream();
       }
+    });
+
+    req.on("error", () => {
+      proxyReq.destroy();
+      destroyDownstream();
+    });
+
+    req.on("aborted", () => {
+      proxyReq.destroy();
+      destroyDownstream();
+    });
+
+    res.on("error", () => {
+      proxyReq.destroy();
     });
 
     res.on("close", () => {
@@ -715,7 +844,7 @@ export class TailscaleMeshGateway {
       return;
     }
 
-    const scheme = incomingScheme(req);
+    const scheme = incomingScheme(req, gate.peerIp);
     const headers = this.#buildUpstreamHeaders(
       req,
       upstream,
@@ -732,7 +861,34 @@ export class TailscaleMeshGateway {
       headers,
     });
 
+    let settled = false;
+    const onPrematureClose = (): void => {
+      if (settled) return;
+      settled = true;
+      proxyReq.destroy();
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    };
+    socket.once("close", onPrematureClose);
+    // Node's http.Server creates sockets with allowHalfOpen=true, so a client
+    // disconnect before upgrade emits "end" without emitting "close" until we
+    // destroy the socket ourselves.
+    socket.once("end", onPrematureClose);
+    socket.on("error", () => {
+      if (!settled) {
+        onPrematureClose();
+      }
+    });
+
     proxyReq.on("upgrade", (reply, upstreamSocket, upstreamHead) => {
+      if (settled || socket.destroyed || socket.readableEnded) {
+        upstreamSocket.destroy();
+        return;
+      }
+      settled = true;
+      socket.off("close", onPrematureClose);
+      socket.off("end", onPrematureClose);
       this.#trackSocket(upstreamSocket);
       const lines = [
         `HTTP/1.1 101 ${reply.statusMessage ?? "Switching Protocols"}`,
@@ -748,18 +904,30 @@ export class TailscaleMeshGateway {
       upstreamSocket.pipe(socket).pipe(upstreamSocket);
       upstreamSocket.on("error", () => socket.destroy());
       upstreamSocket.on("close", () => socket.destroy());
+      socket.on("error", () => upstreamSocket.destroy());
       socket.on("close", () => upstreamSocket.destroy());
     });
 
     proxyReq.on("response", (reply) => {
+      settled = true;
+      socket.off("close", onPrematureClose);
+      socket.off("end", onPrematureClose);
       reply.resume();
-      socket.end(
-        `HTTP/1.1 ${reply.statusCode ?? 502} ${reply.statusMessage ?? "Bad Gateway"}\r\nconnection: close\r\n\r\n`,
-      );
+      if (!socket.destroyed) {
+        socket.end(
+          `HTTP/1.1 ${reply.statusCode ?? 502} ${reply.statusMessage ?? "Bad Gateway"}\r\nconnection: close\r\n\r\n`,
+        );
+      }
     });
 
-    proxyReq.on("error", () => socket.destroy());
-    socket.on("error", () => proxyReq.destroy());
+    proxyReq.on("error", () => {
+      settled = true;
+      socket.off("close", onPrematureClose);
+      socket.off("end", onPrematureClose);
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    });
     proxyReq.end();
   }
 }
