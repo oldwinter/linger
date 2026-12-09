@@ -76,13 +76,32 @@ func TestProperty_Ed25519IdentityKeyParsingAndTLSEnabled_d696855a7(t *testing.T)
 			t.Fatalf("expected error on non-Ed25519 PKCS#8 PEM")
 		}
 		badLen := rapid.IntRange(1, 80).Filter(func(n int) bool {
-			// Exclude 32 and 64 (valid hex key lengths) and 43 (86 hex chars, which
-			// is also valid 64-byte RawURLEncoding base64).
-			return n != ed25519.SeedSize && n != ed25519.PrivateKeySize && n != 43
+			return n != ed25519.SeedSize && n != ed25519.PrivateKeySize
 		}).Draw(t, "badLen")
 		badBytes := rapid.SliceOfN(rapid.Byte(), badLen, badLen).Draw(t, "badBytes")
 		if _, err := parseEd25519PrivateKey([]byte(hex.EncodeToString(badBytes))); err == nil {
 			t.Fatalf("expected error for wrong-length hex key (%d bytes)", badLen)
+		}
+
+		// Explicitly verify 86-char all-zero hex (43 bytes) is rejected rather than
+		// mis-decoded by base64.RawURLEncoding into a 64-byte all-zero key.
+		if _, err := parseEd25519PrivateKey([]byte(strings.Repeat("00", 43))); err == nil {
+			t.Fatalf("expected error for 86-char zero hex string")
+		}
+
+		// 64-byte raw Ed25519 private key with a corrupted public-key half must be rejected
+		// across base64url, standard base64, and hex encodings.
+		corrupted := append([]byte(nil), expected...)
+		flipIdx := rapid.IntRange(ed25519.SeedSize, ed25519.PrivateKeySize-1).Draw(t, "flipIdx")
+		corrupted[flipIdx] ^= 0xff
+		for i, encoded := range [][]byte{
+			[]byte(base64.RawURLEncoding.EncodeToString(corrupted)),
+			[]byte(base64.StdEncoding.EncodeToString(corrupted)),
+			[]byte(hex.EncodeToString(corrupted)),
+		} {
+			if _, err := parseEd25519PrivateKey(encoded); err == nil {
+				t.Fatalf("corrupted format %d accepted mismatched Ed25519 public-key half", i)
+			}
 		}
 
 		// TLSEnabled is true iff both TLSCertFile and TLSKeyFile are non-empty.

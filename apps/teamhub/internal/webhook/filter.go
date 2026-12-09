@@ -282,7 +282,7 @@ func scalarEqual(a, b any) bool {
 func validWhereScalar(v any) bool {
 	switch x := v.(type) {
 	case string:
-		return utf8.ValidString(x) && utf8.RuneCountInString(x) <= maxWhereValueRunes
+		return utf8.ValidString(x) && !strings.ContainsRune(x, '\x00') && utf8.RuneCountInString(x) <= maxWhereValueRunes
 	case bool:
 		return true
 	default:

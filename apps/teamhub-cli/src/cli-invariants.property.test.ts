@@ -266,7 +266,7 @@ describe("teamhub-cli property invariants (0ec2159c9, 1ca578d95, 780b7adf7, 9b70
       }
     });
 
-    it.skip("known live bug (780b7adf7): resolveCommandApproval returns inherited Object.prototype property instead of failing closed to 'judge'", () => {
+    it("resolveCommandApproval ignores inherited Object.prototype properties and fails closed to 'judge' (780b7adf7)", () => {
       // Confirmed shrunk counterexample: ["toString", false]
       // explicitNonReadOnlyCommandApprovals[definition.command.join(" ")] lacks Object.hasOwn(),
       // so Object.prototype keys return [Function toString] / Object.prototype instead of "judge".

@@ -461,7 +461,6 @@ func TestPropertyHerdrCoreWildcardAndCwdPrefixMatching(t *testing.T) {
 
 	t.Run("root_cwd_matches_cleaned_root_path", func(t *testing.T) {
 		t.Parallel()
-		t.Skip("confirmed live bug: MatchHerdrCoreCondition(&HerdrCoreRuleCondition{Cwd: \"/\"}, HerdrCoreTerminalRef{Cwd: \"/\"}) returns false because cleanActual strips trailing '/' from path.Clean(\"/\") to \"\" before checking strings.HasPrefix(cleanActual, \"/\")")
 		rapid.Check(t, func(t *rapid.T) {
 			rootExpr := rapid.SampledFrom([]string{"/", "//", "///", "/a/.."}).Draw(t, "rootExpr")
 			if !MatchHerdrCoreCondition(&HerdrCoreRuleCondition{Cwd: "/"}, HerdrCoreTerminalRef{Cwd: rootExpr}) {

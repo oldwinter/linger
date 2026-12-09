@@ -179,6 +179,21 @@ var (
 	}
 )
 
+const (
+	htmlAttrBeforeName = iota
+	htmlAttrName
+	htmlAttrAfterName
+	htmlAttrBeforeValue
+	htmlAttrValueQuoted
+	htmlAttrValueUnquoted
+	htmlAttrAfterQuotedValue
+	htmlAttrSelfClosing
+)
+
+func isHTMLWhitespace(ch byte) bool {
+	return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f'
+}
+
 // closeOpenHTMLContexts walks an HTML fragment and appends the minimal closing
 // delimiters (comment end, dangling tag/quote end, raw-text end tags, and open
 // container end tags) needed to ensure subsequent HTML renders visibly at body
@@ -257,29 +272,117 @@ func closeOpenHTMLContexts(fragment string) string {
 			var quote byte
 			closedTag := false
 			selfClosing := false
+			state := htmlAttrBeforeName
 			for j < n {
 				ch := fragment[j]
-				if quote != 0 {
+				switch state {
+				case htmlAttrBeforeName:
+					switch {
+					case isHTMLWhitespace(ch):
+						j++
+					case ch == '/':
+						state = htmlAttrSelfClosing
+						j++
+					case ch == '>':
+						closedTag = true
+						j++
+					default:
+						state = htmlAttrName
+						j++
+					}
+				case htmlAttrName:
+					switch {
+					case isHTMLWhitespace(ch):
+						state = htmlAttrAfterName
+						j++
+					case ch == '/':
+						state = htmlAttrSelfClosing
+						j++
+					case ch == '=':
+						state = htmlAttrBeforeValue
+						j++
+					case ch == '>':
+						closedTag = true
+						j++
+					default:
+						j++
+					}
+				case htmlAttrAfterName:
+					switch {
+					case isHTMLWhitespace(ch):
+						j++
+					case ch == '/':
+						state = htmlAttrSelfClosing
+						j++
+					case ch == '=':
+						state = htmlAttrBeforeValue
+						j++
+					case ch == '>':
+						closedTag = true
+						j++
+					default:
+						state = htmlAttrName
+						j++
+					}
+				case htmlAttrBeforeValue:
+					switch {
+					case isHTMLWhitespace(ch):
+						j++
+					case ch == '"' || ch == '\'':
+						quote = ch
+						state = htmlAttrValueQuoted
+						j++
+					case ch == '>':
+						closedTag = true
+						j++
+					default:
+						state = htmlAttrValueUnquoted
+						j++
+					}
+				case htmlAttrValueQuoted:
 					if ch == quote {
 						quote = 0
+						state = htmlAttrAfterQuotedValue
 					}
 					j++
-					continue
-				}
-				if ch == '"' || ch == '\'' {
-					quote = ch
-					j++
-					continue
-				}
-				if ch == '>' {
-					if j > nameStart && fragment[j-1] == '/' {
+				case htmlAttrValueUnquoted:
+					switch {
+					case isHTMLWhitespace(ch):
+						state = htmlAttrBeforeName
+						j++
+					case ch == '>':
+						closedTag = true
+						j++
+					default:
+						j++
+					}
+				case htmlAttrAfterQuotedValue:
+					switch {
+					case isHTMLWhitespace(ch):
+						state = htmlAttrBeforeName
+						j++
+					case ch == '/':
+						state = htmlAttrSelfClosing
+						j++
+					case ch == '>':
+						closedTag = true
+						j++
+					default:
+						state = htmlAttrName
+						j++
+					}
+				case htmlAttrSelfClosing:
+					if ch == '>' {
 						selfClosing = true
+						closedTag = true
+						j++
+					} else {
+						state = htmlAttrBeforeName
 					}
-					closedTag = true
-					j++
+				}
+				if closedTag {
 					break
 				}
-				j++
 			}
 			if !closedTag {
 				if quote != 0 {

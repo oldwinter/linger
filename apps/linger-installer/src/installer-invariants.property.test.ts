@@ -238,7 +238,7 @@ describe("linger-installer property invariants (d7f6f84e1, 9b702999b)", () => {
       );
     });
 
-    it.skip("known live bug (d7f6f84e1): validSessionControl throws ERR_INVALID_URL for ports 65536..99999 instead of returning false", async () => {
+    it("validSessionControl rejects out-of-range ports 65536..99999 without throwing or invoking fetch (d7f6f84e1)", async () => {
       // Confirmed shrunk counterexample: [65536, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]
       // validSessionControl matches 5-digit ports via /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/
       // and calls new URL(metadata.origin) without try/catch, throwing TypeError [ERR_INVALID_URL].

@@ -455,14 +455,16 @@ func stripUntrustedEventPreamble(instruction string) (string, bool) {
 	if !hasOnceWait && !hasWebhookFence {
 		return instruction, false
 	}
-	if idx := strings.LastIndex(trimmed, "</event>"); idx >= 0 {
-		rest := strings.TrimLeft(trimmed[idx+len("</event>"):], "\r\n")
-		// Drop the trailing single-line EventData system notice inserted by
-		// formatOnceWaitEventContext when present.
-		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-			candidate := strings.TrimSpace(rest[nl+1:])
-			if candidate != "" && !strings.Contains(candidate, "<untrusted_webhook_payload>") {
-				return candidate, true
+	if hasOnceWait && !hasWebhookFence {
+		if idx := strings.LastIndex(trimmed, "</event>"); idx >= 0 {
+			rest := strings.TrimLeft(trimmed[idx+len("</event>"):], "\r\n")
+			// Drop the trailing single-line EventData system notice inserted by
+			// formatOnceWaitEventContext when present.
+			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+				candidate := strings.TrimSpace(rest[nl+1:])
+				if candidate != "" && !isUntrustedExternalEventBody(candidate) {
+					return candidate, true
+				}
 			}
 		}
 	}

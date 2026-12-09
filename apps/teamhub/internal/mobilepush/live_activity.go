@@ -196,13 +196,9 @@ func SanitizeLiveActivityLabel(raw string) string {
 		return ""
 	}
 	valid := strings.ToValidUTF8(raw, "")
-	cleaned := liveActivityURLPattern.ReplaceAllString(valid, " ")
-	cleaned = liveActivityWindowsPathPattern.ReplaceAllString(cleaned, " ")
-	cleaned = liveActivityUnixRootPathRegex.ReplaceAllString(cleaned, " ")
-
 	var b strings.Builder
-	b.Grow(len(cleaned))
-	for _, r := range cleaned {
+	b.Grow(len(valid))
+	for _, r := range valid {
 		switch {
 		case r == '\n' || r == '\r' || r == '\t' || r == '\u2028' || r == '\u2029':
 			b.WriteByte(' ')
@@ -214,7 +210,10 @@ func SanitizeLiveActivityLabel(raw string) string {
 			b.WriteRune(r)
 		}
 	}
-	trimmed := strings.TrimSpace(liveActivityWhitespacePattern.ReplaceAllString(b.String(), " "))
+	cleaned := liveActivityURLPattern.ReplaceAllString(b.String(), " ")
+	cleaned = liveActivityWindowsPathPattern.ReplaceAllString(cleaned, " ")
+	cleaned = liveActivityUnixRootPathRegex.ReplaceAllString(cleaned, " ")
+	trimmed := strings.TrimSpace(liveActivityWhitespacePattern.ReplaceAllString(cleaned, " "))
 	if utf8.RuneCountInString(trimmed) <= maxLiveActivityLabelRunes {
 		return trimmed
 	}

@@ -35,13 +35,23 @@ function validSessionControl(
 ): { origin: string; controlToken: string } | undefined {
   if (
     typeof metadata.origin !== "string" ||
-    !/^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.test(metadata.origin) ||
-    new URL(metadata.origin).port === "" ||
-    Number(new URL(metadata.origin).port) > 65535 ||
     typeof metadata.controlToken !== "string" ||
     !/^[A-Za-z0-9_-]{43}$/.test(metadata.controlToken)
   )
     return undefined;
+  const match = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(
+    metadata.origin,
+  );
+  if (!match) return undefined;
+  const port = Number(match[1]);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(metadata.origin);
+  } catch {
+    return undefined;
+  }
+  if (parsed.port === "" || Number(parsed.port) !== port) return undefined;
   return { origin: metadata.origin, controlToken: metadata.controlToken };
 }
 function pidExited(pid: number): boolean {

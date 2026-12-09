@@ -217,21 +217,37 @@ export async function extractArchiveFallback(
     const limiter = createByteLimiter(
       () => maxBytes + entries * 1024 + TAR_OVERHEAD_BYTES,
     );
+    const failValidation = (err: Error): void => {
+      if (!validationError) {
+        validationError = err;
+      }
+      limiter.destroy(err);
+      extractor.abort(err);
+    };
     const extractor = extractTar({
       cwd: resolvedDest,
       strip,
       strict: true,
       preservePaths: false,
       onReadEntry: (entry) => {
+        if (validationError) return;
         const err = validateTarEntry(entry, resolvedDest, strip);
         if (err) {
-          validationError = err;
-          limiter.destroy(err);
-          extractor.abort(err);
+          failValidation(err);
         }
       },
       filter: (entryPath, entry) => {
-        if (validationError) return false;
+        if (validationError || limitError) return false;
+        if ("type" in entry) {
+          // Validate before any AppleDouble filter return so adversarial
+          // AppleDouble paths (traversal, reserved parents, colons, trailing
+          // spaces) fail closed instead of bypassing onReadEntry.
+          const err = validateTarEntry(entry, resolvedDest, strip);
+          if (err) {
+            failValidation(err);
+            return false;
+          }
+        }
         entries += 1;
         const size =
           "size" in entry && typeof entry.size === "number" ? entry.size : 0;

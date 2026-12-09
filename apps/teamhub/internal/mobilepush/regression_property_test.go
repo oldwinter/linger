@@ -209,7 +209,6 @@ func TestPropertyLiveActivitySanitizeGrantAndURL(t *testing.T) {
 
 // Regression commits: a8b03f40c
 func TestPropertyLiveActivitySanitizeLabelBidiURLAndPathSmuggling(t *testing.T) {
-	t.Skip("confirmed live bug: SanitizeLiveActivityLabel runs URL/path regexes before stripping BiDi/control runes, so a NUL or BiDi rune inside a URL scheme or Windows path bypasses stripping")
 	t.Parallel()
 	bidiOrCtrl := []rune{0x00, 0x061C, 0x200E, 0x202E, 0x2066}
 	rapid.Check(t, func(rt *rapid.T) {
@@ -222,6 +221,17 @@ func TestPropertyLiveActivitySanitizeLabelBidiURLAndPathSmuggling(t *testing.T) 
 		}
 		if again := SanitizeLiveActivityLabel(got); again != got {
 			rt.Fatalf("SanitizeLiveActivityLabel not idempotent: first=%q second=%q", got, again)
+		}
+		// Also verify Windows and Unix paths with embedded BiDi/control runes are stripped idempotently.
+		winRaw := "C" + inject + ":\\Users\\" + tok
+		winGot := SanitizeLiveActivityLabel(winRaw)
+		if strings.Contains(winGot, tok) || SanitizeLiveActivityLabel(winGot) != winGot {
+			rt.Fatalf("BiDi/control rune inside Windows path bypassed SanitizeLiveActivityLabel: raw=%q -> got=%q", winRaw, winGot)
+		}
+		unixRaw := inject + "/Users/" + tok + "/secret"
+		unixGot := SanitizeLiveActivityLabel(unixRaw)
+		if strings.Contains(unixGot, tok) || SanitizeLiveActivityLabel(unixGot) != unixGot {
+			rt.Fatalf("BiDi/control rune before Unix path bypassed SanitizeLiveActivityLabel: raw=%q -> got=%q", unixRaw, unixGot)
 		}
 	})
 }

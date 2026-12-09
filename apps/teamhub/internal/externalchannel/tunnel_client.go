@@ -974,16 +974,32 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+func stripTunnelSPKIPinPrefix(trimmed string) string {
+	if rest, ok := strings.CutPrefix(trimmed, "sha256//"); ok {
+		// Standard base64 of a 32-byte digest with digest[0] >= 0xfc starts with '/'
+		// and is 44 chars ending with '='. Under the single-slash "sha256/" prefix
+		// it appears as "sha256//" followed by 43 chars ending with '='; preserve '/'.
+		if len(rest) == 43 && strings.HasSuffix(rest, "=") {
+			return "/" + rest
+		}
+		return rest
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "sha256/"); ok {
+		return rest
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "sha256:"); ok {
+		return rest
+	}
+	return trimmed
+}
+
 func parseTunnelSPKIPins(rawPins []string) ([][]byte, error) {
 	if len(rawPins) == 0 {
 		return nil, nil
 	}
 	parsed := make([][]byte, 0, len(rawPins))
 	for _, raw := range rawPins {
-		trimmed := strings.TrimSpace(raw)
-		trimmed = strings.TrimPrefix(trimmed, "sha256//")
-		trimmed = strings.TrimPrefix(trimmed, "sha256/")
-		trimmed = strings.TrimPrefix(trimmed, "sha256:")
+		trimmed := stripTunnelSPKIPinPrefix(strings.TrimSpace(raw))
 		if trimmed == "" {
 			return nil, errors.New("SPKI pin must not be empty")
 		}

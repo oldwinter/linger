@@ -209,13 +209,6 @@ func TestPropertyConnectorHTTPSAndSPKIPinValidation(t *testing.T) {
 
 			for _, enc := range encodings {
 				prefix := rapid.SampledFrom(prefixes).Draw(t, "prefix")
-				// Confirmed live bug (covered in dedicated skipped subtest below):
-				// normalizeConnectorSPKIPin runs TrimPrefix("sha256//") before
-				// TrimPrefix("sha256/"), which eats the leading '/' of a 44-char
-				// standard base64 pin (any digest with digest[0] >= 0xfc).
-				if prefix == "sha256/" && strings.HasPrefix(enc, "/") {
-					prefix = "sha256//"
-				}
 				padL := rapid.SampledFrom([]string{"", " ", "\t"}).Draw(t, "padL")
 				padR := rapid.SampledFrom([]string{"", " ", "\n"}).Draw(t, "padR")
 				raw := padL + prefix + enc + padR
@@ -268,7 +261,6 @@ func TestPropertyConnectorHTTPSAndSPKIPinValidation(t *testing.T) {
 
 	t.Run("normalizeConnectorSPKIPin sha256/ prefix with slash-leading standard base64", func(t *testing.T) {
 		t.Parallel()
-		t.Skip("confirmed live bug: normalizeConnectorSPKIPin greedily trims sha256// before sha256/, eating the leading '/' of 44-char standard base64 digests with digest[0] >= 0xfc (e.g. sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=)")
 		rapid.Check(t, func(t *rapid.T) {
 			digest := rapid.SliceOfN(rapid.Byte(), sha256.Size, sha256.Size).Draw(t, "digest")
 			digest[0] |= 0xfc // Top 6 bits == 0b111111 so standard base64 begins with '/'.
@@ -283,7 +275,6 @@ func TestPropertyConnectorHTTPSAndSPKIPinValidation(t *testing.T) {
 
 	t.Run("normalizeConnectorSPKIPin rejects stacked sha256 prefixes", func(t *testing.T) {
 		t.Parallel()
-		t.Skip("confirmed live bug: normalizeConnectorSPKIPin applies TrimPrefix sequentially for sha256//, sha256/, and sha256:, accepting malformed stacked prefixes such as sha256//sha256/sha256:<pin>")
 		rapid.Check(t, func(t *rapid.T) {
 			digest := rapid.SliceOfN(rapid.Byte(), sha256.Size, sha256.Size).Draw(t, "digest")
 			canonical := base64.RawURLEncoding.EncodeToString(digest)

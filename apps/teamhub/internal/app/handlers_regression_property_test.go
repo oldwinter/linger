@@ -632,6 +632,17 @@ func TestPropertyLocalMediaHTTPRequestDecodeBounds(t *testing.T) {
 	})
 
 	t.Run("json_oversized_reference_image_base64_rejected_with_400", func(t *testing.T) {
+		assertInvalidInput := func(t *testing.T, rec *httptest.ResponseRecorder) {
+			t.Helper()
+			var env teamhubagentapi.AgentApiErrorEnvelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+				t.Fatalf("decode agent API error body %q: %v", rec.Body.String(), err)
+			}
+			if env.Error.Code != teamhubagentapi.AgentApiErrorCodeInvalidInput {
+				t.Fatalf("agent API error code=%q want %q (body=%s)", env.Error.Code, teamhubagentapi.AgentApiErrorCodeInvalidInput, rec.Body.String())
+			}
+		}
+
 		// Pre-allocate once so rapid does not allocate >21 MiB per iteration.
 		minB64Len := ((localmedia.MaxReferenceImageBytes + 8) * 4) / 3
 		oversizedPayload := `{"prompt":"fox","reference_image_base64":"` + strings.Repeat("A", minB64Len+64) + `"}`
@@ -647,11 +658,41 @@ func TestPropertyLocalMediaHTTPRequestDecodeBounds(t *testing.T) {
 		if ok || rec.Code != http.StatusBadRequest {
 			t.Fatalf("oversized JSON reference_image_base64: ok=%v status=%d want false & 400", ok, rec.Code)
 		}
-		// Note: confirmed live bug documented in shard coverage report:
-		// decodeAgentRequest caps JSON bodies at agentregistry.AgentRequestMaxBytes (256 KiB),
-		// returning AgentApiErrorCodeInvalidRequest ("invalid_request") before
-		// feature_local_media.go:377's 16 MiB AgentApiErrorCodeInvalidInput ("invalid_input")
-		// check can ever be reached.
+		assertInvalidInput(t, rec)
+
+		// Bodies exceeding localMediaMaxJSONBytes must also fail closed with 400 invalid_input.
+		hugePayload := `{"prompt":"fox","reference_image_base64":"` + strings.Repeat("A", localMediaMaxJSONBytes+128) + `"}`
+		recHuge := httptest.NewRecorder()
+		cHuge, _ := gin.CreateTestContext(recHuge)
+		cHuge.Set("request_id", "prop-lm-json-huge")
+		reqHuge := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/images/generations", strings.NewReader(hugePayload))
+		reqHuge.Header.Set("Content-Type", "application/json")
+		cHuge.Request = reqHuge
+		_, okHuge := application.decodeLocalMediaGenerateRequest(cHuge)
+		if okHuge || recHuge.Code != http.StatusBadRequest {
+			t.Fatalf("huge JSON reference_image_base64: ok=%v status=%d want false & 400", okHuge, recHuge.Code)
+		}
+		assertInvalidInput(t, recHuge)
+
+		// Valid JSON reference image larger than AgentRequestMaxBytes (256 KiB) must decode cleanly.
+		midImg := bytes.Repeat([]byte{0x42}, 300<<10)
+		midJSON, err := json.Marshal(map[string]any{
+			"prompt":                 "fox",
+			"reference_image_base64": base64.StdEncoding.EncodeToString(midImg),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recMid := httptest.NewRecorder()
+		cMid, _ := gin.CreateTestContext(recMid)
+		cMid.Set("request_id", "prop-lm-json-mid")
+		reqMid := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/images/generations", bytes.NewReader(midJSON))
+		reqMid.Header.Set("Content-Type", "application/json")
+		cMid.Request = reqMid
+		gotMid, okMid := application.decodeLocalMediaGenerateRequest(cMid)
+		if !okMid || !bytes.Equal(gotMid.ReferenceImageBytes, midImg) {
+			t.Fatalf("300 KiB JSON reference image failed: ok=%v status=%d body=%s", okMid, recMid.Code, recMid.Body.String())
+		}
 	})
 }
 

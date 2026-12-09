@@ -179,9 +179,9 @@ func MatchHerdrCoreCondition(cond *HerdrCoreRuleCondition, ref HerdrCoreTerminal
 				return false
 			}
 		} else {
-			cleanCond := strings.TrimRight(path.Clean(cwd), "/")
-			cleanActual := strings.TrimRight(path.Clean(actualCwd), "/")
-			if cleanCond == "" {
+			cleanCond := path.Clean(cwd)
+			cleanActual := path.Clean(actualCwd)
+			if cleanCond == "/" {
 				if !strings.HasPrefix(cleanActual, "/") {
 					return false
 				}

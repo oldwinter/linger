@@ -143,7 +143,6 @@ func TestPropertyStudioSanitizeTextSecretPathAndBidi(t *testing.T) {
 
 // Regression commits: a8b03f40c
 func TestPropertyStudioSanitizeTextBidiInPEMHeaderBypass(t *testing.T) {
-	t.Skip("confirmed live bug: SanitizeText runs pemBlockPattern/pemHeaderPattern before stripBidiAndControlRunes, so a NUL or BiDi rune inside BEGIN header bypasses PEM redaction and leaks the private key body")
 	t.Parallel()
 	bidiOrCtrl := []rune{0x00, 0x061C, 0x200E, 0x202E, 0x2066}
 	rapid.Check(t, func(rt *rapid.T) {

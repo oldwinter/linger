@@ -971,7 +971,7 @@ describe("Diagnostics redaction, service log redaction, and provider secret disc
       })),
       tokenBodyArb.map((t) => ({
         raw: t,
-        line: `Authorization: Bearer ${t}\nProxy-Authorization: Basic ${t}\nSet-Cookie: sid=${t}; HttpOnly\ncurl --api-key ${t}\nhttps://alice:${t}@host.example/?token=${t}`,
+        line: `Authorization: Bearer ${t}\nProxy-Authorization: Basic ${t}\nSet-Cookie: sid=${t}; HttpOnly\n--api-key ${t}\n--token ${t}\n--password ${t}\n--secret ${t}\ncurl --api-key ${t}\nhttps://alice:${t}@host.example/?token=${t}`,
       })),
       tokenBodyArb.map((t) => ({
         raw: t,
@@ -987,29 +987,39 @@ describe("Diagnostics redaction, service log redaction, and provider secret disc
       fc.property(secretSampleArb, ({ raw, line }) => {
         const d1 = redactDiagnostics(line);
         expect(d1).not.toContain(raw);
-        // Note: `Authorization: Bearer <secret>` currently produces a trailing
-        // double bracket on pass 1 (`Authorization: [REDACTED]]`) that normalizes
-        // on pass 2 (recorded in discovered_bugs); all other classes are strictly
-        // 1-pass idempotent, and every input stabilizes by pass 2.
+        expect(d1).not.toContain("[REDACTED]]");
         const d2 = redactDiagnostics(d1);
-        expect(d2).not.toContain(raw);
-        if (!line.includes("Authorization:")) {
-          expect(d2).toBe(d1);
-        } else {
-          expect(redactDiagnostics(d2)).toBe(d2);
-        }
+        expect(d2).toBe(d1);
 
         const s1 = redactServiceLogText(line);
         expect(s1).not.toContain(raw);
+        expect(s1).not.toContain("[REDACTED]]");
         const s2 = redactServiceLogText(s1);
-        expect(s2).not.toContain(raw);
-        if (!line.includes("Authorization:")) {
-          expect(s2).toBe(s1);
-        } else {
-          expect(redactServiceLogText(s2)).toBe(s2);
-        }
+        expect(s2).toBe(s1);
       }),
       { numRuns: 100 },
+    );
+
+    // Multi-line column-0 CLI secret flags on line 2+ must always be scrubbed idempotently.
+    fc.assert(
+      fc.property(
+        fc.constantFrom(
+          "--api-key",
+          "--token",
+          "--password",
+          "--secret",
+          "--passphrase",
+        ),
+        tokenBodyArb,
+        (flag, secret) => {
+          const input = `Authorization: Bearer x\n${flag} ${secret}`;
+          const once = redactDiagnostics(input);
+          expect(once).not.toContain(secret);
+          expect(once).toContain(`${flag} [REDACTED]`);
+          expect(redactDiagnostics(once)).toBe(once);
+        },
+      ),
+      { numRuns: 50 },
     );
 
     // Pathological repetitive inputs finish quickly without catastrophic backtracking.

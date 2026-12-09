@@ -296,7 +296,6 @@ func TestPropertySemanticOperationBoundsAndValidation(t *testing.T) {
 	}
 
 	t.Run("raw_invalid_utf8_in_json_raw_message", func(t *testing.T) {
-		t.Skip("confirmed live bug: validateSemanticOperation/validateSemanticMutationInput check utf8.ValidString after encoding/json decode, which coerces raw invalid UTF-8 bytes like 0xff to U+FFFD and preserves raw invalid UTF-8 in canonical json.RawMessage")
 		rapid.Check(t, func(t *rapid.T) {
 			badByte := rapid.SampledFrom([]byte{0x80, 0xc0, 0xfe, 0xff}).Draw(t, "badByte")
 			rawHTML := append([]byte(`{"kind":"replace_body_html","html":"<p>a`), badByte)
@@ -771,13 +770,26 @@ func TestPropertyNativeEditOperationValidation(t *testing.T) {
 	})
 
 	t.Run("raw_invalid_utf8_in_native_edit_json", func(t *testing.T) {
-		t.Skip("confirmed live bug: validateNativeEditOperation checks utf8.ValidString after encoding/json decode, which silently replaces raw invalid UTF-8 bytes like 0xff with U+FFFD")
 		rapid.Check(t, func(t *rapid.T) {
 			badByte := rapid.SampledFrom([]byte{0x80, 0xc0, 0xfe, 0xff}).Draw(t, "badByte")
-			rawEdit := append([]byte(`{"kind":"edit_document","parser_version":"markdown-v1","command":"append","content":"a`), badByte)
-			rawEdit = append(rawEdit, []byte(`b"}`)...)
+			fieldKind := rapid.IntRange(0, 3).Draw(t, "fieldKind")
+			var rawEdit []byte
+			switch fieldKind {
+			case 0:
+				rawEdit = append([]byte(`{"kind":"edit_document","parser_version":"markdown-v1","command":"append","content":"a`), badByte)
+				rawEdit = append(rawEdit, []byte(`b"}`)...)
+			case 1:
+				rawEdit = append([]byte(`{"kind":"edit_document","parser_version":"markdown-v1","command":"str_replace","block_id":"b1","content":"ok","pattern":"a`), badByte)
+				rawEdit = append(rawEdit, []byte(`b"}`)...)
+			case 2:
+				rawEdit = append([]byte(`{"kind":"edit_document","parser_version":"markdown-v1","command":"image_insert_after","block_id":"b1","asset_id":"asset_1","caption":"a`), badByte)
+				rawEdit = append(rawEdit, []byte(`b"}`)...)
+			default:
+				rawEdit = append([]byte(`{"kind":"edit_document","parser_version":"markdown-v1","command":"file_insert_after","block_id":"b1","asset_id":"asset_1","name":"a`), badByte)
+				rawEdit = append(rawEdit, []byte(`b"}`)...)
+			}
 			if err := validateNativeEditOperation(rawEdit); !errors.Is(err, ErrInvalidInput) {
-				t.Fatalf("validateNativeEditOperation(raw invalid UTF-8) = %v, want ErrInvalidInput", err)
+				t.Fatalf("validateNativeEditOperation(raw invalid UTF-8, kind=%d) = %v, want ErrInvalidInput", fieldKind, err)
 			}
 		})
 	})

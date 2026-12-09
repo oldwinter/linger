@@ -171,10 +171,14 @@ func TestPropertyHTMLWatermarkContextClosingAndSlackBlocks(t *testing.T) {
 	})
 
 	t.Run("html_watermark_attribute_quote_parser_differential", func(t *testing.T) {
-		t.Skip(`confirmed live bug: closeOpenHTMLContexts treats any '"' inside an opening tag as starting a quoted attribute value even without '=', so HTML like <span a=""b"><div style="display:none"> desynchronizes quote state across '>' and leaves <div style="display:none"> unclosed, hiding the watermark inside the hidden div in HTML5 parsers`)
 		rapid.Check(t, func(t *rapid.T) {
 			attrName := rapid.StringMatching(`[a-z]{1,6}`).Draw(t, "attrName")
-			payload := fmt.Sprintf(`<span a=""%s"><div style="display:none">`, attrName)
+			payload := rapid.SampledFrom([]string{
+				fmt.Sprintf(`<span a=""%s"><div style="display:none">`, attrName),
+				fmt.Sprintf(`<span a=''%s'><div style="display:none">`, attrName),
+				fmt.Sprintf(`<span title="dangling quote<span style="opacity:0"><div style="display:none">`),
+				fmt.Sprintf(`<span a=%s"b><div style="display:none">`, attrName),
+			}).Draw(t, "payload")
 			out := AppendHTMLAttributionWatermark(payload, "Alice", "OpsBot")
 			doc, err := xnethtml.Parse(strings.NewReader(out))
 			if err != nil {
@@ -715,11 +719,6 @@ func TestPropertyConnectorTunnelTLSAndSPKIPinEnforcement(t *testing.T) {
 				digest := rapid.SliceOfN(rapid.Byte(), sha256.Size, sha256.Size).Draw(t, fmt.Sprintf("digest_%d", i))
 				prefix := rapid.SampledFrom(prefixes).Draw(t, fmt.Sprintf("prefix_%d", i))
 				encMode := rapid.IntRange(0, 3).Draw(t, fmt.Sprintf("enc_%d", i))
-				// Avoid confirmed live bug where prefix "sha256/" + standard base64 starting with '/'
-				// (digest[0] >= 0xfc) triggers TrimPrefix("sha256//") and eats the first base64 char.
-				if prefix == "sha256/" && encMode == 1 && digest[0] >= 0xfc {
-					digest[0] &= 0x7f
-				}
 				expected[i] = digest
 				var encoded string
 				switch encMode {
@@ -765,7 +764,6 @@ func TestPropertyConnectorTunnelTLSAndSPKIPinEnforcement(t *testing.T) {
 	})
 
 	t.Run("parse_spki_pins_sha256_slash_prefix_collision", func(t *testing.T) {
-		t.Skip(`confirmed live bug: parseTunnelSPKIPins strips "sha256//" before "sha256/", so any valid 32-byte digest starting with 0xfc..0xff encoded in standard base64 (starts with '/') with documented "sha256/" prefix becomes "sha256//..." and loses its first base64 character`)
 		rapid.Check(t, func(t *rapid.T) {
 			digest := rapid.SliceOfN(rapid.Byte(), sha256.Size, sha256.Size).Draw(t, "digest")
 			digest[0] = byte(rapid.IntRange(0xfc, 0xff).Draw(t, "highByte"))
@@ -773,6 +771,16 @@ func TestPropertyConnectorTunnelTLSAndSPKIPinEnforcement(t *testing.T) {
 			parsed, err := parseTunnelSPKIPins([]string{pin})
 			if err != nil || len(parsed) != 1 || !slices.Equal(parsed[0], digest) {
 				t.Fatalf("parseTunnelSPKIPins(%q) failed: parsed=%x err=%v", pin, parsed, err)
+			}
+			canonical := base64.RawURLEncoding.EncodeToString(digest)
+			stacked := rapid.SampledFrom([]string{
+				"sha256//sha256/" + canonical,
+				"sha256//sha256:" + canonical,
+				"sha256/sha256:" + canonical,
+				"sha256//sha256/sha256:" + canonical,
+			}).Draw(t, "stacked")
+			if got, err := parseTunnelSPKIPins([]string{stacked}); err == nil {
+				t.Fatalf("parseTunnelSPKIPins accepted stacked prefix %q -> %x", stacked, got)
 			}
 		})
 	})
