@@ -175,10 +175,12 @@ function installDesktopComputer(computerId: string) {
 function renderSidebar({
   agents,
   computers,
+  inert = false,
   rooms,
 }: {
   agents: TeamHubTenantAgent[];
   computers: LocalComputer[];
+  inert?: boolean;
   rooms: TeamHubRoomListItem[];
 }) {
   const runtime = createTestTeamHubRuntime();
@@ -196,23 +198,27 @@ function renderSidebar({
     defaultOptions: { queries: { retry: false } },
   });
 
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <TeamHubRuntimeProvider runtime={runtime}>
-        <MemoryRouter
-          initialEntries={[`/t/${TENANT.id}/rooms/${rooms[0]?.id}/chat`]}
-        >
-          <RoomSecondaryNavigation
-            activeRoomId={rooms[0]?.id}
-            onCloseMobile={() => undefined}
-            onCreateRoom={() => undefined}
-            rooms={rooms}
-            tenant={TENANT}
-          />
-        </MemoryRouter>
-      </TeamHubRuntimeProvider>
-    </QueryClientProvider>,
-  );
+  return {
+    ...render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={[`/t/${TENANT.id}/rooms/${rooms[0]?.id}/chat`]}
+          >
+            <RoomSecondaryNavigation
+              activeRoomId={rooms[0]?.id}
+              inert={inert}
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={rooms}
+              tenant={TENANT}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    ),
+    runtime,
+  };
 }
 
 afterEach(() => {
@@ -407,5 +413,52 @@ describe("RoomSecondaryNavigation multi-computer identification", () => {
       within(emptyNotice).getByRole("button", { name: "Show all computers" }),
     );
     expect(screen.getByRole("link", { name: "Local Helper" })).toBeVisible();
+  });
+
+  it("defers computer inventory queries while inert under a blocking gate or when no Agent rooms exist", async () => {
+    const rooms = [
+      makeDirectRoom("room-local", "actor-local", "Local Helper", "Ready"),
+    ];
+    const inertView = renderSidebar({
+      agents: [makeAgent("actor-local", "Local Helper", "comp-mini")],
+      computers: [
+        makeComputer("comp-mini", "Mac-Mini", "online"),
+        makeComputer("comp-pro", "MacBook-Pro", "online"),
+      ],
+      inert: true,
+      rooms,
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("link", { name: "Local Helper" }),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      inertView.runtime.server.requestsTo(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers",
+      ),
+    ).toHaveLength(0);
+    inertView.unmount();
+
+    const groupOnlyView = renderSidebar({
+      agents: [],
+      computers: [
+        makeComputer("comp-mini", "Mac-Mini", "online"),
+        makeComputer("comp-pro", "MacBook-Pro", "online"),
+      ],
+      rooms: [makeGroupRoom("room-group", "Design Sync")],
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("link", { name: "Design Sync" }),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      groupOnlyView.runtime.server.requestsTo(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers",
+      ),
+    ).toHaveLength(0);
   });
 });
