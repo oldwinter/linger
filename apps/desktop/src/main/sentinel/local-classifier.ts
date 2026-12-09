@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 
 import { z } from "zod";
 
-import { resolveLoopbackModelId } from "../screen-recall/loopback-model-discovery.js";
+import {
+  resolveLoopbackModelId,
+  resolveLoopbackOmlxRuntime,
+} from "../screen-recall/loopback-model-discovery.js";
 import {
   evaluateDeterministicFilter,
   FrequencyWindowTracker,
@@ -45,6 +48,9 @@ export type LocalModelClassifierFn = (
 
 export interface LoopbackChatClientOptions {
   readonly fetchFn?: typeof fetch;
+  readonly apiKey?: string;
+  readonly descriptorFile?: string;
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -206,12 +212,21 @@ export function createLoopbackModelClassifier(
   return async (
     request: ModelClassificationRequest,
   ): Promise<ClassificationModelOutput> => {
-    const url = assertLoopbackUrl(request.endpointUrl);
+    const validatedUrl = assertLoopbackUrl(request.endpointUrl);
     request.signal?.throwIfAborted();
+    const runtime = resolveLoopbackOmlxRuntime({
+      endpointUrl: validatedUrl,
+      apiKey: options.apiKey,
+      descriptorFile: options.descriptorFile,
+      env: options.env,
+    });
+    const url = assertLoopbackUrl(runtime.endpointUrl.toString());
     const resolvedModelId = await resolveLoopbackModelId({
       endpointUrl: url,
       configuredModelId: request.modelId,
       fetchFn: fetchImpl,
+      apiKey: runtime.apiKey,
+      descriptorModelId: runtime.decisionModel ?? runtime.chatModel,
       signal: request.signal,
     });
     request.signal?.throwIfAborted();
@@ -221,13 +236,17 @@ export function createLoopbackModelClassifier(
           request.signal,
         ])
       : AbortSignal.timeout(request.timeoutMs);
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      accept: "application/json",
+      "X-oMLX-Cache-Store": "off",
+    };
+    if (runtime.apiKey) {
+      headers.authorization = `Bearer ${runtime.apiKey}`;
+    }
     const response = await fetchImpl(url.toString(), {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json",
-        "X-oMLX-Cache-Store": "off",
-      },
+      headers,
       redirect: "error",
       signal,
       body: JSON.stringify({

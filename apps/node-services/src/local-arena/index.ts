@@ -103,4 +103,10 @@ export {
   type SelfRefineSchedulerOptions,
 } from "./self-refine.js";
 
+export {
+  normalizeOmlxWireModelId,
+  sameLoopbackOrigin,
+  type LocalArenaOmlxDescriptor,
+} from "./omlx-runtime.js";
+
 export { createLocalArenaApp, type LocalArenaRouteServices } from "./routes.js";

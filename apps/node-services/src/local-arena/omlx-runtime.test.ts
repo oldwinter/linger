@@ -1,0 +1,351 @@
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import {
+  createBuiltInPersona,
+  CyberDebateOrchestrator,
+} from "./cyber-debate.js";
+import {
+  normalizeOmlxWireModelId,
+  sameLoopbackOrigin,
+} from "./omlx-runtime.js";
+import { createLoopbackLlmCaller } from "./types.js";
+
+const openServers: http.Server[] = [];
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "linger-arena-omlx-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  await Promise.all(
+    openServers.splice(0).map(
+      (server) =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        }),
+    ),
+  );
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+async function startAuthOmlxMock(options: {
+  expectedKey: string;
+  servedModels: () => string[];
+}): Promise<{
+  baseUrl: string;
+  modelsRequests: Array<{
+    authorization: string | undefined;
+    cacheStore: string | undefined;
+  }>;
+  chatRequests: Array<{
+    authorization: string | undefined;
+    cacheStore: string | undefined;
+    model: string | undefined;
+  }>;
+}> {
+  const modelsRequests: Array<{
+    authorization: string | undefined;
+    cacheStore: string | undefined;
+  }> = [];
+  const chatRequests: Array<{
+    authorization: string | undefined;
+    cacheStore: string | undefined;
+    model: string | undefined;
+  }> = [];
+
+  const server = http.createServer((req, res) => {
+    const auth = req.headers.authorization;
+    const cacheStore = req.headers["x-omlx-cache-store"] as string | undefined;
+    if (auth !== `Bearer ${options.expectedKey}`) {
+      if (req.url === "/v1/models") {
+        modelsRequests.push({ authorization: auth, cacheStore });
+      } else {
+        chatRequests.push({
+          authorization: auth,
+          cacheStore,
+          model: undefined,
+        });
+      }
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Invalid API key" } }));
+      return;
+    }
+
+    if (req.method === "GET" && req.url === "/v1/models") {
+      modelsRequests.push({ authorization: auth, cacheStore });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          object: "list",
+          data: options.servedModels().map((id) => ({ id, object: "model" })),
+        }),
+      );
+      return;
+    }
+
+    if (req.method === "POST" && req.url === "/v1/chat/completions") {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const payload = JSON.parse(
+          Buffer.concat(chunks).toString("utf8") || "{}",
+        ) as { model?: string };
+        chatRequests.push({
+          authorization: auth,
+          cacheStore,
+          model: payload.model,
+        });
+        const served = options.servedModels();
+        const baseModel = payload.model?.split("::")[0] ?? "";
+        if (!payload.model || !served.includes(baseModel)) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: { message: `model not found: ${payload.model ?? ""}` },
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: `Answered by ${payload.model}`,
+                },
+              },
+            ],
+            usage: { prompt_tokens: 12, completion_tokens: 8 },
+          }),
+        );
+      });
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  openServers.push(server);
+  const { port } = server.address() as AddressInfo;
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    modelsRequests,
+    chatRequests,
+  };
+}
+
+describe("local-arena managed oMLX Bearer auth and servedID alignment (#711)", () => {
+  it("normalizes oMLX wire IDs and compares loopback origins accurately", () => {
+    expect(normalizeOmlxWireModelId("mlx-community/Qwen3-8B-4bit")).toBe(
+      "mlx-community--Qwen3-8B-4bit",
+    );
+    expect(
+      sameLoopbackOrigin(
+        new URL("http://127.0.0.1:8000"),
+        new URL("http://localhost:8000/v1"),
+      ),
+    ).toBe(true);
+    expect(
+      sameLoopbackOrigin(
+        new URL("http://127.0.0.1:8000"),
+        new URL("http://127.0.0.1:8001"),
+      ),
+    ).toBe(false);
+  });
+
+  it("reads omlx-runtime.json, sends Bearer auth, resolves wireID to servedID (preserving LoRA suffix), and powers CyberDebateEngine without 401/404", async () => {
+    const expectedKey = "omlx-arena-secret-711";
+    let activeModels = ["bge-m3-embeddings", "mlx-community/Qwen3-8B-4bit"];
+    const mock = await startAuthOmlxMock({
+      expectedKey,
+      servedModels: () => activeModels,
+    });
+
+    const dir = makeTempDir();
+    const descriptorPath = path.join(dir, "omlx-runtime.json");
+    writeFileSync(
+      descriptorPath,
+      JSON.stringify({
+        version: 1,
+        base_url: mock.baseUrl,
+        api_key: expectedKey,
+        chat_model: "mlx-community/Qwen3-8B-4bit",
+      }),
+      { mode: 0o600 },
+    );
+
+    // Default :8000 URL dynamically redirects to descriptor base_url and injects Bearer token.
+    const caller = createLoopbackLlmCaller({
+      baseUrl: "http://127.0.0.1:8000",
+      environment: {
+        MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE: descriptorPath,
+      },
+      timeoutMs: 5_000,
+    });
+
+    // Wire ID with "--" is aligned to oMLX servedID with "/" and preserves "::adapter" suffix.
+    const res = await caller({
+      modelId: "mlx-community--Qwen3-8B-4bit::lora-v2",
+      messages: [
+        { role: "system", content: "Be concise." },
+        { role: "user", content: "Hello" },
+      ],
+      maxTokens: 64,
+    });
+    expect(res.content).toBe(
+      "Answered by mlx-community/Qwen3-8B-4bit::lora-v2",
+    );
+    expect(mock.chatRequests).toHaveLength(1);
+    expect(mock.chatRequests[0]).toEqual({
+      authorization: `Bearer ${expectedKey}`,
+      cacheStore: "off",
+      model: "mlx-community/Qwen3-8B-4bit::lora-v2",
+    });
+
+    // Model swap triggers 404 retry with refreshed /v1/models discovery.
+    activeModels = ["mlx-community/Gemma-3-12B-4bit"];
+    const swapped = await caller({
+      modelId: "mlx-community--Gemma-3-12B-4bit",
+      messages: [
+        { role: "system", content: "Be concise." },
+        { role: "user", content: "Swap check" },
+      ],
+      maxTokens: 64,
+    });
+    expect(swapped.content).toBe("Answered by mlx-community/Gemma-3-12B-4bit");
+    expect(
+      mock.modelsRequests.every(
+        (r) => r.authorization === `Bearer ${expectedKey}`,
+      ),
+    ).toBe(true);
+
+    // End-to-end CyberDebateOrchestrator succeeds against --api-key protected oMLX.
+    const debate = new CyberDebateOrchestrator({ llmCaller: caller });
+    const result = await debate.runDebate({
+      topic: "Should we enable local prefix caching?",
+      moderatorModelId: "mlx-community--Gemma-3-12B-4bit",
+      rounds: 1,
+      personas: [
+        createBuiltInPersona("sharp_pm", "mlx-community--Gemma-3-12B-4bit"),
+        createBuiltInPersona(
+          "paranoid_security",
+          "mlx-community--Gemma-3-12B-4bit",
+        ),
+      ],
+    });
+    expect(result.completedRounds).toBe(1);
+    expect(result.rounds[0]?.turns).toHaveLength(2);
+  });
+
+  it("supports api_key_file, blocks symlink descriptors, and never leaks oMLX Bearer key to unrelated loopback ports", async () => {
+    const expectedKey = "omlx-file-key-999";
+    const mock = await startAuthOmlxMock({
+      expectedKey,
+      servedModels: () => ["mlx-community/Qwen3-4B-4bit"],
+    });
+
+    // Separate unauthenticated loopback server on a different port.
+    let otherServerAuth: string | undefined;
+    const otherServer = http.createServer((req, res) => {
+      otherServerAuth = req.headers.authorization;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: "other-loopback-ok" } }],
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => {
+      otherServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    openServers.push(otherServer);
+    const otherPort = (otherServer.address() as AddressInfo).port;
+    const otherBaseUrl = `http://127.0.0.1:${otherPort}`;
+
+    const dir = makeTempDir();
+    const keyFile = path.join(dir, "omlx.key");
+    writeFileSync(keyFile, `${expectedKey}\n`, { mode: 0o600 });
+    const descriptorPath = path.join(dir, "omlx-runtime.json");
+    writeFileSync(
+      descriptorPath,
+      JSON.stringify({
+        version: 1,
+        base_url: mock.baseUrl,
+        api_key_file: keyFile,
+        chat_model: "mlx-community/Qwen3-4B-4bit",
+      }),
+      { mode: 0o600 },
+    );
+
+    // Matching origin receives Bearer token from api_key_file.
+    const authCaller = createLoopbackLlmCaller({
+      baseUrl: mock.baseUrl,
+      descriptorFile: descriptorPath,
+      timeoutMs: 5_000,
+    });
+    const authResp = await authCaller({
+      modelId: "mlx-community--Qwen3-4B-4bit",
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "hi" },
+      ],
+      maxTokens: 64,
+    });
+    expect(authResp.content).toBe("Answered by mlx-community/Qwen3-4B-4bit");
+
+    // Different loopback port MUST NOT receive the oMLX Bearer token.
+    const otherCaller = createLoopbackLlmCaller({
+      baseUrl: otherBaseUrl,
+      descriptorFile: descriptorPath,
+      timeoutMs: 5_000,
+    });
+    const otherResp = await otherCaller({
+      modelId: "custom-local-model",
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "hi" },
+      ],
+      maxTokens: 64,
+    });
+    expect(otherResp.content).toBe("other-loopback-ok");
+    expect(otherServerAuth).toBeUndefined();
+
+    // Symlink descriptor is ignored (returns 401 when talking directly to auth-protected mock).
+    const symlinkPath = path.join(dir, "symlink-runtime.json");
+    symlinkSync(descriptorPath, symlinkPath);
+    const symlinkCaller = createLoopbackLlmCaller({
+      baseUrl: mock.baseUrl,
+      descriptorFile: symlinkPath,
+      timeoutMs: 5_000,
+    });
+    await expect(
+      symlinkCaller({
+        modelId: "mlx-community/Qwen3-4B-4bit",
+        messages: [
+          { role: "system", content: "sys" },
+          { role: "user", content: "hi" },
+        ],
+        maxTokens: 64,
+      }),
+    ).rejects.toThrow(/HTTP 401/);
+  });
+});

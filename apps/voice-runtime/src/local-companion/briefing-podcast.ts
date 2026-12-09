@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { lstatSync, readFileSync } from "node:fs";
+import path from "node:path";
 
 import type { JsonLogger } from "@linger/service-kit/node";
 import { z } from "zod";
@@ -41,6 +43,11 @@ const MAX_LLM_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_MODELS_RESPONSE_BYTES = 256 * 1024;
 const DEFAULT_MODELS_CACHE_TTL_MS = 30_000;
 const MODEL_DISCOVERY_TIMEOUT_MS = 3_000;
+const MAX_OMLX_DESCRIPTOR_BYTES = 64 * 1024;
+const MAX_OMLX_API_KEY_FILE_BYTES = 4 * 1024;
+const OMLX_DESCRIPTOR_REFRESH_INTERVAL_MS = 5_000;
+const DEFAULT_OMLX_CHAT_COMPLETIONS_URL =
+  "http://127.0.0.1:8000/v1/chat/completions";
 const MAX_PAUSE_BETWEEN_CHAPTERS_MS = 10_000;
 const MAX_CONCATENATED_WAV_SAMPLES = 64 * 1024 * 1024;
 
@@ -58,6 +65,151 @@ const openAiModelsResponseSchema = z.object({
 function isAutoModelSentinel(model: string): boolean {
   const normalized = model.trim().toLowerCase();
   return normalized === "" || normalized === "default" || normalized === "auto";
+}
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function normalizeOptionalSecretOrId(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || hasControlChars(trimmed)) return undefined;
+  return trimmed;
+}
+
+function normalizeOmlxWireModelId(servedId: string): string {
+  const trimmed = servedId.trim();
+  if (!trimmed) return "";
+  return trimmed
+    .replaceAll("/", "--")
+    .replaceAll(/[^A-Za-z0-9._:-]+/gu, "-")
+    .replace(/^[._:-]+/u, "")
+    .slice(0, 160);
+}
+
+function stripPiProviderPrefix(rawModelId: string): string {
+  const trimmed = rawModelId.trim();
+  const slashIndex = trimmed.indexOf("/");
+  if (slashIndex <= 0) return trimmed;
+  const prefix = trimmed.slice(0, slashIndex).toLowerCase();
+  if (prefix.startsWith("omlx-") || prefix.startsWith("localmodels-lib-")) {
+    const rest = trimmed.slice(slashIndex + 1).trim();
+    if (rest) return rest;
+  }
+  return trimmed;
+}
+
+function effectivePort(url: URL): string {
+  if (url.port) return url.port;
+  return url.protocol === "https:" ? "443" : "80";
+}
+
+function sameLoopbackOrigin(leftRaw: string, rightRaw: string): boolean {
+  let left: URL;
+  let right: URL;
+  try {
+    left = new URL(leftRaw);
+    right = new URL(rightRaw);
+  } catch {
+    return false;
+  }
+  if (left.protocol !== right.protocol) return false;
+  if (effectivePort(left) !== effectivePort(right)) return false;
+  const norm = (h: string): string => {
+    const lower = h.toLowerCase();
+    return lower.startsWith("[") && lower.endsWith("]")
+      ? lower.slice(1, -1)
+      : lower;
+  };
+  const lh = norm(left.hostname);
+  const rh = norm(right.hostname);
+  if (lh === rh) return true;
+  const isV4 = (h: string): boolean => h === "127.0.0.1" || h === "localhost";
+  return isV4(lh) && isV4(rh);
+}
+
+interface CompanionOmlxDescriptor {
+  readonly baseUrl: string;
+  readonly apiKey?: string;
+  readonly chatModel?: string;
+}
+
+function readPrivateApiKeyFile(filePath: string): {
+  readonly key?: string;
+  readonly mtimeMs: number;
+  readonly size: number;
+} {
+  const trimmed = filePath.trim();
+  if (!trimmed || hasControlChars(trimmed)) {
+    return { mtimeMs: -1, size: -1 };
+  }
+  try {
+    const stat = lstatSync(trimmed);
+    if (
+      stat.isSymbolicLink() ||
+      !stat.isFile() ||
+      stat.size <= 0 ||
+      stat.size > MAX_OMLX_API_KEY_FILE_BYTES
+    ) {
+      return { mtimeMs: -1, size: -1 };
+    }
+    const key = normalizeOptionalSecretOrId(readFileSync(trimmed, "utf8"));
+    return { key, mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch {
+    return { mtimeMs: -1, size: -1 };
+  }
+}
+
+function resolveEnvDescriptorPath(
+  explicitPath: string | undefined,
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  const explicit = explicitPath?.trim();
+  if (explicit && !hasControlChars(explicit)) return explicit;
+  for (const key of [
+    "LINGER_OMLX_DESCRIPTOR_FILE",
+    "MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE",
+    "OMLX_RUNTIME_DESCRIPTOR_FILE",
+  ] as const) {
+    const val = env[key]?.trim();
+    if (val && !hasControlChars(val)) return val;
+  }
+  const stateDir = env.LINGER_COMPUTER_STATE_DIR?.trim();
+  if (stateDir && !hasControlChars(stateDir)) {
+    return path.join(
+      path.resolve(stateDir),
+      "local-models",
+      "omlx-runtime.json",
+    );
+  }
+  return undefined;
+}
+
+function resolveEnvApiKey(env: NodeJS.ProcessEnv): string | undefined {
+  for (const key of [
+    "VOICE_LOCAL_LLM_API_KEY",
+    "LINGER_OMLX_API_KEY",
+    "OMLX_API_KEY",
+  ] as const) {
+    const val = normalizeOptionalSecretOrId(env[key]);
+    if (val) return val;
+  }
+  for (const key of [
+    "LINGER_OMLX_API_KEY_FILE",
+    "OMLX_API_KEY_FILE",
+  ] as const) {
+    const p = env[key]?.trim();
+    if (p) {
+      const read = readPrivateApiKeyFile(p);
+      if (read.key) return read.key;
+    }
+  }
+  return undefined;
 }
 
 function selectPreferredChatModelId(
@@ -139,6 +291,9 @@ export interface LocalJsonLlmClient {
 export interface HttpLoopbackLlmClientOptions {
   readonly endpointUrl: string;
   readonly model: string;
+  readonly apiKey?: string;
+  readonly descriptorFile?: string;
+  readonly env?: NodeJS.ProcessEnv;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
   readonly modelsCacheTtlMs?: number;
@@ -320,14 +475,28 @@ export function extractJsonPayload(raw: string): string {
 export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
   readonly endpointUrl: string;
   readonly #model: string;
+  readonly #explicitApiKey: string | undefined;
+  readonly #descriptorFile: string | undefined;
+  readonly #env: NodeJS.ProcessEnv;
   readonly #fetchImpl: typeof fetch;
   readonly #timeoutMs: number;
   readonly #modelsCacheTtlMs: number;
   readonly #now: () => number;
   readonly #logger: JsonLogger;
-  #discoveredModel: {
-    readonly id: string;
+  #discoveredModels: {
+    readonly endpointUrl: string;
+    readonly models: readonly string[];
     readonly expiresAtMs: number;
+  } | null = null;
+  #descriptorCache: {
+    readonly path: string;
+    readonly checkedAtMs: number;
+    readonly mtimeMs: number;
+    readonly size: number;
+    readonly apiKeyFile?: string;
+    readonly apiKeyFileMtimeMs: number;
+    readonly apiKeyFileSize: number;
+    readonly descriptor?: CompanionOmlxDescriptor;
   } | null = null;
 
   constructor(options: HttpLoopbackLlmClientOptions) {
@@ -336,6 +505,9 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     });
     this.endpointUrl = validated.toString().replace(/\/$/u, "");
     this.#model = options.model;
+    this.#explicitApiKey = normalizeOptionalSecretOrId(options.apiKey);
+    this.#descriptorFile = options.descriptorFile?.trim() || undefined;
+    this.#env = options.env ?? process.env;
     this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.#timeoutMs = options.timeoutMs ?? 20_000;
     this.#modelsCacheTtlMs =
@@ -344,23 +516,200 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     this.#logger = options.logger ?? createVoiceCompanionLogger("local-llm");
   }
 
-  async #resolveModelId(signal?: AbortSignal): Promise<{
-    readonly modelId: string;
-    readonly autoDiscovered: boolean;
-  }> {
-    if (!isAutoModelSentinel(this.#model)) {
-      return { modelId: this.#model.trim(), autoDiscovered: false };
+  #readDescriptor(): CompanionOmlxDescriptor | undefined {
+    const descPath = resolveEnvDescriptorPath(this.#descriptorFile, this.#env);
+    if (!descPath) return undefined;
+    const nowMs = this.#now();
+    const cached = this.#descriptorCache;
+    if (
+      cached &&
+      cached.path === descPath &&
+      nowMs - cached.checkedAtMs < OMLX_DESCRIPTOR_REFRESH_INTERVAL_MS
+    ) {
+      return cached.descriptor;
     }
+
+    let stat;
+    try {
+      stat = lstatSync(descPath);
+    } catch {
+      this.#descriptorCache = {
+        path: descPath,
+        checkedAtMs: nowMs,
+        mtimeMs: -1,
+        size: -1,
+        apiKeyFileMtimeMs: -1,
+        apiKeyFileSize: -1,
+      };
+      return undefined;
+    }
+    if (
+      stat.isSymbolicLink() ||
+      !stat.isFile() ||
+      stat.size <= 0 ||
+      stat.size > MAX_OMLX_DESCRIPTOR_BYTES
+    ) {
+      this.#descriptorCache = {
+        path: descPath,
+        checkedAtMs: nowMs,
+        mtimeMs: -1,
+        size: -1,
+        apiKeyFileMtimeMs: -1,
+        apiKeyFileSize: -1,
+      };
+      return undefined;
+    }
+
+    if (
+      cached &&
+      cached.path === descPath &&
+      cached.descriptor &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.size === stat.size
+    ) {
+      if (!cached.apiKeyFile) {
+        this.#descriptorCache = { ...cached, checkedAtMs: nowMs };
+        return cached.descriptor;
+      }
+      try {
+        const keyStat = lstatSync(cached.apiKeyFile);
+        if (
+          !keyStat.isSymbolicLink() &&
+          keyStat.isFile() &&
+          keyStat.mtimeMs === cached.apiKeyFileMtimeMs &&
+          keyStat.size === cached.apiKeyFileSize
+        ) {
+          this.#descriptorCache = { ...cached, checkedAtMs: nowMs };
+          return cached.descriptor;
+        }
+      } catch {
+        // Re-read below.
+      }
+    }
+
+    try {
+      const parsed = JSON.parse(readFileSync(descPath, "utf8")) as unknown;
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        (parsed as Record<string, unknown>).version !== 1
+      ) {
+        this.#descriptorCache = {
+          path: descPath,
+          checkedAtMs: nowMs,
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          apiKeyFileMtimeMs: -1,
+          apiKeyFileSize: -1,
+        };
+        return undefined;
+      }
+      const record = parsed as Record<string, unknown>;
+      const rawBase = normalizeOptionalSecretOrId(record.base_url);
+      if (!rawBase) return undefined;
+      const validatedBase = assertLoopbackEndpoint(rawBase, {
+        label: "oMLX runtime descriptor base_url",
+      });
+      let apiKey = normalizeOptionalSecretOrId(record.api_key);
+      const apiKeyFile = normalizeOptionalSecretOrId(record.api_key_file);
+      let apiKeyFileMtimeMs = -1;
+      let apiKeyFileSize = -1;
+      if (!apiKey && apiKeyFile) {
+        const read = readPrivateApiKeyFile(apiKeyFile);
+        apiKey = read.key;
+        apiKeyFileMtimeMs = read.mtimeMs;
+        apiKeyFileSize = read.size;
+      }
+      const chatModel =
+        normalizeOptionalSecretOrId(record.chat_model) ??
+        normalizeOptionalSecretOrId(record.decision_model);
+      const descriptor: CompanionOmlxDescriptor = {
+        baseUrl: validatedBase.toString().replace(/\/+$/u, ""),
+        ...(apiKey ? { apiKey } : {}),
+        ...(chatModel ? { chatModel } : {}),
+      };
+      this.#descriptorCache = {
+        path: descPath,
+        checkedAtMs: nowMs,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        apiKeyFile,
+        apiKeyFileMtimeMs,
+        apiKeyFileSize,
+        descriptor,
+      };
+      return descriptor;
+    } catch {
+      this.#descriptorCache = {
+        path: descPath,
+        checkedAtMs: nowMs,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        apiKeyFileMtimeMs: -1,
+        apiKeyFileSize: -1,
+      };
+      return undefined;
+    }
+  }
+
+  #resolveRuntimeTarget(): {
+    readonly completionUrl: string;
+    readonly apiKey?: string;
+    readonly descriptorChatModel?: string;
+  } {
+    const configuredCompletionUrl = normalizeLoopbackChatCompletionsUrl(
+      this.endpointUrl,
+      { label: "local LLM endpoint" },
+    );
+    const descriptor = this.#readDescriptor();
+    let completionUrl = configuredCompletionUrl;
+    if (
+      descriptor?.baseUrl &&
+      configuredCompletionUrl === DEFAULT_OMLX_CHAT_COMPLETIONS_URL
+    ) {
+      completionUrl = normalizeLoopbackChatCompletionsUrl(descriptor.baseUrl, {
+        label: "local LLM endpoint",
+      });
+    }
+    const originMatches =
+      descriptor !== undefined &&
+      sameLoopbackOrigin(completionUrl, descriptor.baseUrl);
+    const apiKey =
+      this.#explicitApiKey ??
+      resolveEnvApiKey(this.#env) ??
+      (originMatches ? descriptor?.apiKey : undefined);
+    return {
+      completionUrl,
+      ...(apiKey ? { apiKey } : {}),
+      ...(originMatches && descriptor?.chatModel
+        ? { descriptorChatModel: descriptor.chatModel }
+        : {}),
+    };
+  }
+
+  async #fetchModels(
+    completionUrl: string,
+    apiKey: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<readonly string[]> {
     const nowMs = this.#now();
     if (
-      this.#discoveredModel !== null &&
-      this.#discoveredModel.expiresAtMs > nowMs
+      this.#discoveredModels !== null &&
+      this.#discoveredModels.endpointUrl === completionUrl &&
+      this.#discoveredModels.expiresAtMs > nowMs
     ) {
-      return { modelId: this.#discoveredModel.id, autoDiscovered: true };
+      return this.#discoveredModels.models;
     }
-    const modelsUrl = normalizeLoopbackModelsUrl(this.endpointUrl, {
+    const modelsUrl = normalizeLoopbackModelsUrl(completionUrl, {
       label: "local LLM models endpoint",
     });
+    const headers: Record<string, string> = {
+      accept: "application/json",
+      "X-oMLX-Cache-Store": "off",
+    };
+    if (apiKey) {
+      headers.authorization = `Bearer ${apiKey}`;
+    }
     try {
       const { response, body } = await fetchLoopbackWithLimit({
         url: modelsUrl,
@@ -368,7 +717,7 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
         errorCode: "local_llm_failed",
         init: {
           method: "GET",
-          headers: { accept: "application/json" },
+          headers,
         },
         fetchImpl: this.#fetchImpl,
         timeoutMs: Math.min(MODEL_DISCOVERY_TIMEOUT_MS, this.#timeoutMs),
@@ -382,13 +731,16 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
         });
         const validated = openAiModelsResponseSchema.safeParse(parsedJson);
         if (validated.success) {
-          const picked = selectPreferredChatModelId(validated.data.data);
-          if (picked) {
-            this.#discoveredModel = {
-              id: picked,
+          const models = validated.data.data
+            .map((entry) => entry.id.trim())
+            .filter((id) => id.length > 0 && !hasControlChars(id));
+          if (models.length > 0) {
+            this.#discoveredModels = {
+              endpointUrl: completionUrl,
+              models,
               expiresAtMs: nowMs + this.#modelsCacheTtlMs,
             };
-            return { modelId: picked, autoDiscovered: true };
+            return models;
           }
         }
       }
@@ -406,8 +758,59 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
         error: sanitizeErrorForLog(error),
       });
     }
+    return [];
+  }
+
+  async #resolveModelId(
+    completionUrl: string,
+    apiKey: string | undefined,
+    descriptorChatModel: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly modelId: string;
+    readonly autoDiscovered: boolean;
+  }> {
+    const candidate = stripPiProviderPrefix(this.#model);
+    const autoSentinel = isAutoModelSentinel(candidate);
+    if (descriptorChatModel) {
+      if (autoSentinel) {
+        return { modelId: descriptorChatModel, autoDiscovered: false };
+      }
+      if (
+        candidate === descriptorChatModel ||
+        normalizeOmlxWireModelId(descriptorChatModel) === candidate
+      ) {
+        return { modelId: descriptorChatModel, autoDiscovered: false };
+      }
+    }
+
+    const looksLikeWireId = candidate.includes("--");
+    if (!autoSentinel && !looksLikeWireId) {
+      return { modelId: candidate, autoDiscovered: false };
+    }
+
+    const models = await this.#fetchModels(completionUrl, apiKey, signal);
+    if (models.length > 0) {
+      if (autoSentinel) {
+        const picked = selectPreferredChatModelId(models.map((id) => ({ id })));
+        if (picked) {
+          return { modelId: picked, autoDiscovered: true };
+        }
+      } else {
+        for (const served of models) {
+          if (served === candidate) {
+            return { modelId: served, autoDiscovered: true };
+          }
+        }
+        for (const served of models) {
+          if (normalizeOmlxWireModelId(served) === candidate) {
+            return { modelId: served, autoDiscovered: true };
+          }
+        }
+      }
+    }
     return {
-      modelId: this.#model.trim() || "default",
+      modelId: candidate || "default",
       autoDiscovered: false,
     };
   }
@@ -419,13 +822,22 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     readonly maxTokens?: number;
     readonly signal?: AbortSignal;
   }): Promise<string> {
-    const completionUrl = normalizeLoopbackChatCompletionsUrl(
-      this.endpointUrl,
-      { label: "local LLM endpoint" },
-    );
+    const { completionUrl, apiKey, descriptorChatModel } =
+      this.#resolveRuntimeTarget();
     const { modelId, autoDiscovered } = await this.#resolveModelId(
+      completionUrl,
+      apiKey,
+      descriptorChatModel,
       input.signal,
     );
+
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      "X-oMLX-Cache-Store": "off",
+    };
+    if (apiKey) {
+      headers.authorization = `Bearer ${apiKey}`;
+    }
 
     const { response, body } = await fetchLoopbackWithLimit({
       url: completionUrl,
@@ -433,10 +845,7 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
       errorCode: "local_llm_failed",
       init: {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "X-oMLX-Cache-Store": "off",
-        },
+        headers,
         body: JSON.stringify({
           model: modelId,
           temperature: input.temperature ?? 0.3,
@@ -461,7 +870,7 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
       ) {
         // Clear stale auto-discovered model cache so model swaps in oMLX
         // self-heal on the next request.
-        this.#discoveredModel = null;
+        this.#discoveredModels = null;
       }
       this.#logger.log("warn", "voice_companion.local_llm_http_error", {
         status: response.status,

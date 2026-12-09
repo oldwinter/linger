@@ -454,6 +454,11 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 			if !localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
 				return cliActionFailed("local computer is offline")
 			}
+			releaseSwitch, lockErr := a.acquireModelSourceSwitchLock(ctx, computer.ComputerID)
+			if lockErr != nil {
+				return cliActionFailed("model source switch canceled while waiting for in-progress switch")
+			}
+			defer releaseSwitch()
 			currentRaw, err := management.LocalComputerModelSource(ctx, modelSourceTarget(computer))
 			if err != nil {
 				return cliActionFailed("could not inspect model source")
@@ -474,85 +479,18 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 				id := params.LocalModelID
 				switchReq.LocalModelId = &id
 			}
-			if switchReq.Mode == httpapi.ModelSourceModeByok {
-				if !currentPub.Byok.Configured || !currentPub.Byok.KeySaved || currentPub.Byok.BaseUrl == nil || currentPub.Byok.Protocol == nil {
-					return cliActionFailed("saved BYOK configuration is missing")
-				}
-				if err := validateByokProbeBaseURL(ctx, *currentPub.Byok.BaseUrl); err != nil {
-					return cliActionFailed("saved BYOK URL blocked by SSRF policy")
-				}
-				reuse := true
-				modelID := strings.TrimSpace(params.ModelID)
-				if modelID == "" {
-					modelID = strings.TrimSpace(derefString(currentPub.Byok.ModelId))
-				}
-				switchReq.Byok = &httpapi.ByokInput{
-					BaseUrl:       *currentPub.Byok.BaseUrl,
-					Path:          derefString(currentPub.Byok.Path),
-					Endpoint:      derefString(currentPub.Byok.Endpoint),
-					Protocol:      *currentPub.Byok.Protocol,
-					ModelId:       modelID,
-					ContextWindow: currentPub.Byok.ContextWindow,
-					ReuseSavedKey: &reuse,
-				}
-			}
-			commandRuntime := modelSourceCommandRuntime(switchReq, directPi)
-			command, err := convertJSON[nodeservicesinternal.ModelSourceApplyCommand](httpapi.ModelSourceSwitchRequest{
-				Mode: switchReq.Mode, Runtime: commandRuntime, LocalModelId: switchReq.LocalModelId, Byok: switchReq.Byok,
-			})
-			if err != nil {
-				return cliActionFailed("could not encode switch command")
-			}
-			applyCtx, cancelApply := context.WithTimeout(ctx, modelSourceApplyLifetime)
-			defer cancelApply()
-			status, err := management.ApplyLocalComputerModelSource(applyCtx, modelSourceTarget(computer), command)
-			if err != nil {
-				return cliActionFailed("model source switch refused or failed")
-			}
-			publicStatus, pubErr := publicModelSourceStatus(status)
-			if pubErr != nil || strings.TrimSpace(status.RuntimeModel) == "" || publicStatus.Mode != switchReq.Mode {
-				return cliActionFailed("model source apply returned an unexpected or incomplete status")
-			}
-			updatedAgents := 0
-			terminatedRuns := 0
-			var (
-				deferredAgents []agentregistry.AffectedComputerAgent
-				skippedAgents  []agentregistry.AffectedComputerAgent
-			)
-			targetModel := status.RuntimeModel
-			targetEffort := ""
-			if status.ReasoningEffort != nil {
-				targetEffort = *status.ReasoningEffort
-			}
 			requestedModel := strings.TrimSpace(params.Model)
 			if requestedModel == "" {
 				requestedModel = strings.TrimSpace(params.ModelID)
 			}
 			var effortPtr *string
-			if trimmedEffort := strings.TrimSpace(params.ReasoningEffort); trimmedEffort != "" {
+			if params.ReasoningEffort != "" {
+				if !isValidReasoningEffortInput(params.ReasoningEffort) {
+					return cliActionFailed("invalid reasoning_effort value")
+				}
+				trimmedEffort := strings.TrimSpace(params.ReasoningEffort)
 				effortPtr = &trimmedEffort
 			}
-			if switchReq.Mode == httpapi.ModelSourceModeSubscription {
-				resolvedModel, resolvedEffort, resolveErr := agentregistry.ResolveSubscriptionModelTarget(
-					computer.RuntimeDiagnostics,
-					string(status.Runtime),
-					requestedModel,
-					status.RuntimeModel,
-					effortPtr,
-				)
-				if resolveErr != nil {
-					return cliActionFailed("invalid model or reasoning_effort for selected runtime")
-				}
-				if resolvedModel != "" {
-					targetModel = resolvedModel
-				}
-				if effortPtr != nil || resolvedEffort != "" {
-					targetEffort = resolvedEffort
-				}
-			} else if effortPtr != nil {
-				targetEffort = *effortPtr
-			}
-
 			busyPolicy := agentregistry.BusyAgentPolicyReject
 			switch params.OnBusy {
 			case string(agentregistry.BusyAgentPolicyDefer):
@@ -573,14 +511,203 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 			case string(agentregistry.ComputerAgentScopeSelected):
 				agentScope = agentregistry.ComputerAgentScopeSelected
 			}
-			if a.cliComputerRuntimeSwitcher != nil || a.agents != nil {
-				effectiveDirectPi := directPi || (status.DirectPi != nil && *status.DirectPi)
+			if agentScope == agentregistry.ComputerAgentScopeAll && len(params.AgentIDs) > 0 {
+				agentScope = agentregistry.ComputerAgentScopeSelected
+			}
+
+			var (
+				preModel  string
+				preEffort string
+			)
+			if switchReq.Mode == httpapi.ModelSourceModeSubscription && switchReq.Runtime != nil {
+				preModel, preEffort, err = agentregistry.ResolveSubscriptionModelTarget(
+					computer.RuntimeDiagnostics,
+					string(*switchReq.Runtime),
+					requestedModel,
+					"",
+					effortPtr,
+				)
+				if err != nil {
+					return cliActionFailed("invalid model or reasoning_effort for selected runtime")
+				}
+			}
+			onlyRuntime := modelSourceSwitchOnlyRuntime(switchReq.Mode, directPi)
+			if busyPolicy == agentregistry.BusyAgentPolicyReject && a.agents != nil {
+				busy, busyErr := a.agents.BusyComputerAgentsInScope(
+					ctx,
+					computer.Owner.TenantID,
+					req.SponsorActorID,
+					computer.ComputerID,
+					onlyRuntime,
+					agentScope,
+					params.AgentIDs,
+				)
+				if busyErr != nil {
+					return cliActionFailed("could not inspect busy agents on computer")
+				}
+				if len(busy) > 0 {
+					return cliActionFailed(fmt.Sprintf("%d busy agent(s) on this computer have active runs; retry with --on-busy defer or --force-terminate", len(busy)))
+				}
+			}
+
+			skipHostApply := false
+			var preSkippedAgents []agentregistry.AffectedComputerAgent
+			if switchReq.Mode == httpapi.ModelSourceModeSubscription && switchReq.Runtime != nil && agentScope != agentregistry.ComputerAgentScopeAll {
+				if ready, known := subscriptionRuntimeReadyOnComputer(computer.RuntimeDiagnostics, computer.Runtimes, string(*switchReq.Runtime)); known && !ready {
+					return cliActionFailed("selected subscription runtime is not ready on this computer")
+				}
+				// Partial/scoped subscription switches must not overwrite global
+				// host model-source.json or tear down BYOK/local models used by
+				// out-of-scope Pi Agents on the same Computer.
+				skipHostApply = true
+			}
+			if !skipHostApply && a.agents != nil && (busyPolicy == agentregistry.BusyAgentPolicySkip || agentScope == agentregistry.ComputerAgentScopeSelected) {
+				matched, allBusy, skipped, inspectErr := inspectModelSourceSwitchTargets(
+					ctx,
+					a.agents,
+					computer.Owner.TenantID,
+					req.SponsorActorID,
+					computer.ComputerID,
+					onlyRuntime,
+					agentScope,
+					params.AgentIDs,
+				)
+				if inspectErr != nil {
+					return cliActionFailed("could not inspect agents on computer")
+				}
+				if (agentScope == agentregistry.ComputerAgentScopeSelected && matched == 0) ||
+					(busyPolicy == agentregistry.BusyAgentPolicySkip && allBusy) {
+					skipHostApply = true
+					preSkippedAgents = skipped
+				}
+			}
+
+			applyCtx, cancelApply := context.WithTimeout(context.WithoutCancel(ctx), modelSourceApplyLifetime)
+			defer cancelApply()
+
+			var (
+				resultMode        string
+				targetRuntime     string
+				targetModel       string
+				targetEffort      string
+				effectiveDirectPi = directPi
+				runAgentSwitch    = true
+			)
+			if skipHostApply {
+				if switchReq.Mode == httpapi.ModelSourceModeSubscription && switchReq.Runtime != nil {
+					resultMode = string(httpapi.ModelSourceModeSubscription)
+					targetRuntime = string(*switchReq.Runtime)
+					targetModel = preModel
+					if targetModel == "" {
+						if currentPub.Mode == httpapi.ModelSourceModeSubscription && string(currentPub.Runtime) == targetRuntime && strings.TrimSpace(currentPub.RuntimeModel) != "" {
+							targetModel = strings.TrimSpace(currentPub.RuntimeModel)
+						} else {
+							targetModel = targetRuntime + "-default"
+						}
+					}
+					targetEffort = preEffort
+					if effortPtr != nil {
+						targetEffort = *effortPtr
+					}
+				} else {
+					resultMode = string(currentPub.Mode)
+					targetRuntime = string(currentPub.Runtime)
+					targetModel = currentPub.RuntimeModel
+					if currentPub.ReasoningEffort != nil {
+						targetEffort = *currentPub.ReasoningEffort
+					}
+					runAgentSwitch = false
+				}
+			} else {
+				if switchReq.Mode == httpapi.ModelSourceModeByok {
+					if !currentPub.Byok.Configured || !currentPub.Byok.KeySaved || currentPub.Byok.BaseUrl == nil || currentPub.Byok.Protocol == nil {
+						return cliActionFailed("saved BYOK configuration is missing")
+					}
+					if err := validateByokProbeBaseURL(ctx, *currentPub.Byok.BaseUrl); err != nil {
+						return cliActionFailed("saved BYOK URL blocked by SSRF policy")
+					}
+					reuse := true
+					modelID := strings.TrimSpace(params.ModelID)
+					if modelID == "" {
+						modelID = strings.TrimSpace(derefString(currentPub.Byok.ModelId))
+					}
+					switchReq.Byok = &httpapi.ByokInput{
+						BaseUrl:       *currentPub.Byok.BaseUrl,
+						Path:          derefString(currentPub.Byok.Path),
+						Endpoint:      derefString(currentPub.Byok.Endpoint),
+						Protocol:      *currentPub.Byok.Protocol,
+						ModelId:       modelID,
+						ContextWindow: currentPub.Byok.ContextWindow,
+						ReuseSavedKey: &reuse,
+					}
+				}
+				commandRuntime := modelSourceCommandRuntime(switchReq, directPi)
+				command, err := convertJSON[nodeservicesinternal.ModelSourceApplyCommand](httpapi.ModelSourceSwitchRequest{
+					Mode: switchReq.Mode, Runtime: commandRuntime, LocalModelId: switchReq.LocalModelId, Byok: switchReq.Byok,
+				})
+				if err != nil {
+					return cliActionFailed("could not encode switch command")
+				}
+				status, err := management.ApplyLocalComputerModelSource(applyCtx, modelSourceTarget(computer), command)
+				if err != nil {
+					return cliActionFailed("model source switch refused or failed")
+				}
+				publicStatus, pubErr := publicModelSourceStatus(status)
+				if pubErr != nil || strings.TrimSpace(status.RuntimeModel) == "" || !modelSourceAppliedMatchesRequest(switchReq, publicStatus) {
+					return cliActionFailed("model source apply returned an unexpected or incomplete status")
+				}
+				resultMode = string(status.Mode)
+				targetRuntime = string(status.Runtime)
+				targetModel = status.RuntimeModel
+				if status.ReasoningEffort != nil {
+					targetEffort = *status.ReasoningEffort
+				}
+				if switchReq.Mode == httpapi.ModelSourceModeSubscription {
+					diagnostics := computer.RuntimeDiagnostics
+					if a.agentRuntimeState != nil {
+						if refreshed, getErr := a.agentRuntimeState.GetLocalComputer(applyCtx, computer.ComputerID); getErr == nil && len(refreshed.RuntimeDiagnostics) > 0 {
+							diagnostics = refreshed.RuntimeDiagnostics
+						}
+					}
+					resolvedModel, resolvedEffort, resolveErr := resolvePostApplySubscriptionTarget(
+						diagnostics,
+						computer.RuntimeDiagnostics,
+						string(status.Runtime),
+						requestedModel,
+						status.RuntimeModel,
+						preModel,
+						effortPtr,
+					)
+					if resolveErr != nil {
+						return cliActionFailed("invalid model or reasoning_effort for selected runtime")
+					}
+					if resolvedModel != "" {
+						targetModel = resolvedModel
+					}
+					if effortPtr != nil || resolvedEffort != "" {
+						targetEffort = resolvedEffort
+					}
+				} else if effortPtr != nil {
+					targetEffort = *effortPtr
+				}
+				effectiveDirectPi = directPi || (status.DirectPi != nil && *status.DirectPi)
+			}
+
+			updatedAgents := 0
+			terminatedRuns := 0
+			var (
+				deferredAgents []agentregistry.AffectedComputerAgent
+				skippedAgents  []agentregistry.AffectedComputerAgent
+			)
+			if !runAgentSwitch {
+				skippedAgents = preSkippedAgents
+			} else if a.cliComputerRuntimeSwitcher != nil || a.agents != nil {
 				switchInput := agentregistry.ComputerRuntimeSwitch{
 					TenantID:        computer.Owner.TenantID,
 					OwnerActorID:    req.SponsorActorID,
 					ComputerID:      computer.ComputerID,
 					OnlyRuntimeType: modelSourceSwitchOnlyRuntime(switchReq.Mode, effectiveDirectPi),
-					RuntimeType:     string(status.Runtime),
+					RuntimeType:     targetRuntime,
 					Model:           targetModel,
 					ReasoningEffort: targetEffort,
 					TerminateWork:   busyPolicy == agentregistry.BusyAgentPolicyTerminate,
@@ -598,12 +725,18 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 					result, switchErr = a.agents.SwitchComputerRuntime(applyCtx, switchInput)
 				}
 				if switchErr != nil {
+					if skipHostApply {
+						return cliActionFailed("switching agent runtimes failed")
+					}
 					return cliActionFailed("model source applied on host, but switching agent runtimes failed")
 				}
 				if len(result.TerminatedRuns) > 0 {
 					a.stopTerminatedRuns(ctx, result.TerminatedRuns)
 				}
 				if len(result.BusyAgents) > 0 {
+					if skipHostApply {
+						return cliActionFailed(fmt.Sprintf("%d busy agent(s) on this computer have active runs; retry with --on-busy defer or --force-terminate", len(result.BusyAgents)))
+					}
 					return cliActionFailed(fmt.Sprintf("model source applied on host, but %d busy agent(s) were not switched; retry with --on-busy defer or --force-terminate", len(result.BusyAgents)))
 				}
 				updatedAgents = result.UpdatedAgents
@@ -613,8 +746,8 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 			}
 			data := map[string]any{
 				"computer_id":          computer.ComputerID,
-				"mode":                 string(status.Mode),
-				"runtime":              string(status.Runtime),
+				"mode":                 resultMode,
+				"runtime":              targetRuntime,
 				"runtime_model":        targetModel,
 				"updated_agent_count":  updatedAgents,
 				"deferred_agent_count": len(deferredAgents),

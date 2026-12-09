@@ -15,6 +15,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -840,5 +841,339 @@ WHERE actor_id=$1`, worker.Actor.ID); err != nil {
 	}
 	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='codex' AND runtime_model='codex-default' AND runtime_reasoning_effort='low' AND pending_runtime_type IS NULL`, worker.Actor.ID) != 1 {
 		t.Fatal("ClaimLocalRun did not apply pending switch atomically before claiming queued run")
+	}
+}
+
+// TestLocalComputerModelSourceConsistencyAndPendingStateMachine717 verifies the
+// PostgreSQL-backed consistency & state-machine fixes from #717:
+//  1. Partial/scoped subscription switches ("selected"/"follow_default") do not
+//     clobber an active host BYOK/local model-source.json.
+//  2. All-busy on_busy=skip switches never invoke ApplyLocalComputerModelSource.
+//  3. Pre- vs post-apply ResolveSubscriptionModelTarget mismatch preserves the
+//     pre-validated catalog model instead of failing 400 after host mutation.
+//  4. on_busy=skip clears stale pending_runtime_* when the busy Agent already
+//     matches the new switch target.
+//  5. Another Me's deferred switch syncs idle follows_another_me_runtime=true
+//     General followers immediately and queues pending_runtime_* on busy ones.
+//  6. Abnormal local run termination (room_membership_revoked, task_archived,
+//     task_terminal, context_deleted) triggers post-commit settle and applies
+//     pending_runtime_* automatically.
+func TestLocalComputerModelSourceConsistencyAndPendingStateMachine717(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	management := &runStoppingAgentManagement{recordingAgentManagement: &recordingAgentManagement{}}
+	directPi := true
+	computers := &modelSourceComputers{status: nodeservicesinternal.ModelSourceStatus{
+		Mode: "byok", Runtime: "pi", RuntimeModel: "localmodels-byok/vendor/model",
+		DirectPi: &directPi,
+		Byok:     nodeservicesinternal.ByokSummary{Configured: true, KeySaved: true},
+	}}
+	env, alice := newModelSourceEnv(t, management, computers)
+	if _, err := env.pool.Exec(t.Context(), `
+UPDATE local_computers
+SET runtime_inventory = '["codex","antigravity","pi"]'::jsonb,
+    runtime_diagnostics = jsonb_build_array(
+        jsonb_build_object(
+            'type','codex','status','ready','protocol','app-server','checked_at',to_jsonb(now()),
+            'models',jsonb_build_array(
+                jsonb_build_object('id','codex-default','label','Codex default','allowed_reasoning_effort',jsonb_build_array('low','medium','high'),'default_reasoning_effort','medium','is_default',true)
+            )
+        ),
+        jsonb_build_object(
+            'type','antigravity','status','ready','protocol','acp','checked_at',to_jsonb(now()),
+            'models',jsonb_build_array(
+                jsonb_build_object('id','gemini-4-neon','label','Gemini 4 Neon','allowed_reasoning_effort',jsonb_build_array('low','medium','high','xhigh'),'default_reasoning_effort','medium','is_default',true),
+                jsonb_build_object('id','gemini-flash-plain','label','Gemini Flash Plain','allowed_reasoning_effort',jsonb_build_array())
+            )
+        ),
+        jsonb_build_object('type','pi','status','ready','protocol','rpc','checked_at',to_jsonb(now()))
+    )
+WHERE computer_id = $1`, fixtureComputerID); err != nil {
+		t.Fatal(err)
+	}
+
+	base := "/v0/tenants/" + acmeTenant + "/local-computers/" + fixtureComputerID + "/model-source"
+	handler := env.server.Config.Handler
+	const epoch1 = "epoch-717-1"
+	if code, raw := agentRuntimeStateRequest(t, handler, http.MethodPost, "/v0/agent-runtime/epochs", teamHubInternalToken, map[string]any{
+		"epoch": epoch1,
+	}); code != http.StatusOK {
+		t.Fatalf("start epoch1: %d %s", code, raw)
+	}
+	if _, err := env.pool.Exec(t.Context(), `UPDATE local_computers SET status='online', last_seen_at=now() WHERE computer_id=$1`, fixtureComputerID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create Pi BYOK agent + Worker + CustomGeneral.
+	createAgent := func(name string, runtime map[string]any) tenantAgentUpdateView {
+		t.Helper()
+		status, _, body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/agents", map[string]any{
+			"name": name, "instructions": "Work safely", "runtime": runtime,
+		}, "717-create-"+name)
+		if status != http.StatusCreated {
+			t.Fatalf("create %s: %d %s", name, status, body)
+		}
+		var out tenantAgentUpdateView
+		decode(t, body, &out)
+		return out
+	}
+	piAgent := createAgent("PiByok", fixturePiRuntime("localmodels-byok/vendor/model"))
+	worker := createAgent("Worker", fixtureRuntime("codex-default"))
+
+	// 1. Scoped selected subscription switch must NOT invoke ApplyLocalComputerModelSource
+	// and must leave PiByok and host BYOK intact.
+	status, _, body := env.request(alice, http.MethodPost, base, map[string]any{
+		"mode":             "subscription",
+		"runtime":          "antigravity",
+		"model":            "gemini-4-neon",
+		"reasoning_effort": "high",
+		"agent_scope":      "selected",
+		"agent_ids":        []string{worker.Actor.ID},
+		"on_busy":          "defer",
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("scoped selected switch: %d %s", status, body)
+	}
+	if got := len(computers.appliedSnapshot()); got != 0 {
+		t.Fatalf("scoped selected switch must not call ApplyLocalComputerModelSource, got %d calls", got)
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='antigravity' AND runtime_model='gemini-4-neon' AND runtime_reasoning_effort='high'`, worker.Actor.ID) != 1 {
+		t.Fatal("Worker was not switched by scoped selected switch")
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='pi' AND runtime_model='localmodels-byok/vendor/model'`, piAgent.Actor.ID) != 1 {
+		t.Fatal("PiByok was unexpectedly modified by scoped selected switch")
+	}
+
+	// 2. All-busy on_busy=skip must NOT invoke ApplyLocalComputerModelSource.
+	const roomWorker = "room_717_worker"
+	insertRuntimeRoomMembershipForAgent(t, env.pool, roomWorker, worker.Actor.ID)
+	rs := agentruntimestate.New(env.pool)
+	workerCtx, err := rs.EnsureContext(t.Context(), agentruntimestate.EnsureContextInput{
+		Ref: agentruntimestate.ContextRef{Kind: "meta", AgentID: worker.AgentManagementID, RoomID: roomWorker}, TargetResidency: "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+INSERT INTO agent_local_runs(run_id,context_key,status,epoch,claim_id,claim_configuration_revision,started_at)
+VALUES('run-717-skip-all',$1,'running',$2,'claim-skip-all',2,clock_timestamp())`,
+		workerCtx.Context.ContextKey, epoch1); err != nil {
+		t.Fatal(err)
+	}
+	// Make PiAgent busy too so ALL agents on computer are busy.
+	const roomPi = "room_717_pi"
+	insertRuntimeRoomMembershipForAgent(t, env.pool, roomPi, piAgent.Actor.ID)
+	piCtx, err := rs.EnsureContext(t.Context(), agentruntimestate.EnsureContextInput{
+		Ref: agentruntimestate.ContextRef{Kind: "meta", AgentID: piAgent.AgentManagementID, RoomID: roomPi}, TargetResidency: "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+INSERT INTO agent_local_runs(run_id,context_key,status,epoch,claim_id,claim_configuration_revision,started_at)
+VALUES('run-717-pi-busy',$1,'running',$2,'claim-pi-busy',1,clock_timestamp())`,
+		piCtx.Context.ContextKey, epoch1); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body = env.request(alice, http.MethodPost, base, map[string]any{
+		"mode":    "subscription",
+		"runtime": "codex",
+		"on_busy": "skip",
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("all-busy skip switch: %d %s", status, body)
+	}
+	if got := len(computers.appliedSnapshot()); got != 0 {
+		t.Fatalf("all-busy skip switch must not call ApplyLocalComputerModelSource, got %d calls", got)
+	}
+
+	// 3. Bug #5a: on_busy=skip clears stale pending_runtime_* when busy Worker already matches target.
+	if _, err := env.pool.Exec(t.Context(), `
+UPDATE agent_registrations
+SET pending_runtime_type='codex', pending_runtime_model='codex-default', pending_runtime_reasoning_effort='low'
+WHERE actor_id=$1`, worker.Actor.ID); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body = env.request(alice, http.MethodPost, base, map[string]any{
+		"mode":             "subscription",
+		"runtime":          "antigravity",
+		"model":            "gemini-4-neon",
+		"reasoning_effort": "high",
+		"agent_scope":      "selected",
+		"agent_ids":        []string{worker.Actor.ID},
+		"on_busy":          "skip",
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("skip matching target: %d %s", status, body)
+	}
+	var skipMatchView httpapi.ModelSourceView
+	decode(t, body, &skipMatchView)
+	if skipMatchView.SkippedAgentCount == nil || *skipMatchView.SkippedAgentCount != 0 {
+		t.Fatalf("already-matching busy agent should not be reported skipped: %s", body)
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND pending_runtime_type IS NULL`, worker.Actor.ID) != 1 {
+		t.Fatal("on_busy=skip did not clear stale pending_runtime_* on already-matching busy agent")
+	}
+
+	// Finish the two running runs so Worker and PiAgent are idle for the next checks.
+	for _, finishReq := range []map[string]any{
+		{"context_key": workerCtx.Context.ContextKey, "epoch": epoch1, "run_id": "run-717-skip-all", "terminal": map[string]any{"type": "succeeded"}},
+		{"context_key": piCtx.Context.ContextKey, "epoch": epoch1, "run_id": "run-717-pi-busy", "terminal": map[string]any{"type": "succeeded"}},
+	} {
+		if code, raw := agentRuntimeStateRequest(t, handler, http.MethodPost, "/v0/agent-runtime/runs/finish", teamHubInternalToken, finishReq); code != http.StatusOK {
+			t.Fatalf("finish run: %d %s", code, raw)
+		}
+	}
+
+	// 4. Bug #3: Pre-apply vs post-apply mismatch (model omitted, reasoning_effort=xhigh,
+	// host Apply returns fallback gemini-flash-plain which does not support xhigh).
+	computers.status = nodeservicesinternal.ModelSourceStatus{
+		Mode: "subscription", Runtime: "antigravity", RuntimeModel: "gemini-flash-plain",
+	}
+	status, _, body = env.request(alice, http.MethodPost, base, map[string]any{
+		"mode":             "subscription",
+		"runtime":          "antigravity",
+		"reasoning_effort": "xhigh",
+		"on_busy":          "defer",
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("pre/post mismatch switch failed (expected preserved preModel): %d %s", status, body)
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='antigravity' AND runtime_model='gemini-4-neon' AND runtime_reasoning_effort='xhigh'`, worker.Actor.ID) != 1 {
+		t.Fatal("Worker did not receive pre-validated gemini-4-neon/xhigh after fallback status mismatch")
+	}
+
+	// 5. Bug #5b: Another Me's deferred switch syncs idle followers immediately and queues busy followers.
+	const anotherMeID = "actor_717_anotherme"
+	const anotherMeMgmtID = "management-717-anotherme"
+	if _, err := env.pool.Exec(t.Context(), `INSERT INTO actors(id,tenant_id,kind,display_name,handle) VALUES($1,$2,'agent','Alice Another Me','@717-anotherme')`, anotherMeID, acmeTenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `INSERT INTO agent_registrations(
+		actor_id,tenant_id,agent_management_id,status,description,instructions,runtime_model,runtime_reasoning_effort,
+		created_by_actor_id,visibility_scope,agent_type,represented_human_actor_id,computer_id,local_runtime_type,workspace_grant_id,configuration_revision
+	) VALUES($1,$2,$3,'active','Another Me','Sync followers','gemini-4-neon','high','actor_acme_alice','sponsor','anotherme','actor_acme_alice',$4,'antigravity','grant_files',1)`,
+		anotherMeID, acmeTenant, anotherMeMgmtID, fixtureComputerID); err != nil {
+		t.Fatal(err)
+	}
+	idleFollower := createAgent("IdleFollower", fixtureRuntime("gemini-4-neon"))
+	busyFollower := createAgent("BusyFollower", fixtureRuntime("gemini-4-neon"))
+	customNonFollower := createAgent("CustomNonFollower", fixtureRuntime("gemini-4-neon"))
+	if _, err := env.pool.Exec(t.Context(), `
+UPDATE agent_registrations SET follows_another_me_runtime=true, local_runtime_type='antigravity', runtime_model='gemini-4-neon' WHERE actor_id IN ($1,$2)`,
+		idleFollower.Actor.ID, busyFollower.Actor.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+UPDATE agent_registrations SET follows_another_me_runtime=false, local_runtime_type='antigravity', runtime_model='gemini-4-neon' WHERE actor_id=$1`,
+		customNonFollower.Actor.ID); err != nil {
+		t.Fatal(err)
+	}
+	const roomAM = "room_717_anotherme"
+	const roomBusyFol = "room_717_busyfol"
+	insertRuntimeRoomMembershipForAgent(t, env.pool, roomAM, anotherMeID)
+	insertRuntimeRoomMembershipForAgent(t, env.pool, roomBusyFol, busyFollower.Actor.ID)
+	amCtx, err := rs.EnsureContext(t.Context(), agentruntimestate.EnsureContextInput{
+		Ref: agentruntimestate.ContextRef{Kind: "meta", AgentID: anotherMeMgmtID, RoomID: roomAM}, TargetResidency: "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bfCtx, err := rs.EnsureContext(t.Context(), agentruntimestate.EnsureContextInput{
+		Ref: agentruntimestate.ContextRef{Kind: "meta", AgentID: busyFollower.AgentManagementID, RoomID: roomBusyFol}, TargetResidency: "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+INSERT INTO agent_local_runs(run_id,context_key,status,epoch,claim_id,claim_configuration_revision,started_at)
+VALUES('run-717-am',$1,'running',$3,'claim-am',1,clock_timestamp()),
+      ('run-717-bf',$2,'running',$3,'claim-bf',1,clock_timestamp())`,
+		amCtx.Context.ContextKey, bfCtx.Context.ContextKey, epoch1); err != nil {
+		t.Fatal(err)
+	}
+	// Queue a deferred switch on Another Me alone (e.g. via selected/individual update).
+	if _, err := env.pool.Exec(t.Context(), `
+UPDATE agent_registrations
+SET pending_runtime_type='codex', pending_runtime_model='codex-default', pending_runtime_reasoning_effort='high'
+WHERE actor_id=$1`, anotherMeID); err != nil {
+		t.Fatal(err)
+	}
+	// Finishing Another Me's run triggers ApplyPendingRuntimeSwitchIfIdle -> syncs followers!
+	if code, raw := agentRuntimeStateRequest(t, handler, http.MethodPost, "/v0/agent-runtime/runs/finish", teamHubInternalToken, map[string]any{
+		"context_key": amCtx.Context.ContextKey, "epoch": epoch1, "run_id": "run-717-am",
+		"terminal": map[string]any{"type": "succeeded"},
+	}); code != http.StatusOK {
+		t.Fatalf("finish Another Me run: %d %s", code, raw)
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='codex' AND runtime_model='codex-default' AND runtime_reasoning_effort='high' AND pending_runtime_type IS NULL`, anotherMeID) != 1 {
+		t.Fatal("Another Me did not apply its deferred switch")
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='codex' AND runtime_model='codex-default' AND runtime_reasoning_effort='high' AND pending_runtime_type IS NULL`, idleFollower.Actor.ID) != 1 {
+		t.Fatal("Idle follower did not sync immediately when Another Me's deferred switch took effect")
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='antigravity' AND pending_runtime_type='codex' AND pending_runtime_model='codex-default' AND pending_runtime_reasoning_effort='high'`, busyFollower.Actor.ID) != 1 {
+		t.Fatal("Busy follower did not receive pending_runtime_* when Another Me's deferred switch took effect")
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='antigravity' AND pending_runtime_type IS NULL`, customNonFollower.Actor.ID) != 1 {
+		t.Fatal("Custom non-follower was unexpectedly modified by Another Me deferred follower sync")
+	}
+
+	// 6. Bug #5c: Abnormal run termination via room_membership_revoked triggers post-commit
+	// work-settled callback and applies BusyFollower's pending switch automatically!
+	{
+		tx, err := env.pool.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		queries := store.New(tx)
+		member, err := queries.GetRoomMemberForUpdate(t.Context(), store.GetRoomMemberForUpdateParams{
+			RoomID: roomBusyFol, ActorID: busyFollower.Actor.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := queries.DeleteRoomMemberForMembershipEpoch(t.Context(), member.MembershipEpochID); err != nil {
+			t.Fatal(err)
+		}
+		if err := agentruntimestate.SuspendRoomContextsForMembershipRevocation(t.Context(), queries, busyFollower.Actor.ID, roomBusyFol, member.MembershipEpochID); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agentruntimestate.WaitForAsyncWorkSettledNotifications()
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='codex' AND runtime_model='codex-default' AND runtime_reasoning_effort='high' AND pending_runtime_type IS NULL`, busyFollower.Actor.ID) != 1 {
+		t.Fatal("room_membership_revoked abnormal termination did not trigger post-commit deferred switch settle")
+	}
+
+	// Also verify context_deleted (TerminateContextsForAgentRevocation) triggers post-commit settle.
+	if _, err := env.pool.Exec(t.Context(), `
+INSERT INTO agent_local_runs(run_id,context_key,status,epoch,claim_id,claim_configuration_revision,started_at)
+VALUES('run-717-ctx-del',$1,'running',$2,'claim-ctx-del',3,clock_timestamp())`,
+		workerCtx.Context.ContextKey, epoch1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+UPDATE agent_registrations
+SET pending_runtime_type='codex', pending_runtime_model='codex-default', pending_runtime_reasoning_effort='low'
+WHERE actor_id=$1`, worker.Actor.ID); err != nil {
+		t.Fatal(err)
+	}
+	{
+		tx, err := env.pool.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := agentruntimestate.TerminateContextsForAgentRevocation(t.Context(), store.New(tx), acmeTenant, worker.Actor.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agentruntimestate.WaitForAsyncWorkSettledNotifications()
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='codex' AND runtime_model='codex-default' AND runtime_reasoning_effort='low' AND pending_runtime_type IS NULL`, worker.Actor.ID) != 1 {
+		t.Fatal("context_deleted abnormal termination did not trigger post-commit deferred switch settle")
 	}
 }

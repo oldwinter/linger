@@ -8,7 +8,10 @@ import {
   createAppleVisionOcr,
   type NativeOcrRecognizer,
 } from "./apple-vision-ocr.js";
-import { resolveLoopbackModelId } from "./loopback-model-discovery.js";
+import {
+  resolveLoopbackModelId,
+  resolveLoopbackOmlxRuntime,
+} from "./loopback-model-discovery.js";
 import {
   assertLoopbackOnlyUrl,
   LocalOnlySecurityError,
@@ -322,6 +325,9 @@ export interface VisionIndexer {
 export interface LocalVisionIndexerOptions {
   readonly fetchFn?: typeof fetch;
   readonly nativeOcr?: NativeOcrRecognizer;
+  readonly apiKey?: string;
+  readonly descriptorFile?: string;
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 const VLM_SYSTEM_PROMPT = [
@@ -342,10 +348,16 @@ const VLM_SYSTEM_PROMPT = [
 export class LocalVisionIndexer implements VisionIndexer {
   readonly #fetchFn: typeof fetch;
   readonly #nativeOcr: NativeOcrRecognizer;
+  readonly #apiKey?: string;
+  readonly #descriptorFile?: string;
+  readonly #env?: NodeJS.ProcessEnv;
 
   constructor(options: LocalVisionIndexerOptions = {}) {
     this.#fetchFn = options.fetchFn ?? fetch;
     this.#nativeOcr = options.nativeOcr ?? createAppleVisionOcr();
+    this.#apiKey = options.apiKey;
+    this.#descriptorFile = options.descriptorFile;
+    this.#env = options.env;
   }
 
   async indexFrame(
@@ -390,10 +402,21 @@ export class LocalVisionIndexer implements VisionIndexer {
     }
 
     const dataUri = `data:${frame.mimeType};base64,${base64Image}`;
-    const resolvedModelId = await resolveLoopbackModelId({
+    const runtime = resolveLoopbackOmlxRuntime({
       endpointUrl: vlmUrl,
+      apiKey: this.#apiKey,
+      descriptorFile: this.#descriptorFile,
+      env: this.#env,
+    });
+    const effectiveVlmUrl = assertLoopbackOnlyUrl(
+      runtime.endpointUrl.toString(),
+    );
+    const resolvedModelId = await resolveLoopbackModelId({
+      endpointUrl: effectiveVlmUrl,
       configuredModelId: config.localVlmModelId,
       fetchFn: this.#fetchFn,
+      apiKey: runtime.apiKey,
+      descriptorModelId: runtime.chatModel,
       signal,
     });
     signal?.throwIfAborted();
@@ -433,13 +456,18 @@ export class LocalVisionIndexer implements VisionIndexer {
         ])
       : AbortSignal.timeout(config.inferenceTimeoutMs);
 
-    const response = await this.#fetchFn(vlmUrl.toString(), {
+    const vlmHeaders: Record<string, string> = {
+      "content-type": "application/json",
+      accept: "application/json",
+      "X-oMLX-Cache-Store": "off",
+    };
+    if (runtime.apiKey) {
+      vlmHeaders.authorization = `Bearer ${runtime.apiKey}`;
+    }
+
+    const response = await this.#fetchFn(effectiveVlmUrl.toString(), {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json",
-        "X-oMLX-Cache-Store": "off",
-      },
+      headers: vlmHeaders,
       redirect: "error",
       signal: requestSignal,
       body: JSON.stringify({
@@ -461,7 +489,7 @@ export class LocalVisionIndexer implements VisionIndexer {
       await response.body?.cancel?.().catch(() => undefined);
       throw new LocalOnlySecurityError(
         "NON_LOOPBACK_ENDPOINT",
-        vlmUrl.toString(),
+        effectiveVlmUrl.toString(),
         `HTTP redirect (${response.status}) blocked for loopback-only VLM`,
       );
     }

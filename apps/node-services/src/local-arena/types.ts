@@ -3,6 +3,11 @@ import { isIP } from "node:net";
 import { errorMessage, isRecord } from "@linger/service-kit";
 
 import { redactSensitiveText } from "../sensitive-text.js";
+import {
+  ArenaOmlxDescriptorCache,
+  LoopbackServedModelResolver,
+  resolveLoopbackOmlxTarget,
+} from "./omlx-runtime.js";
 
 export type LocalLlmRole = "system" | "user" | "assistant";
 
@@ -48,6 +53,12 @@ export type LocalLlmCaller = (
 export interface LoopbackLlmCallerOptions {
   /** Base URL of the local OpenAI-compatible runtime (loopback only). */
   readonly baseUrl: string;
+  /** Optional bearer API key for authenticated loopback runtimes (e.g. managed oMLX). */
+  readonly apiKey?: string;
+  /** Optional path to the daemon-managed `omlx-runtime.json` v1 descriptor. */
+  readonly descriptorFile?: string;
+  /** Optional environment map override (defaults to `process.env`). */
+  readonly environment?: NodeJS.ProcessEnv;
   /** Optional custom fetch implementation for testing. */
   readonly fetchImpl?: typeof fetch;
   /** Optional clock override in ms for deterministic latency measurement. */
@@ -416,9 +427,16 @@ async function readBoundedResponseJson(
 export function createLoopbackLlmCaller(
   options: LoopbackLlmCallerOptions,
 ): LocalLlmCaller {
-  const endpointUrl = normalizeLoopbackChatCompletionsUrl(options.baseUrl);
+  const configuredEndpointUrl = normalizeLoopbackChatCompletionsUrl(
+    options.baseUrl,
+  );
   const fetchImpl = options.fetchImpl ?? fetch;
   const nowMs = options.nowMs ?? (() => Date.now());
+  const descriptorCache = new ArenaOmlxDescriptorCache({
+    assertLoopback: assertLoopbackUrl,
+    nowMs,
+  });
+  const modelResolver = new LoopbackServedModelResolver(nowMs);
   const timeoutMs =
     options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
       ? Math.min(10 * 60 * 1000, Math.max(50, Math.trunc(options.timeoutMs)))
@@ -455,34 +473,88 @@ export function createLoopbackLlmCaller(
     timer.unref?.();
 
     const startedAt = nowMs();
-    const body: Record<string, unknown> = {
-      model: request.modelId,
-      messages: request.messages,
-      max_tokens: request.maxTokens,
-      stream: false,
-    };
-    if (request.temperature !== undefined) {
-      body.temperature = request.temperature;
-    }
-    if (request.responseFormat === "json_object") {
-      body.response_format = { type: "json_object" };
-    }
-
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-    };
-    if (request.cacheStore !== "allow") {
-      headers[OMLX_CACHE_STORE_HEADER] = "off";
-    }
 
     try {
-      const response = await fetchImpl(endpointUrl, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        redirect: "error",
+      const runtime = resolveLoopbackOmlxTarget({
+        configuredUrl: configuredEndpointUrl,
+        defaultUrl: DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
+        explicitApiKey: options.apiKey,
+        descriptorFile: options.descriptorFile,
+        environment: options.environment,
+        cache: descriptorCache,
+        assertLoopback: assertLoopbackUrl,
+        normalizeChatUrl: normalizeLoopbackChatCompletionsUrl,
+      });
+
+      const resolvedModelId = await modelResolver.resolveModelId({
+        requestedModelId: request.modelId,
+        endpointUrl: runtime.endpointUrl,
+        apiKey: runtime.apiKey,
+        descriptorChatModel: runtime.chatModel,
+        fetchImpl,
+        cacheStoreHeader: OMLX_CACHE_STORE_HEADER,
         signal: requestController.signal,
       });
+
+      const buildHeaders = (): Record<string, string> => {
+        const headers: Record<string, string> = {
+          "content-type": "application/json",
+        };
+        if (runtime.apiKey) {
+          headers.authorization = `Bearer ${runtime.apiKey}`;
+        }
+        if (request.cacheStore !== "allow") {
+          headers[OMLX_CACHE_STORE_HEADER] = "off";
+        }
+        return headers;
+      };
+
+      const sendRequest = async (modelToSend: string): Promise<Response> => {
+        const body: Record<string, unknown> = {
+          model: modelToSend,
+          messages: request.messages,
+          max_tokens: request.maxTokens,
+          stream: false,
+        };
+        if (request.temperature !== undefined) {
+          body.temperature = request.temperature;
+        }
+        if (request.responseFormat === "json_object") {
+          body.response_format = { type: "json_object" };
+        }
+        return fetchImpl(runtime.endpointUrl, {
+          method: "POST",
+          headers: buildHeaders(),
+          body: JSON.stringify(body),
+          redirect: "error",
+          signal: requestController.signal,
+        });
+      };
+
+      let effectiveModelId = resolvedModelId;
+      let response = await sendRequest(effectiveModelId);
+
+      // Self-heal once if oMLX rejects a wire/alias model ID with 400/404 by
+      // probing /v1/models with Bearer auth to locate its exact servedID.
+      if (response.status === 400 || response.status === 404) {
+        modelResolver.invalidate(runtime.endpointUrl);
+        const retriedModelId = await modelResolver.resolveModelId({
+          requestedModelId: request.modelId,
+          endpointUrl: runtime.endpointUrl,
+          apiKey: runtime.apiKey,
+          descriptorChatModel: runtime.chatModel,
+          fetchImpl,
+          cacheStoreHeader: OMLX_CACHE_STORE_HEADER,
+          forceProbe: true,
+          signal: requestController.signal,
+        });
+        if (retriedModelId !== effectiveModelId) {
+          await response.body?.cancel().catch(() => undefined);
+          effectiveModelId = retriedModelId;
+          response = await sendRequest(effectiveModelId);
+        }
+      }
+
       if (
         response.type === "opaqueredirect" ||
         (response.status >= 300 && response.status < 400)
@@ -495,7 +567,7 @@ export function createLoopbackLlmCaller(
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
         throw new Error(
-          `Local model runtime returned HTTP ${String(response.status)} for model ${request.modelId}`,
+          `Local model runtime returned HTTP ${String(response.status)} for model ${effectiveModelId}`,
         );
       }
 
@@ -524,7 +596,7 @@ export function createLoopbackLlmCaller(
         modelId:
           typeof payload.model === "string" && payload.model.length > 0
             ? payload.model
-            : request.modelId,
+            : effectiveModelId,
         promptTokens: readOptionalNumber(usage?.prompt_tokens),
         completionTokens: readOptionalNumber(usage?.completion_tokens),
         latencyMs,

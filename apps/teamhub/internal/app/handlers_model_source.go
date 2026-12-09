@@ -239,14 +239,19 @@ func (a *App) switchLocalComputerModelSource(c *gin.Context) {
 	policy := modelSourceBusyPolicy(request)
 	agentScope, agentIDs := modelSourceAgentScope(request)
 	requestedModel := strings.TrimSpace(derefString(request.Model))
+	var (
+		preModel  string
+		preEffort string
+	)
 	if request.Mode == httpapi.ModelSourceModeSubscription && request.Runtime != nil {
-		if _, _, err := agentregistry.ResolveSubscriptionModelTarget(
+		preModel, preEffort, err = agentregistry.ResolveSubscriptionModelTarget(
 			computer.RuntimeDiagnostics,
 			string(*request.Runtime),
 			requestedModel,
 			"",
 			request.ReasoningEffort,
-		); err != nil {
+		)
+		if err != nil {
 			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 			return
 		}
@@ -263,84 +268,163 @@ func (a *App) switchLocalComputerModelSource(c *gin.Context) {
 			return
 		}
 	}
-	commandRuntime := modelSourceCommandRuntime(request, directPi)
-	command, err := convertJSON[nodeservicesinternal.ModelSourceApplyCommand](httpapi.ModelSourceSwitchRequest{
-		Mode: request.Mode, Runtime: commandRuntime, LocalModelId: request.LocalModelId, Byok: request.Byok,
-	})
-	if err != nil {
-		a.internalError(c, "encode model source switch", err)
-		return
-	}
-	applyCtx, cancelApply := context.WithTimeout(context.WithoutCancel(c.Request.Context()), modelSourceApplyLifetime)
-	defer cancelApply()
-	status, err := management.ApplyLocalComputerModelSource(applyCtx, modelSourceTarget(computer), command)
-	if err != nil {
-		a.writeModelSourceFailure(c, computer.ComputerID, "apply", err)
-		return
-	}
-	public, err := publicModelSourceStatus(status)
-	if err != nil || status.RuntimeModel == "" || !modelSourceAppliedMatchesRequest(request, public) {
-		a.logger.Warn("model_source.status_invalid", "computer_id", computer.ComputerID, "requested_mode", request.Mode, "returned_mode", public.Mode, "runtime", status.Runtime)
-		a.writeModelSourceError(c, httpapi.ModelSourceErrorCodeModelSourceFailed)
-		return
-	}
-	targetModel := status.RuntimeModel
-	effort := ""
-	if status.ReasoningEffort != nil {
-		effort = *status.ReasoningEffort
-	}
-	if request.Mode == httpapi.ModelSourceModeSubscription {
-		diagnostics := computer.RuntimeDiagnostics
-		if refreshed, getErr := a.agentRuntimeState.GetLocalComputer(applyCtx, computer.ComputerID); getErr == nil && len(refreshed.RuntimeDiagnostics) > 0 {
-			diagnostics = refreshed.RuntimeDiagnostics
-		}
-		resolvedModel, resolvedEffort, resolveErr := agentregistry.ResolveSubscriptionModelTarget(
-			diagnostics,
-			string(status.Runtime),
-			requestedModel,
-			status.RuntimeModel,
-			request.ReasoningEffort,
-		)
-		if resolveErr != nil {
-			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", resolveErr.Error())
+	skipHostApply := false
+	var preSkippedAgents []agentregistry.AffectedComputerAgent
+	if request.Mode == httpapi.ModelSourceModeSubscription && request.Runtime != nil && agentScope != agentregistry.ComputerAgentScopeAll {
+		if ready, known := subscriptionRuntimeReadyOnComputer(computer.RuntimeDiagnostics, computer.Runtimes, string(*request.Runtime)); known && !ready {
+			a.writeModelSourceError(c, httpapi.ModelSourceErrorCodeRuntimeNotEnabled)
 			return
 		}
-		if resolvedModel != "" {
-			targetModel = resolvedModel
+		// Partial/scoped subscription switches must not overwrite global host
+		// model-source.json or tear down BYOK proxies / local models used by
+		// out-of-scope Pi Agents on the same Computer.
+		skipHostApply = true
+	}
+	if !skipHostApply && a.agents != nil && (policy == agentregistry.BusyAgentPolicySkip || agentScope == agentregistry.ComputerAgentScopeSelected) {
+		matched, allBusy, skipped, inspectErr := inspectModelSourceSwitchTargets(
+			c.Request.Context(), a.agents, tenantID, viewerID, computer.ComputerID, onlyRuntime, agentScope, agentIDs,
+		)
+		if inspectErr != nil {
+			a.internalError(c, "inspect Agents on a Local Computer", inspectErr)
+			return
 		}
-		if request.ReasoningEffort != nil || resolvedEffort != "" {
-			effort = resolvedEffort
+		if (agentScope == agentregistry.ComputerAgentScopeSelected && matched == 0) ||
+			(policy == agentregistry.BusyAgentPolicySkip && allBusy) {
+			skipHostApply = true
+			preSkippedAgents = skipped
 		}
-		public.RuntimeModel = targetModel
-		if effort != "" {
-			effortCopy := effort
-			public.ReasoningEffort = &effortCopy
+	}
+
+	applyCtx, cancelApply := context.WithTimeout(context.WithoutCancel(c.Request.Context()), modelSourceApplyLifetime)
+	defer cancelApply()
+
+	var (
+		public            httpapi.ModelSourceStatus
+		targetRuntime     string
+		targetModel       string
+		effort            string
+		effectiveDirectPi bool
+		runAgentSwitch    = true
+	)
+	if skipHostApply {
+		currentRaw, statusErr := management.LocalComputerModelSource(applyCtx, modelSourceTarget(computer))
+		if statusErr != nil {
+			a.writeModelSourceFailure(c, computer.ComputerID, "status", statusErr)
+			return
+		}
+		public, err = publicModelSourceStatus(currentRaw)
+		if err != nil {
+			a.internalError(c, "project Local Computer model source", err)
+			return
+		}
+		public = resolveDefaultSubscriptionRuntime(public, computer)
+		effectiveDirectPi = directPi || (currentRaw.DirectPi != nil && *currentRaw.DirectPi)
+		if request.Mode == httpapi.ModelSourceModeSubscription && request.Runtime != nil {
+			targetRuntime = string(*request.Runtime)
+			targetModel = preModel
+			if targetModel == "" {
+				if public.Mode == httpapi.ModelSourceModeSubscription && string(public.Runtime) == targetRuntime && strings.TrimSpace(public.RuntimeModel) != "" {
+					targetModel = strings.TrimSpace(public.RuntimeModel)
+				} else {
+					targetModel = targetRuntime + "-default"
+				}
+			}
+			effort = preEffort
+			if request.ReasoningEffort != nil {
+				effort = strings.TrimSpace(*request.ReasoningEffort)
+			}
 		} else {
-			public.ReasoningEffort = nil
+			// Local/BYOK switch with zero switchable agents (all targeted busy
+			// under on_busy=skip or empty selected target set): preserve host
+			// model source and report skipped agents without mutating state.
+			runAgentSwitch = false
 		}
-	} else if request.ReasoningEffort != nil {
-		effort = strings.TrimSpace(*request.ReasoningEffort)
+	} else {
+		commandRuntime := modelSourceCommandRuntime(request, directPi)
+		command, err := convertJSON[nodeservicesinternal.ModelSourceApplyCommand](httpapi.ModelSourceSwitchRequest{
+			Mode: request.Mode, Runtime: commandRuntime, LocalModelId: request.LocalModelId, Byok: request.Byok,
+		})
+		if err != nil {
+			a.internalError(c, "encode model source switch", err)
+			return
+		}
+		status, err := management.ApplyLocalComputerModelSource(applyCtx, modelSourceTarget(computer), command)
+		if err != nil {
+			a.writeModelSourceFailure(c, computer.ComputerID, "apply", err)
+			return
+		}
+		public, err = publicModelSourceStatus(status)
+		if err != nil || status.RuntimeModel == "" || !modelSourceAppliedMatchesRequest(request, public) {
+			a.logger.Warn("model_source.status_invalid", "computer_id", computer.ComputerID, "requested_mode", request.Mode, "returned_mode", public.Mode, "runtime", status.Runtime)
+			a.writeModelSourceError(c, httpapi.ModelSourceErrorCodeModelSourceFailed)
+			return
+		}
+		targetRuntime = string(status.Runtime)
+		targetModel = status.RuntimeModel
+		if status.ReasoningEffort != nil {
+			effort = *status.ReasoningEffort
+		}
+		if request.Mode == httpapi.ModelSourceModeSubscription {
+			diagnostics := computer.RuntimeDiagnostics
+			if refreshed, getErr := a.agentRuntimeState.GetLocalComputer(applyCtx, computer.ComputerID); getErr == nil && len(refreshed.RuntimeDiagnostics) > 0 {
+				diagnostics = refreshed.RuntimeDiagnostics
+			}
+			resolvedModel, resolvedEffort, resolveErr := resolvePostApplySubscriptionTarget(
+				diagnostics,
+				computer.RuntimeDiagnostics,
+				string(status.Runtime),
+				requestedModel,
+				status.RuntimeModel,
+				preModel,
+				request.ReasoningEffort,
+			)
+			if resolveErr != nil {
+				a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", resolveErr.Error())
+				return
+			}
+			if resolvedModel != "" {
+				targetModel = resolvedModel
+			}
+			if request.ReasoningEffort != nil || resolvedEffort != "" {
+				effort = resolvedEffort
+			}
+			public.RuntimeModel = targetModel
+			if effort != "" {
+				effortCopy := effort
+				public.ReasoningEffort = &effortCopy
+			} else {
+				public.ReasoningEffort = nil
+			}
+		} else if request.ReasoningEffort != nil {
+			effort = strings.TrimSpace(*request.ReasoningEffort)
+		}
+		effectiveDirectPi = directPi || (status.DirectPi != nil && *status.DirectPi)
 	}
-	effectiveDirectPi := directPi || (status.DirectPi != nil && *status.DirectPi)
-	result, err := a.agents.SwitchComputerRuntime(applyCtx, agentregistry.ComputerRuntimeSwitch{
-		TenantID: tenantID, OwnerActorID: viewerID, ComputerID: computer.ComputerID,
-		OnlyRuntimeType: modelSourceSwitchOnlyRuntime(request.Mode, effectiveDirectPi),
-		RuntimeType:     string(status.Runtime), Model: targetModel, ReasoningEffort: effort,
-		TerminateWork: policy == agentregistry.BusyAgentPolicyTerminate,
-		BusyPolicy:    policy,
-		Scope:         agentScope,
-		AgentIDs:      agentIDs,
-	})
-	if err != nil {
-		a.internalError(c, "switch Agents to a Local Computer's model source", err)
-		return
-	}
-	a.stopTerminatedRuns(c.Request.Context(), result.TerminatedRuns)
-	if len(result.BusyAgents) > 0 {
-		// Work started after the first check. The Computer has switched and
-		// the idle Agents moved; a retry that ends that work moves the rest.
-		a.writeAgentsBusy(c, result.BusyAgents)
-		return
+
+	var result agentregistry.ComputerRuntimeSwitchResult
+	if runAgentSwitch {
+		result, err = a.agents.SwitchComputerRuntime(applyCtx, agentregistry.ComputerRuntimeSwitch{
+			TenantID: tenantID, OwnerActorID: viewerID, ComputerID: computer.ComputerID,
+			OnlyRuntimeType: modelSourceSwitchOnlyRuntime(request.Mode, effectiveDirectPi),
+			RuntimeType:     targetRuntime, Model: targetModel, ReasoningEffort: effort,
+			TerminateWork: policy == agentregistry.BusyAgentPolicyTerminate,
+			BusyPolicy:    policy,
+			Scope:         agentScope,
+			AgentIDs:      agentIDs,
+		})
+		if err != nil {
+			a.internalError(c, "switch Agents to a Local Computer's model source", err)
+			return
+		}
+		a.stopTerminatedRuns(c.Request.Context(), result.TerminatedRuns)
+		if len(result.BusyAgents) > 0 {
+			// Work started after the first check. The Computer has switched and
+			// the idle Agents moved; a retry that ends that work moves the rest.
+			a.writeAgentsBusy(c, result.BusyAgents)
+			return
+		}
+	} else {
+		result.SkippedAgents = preSkippedAgents
 	}
 	updated, terminated := result.UpdatedAgents, len(result.TerminatedRuns)
 	deferredCount, skippedCount := len(result.DeferredAgents), len(result.SkippedAgents)
@@ -803,8 +887,7 @@ func validModelSourceSwitch(request httpapi.ModelSourceSwitchRequest) bool {
 		}
 	}
 	if request.ReasoningEffort != nil {
-		trimmed := strings.TrimSpace(*request.ReasoningEffort)
-		if trimmed == "" || len(trimmed) > 20 {
+		if !isValidReasoningEffortInput(*request.ReasoningEffort) {
 			return false
 		}
 	}
@@ -928,6 +1011,132 @@ func resolveDefaultSubscriptionRuntime(status httpapi.ModelSourceStatus, compute
 		}
 	}
 	return status
+}
+
+func isValidReasoningEffortInput(raw string) bool {
+	if strings.ContainsAny(raw, "\r\n") {
+		return false
+	}
+	return agentregistry.IsValidReasoningEffortToken(strings.TrimSpace(raw))
+}
+
+// subscriptionRuntimeReadyOnComputer inspects a Computer's recorded diagnostics
+// (and runtime inventory fallback) to report whether runtimeType is ready.
+// known is false when the Computer has not published any runtime inventory yet.
+func subscriptionRuntimeReadyOnComputer(diagnostics, runtimes []byte, runtimeType string) (ready bool, known bool) {
+	if len(diagnostics) > 0 {
+		if active, err := agentruntimestate.ActiveLocalRuntimeDiagnostics(diagnostics); err == nil {
+			var entries []struct {
+				Type   string `json:"type"`
+				Status string `json:"status"`
+			}
+			if json.Unmarshal(active, &entries) == nil && len(entries) > 0 {
+				for _, entry := range entries {
+					if entry.Type == runtimeType {
+						return entry.Status == "ready", true
+					}
+				}
+				return false, true
+			}
+		}
+	}
+	if len(runtimes) > 0 {
+		var names []string
+		if json.Unmarshal(runtimes, &names) == nil && len(names) > 0 {
+			for _, name := range names {
+				if name == runtimeType {
+					return true, true
+				}
+			}
+			return false, true
+		}
+	}
+	return false, false
+}
+
+// resolvePostApplySubscriptionTarget reconciles the post-apply host status with
+// the pre-apply validated catalog target. When requestedModel was omitted and
+// the host returned a fallback runtime model that does not support the
+// requested reasoning_effort, it preserves preModel (already validated pre-apply)
+// so a switch never fails with 400 after mutating the host.
+func resolvePostApplySubscriptionTarget(
+	diagnostics []byte,
+	preDiagnostics []byte,
+	runtimeType string,
+	requestedModel string,
+	appliedRuntimeModel string,
+	preModel string,
+	requestedEffort *string,
+) (string, string, error) {
+	resolvedModel, resolvedEffort, err := agentregistry.ResolveSubscriptionModelTarget(
+		diagnostics,
+		runtimeType,
+		requestedModel,
+		appliedRuntimeModel,
+		requestedEffort,
+	)
+	if err == nil {
+		return resolvedModel, resolvedEffort, nil
+	}
+	if strings.TrimSpace(requestedModel) == "" && strings.TrimSpace(preModel) != "" &&
+		strings.TrimSpace(preModel) != strings.TrimSpace(appliedRuntimeModel) {
+		if fallbackModel, fallbackEffort, fallbackErr := agentregistry.ResolveSubscriptionModelTarget(
+			diagnostics,
+			runtimeType,
+			preModel,
+			preModel,
+			requestedEffort,
+		); fallbackErr == nil {
+			return fallbackModel, fallbackEffort, nil
+		}
+		if len(preDiagnostics) > 0 {
+			if fallbackModel, fallbackEffort, fallbackErr := agentregistry.ResolveSubscriptionModelTarget(
+				preDiagnostics,
+				runtimeType,
+				preModel,
+				preModel,
+				requestedEffort,
+			); fallbackErr == nil {
+				return fallbackModel, fallbackEffort, nil
+			}
+		}
+	}
+	return "", "", err
+}
+
+func inspectModelSourceSwitchTargets(
+	ctx context.Context,
+	agents *agentregistry.Service,
+	tenantID, ownerActorID, computerID, onlyRuntime string,
+	scope agentregistry.ComputerAgentScope,
+	agentIDs []string,
+) (matched int, allBusy bool, skipped []agentregistry.AffectedComputerAgent, err error) {
+	if agents == nil {
+		return 0, false, nil, nil
+	}
+	statuses, err := agents.ListComputerAgentModelStatuses(ctx, tenantID, ownerActorID, computerID)
+	if err != nil {
+		return 0, false, nil, err
+	}
+	busyCount := 0
+	for _, item := range statuses {
+		if !agentregistry.MatchesModelSourceSwitchScope(onlyRuntime, item.RuntimeType, item.Model) {
+			continue
+		}
+		if !agentregistry.MatchesComputerAgentScope(scope, agentIDs, item.ActorID, item.AgentID, item.AgentType, item.FollowsAnotherMeRuntime) {
+			continue
+		}
+		matched++
+		if item.Busy {
+			busyCount++
+			skipped = append(skipped, agentregistry.AffectedComputerAgent{
+				ActorID: item.ActorID,
+				AgentID: item.AgentID,
+				Name:    item.Name,
+			})
+		}
+	}
+	return matched, matched > 0 && busyCount == matched, skipped, nil
 }
 
 // hydrateSubscriptionStatusFromAgents reflects the persisted subscription model

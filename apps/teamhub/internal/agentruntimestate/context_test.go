@@ -1,8 +1,11 @@
 package agentruntimestate
 
 import (
+	"context"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -102,5 +105,35 @@ func TestContextCompactionStateValidationAndDecoding(t *testing.T) {
 		ExpectedSessionRevision: &zero,
 	}); err != nil {
 		t.Fatalf("validateSetContextCompactionStateInput zero session revision = %v, want nil", err)
+	}
+}
+
+func TestWorkSettledHookRegistrationAndConcurrency(t *testing.T) {
+	svc := New(nil)
+	t.Cleanup(func() {
+		pruneWorkSettledService(svc)
+	})
+
+	var calls atomic.Int32
+	svc.OnAgentLocalWorkSettled(func(_ context.Context, tenantID, agentActorID string) error {
+		if tenantID == "tenant-1" && agentActorID == "actor-1" {
+			calls.Add(1)
+		}
+		return nil
+	})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			svc.notifyAgentLocalWorkSettled(context.Background(), "tenant-1", "actor-1")
+		}()
+	}
+	wg.Wait()
+	WaitForAsyncWorkSettledNotifications()
+
+	if got := calls.Load(); got != 8 {
+		t.Fatalf("work-settled hook calls = %d, want 8", got)
 	}
 }

@@ -18,7 +18,10 @@ import {
   ModelArenaForgeApiError,
   type ModelArenaForgeClient,
 } from "./api";
-import { ModelArenaForgePage } from "./model-arena-forge-page";
+import {
+  ModelArenaForgePage,
+  resolveLocalArenaModelId,
+} from "./model-arena-forge-page";
 import type {
   CategoryScoreboardView,
   CyberDebateResultView,
@@ -1166,5 +1169,33 @@ describe("ModelArenaForgePage", () => {
     expect(
       within(synthesis).queryByText(/sharp_pm|cost_controller/),
     ).toBeNull();
+  });
+
+  it("aligns oMLX models to servedID (pi_model/name) instead of wireID containing '--' (#711)", () => {
+    expect(
+      resolveLocalArenaModelId({
+        id: "mlx-community--Qwen3-8B-4bit",
+        name: "mlx-community/Qwen3-8B-4bit",
+        pi_model: "localmodels-lib-qwen3/mlx-community/Qwen3-8B-4bit",
+        engine: "omlx",
+      }),
+    ).toBe("mlx-community/Qwen3-8B-4bit");
+
+    expect(
+      resolveLocalArenaModelId({
+        id: "mlx-community--Qwen3-4B-4bit",
+        name: "mlx-community/Qwen3-4B-4bit",
+        engine: "omlx",
+      }),
+    ).toBe("mlx-community/Qwen3-4B-4bit");
+
+    // Non-oMLX engines (e.g. llama.cpp) preserve their model id directly.
+    expect(
+      resolveLocalArenaModelId({
+        id: "qwen3-8b:Q4_K_M",
+        name: "Qwen3 8B",
+        engine: "llama.cpp",
+      }),
+    ).toBe("qwen3-8b:Q4_K_M");
   });
 });
