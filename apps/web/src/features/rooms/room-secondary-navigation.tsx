@@ -8,7 +8,9 @@ import {
   ArrowDown01Icon,
   ArrowRight01Icon,
   Cancel01Icon,
+  Clock01Icon,
   DragDropVerticalIcon,
+  MessageMultiple01Icon,
   PinIcon,
   Search01Icon,
   TickDouble02Icon,
@@ -121,6 +123,10 @@ import {
   useRoomMentionMute,
   useRoomMentionSnooze,
 } from "./room-mention-snooze";
+import {
+  scrollAndHighlightRevealedElement,
+  subscribeRevealCurrent,
+} from "./primary-navigation/shell-navigation-bridge";
 import { RoomListCopyMenu } from "./room-list-copy-menu";
 import { roomMarkReadCursor } from "./room-mark-read";
 import {
@@ -510,6 +516,42 @@ export function RoomSecondaryNavigation({
     anotherMeRoom && visibleRoomIds.has(anotherMeRoom.id)
       ? anotherMeRoom
       : undefined;
+  const anotherMeThreads = useMemo(() => {
+    if (!visibleAnotherMeRoom) return [] as TeamHubRoomListItem[];
+    const matching = rooms
+      .filter(
+        (room) =>
+          room.kind === "thread" &&
+          room.parent_room_id === visibleAnotherMeRoom.id &&
+          !room.archived_at,
+      )
+      .sort(
+        (left, right) =>
+          Date.parse(
+            right.latest_message?.created_at ??
+              right.updated_at ??
+              right.created_at,
+          ) -
+          Date.parse(
+            left.latest_message?.created_at ??
+              left.updated_at ??
+              left.created_at,
+          ),
+      );
+    const topFive = matching.slice(0, 5);
+    if (activeRoomId && !topFive.some((room) => room.id === activeRoomId)) {
+      const activeThread = matching.find((room) => room.id === activeRoomId);
+      if (activeThread) return [activeThread, ...topFive.slice(0, 4)];
+    }
+    return topFive;
+  }, [activeRoomId, rooms, visibleAnotherMeRoom]);
+  const [revealMessagesNonce, setRevealMessagesNonce] = useState(0);
+  const [revealArchivedNonce, setRevealArchivedNonce] = useState(0);
+  const [revealAnotherMeNonce, setRevealAnotherMeNonce] = useState(0);
+  const [revealTarget, setRevealTarget] = useState<{
+    readonly roomId: string;
+    readonly seq: number;
+  } | null>(null);
   const activeActivityRoomIds = useMemo(() => {
     const ids = new Set(runningRoomIds);
     for (const roomId of effectiveRunningTasksByRoom.keys()) {
@@ -714,6 +756,87 @@ export function RoomSecondaryNavigation({
   });
 
   const listRef = useRef<HTMLDivElement>(null);
+  const revealContextRef = useRef({
+    activeRoomId,
+    anotherMeRoomId,
+    anotherMeThreadIds: new Set<string>(),
+    archivedRoomIds: new Set<string>(),
+    rooms,
+    sections,
+    updateOrganization,
+  });
+  useEffect(() => {
+    revealContextRef.current = {
+      activeRoomId,
+      anotherMeRoomId,
+      anotherMeThreadIds: new Set(anotherMeThreads.map((room) => room.id)),
+      archivedRoomIds: new Set(archivedChats.map((room) => room.id)),
+      rooms,
+      sections,
+      updateOrganization,
+    };
+  }, [
+    activeRoomId,
+    anotherMeRoomId,
+    anotherMeThreads,
+    archivedChats,
+    rooms,
+    sections,
+    updateOrganization,
+  ]);
+  useEffect(() => {
+    return subscribeRevealCurrent("messages", (event) => {
+      const ctx = revealContextRef.current;
+      const currentRoomId = ctx.activeRoomId;
+      if (!currentRoomId) return;
+
+      const currentRoom = ctx.rooms.find((room) => room.id === currentRoomId);
+      const isAnotherMeThread =
+        currentRoom?.kind === "thread" &&
+        currentRoom.parent_room_id === ctx.anotherMeRoomId;
+      const targetId = isAnotherMeThread
+        ? currentRoomId
+        : currentRoom?.kind === "thread" && currentRoom.parent_room_id
+          ? currentRoom.parent_room_id
+          : currentRoomId;
+
+      if (isAnotherMeThread) {
+        setRevealAnotherMeNonce((value) => value + 1);
+      } else if (targetId !== ctx.anotherMeRoomId) {
+        setRevealMessagesNonce((value) => value + 1);
+        if (ctx.archivedRoomIds.has(targetId)) {
+          setRevealArchivedNonce((value) => value + 1);
+        }
+        const containingSection = ctx.sections.find(
+          (section) =>
+            section.collapsed &&
+            section.rooms.some((room) => room.id === targetId),
+        );
+        if (containingSection) {
+          ctx.updateOrganization((current) =>
+            current.collapsedSections[containingSection.id]
+              ? toggleSidebarSectionCollapsed(current, containingSection.id)
+              : current,
+          );
+        }
+      }
+
+      setRevealTarget({ roomId: targetId, seq: event.seq });
+    });
+  }, [tenant.id]);
+  useEffect(() => {
+    if (!revealTarget) return;
+    const container = listRef.current;
+    if (!container) return;
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(revealTarget.roomId)
+        : revealTarget.roomId.replace(/["\\]/g, "\\$&");
+    const target = container.querySelector<HTMLElement>(
+      `[data-reveal-room-id="${escaped}"]`,
+    );
+    scrollAndHighlightRevealedElement(target);
+  }, [revealTarget]);
   const reorderKeyParts: string[] = [];
   for (const section of sections) {
     if (section.collapsed) continue;
@@ -941,19 +1064,25 @@ export function RoomSecondaryNavigation({
               <AnotherMeCard
                 accountId={accountId}
                 active={visibleAnotherMeRoom.id === activeRoomId}
+                activeRoomId={activeRoomId}
                 clockNow={workingClock.now}
                 duration={durationFor(visibleAnotherMeRoom.id)}
                 failed={failedRooms.has(visibleAnotherMeRoom.id)}
-                shadowLine={shadowLine}
+                onCloseMobile={onCloseMobile}
                 onNavigate={(event) =>
                   completeNavigation(event, visibleAnotherMeRoom.id)
                 }
+                onNavigateRoom={completeNavigation}
+                revealSubItemsNonce={revealAnotherMeNonce}
                 room={visibleAnotherMeRoom}
+                runningRoomIds={runningRooms}
                 runningTasks={
                   effectiveRunningTasksByRoom.get(visibleAnotherMeRoom.id) ??
                   EMPTY_RUNNING_TASKS
                 }
+                shadowLine={shadowLine}
                 tenantId={tenant.id}
+                threads={anotherMeThreads}
                 working={runningRooms.has(visibleAnotherMeRoom.id)}
               />
             ) : null}
@@ -992,6 +1121,7 @@ export function RoomSecondaryNavigation({
                   />
                 </>
               }
+              expandNonce={revealMessagesNonce}
               title={t(roomListMessages.messages)}
             >
               {markAllRead.running && markAllRead.progress ? (
@@ -1519,6 +1649,7 @@ export function RoomSecondaryNavigation({
                 <ArchivedRoomsSection
                   activeRoomId={activeRoomId}
                   canRestore={canArchiveOrRestoreRoom}
+                  expandNonce={revealArchivedNonce}
                   onNavigate={completeNavigation}
                   onRestore={(room, roomName) =>
                     roomArchive.mutate({
@@ -1758,6 +1889,7 @@ function SnoozedRoomsLine({
 function ArchivedRoomsSection({
   activeRoomId,
   canRestore,
+  expandNonce = 0,
   onNavigate,
   onRestore,
   restoring,
@@ -1766,6 +1898,7 @@ function ArchivedRoomsSection({
 }: {
   activeRoomId?: string;
   canRestore: (room: TeamHubRoomListItem) => boolean;
+  expandNonce?: number;
   onNavigate: (event: MouseEvent<HTMLAnchorElement>, roomId: string) => void;
   onRestore: (room: TeamHubRoomListItem, roomName: string) => void;
   restoring: boolean;
@@ -1773,7 +1906,14 @@ function ArchivedRoomsSection({
   tenantId: string;
 }) {
   const t = useT();
-  const [expanded, setExpanded] = useState(false);
+  const [expandState, setExpandState] = useState({
+    expanded: false,
+    nonce: expandNonce,
+  });
+  const expanded =
+    expandState.nonce === expandNonce ? expandState.expanded : true;
+  const toggleExpanded = () =>
+    setExpandState({ expanded: !expanded, nonce: expandNonce });
   if (rooms.length === 0) return null;
   return (
     <section
@@ -1785,7 +1925,7 @@ function ArchivedRoomsSection({
         aria-expanded={expanded}
         className="flex min-h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs leading-4 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         data-voice-risk="never"
-        onClick={() => setExpanded((value) => !value)}
+        onClick={toggleExpanded}
         type="button"
       >
         <Icon
@@ -1812,6 +1952,7 @@ function ArchivedRoomsSection({
                   "group/archived flex items-center gap-1 rounded-lg px-2 py-1 text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground",
                   active && "bg-muted text-foreground",
                 )}
+                data-reveal-room-id={room.id}
                 key={room.id}
               >
                 <Link
@@ -1866,13 +2007,20 @@ function ArchivedRoomsSection({
 function NavSection({
   action,
   children,
+  expandNonce = 0,
   title,
 }: {
   action?: ReactNode;
   children: ReactNode;
+  expandNonce?: number;
   title: string;
 }) {
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapseState, setCollapseState] = useState({
+    collapsed: false,
+    nonce: expandNonce,
+  });
+  const collapsed =
+    collapseState.nonce === expandNonce ? collapseState.collapsed : false;
   return (
     <section className="space-y-1">
       <div
@@ -1882,7 +2030,9 @@ function NavSection({
           <button
             aria-expanded={!collapsed}
             className="flex h-7 w-full min-w-0 items-center gap-1 text-left text-sm leading-[18px] text-muted-foreground transition-colors duration-150 hover:text-foreground"
-            onClick={() => setCollapsed((value) => !value)}
+            onClick={() =>
+              setCollapseState({ collapsed: !collapsed, nonce: expandNonce })
+            }
             type="button"
           >
             <Icon
@@ -1959,6 +2109,7 @@ function NavRow({
         dragging ? "opacity-45" : "",
       )}
       data-menu-open={menuOpen ? "true" : undefined}
+      data-reveal-room-id={roomId}
       data-room-row={roomId}
       draggable={draggable}
       onContextMenu={onContextMenu}
@@ -2188,29 +2339,56 @@ function RoomAttentionBadge({ room }: { room: TeamHubRoomListItem }) {
  * The card takes its colour from the Agent's avatar background: a glow of it
  * follows the pointer, and the open card fills with it.
  */
+function formatCompactElapsed(isoTimestamp: string, nowMs: number): string {
+  const parsed = Date.parse(isoTimestamp);
+  if (!Number.isFinite(parsed)) return "";
+  const elapsedSec = Math.max(0, Math.floor((nowMs - parsed) / 1_000));
+  if (elapsedSec < 60) return `${elapsedSec}s`;
+  const mins = Math.floor(elapsedSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
 function AnotherMeCard({
   accountId,
   active,
+  activeRoomId,
   clockNow,
   duration,
   failed,
+  onCloseMobile,
   onNavigate,
+  onNavigateRoom,
+  revealSubItemsNonce = 0,
   room,
+  runningRoomIds,
   runningTasks = EMPTY_RUNNING_TASKS,
   shadowLine,
   tenantId,
+  threads = [],
   working,
 }: {
   accountId?: string;
   active: boolean;
+  activeRoomId?: string;
   clockNow: number;
   duration?: WorkingDuration;
   failed: boolean;
+  onCloseMobile?: () => void;
   onNavigate: (event: MouseEvent<HTMLAnchorElement>) => void;
+  onNavigateRoom?: (
+    event: MouseEvent<HTMLAnchorElement>,
+    roomId: string,
+  ) => void;
+  revealSubItemsNonce?: number;
   room: TeamHubRoomListItem;
+  runningRoomIds?: ReadonlySet<string>;
   runningTasks?: readonly TenantRunningTask[];
   shadowLine?: string;
   tenantId: string;
+  threads?: readonly TeamHubRoomListItem[];
   working: boolean;
 }) {
   const t = useT();
@@ -2245,6 +2423,44 @@ function AnotherMeCard({
     ? (luminance + 0.05) / 0.0597
     : 1.05 / (luminance + 0.05);
   const [hovered, setHovered] = useState(false);
+  const totalSubItems = runningTasks.length + threads.length;
+  const hasActiveChildThread = Boolean(
+    activeRoomId && threads.some((thread) => thread.id === activeRoomId),
+  );
+  const subItemsStorageKey = `linger:another-me-subitems:${tenantId}`;
+  const [subItemsState, setSubItemsState] = useState<{
+    readonly nonce: number;
+    readonly preference: "expanded" | "collapsed" | null;
+  }>(() => {
+    try {
+      const saved = window.sessionStorage.getItem(subItemsStorageKey);
+      return {
+        nonce: revealSubItemsNonce,
+        preference:
+          saved === "expanded" || saved === "collapsed" ? saved : null,
+      };
+    } catch {
+      return { nonce: revealSubItemsNonce, preference: null };
+    }
+  });
+  const effectivePreference =
+    subItemsState.nonce === revealSubItemsNonce
+      ? subItemsState.preference
+      : "expanded";
+  const subItemsExpanded =
+    totalSubItems > 0 &&
+    (effectivePreference !== null
+      ? effectivePreference === "expanded"
+      : runningTasks.length > 0 || hasActiveChildThread);
+  function toggleSubItems() {
+    const next = subItemsExpanded ? "collapsed" : "expanded";
+    setSubItemsState({ nonce: revealSubItemsNonce, preference: next });
+    try {
+      window.sessionStorage.setItem(subItemsStorageKey, next);
+    } catch {
+      // Expansion still works in memory when sessionStorage is unavailable.
+    }
+  }
   const tiltFrame = useRef(0);
   useEffect(() => () => cancelAnimationFrame(tiltFrame.current), []);
   function tilt(event: PointerEvent<HTMLDivElement>) {
@@ -2278,81 +2494,237 @@ function AnotherMeCard({
       event.currentTarget.style.removeProperty(property);
     }
   }
+  const subItemsListId = `another-me-subitems-${room.id}`;
   return (
-    <div
-      className="another-me-card flex flex-wrap items-center"
-      data-active={active ? "true" : undefined}
-      onPointerEnter={(event) => {
-        if (event.pointerType === "mouse") setHovered(true);
-      }}
-      onPointerLeave={(event) => {
-        setHovered(false);
-        settle(event);
-      }}
-      onPointerMove={tilt}
-      style={
-        {
-          "--am-brand": brand,
-          ...(resolvedTheme === "dark"
-            ? undefined
-            : {
-                "--am-text": darkText ? "var(--app-ink)" : "var(--app-surface)",
-                "--am-sub-opacity": contrast >= 7 ? 0.82 : 1,
-              }),
-        } as CSSProperties
-      }
-    >
-      <Link
-        aria-current={active ? "page" : undefined}
-        aria-label={t(roomListMessages.directChatLabel, { name })}
-        className="workspace-nav-row another-me-card-link flex min-w-0 flex-1 text-app-ink"
-        onClick={onNavigate}
-        to={`/t/${tenantId}/rooms/${room.id}/chat`}
+    <div className="space-y-1">
+      <div
+        className="another-me-card flex flex-wrap items-center"
+        data-active={active ? "true" : undefined}
+        data-reveal-room-id={room.id}
+        onPointerEnter={(event) => {
+          if (event.pointerType === "mouse") setHovered(true);
+        }}
+        onPointerLeave={(event) => {
+          setHovered(false);
+          settle(event);
+        }}
+        onPointerMove={tilt}
+        style={
+          {
+            "--am-brand": brand,
+            ...(resolvedTheme === "dark"
+              ? undefined
+              : {
+                  "--am-text": darkText
+                    ? "var(--app-ink)"
+                    : "var(--app-surface)",
+                  "--am-sub-opacity": contrast >= 7 ? 0.82 : 1,
+                }),
+          } as CSSProperties
+        }
       >
-        <span className="another-me-card-avatar flex shrink-0 items-center self-stretch">
-          <ActorAvatar
-            actorId={room.direct_peer?.id}
-            animate={hovered || working}
-            kind="agent"
-            name={name}
-            size="card"
-          />
-        </span>
-        <span className="min-w-0 flex-1">
-          <span className="another-me-card-title block truncate text-sm leading-[18px] font-medium text-app-ink">
-            {name}
-          </span>
-          <span className="another-me-card-sub mt-0.5 block truncate text-xs leading-4 text-app-muted">
-            {quiet.label ??
-              (room.latest_message
-                ? markdownPlainText(room.latest_message.raw_message)
-                : t(roomListMessages.personalAgent))}
-          </span>
-        </span>
-        <RoomRowStatus
-          duration={duration}
-          failed={failed}
-          room={room}
-          working={working}
-        />
-      </Link>
-      {runningTasks.length > 0 ? (
-        <div className="relative z-10 shrink-0 pr-2">
-          <RoomRunningTasksBadge
-            now={clockNow}
-            onSurfaceAccent={active}
-            roomName={name}
-            tasks={runningTasks}
-          />
-        </div>
-      ) : null}
-      {shadowLine ? (
         <Link
-          className="another-me-card-shadow-line block w-full truncate px-2.5 pt-1 pb-2 text-xs text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          to={`/t/${tenantId}/settings/my-rules`}
+          aria-current={active ? "page" : undefined}
+          aria-label={t(roomListMessages.directChatLabel, { name })}
+          className="workspace-nav-row another-me-card-link flex min-w-0 flex-1 text-app-ink"
+          onClick={onNavigate}
+          to={`/t/${tenantId}/rooms/${room.id}/chat`}
         >
-          {shadowLine}
+          <span className="another-me-card-avatar flex shrink-0 items-center self-stretch">
+            <ActorAvatar
+              actorId={room.direct_peer?.id}
+              animate={hovered || working}
+              kind="agent"
+              name={name}
+              size="card"
+            />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="another-me-card-title block truncate text-sm leading-[18px] font-medium text-app-ink">
+              {name}
+            </span>
+            <span className="another-me-card-sub mt-0.5 block truncate text-xs leading-4 text-app-muted">
+              {quiet.label ??
+                (room.latest_message
+                  ? markdownPlainText(room.latest_message.raw_message)
+                  : t(roomListMessages.personalAgent))}
+            </span>
+          </span>
+          <RoomRowStatus
+            duration={duration}
+            failed={failed}
+            room={room}
+            working={working}
+          />
         </Link>
+        {runningTasks.length > 0 ? (
+          <div className="relative z-10 shrink-0 pr-2">
+            <RoomRunningTasksBadge
+              now={clockNow}
+              onSurfaceAccent={active}
+              roomName={name}
+              tasks={runningTasks}
+            />
+          </div>
+        ) : null}
+        {shadowLine ? (
+          <Link
+            className="another-me-card-shadow-line block w-full truncate px-2.5 pt-1 pb-2 text-xs text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            to={`/t/${tenantId}/settings/my-rules`}
+          >
+            {shadowLine}
+          </Link>
+        ) : null}
+      </div>
+      {totalSubItems > 0 ? (
+        <div className="pl-2" data-testid="another-me-subitems">
+          <button
+            aria-controls={subItemsListId}
+            aria-expanded={subItemsExpanded}
+            aria-label={t(roomListMessages.anotherMeActivityToggle)}
+            className="flex h-6 w-full items-center gap-1 rounded-md px-1.5 text-left text-2xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-testid="another-me-subitems-toggle"
+            onClick={toggleSubItems}
+            type="button"
+          >
+            <Icon
+              className={cn(
+                "size-3 shrink-0 transition-transform",
+                !subItemsExpanded && "-rotate-90",
+              )}
+              icon={ArrowDown01Icon}
+              size={12}
+            />
+            <span className="truncate">
+              {t(roomListMessages.anotherMeSubItemsCount, {
+                count: totalSubItems,
+              })}
+            </span>
+          </button>
+          {subItemsExpanded ? (
+            <ul
+              aria-label={t(roomListMessages.anotherMeActivityList)}
+              className="mt-0.5 space-y-0.5 border-l border-border/70 pl-2"
+              id={subItemsListId}
+            >
+              {runningTasks.map((task) => {
+                const taskTarget =
+                  task.assignee_room_id && task.assignee_room_id !== room.id
+                    ? `/t/${tenantId}/rooms/${task.assignee_room_id}/chat`
+                    : task.work_item_id
+                      ? `/t/${tenantId}/dashboard/${task.work_item_id}`
+                      : `/t/${tenantId}/rooms/${room.id}/chat`;
+                const waitingApproval = task.status === "waiting_for_approval";
+                const elapsed = formatCompactElapsed(task.started_at, clockNow);
+                return (
+                  <li key={`task:${task.task_id}`}>
+                    <Link
+                      className="flex min-h-7 items-center gap-1.5 rounded-md px-1.5 py-1 text-xs text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={onCloseMobile}
+                      title={
+                        task.latest_summary
+                          ? `${task.title} — ${task.latest_summary}`
+                          : task.title
+                      }
+                      to={taskTarget}
+                    >
+                      <span
+                        aria-label={t(
+                          waitingApproval
+                            ? roomListMessages.anotherMeWaitingApproval
+                            : roomListMessages.anotherMeRunningSubtask,
+                        )}
+                        className="flex size-3.5 shrink-0 items-center justify-center"
+                        role="img"
+                      >
+                        {waitingApproval ? (
+                          <Icon
+                            className="text-(--app-status-warning-text)"
+                            icon={Clock01Icon}
+                            size={12}
+                          />
+                        ) : (
+                          <Spinner size={12} />
+                        )}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate font-medium">
+                        {task.title}
+                      </span>
+                      {elapsed ? (
+                        <span className="shrink-0 text-2xs tabular-nums text-app-muted">
+                          {elapsed}
+                        </span>
+                      ) : null}
+                    </Link>
+                  </li>
+                );
+              })}
+              {threads.map((thread) => {
+                const isThreadActive = thread.id === activeRoomId;
+                const isThreadRunning = Boolean(runningRoomIds?.has(thread.id));
+                const threadHasUnread =
+                  thread.unread_message_count > 0 ||
+                  thread.unread_mention_count > 0;
+                const threadLabel =
+                  thread.name?.trim() ||
+                  (thread.latest_message
+                    ? markdownPlainText(thread.latest_message.raw_message)
+                    : "") ||
+                  t(roomListMessages.anotherMeThreadFallback);
+                const threadTime = formatCompactElapsed(
+                  thread.latest_message?.created_at ??
+                    thread.updated_at ??
+                    thread.created_at,
+                  clockNow,
+                );
+                return (
+                  <li data-reveal-room-id={thread.id} key={thread.id}>
+                    <Link
+                      aria-current={isThreadActive ? "page" : undefined}
+                      className={cn(
+                        "flex min-h-7 items-center gap-1.5 rounded-md px-1.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        isThreadActive
+                          ? "bg-muted font-medium text-foreground"
+                          : "text-app-muted hover:bg-app-hover hover:text-app-ink",
+                      )}
+                      onClick={(event) => {
+                        if (onNavigateRoom) {
+                          onNavigateRoom(event, thread.id);
+                        } else {
+                          onCloseMobile?.();
+                        }
+                      }}
+                      title={threadLabel}
+                      to={`/t/${tenantId}/rooms/${thread.id}/chat`}
+                    >
+                      <span className="flex size-3.5 shrink-0 items-center justify-center">
+                        {isThreadRunning ? (
+                          <Spinner size={12} />
+                        ) : (
+                          <Icon icon={MessageMultiple01Icon} size={13} />
+                        )}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">
+                        {threadLabel}
+                      </span>
+                      {threadHasUnread ? (
+                        <span
+                          aria-hidden="true"
+                          className="size-1.5 shrink-0 rounded-full bg-(--app-unread)"
+                        />
+                      ) : null}
+                      {threadTime ? (
+                        <span className="shrink-0 text-2xs tabular-nums text-app-muted">
+                          {threadTime}
+                        </span>
+                      ) : null}
+                    </Link>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );

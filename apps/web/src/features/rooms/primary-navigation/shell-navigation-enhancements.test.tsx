@@ -1,0 +1,321 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { Suspense } from "react";
+import { createMemoryRouter, RouterProvider } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { LibraryLayout } from "@/features/library/library-layout";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { WorkItemsPage } from "@/features/work-items/work-items-page";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import { RoomSecondaryNavigation } from "../room-secondary-navigation";
+import { RoomShell } from "../room-shell";
+import {
+  dispatchRevealCurrent,
+  resetRevealCurrentStateForTest,
+} from "./shell-navigation-bridge";
+
+function createTestRouter(initialEntry: string) {
+  return createMemoryRouter(
+    [
+      {
+        children: [
+          {
+            element: <div>Room chat body</div>,
+            path: "rooms/:roomId/chat",
+          },
+          {
+            children: [
+              { element: <div>Library overview</div>, path: "library" },
+              {
+                element: <div>Wiki home</div>,
+                path: "library/wiki",
+              },
+              {
+                element: <div>Wiki graph</div>,
+                path: "library/wiki/graph",
+              },
+              {
+                element: <div>Document body</div>,
+                path: "documents/:documentId",
+              },
+            ],
+            element: <LibraryLayout />,
+          },
+          {
+            element: <WorkItemsPage />,
+            path: "dashboard",
+          },
+          {
+            element: <div>Briefing page</div>,
+            path: "briefing",
+          },
+          {
+            element: <div>Studio page</div>,
+            path: "studio",
+          },
+        ],
+        element: <RoomShell />,
+        path: "/t/:tenantId",
+      },
+    ],
+    { initialEntries: [initialEntry] },
+  );
+}
+
+describe("Shell navigation enhancements (P0, P1, P2)", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    resetRevealCurrentStateForTest();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("unifies the top-bar sidebar toggle across Messages, Library, Wiki, and Dashboard and hides contextual tools on Briefing", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+      items: [],
+      next_cursor: null,
+    }));
+    const router = createTestRouter("/t/tenant-northstar/rooms/room-all/chat");
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <Suspense fallback={null}>
+            <RouterProvider router={router} />
+          </Suspense>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Room chat body")).toBeVisible();
+    const topbar = screen.getByTestId("shell-topbar");
+    expect(within(topbar).getByTestId("chat-list-toggle")).toBeVisible();
+    expect(within(topbar).getByTestId("nav-history-back")).toBeDisabled();
+    expect(within(topbar).getByTestId("nav-history-forward")).toBeDisabled();
+
+    // Contextual tools appear on Messages.
+    expect(screen.getByTestId("rail-reveal-current")).toBeVisible();
+    const viewSwitch = screen.getByTestId("rail-contextual-view-switch");
+    expect(viewSwitch).toHaveAccessibleName("Task board");
+
+    // Clicking Task board navigates to Dashboard in board view, enables Back,
+    // and moves the unified toggle to Dashboard with no duplicate sidebar hide button.
+    fireEvent.click(viewSwitch);
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/dashboard",
+      ),
+    );
+    expect(router.state.location.search).toBe("?view=board");
+    expect(within(topbar).getByTestId("nav-history-back")).toBeEnabled();
+    const dashboardSidebar = await screen.findByRole("complementary", {
+      name: "Dashboard sidebar",
+    });
+    expect(
+      within(dashboardSidebar).queryByRole("button", {
+        name: "Hide Dashboard sidebar",
+      }),
+    ).toBeNull();
+    const unifiedToggle = within(topbar).getByTestId(
+      "secondary-sidebar-toggle",
+    );
+    expect(unifiedToggle).toHaveAccessibleName("Hide Dashboard sidebar");
+    fireEvent.click(unifiedToggle);
+    expect(
+      screen.queryByRole("complementary", { name: "Dashboard sidebar" }),
+    ).toBeNull();
+    expect(unifiedToggle).toHaveAccessibleName("Show Dashboard sidebar");
+
+    // Navigate to Library and confirm unified toggle owns Library sidebar.
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/library");
+    });
+    const librarySidebar = await screen.findByRole("complementary", {
+      name: "Library sidebar",
+    });
+    expect(
+      within(librarySidebar).queryByRole("button", {
+        name: "Hide Library sidebar",
+      }),
+    ).toBeNull();
+    expect(
+      within(topbar).getByTestId("secondary-sidebar-toggle"),
+    ).toHaveAccessibleName("Hide Library sidebar");
+
+    // Navigate to Briefing: both contextual rail tools and sidebar toggle hide cleanly.
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/briefing");
+    });
+    expect(await screen.findByText("Briefing page")).toBeVisible();
+    expect(screen.queryByTestId("rail-contextual-tools")).toBeNull();
+    expect(within(topbar).queryByTestId("secondary-sidebar-toggle")).toBeNull();
+    expect(within(topbar).getByTestId("nav-history-back")).toBeEnabled();
+
+    // Ambient 24px status bar is mounted at the bottom of the shell.
+    expect(await screen.findByTestId("ambient-status-bar")).toBeVisible();
+  });
+
+  it("expands a collapsed Room section and highlights the active Room on Reveal Current", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const scrollIntoView = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <RoomSecondaryNavigation
+              accountId={runtime.seed.identity.account.id}
+              activeRoomId="room-all"
+              anotherMeRoomId="room-another-me"
+              onCloseMobile={() => {}}
+              onCreateRoom={() => {}}
+              rooms={runtime.seed.rooms}
+              tenant={runtime.seed.tenant}
+            />
+          ),
+          path: "/t/:tenantId/rooms/:roomId/chat",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/rooms/room-all/chat"] },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Collapse the Messages section so room-all is hidden.
+    const messagesHeader = screen.getByRole("button", { name: "Messages" });
+    fireEvent.click(messagesHeader);
+    expect(screen.queryByRole("link", { name: "all" })).toBeNull();
+
+    // Trigger Reveal Current: section expands and active room highlights.
+    await act(async () => {
+      dispatchRevealCurrent("messages");
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    expect(await screen.findByRole("link", { name: "all" })).toBeVisible();
+    const row = document.querySelector<HTMLElement>(
+      '[data-reveal-room-id="room-all"]',
+    );
+    expect(row).not.toBeNull();
+    await waitFor(() =>
+      expect(row).toHaveAttribute("data-reveal-highlight", "true"),
+    );
+    expect(scrollIntoView).toHaveBeenCalled();
+  });
+
+  it("renders expandable recent threads and running subtasks under the Another Me card", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const anotherMeRoomId = "room-another-me";
+    const threadRoom: TeamHubRoomListItem = {
+      ...runtime.seed.rooms[0]!,
+      created_at: "2026-12-09T08:00:00Z",
+      id: "room-thread-research",
+      kind: "thread",
+      name: "RSI recursive self-improvement digest",
+      parent_room_id: anotherMeRoomId,
+      unread_mention_count: 0,
+      unread_message_count: 2,
+      updated_at: "2026-12-09T08:50:00Z",
+    };
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <RoomSecondaryNavigation
+              accountId={runtime.seed.identity.account.id}
+              activeRoomId={anotherMeRoomId}
+              anotherMeRoomId={anotherMeRoomId}
+              onCloseMobile={() => {}}
+              onCreateRoom={() => {}}
+              rooms={[...runtime.seed.rooms, threadRoom]}
+              runningTasks={[
+                {
+                  assignee_agent_id: "agent-researcher",
+                  origin_room_id: anotherMeRoomId,
+                  started_at: "2026-12-09T08:58:00Z",
+                  status: "running",
+                  task_id: "task-am-1",
+                  title: "Scan nightly benchmarks",
+                  work_item_id: "wi-am-1",
+                },
+              ]}
+              tenant={runtime.seed.tenant}
+            />
+          ),
+          path: "/t/:tenantId/rooms/:roomId/chat",
+        },
+      ],
+      { initialEntries: [`/t/tenant-northstar/rooms/${anotherMeRoomId}/chat`] },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const toggle = screen.getByTestId("another-me-subitems-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveTextContent("2 active");
+
+    // Both running subtask and recent thread appear under Another Me.
+    expect(
+      screen.getByRole("link", { name: /Scan nightly benchmarks/ }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("link", {
+        name: /RSI recursive self-improvement digest/,
+      }),
+    ).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/rooms/room-thread-research/chat",
+    );
+
+    // Collapsing hides the sub-list; clicking again restores it.
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(
+      screen.queryByRole("link", { name: /Scan nightly benchmarks/ }),
+    ).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(
+      screen.getByRole("link", { name: /Scan nightly benchmarks/ }),
+    ).toBeVisible();
+  });
+});
