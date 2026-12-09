@@ -18,6 +18,7 @@ export type TrayAction =
   | "open"
   | "open-action-center"
   | "open-action-center-running"
+  | "quick-panel"
   | "quick-note"
   | "mobile-companion"
   | "toggle-hud-island"
@@ -93,7 +94,8 @@ export const trayMenu = (
     ...updateItems(state.update, state.autoInstallUpdatesWhenIdle, t),
     { kind: "separator" },
     { kind: "action", action: "open", label: t(m.open) },
-    // Capture without opening the app.
+    // Quick Ask / Dispatch / Capture without opening the main window.
+    { kind: "action", action: "quick-panel", label: t(m.quickAsk) },
     { kind: "action", action: "quick-note", label: t(m.newNote) },
     ...(!hasRunningTasks && state.enrolled && state.status.tone !== "setup"
       ? [

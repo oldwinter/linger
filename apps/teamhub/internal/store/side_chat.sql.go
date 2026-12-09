@@ -29,7 +29,7 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
           side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
-          archived_by_actor_id
+          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override
 `
 
 type AutoTitleSideChatRoomParams struct {
@@ -68,8 +68,24 @@ func (q *Queries) AutoTitleSideChatRoom(ctx context.Context, arg AutoTitleSideCh
 		&i.ArchivedAt,
 		&i.AutoTitle,
 		&i.ArchivedByActorID,
+		&i.QuickAskEphemeral,
+		&i.ReasoningEffortOverride,
 	)
 	return i, err
+}
+
+const getRoomReasoningEffortOverride = `-- name: GetRoomReasoningEffortOverride :one
+SELECT coalesce(reasoning_effort_override, '')::text AS reasoning_effort_override
+FROM rooms
+WHERE id = $1::text
+  AND deleted_at IS NULL
+`
+
+func (q *Queries) GetRoomReasoningEffortOverride(ctx context.Context, roomID string) (string, error) {
+	row := q.db.QueryRow(ctx, getRoomReasoningEffortOverride, roomID)
+	var reasoning_effort_override string
+	err := row.Scan(&reasoning_effort_override)
+	return reasoning_effort_override, err
 }
 
 const getSideChatDirectPeerForAccount = `-- name: GetSideChatDirectPeerForAccount :one
@@ -134,6 +150,8 @@ const getSideChatSummaryForAccount = `-- name: GetSideChatSummaryForAccount :one
 SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_id,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
+       sc.quick_ask_ephemeral,
+       coalesce(sc.reasoning_effort_override, '')::text AS reasoning_effort_override,
        sc.created_at, sc.updated_at, sc.archived_at,
        (
          EXISTS (
@@ -235,6 +253,8 @@ type GetSideChatSummaryForAccountRow struct {
 	SideChatOfRoomID               string             `json:"side_chat_of_room_id"`
 	Title                          string             `json:"title"`
 	ForkedFromMessageID            string             `json:"forked_from_message_id"`
+	QuickAskEphemeral              bool               `json:"quick_ask_ephemeral"`
+	ReasoningEffortOverride        string             `json:"reasoning_effort_override"`
 	CreatedAt                      pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                      pgtype.Timestamptz `json:"updated_at"`
 	ArchivedAt                     pgtype.Timestamptz `json:"archived_at"`
@@ -259,6 +279,8 @@ func (q *Queries) GetSideChatSummaryForAccount(ctx context.Context, arg GetSideC
 		&i.SideChatOfRoomID,
 		&i.Title,
 		&i.ForkedFromMessageID,
+		&i.QuickAskEphemeral,
+		&i.ReasoningEffortOverride,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ArchivedAt,
@@ -358,16 +380,18 @@ func (q *Queries) ListRecentSideChatMessagesForRecap(ctx context.Context, arg Li
 const listSideChatOriginsByRoomIDs = `-- name: ListSideChatOriginsByRoomIDs :many
 SELECT id AS room_id,
        side_chat_of_room_id::text AS side_chat_of_room_id,
-       coalesce(forked_from_message_id, '')::text AS forked_from_message_id
+       coalesce(forked_from_message_id, '')::text AS forked_from_message_id,
+       coalesce(reasoning_effort_override, '')::text AS reasoning_effort_override
 FROM rooms
 WHERE id = ANY($1::text[])
   AND side_chat_of_room_id IS NOT NULL
 `
 
 type ListSideChatOriginsByRoomIDsRow struct {
-	RoomID              string `json:"room_id"`
-	SideChatOfRoomID    string `json:"side_chat_of_room_id"`
-	ForkedFromMessageID string `json:"forked_from_message_id"`
+	RoomID                  string `json:"room_id"`
+	SideChatOfRoomID        string `json:"side_chat_of_room_id"`
+	ForkedFromMessageID     string `json:"forked_from_message_id"`
+	ReasoningEffortOverride string `json:"reasoning_effort_override"`
 }
 
 func (q *Queries) ListSideChatOriginsByRoomIDs(ctx context.Context, roomIds []string) ([]ListSideChatOriginsByRoomIDsRow, error) {
@@ -379,7 +403,12 @@ func (q *Queries) ListSideChatOriginsByRoomIDs(ctx context.Context, roomIds []st
 	items := []ListSideChatOriginsByRoomIDsRow{}
 	for rows.Next() {
 		var i ListSideChatOriginsByRoomIDsRow
-		if err := rows.Scan(&i.RoomID, &i.SideChatOfRoomID, &i.ForkedFromMessageID); err != nil {
+		if err := rows.Scan(
+			&i.RoomID,
+			&i.SideChatOfRoomID,
+			&i.ForkedFromMessageID,
+			&i.ReasoningEffortOverride,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -394,6 +423,8 @@ const listSideChatsForDirectRoom = `-- name: ListSideChatsForDirectRoom :many
 SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_id,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
+       sc.quick_ask_ephemeral,
+       coalesce(sc.reasoning_effort_override, '')::text AS reasoning_effort_override,
        sc.created_at, sc.updated_at, sc.archived_at,
        (
          EXISTS (
@@ -481,6 +512,11 @@ WHERE sc.side_chat_of_room_id = $2::text
   AND sc.deleted_at IS NULL
   AND sc.deletion_started_at IS NULL
   AND ($3::boolean OR sc.archived_at IS NULL)
+  AND (
+    ($4::text = 'exclude' AND NOT sc.quick_ask_ephemeral)
+    OR ($4::text = 'only' AND sc.quick_ask_ephemeral)
+    OR $4::text = 'include'
+  )
 ORDER BY (sc.archived_at IS NULL) DESC,
          COALESCE(latest.message_created_at, sc.updated_at) DESC,
          sc.id DESC
@@ -490,6 +526,7 @@ type ListSideChatsForDirectRoomParams struct {
 	AccountID       string `json:"account_id"`
 	ParentRoomID    string `json:"parent_room_id"`
 	IncludeArchived bool   `json:"include_archived"`
+	EphemeralFilter string `json:"ephemeral_filter"`
 }
 
 type ListSideChatsForDirectRoomRow struct {
@@ -498,6 +535,8 @@ type ListSideChatsForDirectRoomRow struct {
 	SideChatOfRoomID               string             `json:"side_chat_of_room_id"`
 	Title                          string             `json:"title"`
 	ForkedFromMessageID            string             `json:"forked_from_message_id"`
+	QuickAskEphemeral              bool               `json:"quick_ask_ephemeral"`
+	ReasoningEffortOverride        string             `json:"reasoning_effort_override"`
 	CreatedAt                      pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                      pgtype.Timestamptz `json:"updated_at"`
 	ArchivedAt                     pgtype.Timestamptz `json:"archived_at"`
@@ -514,7 +553,12 @@ type ListSideChatsForDirectRoomRow struct {
 }
 
 func (q *Queries) ListSideChatsForDirectRoom(ctx context.Context, arg ListSideChatsForDirectRoomParams) ([]ListSideChatsForDirectRoomRow, error) {
-	rows, err := q.db.Query(ctx, listSideChatsForDirectRoom, arg.AccountID, arg.ParentRoomID, arg.IncludeArchived)
+	rows, err := q.db.Query(ctx, listSideChatsForDirectRoom,
+		arg.AccountID,
+		arg.ParentRoomID,
+		arg.IncludeArchived,
+		arg.EphemeralFilter,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -528,6 +572,8 @@ func (q *Queries) ListSideChatsForDirectRoom(ctx context.Context, arg ListSideCh
 			&i.SideChatOfRoomID,
 			&i.Title,
 			&i.ForkedFromMessageID,
+			&i.QuickAskEphemeral,
+			&i.ReasoningEffortOverride,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ArchivedAt,
@@ -556,6 +602,8 @@ const listSideChatsForTenantAccount = `-- name: ListSideChatsForTenantAccount :m
 SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_id,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
+       sc.quick_ask_ephemeral,
+       coalesce(sc.reasoning_effort_override, '')::text AS reasoning_effort_override,
        sc.created_at, sc.updated_at, sc.archived_at,
        (
          EXISTS (
@@ -645,6 +693,11 @@ WHERE sc.tenant_id = $2::text
   AND sc.deleted_at IS NULL
   AND sc.deletion_started_at IS NULL
   AND ($3::boolean OR (sc.archived_at IS NULL AND parent.archived_at IS NULL))
+  AND (
+    ($4::text = 'exclude' AND NOT sc.quick_ask_ephemeral)
+    OR ($4::text = 'only' AND sc.quick_ask_ephemeral)
+    OR $4::text = 'include'
+  )
 ORDER BY (sc.archived_at IS NULL) DESC,
          COALESCE(latest.message_created_at, sc.updated_at) DESC,
          sc.id DESC
@@ -654,6 +707,7 @@ type ListSideChatsForTenantAccountParams struct {
 	AccountID       string `json:"account_id"`
 	TenantID        string `json:"tenant_id"`
 	IncludeArchived bool   `json:"include_archived"`
+	EphemeralFilter string `json:"ephemeral_filter"`
 }
 
 type ListSideChatsForTenantAccountRow struct {
@@ -662,6 +716,8 @@ type ListSideChatsForTenantAccountRow struct {
 	SideChatOfRoomID               string             `json:"side_chat_of_room_id"`
 	Title                          string             `json:"title"`
 	ForkedFromMessageID            string             `json:"forked_from_message_id"`
+	QuickAskEphemeral              bool               `json:"quick_ask_ephemeral"`
+	ReasoningEffortOverride        string             `json:"reasoning_effort_override"`
 	CreatedAt                      pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                      pgtype.Timestamptz `json:"updated_at"`
 	ArchivedAt                     pgtype.Timestamptz `json:"archived_at"`
@@ -678,7 +734,12 @@ type ListSideChatsForTenantAccountRow struct {
 }
 
 func (q *Queries) ListSideChatsForTenantAccount(ctx context.Context, arg ListSideChatsForTenantAccountParams) ([]ListSideChatsForTenantAccountRow, error) {
-	rows, err := q.db.Query(ctx, listSideChatsForTenantAccount, arg.AccountID, arg.TenantID, arg.IncludeArchived)
+	rows, err := q.db.Query(ctx, listSideChatsForTenantAccount,
+		arg.AccountID,
+		arg.TenantID,
+		arg.IncludeArchived,
+		arg.EphemeralFilter,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -692,6 +753,8 @@ func (q *Queries) ListSideChatsForTenantAccount(ctx context.Context, arg ListSid
 			&i.SideChatOfRoomID,
 			&i.Title,
 			&i.ForkedFromMessageID,
+			&i.QuickAskEphemeral,
+			&i.ReasoningEffortOverride,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ArchivedAt,
@@ -721,9 +784,11 @@ UPDATE rooms
 SET side_chat_of_room_id = $1::text,
     forked_from_message_id = $2::text,
     auto_title = $3::boolean,
+    quick_ask_ephemeral = $4::boolean,
+    reasoning_effort_override = $5::text,
     updated_at = clock_timestamp()
-WHERE id = $4::text
-  AND tenant_id = $5::text
+WHERE id = $6::text
+  AND tenant_id = $7::text
   AND parent_room_id IS NULL
   AND direct_agent_actor_id IS NULL
   AND side_chat_of_room_id IS NULL
@@ -731,11 +796,13 @@ RETURNING id
 `
 
 type MarkSideChatRoomParams struct {
-	SideChatOfRoomID    string      `json:"side_chat_of_room_id"`
-	ForkedFromMessageID pgtype.Text `json:"forked_from_message_id"`
-	AutoTitle           bool        `json:"auto_title"`
-	RoomID              string      `json:"room_id"`
-	TenantID            string      `json:"tenant_id"`
+	SideChatOfRoomID        string      `json:"side_chat_of_room_id"`
+	ForkedFromMessageID     pgtype.Text `json:"forked_from_message_id"`
+	AutoTitle               bool        `json:"auto_title"`
+	QuickAskEphemeral       bool        `json:"quick_ask_ephemeral"`
+	ReasoningEffortOverride pgtype.Text `json:"reasoning_effort_override"`
+	RoomID                  string      `json:"room_id"`
+	TenantID                string      `json:"tenant_id"`
 }
 
 func (q *Queries) MarkSideChatRoom(ctx context.Context, arg MarkSideChatRoomParams) (string, error) {
@@ -743,6 +810,8 @@ func (q *Queries) MarkSideChatRoom(ctx context.Context, arg MarkSideChatRoomPara
 		arg.SideChatOfRoomID,
 		arg.ForkedFromMessageID,
 		arg.AutoTitle,
+		arg.QuickAskEphemeral,
+		arg.ReasoningEffortOverride,
 		arg.RoomID,
 		arg.TenantID,
 	)
@@ -755,19 +824,30 @@ const updateSideChatRoom = `-- name: UpdateSideChatRoom :one
 UPDATE rooms
 SET name = CASE WHEN $1::boolean THEN $2::text ELSE name END,
     auto_title = CASE WHEN $1::boolean THEN false ELSE auto_title END,
+    quick_ask_ephemeral = CASE
+      WHEN $3::boolean THEN false
+      ELSE quick_ask_ephemeral
+    END,
+    reasoning_effort_override = CASE
+      WHEN $3::boolean OR $4::boolean THEN NULL
+      WHEN $5::boolean THEN $6::text
+      ELSE reasoning_effort_override
+    END,
     archived_at = CASE
-      WHEN NOT $3::boolean THEN archived_at
-      WHEN $4::boolean THEN COALESCE(archived_at, clock_timestamp())
+      WHEN $3::boolean THEN NULL
+      WHEN NOT $7::boolean THEN archived_at
+      WHEN $8::boolean THEN COALESCE(archived_at, clock_timestamp())
       ELSE NULL
     END,
     archived_by_actor_id = CASE
-      WHEN NOT $3::boolean THEN archived_by_actor_id
-      WHEN $4::boolean THEN COALESCE(archived_by_actor_id, $5::text)
+      WHEN $3::boolean THEN NULL
+      WHEN NOT $7::boolean THEN archived_by_actor_id
+      WHEN $8::boolean THEN COALESCE(archived_by_actor_id, $9::text)
       ELSE NULL
     END,
     updated_at = clock_timestamp()
-WHERE id = $6::text
-  AND side_chat_of_room_id = $7::text
+WHERE id = $10::text
+  AND side_chat_of_room_id = $11::text
   AND deleted_at IS NULL
   AND deletion_started_at IS NULL
 RETURNING id, tenant_id, name, description, created_by_actor_id,
@@ -778,23 +858,31 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
           side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
-          archived_by_actor_id
+          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override
 `
 
 type UpdateSideChatRoomParams struct {
-	SetTitle          bool   `json:"set_title"`
-	Title             string `json:"title"`
-	SetArchived       bool   `json:"set_archived"`
-	Archived          bool   `json:"archived"`
-	ArchivedByActorID string `json:"archived_by_actor_id"`
-	SideChatID        string `json:"side_chat_id"`
-	ParentRoomID      string `json:"parent_room_id"`
+	SetTitle                     bool   `json:"set_title"`
+	Title                        string `json:"title"`
+	Promote                      bool   `json:"promote"`
+	ClearReasoningEffortOverride bool   `json:"clear_reasoning_effort_override"`
+	SetReasoningEffortOverride   bool   `json:"set_reasoning_effort_override"`
+	ReasoningEffortOverride      string `json:"reasoning_effort_override"`
+	SetArchived                  bool   `json:"set_archived"`
+	Archived                     bool   `json:"archived"`
+	ArchivedByActorID            string `json:"archived_by_actor_id"`
+	SideChatID                   string `json:"side_chat_id"`
+	ParentRoomID                 string `json:"parent_room_id"`
 }
 
 func (q *Queries) UpdateSideChatRoom(ctx context.Context, arg UpdateSideChatRoomParams) (Room, error) {
 	row := q.db.QueryRow(ctx, updateSideChatRoom,
 		arg.SetTitle,
 		arg.Title,
+		arg.Promote,
+		arg.ClearReasoningEffortOverride,
+		arg.SetReasoningEffortOverride,
+		arg.ReasoningEffortOverride,
 		arg.SetArchived,
 		arg.Archived,
 		arg.ArchivedByActorID,
@@ -830,6 +918,8 @@ func (q *Queries) UpdateSideChatRoom(ctx context.Context, arg UpdateSideChatRoom
 		&i.ArchivedAt,
 		&i.AutoTitle,
 		&i.ArchivedByActorID,
+		&i.QuickAskEphemeral,
+		&i.ReasoningEffortOverride,
 	)
 	return i, err
 }

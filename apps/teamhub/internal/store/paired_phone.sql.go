@@ -204,6 +204,7 @@ LEFT JOIN rooms parent_room ON parent_room.id = r.parent_room_id AND parent_room
 WHERE e.event_id = $1 AND e.event_type = 'message.created'
   AND r.deleted_at IS NULL
   AND r.archived_at IS NULL
+  AND NOT r.quick_ask_ephemeral
   AND (parent_room.id IS NULL OR parent_room.archived_at IS NULL)
 `
 

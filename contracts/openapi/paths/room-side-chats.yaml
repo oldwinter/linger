@@ -16,6 +16,11 @@ tenantCollection:
         schema:
           type: boolean
           default: false
+      - name: ephemeral
+        in: query
+        required: false
+        schema:
+          $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatEphemeralFilter"
     responses:
       "200":
         description: Side Chats belonging to the calling Human in this Tenant.
@@ -47,6 +52,11 @@ collection:
         schema:
           type: boolean
           default: false
+      - name: ephemeral
+        in: query
+        required: false
+        schema:
+          $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatEphemeralFilter"
     responses:
       "200":
         description: Side Chats attached to the Direct Room.

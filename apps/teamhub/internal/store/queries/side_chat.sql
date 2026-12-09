@@ -3,6 +3,8 @@ UPDATE rooms
 SET side_chat_of_room_id = sqlc.arg(side_chat_of_room_id)::text,
     forked_from_message_id = sqlc.narg(forked_from_message_id)::text,
     auto_title = sqlc.arg(auto_title)::boolean,
+    quick_ask_ephemeral = sqlc.arg(quick_ask_ephemeral)::boolean,
+    reasoning_effort_override = sqlc.narg(reasoning_effort_override)::text,
     updated_at = clock_timestamp()
 WHERE id = sqlc.arg(room_id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
@@ -50,15 +52,24 @@ SELECT EXISTS(
 -- name: ListSideChatOriginsByRoomIDs :many
 SELECT id AS room_id,
        side_chat_of_room_id::text AS side_chat_of_room_id,
-       coalesce(forked_from_message_id, '')::text AS forked_from_message_id
+       coalesce(forked_from_message_id, '')::text AS forked_from_message_id,
+       coalesce(reasoning_effort_override, '')::text AS reasoning_effort_override
 FROM rooms
 WHERE id = ANY(sqlc.arg(room_ids)::text[])
   AND side_chat_of_room_id IS NOT NULL;
+
+-- name: GetRoomReasoningEffortOverride :one
+SELECT coalesce(reasoning_effort_override, '')::text AS reasoning_effort_override
+FROM rooms
+WHERE id = sqlc.arg(room_id)::text
+  AND deleted_at IS NULL;
 
 -- name: ListSideChatsForDirectRoom :many
 SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_id,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
+       sc.quick_ask_ephemeral,
+       coalesce(sc.reasoning_effort_override, '')::text AS reasoning_effort_override,
        sc.created_at, sc.updated_at, sc.archived_at,
        (
          EXISTS (
@@ -146,6 +157,11 @@ WHERE sc.side_chat_of_room_id = sqlc.arg(parent_room_id)::text
   AND sc.deleted_at IS NULL
   AND sc.deletion_started_at IS NULL
   AND (sqlc.arg(include_archived)::boolean OR sc.archived_at IS NULL)
+  AND (
+    (sqlc.arg(ephemeral_filter)::text = 'exclude' AND NOT sc.quick_ask_ephemeral)
+    OR (sqlc.arg(ephemeral_filter)::text = 'only' AND sc.quick_ask_ephemeral)
+    OR sqlc.arg(ephemeral_filter)::text = 'include'
+  )
 ORDER BY (sc.archived_at IS NULL) DESC,
          COALESCE(latest.message_created_at, sc.updated_at) DESC,
          sc.id DESC;
@@ -154,6 +170,8 @@ ORDER BY (sc.archived_at IS NULL) DESC,
 SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_id,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
+       sc.quick_ask_ephemeral,
+       coalesce(sc.reasoning_effort_override, '')::text AS reasoning_effort_override,
        sc.created_at, sc.updated_at, sc.archived_at,
        (
          EXISTS (
@@ -243,6 +261,11 @@ WHERE sc.tenant_id = sqlc.arg(tenant_id)::text
   AND sc.deleted_at IS NULL
   AND sc.deletion_started_at IS NULL
   AND (sqlc.arg(include_archived)::boolean OR (sc.archived_at IS NULL AND parent.archived_at IS NULL))
+  AND (
+    (sqlc.arg(ephemeral_filter)::text = 'exclude' AND NOT sc.quick_ask_ephemeral)
+    OR (sqlc.arg(ephemeral_filter)::text = 'only' AND sc.quick_ask_ephemeral)
+    OR sqlc.arg(ephemeral_filter)::text = 'include'
+  )
 ORDER BY (sc.archived_at IS NULL) DESC,
          COALESCE(latest.message_created_at, sc.updated_at) DESC,
          sc.id DESC;
@@ -251,6 +274,8 @@ ORDER BY (sc.archived_at IS NULL) DESC,
 SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_id,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
+       sc.quick_ask_ephemeral,
+       coalesce(sc.reasoning_effort_override, '')::text AS reasoning_effort_override,
        sc.created_at, sc.updated_at, sc.archived_at,
        (
          EXISTS (
@@ -343,12 +368,23 @@ WHERE sc.id = sqlc.arg(side_chat_id)::text
 UPDATE rooms
 SET name = CASE WHEN sqlc.arg(set_title)::boolean THEN sqlc.arg(title)::text ELSE name END,
     auto_title = CASE WHEN sqlc.arg(set_title)::boolean THEN false ELSE auto_title END,
+    quick_ask_ephemeral = CASE
+      WHEN sqlc.arg(promote)::boolean THEN false
+      ELSE quick_ask_ephemeral
+    END,
+    reasoning_effort_override = CASE
+      WHEN sqlc.arg(promote)::boolean OR sqlc.arg(clear_reasoning_effort_override)::boolean THEN NULL
+      WHEN sqlc.arg(set_reasoning_effort_override)::boolean THEN sqlc.arg(reasoning_effort_override)::text
+      ELSE reasoning_effort_override
+    END,
     archived_at = CASE
+      WHEN sqlc.arg(promote)::boolean THEN NULL
       WHEN NOT sqlc.arg(set_archived)::boolean THEN archived_at
       WHEN sqlc.arg(archived)::boolean THEN COALESCE(archived_at, clock_timestamp())
       ELSE NULL
     END,
     archived_by_actor_id = CASE
+      WHEN sqlc.arg(promote)::boolean THEN NULL
       WHEN NOT sqlc.arg(set_archived)::boolean THEN archived_by_actor_id
       WHEN sqlc.arg(archived)::boolean THEN COALESCE(archived_by_actor_id, sqlc.arg(archived_by_actor_id)::text)
       ELSE NULL
@@ -366,7 +402,7 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
           side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
-          archived_by_actor_id;
+          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override;
 
 -- name: AutoTitleSideChatRoom :one
 UPDATE rooms
@@ -386,7 +422,7 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
           side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
-          archived_by_actor_id;
+          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override;
 
 -- name: ListRecentSideChatMessagesForRecap :many
 SELECT m.id, m.body, m.card_title, m.created_at,

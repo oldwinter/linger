@@ -2205,6 +2205,8 @@ export interface components {
       side_chat_of_room_id?: components["schemas"]["Id"];
       /** @description Origin Message ID in the parent Direct Room when this Side Chat was forked from a specific Message. Omitted otherwise. */
       forked_from_message_id?: components["schemas"]["Id"];
+      /** @description Optional per-Side-Chat reasoning effort override applied to Meta Runs in this Room while preserving the Agent's primary model and harness. */
+      reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
       /** @enum {string} */
       target_residency: "active" | "suspended";
       state_revision: components["schemas"]["AgentRuntimePositiveInt64"];
@@ -2409,6 +2411,8 @@ export interface components {
       /** @description The Context received input before this Run's first input. */
       continues_context: boolean;
       recent_messages?: components["schemas"]["AgentLocalRunRecentMessages"];
+      /** @description Optional per-Side-Chat reasoning effort override read atomically when this Local Run was claimed. Omitted when using the Agent's primary effort. */
+      reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
     };
     ClaimAgentLocalRunResult: {
       claimed: boolean;
