@@ -219,6 +219,7 @@ data class CoreScopeDto(
     @SerialName("active_endpoint") val activeEndpoint: String? = null,
     @SerialName("relay_encrypted") val relayEncrypted: Boolean = false,
     @SerialName("tenant_id") val tenantId: String? = null,
+    val identity: CurrentIdentityDto? = null,
     @SerialName("needs_you_available") val needsYouAvailable: Boolean = false,
     @SerialName("needs_you_counts") val needsYouCounts: NeedsYouInboxCountsDto = NeedsYouInboxCountsDto(),
     @SerialName("pending_decision_count") val pendingDecisionCount: Int = 0,
@@ -279,6 +280,8 @@ data class RoomListItemDto(
     val description: String? = null,
     @SerialName("created_by") val createdBy: ActorRefDto = ActorRefDto(),
     @SerialName("direct_peer") val directPeer: ActorRefDto? = null,
+    @SerialName("direct_peer_active") val directPeerActive: Boolean? = null,
+    @SerialName("side_chat_of_room_id") val sideChatOfRoomId: String? = null,
     @SerialName("member_preview") val memberPreview: List<ActorRefDto> = emptyList(),
     @SerialName("latest_message") val latestMessage: LatestMessageSummaryDto? = null,
     @SerialName("latest_room_seq") val latestRoomSeq: Long = 0L,
@@ -286,14 +289,16 @@ data class RoomListItemDto(
     @SerialName("unread_message_count") val unreadMessageCount: Long = 0L,
     @SerialName("unread_mention_count") val unreadMentionCount: Long = 0L,
     @SerialName("pinned_at") val pinnedAt: String? = null,
+    @SerialName("archived_at") val archivedAt: String? = null,
     val participation: String? = null,
     @SerialName("created_at") val createdAt: String = "",
     @SerialName("updated_at") val updatedAt: String = "",
 ) {
     val isPinned: Boolean get() = !pinnedAt.isNullOrBlank()
+    val isArchived: Boolean get() = !archivedAt.isNullOrBlank()
     val isLeft: Boolean get() = participation == RoomParticipation.LEFT
     val isDirect: Boolean get() = kind == "direct"
-    val isGroup: Boolean get() = kind == "group" || kind == "work"
+    val isGroup: Boolean get() = kind == "group" || kind == "room" || kind == "work"
 }
 
 @Serializable
@@ -450,7 +455,9 @@ data class BlockedTerminalDto(
 @Serializable
 data class RoomsScopeDto(
     val rooms: List<RoomListItemDto> = emptyList(),
+    val organization: RoomSidebarOrganizationDto = RoomSidebarOrganizationDto(),
     @SerialName("working_room_ids") val workingRoomIds: Map<String, Boolean> = emptyMap(),
+    @SerialName("running_tasks_by_room") val runningTasksByRoom: Map<String, List<TenantRunningTaskDto>> = emptyMap(),
     @SerialName("pending_decisions") val pendingDecisions: List<PendingDecisionDto> = emptyList(),
     @SerialName("actor_avatars") val actorAvatars: Map<String, ResolvedAvatarDto> = emptyMap(),
 )
@@ -644,6 +651,7 @@ data class LibraryScopeDto(
     val actors: List<ActorDto> = emptyList(),
     @SerialName("actor_avatars") val actorAvatars: Map<String, ResolvedAvatarDto> = emptyMap(),
     val documents: List<RemoteDocumentDto> = emptyList(),
+    @SerialName("skill_manifests") val skillManifests: List<SkillManifestDto> = emptyList(),
 )
 
 @Serializable

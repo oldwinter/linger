@@ -53,7 +53,8 @@ enum class RootTab(val index: Int) {
 sealed interface AppRoute {
     data object Connect : AppRoute
     data class Main(val tab: RootTab = RootTab.ROOMS) : AppRoute
-    data class RoomChat(val roomId: String) : AppRoute
+    data class RoomChat(val roomId: String, val focusMessageId: String? = null) : AppRoute
+    data class RoomInspector(val roomId: String) : AppRoute
     data class Voice(val roomId: String, val roomName: String, val agentId: String) : AppRoute
     data class RunWatch(val roomId: String, val runId: String, val fromChat: Boolean = false) : AppRoute
     data class Search(val returnTab: RootTab = RootTab.LIBRARY, val initialQuery: String = "") : AppRoute
@@ -155,6 +156,18 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         strings = { resId -> appString(resId) },
         onHostSwitched = { clearPerHostCaches() },
         onSignedOut = { clearPerHostCaches(); resetToConnect() },
+    )
+
+    /** Room Inspector, archive, and sidebar section organization (RoomAdminController.kt). */
+    val roomAdmin = RoomAdminController(
+        scope = viewModelScope,
+        currentState = { _uiState.value },
+        updateState = { transform -> _uiState.update(transform) },
+        refresh = { scopes -> refreshScopes(scopes) },
+        showToast = { message, actionLabel, isError, onAction ->
+            showToast(message = message, actionLabel = actionLabel, isError = isError, onAction = onAction)
+        },
+        strings = { resId -> appString(resId) },
     )
 
     private fun seedLocalDemoCaches(seed: LingerUiState) {
@@ -524,7 +537,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(route = AppRoute.Search(returnTab, initialQuery.trim())) }
     }
 
-    fun openRoom(roomId: String) {
+    fun openRoom(roomId: String, focusMessageId: String? = null) {
         val state = _uiState.value
         val activeVoiceRoute = state.route as? AppRoute.Voice
         val preservedMinimized = if (activeVoiceRoute != null && state.activeVoiceSession != null) {
@@ -545,7 +558,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         if (!state.nativeCoreActive || isLocalDemoRoom(roomId)) {
             _uiState.update {
                 it.copy(
-                    route = AppRoute.RoomChat(roomId),
+                    route = AppRoute.RoomChat(roomId, focusMessageId = focusMessageId),
                     activeRoomDetail = seededDetail,
                     minimizedVoice = preservedMinimized,
                 )
@@ -556,7 +569,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
         _uiState.update {
             it.copy(
-                route = AppRoute.RoomChat(roomId),
+                route = AppRoute.RoomChat(roomId, focusMessageId = focusMessageId),
                 activeRoomDetail = seededDetail,
                 minimizedVoice = preservedMinimized,
             )
@@ -569,6 +582,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             CoreBridge.dispatch("rooms.markRead", buildJsonObject { put("room_id", roomId) })
             refreshScopes(listOf("core", "rooms", "room:$roomId"))
         }
+    }
+
+    fun openRoomInspector(roomId: String) {
+        val cleanId = roomId.trim()
+        if (cleanId.isEmpty()) return
+        _uiState.update { it.copy(route = AppRoute.RoomInspector(cleanId)) }
     }
 
     fun openVoice(roomId: String) {
@@ -702,6 +721,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             is AppRoute.Voice -> {
                 minimizeVoice()
+                true
+            }
+            is AppRoute.RoomInspector -> {
+                openRoom(route.roomId)
                 true
             }
             is AppRoute.RoomChat -> {
@@ -2258,7 +2281,28 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 ),
                 libraryScope = LibraryScopeDto(
                     agents = agents,
+                    actors = agents.map { it.actor },
                     actorAvatars = avatars,
+                    skillManifests = listOf(
+                        SkillManifestDto(
+                            skillId = "sk_summarize",
+                            name = "summarize",
+                            packageName = "Built-in",
+                            description = "Distill recent room messages into key decisions and open follow-ups.",
+                        ),
+                        SkillManifestDto(
+                            skillId = "sk_triage",
+                            name = "triage",
+                            packageName = "Built-in",
+                            description = "Classify blockers, assign owners, and draft next steps.",
+                        ),
+                        SkillManifestDto(
+                            skillId = "sk_handoff",
+                            name = "handoff",
+                            packageName = "Built-in",
+                            description = "Prepare a structured handoff note with status, risks, and verification commands.",
+                        ),
+                    ),
                 ),
                 settingsScope = SettingsScopeDto(
                     hosts = listOf(host),

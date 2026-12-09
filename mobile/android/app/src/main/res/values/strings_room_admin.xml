@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Room Inspector -->
+    <string name="room_admin_inspector_title">Room info</string>
+    <string name="room_admin_inspector_open_action">Room info</string>
+    <string name="room_admin_inspector_loading">Loading room details...</string>
+    <string name="room_admin_inspect_failed">Could not load room details.</string>
+    <string name="room_admin_action_failed">Action failed. Try again.</string>
+
+    <string name="room_admin_tab_settings">Settings</string>
+    <string name="room_admin_tab_members">Members</string>
+    <string name="room_admin_tab_pins_docs">Pins &amp; Docs</string>
+    <string name="room_admin_tab_charter_shares">Charter</string>
+
+    <string name="room_admin_settings_section">Room settings</string>
+    <string name="room_admin_settings_name_label">Name</string>
+    <string name="room_admin_settings_name_placeholder">Room name</string>
+    <string name="room_admin_settings_topic_label">Topic or description</string>
+    <string name="room_admin_settings_topic_placeholder">Add a short topic or goal</string>
+    <string name="room_admin_settings_save">Save changes</string>
+    <string name="room_admin_settings_lifecycle_section">Archive</string>
+    <string name="room_admin_settings_archive_hint">Archiving makes this room read-only and hides it from the main list. You can restore it anytime.</string>
+    <string name="room_admin_settings_archived_hint">This room is archived and read-only. Restore it to resume messaging.</string>
+
+    <string name="room_admin_members_title">Members (%1$d)</string>
+    <string name="room_admin_members_empty">No members loaded.</string>
+    <string name="room_admin_members_add_title">Add members &amp; agents</string>
+    <string name="room_admin_members_add_search">Filter workspace people and agents</string>
+    <string name="room_admin_members_add_btn">Add</string>
+    <string name="room_admin_members_remove_btn">Remove</string>
+    <string name="room_admin_members_remove_title">Remove %1$s?</string>
+    <string name="room_admin_members_remove_body">%1$s will no longer see messages or participate in this room.</string>
+    <string name="room_admin_members_remove_confirm">Remove member</string>
+    <string name="room_admin_role_owner">Owner</string>
+    <string name="room_admin_role_member">Member</string>
+    <string name="room_admin_kind_human">Human</string>
+    <string name="room_admin_kind_agent">Agent</string>
+
+    <string name="room_admin_pins_title">Pinned messages (%1$d)</string>
+    <string name="room_admin_pins_empty">No pinned messages yet.</string>
+    <string name="room_admin_pins_copy_a11y">Copy pinned message</string>
+    <string name="room_admin_pins_jump">Jump</string>
+    <string name="room_admin_pins_not_loaded_toast">Pinned message is outside the loaded window.</string>
+
+    <string name="room_admin_docs_title">Room documents (%1$d)</string>
+    <string name="room_admin_docs_empty">No documents linked to this room yet.</string>
+    <string name="room_admin_docs_reader_soon">Document reader is coming in Wave 3.</string>
+
+    <string name="room_admin_charter_title">team.md charter</string>
+    <string name="room_admin_charter_empty">No team.md charter configured for this room.</string>
+    <string name="room_admin_charter_pattern">Pattern: %1$s</string>
+    <string name="room_admin_charter_goal">Goal: %1$s</string>
+    <string name="room_admin_charter_orchestrator">Orchestrator: %1$s</string>
+
+    <string name="room_admin_shares_title">History shares (%1$d)</string>
+    <string name="room_admin_shares_empty">No shared snapshots yet.</string>
+    <string name="room_admin_shares_create_btn">Create share link</string>
+    <string name="room_admin_shares_created_title">Share link ready</string>
+    <string name="room_admin_shares_copy_link">Copy URL</string>
+    <string name="room_admin_shares_dismiss">Dismiss</string>
+    <string name="room_admin_shares_revoke_btn">Revoke</string>
+    <string name="room_admin_shares_revoke_title">Revoke share link?</string>
+    <string name="room_admin_shares_revoke_body">Anyone with the link for %1$s will immediately lose access.</string>
+    <string name="room_admin_shares_revoke_confirm">Revoke link</string>
+    <string name="room_admin_shares_status_active">Active</string>
+    <string name="room_admin_shares_status_revoked">Revoked</string>
+    <string name="room_admin_shares_msg_count">%1$d messages</string>
+
+    <!-- Room Organization & Archive -->
+    <string name="room_admin_org_open_a11y">Organize rooms</string>
+    <string name="room_admin_org_sheet_title">Organize rooms</string>
+    <string name="room_admin_org_sort_heading">Sort order</string>
+    <string name="room_admin_org_sort_default">Recent activity</string>
+    <string name="room_admin_org_sort_running_first">Running first</string>
+    <string name="room_admin_org_sort_manual">Manual order</string>
+    <string name="room_admin_org_active_sort_pill">Sorted: %1$s</string>
+    <string name="room_admin_org_reset_sort">Reset</string>
+    <string name="room_admin_org_sections_heading">Custom sections</string>
+    <string name="room_admin_org_sections_empty">Create sections to group related rooms.</string>
+    <string name="room_admin_org_new_section">New section</string>
+    <string name="room_admin_org_section_count">%1$d rooms</string>
+    <string name="room_admin_org_section_running">Running</string>
+    <string name="room_admin_org_section_pinned">Pinned</string>
+    <string name="room_admin_org_section_other">Other rooms</string>
+    <string name="room_admin_org_section_empty_hint">Long-press any room to move it into this section.</string>
+    <string name="room_admin_org_section_actions_a11y">Actions for %1$s</string>
+    <string name="room_admin_org_rename_section">Rename section</string>
+    <string name="room_admin_org_delete_section">Delete section</string>
+    <string name="room_admin_org_delete_confirm_title">Delete %1$s?</string>
+    <string name="room_admin_org_delete_confirm_body">Rooms in this section return to the main list. No messages are deleted.</string>
+    <string name="room_admin_org_editor_create_title">New section</string>
+    <string name="room_admin_org_editor_rename_title">Rename section</string>
+    <string name="room_admin_org_editor_name_label">Section name</string>
+    <string name="room_admin_org_editor_name_placeholder">e.g. Launch, Research</string>
+    <string name="room_admin_org_err_name_empty">Enter a section name.</string>
+    <string name="room_admin_org_err_name_duplicate">A section with that name already exists.</string>
+    <string name="room_admin_org_err_limit_reached">Maximum number of custom sections reached.</string>
+    <string name="room_admin_org_err_not_found">Section no longer exists.</string>
+
+    <string name="room_admin_org_move_up">Move up</string>
+    <string name="room_admin_org_move_down">Move down</string>
+    <string name="room_admin_org_move_to_section">Move to section</string>
+    <string name="room_admin_org_remove_from_section">Remove from section</string>
+    <string name="room_admin_org_move_sheet_title">Move %1$s</string>
+
+    <string name="room_admin_filter_archived">Archived</string>
+    <string name="room_admin_archived_section_title">Archived (%1$d)</string>
+    <string name="room_admin_archived_badge">Archived</string>
+    <string name="room_admin_archive_action">Archive room</string>
+    <string name="room_admin_restore_action">Restore room</string>
+    <string name="room_admin_restore_short">Restore</string>
+
+    <!-- /Skill Picker -->
+    <string name="room_admin_skill_picker_title">Insert /Skill</string>
+    <string name="room_admin_skill_picker_search">Filter skills by name or description</string>
+    <string name="room_admin_skill_picker_empty">No matching skills available.</string>
+    <string name="room_admin_skill_picker_browse">Browse all skills (%1$d)</string>
+    <string name="room_admin_skill_picker_inline_label">Skills</string>
+
+    <!-- Toasts -->
+    <string name="room_admin_toast_saved">Room updated</string>
+    <string name="room_admin_toast_member_added">Member added</string>
+    <string name="room_admin_toast_member_removed">Member removed</string>
+    <string name="room_admin_toast_share_created">Share link created</string>
+    <string name="room_admin_toast_share_revoked">Share link revoked</string>
+    <string name="room_admin_toast_archived">Archived %1$s</string>
+    <string name="room_admin_toast_restored">Restored %1$s</string>
+    <string name="room_admin_toast_section_created">Created section %1$s</string>
+    <string name="room_admin_toast_section_renamed">Renamed to %1$s</string>
+    <string name="room_admin_toast_section_deleted">Deleted section %1$s</string>
+    <string name="room_admin_toast_moved_to_section">Moved to %1$s</string>
+    <string name="room_admin_toast_removed_from_section">Removed from section</string>
+    <string name="room_admin_toast_switched_manual">Switched to manual order</string>
+</resources>

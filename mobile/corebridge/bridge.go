@@ -1464,6 +1464,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"text": text, "locale": i18n.ActiveLocale()}, "", nil
 
 	default:
+		if data, code, handled, err := r.dispatchRoomAdminAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
 		return nil, "UNKNOWN_ACTION", fmt.Errorf("corebridge: unknown action %q", actionType)
 	}
 }

@@ -60,6 +60,7 @@ import dev.oldwinter.lingerx.core.BiometricLock
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
+import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
@@ -70,6 +71,7 @@ import dev.oldwinter.lingerx.ui.screens.LibraryScreen
 import dev.oldwinter.lingerx.ui.screens.LiveApprovalsScreen
 import dev.oldwinter.lingerx.ui.screens.MoreScreen
 import dev.oldwinter.lingerx.ui.screens.RoomChatScreen
+import dev.oldwinter.lingerx.ui.screens.RoomInspectorScreen
 import dev.oldwinter.lingerx.ui.screens.RoomsScreen
 import dev.oldwinter.lingerx.ui.screens.RunWatchScreen
 import dev.oldwinter.lingerx.ui.screens.SearchScreen
@@ -81,7 +83,8 @@ import java.util.Locale
 private sealed interface TopLevelDestination {
     data object Connect : TopLevelDestination
     data object Main : TopLevelDestination
-    data class RoomChat(val roomId: String) : TopLevelDestination
+    data class RoomChat(val roomId: String, val focusMessageId: String? = null) : TopLevelDestination
+    data class RoomInspector(val roomId: String) : TopLevelDestination
     data class Voice(val roomId: String, val roomName: String, val agentId: String) : TopLevelDestination
     data class RunWatch(val roomId: String, val runId: String) : TopLevelDestination
     data class Search(val initialQuery: String) : TopLevelDestination
@@ -171,7 +174,7 @@ class MainActivity : FragmentActivity() {
                         targetValue = when (state.route) {
                             is AppRoute.Main -> 70.dp
                             is AppRoute.RoomChat -> 106.dp
-                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search -> 20.dp
+                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector -> 20.dp
                         },
                         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
                         label = "toast_bottom_padding",
@@ -200,7 +203,7 @@ class MainActivity : FragmentActivity() {
                                         } else {
                                             colors.canvasFlush
                                         }
-                                        is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search -> colors.canvasFlush
+                                        is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector -> colors.canvasFlush
                                     }
                                     Box(
                                         modifier = Modifier
@@ -395,7 +398,8 @@ private fun rememberActiveToast(
 private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) {
     is AppRoute.Connect -> TopLevelDestination.Connect
     is AppRoute.Main -> TopLevelDestination.Main
-    is AppRoute.RoomChat -> TopLevelDestination.RoomChat(roomId = roomId)
+    is AppRoute.RoomChat -> TopLevelDestination.RoomChat(roomId = roomId, focusMessageId = focusMessageId)
+    is AppRoute.RoomInspector -> TopLevelDestination.RoomInspector(roomId = roomId)
     is AppRoute.Voice -> TopLevelDestination.Voice(
         roomId = roomId,
         roomName = roomName,
@@ -408,6 +412,7 @@ private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) 
 private fun TopLevelDestination.layerZIndex(): Float = when (this) {
     is TopLevelDestination.Main -> 0f
     is TopLevelDestination.RoomChat -> 1f
+    is TopLevelDestination.RoomInspector -> 1.5f
     is TopLevelDestination.RunWatch -> 1.5f
     is TopLevelDestination.Search -> 1f
     is TopLevelDestination.Voice -> 2f
@@ -461,9 +466,12 @@ private fun LingerRootRouter(
                     )
                 }
 
-                // Horizontal push / pop for Run Watch
-                to is TopLevelDestination.RunWatch || from is TopLevelDestination.RunWatch -> {
-                    val forward = to is TopLevelDestination.RunWatch
+                // Horizontal push / pop for Run Watch and Room Inspector
+                to is TopLevelDestination.RunWatch ||
+                    from is TopLevelDestination.RunWatch ||
+                    to is TopLevelDestination.RoomInspector ||
+                    from is TopLevelDestination.RoomInspector -> {
+                    val forward = to is TopLevelDestination.RunWatch || to is TopLevelDestination.RoomInspector
                     ContentTransform(
                         targetContentEnter = slideInHorizontally(
                             animationSpec = tween(durationMillis = 230, easing = FastOutSlowInEasing),
@@ -520,6 +528,7 @@ private fun LingerRootRouter(
                 is TopLevelDestination.Connect -> "connect"
                 is TopLevelDestination.Main -> "main"
                 is TopLevelDestination.RoomChat -> "room:${dest.roomId}"
+                is TopLevelDestination.RoomInspector -> "room_inspector:${dest.roomId}"
                 is TopLevelDestination.Voice -> "voice:${dest.roomId}"
                 is TopLevelDestination.RunWatch -> "run:${dest.runId}"
                 is TopLevelDestination.Search -> "search"
@@ -583,6 +592,9 @@ private fun LingerRootRouter(
                     onMarkRead = { viewModel.markRoomRead(dest.roomId) },
                     onOpenRunWatch = { runId -> viewModel.openRunWatch(dest.roomId, runId) },
                     returnKeySends = state.core.composerReturnSends || state.core.prefs.composerReturnSends,
+                    skillManifests = state.libraryScope.skillManifests,
+                    focusMessageId = dest.focusMessageId,
+                    onOpenInspector = { viewModel.openRoomInspector(dest.roomId) },
                     onShowToast = { msg, actionLabel, onAction ->
                         viewModel.showToast(
                             message = msg,
@@ -590,6 +602,25 @@ private fun LingerRootRouter(
                             onAction = onAction,
                         )
                     },
+                )
+            }
+
+            is TopLevelDestination.RoomInspector -> {
+                val mergedActors = (state.libraryScope.actors + state.libraryScope.agents.map { it.actor })
+                    .distinctBy { it.id }
+                val mergedAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars
+                RoomInspectorScreen(
+                    roomId = dest.roomId,
+                    fallbackRoom = state.roomsScope.rooms.firstOrNull { it.id == dest.roomId }
+                        ?: state.activeRoomDetail?.takeIf { it.roomId == dest.roomId }?.room,
+                    availableActors = mergedActors,
+                    actorAvatars = mergedAvatars,
+                    currentActorId = RoomOrganizationEngine.currentActorIdForTenant(state.core),
+                    demoMode = state.core.demoMode,
+                    controller = viewModel.roomAdmin,
+                    onBack = { viewModel.navigateBack() },
+                    onJumpToMessage = { messageId -> viewModel.openRoom(dest.roomId, focusMessageId = messageId) },
+                    onShowToast = { msg -> viewModel.showToast(msg) },
                 )
             }
 
@@ -679,6 +710,8 @@ private fun LingerRootRouter(
                                         onAction = onAction,
                                     )
                                 },
+                                currentActorId = RoomOrganizationEngine.currentActorIdForTenant(state.core),
+                                roomAdmin = viewModel.roomAdmin,
                             )
 
                             RootTab.LIVE -> LiveApprovalsScreen(
