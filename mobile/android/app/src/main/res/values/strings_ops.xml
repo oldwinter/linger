@@ -56,7 +56,17 @@
     <string name="ops_agents_creating">Creating...</string>
     <string name="ops_agents_toast_created">Created agent %1$s</string>
     <string name="ops_agents_toast_saved">Saved %1$s</string>
+    <string name="ops_agents_toast_avatar_saved">Updated avatar for %1$s</string>
     <string name="ops_agents_toast_deleted">Deleted agent %1$s</string>
+    <string name="ops_agents_avatar_edit_btn">Edit avatar</string>
+    <string name="ops_agents_avatar_sheet_title">Agent Avatar &amp; Color</string>
+    <string name="ops_agents_avatar_sheet_subtitle">Choose a custom photo, mascot, or primary color for chat bubbles</string>
+    <string name="ops_agents_avatar_upload_btn">Upload photo</string>
+    <string name="ops_agents_avatar_clear_photo_btn">Use mascot</string>
+    <string name="ops_agents_avatar_color_label">Primary color</string>
+    <string name="ops_agents_avatar_figures_label">Mascots</string>
+    <string name="ops_agents_avatar_save_btn">Save Avatar</string>
+    <string name="ops_agents_avatar_read_error">Could not read selected image.</string>
 
     <!-- Compute: Desktop Companion Host -->
     <string name="ops_compute_desktop_title">Desktop Companion Host</string>

@@ -199,6 +199,9 @@ func (r *Runtime) dispatchOpsAction(
 	case "ops.agents.update":
 		data, code, err := r.handleOpsAgentsUpdate(ctx, payload)
 		return data, code, true, err
+	case "ops.agents.updateAvatar":
+		data, code, err := r.handleOpsAgentsUpdateAvatar(ctx, payload)
+		return data, code, true, err
 	case "ops.agents.delete":
 		data, code, err := r.handleOpsAgentsDelete(ctx, payload)
 		return data, code, true, err
@@ -501,6 +504,53 @@ func (r *Runtime) handleOpsAgentsUpdate(ctx context.Context, payload json.RawMes
 	}
 	_ = r.store.RefreshActiveHost(ctx)
 	r.coalescer.MarkDirty("library", "rooms")
+	return OpsAgentMutationDTO{
+		Agent:        updated,
+		ActorAvatars: BuildActorAvatarMap([]api.TenantAgent{updated}, nil, nil, nil),
+	}, "", nil
+}
+
+func (r *Runtime) handleOpsAgentsUpdateAvatar(ctx context.Context, payload json.RawMessage) (any, string, error) {
+	var p struct {
+		AgentID     string  `json:"agent_id"`
+		AvatarKey   string  `json:"avatar_key"`
+		AvatarImage *string `json:"avatar_image,omitempty"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	agentID := strings.TrimSpace(p.AgentID)
+	avatarKey := strings.TrimSpace(p.AvatarKey)
+	if agentID == "" {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: agent_id is required")
+	}
+	if !IsValidAgentAvatarKey(avatarKey) {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: avatar_key must be figure:<name>:RRGGBB or image:RRGGBB")
+	}
+
+	if d := r.demoRef(); d != nil {
+		ag, err := opsDemoFor(d).updateAgentAvatar(agentID, avatarKey, p.AvatarImage)
+		if err != nil {
+			return nil, "NOT_FOUND", err
+		}
+		r.coalescer.MarkDirty("library", "rooms", "roomDetail", "live")
+		return OpsAgentMutationDTO{
+			Agent:        ag,
+			ActorAvatars: BuildActorAvatarMap([]api.TenantAgent{ag}, nil, nil, nil),
+			Demo:         true,
+		}, "", nil
+	}
+
+	client, tenantID, err := r.requireOpsClient()
+	if err != nil {
+		return nil, "NOT_CONNECTED", err
+	}
+	updated, err := client.UpdateTenantAgentAvatar(ctx, tenantID, agentID, avatarKey, p.AvatarImage)
+	if err != nil {
+		return nil, "", err
+	}
+	_ = r.store.RefreshActiveHost(ctx)
+	r.coalescer.MarkDirty("library", "rooms", "roomDetail", "live")
 	return OpsAgentMutationDTO{
 		Agent:        updated,
 		ActorAvatars: BuildActorAvatarMap([]api.TenantAgent{updated}, nil, nil, nil),
@@ -2247,6 +2297,28 @@ func (s *opsDemoState) updateAgent(agentID, name, desc, instr, model, effort str
 				s.agents[i].Runtime.ReasoningEffort = &e
 			}
 			s.agents[i].ConfigurationRevision++
+			s.agents[i].UpdatedAt = time.Now().UTC()
+			return cloneTenantAgent(s.agents[i]), nil
+		}
+	}
+	return api.TenantAgent{}, fmt.Errorf("corebridge: demo agent %q not found", agentID)
+}
+
+func (s *opsDemoState) updateAgentAvatar(agentID, avatarKey string, avatarImage *string) (api.TenantAgent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.agents {
+		if s.agents[i].Actor.ID == agentID || s.agents[i].AgentManagementID == agentID {
+			k := avatarKey
+			s.agents[i].AvatarKey = &k
+			if avatarImage != nil {
+				if *avatarImage == "" {
+					s.agents[i].AvatarImageURL = nil
+				} else {
+					img := *avatarImage
+					s.agents[i].AvatarImageURL = &img
+				}
+			}
 			s.agents[i].UpdatedAt = time.Now().UTC()
 			return cloneTenantAgent(s.agents[i]), nil
 		}

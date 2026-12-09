@@ -328,6 +328,8 @@ data class MessageSegmentDto(
     val content: String = "",
     val html: String? = null,
     val actor: ActorRefDto? = null,
+    @SerialName("target_type") val targetType: String? = null,
+    val target: String? = null,
 )
 
 @Serializable

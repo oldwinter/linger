@@ -2,6 +2,7 @@ package dev.oldwinter.lingerx.core
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Base64
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -70,6 +71,17 @@ object AttachmentImageLoader {
     suspend fun load(url: String, maxSide: Int, forceRefresh: Boolean = false): Result<ImageBitmap> =
         withContext(Dispatchers.IO) {
             if (!forceRefresh) memory.get(key(url, maxSide))?.let { return@withContext Result.success(it.asImageBitmap()) }
+            if (url.startsWith("data:image/", ignoreCase = true)) {
+                return@withContext runCatching {
+                    val comma = url.indexOf(',')
+                    require(comma > 0) { "malformed image data url" }
+                    val raw = Base64.decode(url.substring(comma + 1), Base64.DEFAULT)
+                    val bitmap = decodeSampledBytes(raw, maxSide)
+                        ?: error("undecodable inline image")
+                    memory.put(key(url, maxSide), bitmap)
+                    bitmap.asImageBitmap()
+                }
+            }
             val resp = CoreBridge.dispatch("media.fetch", buildJsonObject {
                 put("url", url)
                 put("force_refresh", forceRefresh)
@@ -95,5 +107,15 @@ object AttachmentImageLoader {
             inSampleSize = imageSampleSize(bounds.outWidth, bounds.outHeight, maxSide)
         }
         return BitmapFactory.decodeFile(path, opts)
+    }
+
+    private fun decodeSampledBytes(bytes: ByteArray, maxSide: Int): Bitmap? {
+        if (bytes.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = imageSampleSize(bounds.outWidth, bounds.outHeight, maxSide)
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
 }
