@@ -41,7 +41,7 @@ Run read-only health verification right after `up` (and before debugging failure
   > "$EVIDENCE_DIR/doctor.json"
 ```
 
-`doctor` exits non-zero unless all checks pass: owned process PIDs match the active loopback listeners, `/healthz` probes succeed for TeamHub, Node Services, Document Runtime, and Web (plus `/readyz` for Node Services and Document Runtime), owner sign-in works via HTTP, `Another Me` is present, `/v1/voice-companion/voices` answers `200`, `linger-computer daemon status --json` reports `gateway_state: "connected"` with a ready runtime, and the selected `browser.backend` is healthy. Inspect `<run_dir>/logs/*.log` whenever `up` or `doctor` fails, then run [Cleanup](#cleanup).
+`doctor` exits non-zero unless all checks pass: owned process PIDs match the active loopback listeners (falling back from `ps` to `lsof` when `/bin/ps` is blocked by an OS sandbox), `/healthz` probes succeed for TeamHub, Node Services, Document Runtime, and Web (plus `/readyz` for Node Services and Document Runtime), owner sign-in works via HTTP, `Another Me` is present, `/v1/voice-companion/voices` answers `200`, `linger-computer daemon status --json` reports `gateway_state: "connected"` with a ready runtime, and the selected `browser.backend` is healthy. Inspect `<run_dir>/logs/*.log` and `<run_dir>/computer/state/daemon.log` whenever `up` or `doctor` fails (note: `linger-computer-daemon` itself invokes `/bin/ps` during lease acquisition, so sandboxes that forbid setuid `/bin/ps` cannot finish `daemon start`), then run [Cleanup](#cleanup).
 
 ## Drive
 
@@ -71,6 +71,7 @@ Follow the feature map starting at [features/README.md](features/README.md) for 
 - [Auth and session](features/auth-and-session.md)
 - [Rooms and messaging](features/rooms-and-messaging.md)
 - [Documents and library](features/documents-and-library.md)
+- [Personal Pulse (Moments, Ideas, and Goals)](features/personal-pulse.md)
 - [Work items and hand-off](features/work-items-dashboard.md)
 - [Bot FM and Briefing](features/bot-fm-and-briefing.md)
 - [Live Studio and overnight timelapse](features/live-studio.md)

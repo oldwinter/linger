@@ -380,10 +380,29 @@ function processCommandLine(pid) {
   const result = spawnSync("ps", ["-p", String(pid), "-o", "command="], {
     encoding: "utf8",
   });
-  if (result.status !== 0) {
-    return undefined;
+  if (result.status === 0 && result.stdout.trim()) {
+    return result.stdout.trim();
   }
-  return result.stdout.trim();
+  // Fallback when /bin/ps is unavailable or blocked (e.g. setuid EPERM in
+  // macOS sandboxes): inspect executable, cwd, open logs, and sockets via lsof.
+  if (commandExists("lsof")) {
+    const lsofResult = spawnSync(
+      "lsof",
+      ["-nP", "-a", "-p", String(pid), "-F", "n"],
+      { encoding: "utf8" },
+    );
+    if (lsofResult.status === 0 && lsofResult.stdout.trim()) {
+      const entries = lsofResult.stdout
+        .split("\n")
+        .filter((line) => line.startsWith("n"))
+        .map((line) => line.slice(1).trim())
+        .filter(Boolean);
+      if (entries.length > 0) {
+        return entries.join(" ");
+      }
+    }
+  }
+  return undefined;
 }
 
 function portListenerPids(port) {
@@ -648,7 +667,11 @@ async function teardownRun(state) {
     state.run_dir,
     "linger-computer-daemon",
   ]);
-  await stopOwnedPid(state.pids?.web, ["vite.js", String(state.ports?.web)]);
+  await stopOwnedPid(state.pids?.web, [
+    "vite.js",
+    String(state.ports?.web),
+    state.run_dir,
+  ]);
   await stopOwnedPid(state.pids?.nodeServices, [
     "apps/node-services/src/main.ts",
     REPO_ROOT,
@@ -714,18 +737,24 @@ async function teardownRun(state) {
 }
 
 async function dumpLogsTail(runDir) {
+  const logFiles = [];
   const logsDir = path.join(runDir, "logs");
-  if (!existsSync(logsDir)) {
-    return;
+  if (existsSync(logsDir)) {
+    for (const name of (await readdir(logsDir)).sort()) {
+      logFiles.push({ label: name, fullPath: path.join(logsDir, name) });
+    }
   }
-  for (const name of (await readdir(logsDir)).sort()) {
-    const fullPath = path.join(logsDir, name);
+  const daemonLog = path.join(runDir, "computer/state/daemon.log");
+  if (existsSync(daemonLog)) {
+    logFiles.push({ label: "computer/state/daemon.log", fullPath: daemonLog });
+  }
+  for (const { label, fullPath } of logFiles) {
     const text = await readFile(fullPath, "utf8").catch(() => "");
     if (!text.trim()) {
       continue;
     }
     const tail = text.split("\n").slice(-60).join("\n");
-    process.stderr.write(`\n--- ${name} (tail) ---\n${tail}\n`);
+    process.stderr.write(`\n--- ${label} (tail) ---\n${tail}\n`);
   }
 }
 
@@ -1422,7 +1451,11 @@ async function cmdDoctor(flags) {
       state.pids?.nodeServices,
       ["apps/node-services/src/main.ts", REPO_ROOT],
     ],
-    ["web", state.pids?.web, ["vite.js", String(state.ports?.web)]],
+    [
+      "web",
+      state.pids?.web,
+      ["vite.js", String(state.ports?.web), state.run_dir],
+    ],
   ];
   if (state.db_mode === "native") {
     pidTargets.unshift([
