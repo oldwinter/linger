@@ -5,7 +5,14 @@ import {
   MoreHorizontalIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useInRouterContext, useNavigate } from "react-router";
 import { useTheme } from "@/app/theme";
 import { ActionMenu } from "@/components/ui/action-menu";
@@ -25,9 +32,11 @@ import { cn } from "@/lib/cn";
 import { chatMessages } from "./chat.messages";
 import {
   appFontFaces,
+  cageHtmlFragmentDocument,
   currentFragmentTheme,
   fragmentDownloadFileName,
   hostedFragmentDocument,
+  htmlFragmentFramePrefix,
   htmlFragmentSizeMessageType,
 } from "./html-fragment-host";
 
@@ -120,6 +129,16 @@ export function HtmlFragmentFrame({
 }) {
   const frameRef = useRef<HTMLIFrameElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
+  const frameId = useId();
+  const outerFrameName = `${htmlFragmentFramePrefix}${frameId}`;
+  const cagedSource = useMemo(
+    () =>
+      cageHtmlFragmentDocument(source, {
+        title,
+        frameName: `${outerFrameName}:inner`,
+      }),
+    [outerFrameName, source, title],
+  );
   const [height, setHeight] = useState(minFragmentHeight);
   // The width cap the fragment declares, if any; otherwise the chat width.
   const [contentWidth, setContentWidth] = useState<number | null>(null);
@@ -213,9 +232,10 @@ export function HtmlFragmentFrame({
         <iframe
           className="block w-full rounded-xl border border-app-border bg-app-surface shadow-[var(--chat-card-shadow)]"
           data-html-fragment=""
+          name={outerFrameName}
           ref={frameRef}
           sandbox="allow-scripts"
-          srcDoc={source}
+          srcDoc={cagedSource}
           // The reported height is the content's; the 1px border on each side
           // comes on top, so the fragment shows in full without a scrollbar.
           style={{ height: height + 2 }}

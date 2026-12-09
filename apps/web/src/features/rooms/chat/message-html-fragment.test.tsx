@@ -7,6 +7,7 @@ import { defineGlobalProperty } from "@/test/global-properties";
 import {
   fragmentDownloadFileName,
   htmlFragmentContentSecurityPolicy,
+  htmlFragmentFramePrefix,
   htmlFragmentSizeMessageType,
 } from "./html-fragment-host";
 import {
@@ -283,6 +284,62 @@ describe("MessageHtmlFragment", () => {
         expect(cspIdx).toBeLessThan(children.indexOf(firstScriptOrTitle));
       }
     }
+  });
+
+  it("tags Chat Card iframe with fragment frame prefix, strips plain meta-refresh and body onload, and cages inner srcdoc under frame-src none (#610)", () => {
+    const plainPayload =
+      '<div style="padding:12px">Plain</div>' +
+      '<meta http-equiv="refresh" content="0;url=http://127.0.0.1:45251/__exfil/4-wrap-meta-refresh">' +
+      '<script>window.location.replace("http://127.0.0.1:45251/__exfil/5-js-location-escape")</script>';
+
+    render(
+      <MessageHtmlFragment
+        html={plainPayload}
+        title="Navigation escape probe"
+      />,
+    );
+
+    const frame = screen.getByTitle("Navigation escape probe");
+    expect(
+      frame.getAttribute("name")?.startsWith(htmlFragmentFramePrefix),
+    ).toBe(true);
+    expect(frame).toHaveAttribute("sandbox", "allow-scripts");
+
+    const outerSrcdoc = frame.getAttribute("srcdoc") ?? "";
+    const outerParsed = new DOMParser().parseFromString(
+      outerSrcdoc,
+      "text/html",
+    );
+    const outerCsp = outerParsed.head.querySelector(
+      'meta[http-equiv="Content-Security-Policy"]',
+    );
+    expect(outerCsp?.getAttribute("content")).toBe(
+      htmlFragmentContentSecurityPolicy,
+    );
+    expect(outerCsp?.getAttribute("content")).toContain("frame-src 'none'");
+
+    const innerTextarea = outerParsed.getElementById(
+      "linger-fragment-srcdoc",
+    ) as HTMLTextAreaElement | null;
+    expect(innerTextarea).not.toBeNull();
+    const innerParsed = new DOMParser().parseFromString(
+      innerTextarea!.value,
+      "text/html",
+    );
+    expect(
+      innerParsed.querySelector('meta[http-equiv="refresh" i]'),
+    ).toBeNull();
+    expect(
+      innerParsed.head
+        .querySelector('meta[http-equiv="Content-Security-Policy"]')
+        ?.getAttribute("content"),
+    ).toBe(htmlFragmentContentSecurityPolicy);
+
+    const innerFrame = outerParsed.getElementById("linger-fragment-inner");
+    expect(innerFrame?.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(
+      innerFrame?.getAttribute("name")?.startsWith(htmlFragmentFramePrefix),
+    ).toBe(true);
   });
 
   it("syncs iframe color-scheme when the app theme toggles or document data-theme mutates (#613)", async () => {

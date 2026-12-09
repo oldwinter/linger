@@ -49,10 +49,11 @@ import {
   SHELL_ORIGIN,
   type WindowLoadReason,
   type WindowLoadState,
-  allowAppSchemeRequest,
+  allowDefaultSessionRequest,
+  allowSubframeNavigation,
   framableHeaders,
   isOfflineOrigin,
-  isSafeSubframeUrl,
+  isSandboxedFragmentFrame,
   navigationDecision,
   parseServerUrl,
   permissionAllowed,
@@ -291,6 +292,80 @@ const html = (body: string): Response =>
 // top of the SPA.
 const drawsTitlebar = (platform: NodeJS.Platform): boolean =>
   platform !== "darwin";
+
+interface FrameLike {
+  readonly url?: string;
+  readonly name?: string;
+  readonly parent?: FrameLike | null;
+}
+
+const readSingleFrameInfo = (
+  frame: FrameLike | null | undefined,
+): { readonly url?: string; readonly name?: string } => {
+  if (!frame) return {};
+  let url: string | undefined;
+  let name: string | undefined;
+  try {
+    url = typeof frame.url === "string" ? frame.url : undefined;
+  } catch {
+    url = undefined;
+  }
+  try {
+    name = typeof frame.name === "string" ? frame.name : undefined;
+  } catch {
+    name = undefined;
+  }
+  return {
+    ...(url !== undefined ? { url } : {}),
+    ...(name !== undefined ? { name } : {}),
+  };
+};
+
+// Reads frame metadata and walks ancestors so a sandboxed child frame cannot
+// shed its `linger-html-fragment:` / `about:srcdoc` identity via `window.name = ""`.
+const readFrameInfo = (
+  frame: FrameLike | null | undefined,
+): { readonly url?: string; readonly name?: string } => {
+  const own = readSingleFrameInfo(frame);
+  let effectiveUrl = own.url;
+  let effectiveName = own.name;
+  let current = frame;
+  for (let depth = 0; depth < 8 && current; depth += 1) {
+    let parent: FrameLike | null | undefined;
+    try {
+      parent = current.parent;
+    } catch {
+      break;
+    }
+    if (!parent || parent === current) break;
+    const ancestor = readSingleFrameInfo(parent);
+    if (
+      !isSandboxedFragmentFrame({
+        ...(effectiveUrl !== undefined ? { url: effectiveUrl } : {}),
+      }) &&
+      isSandboxedFragmentFrame({
+        ...(ancestor.url !== undefined ? { url: ancestor.url } : {}),
+      })
+    ) {
+      effectiveUrl = ancestor.url;
+    }
+    if (
+      !isSandboxedFragmentFrame({
+        ...(effectiveName !== undefined ? { name: effectiveName } : {}),
+      }) &&
+      isSandboxedFragmentFrame({
+        ...(ancestor.name !== undefined ? { name: ancestor.name } : {}),
+      })
+    ) {
+      effectiveName = ancestor.name;
+    }
+    current = parent;
+  }
+  return {
+    ...(effectiveUrl !== undefined ? { url: effectiveUrl } : {}),
+    ...(effectiveName !== undefined ? { name: effectiveName } : {}),
+  };
+};
 
 // Strip query and hash so tokens or room fragments never reach logs.
 const sanitizeTargetUrl = (rawUrl: string): string => {
@@ -1286,24 +1361,84 @@ export class WindowManagerModule implements Module {
       this.#guard(event, url, contents.getURL()),
     );
     // Redirects inside frames, such as a site in the link preview panel, stay
-    // in their frame only when targeting a safe web URL (never app:// or file://).
+    // in their frame only when targeting a safe web URL (never app:// or file://)
+    // and never when escaping an about:srcdoc / Chat Card sandbox iframe.
     contents.on("will-redirect", (event, url) => {
       const targetUrl = event.url || url;
       if (event.isMainFrame) {
         this.#guard(event, targetUrl, contents.getURL());
-      } else if (!isSafeSubframeUrl(targetUrl)) {
+        return;
+      }
+      const frameInfo = readFrameInfo(event.frame);
+      const initiatorInfo = readFrameInfo(event.initiator);
+      if (
+        !allowSubframeNavigation({
+          url: targetUrl,
+          ...(frameInfo.url !== undefined ? { frameUrl: frameInfo.url } : {}),
+          ...(frameInfo.name !== undefined
+            ? { frameName: frameInfo.name }
+            : {}),
+          ...(initiatorInfo.url !== undefined
+            ? { initiatorUrl: initiatorInfo.url }
+            : {}),
+          ...(initiatorInfo.name !== undefined
+            ? { initiatorName: initiatorInfo.name }
+            : {}),
+        })
+      ) {
+        this.#ctx?.log.warn("window.subframe_redirect_blocked", {
+          target: sanitizeTargetUrl(targetUrl),
+          fromSrcdoc:
+            isSandboxedFragmentFrame(frameInfo) ||
+            isSandboxedFragmentFrame(initiatorInfo),
+        });
         event.preventDefault();
       }
     });
-    // Guard subframe navigations against privileged app:// or file:// schemes.
+    // Guard subframe navigations against privileged app:// or file:// schemes
+    // and strictly block about:srcdoc / Chat Card iframes from navigating away
+    // via window.location.replace(...) or meta-refresh escapes.
     contents.on("will-frame-navigate", (event) => {
-      if (!event.isMainFrame && !isSafeSubframeUrl(event.url)) {
+      if (event.isMainFrame) return;
+      const frameInfo = readFrameInfo(event.frame);
+      const initiatorInfo = readFrameInfo(event.initiator);
+      if (
+        !allowSubframeNavigation({
+          url: event.url,
+          ...(frameInfo.url !== undefined ? { frameUrl: frameInfo.url } : {}),
+          ...(frameInfo.name !== undefined
+            ? { frameName: frameInfo.name }
+            : {}),
+          ...(initiatorInfo.url !== undefined
+            ? { initiatorUrl: initiatorInfo.url }
+            : {}),
+          ...(initiatorInfo.name !== undefined
+            ? { initiatorName: initiatorInfo.name }
+            : {}),
+        })
+      ) {
+        this.#ctx?.log.warn("window.subframe_navigation_blocked", {
+          target: sanitizeTargetUrl(event.url),
+          fromSrcdoc:
+            isSandboxedFragmentFrame(frameInfo) ||
+            isSandboxedFragmentFrame(initiatorInfo),
+        });
         event.preventDefault();
       }
     });
     // The one window the page may open: the floating voice window, which it
     // fills itself so the call stays in this page.
     contents.setWindowOpenHandler((details) => {
+      if (
+        isSandboxedFragmentFrame({
+          ...(details.referrer?.url !== undefined
+            ? { url: details.referrer.url }
+            : {}),
+          name: details.frameName,
+        })
+      ) {
+        return { action: "deny" };
+      }
       if (voiceWindowRequest(details, this.#serverUrl(), contents.getURL())) {
         const kind: VoiceWindowKind =
           isVoiceIslandFrameName(details.frameName) &&
@@ -1618,33 +1753,41 @@ export class WindowManagerModule implements Module {
         return true;
       },
     );
-    // Block any non-app:// origin (including sandboxed srcdoc/opaque frames)
-    // from issuing navigation or subresource requests to privileged app:// URLs.
-    target.webRequest.onBeforeRequest(
-      { urls: ["app://*/*"] },
-      (details, done) => {
-        const allowed = allowAppSchemeRequest({
-          url: details.url,
-          resourceType: details.resourceType,
-          ...(details.initiatorOrigin !== undefined
-            ? { initiatorOrigin: details.initiatorOrigin }
-            : {}),
-          ...(details.referrer !== undefined
-            ? { referrer: details.referrer }
-            : {}),
-          ...(details.frame?.url ? { frameUrl: details.frame.url } : {}),
-        });
-        if (!allowed) {
-          this.#ctx?.log.warn("window.app_scheme_request_blocked", {
+    // Block any non-app:// origin from requesting privileged app:// URLs AND
+    // cancel outbound navigations or network exfiltration requests originating
+    // from about:srcdoc / Chat Card sandbox iframes.
+    target.webRequest.onBeforeRequest((details, done) => {
+      const frameInfo = readFrameInfo(details.frame);
+      const serverUrl = this.#serverUrl();
+      const allowed = allowDefaultSessionRequest({
+        url: details.url,
+        resourceType: details.resourceType,
+        ...(details.initiatorOrigin !== undefined
+          ? { initiatorOrigin: details.initiatorOrigin }
+          : {}),
+        ...(details.referrer !== undefined
+          ? { referrer: details.referrer }
+          : {}),
+        ...(frameInfo.url !== undefined ? { frameUrl: frameInfo.url } : {}),
+        ...(frameInfo.name !== undefined ? { frameName: frameInfo.name } : {}),
+        ...(serverUrl !== undefined ? { serverUrl } : {}),
+      });
+      if (!allowed) {
+        const isApp = /^app:/i.test(details.url.trim());
+        this.#ctx?.log.warn(
+          isApp
+            ? "window.app_scheme_request_blocked"
+            : "window.srcdoc_request_blocked",
+          {
             resourceType: details.resourceType,
             target: sanitizeTargetUrl(details.url),
-          });
-          done({ cancel: true });
-          return;
-        }
-        done({});
-      },
-    );
+          },
+        );
+        done({ cancel: true });
+        return;
+      }
+      done({});
+    });
     // Frames in the app's own page, such as the link preview panel.
     target.webRequest.onHeadersReceived((details, done) => {
       const contents = this.#content?.webContents;
