@@ -63,6 +63,7 @@ import type { AmbientSentinelModule } from "./sentinel/module.js";
 import { quietHoursSchema, sentinelRuleInputSchema } from "./sentinel/types.js";
 import { applyShellTheme } from "./shell-theme.js";
 import {
+  readDesktopPermissionOverview,
   runDesktopPermissionStep,
   type DesktopPermissionHost,
 } from "./system-permissions.js";
@@ -340,24 +341,35 @@ const worktreeOpenInput = z
   })
   .strict();
 
-const permissionId = z.enum([
+const promptablePermissionId = z.enum([
   "screen_recording",
   "accessibility",
   "microphone",
+  "automation",
+  "folders",
+]);
+const extendedPermissionId = z.enum([
+  "screen_recording",
+  "accessibility",
+  "microphone",
+  "automation",
+  "folders",
+  "full_disk",
+  "app_management",
 ]);
 const permissionStepInput = z.discriminatedUnion("action", [
   z
     .object({
       action: z.literal("prompt"),
       subject: z.literal("linger"),
-      permission: permissionId,
+      permission: promptablePermissionId,
     })
     .strict(),
   z
     .object({
       action: z.literal("open_settings"),
       subject: z.enum(["linger", "computer_use"]),
-      permission: permissionId,
+      permission: extendedPermissionId,
     })
     .strict(),
   z
@@ -1298,10 +1310,14 @@ export class DesktopIpcModule implements Module {
     });
 
     const permissions = this.#permissions;
-    if (permissions)
+    if (permissions) {
       handle(IPC.permissionAct, (step) =>
         runDesktopPermissionStep(permissions, permissionStepInput.parse(step)),
       );
+      handle(IPC.permissionOverview, () =>
+        readDesktopPermissionOverview(permissions),
+      );
+    }
 
     const driverUpdater = this.#driverUpdater;
     if (driverUpdater) {

@@ -27,9 +27,16 @@ import { useT } from "@/i18n/use-translation";
 import { projectAgentAvailabilitySnapshots } from "./agent-availability";
 import { ComputerBrowserConnection } from "./browser-connection/computer-browser-connection";
 import { ComputerAppGrants } from "./computer-app-grants";
-import { computerCanDoPath } from "./computer-can-do";
+import {
+  computerCanDoPath,
+  summarizeComputerPermissions,
+} from "./computer-can-do";
 import { ComputerDetail } from "./computer-detail";
 import { ComputerDirectory } from "./computer-directory";
+import {
+  computerPermissionsQueryKey,
+  computerPermissionsQueryOptions,
+} from "./computer-permissions-api";
 import { computerTheDesktopOpens } from "./this-computer";
 import {
   ConnectComputerDialog,
@@ -143,6 +150,23 @@ export function ComputersPage() {
     ),
     enabled: Boolean(selectedComputer && selectedComputer.status === "online"),
   });
+  const macPermissions = useQuery({
+    ...computerPermissionsQueryOptions(
+      client,
+      tenantId,
+      selectedComputer?.computer_id ?? "",
+      false,
+    ),
+    enabled: Boolean(
+      selectedComputer &&
+      selectedComputer.platform === "darwin" &&
+      selectedComputer.status === "online",
+    ),
+  });
+  const permissionSummary =
+    selectedComputer?.platform === "darwin"
+      ? summarizeComputerPermissions(macPermissions.data)
+      : undefined;
   const removeAgents = removeComputer
     ? agents.items.filter(
         (agent) =>
@@ -334,6 +358,17 @@ export function ComputersPage() {
               onOpenAgent={(actorId) => {
                 if (!openAgent.isPending) openAgent.mutate(actorId);
               }}
+              onOpenCanDo={
+                selectedComputer.platform === "darwin"
+                  ? () =>
+                      void navigate(
+                        computerCanDoPath(
+                          tenantId,
+                          selectedComputer.computer_id,
+                        ),
+                      )
+                  : undefined
+              }
               onRefreshStatus={async () => {
                 await Promise.all([
                   queryClient.invalidateQueries({
@@ -345,12 +380,23 @@ export function ComputersPage() {
                       selectedComputer.computer_id,
                     ),
                   }),
+                  ...(selectedComputer.platform === "darwin"
+                    ? [
+                        queryClient.invalidateQueries({
+                          queryKey: computerPermissionsQueryKey(
+                            tenantId,
+                            selectedComputer.computer_id,
+                          ),
+                        }),
+                      ]
+                    : []),
                 ]);
               }}
               onRemove={() => {
                 removeMutation.reset();
                 setRemoveComputerId(selectedComputer.computer_id);
               }}
+              permissionSummary={permissionSummary}
             />
           ) : requestedComputerId ? (
             <UnavailableComputer

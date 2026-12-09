@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  APP_MANAGEMENT_SETTINGS_URL,
+  EXTENDED_SETTINGS_URL,
+  readDesktopPermissionOverview,
   runDesktopPermissionStep,
   SYSTEM_SETTINGS_URL,
   SystemPermissions,
@@ -249,5 +252,94 @@ describe("runDesktopPermissionStep", () => {
     expect(calls).toEqual([]);
     await new Promise((resolve) => setImmediate(resolve));
     expect(calls).toEqual(["relaunch"]);
+  });
+
+  it("handles extended macOS permission prompts and settings panes", async () => {
+    const { calls, permissions } = setup("granted", true, "granted");
+    const asked = new Set<"automation" | "folders">();
+    const host = {
+      permissions,
+      macPermissions: {
+        hasAsked: (id: "automation" | "folders") => asked.has(id),
+        statuses: async () => ({
+          "full-disk": "denied" as const,
+          folders: asked.has("folders")
+            ? ("granted" as const)
+            : ("unknown" as const),
+          automation: asked.has("automation")
+            ? ("denied" as const)
+            : ("unknown" as const),
+        }),
+        request: async (id: "automation" | "folders") => {
+          asked.add(id);
+          calls.push(`mac-request ${id}`);
+        },
+      },
+      signingInfo: async () => ({
+        mode: "self-signed" as const,
+        stableIdentity: true,
+        authority: "LingerX Self-Signed",
+      }),
+      openExternal: async (url: string) => {
+        calls.push(`open ${url}`);
+      },
+      relaunch: () => calls.push("relaunch"),
+    };
+
+    const initial = await readDesktopPermissionOverview(host);
+    expect(initial.signing).toEqual({
+      mode: "self-signed",
+      stableIdentity: true,
+      authority: "LingerX Self-Signed",
+    });
+    expect(
+      initial.permissions.map((entry) => [entry.id, entry.state, entry.prompt]),
+    ).toEqual([
+      ["screen_recording", "granted", "available"],
+      ["accessibility", "granted", "available"],
+      ["microphone", "granted", "available"],
+      ["automation", "not_determined", "available"],
+      ["folders", "not_determined", "available"],
+      ["full_disk", "denied", "settings_only"],
+      ["app_management", "unknown", "settings_only"],
+    ]);
+
+    await runDesktopPermissionStep(host, {
+      action: "prompt",
+      subject: "linger",
+      permission: "automation",
+    });
+    await runDesktopPermissionStep(host, {
+      action: "prompt",
+      subject: "linger",
+      permission: "folders",
+    });
+    await runDesktopPermissionStep(host, {
+      action: "open_settings",
+      subject: "linger",
+      permission: "app_management",
+    });
+    await runDesktopPermissionStep(host, {
+      action: "open_settings",
+      subject: "linger",
+      permission: "full_disk",
+    });
+
+    expect(calls.filter((call) => call !== "trusted false")).toEqual([
+      "mac-request automation",
+      "mac-request folders",
+      `open ${APP_MANAGEMENT_SETTINGS_URL}`,
+      `open ${EXTENDED_SETTINGS_URL.full_disk}`,
+    ]);
+
+    const after = await readDesktopPermissionOverview(host);
+    expect(
+      after.permissions
+        .filter((entry) => entry.id === "automation" || entry.id === "folders")
+        .map((entry) => [entry.id, entry.state, entry.prompt]),
+    ).toEqual([
+      ["automation", "denied", "settings_only"],
+      ["folders", "granted", "available"],
+    ]);
   });
 });

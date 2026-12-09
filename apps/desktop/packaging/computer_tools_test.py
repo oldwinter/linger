@@ -397,6 +397,77 @@ class MacSigningTest(unittest.TestCase):
         self.assertIn("Linger", usage)
         self.assertNotEqual(usage, "This app needs access to the microphone")
 
+    def test_self_signed_cert_signs_without_hardened_runtime_or_notarization(self):
+        app = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, app)
+        main = os.path.join(app, "Contents", "MacOS", "LingerX")
+        helper = os.path.join(
+            app,
+            "Contents",
+            "Frameworks",
+            "LingerX Helper (Renderer).app",
+            "Contents",
+            "MacOS",
+            "LingerX Helper (Renderer)",
+        )
+        tools_node = os.path.join(app, "Contents", "Resources", "runtime", "bin", "node")
+        for path in (main, helper, tools_node):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as out:
+                out.write(MACHO)
+
+        signing = self.mac.Signing(
+            "rcodesign",
+            self_signed_cert="self.p12",
+            self_signed_password="self.password",
+        )
+        args = signing.app_args(app)
+        self.assertIn("--p12-file", args)
+        self.assertEqual(args[args.index("--p12-file") + 1], "self.p12")
+        self.assertEqual(args[args.index("--p12-password-file") + 1], "self.password")
+        self.assertEqual(args[args.index("--timestamp-url") + 1], "none")
+        self.assertNotIn("--for-notarization", args)
+        self.assertNotIn("--code-signature-flags", args)
+        self.assertEqual(
+            args[args.index("--exclude") + 1],
+            "Contents/Resources/cli/computer-tools/cua/CuaDriver.app",
+        )
+        given = {
+            args[i + 1]
+            for i, arg in enumerate(args)
+            if arg == "--entitlements-xml-file"
+        }
+        node_entitlements = os.path.join(HERE, "mac", "node-entitlements.plist")
+        self.assertEqual(
+            given,
+            {f"Contents/Resources/runtime/bin/node:{node_entitlements}"},
+        )
+        # Self-signed mode leaves DMG unsigned (Gatekeeper requires Developer ID).
+        with mock.patch.object(self.mac, "run") as run_mock:
+            signing.sign_dmg("/tmp/LingerX.dmg")
+        run_mock.assert_not_called()
+
+    def test_self_signed_cert_validation_rules(self):
+        with self.assertRaises(SystemExit):
+            self.mac.Signing("rcodesign", self_signed_cert="self.p12")
+        with self.assertRaises(SystemExit):
+            self.mac.Signing("rcodesign", self_signed_password="self.password")
+        with self.assertRaises(SystemExit):
+            self.mac.Signing(
+                "rcodesign",
+                "dev.p12",
+                "dev.password",
+                self_signed_cert="self.p12",
+                self_signed_password="self.password",
+            )
+        with self.assertRaises(SystemExit):
+            self.mac.Signing(
+                "rcodesign",
+                notary_key="notary.json",
+                self_signed_cert="self.p12",
+                self_signed_password="self.password",
+            )
+
     @staticmethod
     def signed_macho(flags, cms):
         """A thin Mach-O with one LC_CODE_SIGNATURE: a CodeDirectory with flags

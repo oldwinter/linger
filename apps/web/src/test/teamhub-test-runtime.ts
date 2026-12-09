@@ -1793,6 +1793,42 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
       () => ({ items: [] }),
     )
     .on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/permissions",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        const platform = computer?.platform ?? "linux";
+        return {
+          host: "desktop",
+          platform,
+          subjects:
+            platform === "darwin"
+              ? [
+                  {
+                    permissions: [
+                      {
+                        id: "screen_recording",
+                        prompt: "available",
+                        relaunch_required: false,
+                        state: "granted",
+                      },
+                      {
+                        id: "accessibility",
+                        prompt: "available",
+                        relaunch_required: false,
+                        state: "granted",
+                      },
+                    ],
+                    subject: "linger",
+                  },
+                ]
+              : [],
+        };
+      },
+    )
+    .on(
       "DELETE",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/app-grants/{grantId}",
       () => new Response(null, { status: 204 }),

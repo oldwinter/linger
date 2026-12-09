@@ -45,6 +45,7 @@ import {
   parseCodesignDetails,
   updateInstallFor,
   validateTarListing,
+  inspectMacAppSigning,
   verifyMacAppBundleSignature,
 } from "./updater.js";
 
@@ -4453,6 +4454,122 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
         },
       ),
     ).rejects.toThrow(/signing authority does not match/i);
+  });
+
+  it("supports persistent self-signed certificate transitions and signing inspection", async () => {
+    const adhoc = [
+      "Identifier=dev.oldwinter.lingerx.desktop",
+      "TeamIdentifier=not set",
+      "Signature=adhoc",
+    ].join("\n");
+    const selfSignedA = [
+      "Identifier=dev.oldwinter.lingerx.desktop",
+      "TeamIdentifier=not set",
+      "Authority=LingerX Self-Signed",
+    ].join("\n");
+    const selfSignedB = [
+      "Identifier=dev.oldwinter.lingerx.desktop",
+      "TeamIdentifier=not set",
+      "Authority=Other Self-Signed",
+    ].join("\n");
+    const devId = [
+      "Identifier=dev.oldwinter.lingerx.desktop",
+      "TeamIdentifier=883S554N33",
+      "Authority=Developer ID Application: Example (883S554N33)",
+    ].join("\n");
+
+    // Upgrading from ad-hoc to persistent self-signed succeeds.
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return {
+            stdout: "",
+            stderr: args.at(-1) === "/Apps/LingerX.app" ? adhoc : selfSignedA,
+          };
+        },
+      ),
+    ).resolves.toBeUndefined();
+
+    // Upgrading from self-signed to the same self-signed identity succeeds.
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return { stdout: "", stderr: selfSignedA };
+        },
+      ),
+    ).resolves.toBeUndefined();
+
+    // Downgrading from self-signed back to ad-hoc is rejected.
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return {
+            stdout: "",
+            stderr: args.at(-1) === "/Apps/LingerX.app" ? selfSignedA : adhoc,
+          };
+        },
+      ),
+    ).rejects.toThrow(/cannot downgrade to an ad-hoc signature/i);
+
+    // Switching self-signed authorities unexpectedly is rejected.
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return {
+            stdout: "",
+            stderr:
+              args.at(-1) === "/Apps/LingerX.app" ? selfSignedA : selfSignedB,
+          };
+        },
+      ),
+    ).rejects.toThrow(/signing authority does not match/i);
+
+    await expect(
+      inspectMacAppSigning("/Apps/LingerX.app", async () => ({
+        stdout: "",
+        stderr: adhoc,
+      })),
+    ).resolves.toEqual({ mode: "adhoc", stableIdentity: false });
+
+    await expect(
+      inspectMacAppSigning("/Apps/LingerX.app", async () => ({
+        stdout: "",
+        stderr: selfSignedA,
+      })),
+    ).resolves.toEqual({
+      mode: "self-signed",
+      stableIdentity: true,
+      authority: "LingerX Self-Signed",
+    });
+
+    await expect(
+      inspectMacAppSigning("/Apps/LingerX.app", async () => ({
+        stdout: "",
+        stderr: devId,
+      })),
+    ).resolves.toEqual({
+      mode: "developer-id",
+      stableIdentity: true,
+      authority: "Developer ID Application: Example (883S554N33)",
+      teamIdentifier: "883S554N33",
+    });
+
+    await expect(inspectMacAppSigning(undefined)).resolves.toEqual({
+      mode: "unknown",
+      stableIdentity: false,
+    });
   });
 
   it.skipIf(process.platform === "win32")(

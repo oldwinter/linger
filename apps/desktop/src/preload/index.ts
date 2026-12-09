@@ -327,6 +327,7 @@ const api: LingerDesktopApi = {
     ? {
         permissions: {
           act: (step) => ipcRenderer.invoke(IPC.permissionAct, step),
+          getOverview: () => ipcRenderer.invoke(IPC.permissionOverview),
         },
       }
     : {}),

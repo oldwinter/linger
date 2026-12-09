@@ -14,6 +14,7 @@ import {
   PowerIcon,
   RefreshIcon,
   Search01Icon,
+  Shield01Icon,
   StopIcon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -22,6 +23,7 @@ import {
   type CSSProperties,
   type ReactNode,
   useEffect,
+  useId,
   useRef,
   useState,
 } from "react";
@@ -50,6 +52,7 @@ import {
 import { AgentChips, agentNeedsAttention } from "./computer-agent-chips";
 import { AppBrandIcon, ComputerDeviceIcon } from "./computer-app-brand-icon";
 import { AppSetupDialog, CommandLine } from "./computer-app-setup-dialog";
+import type { ComputerPermissionSummary } from "./computer-can-do";
 import {
   useComputerConnectionStatus,
   type ComputerDisplayStatus,
@@ -104,8 +107,10 @@ export function ComputerDetail({
   localModelsHref,
   onConnect,
   onOpenAgent,
+  onOpenCanDo,
   onRefreshStatus,
   onRemove,
+  permissionSummary,
   teamHubApi,
 }: {
   /** Active runtime from the Computer's current model source when known. */
@@ -125,12 +130,18 @@ export function ComputerDetail({
   localModelsHref?: string;
   onConnect?: () => void;
   onOpenAgent: (actorId: string) => void;
+  /** Navigates to the macOS permissions page from summary status chips. */
+  onOpenCanDo?: () => void;
   /** Refreshes TeamHub computer queries alongside live desktop status checks. */
   onRefreshStatus?: () => Promise<void> | void;
   onRemove?: () => void;
+  /** Summarized macOS permission status when known. */
+  permissionSummary?: ComputerPermissionSummary;
   teamHubApi?: TeamHubApi;
 }) {
   const t = useT();
+  const canDoTitleId = useId();
+  const canDoSubtitleId = useId();
   const [reportedComputer, setReportedComputer] = useState(latestComputer);
   if (
     reportedComputer.computer_id !== latestComputer.computer_id ||
@@ -203,6 +214,26 @@ export function ComputerDetail({
     cliInstallAvailable &&
     isUpgradeRecommended(computer) &&
     !computer.upgrade_required;
+  const showMacCanDo = Boolean(canDoHref && computer.platform === "darwin");
+  const permissionNeedsAction = Boolean(
+    showMacCanDo &&
+    permissionSummary &&
+    (permissionSummary.attention > 0 || permissionSummary.relaunchRequired),
+  );
+  const permissionChip =
+    permissionNeedsAction && permissionSummary ? (
+      <ProgressChip
+        hint={t(computersMessages.permissionsPendingChipHint)}
+        icon={Shield01Icon}
+        label={
+          permissionSummary.relaunchRequired
+            ? t(computersMessages.permissionsRelaunchNeeded)
+            : t(computersMessages.permissionsPendingChip)
+        }
+        onClick={onOpenCanDo}
+        state="attention"
+      />
+    ) : undefined;
 
   return (
     <div
@@ -228,18 +259,9 @@ export function ComputerDetail({
         }
         onSetUp={openSetup}
         onUpdate={cliInstallAvailable ? () => setUpdateOpen(true) : undefined}
+        permissionChip={permissionChip}
         readiness={readiness}
       />
-      {canDoHref && computer.platform === "darwin" ? (
-        <p className="px-1">
-          <Link
-            className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            to={canDoHref}
-          >
-            {t(computersMessages.whatThisMacCanDo)}
-          </Link>
-        </p>
-      ) : null}
 
       <HorizontalRailSection
         itemCount={agents.length}
@@ -288,9 +310,70 @@ export function ComputerDetail({
 
       <Section title={t(computersMessages.systemSection)}>
         <div className="overflow-hidden rounded-2xl bg-card shadow-outline">
+          {showMacCanDo && canDoHref ? (
+            <Link
+              aria-describedby={canDoSubtitleId}
+              aria-labelledby={canDoTitleId}
+              className="group/row flex min-h-14 w-full items-center gap-3.5 px-4 py-3 transition-colors duration-150 hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none"
+              to={canDoHref}
+            >
+              <RowMark>
+                <Icon icon={Shield01Icon} size={16} />
+              </RowMark>
+              <span className="min-w-0 flex-1 text-left">
+                <span
+                  className="block truncate text-sm font-medium text-foreground"
+                  id={canDoTitleId}
+                >
+                  {t(computersMessages.whatThisMacCanDo)}
+                </span>
+                <span
+                  className="mt-0.5 block truncate text-xs text-muted-foreground"
+                  id={canDoSubtitleId}
+                >
+                  {t(computersMessages.whatThisMacCanDoHint)}
+                </span>
+              </span>
+              {permissionSummary ? (
+                <span
+                  className={cn(
+                    "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium",
+                    permissionSummary.relaunchRequired ||
+                      permissionSummary.attention > 0
+                      ? "bg-[var(--app-status-warning-surface)] text-app-warning"
+                      : "bg-[var(--app-status-success-surface)] text-app-success",
+                  )}
+                >
+                  <StatusDot
+                    tone={
+                      permissionSummary.relaunchRequired ||
+                      permissionSummary.attention > 0
+                        ? "warning"
+                        : "success"
+                    }
+                  />
+                  {permissionSummary.relaunchRequired
+                    ? t(computersMessages.permissionsRelaunchNeeded)
+                    : permissionSummary.attention > 0
+                      ? t(computersMessages.permissionsNeedsAttention, {
+                          count: permissionSummary.attention,
+                        })
+                      : t(computersMessages.permissionsAllSet)}
+                </span>
+              ) : null}
+              <Icon
+                className="shrink-0 text-muted-foreground/45 transition-transform duration-150 group-hover/row:translate-x-0.5 group-hover/row:text-muted-foreground motion-reduce:transition-none"
+                icon={ArrowRight01Icon}
+                size={15}
+              />
+            </Link>
+          ) : null}
           {localModelsHref ? (
             <Link
-              className="group/row flex min-h-14 w-full items-center gap-4 px-4 py-3 transition-colors duration-150 hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none"
+              className={cn(
+                "group/row flex min-h-14 w-full items-center gap-4 px-4 py-3 transition-colors duration-150 hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none",
+                showMacCanDo && "border-t border-border/60",
+              )}
               to={localModelsHref}
             >
               <span className="min-w-0 flex-1 text-left">
@@ -311,7 +394,7 @@ export function ComputerDetail({
           <button
             className={cn(
               "group/row flex min-h-14 w-full items-center gap-3.5 px-4 py-3 transition-colors duration-150 hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none",
-              localModelsHref && "border-t border-border/60",
+              (showMacCanDo || localModelsHref) && "border-t border-border/60",
             )}
             onClick={() => setTerminalsOpen(true)}
             type="button"
@@ -671,6 +754,7 @@ function ComputerSummary({
   onDesktopRefresh,
   onSetUp,
   onUpdate,
+  permissionChip,
   readiness,
 }: {
   browserChip?: ReactNode;
@@ -684,6 +768,7 @@ function ComputerSummary({
   onDesktopRefresh?: () => void;
   onSetUp: (app: TeamHubLocalRuntimeType, choosable?: boolean) => void;
   onUpdate?: () => void;
+  permissionChip?: ReactNode;
   readiness: ComputerReadiness;
 }) {
   const t = useT();
@@ -888,6 +973,7 @@ function ComputerSummary({
           )}
 
           {browserChip}
+          {permissionChip}
         </div>
       )}
     </section>
