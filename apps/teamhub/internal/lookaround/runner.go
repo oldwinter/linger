@@ -483,7 +483,12 @@ func BuildSweepPrompt(req SweepDispatchRequest) string {
 	b.WriteString("\nHow to report findings:\n")
 	b.WriteString("- Only submit genuinely actionable, high-signal findings (failing CI, stalled PRs, risky TODOs/regressions, urgent unanswered threads).\n")
 	b.WriteString("- For each actionable finding, submit it via the TeamHub CLI:\n")
-	b.WriteString("  `teamhub agent suggest --title \"<short title>\" --summary \"<concise summary>\" --rationale \"<why it matters now>\" --category <bug|ci|pr|tech_debt|docs|other> --priority <low|medium|high|urgent> --dedupe-key \"<stable-key>\" [--source-url \"<https-url>\"]`\n")
+	fmt.Fprintf(
+		&b,
+		"  `teamhub agent suggest --title \"<short title>\" --summary \"<concise summary>\" --rationale \"<why it matters now>\" --category <%s> --priority <%s> --dedupe-key \"<stable-key>\" [--source-url \"<https-url>\"]`\n",
+		strings.Join(validSuggestionCategories[:], "|"),
+		strings.Join(validSuggestionPriorities[:], "|"),
+	)
 	b.WriteString("- Use a stable, deterministic `--dedupe-key` (for example `repo:pr:123` or `ci:workflow:name`) so dismissed or open suggestions are deduplicated accurately.\n")
 	b.WriteString("- If nothing actionable requires attention, submit zero suggestions and finish concisely.\n")
 	return b.String()

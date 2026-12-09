@@ -52,6 +52,8 @@ import {
 } from "../../src/agent/runner-gateway/runner-herdr-core-stream.js";
 import {
   LocalLookAroundSweepError,
+  MAX_LOOK_AROUND_MAX_DURATION_SEC,
+  MIN_LOOK_AROUND_MAX_DURATION_SEC,
   RUNTIME_SECURITY_CAPABILITIES,
   supportsLookAroundReadOnlySweep,
 } from "../../src/agent/runner-gateway/runner-look-around.js";
@@ -1136,6 +1138,121 @@ describe("Look Around capability gate & HTTP 409 mapping invariants (e769aeea6, 
         },
       ),
       { numRuns: 16 },
+    );
+  });
+
+  it("aligns HTTP max_duration_sec bounds with RunnerLookAround (1..1800) and rejects out-of-range values", async () => {
+    const receivedDurations: number[] = [];
+    const app = new Hono();
+    const handlers = createLocalComputerRouteHandlers({
+      localComputerManagement: {
+        removeLocalComputer: vi.fn(),
+        runLocalComputerMutation: vi.fn(),
+        requireLocalPlacement: vi.fn(),
+        runLookAroundSweep: async (cmd) => {
+          receivedDurations.push(cmd.maxDurationSec);
+          return {
+            runId: cmd.runId,
+            operationId: "op-dur",
+            finalResponse: "ok",
+          };
+        },
+      },
+      pathId: (c, name) => c.req.param(name) ?? "",
+      readJsonBody: async (c) => c.req.json(),
+    });
+    registerLocalComputerLookAroundRoutes(app, handlers);
+    app.onError((error, context) => {
+      const status =
+        "status" in error && typeof error.status === "number"
+          ? error.status
+          : 500;
+      const code =
+        "errorCode" in error && typeof error.errorCode === "string"
+          ? error.errorCode
+          : "INTERNAL";
+      return context.json(
+        { error: { code, message: error.message } },
+        status as 400 | 500,
+      );
+    });
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({
+          min: MIN_LOOK_AROUND_MAX_DURATION_SEC,
+          max: MAX_LOOK_AROUND_MAX_DURATION_SEC,
+        }),
+        async (validDuration) => {
+          const before = receivedDurations.length;
+          const res = await app.request(
+            "/v1/tenants/t1/owners/o1/local-computers/c1/look-around:run",
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                run_id: "r1",
+                agent_id: "a1",
+                runtime_type: "codex",
+                model_id: "m1",
+                workspace_grant_id: "g1",
+                assignment_revision: 1,
+                policy_mode: "read_only_sweep",
+                prompt: "Inspect",
+                max_duration_sec: validDuration,
+              }),
+            },
+          );
+          expect(res.status).toBe(200);
+          expect(receivedDurations[before]).toBe(validDuration);
+        },
+      ),
+      { numRuns: 32 },
+    );
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.oneof(
+          fc.integer({
+            min: -10_000,
+            max: MIN_LOOK_AROUND_MAX_DURATION_SEC - 1,
+          }),
+          fc.integer({
+            min: MAX_LOOK_AROUND_MAX_DURATION_SEC + 1,
+            max: 10_000,
+          }),
+          fc
+            .double({ min: 1, max: 1800, noNaN: true, noDefaultInfinity: true })
+            .filter((n) => !Number.isInteger(n)),
+        ),
+        async (invalidDuration) => {
+          const before = receivedDurations.length;
+          const res = await app.request(
+            "/v1/tenants/t1/owners/o1/local-computers/c1/look-around:run",
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                run_id: "r1",
+                agent_id: "a1",
+                runtime_type: "codex",
+                model_id: "m1",
+                workspace_grant_id: "g1",
+                assignment_revision: 1,
+                policy_mode: "read_only_sweep",
+                prompt: "Inspect",
+                max_duration_sec: invalidDuration,
+              }),
+            },
+          );
+          expect(res.status).toBe(400);
+          expect(
+            ((await res.json()) as { error: { code: string } }).error.code,
+          ).toBe("LOOK_AROUND_INVALID_REQUEST");
+          expect(receivedDurations.length).toBe(before);
+        },
+      ),
+      { numRuns: 32 },
     );
   });
 });

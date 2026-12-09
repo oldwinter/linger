@@ -8,6 +8,11 @@ import {
   LocalComputerOfflineError,
   LocalLookAroundSweepError,
 } from "../../../src/agent/runner-gateway/local-computer-management.js";
+import {
+  MAX_LOOK_AROUND_MAX_DURATION_SEC,
+  RunnerLookAround,
+} from "../../../src/agent/runner-gateway/runner-look-around.js";
+import type { RunnerOperation } from "../../../src/agent/runner-gateway/runner-operation.js";
 import { type RunnerGatewayConnection } from "../../../src/agent/runner-gateway/runner-gateway.js";
 import { createTestLocalComputerRegistry } from "../test-support/local-computer-registry.js";
 import { createTestRunnerGateway } from "../test-support/runner-gateway.js";
@@ -623,5 +628,173 @@ describe("RunnerLookAround live sweep dispatch", () => {
       { runId: "look-run-revoke-1" },
       undefined,
     );
+  });
+
+  describe("maxDurationSec timeout ceiling alignment (up to 1800s)", () => {
+    const createControllableLookAround = () => {
+      let resolveResult!: (value: {
+        type: "run";
+        final_response: string;
+        session: { threadId: string };
+      }) => void;
+      let rejectResult!: (reason?: unknown) => void;
+      const result = new Promise<{
+        type: "run";
+        final_response: string;
+        session: { threadId: string };
+      }>((resolve, reject) => {
+        resolveResult = resolve;
+        rejectResult = reject;
+      });
+      const cancel = vi.fn(async (reason: string) => {
+        rejectResult(new Error(`cancelled: ${reason}`));
+      });
+      const operation: RunnerOperation = {
+        operationId: "op-look-duration",
+        events: {
+          async *[Symbol.asyncIterator]() {
+            // No streamed events required for timeout tests.
+          },
+        },
+        result,
+        input: vi.fn(),
+        cancel,
+      };
+      const startOperation = vi.fn(async () => operation);
+      const lookAround = new RunnerLookAround({
+        getConnection: () => ({
+          connected: true,
+          operationReconciled: true,
+          tenantOwners: new Map([[target.tenantId, target.ownerActorId]]),
+        }),
+        ensureReadyLocalAgentRunner: vi.fn(async () => 1),
+        startOperation,
+        createOfflineError: () => new LocalComputerOfflineError(),
+        createNotFoundError: () => new LocalComputerNotFoundError(),
+      });
+      return { lookAround, cancel, resolveResult, startOperation };
+    };
+
+    it("honors maxDurationSec=1800 without timing out at 900s and times out at 1800s", async () => {
+      expect(MAX_LOOK_AROUND_MAX_DURATION_SEC).toBe(1800);
+      vi.useFakeTimers();
+      try {
+        const { lookAround, cancel, startOperation } =
+          createControllableLookAround();
+        const runPromise = lookAround.runSweep({
+          tenantId: target.tenantId,
+          ownerActorId: target.ownerActorId,
+          computerId: target.computerId,
+          agentId: target.agentId,
+          runId: "look-run-1800",
+          runtimeType: "codex",
+          modelId: "codex-default",
+          workspaceGrantId: target.workspaceGrantId,
+          assignmentRevision: 1,
+          policyMode: "read_only_sweep",
+          prompt: "Inspect repo",
+          maxDurationSec: 1800,
+        });
+        // Prevent unhandled rejection when timer advances to 1800s.
+        runPromise.catch(() => undefined);
+
+        await vi.waitFor(() => expect(startOperation).toHaveBeenCalledTimes(1));
+
+        // Must NOT time out at the legacy 900s cap or just before 1800s.
+        await vi.advanceTimersByTimeAsync(900_000);
+        expect(cancel).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(899_000);
+        expect(cancel).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(cancel).toHaveBeenCalledWith("look_around_timeout");
+        await expect(runPromise).rejects.toMatchObject({
+          name: "LocalLookAroundSweepError",
+          code: "LOOK_AROUND_TIMEOUT",
+          message: "Look Around sweep timed out after 1800s",
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("completes a sweep running past 900s when within maxDurationSec=1800", async () => {
+      vi.useFakeTimers();
+      try {
+        const { lookAround, cancel, resolveResult, startOperation } =
+          createControllableLookAround();
+        const runPromise = lookAround.runSweep({
+          tenantId: target.tenantId,
+          ownerActorId: target.ownerActorId,
+          computerId: target.computerId,
+          agentId: target.agentId,
+          runId: "look-run-1200-ok",
+          runtimeType: "codex",
+          modelId: "codex-default",
+          workspaceGrantId: target.workspaceGrantId,
+          assignmentRevision: 1,
+          policyMode: "read_only_sweep",
+          prompt: "Inspect repo",
+          maxDurationSec: 1800,
+        });
+
+        await vi.waitFor(() => expect(startOperation).toHaveBeenCalledTimes(1));
+
+        await vi.advanceTimersByTimeAsync(1_200_000);
+        expect(cancel).not.toHaveBeenCalled();
+
+        resolveResult({
+          type: "run",
+          final_response: "Completed at 1200s",
+          session: { threadId: "thread-1200" },
+        });
+        await expect(runPromise).resolves.toEqual({
+          runId: "look-run-1200-ok",
+          operationId: "op-look-duration",
+          finalResponse: "Completed at 1200s",
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("clamps maxDurationSec above 1800 down to 1800s", async () => {
+      vi.useFakeTimers();
+      try {
+        const { lookAround, cancel, startOperation } =
+          createControllableLookAround();
+        const runPromise = lookAround.runSweep({
+          tenantId: target.tenantId,
+          ownerActorId: target.ownerActorId,
+          computerId: target.computerId,
+          agentId: target.agentId,
+          runId: "look-run-clamp-2400",
+          runtimeType: "codex",
+          modelId: "codex-default",
+          workspaceGrantId: target.workspaceGrantId,
+          assignmentRevision: 1,
+          policyMode: "read_only_sweep",
+          prompt: "Inspect repo",
+          maxDurationSec: 2400,
+        });
+        runPromise.catch(() => undefined);
+
+        await vi.waitFor(() => expect(startOperation).toHaveBeenCalledTimes(1));
+
+        await vi.advanceTimersByTimeAsync(1_799_000);
+        expect(cancel).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(cancel).toHaveBeenCalledWith("look_around_timeout");
+        await expect(runPromise).rejects.toMatchObject({
+          name: "LocalLookAroundSweepError",
+          code: "LOOK_AROUND_TIMEOUT",
+          message: "Look Around sweep timed out after 1800s",
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

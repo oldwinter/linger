@@ -2396,21 +2396,17 @@ func normalizeSuggestionCreate(req api.AgentLookAroundSuggestionCreateRequest) (
 			return normalizedSuggestion{}, fmt.Errorf("%w: rationale must be at most 4000 characters", ErrInvalid)
 		}
 	}
-	category := "general"
+	category := string(api.LookAroundSuggestionCategoryGeneral)
 	if req.Category != nil && strings.TrimSpace(string(*req.Category)) != "" {
 		category = strings.TrimSpace(string(*req.Category))
-		switch category {
-		case "pr_review", "ci_failure", "issue_triage", "stale_branch", "code_health", "channel_followup", "general":
-		default:
+		if !IsValidSuggestionCategory(category) {
 			return normalizedSuggestion{}, fmt.Errorf("%w: unsupported category %q", ErrInvalid, category)
 		}
 	}
-	priority := "medium"
+	priority := string(api.LookAroundSuggestionPriorityMedium)
 	if req.Priority != nil && strings.TrimSpace(string(*req.Priority)) != "" {
 		priority = strings.TrimSpace(string(*req.Priority))
-		switch priority {
-		case "low", "medium", "high", "urgent":
-		default:
+		if !IsValidSuggestionPriority(priority) {
 			return normalizedSuggestion{}, fmt.Errorf("%w: unsupported priority %q", ErrInvalid, priority)
 		}
 	}

@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
 var (
@@ -43,6 +46,53 @@ const (
 	// MaxScopeEntries limits how many repositories or channels a single config may watch.
 	MaxScopeEntries = 20
 )
+
+var (
+	validSuggestionCategories = [...]string{
+		string(api.LookAroundSuggestionCategoryPrReview),
+		string(api.LookAroundSuggestionCategoryCiFailure),
+		string(api.LookAroundSuggestionCategoryIssueTriage),
+		string(api.LookAroundSuggestionCategoryStaleBranch),
+		string(api.LookAroundSuggestionCategoryCodeHealth),
+		string(api.LookAroundSuggestionCategoryChannelFollowup),
+		string(api.LookAroundSuggestionCategoryGeneral),
+	}
+
+	validSuggestionPriorities = [...]string{
+		string(api.LookAroundSuggestionPriorityLow),
+		string(api.LookAroundSuggestionPriorityMedium),
+		string(api.LookAroundSuggestionPriorityHigh),
+		string(api.LookAroundSuggestionPriorityUrgent),
+	}
+)
+
+// ValidSuggestionCategories returns a copy of the canonical Look Around
+// suggestion categories in OpenAPI contract order.
+func ValidSuggestionCategories() []string {
+	out := make([]string, len(validSuggestionCategories))
+	copy(out, validSuggestionCategories[:])
+	return out
+}
+
+// ValidSuggestionPriorities returns a copy of the canonical Look Around
+// suggestion priorities in OpenAPI contract order.
+func ValidSuggestionPriorities() []string {
+	out := make([]string, len(validSuggestionPriorities))
+	copy(out, validSuggestionPriorities[:])
+	return out
+}
+
+// IsValidSuggestionCategory reports whether category is a supported Look Around
+// suggestion category.
+func IsValidSuggestionCategory(category string) bool {
+	return slices.Contains(validSuggestionCategories[:], category)
+}
+
+// IsValidSuggestionPriority reports whether priority is a supported Look Around
+// suggestion priority.
+func IsValidSuggestionPriority(priority string) bool {
+	return slices.Contains(validSuggestionPriorities[:], priority)
+}
 
 var credentialQueryKeys = map[string]bool{
 	"token":                true,
