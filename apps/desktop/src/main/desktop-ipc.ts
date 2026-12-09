@@ -70,6 +70,7 @@ import type { UpdaterModule } from "./updater.js";
 import type { WindowManagerModule } from "./window-manager.js";
 import type { WorkspaceGrantsModule } from "./workspace-grants.js";
 import type { MobileCompanionState } from "../shared/mobile-companion.js";
+import type { TailscaleMeshState } from "../shared/tailscale-mesh.js";
 import {
   MAX_PINNED_CARD_HTML_BYTES,
   MAX_PINNED_CARD_OPACITY,
@@ -82,6 +83,11 @@ export interface DesktopMobileCompanionHost {
   state(): MobileCompanionState;
   runCommand(rawCommand: unknown): Promise<MobileCompanionState>;
   show(): void;
+}
+
+export interface DesktopTailscaleMeshHost {
+  state(): TailscaleMeshState;
+  runCommand(rawCommand: unknown): Promise<TailscaleMeshState>;
 }
 
 const FORBIDDEN_OBJECT_KEYS = new Set([
@@ -467,6 +473,28 @@ const mobileCompanionCommandInput = z
       })
       .passthrough(),
   );
+const tailscaleMeshCommandInput = z
+  .unknown()
+  .refine(
+    (value) =>
+      typeof value === "object" &&
+      value !== null &&
+      !Array.isArray(value) &&
+      Object.keys(value).length <= 16 &&
+      !hasForbiddenObjectKeys(value),
+    "Invalid Tailscale Mesh command",
+  )
+  .pipe(
+    z
+      .object({
+        op: z
+          .string()
+          .min(1)
+          .max(64)
+          .refine(noControlChars, "Invalid operation"),
+      })
+      .passthrough(),
+  );
 const artifactFolderOpenInput = z
   .object({
     publicationGroupId: z
@@ -517,6 +545,7 @@ export class DesktopIpcModule implements Module {
     "Tray",
     "LocalServer",
     "MobileCompanion",
+    "TailscaleMesh",
     "BundleStore",
     "BundleUpdater",
     "ReleaseOrchestrator",
@@ -540,6 +569,7 @@ export class DesktopIpcModule implements Module {
   readonly #piPrewarmer: BundledPiPrewarmHost | undefined;
   readonly #changelog: ChangelogReader | undefined;
   readonly #mobileCompanion: DesktopMobileCompanionHost | undefined;
+  readonly #tailscaleMesh: DesktopTailscaleMeshHost | undefined;
   readonly #pinnedCards: DesktopPinnedCardsHost | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
@@ -558,6 +588,7 @@ export class DesktopIpcModule implements Module {
     piPrewarmer?: BundledPiPrewarmHost;
     changelog?: ChangelogReader;
     mobileCompanion?: DesktopMobileCompanionHost;
+    tailscaleMesh?: DesktopTailscaleMeshHost;
     pinnedCards?: DesktopPinnedCardsHost;
   }) {
     this.#badge = options.badge;
@@ -574,6 +605,7 @@ export class DesktopIpcModule implements Module {
     this.#piPrewarmer = options.piPrewarmer;
     this.#changelog = options.changelog;
     this.#mobileCompanion = options.mobileCompanion;
+    this.#tailscaleMesh = options.tailscaleMesh;
     this.#pinnedCards = options.pinnedCards;
   }
 
@@ -1143,6 +1175,14 @@ export class DesktopIpcModule implements Module {
       });
     }
 
+    const tailscaleMesh = this.#tailscaleMesh;
+    if (tailscaleMesh) {
+      handleMainFrame(IPC.tailscaleMeshState, () => tailscaleMesh.state());
+      handleMainFrame(IPC.tailscaleMeshRun, (command) =>
+        tailscaleMesh.runCommand(tailscaleMeshCommandInput.parse(command)),
+      );
+    }
+
     const pinnedCards = this.#pinnedCards;
     if (pinnedCards) {
       handleMainFrame(IPC.pinnedCardsList, () => pinnedCards.list());
@@ -1225,6 +1265,13 @@ export class DesktopIpcModule implements Module {
                 IPC.mobileCompanionStateEvent,
                 mobileCompanion.state(),
               ),
+            ),
+          ]
+        : []),
+      ...(tailscaleMesh
+        ? [
+            ctx.bus.on("tailscale-mesh.changed", () =>
+              sendToWindow(IPC.tailscaleMeshStateEvent, tailscaleMesh.state()),
             ),
           ]
         : []),

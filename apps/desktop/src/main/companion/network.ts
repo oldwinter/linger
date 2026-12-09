@@ -74,6 +74,31 @@ export function isTailscaleIpv6(ip: string): boolean {
   return ip.toLowerCase().startsWith("fd7a:115c:a1e0:");
 }
 
+// Tailscale MagicDNS names have the form `<host>.<tailnet>.ts.net`.
+export function isTailscaleDnsName(hostname: string): boolean {
+  const bare = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/gu, "")
+    .replace(/\.$/u, "");
+  if (!bare.endsWith(".ts.net") || !isValidDnsName(bare)) return false;
+  const labels = bare.slice(0, -".ts.net".length).split(".");
+  return labels.length >= 2 && labels.every((label) => label.length > 0);
+}
+
+// Matches Tailscale WireGuard overlay addresses (RFC 6598 CGNAT IPv4,
+// Tailscale ULA IPv6, or Tailscale MagicDNS `<host>.<tailnet>.ts.net`).
+export function isTailscaleHost(hostname: string): boolean {
+  const bare = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/gu, "")
+    .replace(/\.$/u, "");
+  return (
+    isTailscaleIpv4(bare) || isTailscaleIpv6(bare) || isTailscaleDnsName(bare)
+  );
+}
+
 export function isRfc1918Ipv4(ip: string): boolean {
   if (!net.isIPv4(ip)) return false;
   const parts = ip.split(".");

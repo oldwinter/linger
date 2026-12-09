@@ -223,6 +223,8 @@ export interface MessageComposerProps {
   initialSkillReferences?: TeamHubMessageSkillReference[];
   initialValue?: string;
   mentionOptions?: TeamHubActorRef[];
+  /** Host computer display names keyed by Agent actor ID when multiple computers are connected. */
+  mentionComputerLabels?: ReadonlyMap<string, string>;
   onDraftStateChange?: (draft: MessageComposerDraft) => void;
   /** Current room members. A mention of someone who leaves is lifted out. */
   roomMemberIds?: ReadonlySet<string>;
@@ -334,6 +336,7 @@ function useMessageComposer(
     initialMentions = [],
     initialSkillReferences = [],
     initialValue = "",
+    mentionComputerLabels,
     mentionOptions = [],
     onCancelAttachment,
     roomMemberIds,
@@ -519,6 +522,7 @@ function useMessageComposer(
     lengthStatusId: draft.lengthStatusId,
     matchingSkills: picker.matchingSkills,
     matchingSlashCommands: picker.matchingSlashCommands,
+    mentionComputerLabels,
     mentionListId: picker.mentionListId,
     mentionQuery: picker.mentionQuery,
     mentionTab: picker.mentionTab,
@@ -735,6 +739,7 @@ function ComposerPickerMenus({
     insertSkill,
     matchingSkills,
     matchingSlashCommands,
+    mentionComputerLabels,
     mentionListId,
     mentionQuery,
     mentionTab,
@@ -756,6 +761,7 @@ function ComposerPickerMenus({
       {mentionQuery ? (
         <MentionMenu
           activeIndex={activeMentionIndex}
+          computerLabels={mentionComputerLabels}
           items={atPickerItems}
           listId={mentionListId}
           onReachEnd={mentionTab === "people" ? undefined : onLoadMoreDocuments}
@@ -1993,6 +1999,7 @@ const mentionTabMessages = {
 
 function MentionMenu({
   activeIndex,
+  computerLabels,
   items,
   listId,
   onReachEnd,
@@ -2003,6 +2010,7 @@ function MentionMenu({
   tabs,
 }: {
   activeIndex: number;
+  computerLabels?: ReadonlyMap<string, string>;
   items: AtPickerItem[];
   listId: string;
   /** Called when the list is scrolled, or keyboard-navigated, near its end. */
@@ -2163,6 +2171,11 @@ function MentionMenu({
             items.map((item, index) => (
               <MentionOption
                 active={index === activeIndex}
+                computerLabel={
+                  item.kind === "actor"
+                    ? computerLabels?.get(item.actor.id)
+                    : undefined
+                }
                 id={`${listId}-${index}`}
                 item={item}
                 key={
@@ -2193,12 +2206,14 @@ function MentionMenu({
 
 function MentionOption({
   active,
+  computerLabel,
   id,
   item,
   onSelect,
   onSelectionChange,
 }: {
   active: boolean;
+  computerLabel?: string;
   id: string;
   item: AtPickerItem;
   onSelect: () => void;
@@ -2242,7 +2257,7 @@ function MentionOption({
         <span className="block truncate text-[12px] text-app-subtle">
           {item.kind === "actor"
             ? item.actor.kind === "agent"
-              ? t(composerMessages.agent)
+              ? (computerLabel ?? t(composerMessages.agent))
               : formatMentionToken(item.actor)
             : documentUpdatedLabel(item.document.updatedAt, translation)}
         </span>

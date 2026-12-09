@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import {
   lazy,
   Suspense,
@@ -9,6 +10,7 @@ import {
   type ComponentProps,
 } from "react";
 
+import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { localJuryMessages } from "@/features/local-jury/local-jury.messages";
 import type { PrivacyRouterOverview } from "@/features/privacy-router/api";
 import { isRunWorking } from "@/features/teamhub/run-status";
@@ -238,6 +240,35 @@ export function RoomChatComposerSection({
   const agentRegistrations = new Map(
     (agentDirectory.data?.items ?? []).map((agent) => [agent.actor.id, agent]),
   );
+  const localComputers = useQuery({
+    ...localComputersQueryOptions(client, tenantId),
+    enabled: members.items.some((member) => member.actor.kind === "agent"),
+    retry: false,
+  });
+  const mentionComputerLabels = useMemo(() => {
+    const computerItems = localComputers.data?.items ?? [];
+    if (computerItems.length < 2) return undefined;
+    const computerNames = new Map(
+      computerItems.map((computer) => [
+        computer.computer_id,
+        computer.display_name,
+      ]),
+    );
+    const labels = new Map<string, string>();
+    for (const agent of agentDirectory.data?.items ?? []) {
+      if (
+        agent.runtime.placement?.type !== "local" ||
+        !agent.runtime.placement.computer_id
+      ) {
+        continue;
+      }
+      const computerName = computerNames.get(
+        agent.runtime.placement.computer_id,
+      );
+      if (computerName) labels.set(agent.actor.id, computerName);
+    }
+    return labels.size > 0 ? labels : undefined;
+  }, [agentDirectory.data?.items, localComputers.data?.items]);
   const hasAgentMembers = shouldWarnNoAgentMention({
     agentDirectoryReady: agentDirectory.isSuccess,
     direct: room.kind === "direct",
@@ -442,6 +473,7 @@ export function RoomChatComposerSection({
         initialMentions={initialDraft.mentions}
         initialSkillReferences={initialDraft.skillReferences}
         initialValue={initialDraft.body}
+        mentionComputerLabels={mentionComputerLabels}
         mentionOptions={mentionOptions}
         onDocumentQueryChange={onDocumentQueryChange}
         onLoadMoreDocuments={onLoadMoreDocuments}

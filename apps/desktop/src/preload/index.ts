@@ -14,6 +14,7 @@ import {
   type PreviewViewState,
 } from "../shared/api.js";
 import type { MobileCompanionState } from "../shared/mobile-companion.js";
+import type { TailscaleMeshState } from "../shared/tailscale-mesh.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
 declare const __DESKTOP_VERSION__: string;
@@ -193,6 +194,18 @@ const api: LingerDesktopApi = {
     },
     run: (command) => ipcRenderer.invoke(IPC.mobileCompanionRun, command),
     openWindow: () => ipcRenderer.invoke(IPC.mobileCompanionOpenWindow),
+  },
+  tailscaleMesh: {
+    getState: () => ipcRenderer.invoke(IPC.tailscaleMeshState),
+    onState: (callback) => {
+      const listener = (_event: unknown, state: TailscaleMeshState): void =>
+        callback(state);
+      ipcRenderer.on(IPC.tailscaleMeshStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.tailscaleMeshStateEvent, listener);
+      };
+    },
+    run: (command) => ipcRenderer.invoke(IPC.tailscaleMeshRun, command),
   },
   diagnostics: {
     save: () => ipcRenderer.invoke(IPC.diagnosticsSave),

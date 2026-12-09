@@ -3,6 +3,8 @@
 
 import { isIP } from "node:net";
 
+import { isTailscaleDnsName, isTailscaleIpv4 } from "./companion/network.js";
+
 export const OFFLINE_ORIGIN = "app://offline";
 // The local title bar page.
 export const SHELL_ORIGIN = "app://shell";
@@ -328,11 +330,14 @@ export const permissionAllowed = (
   return false;
 };
 
-// Hosts where plain HTTP is tolerated: loopback and private networks.
+// Hosts where plain HTTP is tolerated: loopback, private networks, and
+// WireGuard-encrypted Tailscale overlay hosts.
 export const isLocalNetworkHost = (hostname: string): boolean => {
   const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (isTailscaleDnsName(host)) return true;
   if (isIP(host) === 4) {
+    if (isTailscaleIpv4(host)) return true;
     const [a, b] = host.split(".").map(Number) as [number, number];
     return (
       a === 127 ||

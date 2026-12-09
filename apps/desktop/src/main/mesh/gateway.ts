@@ -1,0 +1,737 @@
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import type { Duplex } from "node:stream";
+
+import {
+  discoverAddresses,
+  extractHostName,
+  isAllowedHostHeader,
+  isTailscaleIpv4,
+  isTailscaleIpv6,
+  type DiscoveredAddresses,
+} from "../companion/network.js";
+import type { Logger } from "../log.js";
+import type { MeshInviteManager } from "./invite.js";
+
+const ADDRESS_CACHE_TTL_MS = 10_000;
+const MAX_JSON_BODY_BYTES = 16 * 1024;
+const MAX_ENROLLMENT_EXCHANGE_BYTES = 128 * 1024;
+const MAX_INSTALL_SCRIPT_BYTES = 512 * 1024;
+const DEFAULT_STOP_TIMEOUT_MS = 2_000;
+const DEFAULT_REDEEM_RATE_LIMIT_MAX = 10;
+const DEFAULT_REDEEM_RATE_LIMIT_WINDOW_MS = 60_000;
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+export interface TailscaleMeshGatewayOptions {
+  readonly bindHost?: string;
+  readonly port: number;
+  readonly hostName: () => string;
+  readonly customHost?: string;
+  readonly hostname?: string;
+  readonly getUpstreamOrigin: () => string | undefined;
+  readonly getAddresses?: () => DiscoveredAddresses;
+  readonly getTailscaleDnsName?: () => string | undefined;
+  readonly invites: MeshInviteManager;
+  readonly mintSession: () => Promise<string | undefined>;
+  readonly onConnectionsChanged?: () => void;
+  readonly log?: Logger;
+  readonly allowLoopbackPeers?: boolean;
+  readonly redeemRateLimitMax?: number;
+  readonly redeemRateLimitWindowMs?: number;
+  readonly stopTimeoutMs?: number;
+}
+
+export function normalizeRemoteIp(raw: string | undefined): string {
+  if (!raw) return "";
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.startsWith("::ffff:")) {
+    return trimmed.slice("::ffff:".length);
+  }
+  const zoneIdx = trimmed.indexOf("%");
+  return zoneIdx === -1 ? trimmed : trimmed.slice(0, zoneIdx);
+}
+
+/**
+ * Permits only Tailscale overlay peer addresses (`100.64.0.0/10` IPv4 or
+ * `fd7a:115c:a1e0::/48` IPv6), plus loopback (`127.0.0.1` / `::1`) so
+ * `tailscale serve` can reverse-proxy locally over HTTPS.
+ */
+export function isAllowedMeshPeerIp(
+  rawIp: string | undefined,
+  allowLoopback = true,
+): boolean {
+  const ip = normalizeRemoteIp(rawIp);
+  if (!ip) return false;
+  if (isTailscaleIpv4(ip) || isTailscaleIpv6(ip)) return true;
+  if (allowLoopback && (ip === "127.0.0.1" || ip === "::1")) return true;
+  return false;
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname.trim().toLowerCase());
+}
+
+function incomingScheme(req: IncomingMessage): "http" | "https" {
+  const forwardedProto = req.headers["x-forwarded-proto"];
+  const raw = Array.isArray(forwardedProto)
+    ? forwardedProto[0]
+    : forwardedProto;
+  if (raw && raw.split(",", 1)[0]?.trim().toLowerCase() === "https") {
+    return "https";
+  }
+  return "http";
+}
+
+function canonicalOrigin(origin: string): string | undefined {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return undefined;
+    }
+    return parsed.origin.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Rewrites a loopback `gateway_url` returned by a local TeamHub enrollment
+ * exchange response so remote Tailscale Daemons connect back through the
+ * Tailscale Hub Gateway's `/v1/runner-gateway` WebSocket route.
+ */
+export function rewriteEnrollmentGatewayUrl(
+  bodyText: string,
+  requestHost: string,
+  scheme: "http" | "https",
+): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return bodyText;
+  }
+  if (!parsed || typeof parsed !== "object") return bodyText;
+  const record = parsed as Record<string, unknown>;
+  if (typeof record.gateway_url !== "string") return bodyText;
+  let gateway: URL;
+  try {
+    gateway = new URL(record.gateway_url);
+  } catch {
+    return bodyText;
+  }
+  if (!isLoopbackHostname(gateway.hostname)) return bodyText;
+  const wsScheme = scheme === "https" ? "wss" : "ws";
+  const pathname = gateway.pathname || "/v1/runner-gateway";
+  record.gateway_url = `${wsScheme}://${requestHost}${pathname}`;
+  return JSON.stringify(record);
+}
+
+/**
+ * Rewrites loopback web origins inside `/install/linger-computer.{sh,ps1}`
+ * scripts fetched over the Tailscale Mesh Gateway so headless CLI computers
+ * also point at the Tailscale Hub origin.
+ */
+export function rewriteInstallScriptOrigin(
+  scriptText: string,
+  upstreamOrigin: string,
+  publicOrigin: string,
+): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(upstreamOrigin);
+  } catch {
+    return scriptText;
+  }
+  const variants = new Set<string>([
+    parsed.origin,
+    `http://localhost:${parsed.port}`,
+    `http://127.0.0.1:${parsed.port}`,
+  ]);
+  let rewritten = scriptText;
+  for (const variant of variants) {
+    if (variant) {
+      rewritten = rewritten.replaceAll(variant, publicOrigin);
+    }
+  }
+  return rewritten;
+}
+
+const ENROLLMENT_EXCHANGE_RE =
+  /^\/v0\/local-computer-enrollments\/[^/]+\/exchange$/u;
+const INSTALL_SCRIPT_RE = /^\/install\/linger-computer\.(?:sh|ps1)$/u;
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: Record<string, unknown>,
+): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "content-length": String(Buffer.byteLength(payload)),
+  });
+  res.end(payload);
+}
+
+async function readBoundedBody(
+  req: IncomingMessage,
+  maxBytes: number,
+): Promise<Buffer | undefined> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const finish = (value: Buffer | undefined): void => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.destroy();
+        finish(undefined);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => finish(Buffer.concat(chunks)));
+    req.on("error", () => finish(undefined));
+    req.on("close", () => finish(undefined));
+  });
+}
+
+function readUpstreamBody(
+  reply: IncomingMessage,
+  maxBytes: number,
+): Promise<Buffer | undefined> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const finish = (value: Buffer | undefined): void => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    reply.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reply.destroy();
+        finish(undefined);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    reply.on("end", () => finish(Buffer.concat(chunks)));
+    reply.on("error", () => finish(undefined));
+  });
+}
+
+/**
+ * Tailscale-only reverse proxy that exposes a Desktop Hub's local LingerX
+ * Web + TeamHub + Document Collaboration + Runner Gateway stack to peer
+ * devices on the same Tailnet without restarting local services.
+ */
+export class TailscaleMeshGateway {
+  readonly #options: TailscaleMeshGatewayOptions;
+  readonly #hostname: string;
+  readonly #allowLoopbackPeers: boolean;
+  readonly #redeemRateLimitMax: number;
+  readonly #redeemRateLimitWindowMs: number;
+  readonly #stopTimeoutMs: number;
+  readonly #activeSockets = new Set<Duplex>();
+  readonly #redeemAttempts = new Map<string, number[]>();
+  #server: http.Server | undefined;
+  #listenPort: number | undefined;
+  #cachedIps:
+    | { readonly at: number; readonly ips: ReadonlySet<string> }
+    | undefined;
+
+  constructor(options: TailscaleMeshGatewayOptions) {
+    this.#options = options;
+    this.#hostname = options.hostname ?? os.hostname();
+    this.#allowLoopbackPeers = options.allowLoopbackPeers ?? true;
+    this.#redeemRateLimitMax =
+      options.redeemRateLimitMax ?? DEFAULT_REDEEM_RATE_LIMIT_MAX;
+    this.#redeemRateLimitWindowMs =
+      options.redeemRateLimitWindowMs ?? DEFAULT_REDEEM_RATE_LIMIT_WINDOW_MS;
+    this.#stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
+  }
+
+  port(): number | undefined {
+    return this.#listenPort;
+  }
+
+  activeConnections(): number {
+    return this.#activeSockets.size;
+  }
+
+  async start(): Promise<number> {
+    if (this.#server) {
+      return this.#listenPort ?? this.#options.port;
+    }
+    const server = http.createServer((req, res) => {
+      void this.#handleRequest(req, res);
+    });
+    server.on("upgrade", (req, socket, head) => {
+      this.#handleUpgrade(req, socket, head);
+    });
+    server.on("connection", (socket) => {
+      this.#trackSocket(socket);
+    });
+
+    const bindHost = this.#options.bindHost ?? "0.0.0.0";
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error): void => {
+        server.off("listening", onListening);
+        reject(error);
+      };
+      const onListening = (): void => {
+        server.off("error", onError);
+        resolve();
+      };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(this.#options.port, bindHost);
+    });
+
+    const address = server.address() as AddressInfo | null;
+    this.#server = server;
+    this.#listenPort = address?.port ?? this.#options.port;
+    return this.#listenPort;
+  }
+
+  async stop(): Promise<void> {
+    const server = this.#server;
+    this.#server = undefined;
+    this.#listenPort = undefined;
+    if (!server) return;
+
+    for (const socket of [...this.#activeSockets]) {
+      socket.destroy();
+    }
+    this.#activeSockets.clear();
+    this.#options.onConnectionsChanged?.();
+    server.closeAllConnections?.();
+
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        resolve();
+      }, this.#stopTimeoutMs);
+      timer.unref?.();
+      server.close(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  #trackSocket(socket: Duplex): void {
+    this.#activeSockets.add(socket);
+    this.#options.onConnectionsChanged?.();
+    const cleanup = (): void => {
+      if (this.#activeSockets.delete(socket)) {
+        this.#options.onConnectionsChanged?.();
+      }
+    };
+    socket.once("close", cleanup);
+    socket.once("error", cleanup);
+  }
+
+  #localIps(): ReadonlySet<string> {
+    const now = Date.now();
+    if (this.#cachedIps && now - this.#cachedIps.at < ADDRESS_CACHE_TTL_MS) {
+      return this.#cachedIps.ips;
+    }
+    const discovered = (this.#options.getAddresses ?? discoverAddresses)();
+    const ips = new Set<string>(["127.0.0.1", "::1", ...discovered.tailscale]);
+    this.#cachedIps = { at: now, ips };
+    return ips;
+  }
+
+  #isValidHost(hostHeader: string | undefined): boolean {
+    if (!hostHeader) return false;
+    const host = extractHostName(hostHeader);
+    if (!host) return false;
+    const bareHost = host.endsWith(".") ? host.slice(0, -1) : host;
+    const probedDns = this.#options
+      .getTailscaleDnsName?.()
+      ?.trim()
+      .toLowerCase();
+    if (probedDns && bareHost === probedDns) {
+      return true;
+    }
+    if (
+      isAllowedHostHeader(hostHeader, {
+        localIps: this.#localIps(),
+        hostname: this.#hostname,
+        ...(this.#options.customHost
+          ? { customHost: this.#options.customHost }
+          : {}),
+      })
+    ) {
+      return true;
+    }
+    // Permit any Tailscale IP belonging to this machine.
+    return isTailscaleIpv4(bareHost) && this.#localIps().has(bareHost);
+  }
+
+  #checkPeerAndHost(req: IncomingMessage): {
+    readonly ok: boolean;
+    readonly status: number;
+    readonly code: string;
+    readonly peerIp: string;
+    readonly requestHost: string;
+  } {
+    const peerIp = normalizeRemoteIp(req.socket.remoteAddress);
+    if (!isAllowedMeshPeerIp(peerIp, this.#allowLoopbackPeers)) {
+      return {
+        ok: false,
+        status: 403,
+        code: "MESH_PEER_FORBIDDEN",
+        peerIp,
+        requestHost: "",
+      };
+    }
+    const rawHost = req.headers.host;
+    if (!rawHost || !this.#isValidHost(rawHost)) {
+      return {
+        ok: false,
+        status: 403,
+        code: "MESH_HOST_FORBIDDEN",
+        peerIp,
+        requestHost: "",
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      code: "OK",
+      peerIp,
+      requestHost: rawHost.trim(),
+    };
+  }
+
+  #consumeRedeemRateLimit(peerIp: string): boolean {
+    const now = Date.now();
+    const cutoff = now - this.#redeemRateLimitWindowMs;
+    const recent = (this.#redeemAttempts.get(peerIp) ?? []).filter(
+      (timestamp) => timestamp > cutoff,
+    );
+    if (recent.length >= this.#redeemRateLimitMax) {
+      this.#redeemAttempts.set(peerIp, recent);
+      return false;
+    }
+    recent.push(now);
+    this.#redeemAttempts.set(peerIp, recent);
+    return true;
+  }
+
+  #buildUpstreamHeaders(
+    req: IncomingMessage,
+    upstream: URL,
+    requestHost: string,
+    scheme: "http" | "https",
+    peerIp: string,
+  ): http.OutgoingHttpHeaders {
+    const headers: http.OutgoingHttpHeaders = { ...req.headers };
+    headers.host = upstream.host;
+    headers["x-forwarded-for"] = peerIp;
+    headers["x-forwarded-host"] = requestHost;
+    headers["x-forwarded-proto"] = scheme;
+
+    // Normalize strictly same-origin `Origin` headers to the local upstream
+    // origin so TeamHub's internal WS/CSRF checks accept genuine same-origin
+    // requests arriving over Tailscale while keeping cross-origin headers
+    // untouched so TeamHub rejects foreign origins.
+    const rawOrigin = req.headers.origin;
+    if (typeof rawOrigin === "string" && rawOrigin.trim()) {
+      const expectedOrigin = canonicalOrigin(`${scheme}://${requestHost}`);
+      const actualOrigin = canonicalOrigin(rawOrigin);
+      if (expectedOrigin && actualOrigin === expectedOrigin) {
+        headers.origin = upstream.origin;
+      }
+    }
+    return headers;
+  }
+
+  async #handleRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    const gate = this.#checkPeerAndHost(req);
+    if (!gate.ok) {
+      this.#options.log?.warn("tailscale_mesh.request_rejected", {
+        code: gate.code,
+        peer_ip: gate.peerIp,
+      });
+      sendJson(res, gate.status, { ok: false, error: gate.code });
+      return;
+    }
+
+    const pathname = (req.url ?? "/").split("?", 1)[0] ?? "/";
+
+    if (pathname === "/__mesh/health" && req.method === "GET") {
+      const upstreamOrigin = this.#options.getUpstreamOrigin();
+      sendJson(res, upstreamOrigin ? 200 : 503, {
+        ok: Boolean(upstreamOrigin),
+        mesh_version: 1,
+        hub_name: this.#options.hostName(),
+      });
+      return;
+    }
+
+    if (pathname === "/__mesh/redeem" && req.method === "POST") {
+      await this.#handleRedeem(req, res, gate.peerIp);
+      return;
+    }
+
+    const upstreamOrigin = this.#options.getUpstreamOrigin();
+    if (!upstreamOrigin) {
+      sendJson(res, 503, { ok: false, error: "HUB_UPSTREAM_UNAVAILABLE" });
+      return;
+    }
+
+    let upstream: URL;
+    try {
+      upstream = new URL(upstreamOrigin);
+    } catch {
+      sendJson(res, 503, { ok: false, error: "HUB_UPSTREAM_INVALID" });
+      return;
+    }
+
+    const scheme = incomingScheme(req);
+    const publicOrigin = `${scheme}://${gate.requestHost}`;
+    const shouldRewriteEnrollment =
+      req.method === "POST" && ENROLLMENT_EXCHANGE_RE.test(pathname);
+    const shouldRewriteInstallScript =
+      req.method === "GET" && INSTALL_SCRIPT_RE.test(pathname);
+
+    const headers = this.#buildUpstreamHeaders(
+      req,
+      upstream,
+      gate.requestHost,
+      scheme,
+      gate.peerIp,
+    );
+    if (shouldRewriteEnrollment || shouldRewriteInstallScript) {
+      // Request uncompressed text so JSON/script rewriting stays exact.
+      headers["accept-encoding"] = "identity";
+    }
+
+    const proxyReq = http.request({
+      hostname: upstream.hostname,
+      port: upstream.port,
+      method: req.method,
+      path: req.url,
+      headers,
+    });
+
+    proxyReq.on("response", (reply) => {
+      if (shouldRewriteEnrollment && reply.statusCode === 200) {
+        void readUpstreamBody(reply, MAX_ENROLLMENT_EXCHANGE_BYTES).then(
+          (buffer) => {
+            if (!buffer) {
+              if (!res.headersSent) {
+                sendJson(res, 502, {
+                  ok: false,
+                  error: "UPSTREAM_RESPONSE_TOO_LARGE",
+                });
+              }
+              return;
+            }
+            const rewritten = rewriteEnrollmentGatewayUrl(
+              buffer.toString("utf8"),
+              gate.requestHost,
+              scheme,
+            );
+            const outHeaders: http.OutgoingHttpHeaders = { ...reply.headers };
+            delete outHeaders["content-encoding"];
+            delete outHeaders["transfer-encoding"];
+            outHeaders["content-length"] = String(
+              Buffer.byteLength(rewritten, "utf8"),
+            );
+            res.writeHead(reply.statusCode ?? 200, outHeaders);
+            res.end(rewritten);
+          },
+        );
+        return;
+      }
+
+      if (shouldRewriteInstallScript && reply.statusCode === 200) {
+        void readUpstreamBody(reply, MAX_INSTALL_SCRIPT_BYTES).then(
+          (buffer) => {
+            if (!buffer) {
+              if (!res.headersSent) {
+                res.writeHead(502);
+                res.end();
+              }
+              return;
+            }
+            const rewritten = rewriteInstallScriptOrigin(
+              buffer.toString("utf8"),
+              upstream.origin,
+              publicOrigin,
+            );
+            const outHeaders: http.OutgoingHttpHeaders = { ...reply.headers };
+            delete outHeaders["content-encoding"];
+            delete outHeaders["transfer-encoding"];
+            outHeaders["content-length"] = String(
+              Buffer.byteLength(rewritten, "utf8"),
+            );
+            res.writeHead(reply.statusCode ?? 200, outHeaders);
+            res.end(rewritten);
+          },
+        );
+        return;
+      }
+
+      res.writeHead(
+        reply.statusCode ?? 502,
+        reply.statusMessage,
+        reply.rawHeaders,
+      );
+      reply.pipe(res);
+    });
+
+    proxyReq.on("error", () => {
+      if (!res.headersSent) {
+        sendJson(res, 502, { ok: false, error: "HUB_UPSTREAM_UNREACHABLE" });
+      } else {
+        res.end();
+      }
+    });
+
+    res.on("close", () => {
+      proxyReq.destroy();
+    });
+
+    req.pipe(proxyReq);
+  }
+
+  async #handleRedeem(
+    req: IncomingMessage,
+    res: ServerResponse,
+    peerIp: string,
+  ): Promise<void> {
+    if (!this.#consumeRedeemRateLimit(peerIp)) {
+      sendJson(res, 429, { ok: false, error: "RATE_LIMITED" });
+      return;
+    }
+
+    const body = await readBoundedBody(req, MAX_JSON_BODY_BYTES);
+    if (!body) {
+      sendJson(res, 400, { ok: false, error: "INVALID_REQUEST" });
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body.toString("utf8"));
+    } catch {
+      sendJson(res, 400, { ok: false, error: "INVALID_JSON" });
+      return;
+    }
+    const code =
+      parsed &&
+      typeof parsed === "object" &&
+      typeof (parsed as Record<string, unknown>).code === "string"
+        ? ((parsed as Record<string, unknown>).code as string).trim()
+        : "";
+    if (!code || !this.#options.invites.consume(code)) {
+      sendJson(res, 401, { ok: false, error: "INVALID_OR_EXPIRED_INVITE" });
+      return;
+    }
+
+    const sessionCookie = await this.#options
+      .mintSession()
+      .catch(() => undefined);
+    if (!sessionCookie) {
+      this.#options.log?.warn("tailscale_mesh.session_mint_failed", {});
+      sendJson(res, 503, { ok: false, error: "HUB_SESSION_UNAVAILABLE" });
+      return;
+    }
+
+    this.#options.log?.info("tailscale_mesh.invite_redeemed", {
+      peer_ip: peerIp,
+    });
+    sendJson(res, 200, {
+      ok: true,
+      session_cookie: sessionCookie,
+      hub_name: this.#options.hostName(),
+    });
+  }
+
+  #handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    const gate = this.#checkPeerAndHost(req);
+    if (!gate.ok) {
+      socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n");
+      return;
+    }
+    const upstreamOrigin = this.#options.getUpstreamOrigin();
+    if (!upstreamOrigin) {
+      socket.end(
+        "HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n\r\n",
+      );
+      return;
+    }
+    let upstream: URL;
+    try {
+      upstream = new URL(upstreamOrigin);
+    } catch {
+      socket.end(
+        "HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n\r\n",
+      );
+      return;
+    }
+
+    const scheme = incomingScheme(req);
+    const headers = this.#buildUpstreamHeaders(
+      req,
+      upstream,
+      gate.requestHost,
+      scheme,
+      gate.peerIp,
+    );
+
+    const proxyReq = http.request({
+      hostname: upstream.hostname,
+      port: upstream.port,
+      method: req.method,
+      path: req.url,
+      headers,
+    });
+
+    proxyReq.on("upgrade", (reply, upstreamSocket, upstreamHead) => {
+      this.#trackSocket(upstreamSocket);
+      const lines = [
+        `HTTP/1.1 101 ${reply.statusMessage ?? "Switching Protocols"}`,
+      ];
+      for (let index = 0; index < reply.rawHeaders.length; index += 2) {
+        lines.push(
+          `${reply.rawHeaders[index]}: ${reply.rawHeaders[index + 1]}`,
+        );
+      }
+      socket.write(`${lines.join("\r\n")}\r\n\r\n`);
+      if (upstreamHead.length > 0) socket.write(upstreamHead);
+      if (head.length > 0) upstreamSocket.write(head);
+      upstreamSocket.pipe(socket).pipe(upstreamSocket);
+      upstreamSocket.on("error", () => socket.destroy());
+      upstreamSocket.on("close", () => socket.destroy());
+      socket.on("close", () => upstreamSocket.destroy());
+    });
+
+    proxyReq.on("response", (reply) => {
+      reply.resume();
+      socket.end(
+        `HTTP/1.1 ${reply.statusCode ?? 502} ${reply.statusMessage ?? "Bad Gateway"}\r\nconnection: close\r\n\r\n`,
+      );
+    });
+
+    proxyReq.on("error", () => socket.destroy());
+    socket.on("error", () => proxyReq.destroy());
+    proxyReq.end();
+  }
+}

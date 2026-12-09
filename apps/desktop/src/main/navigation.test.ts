@@ -177,13 +177,25 @@ describe("window policy", () => {
     ).toBeUndefined();
   });
 
-  it("accepts plain http only on loopback and private networks", () => {
+  it("accepts plain http only on loopback, private networks, and Tailscale overlay hosts", () => {
     expect(parseServerUrl("http://127.0.0.1:3000")).toBe(
       "http://127.0.0.1:3000",
     );
     expect(parseServerUrl("http://192.168.1.20:3000")).toBe(
       "http://192.168.1.20:3000",
     );
+    expect(parseServerUrl("http://100.64.12.34:48220")).toBe(
+      "http://100.64.12.34:48220",
+    );
+    expect(parseServerUrl("http://[fd7a:115c:a1e0::1]:48220")).toBe(
+      "http://[fd7a:115c:a1e0::1]:48220",
+    );
+    expect(parseServerUrl("http://mac-mini.tail1234.ts.net:48220")).toBe(
+      "http://mac-mini.tail1234.ts.net:48220",
+    );
+    expect(parseServerUrl("http://100.63.0.1:48220")).toBeUndefined();
+    expect(parseServerUrl("http://ts.net:48220")).toBeUndefined();
+    expect(parseServerUrl("http://onlyone.ts.net:48220")).toBeUndefined();
     expect(parseServerUrl("http://linger.example.com")).toBeUndefined();
     expect(parseServerUrl("http://127.0.0.1:3000/\r\n")).toBeUndefined();
   });
