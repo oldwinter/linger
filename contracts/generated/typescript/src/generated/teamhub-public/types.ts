@@ -6205,6 +6205,87 @@ export interface paths {
     patch: operations["updatePrivacyRouterPolicy"];
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/compare": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Dry-run L1, Hot Local LLM, Dedicated ONNX NER, and Cascade privacy classifiers side-by-side in memory. */
+    post: operations["comparePrivacyClassifiers"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/prepare": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Scrub a Mode A local-to-cloud escalation brief locally via L1 + active L2 classifier (silent on Level 0/1, confirm_required on Level 2). */
+    post: operations["preparePrivacyCloudEscalation"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/{escalationId}/resolve": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        escalationId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Submit an explicit human owner decision for a parked Level 2 Mode A cloud escalation. */
+    post: operations["resolvePrivacyCloudEscalation"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/rehydrate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Restore volatile session placeholders in a cloud response back to original local values on the Local Computer Daemon. */
+    post: operations["rehydratePrivacyCloudEscalation"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/glossary": {
     parameters: {
       query?: never;
@@ -11132,7 +11213,8 @@ export interface components {
       | "computer_permission"
       | "search_key"
       | "external_access_request"
-      | "cli_action_confirmation";
+      | "cli_action_confirmation"
+      | "cloud_escalation_privacy";
     /**
      * @description For connector_write and agent_change, approved and executing mean TeamHub is running the approved request, and unknown means a run stopped midway and may have taken effect; TeamHub does not run it again. A question or AnotherMe setup card ends answered. An approved runtime_permission lets the Agent retry that one call until expires_at, and ends consumed once it does. An approved connection_auth is authorizing until the OAuth it started completes (succeeded), fails, or expires. A provider_key ends answered when someone saves a Composio key, denied when its Human declines. A browser_connection ends answered when its owner connects or skips to the built-in browser, denied when they decline. A room_creation ends succeeded with its Room created, or denied. A computer_permission ends answered once every permission it asks for is granted, denied when its owner declines. A search_key ends answered when someone saves any web search key, denied when its Human declines.
      * @enum {string}
@@ -11403,6 +11485,41 @@ export interface components {
       command_preview?: string;
       risk_flags?: components["schemas"]["CliActionRiskFlag"][];
     };
+    CloudEscalationPrivacyFindingItem: {
+      index: number;
+      category: string;
+      label: string;
+      placeholder: string;
+      /** @enum {string} */
+      risk: "low" | "medium" | "high" | "critical";
+      source: string;
+      confidence?: number;
+      redacted_preview: string;
+      masked_by_default: boolean;
+      snippet_index?: number;
+    };
+    /** @description Secret-free Level 2 cloud escalation privacy confirmation card shown inline in a Room. Raw secrets remain strictly in volatile Local Computer Daemon RAM and are never stored in TeamHub. */
+    CloudEscalationPrivacyDecisionView: {
+      escalation_id: string;
+      computer_id: string;
+      route_from: string;
+      route_to: string;
+      target_model?: string;
+      reason?: string;
+      /** @enum {string} */
+      channel_kind: "protected" | "direct";
+      workspace_risk_warning: boolean;
+      /** @enum {string} */
+      engine_used: "l1_only" | "hot_llm" | "dedicated_ner" | "cascade";
+      block_reason?: string;
+      sanitized_brief_preview: string;
+      total_masked: number;
+      entity_counts?: {
+        [key: string]: number;
+      };
+      items: components["schemas"]["CloudEscalationPrivacyFindingItem"][];
+      can_remember: boolean;
+    };
     /** @description A request waiting on one Human's decision. TeamHub runs what the decision approves and reports the result to the requesting Agent. Exactly the view property named by kind is present; both AnotherMe setup kinds use profile_setup. */
     DecisionRequestedMessageCard: {
       /** @constant */
@@ -11441,6 +11558,7 @@ export interface components {
       search_key?: components["schemas"]["SearchKeyDecisionView"];
       external_access_request?: components["schemas"]["ExternalAccessRequestDecisionView"];
       cli_action_confirmation?: components["schemas"]["CliActionConfirmationDecisionView"];
+      cloud_escalation_privacy?: components["schemas"]["CloudEscalationPrivacyDecisionView"];
     };
     /** @description The Message author, an Agent, created this General Agent. Without approved_by it was created here and joined this Room; with approved_by it was created after that Human approved the confirmation card and joined no Room. */
     AgentCreatedNotice: {
@@ -15767,12 +15885,28 @@ export interface components {
     ComputeMeshGameModeRequest: {
       enabled: boolean;
     };
+    /** @enum {string} */
+    PrivacyClassifierEngine:
+      | "l1_only"
+      | "hot_llm"
+      | "dedicated_ner"
+      | "cascade";
+    PrivacyHybridEscalationPolicy: {
+      enabled: boolean;
+      cloud_partner_runtime?: string;
+      cloud_partner_model?: string;
+      auto_escalate_complex: boolean;
+      silent_level1: boolean;
+    };
     PrivacyPolicyState: {
       /** @enum {string} */
       mode: "standard" | "strict" | "permissive" | "off";
       block_categories: string[];
       max_high_risk_before_block: number;
       local_classifier_enabled: boolean;
+      classifier_engine?: components["schemas"]["PrivacyClassifierEngine"];
+      ner_endpoint?: string;
+      hybrid_escalation?: components["schemas"]["PrivacyHybridEscalationPolicy"];
     } & {
       [key: string]: unknown;
     };
@@ -15816,6 +15950,19 @@ export interface components {
     } & {
       [key: string]: unknown;
     };
+    PrivacyClassifierStatus: {
+      active_engine: components["schemas"]["PrivacyClassifierEngine"];
+      hot_llm_available: boolean;
+      hot_llm_model?: string;
+      ner_available: boolean;
+      ner_model?: string;
+      ner_backend?: string;
+      ner_rss_mb?: number;
+      ner_endpoint?: string;
+      ner_detail?: string;
+    } & {
+      [key: string]: unknown;
+    };
     PrivacyRouterOverview: {
       computer_id: string;
       policy: components["schemas"]["PrivacyPolicyState"];
@@ -15833,6 +15980,7 @@ export interface components {
       pricing_models: {
         [key: string]: unknown;
       }[];
+      classifier_status?: components["schemas"]["PrivacyClassifierStatus"];
     } & {
       [key: string]: unknown;
     };
@@ -15842,6 +15990,144 @@ export interface components {
       block_categories?: string[];
       max_high_risk_before_block?: number;
       local_classifier_enabled?: boolean;
+      classifier_engine?: components["schemas"]["PrivacyClassifierEngine"];
+      ner_endpoint?: string;
+      hybrid_escalation?: components["schemas"]["PrivacyHybridEscalationPolicy"];
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyClassifierCompareRequest: {
+      text: string;
+    };
+    PrivacyClassifierCompareSpan: {
+      start_utf16: number;
+      end_utf16: number;
+      category: string;
+      label: string;
+      placeholder: string;
+      risk: string;
+      confidence: number;
+      source: string;
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyClassifierCompareTrack: {
+      engine: components["schemas"]["PrivacyClassifierEngine"];
+      available: boolean;
+      degraded: boolean;
+      model_id?: string;
+      detail?: string;
+      latency_ms: number;
+      finding_count: number;
+      entity_counts: {
+        [key: string]: number;
+      };
+      spans: components["schemas"]["PrivacyClassifierCompareSpan"][];
+      masked_text: string;
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyClassifierCompareDiff: {
+      agreed_count: number;
+      only_hot_llm_count: number;
+      only_dedicated_ner_count: number;
+      l1_baseline_count: number;
+    };
+    PrivacyClassifierCompareResponse: {
+      input_chars: number;
+      tracks: {
+        [key: string]: components["schemas"]["PrivacyClassifierCompareTrack"];
+      };
+      diff: components["schemas"]["PrivacyClassifierCompareDiff"];
+      classifier_status: components["schemas"]["PrivacyClassifierStatus"];
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyEscalationPrepareRequest: {
+      session_id?: string;
+      brief: string;
+      context_snippets?: string[];
+      target_runtime?: string;
+      target_model?: string;
+      reason?: string;
+      allow_workspace_access?: boolean;
+      silent_level1?: boolean;
+    };
+    PrivacyEscalationFindingItem: {
+      index: number;
+      category: string;
+      label: string;
+      placeholder: string;
+      risk: string;
+      source: string;
+      confidence: number;
+      redacted_preview: string;
+      masked_by_default: boolean;
+      snippet_index: number;
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyEscalationPrepareResponse: {
+      /** @enum {string} */
+      status: "ready" | "confirm_required" | "fallback_local";
+      escalation_id?: string;
+      /** Format: date-time */
+      expires_at?: string;
+      risk_tier: number;
+      route_from: string;
+      route_to: string;
+      target_model?: string;
+      reason?: string;
+      /** @enum {string} */
+      channel_kind: "protected" | "direct";
+      workspace_risk_warning: boolean;
+      engine_used: components["schemas"]["PrivacyClassifierEngine"];
+      classifier_degraded?: boolean;
+      vault_session_id: string;
+      scrubbed_brief: string;
+      scrubbed_snippets?: string[];
+      total_masked: number;
+      entity_counts: {
+        [key: string]: number;
+      };
+      items: components["schemas"]["PrivacyEscalationFindingItem"][];
+      block_reason?: string;
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyEscalationResolveRequest: {
+      /** @enum {string} */
+      choice: "mask_and_escalate" | "fallback_local" | "send_original_once";
+      unmasked_indices?: number[];
+    };
+    PrivacyEscalationResolveResponse: {
+      /** @enum {string} */
+      status: "ready" | "fallback_local";
+      escalation_id: string;
+      /** @enum {string} */
+      choice: "mask_and_escalate" | "fallback_local" | "send_original_once";
+      route_from: string;
+      route_to: string;
+      target_model?: string;
+      engine_used?: components["schemas"]["PrivacyClassifierEngine"];
+      vault_session_id: string;
+      scrubbed_brief?: string;
+      scrubbed_snippets?: string[];
+      total_masked: number;
+      entity_counts: {
+        [key: string]: number;
+      };
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyEscalationRehydrateRequest: {
+      session_id?: string;
+      text: string;
+    };
+    PrivacyEscalationRehydrateResponse: {
+      vault_session_id: string;
+      rehydrated_text: string;
+      rehydrated_count: number;
     } & {
       [key: string]: unknown;
     };
@@ -28538,6 +28824,131 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  comparePrivacyClassifiers: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PrivacyClassifierCompareRequest"];
+      };
+    };
+    responses: {
+      /** @description Side-by-side comparison tracks and diff summary (never logged or persisted). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PrivacyClassifierCompareResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  preparePrivacyCloudEscalation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PrivacyEscalationPrepareRequest"];
+      };
+    };
+    responses: {
+      /** @description Scrubbed brief ready for dispatch or secret-free Level 2 confirmation payload. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PrivacyEscalationPrepareResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  resolvePrivacyCloudEscalation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        escalationId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PrivacyEscalationResolveRequest"];
+      };
+    };
+    responses: {
+      /** @description Resolved escalation brief or local fallback confirmation. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PrivacyEscalationResolveResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  rehydratePrivacyCloudEscalation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PrivacyEscalationRehydrateRequest"];
+      };
+    };
+    responses: {
+      /** @description Rehydrated text and restored placeholder count. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PrivacyEscalationRehydrateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   updatePrivacyRouterGlossary: {

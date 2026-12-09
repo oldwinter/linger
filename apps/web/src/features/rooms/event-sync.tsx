@@ -17,6 +17,7 @@ import {
   tenantLocalModelsQueryKey,
 } from "@/features/local-models/local-models-queries";
 import { tenantModelSourceQueryKey } from "@/features/local-models/model-source-queries";
+import { privacyRouterTenantQueryKey } from "@/features/privacy-router/queries";
 import {
   antigravityAccountsQueryKey,
   subscriptionAccountsQueryKey,
@@ -78,7 +79,9 @@ export async function applyTeamHubEventSignal(
   if (signal.type === "stream.resync") {
     // Inactive queries are marked stale and reload when they mount again.
     await refreshQueriesInBackground(queryClient, {
-      predicate: (query) => query.queryKey[0] === "teamhub",
+      predicate: (query) =>
+        query.queryKey[0] === "teamhub" ||
+        query.queryKey[0] === "privacy-router",
     });
     return;
   }
@@ -131,6 +134,11 @@ async function applyRoomEvent(
           tenantSideChatsQueryKey(tenantId),
           needsYouInboxQueryKey(tenantId),
         ])
+      : undefined,
+    event.event_type === "agent_run.status_changed"
+      ? refreshQueriesInBackground(queryClient, {
+          queryKey: privacyRouterTenantQueryKey(tenantId),
+        })
       : undefined,
     event.event_type === "card.changed"
       ? refreshActiveQueries(queryClient, [needsYouInboxQueryKey(tenantId)])
@@ -220,6 +228,11 @@ async function applyInvalidation(
         // A Local models view carries its Computer's connection and the
         // Agents that use each model; only computer hints affect model-source.
         refreshActiveQueries(queryClient, queries),
+        hint.resource === "computers"
+          ? refreshQueriesInBackground(queryClient, {
+              queryKey: privacyRouterTenantQueryKey(tenantId),
+            })
+          : undefined,
       ]);
       return;
     }

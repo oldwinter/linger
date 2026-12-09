@@ -428,3 +428,48 @@ func TestHybridDetectorConcurrentGlossaryAndClassifierUpdates(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestDetectorChineseMobileIDAndDomesticCloudKeys(t *testing.T) {
+	t.Parallel()
+
+	detector := NewHybridDetector(DetectorConfig{EnableHighEntropy: true})
+	validCNMobile := "13812345678"
+	prefixedCNMobile := "+86 13900139000"
+	validCNID := "11010519491231002X"
+	invalidCNIDChecksum := "110105194912310021"
+	invalidCNIDDate := "110105194902300028"
+	longNumber := "1381234567890"
+	aliKey := strings.Join([]string{"LTAI5t", "AbCdEfGhIjKl", "MnOpQr"}, "")
+	tencentKey := strings.Join([]string{"AKID", "1234567890abcdef", "1234567890abcdef"}, "")
+
+	input := strings.Join([]string{
+		"mobile: " + validCNMobile + ". intl: " + prefixedCNMobile,
+		"id: " + validCNID + " badchk: " + invalidCNIDChecksum + " baddate: " + invalidCNIDDate,
+		"order: " + longNumber,
+		"ali: " + aliKey + " tencent: " + tencentKey,
+	}, "\n")
+
+	res := detector.Detect(context.Background(), input)
+	got := make(map[string]EntityCategory)
+	for _, f := range res.Findings {
+		got[f.Value] = f.Category
+	}
+
+	wantPresent := map[string]EntityCategory{
+		validCNMobile:    CategoryPhone,
+		prefixedCNMobile: CategoryPhone,
+		validCNID:        CategorySSN,
+		aliKey:           CategoryAPIKey,
+		tencentKey:       CategoryAPIKey,
+	}
+	for val, wantCat := range wantPresent {
+		if gotCat, ok := got[val]; !ok || gotCat != wantCat {
+			t.Errorf("value %q: got (%v, %v), want (%s, true)", val, gotCat, ok, wantCat)
+		}
+	}
+	for _, absent := range []string{invalidCNIDChecksum, invalidCNIDDate, longNumber} {
+		if _, ok := got[absent]; ok {
+			t.Errorf("unexpected false positive for %q", absent)
+		}
+	}
+}

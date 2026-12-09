@@ -25,14 +25,18 @@ import {
   type DecisionChoice,
   type GlossaryEntry,
   type HybridTaskKind,
+  type PrivacyClassifierEngine,
+  type PrivacyHybridEscalationPolicy,
   type PrivacyPolicyMode,
   type PrivacyRouterClient,
   type TaskRoutingPolicyPatch,
 } from "./api";
 import { HybridRoutingMatrix } from "./hybrid-routing-matrix";
+import { PrivacyClassifierCompareLab } from "./privacy-classifier-compare-lab";
 import { privacyRouterStrings as m } from "./privacy-router.messages";
 import { PrivacyAirlockSettingsPanel } from "./privacy-shield-popover";
 import {
+  useComparePrivacyClassifiersMutation,
   usePrivacyRouterOverview,
   usePurgePrivacySessionMutation,
   useSetReferenceModelMutation,
@@ -157,6 +161,11 @@ export function PrivacyRouterPage({
     tenantId,
     queryComputerScope,
   );
+  const compareClassifiers = useComparePrivacyClassifiersMutation(
+    client,
+    tenantId,
+    queryComputerScope,
+  );
 
   const overview = overviewQuery.data;
   const pendingDecisions = Array.isArray(overview?.pending_decisions)
@@ -237,6 +246,29 @@ export function PrivacyRouterPage({
   function handleSelectReferenceModel(modelId: string) {
     setMutationError(null);
     setReferenceModel.mutate(modelId, { onError: reportMutationError });
+  }
+
+  function handleSelectClassifierEngine(engine: PrivacyClassifierEngine) {
+    setMutationError(null);
+    updatePolicy.mutate(
+      {
+        classifier_engine: engine,
+        local_classifier_enabled: engine !== "l1_only",
+      },
+      { onError: reportMutationError },
+    );
+  }
+
+  function handleRunCompare(text: string) {
+    compareClassifiers.mutate(text);
+  }
+
+  function handleUpdateHybridEscalation(next: PrivacyHybridEscalationPolicy) {
+    setMutationError(null);
+    updatePolicy.mutate(
+      { hybrid_escalation: next },
+      { onError: reportMutationError },
+    );
   }
 
   return (
@@ -442,7 +474,7 @@ export function PrivacyRouterPage({
                 />
               ) : (
                 <div
-                  className="rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="flex flex-col gap-5 rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   ref={airlockPanelRef}
                   tabIndex={-1}
                 >
@@ -460,6 +492,21 @@ export function PrivacyRouterPage({
                     pendingDecisions={pendingDecisions}
                     policy={overview.policy}
                     sessionAudit={overview.session_audit}
+                  />
+                  <PrivacyClassifierCompareLab
+                    classifierStatus={overview.classifier_status}
+                    compareError={
+                      compareClassifiers.isError
+                        ? errorMessage(compareClassifiers.error)
+                        : null
+                    }
+                    compareResult={compareClassifiers.data ?? null}
+                    isComparing={compareClassifiers.isPending}
+                    isUpdatingPolicy={updatePolicy.isPending}
+                    onRunCompare={handleRunCompare}
+                    onSelectEngine={handleSelectClassifierEngine}
+                    onUpdateHybridEscalation={handleUpdateHybridEscalation}
+                    policy={overview.policy}
                   />
                 </div>
               )}

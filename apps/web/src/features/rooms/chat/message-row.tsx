@@ -96,12 +96,20 @@ import { sideChatMessages } from "../side-chat/side-chat.messages";
 import { MessageCard } from "./message-card";
 import { MessageHtmlFragment } from "./message-html-fragment";
 import { MessageMeetingNotes } from "./message-meeting-notes";
-import { useVolatileAirlockMessage } from "@/features/local-jury/volatile-airlock-store";
+import {
+  useVolatileAirlockMessage,
+  useVolatileAirlockRunReceipt,
+} from "@/features/local-jury/volatile-airlock-store";
 import { MessageMarkdown } from "./message-markdown";
 
 const MessageAirlockDualViewBadge = lazy(async () => ({
   default: (await import("@/features/local-jury/composer-privacy-shield"))
     .MessageAirlockDualViewBadge,
+}));
+
+const AgentMessageAirlockReceiptBadge = lazy(async () => ({
+  default: (await import("@/features/local-jury/airlock-room-feedback"))
+    .AgentMessageAirlockReceiptBadge,
 }));
 
 function OwnMessageAirlockSlot({ messageId }: { readonly messageId: string }) {
@@ -110,6 +118,20 @@ function OwnMessageAirlockSlot({ messageId }: { readonly messageId: string }) {
   return (
     <Suspense fallback={null}>
       <MessageAirlockDualViewBadge messageId={messageId} />
+    </Suspense>
+  );
+}
+
+function AgentMessageAirlockReceiptSlot({
+  messageId,
+}: {
+  readonly messageId: string;
+}) {
+  const receipt = useVolatileAirlockRunReceipt(messageId);
+  if (!receipt) return null;
+  return (
+    <Suspense fallback={null}>
+      <AgentMessageAirlockReceiptBadge messageId={messageId} />
     </Suspense>
   );
 }
@@ -951,6 +973,10 @@ function ConversationMessageRow({
         </div>
         {isOwn && message.author.kind === "human" ? (
           <OwnMessageAirlockSlot messageId={message.id} />
+        ) : null}
+        {message.author.kind === "agent" &&
+        message.message_kind === "conversation" ? (
+          <AgentMessageAirlockReceiptSlot messageId={message.id} />
         ) : null}
         {onOpenThread && message.thread && message.thread.reply_count > 0 ? (
           <ThreadReplyPreview
