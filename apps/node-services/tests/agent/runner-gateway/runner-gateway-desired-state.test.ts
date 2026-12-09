@@ -1288,4 +1288,177 @@ describe("RunnerGateway provider prepare", () => {
     expect(peer.sent.slice(sentBeforeAbort)).toEqual([]);
     connection.disconnect();
   });
+
+  it("allows per-operation reasoning_effort overrides while keeping runner type, model, and workspace pinned", () => {
+    const state = new AgentRunnerDesiredState();
+    const basePlacement = {
+      computerId: "computer-local",
+      tenantId: "tenant-acme",
+      agentId: "agent-another-me",
+      runtime: {
+        type: "claude" as const,
+        model: "claude-opus-4-6",
+        reasoning_effort: "high" as const,
+      },
+      workspaceGrantId: "grant-files",
+      registrationId: testRegistrationId("claude"),
+      assignmentRevision: 1,
+    };
+    state.reconnect("computer-local", [basePlacement], []);
+    const [command] = state.snapshotCommands({
+      computerId: "computer-local",
+      connectionEpoch: 1,
+      createId: () => "cmd-1",
+    });
+    state.observe(command!, {
+      type: "agent_runner.state",
+      protocol_version: command!.protocol_version,
+      command_id: command!.command_id,
+      runner_id: command!.runner_id,
+      connection_epoch: command!.connection_epoch,
+      tenant_id: command!.tenant_id,
+      agent_id: command!.agent_id,
+      registration_id: basePlacement.registrationId,
+      assignment_revision: basePlacement.assignmentRevision,
+      runner_revision: command!.runner_revision,
+      state: "ready",
+      runner_pid: 101,
+    });
+
+    // Quick Ask overrides reasoning_effort to "low" on the same harness/model.
+    const matched = state.assertOperation({
+      computerId: basePlacement.computerId,
+      tenantId: basePlacement.tenantId,
+      agentId: basePlacement.agentId,
+      workspaceGrantId: basePlacement.workspaceGrantId,
+      runtime: {
+        type: "claude",
+        model: "claude-opus-4-6",
+        reasoning_effort: "low",
+      },
+    });
+    expect(matched.registrationId).toBe(basePlacement.registrationId);
+
+    // Different model or harness must still be rejected.
+    expect(() =>
+      state.assertOperation({
+        computerId: basePlacement.computerId,
+        tenantId: basePlacement.tenantId,
+        agentId: basePlacement.agentId,
+        workspaceGrantId: basePlacement.workspaceGrantId,
+        runtime: {
+          type: "claude",
+          model: "claude-sonnet-4-6",
+          reasoning_effort: "low",
+        },
+      }),
+    ).toThrow(/placement does not match/i);
+    expect(() =>
+      state.assertOperation({
+        computerId: basePlacement.computerId,
+        tenantId: basePlacement.tenantId,
+        agentId: basePlacement.agentId,
+        workspaceGrantId: basePlacement.workspaceGrantId,
+        runtime: {
+          type: "codex",
+          model: "claude-opus-4-6",
+          reasoning_effort: "low",
+        },
+      }),
+    ).toThrow(/placement does not match/i);
+  });
+
+  it("applies reasoningEffortOverride per run and reverts to primary effort on the same session", async () => {
+    const startedRequests: Array<{ runtime: unknown; session: unknown }> = [];
+    const dispatcher = {
+      async startOperation(target: {
+        request: { runtime: unknown; session: unknown };
+      }) {
+        startedRequests.push({
+          runtime: structuredClone(target.request.runtime),
+          session: structuredClone(target.request.session),
+        });
+        return {
+          events: (async function* () {
+            yield {
+              type: "run.started",
+              session: { threadId: "thread-quick-1" },
+            };
+            yield { type: "message.delta", message_id: "m1", delta: "ok" };
+            yield { type: "run.completed" };
+          })(),
+          result: Promise.resolve({
+            type: "run",
+            final_response: "ok",
+            session: { threadId: "thread-quick-1" },
+          }),
+          async cancel() {},
+        };
+      },
+    };
+    const provider = new RemoteCodexProvider({
+      dispatcher: dispatcher as never,
+      runtime: {
+        type: "codex",
+        model: "gpt-5.4",
+        reasoning_effort: "high",
+      },
+      reasoningEffortOverride: "low",
+      target: { ...prepareTarget, roomId: undefined } as never,
+      contextRunResources: {
+        async resolve() {
+          return { mcp_servers: [] };
+        },
+        currentContextViewRef: () => ({ view_digest: "a".repeat(64) }),
+      },
+    });
+    const session = await provider.resumeSession(
+      { threadId: "thread-quick-1" },
+      {
+        workingDirectory: "/workspace",
+        threadName: "Quick Ask",
+        sandboxMode: "workspace-write",
+        baseInstructions: "Answer concisely.",
+        resources: { mcpServers: [] },
+      },
+    );
+
+    const run1 = await provider.startRun(
+      session,
+      { type: "text", text: "quick question" },
+      {
+        reasoningEffortOverride: "low",
+        runContext: { executionRunRef: "run-1", sourceInboxIds: ["inbox-1"] },
+      },
+    );
+    for await (const _event of run1.events) {
+      // drain
+    }
+    await run1.wait();
+
+    // After promotion, reasoningEffortOverride is absent; same session resumes at primary effort.
+    const run2 = await provider.startRun(
+      session,
+      { type: "text", text: "deep follow-up" },
+      {
+        runContext: { executionRunRef: "run-2", sourceInboxIds: ["inbox-2"] },
+      },
+    );
+    for await (const _event of run2.events) {
+      // drain
+    }
+    await run2.wait();
+
+    expect(startedRequests).toEqual([
+      {
+        runtime: { type: "codex", model: "gpt-5.4", reasoning_effort: "low" },
+        session: { threadId: "thread-quick-1" },
+      },
+      {
+        runtime: { type: "codex", model: "gpt-5.4", reasoning_effort: "high" },
+        session: { threadId: "thread-quick-1" },
+      },
+    ]);
+    await provider.close();
+  });
 });
