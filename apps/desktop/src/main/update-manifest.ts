@@ -112,6 +112,49 @@ export type UpdateManifest = z.infer<typeof updateManifest>;
 export const UPDATE_CHANNELS = ["stable", "beta", "canary"] as const;
 export type UpdateChannel = (typeof UPDATE_CHANNELS)[number];
 
+export const DESKTOP_RELEASE_CHANNELS = ["stable", "daily", "latest"] as const;
+export type DesktopReleaseChannel = (typeof DESKTOP_RELEASE_CHANNELS)[number];
+
+export const CONFIGURED_UPDATE_CHANNELS = [
+  "stable",
+  "daily",
+  "latest",
+  "beta",
+  "canary",
+] as const;
+export type ConfiguredUpdateChannel =
+  (typeof CONFIGURED_UPDATE_CHANNELS)[number];
+
+export function resolveDesktopReleaseChannel(
+  channel: string | undefined,
+): DesktopReleaseChannel {
+  switch (channel) {
+    case "daily":
+    case "beta":
+      return "daily";
+    case "latest":
+    case "canary":
+      return "latest";
+    default:
+      return "stable";
+  }
+}
+
+export function resolveBundleUpdateChannel(
+  channel: string | undefined,
+): UpdateChannel {
+  switch (channel) {
+    case "beta":
+    case "daily":
+      return "beta";
+    case "canary":
+    case "latest":
+      return "canary";
+    default:
+      return "stable";
+  }
+}
+
 export const PLATFORM_TARGETS = [
   "darwin-arm64",
   "win32-x64",
@@ -245,6 +288,66 @@ export function feedUrls(feed: string): FeedUrls {
     manifest: new URL(MANIFEST_FILE, latest),
     signature: new URL(SIGNATURE_FILE, latest),
   };
+}
+
+/**
+ * Resolves Desktop Shell (Schema 2) manifest URLs for a release channel:
+ * - `latest`: `<feed>/latest/download/manifest.json` (every published `v*`)
+ * - `daily` / `stable` on GitHub Releases: `<feed>/download/desktop-channel-<ch>/manifest.json`
+ * - `daily` / `stable` on custom CDN feeds: `<feed>/channels/<ch>/manifest.json`
+ */
+export function desktopFeedUrls(
+  feed: string,
+  channel: DesktopReleaseChannel,
+): FeedUrls {
+  if (channel === "latest") {
+    return feedUrls(feed);
+  }
+  const base = releases(feed);
+  const parsed = new URL(base);
+  const isGithubReleases =
+    parsed.hostname === "github.com" && /\/releases\/?$/.test(parsed.pathname);
+  const channelDir = isGithubReleases
+    ? new URL(`download/desktop-channel-${channel}/`, base)
+    : new URL(`channels/${channel}/`, base);
+  return {
+    manifest: new URL(MANIFEST_FILE, channelDir),
+    signature: new URL(SIGNATURE_FILE, channelDir),
+  };
+}
+
+/**
+ * Validates an optional HTTPS mirror prefix used to proxy GitHub release
+ * downloads. Rejects credentials, non-HTTPS protocols, and private/loopback
+ * hosts.
+ */
+export function isValidUpdateMirrorUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+      return false;
+    }
+    return !isRestrictedNetworkHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Rewrites a `github.com` release URL through an optional HTTPS mirror prefix
+ * (`https://mirror.example.com/https://github.com/...`). Non-GitHub URLs and
+ * invalid mirrors are returned unchanged; Ed25519 signature and SHA-256 checks
+ * always remain enforced regardless of mirror.
+ */
+export function applyUpdateMirrorUrl(
+  targetUrl: URL,
+  mirrorUrl: string | undefined,
+): URL {
+  const trimmed = mirrorUrl?.trim();
+  if (!trimmed || !isValidUpdateMirrorUrl(trimmed)) return targetUrl;
+  if (targetUrl.hostname.toLowerCase() !== "github.com") return targetUrl;
+  const prefix = trimmed.endsWith("/") ? trimmed : `${trimmed}/`;
+  return new URL(`${prefix}${targetUrl.toString()}`);
 }
 
 const LOOPBACK_FEED_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
