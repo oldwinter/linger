@@ -21,6 +21,7 @@ export const jumpMessages = defineMessages("jump", {
   placeLibraryDetail: "Files & documents",
   placeMeetingsTitle: "Meetings",
   placeMeetingsDetail: "Recordings & transcripts",
+  placeWikiTitle: "Wiki",
   placeWikiDetail: "Personal knowledge",
   placeConnectorsTitle: "Connectors",
   placeConnectorsDetail: "External integrations",

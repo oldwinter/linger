@@ -7,6 +7,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
+import type { VoiceCompanionClient } from "@/features/voice-companion/api";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -22,6 +23,7 @@ import {
   VoiceWindowResizeHandles,
   type VoiceWindowBounds,
 } from "../chat/voice-mode/voice-window-resize";
+import { RecordingMeetingCoach } from "./recording-meeting-coach";
 import {
   RecordingAnswers,
   RecordingAskBox,
@@ -67,8 +69,10 @@ const pageTop = 36;
  * is moved by its native title bar and has no way back into the page.
  */
 export default function RecordingWindow({
+  coachClient,
   tenantId,
 }: {
+  coachClient?: VoiceCompanionClient;
   tenantId?: string;
 } = {}) {
   const t = useT();
@@ -308,6 +312,7 @@ export default function RecordingWindow({
     >
       <RecordingPanel
         autoStart={windowState.autoStart}
+        coachClient={coachClient}
         height={sized?.height}
         floating={pip ? "pip" : "page"}
         onMoveStart={startMove}
@@ -420,6 +425,7 @@ export function pinchedPlacement(view: PinchZoom) {
 
 function RecordingPanel({
   autoStart,
+  coachClient,
   height,
   floating,
   onMoveStart,
@@ -428,6 +434,7 @@ function RecordingPanel({
   view,
 }: {
   autoStart: boolean;
+  coachClient?: VoiceCompanionClient;
   height?: number;
   floating: "page" | "pip";
   onMoveStart: (event: PointerEvent<HTMLDivElement>) => void;
@@ -480,6 +487,13 @@ function RecordingPanel({
                     onViewChange("ask");
                     questions.ask(question);
                   }}
+                />
+              ),
+              coach: (
+                <RecordingMeetingCoach
+                  active={view === "coach"}
+                  captureId={recording.id}
+                  client={coachClient}
                 />
               ),
             }

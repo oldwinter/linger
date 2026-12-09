@@ -146,6 +146,7 @@ describe("Recording window in the language on screen", () => {
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       zh.transcriptTab,
       zh.askTab,
+      zh.coachTab,
     ]);
     const transcript = screen.getByRole("log", { name: zh.transcript });
     expect(

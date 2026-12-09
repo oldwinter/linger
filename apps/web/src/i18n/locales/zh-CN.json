@@ -1163,10 +1163,9 @@
     "sentinelMasterDescription": "默认关闭。按需仅勾选希望监听的本机信号源。",
     "sentinelMasterLabel": "启用本地情境哨兵",
     "sentinelPause": "暂停",
-    "sentinelPreviewNotice": "实验预览：桌面端后台信号采集器仍在接线中。你在此添加的规则会先在本地编译并保存，待采集器上线后生效。",
     "sentinelResume": "恢复",
     "sentinelSourcesHeading": "信号监听源",
-    "sentinelSourcesMeta": "已启用 {active} / 4 项",
+    "sentinelSourcesMeta": "已启用 {active} / {total} 项",
     "sentinelSubtitle": "在 1 毫秒内于本地过滤绝大多数噪声，仅将候选事件交由回环小模型研判。",
     "sentinelTitle": "7×24 零成本本地情境哨兵",
     "sourceBrowserDescription": "接收网页标题与 URL 主题聚类，自动过滤隐私标签页与查询令牌。",
@@ -1195,7 +1194,8 @@
     "triggerSaveQuickNote": "保存到随手记",
     "triggerWakeAnotherMe": "交给 Another Me",
     "triggersEmpty": "暂无触发记录，默认保持静默不打扰。",
-    "triggersHeading": "近期触发记录"
+    "triggersHeading": "近期触发记录",
+    "sourceUnavailableBadge": "暂未接入"
   },
   "appDescriptions": {
     "calendly": "让 Agent 使用你的 Calendly 活动类型和已安排的活动。",
@@ -2130,7 +2130,8 @@
     "synthesizer": "汇总者",
     "verifier": "验证者",
     "viewSource": "查看源文件",
-    "worker": "执行者"
+    "worker": "执行者",
+    "openReadingView": "按步骤阅读"
   },
   "collaborationTopology": {
     "activeTasksHeading": "委派任务",
@@ -2361,6 +2362,47 @@
     "uploadFailed": "上传失败。",
     "uploadingFile": "正在上传 {name}",
     "uploadingPercent": "已上传 {percent}%"
+  },
+  "computeMesh": {
+    "sectionTitle": "算力网格与游戏模式",
+    "sectionSubtitle": "查看本地 GPU 节点状态，并在运行全屏游戏或重负载前台应用时自动让出本地模型显存。",
+    "refresh": "刷新",
+    "loading": "正在加载算力网格状态…",
+    "loadError": "无法加载算力网格状态。",
+    "updateError": "无法更新游戏模式设置。",
+    "retry": "重试",
+    "statusOnline": "网格在线",
+    "statusOffline": "电脑离线",
+    "statusFallback": "本地回退",
+    "gameModeTitle": "游戏模式自动让路",
+    "gameModeDescription": "当游戏或重负载创作应用进入前台时，自动暂停后台任务、将推理切换至其他节点，或释放显存。",
+    "gameModeToggleLabel": "切换游戏模式自动让路",
+    "gameModeStateNormal": "待命",
+    "gameModeStateDisabled": "已关闭",
+    "gameModeStateYielding": "正在让出显存",
+    "gameModeStateCooldown": "冷却中",
+    "gameModeStateActive": "已激活",
+    "gameModeActionNone": "暂无让路动作",
+    "gameModeActionPausedBackground": "已暂停后台任务",
+    "gameModeActionRerouted": "已切换至其他节点",
+    "gameModeActionUnloaded": "已卸载本地模型",
+    "gameModeTrigger": "检测到前台应用：{process}",
+    "gameModeCooldown": "剩余冷却时间：{seconds} 秒",
+    "gameModeReroutedPeer": "已切换至节点：{peer}",
+    "gameModeGpuUtilization": "GPU 占用：{pct}%",
+    "peersHeading": "网格节点",
+    "peersCount": {
+      "other": "{count} 个节点"
+    },
+    "peersEmpty": "暂未上报网格节点。连接此电脑后即可查看本机及 Tailscale 网格节点状态。",
+    "peerLocalBadge": "本机",
+    "peerHealthy": "正常",
+    "peerUnhealthy": "不可达",
+    "peerThermalThrottled": "过热降频",
+    "peerVram": "可用显存 {free} / {total} GB",
+    "peerLatency": "{ms} ms",
+    "peerSlots": "{active}/{max} 槽位",
+    "peerFailoverTarget": "故障切换目标"
   },
   "computerSetup": {
     "antigravitySignIn": "也可以设置 GEMINI_API_KEY。",
@@ -4008,7 +4050,8 @@
     "placesLabel": "位置",
     "searchHint": "提示：按 {shortcut} 可搜索消息、文档并执行快捷命令。",
     "subtitle": "打开一个 Room、会议或资料库页面。不会搜索对话内容。",
-    "title": "快速跳转"
+    "title": "快速跳转",
+    "placeWikiTitle": "Wiki"
   },
   "library": {
     "accessSource": "{source}（{role}）",
@@ -5997,7 +6040,14 @@
     "whatChangedThisWeek": "本周变更",
     "whatDoYouWantToKnow": "你想了解什么？",
     "whichDecision": "选择哪项决定",
-    "whichRoom": "发送到哪个 Room"
+    "whichRoom": "发送到哪个 Room",
+    "upcomingScheduleHeading": "即将到来的日程",
+    "upcomingScheduleLocation": "地点：{location}",
+    "storyBeatScene": "你们讨论了：{text}。",
+    "storyBeatFinished": "已完成：{text}",
+    "storyBeatOpen": "待跟进：{text}",
+    "storyBeatDecision": "已决定：{text}",
+    "reminderInstructionTemplate": "来自{meeting}的提醒：\n\n{text}"
   },
   "mermaidPreview": {
     "diagramCanvas": "图表画布",
@@ -7251,7 +7301,8 @@
     "whoIsSpeakingSubmit": "使用这些名字",
     "whoIsSpeakingSubtitle": "为每个声音命名。此后这段录音在这台电脑上都会使用这些名字。",
     "whoIsSpeakingTitle": "谁在发言",
-    "window": "录音窗口"
+    "window": "录音窗口",
+    "coachTab": "会议军师"
   },
   "roomActions": {
     "addDocumentAddedCount": {
@@ -8171,7 +8222,8 @@
     "seeAllIn": "在“{scope}”中查看全部",
     "thisRoom": "当前 Room",
     "threadIn": "#{name} · 话题",
-    "unavailable": "搜索暂不可用。"
+    "unavailable": "搜索暂不可用。",
+    "openJumpPage": "完整快速跳转页"
   },
   "settings": {
     "about": "关于",
@@ -8217,7 +8269,22 @@
     "stopWatching": "停止观看",
     "title": "分享的对话",
     "unavailable": "这个分享的对话不可用，或已被撤销。请向分享的人要一个新链接。",
-    "watchItHappen": "按时间看一遍"
+    "watchItHappen": "按时间看一遍",
+    "speakerAfterQuiet": "{name}（停顿片刻后）",
+    "watchContinuesNextPage": "其余内容还在下一页。",
+    "watchFinished": "以上就是全部对话。",
+    "cardStatusPending": "待处理",
+    "cardStatusApproved": "已批准",
+    "cardStatusDenied": "已拒绝",
+    "cardStatusAnswered": "已回复",
+    "cardStatusAuthorizing": "授权中",
+    "cardStatusExecuting": "执行中",
+    "cardStatusSucceeded": "已完成",
+    "cardStatusFailed": "失败",
+    "cardStatusExpired": "已过期",
+    "cardStatusConsumed": "已使用",
+    "cardStatusCancelled": "已取消",
+    "cardStatusUnknown": "未知"
   },
   "sharedWikiGarden": {
     "backlinksHeading": "反向引用",
@@ -8956,7 +9023,9 @@
     "tabBotFm": "Bot FM",
     "tabBriefing": "通勤播客",
     "tabMeetingCoach": "会议军师",
-    "tapToEnableAudio": "点击开启伴随音频"
+    "tapToEnableAudio": "点击开启伴随音频",
+    "coachResetButton": "清空",
+    "coachResetAriaLabel": "清空会议军师卡片"
   },
   "voiceKey": {
     "apiKey": "{provider} API 密钥",
@@ -10020,7 +10089,13 @@
     "stillWriting": "Another Me 仍在继续撰写。",
     "thatsTheLife": "这就是 Another Me 记住的全部经历。",
     "writingNotReady": "Another Me 正在撰写中，目前还没有就绪的页面。",
-    "writingTitle": "正在撰写的页面"
+    "writingTitle": "正在撰写的页面",
+    "introNoteHeading": "Another Me 会这样介绍你：",
+    "introLinePerson": "这是 {name}。",
+    "introLineTalkNamed": "可以这样和 {name} 沟通：{talk}",
+    "introLineTalkAnon": "可以这样和对方沟通：{talk}",
+    "introLineWorkNamed": "{name} 的工作方式：{work}",
+    "introLineWorkAnon": "对方的工作方式：{work}"
   },
   "wikiTimeline": {
     "alsoOnThisDay": "同一天还有",

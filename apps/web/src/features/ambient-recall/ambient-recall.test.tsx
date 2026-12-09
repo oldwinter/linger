@@ -650,9 +650,25 @@ describe("AmbientRecallPage", () => {
     expect(
       await screen.findByText("24/7 Local Ambient Sentinel"),
     ).toBeVisible();
+    // Stale preview banner is removed now that desktop clipboard/downloads collectors are live.
     expect(
       document.querySelector('[data-sentinel-preview-notice="true"]'),
-    ).not.toBeNull();
+    ).toBeNull();
+    // Only implemented desktop collectors (clipboard & downloads) count toward enabled totals.
+    expect(screen.getByText("1 of 2 enabled")).toBeVisible();
+    expect(
+      screen.getByRole("switch", { name: "Clipboard Watcher" }),
+    ).not.toBeDisabled();
+    expect(
+      screen.getByRole("switch", { name: "Downloads Directory" }),
+    ).not.toBeDisabled();
+    expect(
+      screen.getByRole("switch", { name: "Terminal Errors (herdr-core)" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("switch", { name: "Browser Context" }),
+    ).toBeDisabled();
+    expect(screen.getAllByText("Not yet available")).toHaveLength(2);
 
     fireEvent.click(screen.getByRole("tab", { name: "Screen Recall" }));
     expect(await screen.findByText("100% Local Screen Recall")).toBeVisible();

@@ -9,6 +9,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from "react";
+import { Link, useInRouterContext } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
@@ -449,14 +450,19 @@ function SectionHeader({
 
 /** The open error, when a hit failed to open, and the keyboard legend. */
 export function GlobalSearchFooter({
+  jumpHref,
+  onOpenJumpPage,
   openError,
   recentSelected,
 }: {
+  jumpHref?: string;
+  onOpenJumpPage?: () => void;
   openError: string | null;
   /** The active row is a recent search, so Delete can forget it. */
   recentSelected: boolean;
 }) {
   const t = useT();
+  const inRouter = useInRouterContext();
   return (
     <>
       {openError ? (
@@ -467,29 +473,40 @@ export function GlobalSearchFooter({
           {openError}
         </p>
       ) : null}
-      <div className="hidden h-10 shrink-0 items-center gap-4 px-5 text-xs text-app-subtle sm:flex">
-        <span className="flex items-center gap-2">
-          <span className="flex gap-0.5">
-            <ShortcutKey>↑</ShortcutKey>
-            <ShortcutKey>↓</ShortcutKey>
-          </span>
-          {t(m.legendNavigate)}
-        </span>
-        <span className="flex items-center gap-2">
-          <ShortcutKey>
-            <Icon icon={ArrowTurnBackwardIcon} size={12} />
-          </ShortcutKey>
-          {t(m.legendOpen)}
-        </span>
-        <span className="flex items-center gap-2">
-          <ShortcutKey>Tab</ShortcutKey>
-          {t(m.legendScope)}
-        </span>
-        {recentSelected ? (
+      <div className="flex h-10 shrink-0 items-center justify-between gap-4 px-5 text-xs text-app-subtle">
+        <div className="hidden items-center gap-4 sm:flex">
           <span className="flex items-center gap-2">
-            <ShortcutKey>Delete</ShortcutKey>
-            {t(m.legendRemoveRecent)}
+            <span className="flex gap-0.5">
+              <ShortcutKey>↑</ShortcutKey>
+              <ShortcutKey>↓</ShortcutKey>
+            </span>
+            {t(m.legendNavigate)}
           </span>
+          <span className="flex items-center gap-2">
+            <ShortcutKey>
+              <Icon icon={ArrowTurnBackwardIcon} size={12} />
+            </ShortcutKey>
+            {t(m.legendOpen)}
+          </span>
+          <span className="flex items-center gap-2">
+            <ShortcutKey>Tab</ShortcutKey>
+            {t(m.legendScope)}
+          </span>
+          {recentSelected ? (
+            <span className="flex items-center gap-2">
+              <ShortcutKey>Delete</ShortcutKey>
+              {t(m.legendRemoveRecent)}
+            </span>
+          ) : null}
+        </div>
+        {jumpHref && inRouter ? (
+          <Link
+            className="ml-auto font-medium text-app-muted underline-offset-2 hover:text-app-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={onOpenJumpPage}
+            to={jumpHref}
+          >
+            {t(m.openJumpPage)}
+          </Link>
         ) : null}
       </div>
     </>

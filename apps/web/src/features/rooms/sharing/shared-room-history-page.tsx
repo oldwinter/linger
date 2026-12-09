@@ -19,10 +19,46 @@ import { ActorAvatar } from "../members/actor-avatar";
 import { avatarKeyFromSeed } from "../members/agent-avatar";
 import { formatBytes } from "@/lib/format-bytes";
 import { commonMessages } from "@/i18n/common.messages";
-import { formatLocale } from "@/i18n/language";
+import { type Translate, formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { sharedConversationMessages } from "./shared-conversation.messages";
+
+function formatSnapshotCardStatus(status: string, t: Translate): string {
+  switch (status) {
+    case "pending":
+      return t(sharedConversationMessages.cardStatusPending);
+    case "approved":
+      return t(sharedConversationMessages.cardStatusApproved);
+    case "denied":
+      return t(sharedConversationMessages.cardStatusDenied);
+    case "answered":
+      return t(sharedConversationMessages.cardStatusAnswered);
+    case "authorizing":
+      return t(sharedConversationMessages.cardStatusAuthorizing);
+    case "executing":
+    case "running":
+      return t(sharedConversationMessages.cardStatusExecuting);
+    case "succeeded":
+    case "done":
+    case "completed":
+      return t(sharedConversationMessages.cardStatusSucceeded);
+    case "failed":
+      return t(sharedConversationMessages.cardStatusFailed);
+    case "expired":
+      return t(sharedConversationMessages.cardStatusExpired);
+    case "consumed":
+    case "used":
+      return t(sharedConversationMessages.cardStatusConsumed);
+    case "cancelled":
+    case "canceled":
+      return t(sharedConversationMessages.cardStatusCancelled);
+    case "unknown":
+      return t(sharedConversationMessages.cardStatusUnknown);
+    default:
+      return status;
+  }
+}
 
 export function SharedRoomHistoryPage() {
   const token = useLocation().hash.slice(1);
@@ -55,6 +91,7 @@ function SharedHistory({ token }: { token: string }) {
         current.author.display_name,
         previous?.created_at,
         current.created_at,
+        t,
       )
     : undefined;
   const nextMessage = messages[index + 1];
@@ -72,14 +109,14 @@ function SharedHistory({ token }: { token: string }) {
       setWatching(false);
       setNotice(
         query.hasNextPage
-          ? "The rest is still on the next page."
-          : "That's the whole conversation.",
+          ? t(sharedConversationMessages.watchContinuesNextPage)
+          : t(sharedConversationMessages.watchFinished),
       );
     }, delay);
     const node = document.querySelector("[data-conversation-current]");
     node?.scrollIntoView?.({ block: "nearest" });
     return () => window.clearTimeout(timer);
-  }, [current, nextMessage, query.hasNextPage, watching]);
+  }, [current, nextMessage, query.hasNextPage, t, watching]);
   return (
     <main className="min-h-dvh bg-app-surface text-app-body">
       <header className="px-6 py-5">
@@ -243,7 +280,9 @@ function SnapshotMessage({
               body={message.card.description}
               readOnlyReferences
             />
-            <p className="mt-2 text-xs text-app-muted">{message.card.status}</p>
+            <p className="mt-2 text-xs text-app-muted">
+              {formatSnapshotCardStatus(message.card.status, t)}
+            </p>
           </section>
         ) : null}
         {message.attachments.map((file) => (

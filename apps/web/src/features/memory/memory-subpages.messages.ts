@@ -130,6 +130,8 @@ export const memorySubpagesMessages = defineMessages("memorySubpages", {
   meetingUnderway: "{label} is underway.",
   meetingClose: "{label} is close.",
   meetingNext: "{label} is next.",
+  upcomingScheduleHeading: "Upcoming schedule",
+  upcomingScheduleLocation: "Location: {location}",
 
   // Carry a decision page.
   carryTitle: "Carry a decision",
@@ -153,6 +155,10 @@ export const memorySubpagesMessages = defineMessages("memorySubpages", {
   partYouWouldTell: "The part you would tell",
   meetingStoryLabel: "Meeting story",
   thisIsPartIWouldTell: "This is the part I would tell",
+  storyBeatScene: "You talked about {text}.",
+  storyBeatFinished: "You finished: {text}",
+  storyBeatOpen: "Still open: {text}",
+  storyBeatDecision: "You decided: {text}",
 
   // Turn to-dos into reminders page.
   remindersTitle: "Turn to-dos into reminders",
@@ -174,6 +180,7 @@ export const memorySubpagesMessages = defineMessages("memorySubpages", {
   },
   creatingReminders: "Creating reminders",
   createReminders: "Create reminders",
+  reminderInstructionTemplate: "From {meeting}, remind me:\n\n{text}",
 
   // Ask the recording page.
   askTitle: "Ask the recording",

@@ -43,6 +43,7 @@ import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { ComputeMeshSection } from "./compute-mesh-section";
 
 import {
   agentStatusSummary,
@@ -422,6 +423,14 @@ export function ComputerDetail({
           ) : null}
         </div>
       </Section>
+
+      {teamHubApi ? (
+        <ComputeMeshSection
+          computerId={computer.computer_id}
+          online={online}
+          teamHubApi={teamHubApi}
+        />
+      ) : null}
 
       <div className="divide-y divide-border/60 rounded-2xl bg-card shadow-outline">
         {displayStatus === "offline" ? null : (

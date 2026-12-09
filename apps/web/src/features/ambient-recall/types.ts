@@ -113,6 +113,7 @@ export interface SentinelSnapshot {
   readonly pausedUntil: string | null;
   readonly running: boolean;
   readonly activeSources: readonly SentinelSourceKind[];
+  readonly supportedSources?: readonly SentinelSourceKind[];
   readonly rules: readonly CompiledRule[];
   readonly stats: SentinelStats;
   readonly recentTriggers: readonly SentinelTriggerRecord[];

@@ -1,22 +1,10 @@
 import { EMPTY_SECTION_TEXT } from "@linger/knowledge-format/sections";
 
-import { formatMeetingWhen, meetingWhen } from "./meetings-calendar";
-import { parseMeetingSummary } from "./meeting-overview";
+import { type Translate, formatLocale, translate } from "@/i18n/language";
 
-const months = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
-] as const;
+import { formatMeetingWhen, meetingWhen } from "./meetings-calendar";
+import { memorySubpagesMessages as m } from "./memory-subpages.messages";
+import { parseMeetingSummary } from "./meeting-overview";
 
 /** To-dos from a meeting summary. "None observed." is not a to-do. */
 export function meetingTodoTexts(markdown: string): string[] {
@@ -34,10 +22,16 @@ export function meetingRemindersPath(tenantId: string, meetingId: string) {
   return `/t/${encodeURIComponent(tenantId)}/library/meeting-reminders?entry=${encodeURIComponent(meetingId)}`;
 }
 
-export function meetingReminderLabel(entry: { path: string; title: string }) {
+export function meetingReminderLabel(
+  entry: { path: string; title: string },
+  t: Translate = translate,
+  locale: string = formatLocale(),
+) {
   const when = meetingWhen(entry.path);
   return when
-    ? `Meeting ${formatMeetingWhen(when.date, when.time)}`
+    ? t(m.meetingNamed, {
+        when: formatMeetingWhen(when.date, when.time, t, locale),
+      })
     : entry.title;
 }
 
@@ -58,10 +52,28 @@ export function localValueToRunAt(value: string): string | null {
   return parsed.toISOString();
 }
 
-export function formatReminderWhen(value: string): string {
+export function formatReminderWhen(
+  value: string,
+  locale: string = formatLocale(),
+): string {
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/u.exec(value);
   if (!match) return value;
-  return `${months[Number(match[2]) - 1] ?? match[2]} ${Number(match[3])}, ${match[4]}:${match[5]}`;
+  const date = new Date(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]),
+    Number(match[4]),
+    Number(match[5]),
+  );
+  if (Number.isNaN(date.getTime())) return value;
+  const monthDay = new Intl.DateTimeFormat(locale, {
+    month: "short",
+    day: "numeric",
+  }).format(date);
+  if (locale.toLowerCase().startsWith("en")) {
+    return `${monthDay}, ${match[4]}:${match[5]}`;
+  }
+  return `${monthDay} ${match[4]}:${match[5]}`;
 }
 
 /** Routine name; the server keeps at most 120 characters. */
@@ -75,6 +87,10 @@ export function reminderName(text: string): string {
 export function reminderInstruction(
   meetingLabel: string,
   text: string,
+  t: Translate = translate,
 ): string {
-  return `From ${meetingLabel}, remind me:\n\n${text.trim()}`;
+  return t(m.reminderInstructionTemplate, {
+    meeting: meetingLabel,
+    text: text.trim(),
+  });
 }

@@ -41,6 +41,7 @@ import {
   useMeetingCoachState,
   usePinCoachCardMutation,
   usePlaybackControlMutation,
+  useResetMeetingCoachMutation,
   useToggleCoachQuietModeMutation,
 } from "./queries";
 import type {
@@ -540,6 +541,7 @@ function VoiceCompanionPageContent({
   const controlPlayback = usePlaybackControlMutation(client, scope);
   const toggleQuietMode = useToggleCoachQuietModeMutation(client, scope);
   const pinCoachCard = usePinCoachCardMutation(client, scope);
+  const resetCoach = useResetMeetingCoachMutation(client, scope);
 
   const backgroundBriefingRef = useRef<{
     readonly activeTab: PrimaryWorkspaceTab;
@@ -668,6 +670,14 @@ function VoiceCompanionPageContent({
       await pinCoachCard.mutateAsync({ cardId, pinned });
     } catch {
       // Surfaced via pinCoachCard.error.
+    }
+  }
+
+  async function handleResetCoach() {
+    try {
+      await resetCoach.mutateAsync();
+    } catch {
+      // Surfaced via resetCoach.error.
     }
   }
 
@@ -813,9 +823,15 @@ function VoiceCompanionPageContent({
               errorMessage={
                 formatError(toggleQuietMode.error) ??
                 formatError(pinCoachCard.error) ??
+                formatError(resetCoach.error) ??
                 formatError(coachQuery.error)
               }
-              isUpdating={toggleQuietMode.isPending || pinCoachCard.isPending}
+              isUpdating={
+                toggleQuietMode.isPending ||
+                pinCoachCard.isPending ||
+                resetCoach.isPending
+              }
+              onReset={handleResetCoach}
               onTogglePinCard={handleTogglePinCard}
               onToggleQuietMode={handleToggleQuietMode}
               state={coachQuery.data ?? FALLBACK_COACH_STATE}

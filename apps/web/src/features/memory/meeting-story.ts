@@ -1,3 +1,6 @@
+import { type Translate, translate } from "@/i18n/language";
+
+import { memorySubpagesMessages as m } from "./memory-subpages.messages";
 import { parseMeetingSummary } from "./meeting-overview";
 
 export interface StoryBeat {
@@ -38,9 +41,15 @@ export function meetingStoryBeats(markdown: string): StoryBeat[] {
   return beats;
 }
 
+export function formatStorySentence(beat: StoryBeat, t: Translate) {
+  if (beat.kind === "scene") return t(m.storyBeatScene, { text: beat.text });
+  if (beat.kind === "finished") {
+    return t(m.storyBeatFinished, { text: beat.text });
+  }
+  if (beat.kind === "open") return t(m.storyBeatOpen, { text: beat.text });
+  return t(m.storyBeatDecision, { text: beat.text });
+}
+
 export function storySentence(beat: StoryBeat) {
-  if (beat.kind === "scene") return `You talked about ${beat.text}.`;
-  if (beat.kind === "finished") return `You finished: ${beat.text}`;
-  if (beat.kind === "open") return `Still open: ${beat.text}`;
-  return `You decided: ${beat.text}`;
+  return formatStorySentence(beat, translate);
 }
