@@ -258,13 +258,19 @@ func verifyWikiRefreshRequestBudget(t *testing.T) {
 	}
 }
 
-// LLM Wiki takes at most 1,000 added, modified, and removed sources per
-// request. A larger change set, such as a 3,000-message mail import, is
-// admitted in batches: each refresh freezes the unchanged sources and the next
-// changes that fit, and a modified source left for later keeps its published
-// version so the following refresh still sees it as modified.
+// Full Wiki refreshes admit added and modified sources in bounded batches
+// (document.MaxWikiNightlyAdmittedChanges) so large backlogs, such as a
+// bulk mail import, settle incrementally: each refresh freezes the unchanged
+// sources and the next changes that fit, and a modified source left for later
+// keeps its published version so the following refresh still sees it as
+// modified.
 func verifyWikiRefreshSourceCountLimit(t *testing.T) {
 	ctx := t.Context()
+	batchSize := document.MaxWikiNightlyAdmittedChanges
+	initialTotal := batchSize + 1
+	lastDocID := fmt.Sprintf("document_count_%04d", initialTotal)
+	lastVerID := fmt.Sprintf("version_count_%04d", initialTotal)
+	lastVerB := fmt.Sprintf("version_count_%04d_b", initialTotal)
 	db, pool := newUnifiedWikiFixture(t, `
 		UPDATE agent_registrations SET agent_type='anotherme',receives_all_messages=true,represented_human_actor_id='actor_human_a'
 		WHERE actor_id='actor_agent_a';
@@ -279,7 +285,7 @@ func verifyWikiRefreshSourceCountLimit(t *testing.T) {
 		UPDATE documents SET current_version_id=replace(id,'document_','version_') WHERE id LIKE 'document_count_%';
 		INSERT INTO document_context_bindings(id,tenant_id,document_id,binding_kind,wiki_id,status)
 		SELECT 'binding_count_'||n,'tenant_document_a','document_count_'||lpad(n::text,4,'0'),'wiki_source','wiki_document_a','active'
-		FROM generate_series(1,$1::int) n;`, 1001)
+		FROM generate_series(1,$1::int) n;`, initialTotal)
 	service := wikiSourceExportService(t, pool, "revision")
 	request := func(key string) document.WikiRefreshResult {
 		t.Helper()
@@ -341,17 +347,17 @@ func verifyWikiRefreshSourceCountLimit(t *testing.T) {
 		}
 	}
 
-	// 1,001 added sources: the first 1,000 in document order.
+	// batchSize+1 added sources: the first batchSize in document order.
 	first := request("wiki-count-first")
 	// A batch that leaves changes out records it, so its settlement queues
 	// the next batch.
-	if count := frozenCount(first.ID); count != 1000 || addedWikiSources(t, db, first.ID) != 1000 || frozenVersion(first.ID, "document_count_1001") != "" ||
+	if count := frozenCount(first.ID); count != batchSize || addedWikiSources(t, db, first.ID) != batchSize || frozenVersion(first.ID, lastDocID) != "" ||
 		!deferred(first.ID) {
 		t.Fatalf("first batch frozen=%d deferred=%v", count, deferred(first.ID))
 	}
 	publish(first.ID, 1)
 	// The last source arrives, and one published source gains a version; both
-	// fit one refresh, which carries the 999 unchanged sources along.
+	// fit one refresh, which carries the unchanged sources along.
 	if _, err := db.ExecContext(ctx, `
 		INSERT INTO document_versions(id,tenant_id,document_id,version_number,filename,representation_format,media_type,
 			size_bytes,sha256,content_object_id,source,created_by_actor_id)
@@ -361,43 +367,43 @@ func verifyWikiRefreshSourceCountLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := request("wiki-count-second")
-	if count := frozenCount(second.ID); count != 1001 || addedWikiSources(t, db, second.ID) != 1 ||
+	if count := frozenCount(second.ID); count != initialTotal || addedWikiSources(t, db, second.ID) != 1 ||
 		frozenVersion(second.ID, "document_count_0001") != "version_count_0001_b" ||
-		frozenVersion(second.ID, "document_count_1001") != "version_count_1001" || deferred(second.ID) {
+		frozenVersion(second.ID, lastDocID) != lastVerID || deferred(second.ID) {
 		t.Fatalf("second batch frozen=%d", count)
 	}
 	publish(second.ID, 2)
-	// 1,000 new sources sorting before a modified one: the modified source
+	// batchSize new sources sorting before a modified one: the modified source
 	// misses the batch and keeps its published version.
 	if _, err := db.ExecContext(ctx, `
 		INSERT INTO documents(id,tenant_id,title,format,owner_actor_id,owner_actor_kind,creator_actor_id,creator_actor_kind,status)
 		SELECT 'document_count_0000_'||lpad(n::text,4,'0'),'tenant_document_a','Early '||n,'plain_text','actor_human_a','human','actor_human_a','human','active'
-		FROM generate_series(1,1000) n;
+		FROM generate_series(1,$1::int) n;
 		INSERT INTO document_versions(id,tenant_id,document_id,version_number,filename,representation_format,media_type,
 			size_bytes,sha256,content_object_id,source,created_by_actor_id)
 		SELECT 'version_count_0000_'||lpad(n::text,4,'0'),'tenant_document_a','document_count_0000_'||lpad(n::text,4,'0'),1,'early-'||n||'.txt','plain_text','text/plain',
 			1,repeat('a',64),'object_early_'||n,'ordinary_upload','actor_human_a'
-		FROM generate_series(1,1000) n;
+		FROM generate_series(1,$1::int) n;
 		UPDATE documents SET current_version_id=replace(id,'document_','version_') WHERE id LIKE 'document_count_0000_%';
 		INSERT INTO document_context_bindings(id,tenant_id,document_id,binding_kind,wiki_id,status)
 		SELECT 'binding_early_'||n,'tenant_document_a','document_count_0000_'||lpad(n::text,4,'0'),'wiki_source','wiki_document_a','active'
-		FROM generate_series(1,1000) n;
+		FROM generate_series(1,$1::int) n;
 		INSERT INTO document_versions(id,tenant_id,document_id,version_number,filename,representation_format,media_type,
 			size_bytes,sha256,content_object_id,source,created_by_actor_id)
-		VALUES('version_count_1001_b','tenant_document_a','document_count_1001',2,'count-1001.txt','plain_text','text/plain',
-			1,repeat('b',64),'object_count_1001b','ordinary_upload','actor_human_a');
-		UPDATE documents SET current_version_id='version_count_1001_b' WHERE id='document_count_1001'`); err != nil {
+		VALUES($2,'tenant_document_a',$3,2,'count-last.txt','plain_text','text/plain',
+			1,repeat('b',64),'object_count_lastb','ordinary_upload','actor_human_a');
+		UPDATE documents SET current_version_id=$2 WHERE id=$3`, batchSize, lastVerB, lastDocID); err != nil {
 		t.Fatal(err)
 	}
 	third := request("wiki-count-third")
-	if count := frozenCount(third.ID); count != 2001 || addedWikiSources(t, db, third.ID) != 1000 ||
-		frozenVersion(third.ID, "document_count_1001") != "version_count_1001" || !deferred(third.ID) {
-		t.Fatalf("third batch frozen=%d version=%s", count, frozenVersion(third.ID, "document_count_1001"))
+	if count := frozenCount(third.ID); count != initialTotal+batchSize || addedWikiSources(t, db, third.ID) != batchSize ||
+		frozenVersion(third.ID, lastDocID) != lastVerID || !deferred(third.ID) {
+		t.Fatalf("third batch frozen=%d version=%s", count, frozenVersion(third.ID, lastDocID))
 	}
 	publish(third.ID, 3)
 	fourth := request("wiki-count-fourth")
-	if count := frozenCount(fourth.ID); count != 2001 || addedWikiSources(t, db, fourth.ID) != 0 ||
-		frozenVersion(fourth.ID, "document_count_1001") != "version_count_1001_b" || deferred(fourth.ID) {
+	if count := frozenCount(fourth.ID); count != initialTotal+batchSize || addedWikiSources(t, db, fourth.ID) != 0 ||
+		frozenVersion(fourth.ID, lastDocID) != lastVerB || deferred(fourth.ID) {
 		t.Fatalf("fourth batch frozen=%d", count)
 	}
 }

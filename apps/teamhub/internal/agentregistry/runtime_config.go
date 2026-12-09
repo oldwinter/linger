@@ -218,24 +218,56 @@ func ProjectAgentRuntimeConfigSnapshotWithMCPServers(
 }
 
 // AnotherMePlacements lists where each Human's Another Me runs, so Agent
-// Service can run a Human's background model calls on that Computer.
+// Service can run a Human's background model calls on that Computer, along with
+// any active per-workload routing overrides configured by the Human.
 func (s *Service) AnotherMePlacements(ctx context.Context, filter store.ListAnotherMePlacementsParams) (teamhubinternal.AnotherMePlacementList, error) {
 	rows, err := s.queries.ListAnotherMePlacements(ctx, filter)
 	if err != nil {
 		return teamhubinternal.AnotherMePlacementList{}, err
 	}
+	overrideRows, err := s.queries.ListActiveSystemModelRouteOverrides(ctx, store.ListActiveSystemModelRouteOverridesParams(filter))
+	if err != nil {
+		return teamhubinternal.AnotherMePlacementList{}, err
+	}
+	overridesByOwner := make(map[string]map[string]teamhubinternal.SystemModelRouteOverride)
+	for _, row := range overrideRows {
+		ownerKey := anotherMeOwnerKey(row.TenantID, row.OwnerActorID)
+		byKind := overridesByOwner[ownerKey]
+		if byKind == nil {
+			byKind = make(map[string]teamhubinternal.SystemModelRouteOverride)
+			overridesByOwner[ownerKey] = byKind
+		}
+		override := teamhubinternal.SystemModelRouteOverride{
+			ComputerId:       row.ComputerID,
+			LocalRuntimeType: teamhubinternal.LocalRuntimeType(row.LocalRuntimeType),
+		}
+		if model := strings.TrimSpace(row.RuntimeModel); model != "" {
+			override.RuntimeModel = &model
+		}
+		if effort := teamhubinternal.SystemModelReasoningEffort(strings.TrimSpace(row.RuntimeReasoningEffort)); effort.Valid() {
+			override.RuntimeReasoningEffort = &effort
+		}
+		byKind[row.WorkloadKind] = override
+	}
+
 	response := teamhubinternal.AnotherMePlacementList{Items: make([]teamhubinternal.AnotherMePlacement, 0, len(rows))}
 	for _, row := range rows {
 		var runtimeModel *string
 		if model := strings.TrimSpace(row.RuntimeModel); model != "" {
 			runtimeModel = &model
 		}
+		var workloadOverrides *map[string]teamhubinternal.SystemModelRouteOverride
+		if byKind := overridesByOwner[anotherMeOwnerKey(row.TenantID, row.OwnerActorID)]; len(byKind) > 0 {
+			copyMap := byKind
+			workloadOverrides = &copyMap
+		}
 		response.Items = append(response.Items, teamhubinternal.AnotherMePlacement{
 			TenantId: row.TenantID, OwnerActorId: row.OwnerActorID, AgentId: row.AgentID,
 			AgentActorId: row.AgentActorID, ComputerId: row.ComputerID,
-			LocalRuntimeType: teamhubinternal.LocalRuntimeType(row.LocalRuntimeType),
-			RuntimeModel:     runtimeModel,
-			Status:           teamhubinternal.AnotherMePlacementStatus(row.Status),
+			LocalRuntimeType:  teamhubinternal.LocalRuntimeType(row.LocalRuntimeType),
+			RuntimeModel:      runtimeModel,
+			Status:            teamhubinternal.AnotherMePlacementStatus(row.Status),
+			WorkloadOverrides: workloadOverrides,
 		})
 	}
 	return response, nil

@@ -36,6 +36,11 @@ const wikiRefreshOperation = "document.wiki.refresh"
 const (
 	maxWikiPages                  = 10000
 	maxWikiCandidateSourceChanges = 1000
+	// MaxWikiNightlyAdmittedChanges bounds how many added or modified sources
+	// a single full refresh admits at once so large source backlogs (such as a
+	// bulk mail import) publish incrementally via sources_deferred follow-ups
+	// instead of discarding all progress on a mid-run failure.
+	MaxWikiNightlyAdmittedChanges = 50
 )
 
 // wikiCandidateItemBytesSQL estimates one source or base page in the encoded
@@ -1241,6 +1246,10 @@ func admitNightlyWikiRefresh(ctx context.Context, tx pgx.Tx, admission wikiRefre
 	if err := startWikiRefresh(ctx, tx, admission); err != nil {
 		return "", err
 	}
+	maxAdmitted := maxWikiCandidateSourceChanges - removedSources
+	if maxAdmitted > MaxWikiNightlyAdmittedChanges {
+		maxAdmitted = MaxWikiNightlyAdmittedChanges
+	}
 	// Freeze the unchanged sources and, in source order, the added and
 	// modified ones that fit the change and byte budgets. A modified source
 	// outside the batch keeps its published version and an added one waits.
@@ -1268,7 +1277,7 @@ func admitNightlyWikiRefresh(ctx context.Context, tx pgx.Tx, admission wikiRefre
 	WHERE changed.source_id IS NULL OR (changed.position<=$4 AND changed.request_bytes<=$5)
 	   OR source.published_version_id IS NOT NULL
 	ORDER BY source.source_id`, admission.RefreshID, wikiID, tenantID,
-		maxWikiCandidateSourceChanges-removedSources, maxWikiCandidateRequestBytes-basePageBytes); err != nil {
+		maxAdmitted, maxWikiCandidateRequestBytes-basePageBytes); err != nil {
 		return "", err
 	}
 	// LLM Wiki refuses a request without changes. When only added or modified

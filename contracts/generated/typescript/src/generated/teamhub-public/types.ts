@@ -571,6 +571,51 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/system-model-routes": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List system and background workload model routes for the current Human.
+     * @description Returns every built-in system and background workload (Wiki generation, nightly Wiki lint, Personal Memory, Profile and Insights, Voice and Meetings, and Tool Permission Review), its configured mode (follow Another Me or custom override), and its currently effective Local Computer Runtime and model.
+     */
+    get: operations["listSystemModelRoutes"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/system-model-routes/{workloadKind}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        workloadKind: components["schemas"]["SystemWorkloadKind"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /**
+     * Update one system or background workload's model route.
+     * @description Switches a built-in workload between following Another Me's Runtime and targeting a specific Local Computer, Runtime, model, and optional reasoning effort owned by the signed-in Human.
+     */
+    put: operations["putSystemModelRoute"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/agents/{agentId}/avatar-image": {
     parameters: {
       query?: never;
@@ -8600,6 +8645,69 @@ export interface components {
       background_failure?: components["schemas"]["AnotherMeBackgroundFailure"];
       placement_blocker?: components["schemas"]["AnotherMePlacementBlocker"];
     };
+    /** @enum {string} */
+    SystemModelReasoningEffort: "none" | "low" | "medium" | "high";
+    SystemModelRouteAnotherMeSummary: {
+      agent_actor_id?: components["schemas"]["Id"];
+      computer_id: components["schemas"]["Id"];
+      computer_name?: string;
+      local_runtime_type: components["schemas"]["LocalRuntimeType"];
+      runtime_model?: string;
+      runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+    };
+    /**
+     * @description Built-in system or background model workload that inherits Another Me's Local Computer Runtime by default and may be routed independently.
+     * @enum {string}
+     */
+    SystemWorkloadKind:
+      | "wiki"
+      | "wiki_lint"
+      | "memory"
+      | "profile_insight"
+      | "voice"
+      | "approval";
+    /** @enum {string} */
+    SystemModelRouteMode: "follow_another_me" | "custom";
+    SystemModelRouteOverride: {
+      computer_id: components["schemas"]["Id"];
+      local_runtime_type: components["schemas"]["LocalRuntimeType"];
+      runtime_model?: string;
+      runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+    };
+    /**
+     * @description Where the effective runtime target comes from: Another Me's placement, this workload's custom override, or an automatic fallback to Another Me when the custom target is unavailable.
+     * @enum {string}
+     */
+    SystemModelRouteSource: "another_me" | "custom" | "another_me_fallback";
+    /** @enum {string} */
+    SystemModelRouteFallbackReason: "computer_missing" | "computer_removed";
+    SystemModelRouteEffective: {
+      computer_id: components["schemas"]["Id"];
+      computer_name?: string;
+      local_runtime_type: components["schemas"]["LocalRuntimeType"];
+      runtime_model?: string;
+      runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      source: components["schemas"]["SystemModelRouteSource"];
+      fallback_reason?: components["schemas"]["SystemModelRouteFallbackReason"];
+    };
+    SystemModelRouteItem: {
+      workload_kind: components["schemas"]["SystemWorkloadKind"];
+      mode: components["schemas"]["SystemModelRouteMode"];
+      configured?: components["schemas"]["SystemModelRouteOverride"];
+      effective?: components["schemas"]["SystemModelRouteEffective"];
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    SystemModelRouteList: {
+      another_me?: components["schemas"]["SystemModelRouteAnotherMeSummary"];
+      items: components["schemas"]["SystemModelRouteItem"][];
+    };
+    UpdateSystemModelRouteRequest: {
+      mode: components["schemas"]["SystemModelRouteMode"];
+      computer_id?: components["schemas"]["Id"];
+      local_runtime_type?: components["schemas"]["LocalRuntimeType"];
+      runtime_model?: string;
+      runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+    };
     TenantAgentAvatarUpdateRequest: {
       avatar_key: string;
       /** @description JPEG, PNG, or WebP data URL. An empty string removes the uploaded image; omitting it keeps the current image. */
@@ -13373,13 +13481,14 @@ export interface components {
      */
     PersonalWikiState: "idle" | "refreshing" | "failed";
     /**
-     * @description Actionable cause of the latest failed refresh when known: computer_offline, runtime_incompatible, runtime_auth_required, or runtime_unavailable.
+     * @description Actionable cause of the latest failed refresh when known: computer_offline, runtime_incompatible, runtime_auth_required, runtime_rate_limited, or runtime_unavailable.
      * @enum {string}
      */
     PersonalWikiFailureReason:
       | "computer_offline"
       | "runtime_incompatible"
       | "runtime_auth_required"
+      | "runtime_rate_limited"
       | "runtime_unavailable";
     /**
      * @description Lifecycle status of the latest Wiki refresh row.
@@ -13404,6 +13513,7 @@ export interface components {
       | "computer_offline"
       | "runtime_incompatible"
       | "runtime_auth_required"
+      | "runtime_rate_limited"
       | "runtime_unavailable";
     PersonalWikiDiagnosticsLatestRefresh: {
       id: components["schemas"]["Id"];
@@ -18975,6 +19085,60 @@ export interface operations {
           "application/json": components["schemas"]["AnotherMe"];
         };
       };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listSystemModelRoutes: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current system workload routing configuration and effective targets. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SystemModelRouteList"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  putSystemModelRoute: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        workloadKind: components["schemas"]["SystemWorkloadKind"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateSystemModelRouteRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated system workload route and resolved effective target. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SystemModelRouteItem"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
     };

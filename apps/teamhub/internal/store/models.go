@@ -2277,6 +2277,18 @@ type SkillManifest struct {
 	State            string             `json:"state"`
 }
 
+type SystemModelRoute struct {
+	TenantID               string             `json:"tenant_id"`
+	OwnerActorID           string             `json:"owner_actor_id"`
+	WorkloadKind           string             `json:"workload_kind"`
+	Mode                   string             `json:"mode"`
+	ComputerID             pgtype.Text        `json:"computer_id"`
+	LocalRuntimeType       pgtype.Text        `json:"local_runtime_type"`
+	RuntimeModel           pgtype.Text        `json:"runtime_model"`
+	RuntimeReasoningEffort pgtype.Text        `json:"runtime_reasoning_effort"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+}
+
 type TaskAttempt struct {
 	ID                   string             `json:"id"`
 	TaskID               string             `json:"task_id"`

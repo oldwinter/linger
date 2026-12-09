@@ -2758,4 +2758,214 @@ describe("runtime-model-call reliability hardening", () => {
       name: "TimeoutError",
     });
   });
+
+  it("routes workloads through per-workload overrides while keeping unoverridden workloads on Another Me", async () => {
+    const onBackgroundOutcome = vi.fn();
+    const aliceWithOverrides: ModelPlacement = {
+      ...alice,
+      runtimeType: "antigravity",
+      model: "gemini-4-neon",
+      workloadOverrides: {
+        wiki: {
+          computerId: "computer_worker",
+          runtimeType: "codex",
+          model: "gpt-5.4",
+          reasoningEffort: "medium",
+        },
+        wiki_lint: {
+          computerId: "computer_worker",
+          runtimeType: "claude",
+          model: "claude-sonnet-4-6",
+        },
+      },
+    };
+    const { modelCall, invokeModel } = setup({
+      placements: [aliceWithOverrides],
+      onBackgroundOutcome,
+      runtimeModels: (computerId, runtimeType) => {
+        if (computerId === "computer_worker" && runtimeType === "codex") {
+          return [
+            {
+              id: "gpt-5.4",
+              runtimeModel: "gpt-5.4",
+              isDefault: true,
+              contextWindow: 400_000,
+              reasoningEfforts: ["low", "medium", "high"],
+            },
+          ];
+        }
+        if (computerId === "computer_worker" && runtimeType === "claude") {
+          return [
+            {
+              id: "claude-sonnet-4-6",
+              runtimeModel: "claude-sonnet-4-6",
+              isDefault: true,
+              contextWindow: 200_000,
+            },
+          ];
+        }
+        return [
+          {
+            id: "gemini-4-neon",
+            runtimeModel: "gemini-4-neon",
+            isDefault: true,
+            contextWindow: 1_000_000,
+          },
+        ];
+      },
+    });
+
+    // Context window for Wiki uses the overridden Codex model (400k), not Another Me's 1M.
+    await expect(
+      modelCall.contextWindow?.({
+        anotherMe: {
+          tenantId: alice.tenantId,
+          agentActorId: alice.agentActorId!,
+        },
+        workloadKind: "wiki",
+      }),
+    ).resolves.toBe(400_000);
+
+    // Wiki chain routes to computer_worker + codex + gpt-5.4 + medium effort.
+    await modelCall.chain(
+      {
+        kind: "wiki",
+        key: "wiki:override",
+        anotherMe: {
+          tenantId: alice.tenantId,
+          agentActorId: alice.agentActorId!,
+        },
+      },
+      (chain) =>
+        chain.call({
+          step: "route",
+          input: "route evidence",
+          schemaName: "answer",
+          outputSchema: schema,
+        }),
+    );
+    expect(invokeModel).toHaveBeenLastCalledWith(
+      "computer_worker",
+      expect.objectContaining({
+        runtimeType: "codex",
+        model: "gpt-5.4",
+        reasoningEffort: "medium",
+      }),
+    );
+    // Custom-routed workload outcomes are not charged to Another Me's background failure tracker.
+    expect(onBackgroundOutcome).not.toHaveBeenCalled();
+
+    // Explicit wiki_lint override honors user's cloud choice even when caller passes localOnly: true.
+    await modelCall.call({
+      kind: "wiki",
+      key: "wiki:lint:override",
+      owner: alice,
+      workloadKind: "wiki_lint",
+      preferHeterogeneousFrom: {
+        runtimeType: "codex",
+        modelId: "gpt-5.4",
+        localOnly: true,
+      },
+      input: "lint page",
+      schemaName: "answer",
+      outputSchema: schema,
+    });
+    expect(invokeModel).toHaveBeenLastCalledWith(
+      "computer_worker",
+      expect.objectContaining({
+        runtimeType: "claude",
+        model: "claude-sonnet-4-6",
+      }),
+    );
+
+    // Unoverridden memory workload continues to follow Another Me.
+    await modelCall.call({
+      kind: "memory",
+      key: "memory:default",
+      owner: alice,
+      input: "extract memory",
+      schemaName: "answer",
+      outputSchema: schema,
+    });
+    expect(invokeModel).toHaveBeenLastCalledWith(
+      "computer_alice",
+      expect.objectContaining({
+        runtimeType: "antigravity",
+        model: "gemini-4-neon",
+      }),
+    );
+    expect(onBackgroundOutcome).toHaveBeenCalledOnce();
+  });
+
+  it("marks rate_limited outcomes without tight retry hammering", async () => {
+    const { modelCall, invokeModel } = setup({
+      placements: [alice],
+      outcomes: [
+        {
+          outcome: "rate_limited",
+          reason: "HTTP 429 quota reached",
+          duration_ms: 15,
+        },
+      ],
+    });
+    const err = await modelCall
+      .call({
+        kind: "wiki",
+        key: "wiki:rate-limited",
+        owner: alice,
+        input: "test",
+        schemaName: "answer",
+        outputSchema: schema,
+      })
+      .catch((caught: unknown) => caught);
+    expect(err).toBeInstanceOf(ModelCallError);
+    expect((err as ModelCallError).rateLimited).toBe(true);
+    expect(invokeModel).toHaveBeenCalledTimes(1);
+  });
+
+  it("parses workload_overrides from TeamHub Another Me placements responses", async () => {
+    const mockFetch = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        items: [
+          {
+            tenant_id: "tenant_1",
+            owner_actor_id: "alice",
+            agent_id: "agent_alice",
+            agent_actor_id: "another_me_alice",
+            computer_id: "computer_alice",
+            local_runtime_type: "antigravity",
+            runtime_model: "gemini-4-neon",
+            status: "active",
+            workload_overrides: {
+              wiki: {
+                computer_id: "computer_worker",
+                local_runtime_type: "codex",
+                runtime_model: "gpt-5.4",
+                runtime_reasoning_effort: "medium",
+              },
+              ignored_unknown: {
+                computer_id: "computer_worker",
+                local_runtime_type: "codex",
+              },
+            },
+          },
+        ],
+      }),
+    );
+    const source = createTeamHubAnotherMePlacementSource({
+      baseUrl: "http://teamhub.test",
+      serviceToken: "tok",
+      fetch: mockFetch,
+    });
+    const list = await source(alice);
+    expect(list).toHaveLength(1);
+    expect(list[0]?.workloadOverrides).toEqual({
+      wiki: {
+        computerId: "computer_worker",
+        runtimeType: "codex",
+        model: "gpt-5.4",
+        reasoningEffort: "medium",
+      },
+    });
+  });
 });

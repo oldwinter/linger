@@ -402,7 +402,7 @@ func LoadWikiRefreshDiagnostics(ctx context.Context, tx pgx.Tx, tenantID, ownerA
 // reasons exposed on the Personal Wiki status response.
 func personalWikiFailureReason(code string) string {
 	switch code {
-	case "computer_offline", "runtime_incompatible", "runtime_auth_required", "runtime_unavailable":
+	case "computer_offline", "runtime_incompatible", "runtime_auth_required", "runtime_rate_limited", "runtime_unavailable":
 		return code
 	default:
 		return ""

@@ -221,6 +221,8 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/look-around/suggestions/:suggestionId/dismiss", nil, session, a.dismissAgentLookAroundSuggestion),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/look-around/suggestions/:suggestionId/snooze", nil, session, a.snoozeAgentLookAroundSuggestion),
 		route(http.MethodGet, "/v0/tenants/:tenantId/another-me", nil, session, a.getAnotherMe),
+		route(http.MethodGet, "/v0/tenants/:tenantId/system-model-routes", nil, session, a.listSystemModelRoutes),
+		route(http.MethodPut, "/v0/tenants/:tenantId/system-model-routes/:workloadKind", nil, session, a.putSystemModelRoute),
 		route(http.MethodGet, "/v0/tenants/:tenantId/connectors/google-direct", nil, session, a.getGoogleDirectOAuthConfig),
 		route(http.MethodPut, "/v0/tenants/:tenantId/connectors/google-direct", nil, session, a.saveGoogleDirectOAuthConfig),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/connectors/google-direct", nil, session, a.deleteGoogleDirectOAuthConfig),

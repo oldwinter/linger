@@ -28,6 +28,8 @@ import {
   type ModelCallUsageReport,
   type ModelOwner,
   type ModelPlacement,
+  type SystemWorkloadKind,
+  type WorkloadRouteOverride,
 } from "./runtime-model-call-teamhub.js";
 import { redactSensitiveText } from "./sensitive-text.js";
 import { truncateUtf16 } from "./text-truncate.js";
@@ -48,6 +50,8 @@ export {
   type ModelCallUsageReport,
   type ModelOwner,
   type ModelPlacement,
+  type SystemWorkloadKind,
+  type WorkloadRouteOverride,
 };
 
 /**
@@ -99,6 +103,9 @@ export interface ModelTarget {
   readonly anotherMe?: AnotherMeActor;
   /** Prefers a ready model from a different model family than the original compiler. */
   readonly preferHeterogeneousFrom?: HeterogeneousModelPreference;
+  /** Optional explicit system workload group for per-workload routing overrides
+   * (for example `wiki_lint` vs `wiki`). When omitted, inferred from `kind`. */
+  readonly workloadKind?: SystemWorkloadKind;
 }
 
 /** What one call asks the model. */
@@ -315,6 +322,8 @@ export class ModelCallError extends Error {
   /** The Daemon stopped the call because its connection closed, it began
    * shutting down, or the caller cancelled it; the Runtime did not fail. */
   readonly canceled?: boolean;
+  /** The Runtime reported structured rate-limit / quota exhaustion. */
+  readonly rateLimited?: boolean;
 
   constructor(
     readonly kind: ModelCallErrorKind,
@@ -326,6 +335,7 @@ export class ModelCallError extends Error {
       readonly sessionInstanceId?: string;
       readonly runtimeOutcome?: ModelCallRuntimeOutcome;
       readonly canceled?: boolean;
+      readonly rateLimited?: boolean;
     },
   ) {
     super(message, options);
@@ -335,6 +345,7 @@ export class ModelCallError extends Error {
     this.sessionInstanceId = options?.sessionInstanceId;
     this.runtimeOutcome = options?.runtimeOutcome;
     if (options?.canceled) this.canceled = true;
+    if (options?.rateLimited) this.rateLimited = true;
   }
 }
 
@@ -620,6 +631,7 @@ interface ChainAdmission {
   readonly avoidFamily?: string;
   readonly placementCacheKey?: string;
   readonly batchKey?: string;
+  readonly overridden?: boolean;
   acquire(key: string, signal: AbortSignal): Promise<ModelLease>;
   releaseUnused(outcome: string): void;
 }
@@ -688,6 +700,62 @@ interface Entry {
   /** Where the latest attempt ran; absent when it never reached the
    * Runtime, such as while the background backoff holds it back. */
   placement?: ModelPlacement;
+  /** True when this call used an owner-configured per-workload override rather
+   * than Another Me's own Runtime. */
+  overridden?: boolean;
+}
+
+export function workloadKindForModelCall(
+  kind: ModelCallKind,
+  explicit?: SystemWorkloadKind,
+): SystemWorkloadKind | undefined {
+  if (explicit) return explicit;
+  switch (kind) {
+    case "wiki":
+      return "wiki";
+    case "memory":
+      return "memory";
+    case "profile":
+    case "insight":
+      return "profile_insight";
+    case "meeting_notes":
+    case "voice_ask":
+      return "voice";
+    case "approval":
+      return "approval";
+    case "agent_memory":
+      return undefined;
+  }
+}
+
+function applyWorkloadOverride(
+  placement: ModelPlacement,
+  kind: ModelCallKind | undefined,
+  target: ModelTarget,
+): { readonly placement: ModelPlacement; readonly overridden: boolean } {
+  if (target.placement) return { placement, overridden: false };
+  const workload =
+    target.workloadKind ?? (kind ? workloadKindForModelCall(kind) : undefined);
+  if (!workload) return { placement, overridden: false };
+  const override = placement.workloadOverrides?.[workload];
+  if (!override) return { placement, overridden: false };
+  const {
+    model: _baseModel,
+    reasoningEffort: _baseEffort,
+    ...rest
+  } = placement;
+  return {
+    overridden: true,
+    placement: {
+      ...rest,
+      computerId: override.computerId,
+      runtimeType: override.runtimeType,
+      ...(override.model ? { model: override.model } : {}),
+      ...(override.reasoningEffort
+        ? { reasoningEffort: override.reasoningEffort }
+        : {}),
+    },
+  };
 }
 
 function targetOf(request: ModelTarget): ModelTarget {
@@ -698,6 +766,7 @@ function targetOf(request: ModelTarget): ModelTarget {
     ...(request.preferHeterogeneousFrom
       ? { preferHeterogeneousFrom: request.preferHeterogeneousFrom }
       : {}),
+    ...(request.workloadKind ? { workloadKind: request.workloadKind } : {}),
   };
 }
 
@@ -856,10 +925,10 @@ export function createRuntimeModelCall(
       const lookupSignal = signal
         ? AbortSignal.any([signal, state.stopped.signal])
         : state.stopped.signal;
-      let placement: ModelPlacement;
+      let basePlacement: ModelPlacement;
       let cacheKey: string | undefined;
       try {
-        ({ placement, key: cacheKey } = await resolvePlacement(
+        ({ placement: basePlacement, key: cacheKey } = await resolvePlacement(
           state,
           target,
           lookupSignal,
@@ -873,10 +942,15 @@ export function createRuntimeModelCall(
         });
         return undefined;
       }
+      const { placement, overridden } = applyWorkloadOverride(
+        basePlacement,
+        undefined,
+        target,
+      );
       const { offline, model } = resolveTarget(
         options.gateway,
         placement,
-        target.preferHeterogeneousFrom,
+        overridden ? undefined : target.preferHeterogeneousFrom,
       );
       // Work sized for the default window could outgrow the model once the
       // Computer is back, so an offline Computer fails it now.
@@ -1443,14 +1517,25 @@ async function invokeAttempt(
   const { call } = entry;
   const signal = entry.controller.signal;
   entry.placement = undefined;
-  const { placement, key: resolvedKey } = await resolvePlacement(
+  entry.overridden = undefined;
+  const { placement: basePlacement, key: resolvedKey } = await resolvePlacement(
     state,
     call.target,
     signal,
   );
+  const { placement, overridden: callOverridden } = applyWorkloadOverride(
+    basePlacement,
+    call.kind,
+    call.target,
+  );
+  const overridden = entry.chain?.overridden ?? callOverridden;
   const key = resolvedKey ?? entry.chain?.placementCacheKey;
   const preference = call.target.preferHeterogeneousFrom;
-  const resolved = resolveTarget(state.options.gateway, placement, preference);
+  const resolved = resolveTarget(
+    state.options.gateway,
+    placement,
+    overridden ? undefined : preference,
+  );
   if (resolved.localOnlyBlocked && !entry.chain) {
     throw new ModelCallError(
       "runtime_unavailable",
@@ -1489,6 +1574,7 @@ async function invokeAttempt(
     claimedProbe = admission.claimedProbe;
   }
   entry.placement = placement;
+  entry.overridden = overridden;
   const startedAt = state.now();
   const callLog = state.options.callLog;
   callLog?.started({
@@ -1519,7 +1605,7 @@ async function invokeAttempt(
       ...(wireModel ? { model: wireModel } : {}),
       mode: call.mode,
       reasoningEffort: resolveModelCallEffort(
-        call.effort ?? "low",
+        placement.reasoningEffort ?? call.effort ?? "low",
         policy.interactive,
         targetModel,
       ),
@@ -1782,7 +1868,13 @@ async function executeCall(
       if (!(error instanceof ModelCallError)) throw error;
       // It queues again at once behind the work it yielded to.
       if (error.kind === "yielded") continue;
-      if (!retryableKinds.has(error.kind) || attempt >= attempts) throw error;
+      // Do not hammer an endpoint that reported structured rate-limit / quota exhaustion.
+      if (
+        error.rateLimited ||
+        !retryableKinds.has(error.kind) ||
+        attempt >= attempts
+      )
+        throw error;
       attempt += 1;
       await sleep(RETRY_DELAY_MS, signal);
     }
@@ -1860,6 +1952,7 @@ function reportBackgroundOutcome(
   const { call, placement } = entry;
   if (
     !report ||
+    entry.overridden ||
     !placement?.agentActorId ||
     modelCallPolicies[call.kind].interactive
   )
@@ -2076,15 +2169,17 @@ async function runModelChain<T>(
   };
   try {
     controller.signal.throwIfAborted();
-    const { placement, key: placementCacheKey } = await resolvePlacement(
-      state,
+    const { placement: basePlacement, key: placementCacheKey } =
+      await resolvePlacement(state, targetOf(spec), controller.signal);
+    const { placement, overridden } = applyWorkloadOverride(
+      basePlacement,
+      spec.kind,
       targetOf(spec),
-      controller.signal,
     );
     const resolved = resolveTarget(
       state.options.gateway,
       placement,
-      spec.preferHeterogeneousFrom,
+      overridden ? undefined : spec.preferHeterogeneousFrom,
     );
     if (resolved.localOnlyBlocked) {
       throw new ModelCallError(
@@ -2138,6 +2233,7 @@ async function runModelChain<T>(
         : {}),
       ...(placementCacheKey !== undefined ? { placementCacheKey } : {}),
       ...(batchKey ? { batchKey } : {}),
+      ...(overridden ? { overridden } : {}),
       acquire(key, signal) {
         if (!initialPlace) return acquire(key, signal);
         const place = initialPlace;
@@ -2278,6 +2374,7 @@ function outcomeFailure(
       return new ModelCallError(
         "failed",
         `Model invocation rate limited${reason}`,
+        { rateLimited: true },
       );
     case "failed":
       if (outcome.session_mismatch === true) {

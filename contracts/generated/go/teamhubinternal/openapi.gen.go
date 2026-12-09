@@ -2534,6 +2534,30 @@ func (e StoredAgentRuntimeInputSteerOutcome) Valid() bool {
 	}
 }
 
+// Defines values for SystemModelReasoningEffort.
+const (
+	SystemModelReasoningEffortHigh   SystemModelReasoningEffort = "high"
+	SystemModelReasoningEffortLow    SystemModelReasoningEffort = "low"
+	SystemModelReasoningEffortMedium SystemModelReasoningEffort = "medium"
+	SystemModelReasoningEffortNone   SystemModelReasoningEffort = "none"
+)
+
+// Valid indicates whether the value is a known member of the SystemModelReasoningEffort enum.
+func (e SystemModelReasoningEffort) Valid() bool {
+	switch e {
+	case SystemModelReasoningEffortHigh:
+		return true
+	case SystemModelReasoningEffortLow:
+		return true
+	case SystemModelReasoningEffortMedium:
+		return true
+	case SystemModelReasoningEffortNone:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for TaskAttemptSummaryStatus.
 const (
 	TaskAttemptSummaryStatusPassed  TaskAttemptSummaryStatus = "passed"
@@ -3157,22 +3181,22 @@ func (e WorkItemKind) Valid() bool {
 
 // Defines values for WorkItemPriority.
 const (
-	High   WorkItemPriority = "high"
-	Low    WorkItemPriority = "low"
-	Medium WorkItemPriority = "medium"
-	Urgent WorkItemPriority = "urgent"
+	WorkItemPriorityHigh   WorkItemPriority = "high"
+	WorkItemPriorityLow    WorkItemPriority = "low"
+	WorkItemPriorityMedium WorkItemPriority = "medium"
+	WorkItemPriorityUrgent WorkItemPriority = "urgent"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemPriority enum.
 func (e WorkItemPriority) Valid() bool {
 	switch e {
-	case High:
+	case WorkItemPriorityHigh:
 		return true
-	case Low:
+	case WorkItemPriorityLow:
 		return true
-	case Medium:
+	case WorkItemPriorityMedium:
 		return true
-	case Urgent:
+	case WorkItemPriorityUrgent:
 		return true
 	default:
 		return false
@@ -4115,6 +4139,9 @@ type AnotherMePlacement struct {
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id `json:"tenant_id"`
+
+	// WorkloadOverrides Optional per-workload routing overrides configured by the Human. Omitted workloads inherit Another Me's placement.
+	WorkloadOverrides *map[string]SystemModelRouteOverride `json:"workload_overrides,omitempty"`
 }
 
 // AnotherMePlacementStatus defines model for AnotherMePlacement.Status.
@@ -5908,6 +5935,18 @@ type SubmitAgentTrustedTurnResult struct {
 	// Created True only when this request created the Local Run; false when its inputs already had one.
 	Created *bool  `json:"created,omitempty"`
 	RunId   string `json:"run_id"`
+}
+
+// SystemModelReasoningEffort defines model for SystemModelReasoningEffort.
+type SystemModelReasoningEffort string
+
+// SystemModelRouteOverride defines model for SystemModelRouteOverride.
+type SystemModelRouteOverride struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId             Id                          `json:"computer_id"`
+	LocalRuntimeType       LocalRuntimeType            `json:"local_runtime_type"`
+	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
+	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
 }
 
 // TaskAttemptPolicyV1 defines model for TaskAttemptPolicyV1.

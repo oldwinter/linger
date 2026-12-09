@@ -298,9 +298,9 @@ export class AgentWikiBackend implements LlmWikiBackend {
       // as changing a page this run did not write.
       await normalizeWikiCandidate(directory);
       await synchronizeWikiIndexes(directory);
-      // Each model task takes half of the Another Me model's context window.
+      // Each model task takes half of the effective Wiki model's context window.
       const contextWindow = await modelCall.contextWindow?.(
-        { anotherMe: request.generator },
+        { anotherMe: request.generator, workloadKind: "wiki" },
         request.signal,
       );
       generation = await Generation.prepare(
@@ -1450,6 +1450,11 @@ ${renderExcerpts(
     const removedUrls = new Set(
       changes.removed.map((source) => canonicalRawSourceUrl(source.sourceUrl)),
     );
+    const requiredSourceUrlsByPage = new Map<string, string[]>();
+    for (const [page, urls] of this.existingUrls) {
+      const kept = urls.filter((url) => !removedUrls.has(url));
+      if (kept.length > 0) requiredSourceUrlsByPage.set(page, kept);
+    }
     const inspection = await inspectWikiCandidate(this.directory, {
       contentBaseline: this.baseline,
       expectedTargetPaths: meetings.map(
@@ -1472,9 +1477,8 @@ ${renderExcerpts(
           ),
         ),
       ],
-      requiredSourceUrls: [...this.existingUrls.values()]
-        .flat()
-        .filter((url) => !removedUrls.has(url)),
+      requiredSourceUrls: [...requiredSourceUrlsByPage.values()].flat(),
+      requiredSourceUrlsByPage,
       requireContentChange: meetings.length > 0,
       preserveBaselineContentPages: true,
       sourceNodeTypes: meetings.length ? ["session"] : [],

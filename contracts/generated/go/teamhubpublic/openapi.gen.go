@@ -5548,16 +5548,16 @@ func (e MessageKind) Valid() bool {
 
 // Defines values for MobileRelayNodeKind.
 const (
-	Custom   MobileRelayNodeKind = "custom"
-	Official MobileRelayNodeKind = "official"
+	MobileRelayNodeKindCustom   MobileRelayNodeKind = "custom"
+	MobileRelayNodeKindOfficial MobileRelayNodeKind = "official"
 )
 
 // Valid indicates whether the value is a known member of the MobileRelayNodeKind enum.
 func (e MobileRelayNodeKind) Valid() bool {
 	switch e {
-	case Custom:
+	case MobileRelayNodeKindCustom:
 		return true
-	case Official:
+	case MobileRelayNodeKindOfficial:
 		return true
 	default:
 		return false
@@ -6275,6 +6275,7 @@ const (
 	PersonalWikiDispatchFailureReasonObjectUnavailable     PersonalWikiDispatchFailureReason = "object_unavailable"
 	PersonalWikiDispatchFailureReasonRuntimeAuthRequired   PersonalWikiDispatchFailureReason = "runtime_auth_required"
 	PersonalWikiDispatchFailureReasonRuntimeIncompatible   PersonalWikiDispatchFailureReason = "runtime_incompatible"
+	PersonalWikiDispatchFailureReasonRuntimeRateLimited    PersonalWikiDispatchFailureReason = "runtime_rate_limited"
 	PersonalWikiDispatchFailureReasonRuntimeUnavailable    PersonalWikiDispatchFailureReason = "runtime_unavailable"
 	PersonalWikiDispatchFailureReasonSettlementUnavailable PersonalWikiDispatchFailureReason = "settlement_unavailable"
 )
@@ -6296,6 +6297,8 @@ func (e PersonalWikiDispatchFailureReason) Valid() bool {
 		return true
 	case PersonalWikiDispatchFailureReasonRuntimeIncompatible:
 		return true
+	case PersonalWikiDispatchFailureReasonRuntimeRateLimited:
+		return true
 	case PersonalWikiDispatchFailureReasonRuntimeUnavailable:
 		return true
 	case PersonalWikiDispatchFailureReasonSettlementUnavailable:
@@ -6310,6 +6313,7 @@ const (
 	PersonalWikiFailureReasonComputerOffline     PersonalWikiFailureReason = "computer_offline"
 	PersonalWikiFailureReasonRuntimeAuthRequired PersonalWikiFailureReason = "runtime_auth_required"
 	PersonalWikiFailureReasonRuntimeIncompatible PersonalWikiFailureReason = "runtime_incompatible"
+	PersonalWikiFailureReasonRuntimeRateLimited  PersonalWikiFailureReason = "runtime_rate_limited"
 	PersonalWikiFailureReasonRuntimeUnavailable  PersonalWikiFailureReason = "runtime_unavailable"
 )
 
@@ -6321,6 +6325,8 @@ func (e PersonalWikiFailureReason) Valid() bool {
 	case PersonalWikiFailureReasonRuntimeAuthRequired:
 		return true
 	case PersonalWikiFailureReasonRuntimeIncompatible:
+		return true
+	case PersonalWikiFailureReasonRuntimeRateLimited:
 		return true
 	case PersonalWikiFailureReasonRuntimeUnavailable:
 		return true
@@ -7889,6 +7895,87 @@ func (e SubscriptionAccountStorageMode) Valid() bool {
 	}
 }
 
+// Defines values for SystemModelReasoningEffort.
+const (
+	SystemModelReasoningEffortHigh   SystemModelReasoningEffort = "high"
+	SystemModelReasoningEffortLow    SystemModelReasoningEffort = "low"
+	SystemModelReasoningEffortMedium SystemModelReasoningEffort = "medium"
+	SystemModelReasoningEffortNone   SystemModelReasoningEffort = "none"
+)
+
+// Valid indicates whether the value is a known member of the SystemModelReasoningEffort enum.
+func (e SystemModelReasoningEffort) Valid() bool {
+	switch e {
+	case SystemModelReasoningEffortHigh:
+		return true
+	case SystemModelReasoningEffortLow:
+		return true
+	case SystemModelReasoningEffortMedium:
+		return true
+	case SystemModelReasoningEffortNone:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SystemModelRouteFallbackReason.
+const (
+	ComputerMissing SystemModelRouteFallbackReason = "computer_missing"
+	ComputerRemoved SystemModelRouteFallbackReason = "computer_removed"
+)
+
+// Valid indicates whether the value is a known member of the SystemModelRouteFallbackReason enum.
+func (e SystemModelRouteFallbackReason) Valid() bool {
+	switch e {
+	case ComputerMissing:
+		return true
+	case ComputerRemoved:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SystemModelRouteMode.
+const (
+	SystemModelRouteModeCustom          SystemModelRouteMode = "custom"
+	SystemModelRouteModeFollowAnotherMe SystemModelRouteMode = "follow_another_me"
+)
+
+// Valid indicates whether the value is a known member of the SystemModelRouteMode enum.
+func (e SystemModelRouteMode) Valid() bool {
+	switch e {
+	case SystemModelRouteModeCustom:
+		return true
+	case SystemModelRouteModeFollowAnotherMe:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SystemModelRouteSource.
+const (
+	SystemModelRouteSourceAnotherMe         SystemModelRouteSource = "another_me"
+	SystemModelRouteSourceAnotherMeFallback SystemModelRouteSource = "another_me_fallback"
+	SystemModelRouteSourceCustom            SystemModelRouteSource = "custom"
+)
+
+// Valid indicates whether the value is a known member of the SystemModelRouteSource enum.
+func (e SystemModelRouteSource) Valid() bool {
+	switch e {
+	case SystemModelRouteSourceAnotherMe:
+		return true
+	case SystemModelRouteSourceAnotherMeFallback:
+		return true
+	case SystemModelRouteSourceCustom:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SystemTelemetryArch.
 const (
 	SystemTelemetryArchArm64 SystemTelemetryArch = "arm64"
@@ -8192,6 +8279,36 @@ func (e SystemTelemetryThermalState) Valid() bool {
 	case SystemTelemetryThermalStateNominal:
 		return true
 	case SystemTelemetryThermalStateSerious:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SystemWorkloadKind.
+const (
+	Approval       SystemWorkloadKind = "approval"
+	Memory         SystemWorkloadKind = "memory"
+	ProfileInsight SystemWorkloadKind = "profile_insight"
+	Voice          SystemWorkloadKind = "voice"
+	Wiki           SystemWorkloadKind = "wiki"
+	WikiLint       SystemWorkloadKind = "wiki_lint"
+)
+
+// Valid indicates whether the value is a known member of the SystemWorkloadKind enum.
+func (e SystemWorkloadKind) Valid() bool {
+	switch e {
+	case Approval:
+		return true
+	case Memory:
+		return true
+	case ProfileInsight:
+		return true
+	case Voice:
+		return true
+	case Wiki:
+		return true
+	case WikiLint:
 		return true
 	default:
 		return false
@@ -9589,22 +9706,22 @@ func (e WorkItemKind) Valid() bool {
 
 // Defines values for WorkItemPriority.
 const (
-	WorkItemPriorityHigh   WorkItemPriority = "high"
-	WorkItemPriorityLow    WorkItemPriority = "low"
-	WorkItemPriorityMedium WorkItemPriority = "medium"
-	WorkItemPriorityUrgent WorkItemPriority = "urgent"
+	High   WorkItemPriority = "high"
+	Low    WorkItemPriority = "low"
+	Medium WorkItemPriority = "medium"
+	Urgent WorkItemPriority = "urgent"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemPriority enum.
 func (e WorkItemPriority) Valid() bool {
 	switch e {
-	case WorkItemPriorityHigh:
+	case High:
 		return true
-	case WorkItemPriorityLow:
+	case Low:
 		return true
-	case WorkItemPriorityMedium:
+	case Medium:
 		return true
-	case WorkItemPriorityUrgent:
+	case Urgent:
 		return true
 	default:
 		return false
@@ -17228,7 +17345,7 @@ type PersonalWiki struct {
 	CurrentRevisionId *Id                      `json:"current_revision_id,omitempty"`
 	Diagnostics       *PersonalWikiDiagnostics `json:"diagnostics,omitempty"`
 
-	// FailureReason Actionable cause of the latest failed refresh when known: computer_offline, runtime_incompatible, runtime_auth_required, or runtime_unavailable.
+	// FailureReason Actionable cause of the latest failed refresh when known: computer_offline, runtime_incompatible, runtime_auth_required, runtime_rate_limited, or runtime_unavailable.
 	FailureReason *PersonalWikiFailureReason `json:"failure_reason,omitempty"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -17336,7 +17453,7 @@ type PersonalWikiExcludedSourceSample struct {
 	Title  string                            `json:"title"`
 }
 
-// PersonalWikiFailureReason Actionable cause of the latest failed refresh when known: computer_offline, runtime_incompatible, runtime_auth_required, or runtime_unavailable.
+// PersonalWikiFailureReason Actionable cause of the latest failed refresh when known: computer_offline, runtime_incompatible, runtime_auth_required, runtime_rate_limited, or runtime_unavailable.
 type PersonalWikiFailureReason string
 
 // PersonalWikiRefresh defines model for PersonalWikiRefresh.
@@ -19419,6 +19536,73 @@ type SubscriptionAccountUsageView struct {
 	Summary SubscriptionAccountPoolSummary `json:"summary"`
 }
 
+// SystemModelReasoningEffort defines model for SystemModelReasoningEffort.
+type SystemModelReasoningEffort string
+
+// SystemModelRouteAnotherMeSummary defines model for SystemModelRouteAnotherMeSummary.
+type SystemModelRouteAnotherMeSummary struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId *Id `json:"agent_actor_id,omitempty"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId             Id                          `json:"computer_id"`
+	ComputerName           *string                     `json:"computer_name,omitempty"`
+	LocalRuntimeType       LocalRuntimeType            `json:"local_runtime_type"`
+	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
+	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
+}
+
+// SystemModelRouteEffective defines model for SystemModelRouteEffective.
+type SystemModelRouteEffective struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId             Id                              `json:"computer_id"`
+	ComputerName           *string                         `json:"computer_name,omitempty"`
+	FallbackReason         *SystemModelRouteFallbackReason `json:"fallback_reason,omitempty"`
+	LocalRuntimeType       LocalRuntimeType                `json:"local_runtime_type"`
+	RuntimeModel           *string                         `json:"runtime_model,omitempty"`
+	RuntimeReasoningEffort *SystemModelReasoningEffort     `json:"runtime_reasoning_effort,omitempty"`
+
+	// Source Where the effective runtime target comes from: Another Me's placement, this workload's custom override, or an automatic fallback to Another Me when the custom target is unavailable.
+	Source SystemModelRouteSource `json:"source"`
+}
+
+// SystemModelRouteFallbackReason defines model for SystemModelRouteFallbackReason.
+type SystemModelRouteFallbackReason string
+
+// SystemModelRouteItem defines model for SystemModelRouteItem.
+type SystemModelRouteItem struct {
+	Configured *SystemModelRouteOverride  `json:"configured,omitempty"`
+	Effective  *SystemModelRouteEffective `json:"effective,omitempty"`
+	Mode       SystemModelRouteMode       `json:"mode"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+
+	// WorkloadKind Built-in system or background model workload that inherits Another Me's Local Computer Runtime by default and may be routed independently.
+	WorkloadKind SystemWorkloadKind `json:"workload_kind"`
+}
+
+// SystemModelRouteList defines model for SystemModelRouteList.
+type SystemModelRouteList struct {
+	AnotherMe *SystemModelRouteAnotherMeSummary `json:"another_me,omitempty"`
+	Items     []SystemModelRouteItem            `json:"items"`
+}
+
+// SystemModelRouteMode defines model for SystemModelRouteMode.
+type SystemModelRouteMode string
+
+// SystemModelRouteOverride defines model for SystemModelRouteOverride.
+type SystemModelRouteOverride struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId             Id                          `json:"computer_id"`
+	LocalRuntimeType       LocalRuntimeType            `json:"local_runtime_type"`
+	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
+	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
+}
+
+// SystemModelRouteSource Where the effective runtime target comes from: Another Me's placement, this workload's custom override, or an automatic fallback to Another Me when the custom target is unavailable.
+type SystemModelRouteSource string
+
 // SystemTelemetryArch defines model for SystemTelemetryArch.
 type SystemTelemetryArch string
 
@@ -19698,6 +19882,9 @@ type SystemTelemetryView struct {
 	Telemetry     *SystemTelemetrySnapshot `json:"telemetry,omitempty"`
 	ViewerIsOwner bool                     `json:"viewer_is_owner"`
 }
+
+// SystemWorkloadKind Built-in system or background model workload that inherits Another Me's Local Computer Runtime by default and may be routed independently.
+type SystemWorkloadKind string
 
 // TaskAttemptPolicyV1 defines model for TaskAttemptPolicyV1.
 type TaskAttemptPolicyV1 struct {
@@ -20325,6 +20512,16 @@ type UpdatePinnedWidgetRequest struct {
 // UpdateRoomSidebarOrganizationRequest defines model for UpdateRoomSidebarOrganizationRequest.
 type UpdateRoomSidebarOrganizationRequest struct {
 	Organization RoomSidebarOrganization `json:"organization"`
+}
+
+// UpdateSystemModelRouteRequest defines model for UpdateSystemModelRouteRequest.
+type UpdateSystemModelRouteRequest struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId             *Id                         `json:"computer_id,omitempty"`
+	LocalRuntimeType       *LocalRuntimeType           `json:"local_runtime_type,omitempty"`
+	Mode                   SystemModelRouteMode        `json:"mode"`
+	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
+	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
 }
 
 // UpdateVoiceSettingsRequest defines model for UpdateVoiceSettingsRequest.
@@ -23176,6 +23373,9 @@ type CreateRoomJSONRequestBody = HumanRoomCreateRequest
 
 // PutRoomSidebarOrganizationJSONRequestBody defines body for PutRoomSidebarOrganization for application/json ContentType.
 type PutRoomSidebarOrganizationJSONRequestBody = UpdateRoomSidebarOrganizationRequest
+
+// PutSystemModelRouteJSONRequestBody defines body for PutSystemModelRoute for application/json ContentType.
+type PutSystemModelRouteJSONRequestBody = UpdateSystemModelRouteRequest
 
 // SubmitVoiceCompanionBargeInJSONRequestBody defines body for SubmitVoiceCompanionBargeIn for application/json ContentType.
 type SubmitVoiceCompanionBargeInJSONRequestBody = VoiceCompanionBargeInRequest

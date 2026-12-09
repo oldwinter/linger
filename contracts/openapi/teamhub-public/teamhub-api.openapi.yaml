@@ -609,6 +609,19 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
         '404':
           $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tenants/{tenantId}/system-model-routes:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    $ref: '../paths/teamhub-public-system-model-routes.yaml#/collection'
+  /v0/tenants/{tenantId}/system-model-routes/{workloadKind}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - name: workloadKind
+        in: path
+        required: true
+        schema:
+          $ref: '../components/system-model-routes.yaml#/components/schemas/SystemWorkloadKind'
+    $ref: '../paths/teamhub-public-system-model-routes.yaml#/item'
   /v0/tenants/{tenantId}/agents/{agentId}/avatar-image:
     parameters:
       - $ref: '#/components/parameters/TenantId'

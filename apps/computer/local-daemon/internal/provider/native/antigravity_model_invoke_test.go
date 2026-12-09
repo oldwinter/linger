@@ -516,3 +516,20 @@ func TestInvokeAntigravityModelUnconfirmedRetainsTempAndUnlocksOnStop(t *testing
 		t.Fatalf("OperationTemp %s still exists after confirmed stop: %v", opPath, err)
 	}
 }
+
+func TestAntigravityPrintErrorFailureClassifiesStructuredRPCAndHTTP(t *testing.T) {
+	code, _, diag := antigravityPrintErrorFailure(
+		"rpc error: code = ResourceExhausted desc = HTTP 429 quota exceeded",
+		"",
+		false,
+	)
+	if code != "rate_limited" {
+		t.Fatalf("code = %q, want rate_limited (diag=%+v)", code, diag)
+	}
+	if diag.StatusCode == nil || *diag.StatusCode != 429 {
+		t.Fatalf("status = %v, want 429", diag.StatusCode)
+	}
+	if diag.Code != "RESOURCE_EXHAUSTED" {
+		t.Fatalf("diag.Code = %q, want RESOURCE_EXHAUSTED", diag.Code)
+	}
+}

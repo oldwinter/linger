@@ -44,6 +44,10 @@ const wikiRuntimeIncompatibleCode = "WIKI_RUNTIME_INCOMPATIBLE"
 // Local Computer Runtime needs sign-in before running model calls.
 const wikiRuntimeAuthRequiredCode = "WIKI_RUNTIME_AUTH_REQUIRED"
 
+// wikiRuntimeRateLimitedCode is the LLM Wiki error code when the owner's
+// Local Computer Runtime hits a provider rate or quota limit.
+const wikiRuntimeRateLimitedCode = "WIKI_RUNTIME_RATE_LIMITED"
+
 // wikiRuntimeUnavailableCode is the LLM Wiki error code when the owner's
 // Local Computer Runtime is not ready to run model calls.
 const wikiRuntimeUnavailableCode = "WIKI_RUNTIME_UNAVAILABLE"
@@ -185,6 +189,9 @@ func (g *HTTPWikiCandidateGenerator) GenerateWikiCandidates(
 		}
 		if decodeErr == nil && failure.Error.Code == wikiRuntimeAuthRequiredCode {
 			return WikiCandidateGenerationResult{}, fmt.Errorf("%w: Wiki candidate response status=%d", ErrWikiCandidateRuntimeAuthRequired, response.StatusCode)
+		}
+		if decodeErr == nil && failure.Error.Code == wikiRuntimeRateLimitedCode {
+			return WikiCandidateGenerationResult{}, fmt.Errorf("%w: Wiki candidate response status=%d", ErrWikiCandidateRuntimeRateLimited, response.StatusCode)
 		}
 		if decodeErr == nil && failure.Error.Code == wikiRuntimeUnavailableCode {
 			return WikiCandidateGenerationResult{}, fmt.Errorf("%w: Wiki candidate response status=%d", ErrWikiCandidateRuntimeUnavailable, response.StatusCode)

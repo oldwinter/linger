@@ -126,6 +126,11 @@ var ErrWikiCandidateRuntimeIncompatible = errors.New("Wiki owner's Local Compute
 // Runtime requires sign-in before running model calls.
 var ErrWikiCandidateRuntimeAuthRequired = errors.New("Wiki owner's Local Computer Runtime requires sign-in")
 
+// ErrWikiCandidateRuntimeRateLimited means the Wiki owner's Local Computer
+// Runtime hit a rate or quota limit. Retrying the same refresh immediately
+// cannot fix it, while a later refresh or switching runtimes can succeed.
+var ErrWikiCandidateRuntimeRateLimited = errors.New("Wiki owner's Local Computer Runtime hit a rate or quota limit")
+
 // ErrWikiCandidateRuntimeUnavailable means the Wiki owner's Local Computer
 // Runtime is not currently ready to run model calls.
 var ErrWikiCandidateRuntimeUnavailable = errors.New("Wiki owner's Local Computer Runtime is unavailable")
@@ -256,6 +261,9 @@ func validateWikiCandidateGenerationResult(
 		}
 		if errors.Is(err, ErrWikiCandidateRuntimeAuthRequired) {
 			return nil, "", "runtime_auth_required", err
+		}
+		if errors.Is(err, ErrWikiCandidateRuntimeRateLimited) {
+			return nil, "", "runtime_rate_limited", err
 		}
 		if errors.Is(err, ErrWikiCandidateRuntimeUnavailable) {
 			return nil, "", "runtime_unavailable", err
@@ -664,5 +672,5 @@ func (d *WikiRefreshDispatcher) loadWikiAnnotations(
 func isWikiCandidateTerminal(err error) bool {
 	return errors.Is(err, ErrWikiCandidateTerminal) || errors.Is(err, ErrWikiCandidateInvalidRequest) ||
 		errors.Is(err, ErrWikiCandidateRuntimeIncompatible) || errors.Is(err, ErrWikiCandidateRuntimeAuthRequired) ||
-		errors.Is(err, ErrInvalidInput)
+		errors.Is(err, ErrWikiCandidateRuntimeRateLimited) || errors.Is(err, ErrInvalidInput)
 }

@@ -1,0 +1,51 @@
+collection:
+  get:
+    tags: [Agents]
+    operationId: listSystemModelRoutes
+    summary: List system and background workload model routes for the current Human.
+    description: >-
+      Returns every built-in system and background workload (Wiki generation,
+      nightly Wiki lint, Personal Memory, Profile and Insights, Voice and
+      Meetings, and Tool Permission Review), its configured mode (follow
+      Another Me or custom override), and its currently effective Local Computer
+      Runtime and model.
+    responses:
+      "200":
+        description: Current system workload routing configuration and effective targets.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/system-model-routes.yaml#/components/schemas/SystemModelRouteList"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+item:
+  put:
+    tags: [Agents]
+    operationId: putSystemModelRoute
+    summary: Update one system or background workload's model route.
+    description: >-
+      Switches a built-in workload between following Another Me's Runtime and
+      targeting a specific Local Computer, Runtime, model, and optional
+      reasoning effort owned by the signed-in Human.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/system-model-routes.yaml#/components/schemas/UpdateSystemModelRouteRequest"
+    responses:
+      "200":
+        description: Updated system workload route and resolved effective target.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/system-model-routes.yaml#/components/schemas/SystemModelRouteItem"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

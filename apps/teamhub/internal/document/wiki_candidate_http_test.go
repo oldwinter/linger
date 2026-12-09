@@ -257,6 +257,14 @@ func TestHTTPWikiCandidateGeneratorIncludesSafeRemoteErrorCode(t *testing.T) {
 			forbid:     "sensitive-page-snippet",
 		},
 		{
+			name:       "rate limited 503 maps to ErrWikiCandidateRuntimeRateLimited and drops message",
+			status:     http.StatusServiceUnavailable,
+			body:       `{"error":{"code":"WIKI_RUNTIME_RATE_LIMITED","disposition":"terminal","message":"sensitive-quota-detail"}}`,
+			wantErr:    ErrWikiCandidateRuntimeRateLimited,
+			wantSubstr: `status=503`,
+			forbid:     "sensitive-quota-detail",
+		},
+		{
 			name:       "unsafe error code characters are omitted",
 			status:     http.StatusServiceUnavailable,
 			body:       `{"error":{"code":"BAD CODE WITH SPACES","disposition":"retryable","message":"secret"}}`,

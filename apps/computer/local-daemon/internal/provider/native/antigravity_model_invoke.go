@@ -489,18 +489,16 @@ func antigravityPrintErrorFailure(errText, stderrText string, sawAuthPrompt bool
 		code, diag = ClassifyStructuredAPIError(apiErr)
 		return code, primary, diag
 	}
-	if apiErr, ok := ParseStructuredAPIError(primary); ok {
-		code, diag = ClassifyStructuredAPIError(apiErr)
-		return code, primary, diag
+	if parsedCode, parsedDiag, structured := parseAntigravityExecutorError(primary); structured {
+		return parsedCode, primary, parsedDiag
 	}
 	if stderrText != "" && stderrText != primary {
 		if apiErr, ok := decodeAPIErrorData([]byte(stderrText)); ok {
 			code, diag = ClassifyStructuredAPIError(apiErr)
 			return code, primary, diag
 		}
-		if apiErr, ok := ParseStructuredAPIError(stderrText); ok {
-			code, diag = ClassifyStructuredAPIError(apiErr)
-			return code, primary, diag
+		if parsedCode, parsedDiag, structured := parseAntigravityExecutorError(stderrText); structured {
+			return parsedCode, primary, parsedDiag
 		}
 	}
 	evidence := strings.ToLower(primary + "\n" + stderrText)
@@ -809,6 +807,14 @@ func invokeAntigravityModelAttempt(
 		// Wait briefly for process exit so stderr and exit code are populated.
 		acpWait(proc.exited, antigravityExitWait)
 		code, message, diag := antigravityPrintErrorFailure("", proc.stderr.text(), proc.stderr.sawAuthPrompt())
+		if code == "" {
+			if logErr := readAntigravityACPLogExecutorError(logFile, "", 0); logErr != "" {
+				if parsedCode, parsedDiag, structured := parseAntigravityExecutorError(logErr); structured {
+					code = parsedCode
+					diag = parsedDiag
+				}
+			}
+		}
 		if message == "" {
 			if waitErr := proc.exitError(); waitErr != nil {
 				message = "Antigravity exited before the turn finished: " + waitErr.Error()
@@ -830,6 +836,14 @@ func invokeAntigravityModelAttempt(
 
 	if !strings.EqualFold(finalResult.Status, "SUCCESS") {
 		code, message, diag := antigravityPrintErrorFailure(finalResult.Error, proc.stderr.text(), proc.stderr.sawAuthPrompt())
+		if code == "" {
+			if logErr := readAntigravityACPLogExecutorError(logFile, finalResult.ConversationID, 0); logErr != "" {
+				if parsedCode, parsedDiag, structured := parseAntigravityExecutorError(logErr); structured {
+					code = parsedCode
+					diag = parsedDiag
+				}
+			}
+		}
 		if message == "" {
 			message = "Antigravity model invocation failed: " + finalResult.Status
 		}

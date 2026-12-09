@@ -61,6 +61,7 @@ const MAX_SOURCE_BYTES = 50 * 1024 * 1024;
 type RuntimeActorAssetErrorCode =
   | "WIKI_RUNTIME_INCOMPATIBLE"
   | "WIKI_RUNTIME_AUTH_REQUIRED"
+  | "WIKI_RUNTIME_RATE_LIMITED"
   | "WIKI_RUNTIME_UNAVAILABLE";
 
 interface RuntimeActorErrorSpec {
@@ -83,6 +84,12 @@ const RUNTIME_ACTOR_ERRORS: Record<
     status: 500,
     message: "The Wiki owner's Local Computer Runtime requires sign-in",
   },
+  WIKI_RUNTIME_RATE_LIMITED: {
+    disposition: "terminal",
+    status: 503,
+    message:
+      "The Wiki owner's Local Computer Runtime hit a rate or quota limit",
+  },
   WIKI_RUNTIME_UNAVAILABLE: {
     disposition: "retryable",
     status: 503,
@@ -102,6 +109,7 @@ export class WikiRefreshCandidateError extends Error {
       | "WIKI_COMPUTER_OFFLINE"
       | "WIKI_RUNTIME_INCOMPATIBLE"
       | "WIKI_RUNTIME_AUTH_REQUIRED"
+      | "WIKI_RUNTIME_RATE_LIMITED"
       | "WIKI_RUNTIME_UNAVAILABLE"
       | "WIKI_SERVICE_STOPPING"
       | "WIKI_REFRESH_CANDIDATE_REQUEST_INVALID"

@@ -3372,6 +3372,20 @@ operations:
     tier: A
     planned_cli: studio timelapse
     notes: Default redact=true timelapse summary projection.
+  - method: GET
+    path: /v0/tenants/{tenantId}/system-model-routes
+    operation_id: listSystemModelRoutes
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Settings UI for viewing per-workload system and background model routing.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/system-model-routes/{workloadKind}
+    operation_id: putSystemModelRoute
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Settings UI for updating per-workload system and background model routing.
   - method: POST
     path: /v0/tenants/{tenantId}/voice-companion/barge-in
     operation_id: submitVoiceCompanionBargeIn
