@@ -2500,6 +2500,13 @@ operations:
     server_action: privacy_status
     notes: Default suppresses raw glossary plaintext and returns glossary_count only.
   - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/compare
+    operation_id: comparePrivacyClassifiers
+    domain: privacy
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive Privacy Classifier Comparison Lab dry-run endpoint; never logs or persists input text.
+  - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/decisions/{decisionId}
     operation_id: submitPrivacyRouterDecision
     domain: privacy
@@ -2509,6 +2516,30 @@ operations:
     notes:
       "Hard DENY: privacy intercept decisions are strictly human-UI-only; never exposed to Agent
       API or CLI."
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/prepare
+    operation_id: preparePrivacyCloudEscalation
+    domain: privacy
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Mode A pre-flight brief scrubbing workflow invoked by human UI before cloud escalation.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/rehydrate
+    operation_id: rehydratePrivacyCloudEscalation
+    domain: privacy
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Local RAM placeholder rehydration for Mode A cloud escalation replies.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/{escalationId}/resolve
+    operation_id: resolvePrivacyCloudEscalation
+    domain: privacy
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes:
+      "Hard DENY: Mode A Level 2 privacy escalation approval is strictly human-UI-only; never
+      exposed to Agent API or CLI."
   - method: PUT
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/glossary
     operation_id: updatePrivacyRouterGlossary

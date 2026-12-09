@@ -9,7 +9,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -590,6 +592,10 @@ func TestLocalAiLabRejectsCrossUserIDORAndNonHostOwnerProxies(t *testing.T) {
 		{"compute mesh game mode", http.MethodPut, "/v0/local-computers/comp_alice/compute-mesh/game-mode", map[string]any{"enabled": false}, meshAlice, application.setLocalComputerComputeMeshGameMode},
 		{"privacy router overview", http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router", nil, prAlice, application.getPrivacyRouterOverview},
 		{"privacy router policy", http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/policy", map[string]any{"mode": "off"}, prAlice, application.updatePrivacyRouterPolicy},
+		{"privacy router compare", http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/compare", map[string]any{"text": "hello"}, prAlice, application.comparePrivacyRouterClassifiers},
+		{"privacy router escalation prepare", http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/escalations/prepare", map[string]any{"brief": "hello"}, prAlice, application.preparePrivacyCloudEscalation},
+		{"privacy router escalation resolve", http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/escalations/esc1/resolve", map[string]any{"choice": "fallback_local"}, append(gin.Params{}, append(prAlice, gin.Param{Key: "escalationId", Value: "esc1"})...), application.resolvePrivacyCloudEscalation},
+		{"privacy router escalation rehydrate", http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/escalations/rehydrate", map[string]any{"text": "{{PHONE_1}}"}, prAlice, application.rehydratePrivacyCloudEscalation},
 		{"privacy router glossary", http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/glossary", map[string]any{"entries": []any{}}, prAlice, application.updatePrivacyRouterGlossary},
 		{"privacy router purge vault", http.MethodDelete, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/sessions/s1/vault", nil, append(gin.Params{}, append(prAlice, gin.Param{Key: "sessionId", Value: "s1"})...), application.purgePrivacyRouterSessionVault},
 		{"privacy router submit decision", http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/decisions/d1", map[string]any{"choice": "allow"}, append(gin.Params{}, append(prAlice, gin.Param{Key: "decisionId", Value: "d1"})...), application.submitPrivacyRouterDecision},
@@ -1047,5 +1053,321 @@ func TestGetLocalComputerMultimodalStatusLiveOfflineAndAuth(t *testing.T) {
 	application.getLocalComputerMultimodalStatus(c)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("non-owner status=%d want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGetPrivacyRouterOverviewForwardsRecentEventsAndReconcilesDrift(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		actions        []string
+		daemonPolicy   = map[string]any{"mode": "standard", "block_categories": []string{"PRIVATE_KEY", "CONTRACT", "SOURCE_CODE"}, "max_high_risk_before_block": 0, "local_classifier_enabled": false}
+		daemonGlossary = []map[string]any{}
+	)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/internal/v1/hybrid-router/overview") {
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+			return
+		}
+		var body struct {
+			Action  string         `json:"action"`
+			Payload map[string]any `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		actions = append(actions, body.Action)
+		switch body.Action {
+		case "update_policy":
+			daemonPolicy = body.Payload
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": body.Payload})
+		case "update_glossary":
+			if entries, ok := body.Payload["entries"].([]any); ok {
+				next := make([]map[string]any, 0, len(entries))
+				for _, item := range entries {
+					if m, ok := item.(map[string]any); ok {
+						next = append(next, m)
+					}
+				}
+				daemonGlossary = next
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": body.Payload})
+		case "airlock_status":
+			pol := daemonPolicy
+			gl := daemonGlossary
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"policy":   pol,
+					"glossary": gl,
+					"session_audit": map[string]any{
+						"session_id":          "sess-live",
+						"total_requests":      2,
+						"pseudonymized_count": 1,
+						"blocked_count":       0,
+						"allowed_count":       1,
+						"total_masked":        3,
+						"total_rehydrated":    2,
+						"entity_counts":       map[string]int{"API_KEY": 2, "INTERNAL_IP": 1},
+					},
+					"pending_decisions": []map[string]any{
+						{
+							"decision_id":   "dec-1",
+							"session_id":    "sess-live",
+							"endpoint":      "/v1/messages",
+							"reason":        "blocked_category:PRIVATE_KEY",
+							"entity_counts": map[string]int{"PRIVATE_KEY": 1},
+							"choices":       []string{"pseudonymize_and_send", "fallback_local", "abort"},
+							"in_flight":     true,
+							"created_at":    "2026-12-09T12:00:00Z",
+						},
+					},
+					"recent_events": []map[string]any{
+						{
+							"id":               "airlock-ev-1",
+							"timestamp":        "2026-12-09T12:00:00Z",
+							"action":           "pseudonymize",
+							"endpoint":         "/v1/messages",
+							"total_masked":     3,
+							"rehydrated_count": 2,
+							"entity_counts":    map[string]int{"API_KEY": 2, "INTERNAL_IP": 1},
+						},
+					},
+				},
+			})
+		default:
+			mu.Unlock()
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "secret-token")
+	now := time.Now().UTC()
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_drift": {
+			ComputerID: "comp_drift",
+			Status:     "online",
+			LastSeenAt: &now,
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+	}, "account_alice")
+
+	// Persist a stricter policy and glossary in TeamHub directly (simulating offline edits or daemon restart drift).
+	cfg, err := application.localAiLabService().GetPrivacyRouterConfig(t.Context(), "tenant_space", "comp_drift")
+	if err != nil {
+		t.Fatalf("GetPrivacyRouterConfig: %v", err)
+	}
+	if cfg.Policy.LocalClassifierEnabled {
+		t.Fatal("expected default LocalClassifierEnabled=false to match Daemon 24 GB guard")
+	}
+	cfg.Policy.Mode = "strict"
+	cfg.Glossary = []localailab.GlossaryEntry{{Term: "Project Zephyr", Category: "COMPANY", WholeWord: true}}
+	if _, err := application.localAiLabService().SavePrivacyRouterConfig(t.Context(), cfg); err != nil {
+		t.Fatalf("SavePrivacyRouterConfig: %v", err)
+	}
+
+	params := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_drift"}}
+	c, rec := localAiTestContext(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_drift/privacy-router", nil, params)
+	application.getPrivacyRouterOverview(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("overview status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var decoded struct {
+		PendingDecisions []struct {
+			DecisionID string `json:"decision_id"`
+			InFlight   bool   `json:"in_flight"`
+		} `json:"pending_decisions"`
+		RecentEvents []struct {
+			ID              string         `json:"id"`
+			TotalMasked     int            `json:"total_masked"`
+			RehydratedCount int            `json:"rehydrated_count"`
+			EntityCounts    map[string]int `json:"entity_counts"`
+		} `json:"recent_events"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+		t.Fatalf("unmarshal overview: %v", err)
+	}
+	if len(decoded.PendingDecisions) != 1 || !decoded.PendingDecisions[0].InFlight {
+		t.Fatalf("expected in_flight pending decision forwarded, got %+v", decoded.PendingDecisions)
+	}
+	if len(decoded.RecentEvents) != 1 || decoded.RecentEvents[0].ID != "airlock-ev-1" || decoded.RecentEvents[0].TotalMasked != 3 || decoded.RecentEvents[0].RehydratedCount != 2 {
+		t.Fatalf("expected recent_events forwarded, got %+v", decoded.RecentEvents)
+	}
+
+	mu.Lock()
+	firstRunActions := append([]string(nil), actions...)
+	actions = nil
+	mu.Unlock()
+	if !slices.Contains(firstRunActions, "update_policy") || !slices.Contains(firstRunActions, "update_glossary") {
+		t.Fatalf("expected drifted Daemon to receive update_policy and update_glossary, got %v", firstRunActions)
+	}
+
+	// Second overview call after Daemon reconciled must perform zero extra writes.
+	c, rec = localAiTestContext(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_drift/privacy-router", nil, params)
+	application.getPrivacyRouterOverview(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second overview status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	secondRunActions := append([]string(nil), actions...)
+	mu.Unlock()
+	if len(secondRunActions) != 1 || secondRunActions[0] != "airlock_status" {
+		t.Fatalf("expected aligned Daemon to skip redundant writes, got %v", secondRunActions)
+	}
+}
+
+func TestPrivacyRouterClassifierEngineAndCompareHandler(t *testing.T) {
+	var seenAction string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Action  string         `json:"action"`
+			Payload map[string]any `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenAction = body.Action
+		w.Header().Set("Content-Type", "application/json")
+		switch body.Action {
+		case "privacy_compare":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"action": "privacy_compare",
+				"result": map[string]any{
+					"input_chars": 24,
+					"tracks": map[string]any{
+						"l1_only": map[string]any{
+							"engine":        "l1_only",
+							"available":     true,
+							"degraded":      false,
+							"latency_ms":    0.4,
+							"finding_count": 1,
+							"entity_counts": map[string]int{"PHONE": 1},
+							"spans":         []any{},
+							"masked_text":   "Call {{PHONE_1}}",
+						},
+					},
+					"diff": map[string]any{
+						"agreed_count":             1,
+						"only_hot_llm_count":       0,
+						"only_dedicated_ner_count": 1,
+						"l1_baseline_count":        1,
+					},
+					"classifier_status": map[string]any{
+						"active_engine":     "dedicated_ner",
+						"hot_llm_available": false,
+						"ner_available":     true,
+						"ner_model":         "gliner-multi-pii-v1",
+					},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"action": body.Action,
+				"result": map[string]any{"ok": true},
+			})
+		}
+	}))
+	defer upstream.Close()
+
+	now := time.Now()
+	application := newLocalAiLabTestApp(upstream.URL, "internal-secret")
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_cmp": {
+			ComputerID: "comp_cmp",
+			Status:     "online",
+			LastSeenAt: &now,
+			Owner: agentruntimestate.LocalComputerOwner{
+				TenantID:     "tenant_space",
+				OwnerActorID: "actor_alice",
+			},
+		},
+	}, "account_alice")
+	params := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_cmp"}}
+
+	// 1. Update classifier_engine to dedicated_ner and verify sync.
+	c, rec := localAiTestContext(http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_cmp/privacy-router/policy", map[string]any{
+		"classifier_engine": "dedicated_ner",
+		"ner_endpoint":      "http://127.0.0.1:18421",
+	}, params)
+	application.updatePrivacyRouterPolicy(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update policy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Contains(rec.Body.Bytes(), []byte(`"classifier_engine":"dedicated_ner"`)) || !bytes.Contains(rec.Body.Bytes(), []byte(`"local_classifier_enabled":true`)) {
+		t.Fatalf("unexpected policy body: %s", rec.Body.String())
+	}
+
+	// 2. Reject invalid classifier_engine and non-loopback ner_endpoint.
+	c, rec = localAiTestContext(http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_cmp/privacy-router/policy", map[string]any{
+		"classifier_engine": "external_cloud",
+	}, params)
+	application.updatePrivacyRouterPolicy(c)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid engine status=%d want 400", rec.Code)
+	}
+	c, rec = localAiTestContext(http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_cmp/privacy-router/policy", map[string]any{
+		"ner_endpoint": "https://remote.example.com",
+	}, params)
+	application.updatePrivacyRouterPolicy(c)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("non-loopback ner_endpoint status=%d want 400", rec.Code)
+	}
+
+	// 3. Reject empty compare input.
+	c, rec = localAiTestContext(http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_cmp/privacy-router/compare", map[string]any{
+		"text": "   ",
+	}, params)
+	application.comparePrivacyRouterClassifiers(c)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty compare text status=%d want 400", rec.Code)
+	}
+
+	// 4. Live compare forwards privacy_compare action and sets Cache-Control: no-store.
+	c, rec = localAiTestContext(http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_cmp/privacy-router/compare", map[string]any{
+		"text": "Call 13800138000 for help",
+	}, params)
+	application.comparePrivacyRouterClassifiers(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("compare status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if seenAction != "privacy_compare" {
+		t.Fatalf("dispatched action = %q, want privacy_compare", seenAction)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	if !bytes.Contains(rec.Body.Bytes(), []byte(`"gliner-multi-pii-v1"`)) {
+		t.Fatalf("unexpected compare response: %s", rec.Body.String())
+	}
+
+	// 5. Mode A escalation prepare / resolve / rehydrate dispatch cleanly with Cache-Control: no-store.
+	c, rec = localAiTestContext(http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_cmp/privacy-router/escalations/prepare", map[string]any{
+		"brief":          "Review deployment for 13800138000",
+		"target_runtime": "claude",
+	}, params)
+	application.preparePrivacyCloudEscalation(c)
+	if rec.Code != http.StatusOK || seenAction != "escalation_prepare" || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("prepare status=%d action=%q cc=%q body=%s", rec.Code, seenAction, rec.Header().Get("Cache-Control"), rec.Body.String())
+	}
+
+	resolveParams := append(gin.Params{}, append(params, gin.Param{Key: "escalationId", Value: "esc-123"})...)
+	c, rec = localAiTestContext(http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_cmp/privacy-router/escalations/esc-123/resolve", map[string]any{
+		"choice":           "mask_and_escalate",
+		"unmasked_indices": []int{0},
+	}, resolveParams)
+	application.resolvePrivacyCloudEscalation(c)
+	if rec.Code != http.StatusOK || seenAction != "escalation_resolve" || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("resolve status=%d action=%q cc=%q body=%s", rec.Code, seenAction, rec.Header().Get("Cache-Control"), rec.Body.String())
+	}
+
+	c, rec = localAiTestContext(http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_cmp/privacy-router/escalations/rehydrate", map[string]any{
+		"session_id": "airlock-1",
+		"text":       "Call {{PHONE_1}}",
+	}, params)
+	application.rehydratePrivacyCloudEscalation(c)
+	if rec.Code != http.StatusOK || seenAction != "escalation_rehydrate" || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("rehydrate status=%d action=%q cc=%q body=%s", rec.Code, seenAction, rec.Header().Get("Cache-Control"), rec.Body.String())
 	}
 }

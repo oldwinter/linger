@@ -968,7 +968,7 @@ func TestPropertyLocalAiControlSnapshotIsolationAndFIFOLog_6b73e87b5(t *testing.
 				maxHigh := rapid.IntRange(0, 10).Draw(rt, "max_high")
 				localCls := false
 
-				polResp, err := ctrl.updatePolicy(&mode, cats, &maxHigh, &localCls)
+				polResp, err := ctrl.updatePolicy(&mode, cats, &maxHigh, &localCls, nil, nil)
 				if err != nil {
 					rt.Fatalf("updatePolicy: %v", err)
 				}
@@ -1011,7 +1011,7 @@ func TestPropertyLocalAiControlSnapshotIsolationAndFIFOLog_6b73e87b5(t *testing.
 				}
 				ctrl.mu.Unlock()
 
-				st1 := ctrl.airlockStatus()
+				st1 := ctrl.airlockStatus(context.Background())
 				pol1 := st1["policy"].(LocalAiPolicyState)
 				gloss1 := st1["glossary"].([]LocalAiGlossaryEntry)
 				audit1 := st1["session_audit"].(LocalAiSessionAudit)
@@ -1041,7 +1041,7 @@ func TestPropertyLocalAiControlSnapshotIsolationAndFIFOLog_6b73e87b5(t *testing.
 					pend1[i].Choices[0] = "POISON"
 				}
 
-				st2 := ctrl.airlockStatus()
+				st2 := ctrl.airlockStatus(context.Background())
 				afterJSON, _ := json.Marshal(st2)
 				if string(beforeJSON) != string(afterJSON) {
 					rt.Fatalf("mutating airlockStatus() return value corrupted internal controller state")

@@ -33,14 +33,14 @@ import {
 } from "./api";
 import { privacyRouterStrings as m } from "./privacy-router.messages";
 
-const GLOSSARY_CATEGORIES: readonly EntityCategory[] = [
+export const GLOSSARY_CATEGORIES: readonly EntityCategory[] = [
   "COMPANY",
   "PERSON",
   "CUSTOM_TERM",
   "SECRET",
 ];
 
-function categoryMessage(category: EntityCategory) {
+export function categoryMessage(category: EntityCategory) {
   switch (category) {
     case "API_KEY":
       return m.categoryApiKey;
@@ -84,7 +84,7 @@ function isPrivacyPolicyMode(value: string): value is PrivacyPolicyMode {
   );
 }
 
-function isPolicyDowngrade(
+export function isPolicyDowngrade(
   current: PrivacyPolicyMode,
   next: PrivacyPolicyMode,
 ): next is "permissive" | "off" {
@@ -95,11 +95,11 @@ function isPolicyDowngrade(
   );
 }
 
-function isEntityCategory(value: string): value is EntityCategory {
+export function isEntityCategory(value: string): value is EntityCategory {
   return (ENTITY_CATEGORIES as readonly string[]).includes(value);
 }
 
-function policyModeBadgeMessage(mode: PrivacyPolicyMode) {
+export function policyModeBadgeMessage(mode: PrivacyPolicyMode) {
   switch (mode) {
     case "standard":
       return m.policyModeBadgeStandard;
@@ -118,6 +118,7 @@ export interface PrivacyAirlockControlsProps {
   readonly sessionAudit: SessionAuditSummary;
   readonly pendingDecisions: readonly PendingAirlockDecision[];
   readonly onPolicyModeChange: (mode: PrivacyPolicyMode) => void;
+  readonly onLocalClassifierChange?: (enabled: boolean) => void;
   readonly onUpdateGlossary: (entries: readonly GlossaryEntry[]) => void;
   readonly onPurgeSession: (sessionId: string) => void;
   readonly onSubmitDecision?: (
@@ -144,6 +145,7 @@ export function PrivacyAirlockControls({
   isSubmittingDecision = false,
   isUpdatingGlossary = false,
   isUpdatingPolicy = false,
+  onLocalClassifierChange,
   onPolicyModeChange,
   onPurgeSession,
   onSubmitDecision,
@@ -335,17 +337,20 @@ export function PrivacyAirlockControls({
               rehydrated: sessionAudit.total_rehydrated,
             })}
           </span>
-          <Button
-            data-privacy-purge-vault="true"
-            data-voice-risk="never"
-            loading={isPurging}
-            onClick={() => setConfirmPurgeOpen(true)}
-            size="compact"
-            tone="danger"
-          >
-            {isPurging ? null : <Icon icon={Delete02Icon} size={14} />}
-            {isPurging ? t(m.shieldPurgingVault) : t(m.shieldPurgeVault)}
-          </Button>
+          {sessionAudit.total_masked > 0 ||
+          sessionAudit.total_rehydrated > 0 ? (
+            <Button
+              data-privacy-purge-vault="true"
+              data-voice-risk="never"
+              loading={isPurging}
+              onClick={() => setConfirmPurgeOpen(true)}
+              size="compact"
+              tone="danger"
+            >
+              {isPurging ? null : <Icon icon={Delete02Icon} size={14} />}
+              {isPurging ? t(m.shieldPurgingVault) : t(m.shieldPurgeVault)}
+            </Button>
+          ) : null}
           {confirmPurgeOpen ? (
             <ModalDialog
               closeOnBackdrop={!isPurging}
@@ -451,6 +456,31 @@ export function PrivacyAirlockControls({
             )}
             voiceRisk={pendingDowngradeMode === "off" ? "never" : "confirm"}
           />
+        ) : null}
+        {!compact && onLocalClassifierChange ? (
+          <div className="mt-2 flex items-center justify-between gap-3 rounded-xl border border-border/80 bg-muted/30 px-3 py-2.5">
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-medium text-app-ink">
+                {t(m.localClassifierLabel)}
+              </p>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {t(m.localClassifierHint)}
+              </p>
+            </div>
+            <Button
+              aria-pressed={policy.local_classifier_enabled}
+              disabled={isUpdatingPolicy || policy.mode === "off"}
+              onClick={() =>
+                onLocalClassifierChange(!policy.local_classifier_enabled)
+              }
+              size="compact"
+              tone={policy.local_classifier_enabled ? "primary" : "secondary"}
+            >
+              {policy.local_classifier_enabled
+                ? t(m.localClassifierOn)
+                : t(m.localClassifierOff)}
+            </Button>
+          </div>
         ) : null}
       </div>
 
