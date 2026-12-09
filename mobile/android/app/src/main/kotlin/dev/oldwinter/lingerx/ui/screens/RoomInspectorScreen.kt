@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ActorDto
 import dev.oldwinter.lingerx.core.ActorRefDto
+import dev.oldwinter.lingerx.core.DecisionKind
 import dev.oldwinter.lingerx.core.MessageDto
 import dev.oldwinter.lingerx.core.RemoteDocumentDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
@@ -58,6 +59,8 @@ import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.core.RoomMemberDto
 import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.TeamMdDocumentDto
+import dev.oldwinter.lingerx.core.decodeTyped
+import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
@@ -73,6 +76,7 @@ import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTabItem
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
+import dev.oldwinter.lingerx.ui.components.decisionCardDisplayTitle
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
@@ -628,6 +632,25 @@ private fun MembersTabContent(
     }
 }
 
+internal fun isCliActionPinnedMessage(pin: MessageDto): Boolean {
+    val wireKind = pin.card?.kind?.takeIf { it.isNotBlank() } ?: pin.cardKind.orEmpty()
+    return DecisionKind.fromWire(wireKind) == DecisionKind.CLI_ACTION_CONFIRMATION
+}
+
+internal fun resolvePinnedMessageAuthorLabel(pin: MessageDto): String {
+    if (isCliActionPinnedMessage(pin)) {
+        val display = sanitizeCliActionSingleLine(pin.author.displayName, 80)
+        if (display.isNotEmpty()) return display
+        return sanitizeCliActionSingleLine(pin.author.id, 80)
+    }
+    return pin.author.displayName.trim().ifEmpty { pin.author.id.trim() }
+}
+
+internal fun resolvePinnedMessageBodyOrNull(pin: MessageDto): String? {
+    if (isCliActionPinnedMessage(pin)) return null
+    return pin.rawMessage.ifBlank { pin.cardTitle.orEmpty() }
+}
+
 @Composable
 private fun PinsAndDocsTabContent(
     pins: List<MessageDto>,
@@ -658,6 +681,19 @@ private fun PinsAndDocsTabContent(
             } else {
                 pins.forEachIndexed { idx, pin ->
                     if (idx > 0) TownHairline(color = colors.dividerInset)
+                    val isCliPin = remember(pin.card, pin.cardKind) { isCliActionPinnedMessage(pin) }
+                    val authorLabel = remember(pin.author, isCliPin) { resolvePinnedMessageAuthorLabel(pin) }
+                    val pinBodyText = if (isCliPin) {
+                        val cliCard = pin.card
+                        if (cliCard != null) {
+                            val decodedPin = remember(cliCard) { cliCard.decodeTyped() }
+                            decisionCardDisplayTitle(decodedPin)
+                        } else {
+                            stringResource(R.string.decisions_cli_fallback_title_empty)
+                        }
+                    } else {
+                        resolvePinnedMessageBodyOrNull(pin).orEmpty()
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -674,35 +710,40 @@ private fun PinsAndDocsTabContent(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    text = pin.author.displayName.ifBlank { pin.author.id },
-                                    style = TownTheme.typography.badge,
-                                    color = colors.inkSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (pin.createdAt.isNotBlank()) {
-                                    Text(
-                                        text = formatCompactTimestamp(pin.createdAt, justNowLabel = justNowLabel),
-                                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                                        color = colors.inkSubtle,
-                                        maxLines = 1,
-                                    )
+                            if (authorLabel.isNotEmpty() || pin.createdAt.isNotBlank()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (authorLabel.isNotEmpty()) {
+                                        Text(
+                                            text = authorLabel,
+                                            style = TownTheme.typography.badge,
+                                            color = colors.inkSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                    }
+                                    if (pin.createdAt.isNotBlank()) {
+                                        Text(
+                                            text = formatCompactTimestamp(pin.createdAt, justNowLabel = justNowLabel),
+                                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                                            color = colors.inkSubtle,
+                                            maxLines = 1,
+                                        )
+                                    }
                                 }
                             }
                             Text(
-                                text = pin.rawMessage.ifBlank { pin.cardTitle.orEmpty() },
+                                text = pinBodyText,
                                 style = TownTheme.typography.body.copy(fontSize = 13.5.sp),
                                 color = colors.ink,
                                 maxLines = 3,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        if (pin.rawMessage.isNotBlank()) {
+                        if (!isCliPin && pin.rawMessage.isNotBlank()) {
                             TownCompactIconButton(
                                 iconRes = R.drawable.ic_town_copy,
                                 contentDescription = stringResource(R.string.room_admin_pins_copy_a11y),

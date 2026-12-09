@@ -45,6 +45,8 @@
     <string name="rooms_swipe_unread">未读</string>
     <string name="rooms_status_working">运行中…</string>
     <string name="rooms_approval_waiting">%1$s 等待确认 · %2$s</string>
+    <string name="rooms_approval_requester_waiting">%1$s 等待确认</string>
+    <string name="rooms_approval_waiting_generic">等待确认</string>
     <string name="rooms_empty">暂无房间</string>
     <string name="rooms_search_placeholder">搜索房间或消息</string>
     <string name="rooms_search_empty">没有匹配的房间</string>

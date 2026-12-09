@@ -150,6 +150,7 @@
     <string name="decisions_cli_expires_in_minutes">%1$d 分钟后过期</string>
     <string name="decisions_cli_expires_soon">不到 1 分钟后过期</string>
     <string name="decisions_cli_expired_notice">该确认已超时失效，未执行任何操作。</string>
+    <string name="decisions_cli_malformed_expires_notice">该确认的过期时间无效，已自动失效且未执行任何操作。</string>
     <string name="decisions_cli_fallback_title">确认高危 CLI 操作（%1$s）</string>
     <string name="decisions_cli_fallback_title_empty">确认高危 CLI 操作</string>
     <string name="decisions_cli_fallback_approve">确认执行</string>

@@ -8,9 +8,9 @@
     <!-- Terminals List -->
     <string name="terminals_launch_short">启动</string>
     <string name="terminals_launch_btn">启动终端</string>
-    <string name="terminals_launching">正在启动...</string>
+    <string name="terminals_launching">正在启动…</string>
     <string name="terminals_search_a11y">搜索终端</string>
-    <string name="terminals_search_placeholder">按名称、应用、命令或路径搜索...</string>
+    <string name="terminals_search_placeholder">按名称、应用、命令或路径搜索…</string>
     <string name="terminals_machine_all">全部</string>
     <string name="terminals_machine_local">本机</string>
     <string name="terminals_filter_all">全部</string>
@@ -57,7 +57,7 @@
     <string name="terminals_detail_lines_count">%1$d 行</string>
     <string name="terminals_detail_depth_lines">%1$d行</string>
     <string name="terminals_detail_search_btn">查找</string>
-    <string name="terminals_detail_search_placeholder">筛选终端输出行...</string>
+    <string name="terminals_detail_search_placeholder">筛选终端输出行…</string>
     <string name="terminals_detail_filter_matches">匹配 %1$d 行</string>
     <string name="terminals_detail_filter_no_matches">没有匹配该筛选条件的输出行。</string>
     <string name="terminals_detail_wrap_on">换行</string>
@@ -69,7 +69,7 @@
     <string name="terminals_detail_blocked_fallback">终端正在等待你的确认</string>
     <string name="terminals_detail_partial_hint">部分截取 (%1$s): %2$s</string>
     <string name="terminals_detail_more_keys_btn">更多</string>
-    <string name="terminals_detail_prompt_placeholder">发送命令或回复...</string>
+    <string name="terminals_detail_prompt_placeholder">发送命令或回复…</string>
     <string name="terminals_detail_send_btn">发送</string>
     <string name="terminals_detail_interrupt_btn">中断 (SIGINT)</string>
     <string name="terminals_detail_kill_btn">终止</string>

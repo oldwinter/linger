@@ -127,6 +127,7 @@ enum class AvatarPresence {
     NONE,
     WORKING,
     WARNING,
+    DANGER,
 }
 
 private const val AGENT_AVATAR_IMAGE_MAX_SIDE = 256
@@ -442,6 +443,7 @@ private fun androidx.compose.foundation.layout.BoxScope.PresenceDotOverlay(
     val dotColor = when (presence) {
         AvatarPresence.WORKING -> TownTheme.colors.successDot
         AvatarPresence.WARNING -> TownTheme.colors.warn
+        AvatarPresence.DANGER -> TownTheme.colors.dangerDot
         AvatarPresence.NONE -> Color.Transparent
     }
     Box(

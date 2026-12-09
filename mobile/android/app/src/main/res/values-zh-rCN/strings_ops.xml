@@ -32,11 +32,11 @@
     <string name="ops_agents_instructions_label">提示词指令</string>
     <string name="ops_agents_instructions_placeholder">系统提示词指令</string>
     <string name="ops_agents_save_changes">保存更改</string>
-    <string name="ops_agents_saving">保存中...</string>
+    <string name="ops_agents_saving">保存中…</string>
     <string name="ops_agents_skills_title">技能绑定（共 %1$d 项可用）</string>
     <string name="ops_agents_skills_subtitle">切换绑定到此智能体的技能（实时保存）</string>
     <string name="ops_agents_skills_empty">当前工作区未发现技能清单。</string>
-    <string name="ops_agents_skills_loading">正在加载技能绑定...</string>
+    <string name="ops_agents_skills_loading">正在加载技能绑定…</string>
     <string name="ops_agents_delete_btn">删除智能体</string>
     <string name="ops_agents_delete_title">删除 %1$s？</string>
     <string name="ops_agents_delete_body">将从工作区移除此智能体，已有房间历史记录会保留。</string>
@@ -53,7 +53,7 @@
     <string name="ops_agents_create_desc_placeholder">这个智能体负责什么工作</string>
     <string name="ops_agents_create_model_label">模型（可选）</string>
     <string name="ops_agents_create_instructions_placeholder">输入系统提示词指令</string>
-    <string name="ops_agents_creating">创建中...</string>
+    <string name="ops_agents_creating">创建中…</string>
     <string name="ops_agents_toast_created">已创建智能体 %1$s</string>
     <string name="ops_agents_toast_saved">已保存 %1$s</string>
     <string name="ops_agents_toast_avatar_saved">已更新 %1$s 的头像</string>
@@ -93,7 +93,7 @@
     <string name="ops_compute_permissions_btn">权限</string>
     <string name="ops_compute_chrome_link_btn">Chrome 连接</string>
     <string name="ops_compute_scan_skills_btn">扫描技能</string>
-    <string name="ops_compute_scanning_skills">扫描中...</string>
+    <string name="ops_compute_scanning_skills">扫描中…</string>
     <string name="ops_compute_scan_done">技能扫描完成（共 %1$d 项）。</string>
     <string name="ops_compute_remove_computer_btn">移除</string>
     <string name="ops_compute_remove_computer_title">移除 %1$s？</string>
@@ -140,7 +140,7 @@
     <string name="ops_byok_test_not_ok">接口返回未就绪</string>
     <string name="ops_byok_browser_title">服务商模型（%1$d）</string>
     <string name="ops_byok_browser_subtitle">点击选择一个模型</string>
-    <string name="ops_byok_browser_search">筛选模型...</string>
+    <string name="ops_byok_browser_search">筛选模型…</string>
     <string name="ops_byok_browser_empty">该服务商未返回可用模型。</string>
     <string name="ops_byok_browser_ctx">%1$d 上下文</string>
 
@@ -148,7 +148,7 @@
     <string name="ops_models_title">本地模型</string>
     <string name="ops_models_subtitle">%1$s · 共 %2$d 个目录模型</string>
     <string name="ops_models_recheck">重新检测</string>
-    <string name="ops_models_checking">检测中...</string>
+    <string name="ops_models_checking">检测中…</string>
     <string name="ops_models_recheck_done">已请求重新检测硬件</string>
     <string name="ops_models_empty">该电脑暂无本地模型目录。</string>
     <string name="ops_models_mem_used">已用 %1$s / %2$s</string>
@@ -168,17 +168,17 @@
     <string name="ops_models_state_failed">失败</string>
     <string name="ops_models_state_absent">未下载</string>
     <string name="ops_models_download">下载</string>
-    <string name="ops_models_downloading">下载中...</string>
+    <string name="ops_models_downloading">下载中…</string>
     <string name="ops_models_cancel_download">取消下载</string>
-    <string name="ops_models_canceling">取消中...</string>
+    <string name="ops_models_canceling">取消中…</string>
     <string name="ops_models_load">加载</string>
-    <string name="ops_models_loading">加载中...</string>
+    <string name="ops_models_loading">加载中…</string>
     <string name="ops_models_make_room_load">腾出空间并加载</string>
     <string name="ops_models_load_anyway">强制加载</string>
     <string name="ops_models_retry_download">重试下载</string>
     <string name="ops_models_retry_load">重试加载</string>
     <string name="ops_models_unload">卸载</string>
-    <string name="ops_models_unloading">卸载中...</string>
+    <string name="ops_models_unloading">卸载中…</string>
     <string name="ops_models_remove">移除</string>
     <string name="ops_models_toast_accepted">%1$s：操作已受理</string>
 
@@ -233,7 +233,7 @@
     <string name="ops_browser_profile_placeholder">Default</string>
     <string name="ops_browser_start_pairing_btn">发起 4 位 Chrome 配对</string>
     <string name="ops_browser_token_label">Playwright 扩展令牌</string>
-    <string name="ops_browser_token_placeholder">粘贴扩展令牌...</string>
+    <string name="ops_browser_token_placeholder">粘贴扩展令牌…</string>
     <string name="ops_browser_connect_btn">使用令牌连接</string>
     <string name="ops_browser_disconnect_btn">断开连接</string>
     <string name="ops_browser_notice_pairing_started">已发起 Chrome 配对，请在 Chrome 中输入 4 位配对码。</string>

@@ -150,6 +150,7 @@
     <string name="decisions_cli_expires_in_minutes">Expires in %1$dm</string>
     <string name="decisions_cli_expires_soon">Expires in &lt;1m</string>
     <string name="decisions_cli_expired_notice">This confirmation expired after 10 minutes and did not run.</string>
+    <string name="decisions_cli_malformed_expires_notice">This confirmation has an invalid expiration time and did not run.</string>
     <string name="decisions_cli_fallback_title">Confirm high-risk CLI action (%1$s)</string>
     <string name="decisions_cli_fallback_title_empty">Confirm high-risk CLI action</string>
     <string name="decisions_cli_fallback_approve">Confirm action</string>

@@ -24,7 +24,7 @@
     <string name="companion_briefing_count_highlights">亮点 %1$d</string>
     <string name="companion_briefing_generate_duo">生成双人播客简报</string>
     <string name="companion_briefing_generate_solo">生成单人速览简报</string>
-    <string name="companion_briefing_generating">正在生成...</string>
+    <string name="companion_briefing_generating">正在生成…</string>
     <string name="companion_briefing_generated_toast">已生成新简报</string>
     <string name="companion_briefing_style_duo">双人</string>
     <string name="companion_briefing_style_solo">单人</string>
@@ -68,10 +68,10 @@
     <string name="companion_quicktalk_beat_queued">已排队</string>
     <string name="companion_quicktalk_tap_to_talk">点击开始录音</string>
     <string name="companion_quicktalk_tap_to_send">停止并提问</string>
-    <string name="companion_quicktalk_recording_hint">正在聆听... 再次点击即可转写并发送（最长 60 秒）</string>
-    <string name="companion_quicktalk_transcribing_hint">正在转写语音片段...</string>
+    <string name="companion_quicktalk_recording_hint">正在聆听… 再次点击即可转写并发送（最长 60 秒）</string>
+    <string name="companion_quicktalk_transcribing_hint">正在转写语音片段…</string>
     <string name="companion_quicktalk_submitting_hint">正在向 Another Me 发送问题…</string>
-    <string name="companion_quicktalk_text_placeholder">或直接输入想问的内容...</string>
+    <string name="companion_quicktalk_text_placeholder">或直接输入想问的内容…</string>
     <string name="companion_quicktalk_send_a11y">发送快问</string>
     <string name="companion_quicktalk_you_asked">你刚才问</string>
     <string name="companion_quicktalk_answer_label">Another Me</string>

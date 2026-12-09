@@ -46,10 +46,13 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.ui.theme.TownColors
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 
@@ -284,7 +287,7 @@ fun TownTextField(
 }
 
 /**
- * Primary ink action button (44dp height, 10dp radius, optional spinner, tactile confirm).
+ * Primary ink action button (44dp min height, 10dp radius, optional spinner, tactile confirm).
  */
 @Composable
 fun TownPrimaryButton(
@@ -294,6 +297,8 @@ fun TownPrimaryButton(
     enabled: Boolean = true,
     loading: Boolean = false,
     @DrawableRes leadingIconRes: Int? = null,
+    horizontalPadding: Dp = 16.dp,
+    maxLines: Int = 1,
 ) {
     val colors = TownTheme.colors
     TownSheetButton(
@@ -305,12 +310,14 @@ fun TownPrimaryButton(
         enabled = enabled,
         loading = loading,
         leadingIconRes = leadingIconRes,
+        horizontalPadding = horizontalPadding,
+        maxLines = maxLines,
         modifier = modifier,
     )
 }
 
 /**
- * Quiet secondary muted action button (44dp height, 10dp radius, hairline border, tactile confirm).
+ * Quiet secondary muted action button (44dp min height, 10dp radius, hairline border, tactile confirm).
  */
 @Composable
 fun TownSecondaryButton(
@@ -320,6 +327,8 @@ fun TownSecondaryButton(
     enabled: Boolean = true,
     loading: Boolean = false,
     @DrawableRes leadingIconRes: Int? = null,
+    horizontalPadding: Dp = 16.dp,
+    maxLines: Int = 1,
 ) {
     val colors = TownTheme.colors
     TownSheetButton(
@@ -331,12 +340,14 @@ fun TownSecondaryButton(
         enabled = enabled,
         loading = loading,
         leadingIconRes = leadingIconRes,
+        horizontalPadding = horizontalPadding,
+        maxLines = maxLines,
         modifier = modifier,
     )
 }
 
 /**
- * Restrained destructive action button (44dp height, 10dp radius, soft danger surface, tactile confirm).
+ * Restrained destructive action button (44dp min height, 10dp radius, soft danger surface, tactile confirm).
  */
 @Composable
 fun TownDestructiveButton(
@@ -346,6 +357,8 @@ fun TownDestructiveButton(
     enabled: Boolean = true,
     loading: Boolean = false,
     @DrawableRes leadingIconRes: Int? = null,
+    horizontalPadding: Dp = 16.dp,
+    maxLines: Int = 1,
 ) {
     val colors = TownTheme.colors
     TownSheetButton(
@@ -357,6 +370,43 @@ fun TownDestructiveButton(
         enabled = enabled,
         loading = loading,
         leadingIconRes = leadingIconRes,
+        horizontalPadding = horizontalPadding,
+        maxLines = maxLines,
+        modifier = modifier,
+    )
+}
+
+internal fun solidDestructiveButtonColors(colors: TownColors): Pair<Color, Color> =
+    colors.danger to colors.onPrimary
+
+/**
+ * High-contrast solid destructive action button (44dp min height, 10dp radius, tactile confirm).
+ * Designed for final confirmation inside tinted danger callouts so label contrast remains >= 6:1
+ * in both light and dark themes.
+ */
+@Composable
+fun TownSolidDestructiveButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    @DrawableRes leadingIconRes: Int? = null,
+    horizontalPadding: Dp = 16.dp,
+    maxLines: Int = 1,
+) {
+    val (solidContainer, solidContent) = solidDestructiveButtonColors(TownTheme.colors)
+    TownSheetButton(
+        label = label,
+        onClick = onClick,
+        containerColor = if (enabled || loading) solidContainer else solidContainer.copy(alpha = 0.42f),
+        contentColor = solidContent,
+        borderColor = Color.Transparent,
+        enabled = enabled,
+        loading = loading,
+        leadingIconRes = leadingIconRes,
+        horizontalPadding = horizontalPadding,
+        maxLines = maxLines,
         modifier = modifier,
     )
 }
@@ -372,12 +422,15 @@ private fun TownSheetButton(
     loading: Boolean,
     @DrawableRes leadingIconRes: Int?,
     modifier: Modifier = Modifier,
+    horizontalPadding: Dp = 16.dp,
+    maxLines: Int = 1,
 ) {
     val haptics = TownTheme.haptics
     val shape = RoundedCornerShape(10.dp)
+    val verticalPadding = if (maxLines > 1) 6.dp else 0.dp
     Row(
         modifier = modifier
-            .height(TownTheme.spacing.touchTarget)
+            .heightIn(min = TownTheme.spacing.touchTarget)
             .clip(shape)
             .background(containerColor)
             .then(
@@ -395,7 +448,7 @@ private fun TownSheetButton(
                     onClick()
                 },
             )
-            .padding(horizontal = 16.dp),
+            .padding(horizontal = horizontalPadding, vertical = verticalPadding),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
     ) {
@@ -419,9 +472,11 @@ private fun TownSheetButton(
                 style = TownTheme.typography.button.copy(
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 14.sp,
+                    lineHeight = if (maxLines > 1) 17.sp else TownTheme.typography.button.lineHeight,
                 ),
                 color = contentColor,
-                maxLines = 1,
+                textAlign = TextAlign.Center,
+                maxLines = maxLines,
                 overflow = TextOverflow.Ellipsis,
             )
         }

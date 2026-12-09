@@ -8,9 +8,9 @@
     <string name="docs_up_folder_a11y">返回上一级文件夹</string>
     <string name="docs_new_doc_btn">新建笔记</string>
     <string name="docs_upload_btn">上传</string>
-    <string name="docs_uploading_label">正在上传...</string>
+    <string name="docs_uploading_label">正在上传…</string>
     <string name="docs_refresh_a11y">刷新文档列表</string>
-    <string name="docs_loading">正在加载文档...</string>
+    <string name="docs_loading">正在加载文档…</string>
     <string name="docs_empty_title">暂无文档</string>
     <string name="docs_empty_my_body">新建笔记或上传文件，随时在资料库中查看。</string>
     <string name="docs_empty_shared_body">共享给你的文档会显示在这里。</string>
@@ -39,7 +39,7 @@
 
     <!-- Document Reader -->
     <string name="docs_reader_title">文档</string>
-    <string name="docs_reader_loading">正在加载文档...</string>
+    <string name="docs_reader_loading">正在加载文档…</string>
     <string name="docs_reader_empty_body">该文档暂时没有内容。</string>
     <string name="docs_reader_truncated_banner">文件较大，仅展示前半部分。请导出副本查看完整内容。</string>
     <string name="docs_reader_viewing_version">正在查看 v%1$d（%2$s）</string>
@@ -87,8 +87,8 @@
     <string name="docs_comments_resolve_btn">标记已解决</string>
     <string name="docs_comments_reopen_btn">重新打开</string>
     <string name="docs_comments_reply_btn">回复</string>
-    <string name="docs_comments_reply_placeholder">输入回复内容...</string>
-    <string name="docs_comments_new_placeholder">针对此文档添加评论...</string>
+    <string name="docs_comments_reply_placeholder">输入回复内容…</string>
+    <string name="docs_comments_new_placeholder">针对此文档添加评论…</string>
     <string name="docs_comments_post_btn">发布评论</string>
 
     <!-- Toasts & Errors -->
