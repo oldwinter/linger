@@ -207,7 +207,10 @@ export const enrollComputer = async (input: EnrollInput): Promise<Enrolled> => {
     computerId: bundle.computer_id,
     tenantId: bundle.tenant_id,
     ownerActorId,
-    gatewayUrl: bundle.gateway_url,
+    gatewayUrl: resolveEnrollmentGatewayUrl(
+      bundle.gateway_url,
+      input.serverUrl,
+    ),
     credential: bundle.gateway_token,
     ...(daemonId ? { daemonId } : {}),
   };
@@ -235,11 +238,51 @@ const isGatewayUrl = (value: unknown): value is string => {
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
+const isLoopbackHostname = (hostname: string): boolean => {
+  const normalized = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/gu, "");
+  return LOOPBACK_HOSTS.has(normalized) || normalized.startsWith("127.");
+};
+
+/**
+ * When enrolling against a remote Hub URL (e.g. Tailscale MagicDNS /
+ * `tailscale serve` or LAN) whose TeamHub returned a loopback `gateway_url`,
+ * rewrite it to the Hub's WebSocket origin so the Daemon dials the Hub instead
+ * of its own loopback interface.
+ */
+export const resolveEnrollmentGatewayUrl = (
+  gatewayUrl: string,
+  serverUrl: string,
+): string => {
+  let gateway: URL;
+  let server: URL;
+  try {
+    gateway = new URL(gatewayUrl);
+    server = new URL(serverUrl);
+  } catch {
+    return gatewayUrl;
+  }
+  if (
+    !isLoopbackHostname(gateway.hostname) ||
+    isLoopbackHostname(server.hostname)
+  ) {
+    return gatewayUrl;
+  }
+  if (server.protocol !== "http:" && server.protocol !== "https:") {
+    return gatewayUrl;
+  }
+  const wsScheme = server.protocol === "https:" ? "wss" : "ws";
+  const pathname = gateway.pathname || "/v1/runner-gateway";
+  return `${wsScheme}://${server.host}${pathname}`;
+};
+
 const isLoopbackGatewayUrl = (value: unknown): value is string => {
   if (!isGatewayUrl(value)) return false;
   const url = new URL(value);
   return (
-    LOOPBACK_HOSTS.has(url.hostname.toLowerCase()) &&
+    isLoopbackHostname(url.hostname) &&
     url.pathname === "/v1/runner-gateway" &&
     !url.username &&
     !url.password &&

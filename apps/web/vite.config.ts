@@ -94,6 +94,11 @@ export function resolveDevelopmentProxy(
     // Computers call the Agent CLI API on the Web origin, as on the
     // production host; without this it would answer with the SPA page.
     "/api/agent/": { changeOrigin: true, target: teamHubBaseUrl, xfwd: true },
+    "/internal/v1/agent-run-tokens/exchange": {
+      changeOrigin: true,
+      target: teamHubBaseUrl,
+      xfwd: true,
+    },
     // Product v1 APIs (including herdr-core control plane HTTP and binary PTY
     // attach WebSockets) are served by TeamHub on the same origin.
     "/api/v1": {
@@ -114,8 +119,24 @@ export function resolveDevelopmentProxy(
       target: documentRuntimeUrl,
       ws: true,
     },
-    // The Agent Service serves the Computer release it ships.
+    // The Agent Service serves the Computer release and Runner endpoints.
     "/install/": { changeOrigin: true, target: agentServiceUrl },
+    "/v1/runner-gateway": {
+      changeOrigin: true,
+      target: agentServiceUrl,
+      ws: true,
+      xfwd: true,
+    },
+    "/v1/local-mcp-relay": {
+      changeOrigin: true,
+      target: agentServiceUrl,
+      xfwd: true,
+    },
+    "/v1/context-content": {
+      changeOrigin: true,
+      target: agentServiceUrl,
+      xfwd: true,
+    },
   };
 }
 

@@ -52,6 +52,7 @@ export interface LocalMcpRelayRegistrar {
     run: LocalMcpRelayRunIdentity;
     expiresAt: string;
     servers: readonly LocalMcpRelayServer[];
+    publicOrigin?: string;
     signal?: AbortSignal;
   }): readonly LocalMcpRelayDescriptor[];
   rebind(
@@ -189,10 +190,14 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
     run: LocalMcpRelayRunIdentity;
     expiresAt: string;
     servers: readonly LocalMcpRelayServer[];
+    publicOrigin?: string;
     signal?: AbortSignal;
   }): readonly LocalMcpRelayDescriptor[] {
     if (this.#closed) throw new Error("Local MCP Relay is closed");
     options.signal?.throwIfAborted();
+    const relayOrigin = options.publicOrigin
+      ? parsePublicOrigin(options.publicOrigin)
+      : this.#publicOrigin;
     const expiresAt = Date.parse(options.expiresAt);
     if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
       throw new Error("Local MCP Relay expiry is invalid");
@@ -217,7 +222,7 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
         name: server.name,
         relay_url: new URL(
           `v1/local-mcp-relay/${relayId}`,
-          this.#publicOrigin,
+          relayOrigin,
         ).toString(),
         relay_token: token,
         tool_names: toolNames,

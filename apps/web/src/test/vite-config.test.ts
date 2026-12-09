@@ -86,6 +86,11 @@ describe("Vite config", () => {
         target: "http://localhost:8080",
         xfwd: true,
       },
+      "/internal/v1/agent-run-tokens/exchange": {
+        changeOrigin: true,
+        target: "http://localhost:8080",
+        xfwd: true,
+      },
       "/api/v1": {
         changeOrigin: true,
         target: "http://localhost:8080",
@@ -93,6 +98,22 @@ describe("Vite config", () => {
         xfwd: true,
       },
       "/install/": { changeOrigin: true, target: "http://127.0.0.1:4319" },
+      "/v1/context-content": {
+        changeOrigin: true,
+        target: "http://127.0.0.1:4319",
+        xfwd: true,
+      },
+      "/v1/local-mcp-relay": {
+        changeOrigin: true,
+        target: "http://127.0.0.1:4319",
+        xfwd: true,
+      },
+      "/v1/runner-gateway": {
+        changeOrigin: true,
+        target: "http://127.0.0.1:4319",
+        ws: true,
+        xfwd: true,
+      },
       "/document-collaboration": {
         changeOrigin: true,
         target: "http://localhost:4320",

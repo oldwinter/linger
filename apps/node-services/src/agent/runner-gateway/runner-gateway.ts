@@ -76,6 +76,7 @@ import type {
   RunnerAgentCliCredentialController,
   RunnerContextDebugInspector,
   RunnerGatewayConnection,
+  RunnerGatewayConnectionOptions,
   RunnerGatewayContext,
   RunnerGatewayControllers,
   RunnerGatewayOptions,
@@ -162,6 +163,7 @@ export type {
   RunnerAgentCliCredentialController,
   RunnerContextDebugInspector,
   RunnerGatewayConnection,
+  RunnerGatewayConnectionOptions,
   RunnerGatewayOptions,
   RunnerGatewayPeer,
   RunnerGatewayWriteGuard,
@@ -201,6 +203,8 @@ export class RunnerGateway
 {
   /** Serves Context View manifests and files to connected Computers. */
   readonly contextViewContent?: ContextViewContent;
+  /** Configured public HTTP(S) origin when Context View content is enabled. */
+  readonly configuredPublicOrigin?: string;
   readonly #context: RunnerGatewayContext;
   readonly #connections: RunnerConnections;
   readonly #lifecycle: AgentRunnerLifecycle;
@@ -400,6 +404,7 @@ export class RunnerGateway
         new LocalComputerCapabilityError(message),
     });
     validateRunnerGatewayContext(context);
+    this.configuredPublicOrigin = options.contextContent?.publicOrigin;
     if (options.contextContent) {
       this.contextViewContent = createContextViewContent({
         ...options.contextContent,
@@ -452,8 +457,9 @@ export class RunnerGateway
     principal: RunnerGatewayPrincipal,
     value: RunnerHello,
     peer: RunnerGatewayPeer,
+    options?: RunnerGatewayConnectionOptions,
   ): Promise<RunnerGatewayConnection> {
-    return this.#connections.acceptConnection(principal, value, peer);
+    return this.#connections.acceptConnection(principal, value, peer, options);
   }
 
   async requireComputerReinstall(
@@ -714,6 +720,10 @@ export class RunnerGateway
 
   localComputerHasWindowsGitBash(computerId: string): boolean {
     return this.#connections.localComputerHasWindowsGitBash(computerId);
+  }
+
+  localComputerPublicOrigin(computerId: string): string | undefined {
+    return this.#connections.localComputerPublicOrigin(computerId);
   }
 
   /** The models a connected Computer reports for a Runtime; undefined while

@@ -21,6 +21,7 @@ import {
 } from "./agent-runner-desired-state.js";
 import { LocalComputerOfflineError } from "./local-computer-management.js";
 import { isServingConnection } from "./runner-connections.js";
+import { isLoopbackOrigin } from "./runner-gateway-config.js";
 import type {
   AgentCliCredentialEnsure,
   AgentCliCredentialOutcome,
@@ -85,7 +86,11 @@ export class RunnerCliCredentials {
       );
     }
     const desired = this.#assertAgentCliCredentialRunner(connection, options);
-    const profile = issuer.profile(options);
+    const baseProfile = issuer.profile(options);
+    const profile: AgentCliProfile =
+      connection.publicOrigin && isLoopbackOrigin(baseProfile.url)
+        ? { ...baseProfile, url: connection.publicOrigin }
+        : baseProfile;
     const key = agentCliCredentialKey(options);
     const state = this.#agentCliCredentialState(connection);
     const held = state.stored.get(key);

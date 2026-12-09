@@ -41,7 +41,7 @@ func (d *Daemon) operationMCPProxies(ctx context.Context, command protocol.Comma
 }
 
 func (d *Daemon) openOperationMCP(ctx context.Context, spec provider.OperationSpec, identity mcpproxy.OperationIdentity) (*mcpproxy.Set, error) {
-	proxies, err := d.openMCPProxies(ctx, spec.MCPRelays, identity)
+	proxies, err := d.openMCPProxies(ctx, d.rewriteLoopbackMCPRelays(spec.MCPRelays), identity)
 	if err != nil {
 		return nil, err
 	}

@@ -82,7 +82,11 @@ export interface ContextViewSnapshotInput {
 export interface ContextViewContent {
   snapshot(input: ContextViewSnapshotInput): Promise<ContextViewSnapshot>;
   /** Base URL handed to a Computer for the life of one connection. */
-  contentUrl(computerId: string, connectionEpoch: number): string;
+  contentUrl(
+    computerId: string,
+    connectionEpoch: number,
+    publicOriginOverride?: string,
+  ): string;
   handle(
     token: string,
     kind: string,
@@ -342,11 +346,14 @@ export function createContextViewContent(options: {
         },
       });
     },
-    contentUrl(computerId, connectionEpoch) {
+    contentUrl(computerId, connectionEpoch, publicOriginOverride) {
+      const origin = publicOriginOverride
+        ? new URL(publicOriginOverride).origin
+        : publicOrigin;
       const payload = Buffer.from(
         JSON.stringify({ c: computerId, e: connectionEpoch }),
       ).toString("base64url");
-      return `${publicOrigin}/v1/context-content/${payload}.${sign(payload)}`;
+      return `${origin}/v1/context-content/${payload}.${sign(payload)}`;
     },
     async handle(token, kind, id, request) {
       if (request.method !== "GET") return notFound();

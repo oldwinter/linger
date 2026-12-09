@@ -89,6 +89,7 @@ type Store struct {
 	mu                sync.Mutex
 	httpClient        *http.Client
 	runTokenExchanger RunTokenExchanger
+	urlRewriter       func(string) string
 }
 
 // SetHTTPClient overrides the HTTP client used for Run Token exchange.
@@ -98,6 +99,18 @@ func (s *Store) SetHTTPClient(client *http.Client) {
 	}
 	s.mu.Lock()
 	s.httpClient = client
+	s.mu.Unlock()
+}
+
+// SetURLRewriter installs an optional transform applied to Profile.URL returned
+// by Lookup (used for skill downloads, Run Token exchange, and CLI config
+// files) without altering the stored profile reported by Current.
+func (s *Store) SetURLRewriter(rewriter func(string) string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.urlRewriter = rewriter
 	s.mu.Unlock()
 }
 
@@ -205,6 +218,9 @@ func (s *Store) Lookup(tenantID, agentID string) (Installation, error) {
 	}
 	if err := privatefs.ProtectFile(filepath.Join(agentDirectory, stateFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return Installation{}, fmt.Errorf("protect TeamHub CLI credential state: %w", err)
+	}
+	if s.urlRewriter != nil {
+		profile.URL = s.urlRewriter(profile.URL)
 	}
 	return Installation{CredentialPath: credentialPath, Profile: profile}, nil
 }
