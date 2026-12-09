@@ -50,7 +50,7 @@ export function classifyDecisionRisk(
     ) {
       return "high";
     }
-    const normalizedTool = perm.tool.trim().toLowerCase();
+    const normalizedTool = (perm.tool ?? "").trim().toLowerCase();
     if (!READ_ONLY_RUNTIME_TOOLS.has(normalizedTool)) {
       return "high";
     }
@@ -118,7 +118,7 @@ export function decisionDrawerTitle(
       ? cliActionAuthoritativeHeading(cliAction, t)
       : t(cliActionCardsMessages.unknownActionTitle);
   }
-  return stripUnsafeDisplayChars(card.title);
+  return stripUnsafeDisplayChars(card.title ?? "");
 }
 
 export function summarizeDecisionCard(card: DecisionMessageCard): string {
@@ -161,5 +161,5 @@ export function summarizeDecisionCard(card: DecisionMessageCard): string {
       ? `${summaryParts}: ${req.message_preview}`
       : summaryParts;
   }
-  return card.title;
+  return card.title ?? "";
 }

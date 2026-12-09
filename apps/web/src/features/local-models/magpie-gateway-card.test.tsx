@@ -1214,4 +1214,53 @@ describe("ModelsPage Magpie placement without adding a 5th top-level tab", () =>
     fireEvent.click(await screen.findByRole("tab", { name: "BYOK" }));
     expect(await screen.findByText("Computer is offline")).toBeInTheDocument();
   });
+
+  it("renders MagpieGatewayCard safely when status.probe is null or tenant agents/availability contain null nested objects (#720)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [
+          {
+            actor: null,
+            runtime: null,
+          },
+          {
+            actor: { display_name: "Broken Runtime Agent", id: "actor-1" },
+            runtime: null,
+          },
+          {
+            actor: null,
+            runtime: {
+              model: "claude-sonnet-4-6",
+              placement: {
+                computer_id: computerId,
+                runtime_type: "claude",
+                type: "local",
+              },
+            },
+          },
+        ],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agent-availability", () => ({
+        items: [
+          { actor_id: "actor-1", availability: null },
+          { actor_id: null, availability: { active_task_count: 2 } },
+        ],
+      }));
+
+    renderCard({
+      runtime,
+      view: makeGatewayView({
+        capabilities: null as never,
+        enabled: false,
+        install: null as never,
+        probe: null as never,
+        taken_over_runtimes: null as never,
+      }),
+    });
+
+    expect(
+      await screen.findByText("Magpie is installed but not running"),
+    ).toBeVisible();
+  });
 });

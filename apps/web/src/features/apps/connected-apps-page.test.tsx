@@ -692,8 +692,15 @@ describe("Connected apps", () => {
     );
     expect(scoutSelect).toHaveValue("auto");
 
-    // Batch-applying syncs all currently authorized Agents to the default policy.
+    // Batch-applying requires explicit confirmation before syncing all currently authorized Agents.
     fireEvent.click(applyButton);
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Apply write policy to all authorized Agents?",
+    });
+    expect(setDefaultPolicy).toHaveBeenCalledTimes(1);
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Apply to all" }),
+    );
     await waitFor(() => {
       expect(scoutSelect).toHaveValue("always_allow");
       expect(scoutSelect).toBeEnabled();
@@ -1915,6 +1922,122 @@ describe("Connected apps", () => {
     );
     expect(summaryText).toHaveClass("line-clamp-2");
     expect(summaryText).not.toHaveClass("truncate");
+  });
+
+  it("handles null app.capabilities, improves Write permissions trigger hit area, confirms batch always_allow with cancel guard, and shows unknown policy fallbacks (#722)", async () => {
+    const runtime = await testRuntime();
+    const catalog = await runtime.client.listExternalApps();
+    const gmailApp = catalog.apps.find((app) => app.key === "gmail")!;
+
+    // 1. Go nil capabilities slice must not crash AppManageDialog
+    vi.spyOn(runtime.client, "listExternalApps").mockResolvedValueOnce({
+      ...catalog,
+      apps: catalog.apps.map((app) =>
+        app.key === "gmail" ? { ...app, capabilities: null as never } : app,
+      ),
+    });
+
+    const firstRender = renderPage(runtime, "/apps?app=gmail");
+    expect(await screen.findByRole("dialog", { name: "Gmail" })).toBeVisible();
+    firstRender.unmount();
+
+    // 2. Write permissions trigger styling, unknown enum fallback, and confirmation cancel guard
+    vi.spyOn(runtime.client, "listExternalApps").mockResolvedValue({
+      ...catalog,
+      apps: catalog.apps.map((app) => (app.key === "gmail" ? gmailApp : app)),
+    });
+    const initial = (await runtime.client.listExternalConnections())
+      .connections[0]!;
+    let currentConnection: typeof initial = {
+      ...initial,
+      default_write_policy: "custom_audit_mode" as never,
+    };
+    vi.spyOn(runtime.client, "listExternalConnections").mockImplementation(
+      async () => ({ connections: [currentConnection] }),
+    );
+    vi.spyOn(
+      runtime.client,
+      "listExternalConnectionAgentAccess",
+    ).mockResolvedValue({
+      agents: [
+        {
+          agent_actor_id: "actor-scout",
+          agent_display_name: "Scout",
+          agent_management_id: "scout",
+          granted: true,
+          revision: 1,
+          tenant_id: "tenant-northstar",
+          write_policy: "legacy_read_only" as never,
+        },
+      ],
+    });
+    const setDefaultPolicy = vi
+      .spyOn(runtime.client, "setExternalConnectionDefaultWritePolicy")
+      .mockImplementation(async (_id, policy) => {
+        currentConnection = {
+          ...currentConnection,
+          default_write_policy: policy,
+        };
+        return currentConnection;
+      });
+
+    renderPage(runtime, "/apps?app=gmail");
+    const dialog = await screen.findByRole("dialog", { name: "Gmail" });
+    const trigger = await within(dialog).findByRole("button", {
+      name: "Write permissions",
+    });
+    expect(trigger).toHaveClass(
+      "min-h-10",
+      "sm:min-h-8",
+      "focus-visible:ring-2",
+    );
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+
+    const defaultSelect = await within(dialog).findByRole("combobox", {
+      name: "Default write policy for jenny@linger.test",
+    });
+    expect(defaultSelect).toHaveValue("custom_audit_mode");
+    expect(
+      within(defaultSelect).getByText("Custom (custom_audit_mode)"),
+    ).toBeInTheDocument();
+
+    const scoutSelect = await within(dialog).findByRole("combobox", {
+      name: "Write policy for Scout",
+    });
+    expect(scoutSelect).toHaveValue("legacy_read_only");
+    expect(
+      within(scoutSelect).getByText("Custom (legacy_read_only)"),
+    ).toBeInTheDocument();
+
+    // Apply button is disabled while default policy is unknown
+    const applyButton = within(dialog).getByRole("button", {
+      name: "Apply to all authorized Agents",
+    });
+    expect(applyButton).toBeDisabled();
+
+    // Switch default to always_allow, then open confirmation and cancel -> no batch write sent
+    fireEvent.change(defaultSelect, { target: { value: "always_allow" } });
+    await waitFor(() => expect(applyButton).toBeEnabled());
+    expect(setDefaultPolicy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(applyButton);
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Apply write policy to all authorized Agents?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Cancel" }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", {
+          name: "Apply write policy to all authorized Agents?",
+        }),
+      ).toBeNull();
+    });
+    expect(setDefaultPolicy).toHaveBeenCalledTimes(1);
   });
 });
 
