@@ -198,6 +198,11 @@ export function SettingsLayout() {
               to="models"
             />
             <SettingsLink
+              icon={<Icon icon={AiBrain01Icon} size={14} />}
+              label={t(settingsMessages.systemModels)}
+              to="system-models"
+            />
+            <SettingsLink
               icon={<Icon icon={Mic01Icon} size={14} />}
               label={t(settingsMessages.voice)}
               to="voice"

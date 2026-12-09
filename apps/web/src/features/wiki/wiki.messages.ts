@@ -187,7 +187,10 @@ export const wikiMessages = defineMessages("wiki", {
     "Wiki update paused — update your local Runtime or check its model setting.",
   updatePausedRuntimeUnavailable:
     "Wiki update paused — your local Runtime isn't ready right now.",
+  updatePausedRateLimited:
+    "Wiki update paused — the configured Runtime reached its rate or quota limit. Switch its model or retry once quota resets.",
   openComputerSettings: "Open Settings › Computers",
+  openSystemModelsSettings: "Open Settings › Background models",
   dismissUpdateNotice: "Dismiss Wiki update notice",
 
   // A page the running refresh has written but not published.
@@ -297,6 +300,12 @@ export const wikiMessages = defineMessages("wiki", {
   diagLastSucceededLabel: "Last succeeded:",
   diagLastFailedLabel: "Last failed:",
   diagErrorCodeLabel: "Reason code:",
+  diagModelEngineLabel: "Generator:",
+  diagModelDefault: "Runtime default",
+  diagModelSourceAnotherMe: "Following Another Me",
+  diagModelSourceCustom: "Custom route",
+  diagModelSourceFallback: "Fallback to Another Me",
+  diagConfigureModel: "Configure model",
   diagNone: "None",
   diagBatchDeferredHint: "Remaining changes are queued for a follow-up batch.",
   diagFollowupQueuedHint: "A follow-up refresh is queued.",

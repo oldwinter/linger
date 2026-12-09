@@ -12,6 +12,10 @@ import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
 import { HeaderAlertNotice } from "@/components/ui/header-alert-notice";
 import { Icon } from "@/components/ui/icon";
+import {
+  formatSystemModelTarget,
+  useSystemModelRoutes,
+} from "@/features/settings/system-model-routes-queries";
 import type {
   TeamHubPersonalWikiDispatchFailureReason,
   TeamHubPersonalWikiSourceRejectionReason,
@@ -41,6 +45,7 @@ const actionableFailureMessages: Record<
   computer_offline: m.updatePausedComputerOffline,
   runtime_auth_required: m.updatePausedSignIn,
   runtime_incompatible: m.updatePausedIncompatible,
+  runtime_rate_limited: m.updatePausedRateLimited,
   runtime_unavailable: m.updatePausedRuntimeUnavailable,
 };
 
@@ -55,6 +60,7 @@ const diagnosticErrorMessages: Record<
   object_unavailable: m.diagErrorObjectUnavailable,
   runtime_auth_required: m.updatePausedSignIn,
   runtime_incompatible: m.updatePausedIncompatible,
+  runtime_rate_limited: m.updatePausedRateLimited,
   runtime_unavailable: m.updatePausedRuntimeUnavailable,
   settlement_unavailable: m.diagErrorSettlementUnavailable,
 };
@@ -158,16 +164,22 @@ export function WikiRefreshFailureNotice({
     actionable ? actionableFailureMessages[failureReason] : m.updatePaused,
   );
 
+  const actionTarget =
+    actionable && failureReason === "runtime_rate_limited"
+      ? {
+          label: t(m.openSystemModelsSettings),
+          to: `/t/${encodeURIComponent(tenantId)}/settings/system-models`,
+        }
+      : actionable
+        ? {
+            label: t(m.openComputerSettings),
+            to: `/t/${encodeURIComponent(tenantId)}/settings/computers`,
+          }
+        : undefined;
+
   return (
     <HeaderAlertNotice
-      action={
-        actionable
-          ? {
-              label: t(m.openComputerSettings),
-              to: `/t/${encodeURIComponent(tenantId)}/settings/computers`,
-            }
-          : undefined
-      }
+      action={actionTarget}
       className={className}
       dismissLabel={t(m.dismissUpdateNotice)}
       key={`${tenantId}:${signature}`}
@@ -203,8 +215,25 @@ export function WikiRefreshDiagnosticsBar({
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const drawerId = useId();
   const request = useRequestWikiRefresh(tenantId);
+  const systemRoutes = useSystemModelRoutes(tenantId);
 
   if (!diagnostics && !failed) return null;
+
+  const wikiRoute = systemRoutes.data?.items.find(
+    (item) => item.workload_kind === "wiki",
+  );
+  const wikiModelSummary = formatSystemModelTarget(
+    wikiRoute?.effective,
+    t(m.diagModelDefault),
+  );
+  const wikiModelSourceLabel =
+    wikiRoute?.effective?.source === "custom"
+      ? t(m.diagModelSourceCustom)
+      : wikiRoute?.effective?.source === "another_me_fallback"
+        ? t(m.diagModelSourceFallback)
+        : wikiRoute?.effective
+          ? t(m.diagModelSourceAnotherMe)
+          : null;
 
   const latest = diagnostics?.latest_refresh;
   const sources = diagnostics?.sources;
@@ -399,11 +428,41 @@ export function WikiRefreshDiagnosticsBar({
             {isActionableReason(errorCode) ? (
               <Link
                 className="font-medium text-foreground underline underline-offset-2 hover:opacity-80"
-                to={`/t/${encodeURIComponent(tenantId)}/settings/computers`}
+                to={
+                  errorCode === "runtime_rate_limited"
+                    ? `/t/${encodeURIComponent(tenantId)}/settings/system-models`
+                    : `/t/${encodeURIComponent(tenantId)}/settings/computers`
+                }
               >
-                {t(m.openComputerSettings)}
+                {t(
+                  errorCode === "runtime_rate_limited"
+                    ? m.openSystemModelsSettings
+                    : m.openComputerSettings,
+                )}
               </Link>
             ) : null}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <strong className="font-medium text-foreground">
+                {t(m.diagModelEngineLabel)}
+              </strong>
+              <span className="text-foreground">
+                {wikiModelSummary ?? t(m.diagNone)}
+              </span>
+              {wikiModelSourceLabel ? (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                  {wikiModelSourceLabel}
+                </span>
+              ) : null}
+            </div>
+            <Link
+              className="font-medium text-foreground underline underline-offset-2 hover:opacity-80"
+              to={`/t/${encodeURIComponent(tenantId)}/settings/system-models`}
+            >
+              {t(m.diagConfigureModel)}
+            </Link>
           </div>
 
           {sources ? (

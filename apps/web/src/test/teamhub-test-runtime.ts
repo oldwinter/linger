@@ -1553,6 +1553,110 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
         ? { agent_actor_id: agent.actor.id, room_id: "room-another-me" }
         : {};
     })
+    .on("GET", "/v0/tenants/{tenantId}/system-model-routes", () => {
+      const agent = seed.tenantAgents.find(
+        (candidate) => candidate.agent_type === "anotherme",
+      );
+      const placement = agent?.runtime?.placement;
+      const anotherMe =
+        agent && placement?.computer_id && placement?.runtime_type
+          ? {
+              agent_actor_id: agent.actor.id,
+              computer_id: placement.computer_id,
+              computer_name: "Test Mac",
+              local_runtime_type: placement.runtime_type,
+              ...(agent.runtime?.model
+                ? { runtime_model: agent.runtime.model }
+                : {}),
+            }
+          : undefined;
+      const kinds = [
+        "wiki",
+        "wiki_lint",
+        "memory",
+        "profile_insight",
+        "voice",
+        "approval",
+      ] as const;
+      return {
+        ...(anotherMe ? { another_me: anotherMe } : {}),
+        items: kinds.map((workload_kind) => ({
+          mode: "follow_another_me" as const,
+          workload_kind,
+          ...(anotherMe
+            ? {
+                effective: {
+                  computer_id: anotherMe.computer_id,
+                  computer_name: anotherMe.computer_name,
+                  local_runtime_type: anotherMe.local_runtime_type,
+                  ...(anotherMe.runtime_model
+                    ? { runtime_model: anotherMe.runtime_model }
+                    : {}),
+                  source: "another_me" as const,
+                },
+              }
+            : {}),
+        })),
+      };
+    })
+    .on(
+      "PUT",
+      "/v0/tenants/{tenantId}/system-model-routes/{workloadKind}",
+      ({ body, params }) => {
+        const input = body as {
+          computer_id?: string;
+          local_runtime_type?: string;
+          mode: "follow_another_me" | "custom";
+          runtime_model?: string;
+          runtime_reasoning_effort?: "none" | "low" | "medium" | "high";
+        };
+        const workload_kind = params.workloadKind as
+          | "wiki"
+          | "wiki_lint"
+          | "memory"
+          | "profile_insight"
+          | "voice"
+          | "approval";
+        if (
+          input.mode === "custom" &&
+          input.computer_id &&
+          input.local_runtime_type
+        ) {
+          return {
+            configured: {
+              computer_id: input.computer_id,
+              local_runtime_type: input.local_runtime_type,
+              ...(input.runtime_model
+                ? { runtime_model: input.runtime_model }
+                : {}),
+              ...(input.runtime_reasoning_effort
+                ? { runtime_reasoning_effort: input.runtime_reasoning_effort }
+                : {}),
+            },
+            effective: {
+              computer_id: input.computer_id,
+              computer_name: "Test Mac",
+              local_runtime_type: input.local_runtime_type,
+              ...(input.runtime_model
+                ? { runtime_model: input.runtime_model }
+                : {}),
+              ...(input.runtime_reasoning_effort
+                ? { runtime_reasoning_effort: input.runtime_reasoning_effort }
+                : {}),
+              source: "custom" as const,
+            },
+            mode: "custom" as const,
+            updated_at: "2026-12-09T12:00:00Z",
+            workload_kind,
+          };
+        }
+        return {
+          mode: "follow_another_me" as const,
+          updated_at: "2026-12-09T12:00:00Z",
+          workload_kind,
+        };
+      },
+    )
     .on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
       failed_room_ids: [],
       running_room_ids: [],

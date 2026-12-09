@@ -10,6 +10,7 @@ export type SettingsRouteKey =
   | "computer-can-do"
   | "computers"
   | "models"
+  | "system-models"
   | "phones"
   | "voice"
   | "services"
@@ -68,6 +69,11 @@ export async function loadSettingsRoute(
       return {
         Component: (await import("@/features/local-models/local-models-page"))
           .ModelsPage,
+      };
+    case "system-models":
+      return {
+        Component: (await import("@/features/settings/system-models-page"))
+          .SystemModelsPage,
       };
     case "phones":
       return {
