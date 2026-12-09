@@ -256,6 +256,7 @@ export function RoomSecondaryNavigation({
   activityHealthy = true,
   actorId,
   anotherMeRoomId,
+  inert = false,
   navigationStatus,
   needsYouCount = 0,
   onCloseMobile,
@@ -281,6 +282,8 @@ export function RoomSecondaryNavigation({
   /** The signed-in actor in this tenant, so a run they started can be told apart. */
   actorId?: string;
   anotherMeRoomId?: string;
+  /** True while a blocking gate covers the shell so background polling stays quiet. */
+  inert?: boolean;
   navigationStatus?: ReactNode;
   /** Unified deduplicated Action Center Needs You count. */
   needsYouCount?: number;
@@ -310,10 +313,25 @@ export function RoomSecondaryNavigation({
   const locale = formatLocale(language);
   const relativeNow = useRelativeTimeClock();
   const desktopComputer = useDesktopComputer();
+  const hasAgentRooms = useMemo(
+    () =>
+      rooms.some(
+        (room) =>
+          (room.kind === "direct" && room.direct_peer?.kind === "agent") ||
+          (anotherMeRoomId !== undefined && room.id === anotherMeRoomId),
+      ),
+    [anotherMeRoomId, rooms],
+  );
   const canListComputers =
-    Boolean(tenant.id) && typeof client.listTenantLocalComputers === "function";
+    !inert &&
+    hasAgentRooms &&
+    Boolean(tenant.id) &&
+    typeof client.listTenantLocalComputers === "function";
   const canListAgents =
-    Boolean(tenant.id) && typeof client.api?.GET === "function";
+    !inert &&
+    hasAgentRooms &&
+    Boolean(tenant.id) &&
+    typeof client.api?.GET === "function";
   const computersQuery = useQuery({
     ...localComputersQueryOptions(client, tenant.id),
     enabled: canListComputers,

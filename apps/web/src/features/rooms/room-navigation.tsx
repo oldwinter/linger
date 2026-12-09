@@ -140,6 +140,7 @@ export function RoomNavigation({
   actionCenterTabRequest,
   autoListCollapsed = false,
   chatListToggleHost,
+  inert = false,
   username,
   anotherMeRoomId,
   navigationStatus,
@@ -168,6 +169,8 @@ export function RoomNavigation({
    * every desktop draggable header bar.
    */
   chatListToggleHost?: HTMLElement | null;
+  /** True while the shell sits inert underneath a blocking gate dialog. */
+  inert?: boolean;
   username: string;
   anotherMeRoomId?: string;
   navigationStatus?: ReactNode;
@@ -1542,6 +1545,7 @@ export function RoomNavigation({
                 activeRoomId={effectiveRoomId}
                 activityHealthy={activityHealthy}
                 actorId={actorId}
+                inert={inert}
                 needsYouCount={actionCenterSummary.needsYouCount}
                 onCloseMobile={onCloseMobile}
                 onCreateRoom={onCreateRoom}

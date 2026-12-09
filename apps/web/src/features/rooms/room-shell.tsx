@@ -771,6 +771,7 @@ function RoomShellContent({
                 actionCenterTabRequest={actionCenterTabRequest}
                 autoListCollapsed={autoListCollapsed}
                 chatListToggleHost={chatListToggleHost}
+                inert={inert}
                 username={spaceOwnerNameFor(safeIdentity, tenantId)}
                 accountMenu={
                   <>
