@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -837,4 +839,362 @@ func TestAntigravityTurnChildHookPolicyIsolation(t *testing.T) {
 	}, true); resp.Decision != "deny" {
 		t.Fatalf("compaction child PreToolUse=%+v, want deny", resp)
 	}
+}
+
+func TestAntigravityHookEndpointLateChildAfterParentEndDowngradedAndFailClosed(t *testing.T) {
+	ep, err := newAntigravityHookEndpoint("/bin/daemon", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+
+	var nowUnixNano atomic.Int64
+	baseTime := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	nowUnixNano.Store(baseTime.UnixNano())
+	ep.now = func() time.Time { return time.Unix(0, nowUnixNano.Load()).UTC() }
+
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&lockedTestWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	root := t.TempDir()
+	storeRoot := filepath.Join(root, "runtime-home", "gemini", "antigravity-cli")
+	if err := os.MkdirAll(storeRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	unreg := ep.RegisterWithScope("parent-ended-1", func(_ context.Context, _ AntigravityHookRequest) AntigravityHookResponse {
+		return AntigravityHookResponse{Decision: "allow"}
+	}, antigravityHookScope{isolatedStoreRoot: storeRoot})
+	unreg()
+
+	postHook := func(payload map[string]any, isPreToolUse bool) AntigravityHookResponse {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := ep.URL()
+		if isPreToolUse {
+			target += "?event=PreToolUse"
+		}
+		var out, errBuf bytes.Buffer
+		if code := AntigravityRunHook(bytes.NewReader(raw), &out, &errBuf, target); code != 0 {
+			t.Fatalf("AntigravityRunHook code=%d out=%q", code, out.String())
+		}
+		var resp AntigravityHookResponse
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+			t.Fatalf("unmarshal %q: %v", out.String(), err)
+		}
+		return resp
+	}
+
+	// Advance 2 minutes (within the 5m recent-ended grace window).
+	nowUnixNano.Store(baseTime.Add(2 * time.Minute).UnixNano())
+
+	// Unseen child referencing recently ended parent via parentConversationId:
+	// downgraded to Debug (no WARN), while PreToolUse still fails closed.
+	if resp := postHook(map[string]any{
+		"hookEventName":        "PreInvocation",
+		"conversationId":       "late-child-by-parent",
+		"parentConversationId": "parent-ended-1",
+	}, false); resp.Decision != "" {
+		t.Fatalf("late child PreInvocation resp=%+v, want empty", resp)
+	}
+	if resp := postHook(map[string]any{
+		"hookEventName":        "PreToolUse",
+		"conversationId":       "late-child-by-parent",
+		"parentConversationId": "parent-ended-1",
+		"toolCall":             map[string]any{"name": "run_command"},
+	}, true); resp.Decision != "deny" {
+		t.Fatalf("late child PreToolUse must fail closed, got %+v", resp)
+	}
+
+	// Unseen child referencing recently ended parent's isolatedStoreRoot (with 0 active registrations):
+	// downgraded to Debug (no WARN), while PreToolUse still fails closed.
+	lateTranscript := filepath.Join(storeRoot, "brain", "late-child-by-store", ".system_generated", "logs", "transcript.jsonl")
+	if resp := postHook(map[string]any{
+		"hookEventName":  "Stop",
+		"conversationId": "late-child-by-store",
+		"transcriptPath": lateTranscript,
+	}, false); resp.Decision != "" {
+		t.Fatalf("late store child Stop resp=%+v, want empty", resp)
+	}
+	if resp := postHook(map[string]any{
+		"hookEventName":  "PreToolUse",
+		"conversationId": "late-child-by-store",
+		"transcriptPath": lateTranscript,
+		"toolCall":       map[string]any{"name": "run_command"},
+	}, true); resp.Decision != "deny" {
+		t.Fatalf("late store child PreToolUse must fail closed, got %+v", resp)
+	}
+
+	logMu.Lock()
+	earlyLogs := logBuf.String()
+	logMu.Unlock()
+	if strings.Contains(earlyLogs, "antigravity.hook.unmatched") {
+		t.Fatalf("late child hooks within recent-ended TTL must not WARN:\n%s", earlyLogs)
+	}
+
+	// After recent-ended TTL expires, a genuinely late unknown conversation warns once.
+	nowUnixNano.Store(baseTime.Add(antigravityHookRecentEndedTTL + time.Second).UnixNano())
+	_ = postHook(map[string]any{
+		"hookEventName":        "PreInvocation",
+		"conversationId":       "expired-late-child",
+		"parentConversationId": "parent-ended-1",
+	}, false)
+
+	logMu.Lock()
+	afterLogs := logBuf.String()
+	logMu.Unlock()
+	if got := strings.Count(afterLogs, "conversation_id=expired-late-child"); got != 1 {
+		t.Fatalf("expected 1 WARN after recent-ended TTL expiry, got %d:\n%s", got, afterLogs)
+	}
+}
+
+func TestAntigravityHookEndpointMatchesWorkspaceSubdirectoryAndRejectsNestedAmbiguity(t *testing.T) {
+	ep, err := newAntigravityHookEndpoint("/bin/daemon", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+
+	root := t.TempDir()
+	wsParent := filepath.Join(root, "ws-parent")
+	wsChildDir := filepath.Join(wsParent, "playground", "wt")
+	wsDeepDir := filepath.Join(wsChildDir, "pkg")
+	if err := os.MkdirAll(wsDeepDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var childAllowed atomic.Int32
+	unregParent := ep.RegisterWithScope(
+		"parent-ws-root",
+		func(_ context.Context, _ AntigravityHookRequest) AntigravityHookResponse {
+			return AntigravityHookResponse{Decision: "allow"}
+		},
+		antigravityHookScope{
+			workspaceDir: wsParent,
+			childHandler: func(_ context.Context, req AntigravityHookRequest) AntigravityHookResponse {
+				if req.HookEventName == "PreToolUse" {
+					childAllowed.Add(1)
+					return AntigravityHookResponse{Decision: "allow"}
+				}
+				return AntigravityHookResponse{}
+			},
+		},
+	)
+	defer unregParent()
+
+	postPreToolUse := func(convID, cwd string, wsPaths []string) AntigravityHookResponse {
+		t.Helper()
+		payload := map[string]any{
+			"hookEventName":  "PreToolUse",
+			"conversationId": convID,
+			"cwd":            cwd,
+			"toolCall":       map[string]any{"name": "run_command"},
+		}
+		if len(wsPaths) > 0 {
+			payload["workspacePaths"] = wsPaths
+		}
+		raw, _ := json.Marshal(payload)
+		var out, errBuf bytes.Buffer
+		if code := AntigravityRunHook(bytes.NewReader(raw), &out, &errBuf, ep.URL()+"?event=PreToolUse"); code != 0 {
+			t.Fatalf("AntigravityRunHook code=%d out=%q", code, out.String())
+		}
+		var resp AntigravityHookResponse
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+			t.Fatalf("unmarshal %q: %v", out.String(), err)
+		}
+		return resp
+	}
+
+	// Subdirectory of a unique active workspace matches childHandler.
+	if resp := postPreToolUse("sub-child-1", wsDeepDir, []string{filepath.Join(ep.Dir(), ".agents")}); resp.Decision != "allow" {
+		t.Fatalf("subdirectory child PreToolUse=%+v, want allow", resp)
+	}
+	if childAllowed.Load() != 1 {
+		t.Fatalf("childAllowed=%d, want 1", childAllowed.Load())
+	}
+
+	// Adding a second active registration for a nested subdirectory makes wsDeepDir ambiguous -> fail closed.
+	unregNested := ep.RegisterWithScope(
+		"parent-ws-nested",
+		func(_ context.Context, _ AntigravityHookRequest) AntigravityHookResponse {
+			return AntigravityHookResponse{Decision: "allow"}
+		},
+		antigravityHookScope{workspaceDir: wsChildDir},
+	)
+	defer unregNested()
+
+	if resp := postPreToolUse("sub-child-ambiguous", wsDeepDir, nil); resp.Decision != "deny" {
+		t.Fatalf("ambiguous nested workspace PreToolUse must fail closed, got %+v", resp)
+	}
+}
+
+func TestAntigravityHookEndpointRateLimitsUnmatchedStormAndKeepsPreToolUseVisible(t *testing.T) {
+	ep, err := newAntigravityHookEndpoint("/bin/daemon", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+
+	var nowUnixNano atomic.Int64
+	baseTime := time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC)
+	nowUnixNano.Store(baseTime.UnixNano())
+	ep.now = func() time.Time { return time.Unix(0, nowUnixNano.Load()).UTC() }
+
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&lockedTestWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	postHook := func(payload map[string]any, isPreToolUse bool) AntigravityHookResponse {
+		t.Helper()
+		raw, _ := json.Marshal(payload)
+		target := ep.URL()
+		if isPreToolUse {
+			target += "?event=PreToolUse"
+		}
+		var out, errBuf bytes.Buffer
+		if code := AntigravityRunHook(bytes.NewReader(raw), &out, &errBuf, target); code != 0 {
+			t.Fatalf("AntigravityRunHook code=%d out=%q", code, out.String())
+		}
+		var resp AntigravityHookResponse
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+			t.Fatalf("unmarshal %q: %v", out.String(), err)
+		}
+		return resp
+	}
+
+	// 1. Same unknown conversation escalating from PreInvocation to PreToolUse must emit both
+	//    the PreInvocation WARN and the fail-closed PreToolUse WARN (never hidden by PreInvocation).
+	_ = postHook(map[string]any{"hookEventName": "PreInvocation", "conversationId": "conv-escalate"}, false)
+	for range 3 {
+		resp := postHook(map[string]any{
+			"hookEventName":  "PreToolUse",
+			"conversationId": "conv-escalate",
+			"toolCall":       map[string]any{"name": "run_command"},
+		}, true)
+		if resp.Decision != "deny" {
+			t.Fatalf("unmatched PreToolUse must fail closed, got %+v", resp)
+		}
+	}
+
+	// 2. Storm of 50 distinct unknown conversations firing PreInvocation/Stop in one 60s window:
+	//    non-PreToolUse WARNs must be capped at antigravityHookUnmatchedWarnBurst (5 total in window 1).
+	for i := range 50 {
+		event := "PreInvocation"
+		if i%2 == 1 {
+			event = "Stop"
+		}
+		_ = postHook(map[string]any{
+			"hookEventName":  event,
+			"conversationId": fmt.Sprintf("storm-conv-%03d", i),
+		}, false)
+	}
+
+	// 3. Even while non-PreToolUse warnings are rate-limited, an unmatched PreToolUse from a new
+	//    conversation stays visible on its independent security budget.
+	resp := postHook(map[string]any{
+		"hookEventName":  "PreToolUse",
+		"conversationId": "storm-tool-deny",
+		"toolCall":       map[string]any{"name": "run_command"},
+	}, true)
+	if resp.Decision != "deny" {
+		t.Fatalf("storm-tool-deny must fail closed, got %+v", resp)
+	}
+
+	logMu.Lock()
+	window1Logs := logBuf.String()
+	logMu.Unlock()
+
+	var nonToolWarns, preToolWarns int
+	for _, line := range strings.Split(strings.TrimSpace(window1Logs), "\n") {
+		if !strings.Contains(line, "antigravity.hook.unmatched") {
+			continue
+		}
+		if strings.Contains(line, "hook_event_name=PreToolUse") {
+			preToolWarns++
+		} else {
+			nonToolWarns++
+		}
+	}
+	if nonToolWarns != antigravityHookUnmatchedWarnBurst {
+		t.Fatalf("window 1 non-PreToolUse WARN count = %d, want %d:\n%s", nonToolWarns, antigravityHookUnmatchedWarnBurst, window1Logs)
+	}
+	if preToolWarns != 2 {
+		t.Fatalf("window 1 PreToolUse WARN count = %d, want 2 (conv-escalate + storm-tool-deny):\n%s", preToolWarns, window1Logs)
+	}
+	if !strings.Contains(window1Logs, "conversation_id=conv-escalate") || !strings.Contains(window1Logs, "fail_closed=true") {
+		t.Fatalf("expected fail_closed=true WARN for conv-escalate:\n%s", window1Logs)
+	}
+
+	// 4. Advancing past the warn window emits 1 WARN carrying the exact suppressed rollup count
+	//    from window 1: (1 + 50) - 5 = 46 suppressed non-PreToolUse events.
+	nowUnixNano.Store(baseTime.Add(antigravityHookUnmatchedWarnWindow + time.Second).UnixNano())
+	_ = postHook(map[string]any{"hookEventName": "PreInvocation", "conversationId": "window-2-conv"}, false)
+
+	logMu.Lock()
+	window2Logs := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(window2Logs, "conversation_id=window-2-conv") || !strings.Contains(window2Logs, "suppressed_in_prev_window=46") {
+		t.Fatalf("expected window 2 rollup with suppressed_in_prev_window=46:\n%s", window2Logs)
+	}
+}
+
+func TestAntigravityHookEndpointConcurrentStormRace(t *testing.T) {
+	ep, err := newAntigravityHookEndpoint("/bin/daemon", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	root := t.TempDir()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			storeDir := filepath.Join(root, fmt.Sprintf("store-%d", idx))
+			sessID := fmt.Sprintf("race-sess-%d", idx)
+			unreg := ep.RegisterWithScope(sessID, func(_ context.Context, req AntigravityHookRequest) AntigravityHookResponse {
+				if req.HookEventName == "PreToolUse" {
+					return AntigravityHookResponse{Decision: "allow"}
+				}
+				return AntigravityHookResponse{}
+			}, antigravityHookScope{isolatedStoreRoot: storeDir})
+
+			for j := range 6 {
+				payload, _ := json.Marshal(map[string]any{
+					"hookEventName":  "PreInvocation",
+					"conversationId": fmt.Sprintf("race-unknown-%d-%d", idx, j),
+				})
+				var out, errBuf bytes.Buffer
+				_ = AntigravityRunHook(bytes.NewReader(payload), &out, &errBuf, ep.URL())
+			}
+			unreg()
+
+			latePayload, _ := json.Marshal(map[string]any{
+				"hookEventName":  "PreToolUse",
+				"conversationId": fmt.Sprintf("race-late-child-%d", idx),
+				"transcriptPath": filepath.Join(storeDir, "brain", "child", "transcript.jsonl"),
+				"toolCall":       map[string]any{"name": "run_command"},
+			})
+			var out, errBuf bytes.Buffer
+			code := AntigravityRunHook(bytes.NewReader(latePayload), &out, &errBuf, ep.URL()+"?event=PreToolUse")
+			var resp AntigravityHookResponse
+			if code != 0 || json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp) != nil || resp.Decision != "deny" {
+				t.Errorf("concurrent late child PreToolUse code=%d out=%q, want deny", code, out.String())
+			}
+		}(i)
+	}
+	wg.Wait()
 }
