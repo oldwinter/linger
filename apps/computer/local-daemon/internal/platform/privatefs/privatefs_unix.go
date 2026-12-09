@@ -4,6 +4,7 @@ package privatefs
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"syscall"
 )
@@ -21,7 +22,11 @@ func safe(file *os.File, kind string, ownerOnly bool) error {
 		if !info.IsDir() {
 			return errors.New("path is not a directory")
 		}
-	} else if !info.Mode().IsRegular() || stat.Nlink != 1 {
+	} else if !info.Mode().IsRegular() {
+		return errors.New("path is not a single regular file")
+	} else if stat.Nlink == 0 {
+		return fs.ErrNotExist
+	} else if stat.Nlink != 1 {
 		return errors.New("path is not a single regular file")
 	}
 	mask := os.FileMode(0o022)
@@ -94,7 +99,13 @@ func ProtectFile(path string) error {
 	if !ok || uint64(stat.Uid) != uint64(os.Getuid()) {
 		return errors.New("path is not owned by the current user")
 	}
-	if !info.Mode().IsRegular() || stat.Nlink != 1 {
+	if !info.Mode().IsRegular() {
+		return errors.New("path is not a single regular file")
+	}
+	if stat.Nlink == 0 {
+		return fs.ErrNotExist
+	}
+	if stat.Nlink != 1 {
 		return errors.New("path is not a single regular file")
 	}
 	if info.Mode().Perm()&0o077 == 0 {

@@ -163,8 +163,91 @@ func claudeFakeMain(mode string) int {
 		return f.signalled()
 	case "resident":
 		return f.resident()
+	case "resume-missing":
+		return f.resumeMissing()
 	}
 	return 2
+}
+
+// resumeMissing simulates Claude Code rejecting --resume <staleID> with
+// "No conversation found with session ID: <staleID>" while succeeding when
+// relaunched with --session-id <newID>.
+func (f *claudeFake) resumeMissing() int {
+	resumeID := claudeFakeFlagValue(os.Args[1:], "--resume")
+	assignID := claudeFakeFlagValue(os.Args[1:], "--session-id")
+	f.record("launches", fmt.Sprintf("resume=%s assign=%s", resumeID, assignID))
+	if resumeID != "" {
+		mode := os.Getenv("CLAUDE_FAKE_MISSING_STYLE")
+		if mode == "stdout-frame" {
+			for {
+				frame, _, ok := f.next()
+				if !ok {
+					return 1
+				}
+				if frame.Type == "control_request" {
+					f.answer(frame, "success")
+					continue
+				}
+				if frame.Type == "user" {
+					f.emit(map[string]any{
+						"type":        "result",
+						"subtype":     "error_during_execution",
+						"is_error":    true,
+						"num_turns":   0,
+						"stop_reason": nil,
+						"session_id":  resumeID,
+						"errors":      []string{"No conversation found with session ID: " + resumeID},
+					})
+					return 1
+				}
+			}
+		}
+		// Default mirrors production L17551/L17558: stderr message + immediate
+		// exit before answering initialize.
+		fmt.Fprintf(os.Stderr, "No conversation found with session ID: %s\n", resumeID)
+		return 1
+	}
+	if os.Getenv("CLAUDE_FAKE_FALLBACK_FAIL") != "" {
+		fmt.Fprintln(os.Stderr, "fallback launch failed")
+		return 17
+	}
+	sessionID := assignID
+	if sessionID == "" {
+		sessionID = f.session
+	}
+	for {
+		frame, _, ok := f.next()
+		if !ok {
+			return 0
+		}
+		switch frame.Type {
+		case "control_request":
+			f.answer(frame, "success")
+		case "user":
+			f.emit(map[string]any{"type": "system", "subtype": "init", "session_id": sessionID})
+			if os.Getenv("CLAUDE_FAKE_FALLBACK_HANG") != "" {
+				select {}
+			}
+			f.emit(map[string]any{
+				"type":            "result",
+				"subtype":         "success",
+				"is_error":        false,
+				"terminal_reason": "completed",
+				"result":          "healed ok",
+				"session_id":      sessionID,
+			})
+			return 0
+		}
+	}
+}
+
+func claudeFakeFlagValue(args []string, flag string) string {
+	for i, arg := range args {
+		if arg == flag && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	return ""
 }
 
 func (f *claudeFake) serveFrames() int {

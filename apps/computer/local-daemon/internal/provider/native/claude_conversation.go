@@ -91,6 +91,14 @@ func (c *claudeConversation) inputSubmitted() bool {
 	return c.submitted
 }
 
+// hasStarted reports whether the turn has already emitted its run-started event
+// via system/init or root user-message replay.
+func (c *claudeConversation) hasStarted() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.started
+}
+
 // claudeTurnStart is the moment a turn's run input reached the CLI.
 type claudeTurnStart struct {
 	turnID    string

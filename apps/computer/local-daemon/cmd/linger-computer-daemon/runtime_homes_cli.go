@@ -62,17 +62,19 @@ func runRuntimeHomesCLI(args []string, environment map[string]string, stdout, st
 	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
 
 	var (
-		maxDirs  = defaults.MaxDirsPerProvider
-		maxBytes = defaults.MaxBytesPerProvider
-		maxAge   = defaults.MaxIdleAge
-		minKeep  = defaults.MinKeepPerProvider
-		dryRun   = sub == "stats"
+		maxDirs       = defaults.MaxDirsPerProvider
+		maxBytes      = defaults.MaxBytesPerProvider
+		maxAge        = defaults.MaxIdleAge
+		minKeep       = defaults.MinKeepPerProvider
+		protectRecent = defaults.RecentProtectAge
+		dryRun        = sub == "stats"
 	)
 	if sub == "prune" {
 		fs.IntVar(&maxDirs, "max-dirs", defaults.MaxDirsPerProvider, "maximum runtime-home directories to retain per provider (0 disables)")
 		fs.Int64Var(&maxBytes, "max-bytes", defaults.MaxBytesPerProvider, "maximum regular-file bytes to retain per provider (0 disables)")
 		fs.DurationVar(&maxAge, "max-age", defaults.MaxIdleAge, "maximum idle age before eviction (0 disables)")
 		fs.IntVar(&minKeep, "min-keep", defaults.MinKeepPerProvider, "minimum most-recently-used homes to retain against age/byte limits")
+		fs.DurationVar(&protectRecent, "protect-recent", defaults.RecentProtectAge, "preserve homes active within this duration against max-dirs eviction while within max-bytes (0 disables)")
 		fs.BoolVar(&dryRun, "dry-run", false, "report planned removals without deleting files")
 	}
 
@@ -82,6 +84,13 @@ func runRuntimeHomesCLI(args []string, environment map[string]string, stdout, st
 	if fs.NArg() > 0 {
 		_, _ = fmt.Fprintf(stderr, "unexpected positional argument %q\n", fs.Arg(0))
 		return 2
+	}
+	if sub == "prune" {
+		explicit := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+		if explicit["max-dirs"] && !explicit["protect-recent"] {
+			protectRecent = 0
+		}
 	}
 
 	targetRoot := strings.TrimSpace(*rootDir)
@@ -119,6 +128,7 @@ func runRuntimeHomesCLI(args []string, environment map[string]string, stdout, st
 			MaxBytesPerProvider: maxBytes,
 			MaxIdleAge:          maxAge,
 			MinKeepPerProvider:  minKeep,
+			RecentProtectAge:    protectRecent,
 			DryRun:              dryRun,
 		}, nil)
 	}

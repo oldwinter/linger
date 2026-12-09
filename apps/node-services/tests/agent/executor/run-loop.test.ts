@@ -5722,4 +5722,53 @@ describe("RunLoop end-to-end latency", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("checkpoints a replaced runtime session immediately on activation so mid-run cancel does not repeat the stale session", async () => {
+    const harness = createHarness(undefined, undefined, undefined, {
+      threadId: "stale-session",
+    });
+    const first = new FakeRun();
+    const second = new FakeRun();
+    harness.provider.runs.push(first, second);
+    const startOrig = harness.provider.startRun.bind(harness.provider);
+    let callCount = 0;
+    vi.spyOn(harness.provider, "startRun").mockImplementation(
+      async (session, input, spec) => {
+        callCount += 1;
+        if (callCount === 1) {
+          // Simulate RemoteCodexProvider updating mutableSession on run.started
+          // after Antigravity self-healed stale-session -> healed-session.
+          (session as { threadId: string }).threadId = "healed-session";
+        }
+        return startOrig(session, input, spec);
+      },
+    );
+    const setSession = vi.spyOn(harness.state, "setRuntimeSession");
+
+    const firstId = enqueue(harness.state, message("first attempt"));
+    harness.execution.start();
+    await vi.waitFor(() => expect(first.waitCalls).toBe(1));
+    expect(setSession).toHaveBeenCalledWith({ threadId: "healed-session" });
+
+    // Cancel the first run (non-yield user cancellation) after activation.
+    await harness.execution.requestCancellation(firstId);
+    first.fail(new ProviderRunInterruptedError("cancelled"));
+    await vi.waitFor(() =>
+      expect(harness.state.getLocalRun(firstId)?.status).toBe("canceled"),
+    );
+
+    // Next run must reuse healed-session rather than stale-session.
+    const secondId = enqueue(harness.state, message("follow-up"));
+    harness.execution.notifyWorkAvailable();
+    await vi.waitFor(() => expect(second.waitCalls).toBe(1));
+    expect(harness.provider.starts[1]?.session).toEqual({
+      threadId: "healed-session",
+    });
+    second.complete("ok");
+    await vi.waitFor(() =>
+      expect(harness.state.getLocalRun(secondId)?.status).toBe("succeeded"),
+    );
+    await harness.execution.drain({ cancelActive: false });
+    harness.state.close();
+  });
 });
