@@ -10,6 +10,7 @@ import { subscribeRoomComposerDrafts } from "@/features/rooms/room-drafts";
 import { subscribeRoomMentionPreferences } from "@/features/rooms/room-mention-snooze";
 import { subscribeRoomSnooze } from "@/features/rooms/room-snooze";
 import { subscribeRoomUnreadFilter } from "@/features/rooms/room-unread-filter";
+import { subscribePrimaryNavPreferences } from "@/features/rooms/primary-navigation/primary-nav-storage";
 import { subscribeRoomSidebarOrganization } from "@/features/rooms/sidebar-organization/sidebar-organization-storage";
 import { subscribeGlobalSearchHistory } from "@/features/search/global-search-recent";
 import { subscribeRecentWikiPages } from "@/features/wiki/recent-wiki-pages";
@@ -26,6 +27,8 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
   "features/rooms/room-mention-snooze.ts": m.prefRoomMentionPreferences,
   "features/rooms/room-snooze.ts": m.prefSnoozedRooms,
   "features/rooms/room-unread-filter.ts": m.prefRoomListFilter,
+  "features/rooms/primary-navigation/primary-nav-storage.ts":
+    m.prefPrimaryNavigation,
   "features/rooms/sidebar-organization/sidebar-organization-storage.ts":
     m.prefRoomSidebarOrganization,
   "features/rooms/desktop-notification-pause.ts":
@@ -59,6 +62,7 @@ export function BrowserPreferencesSettings() {
       subscribeRoomMentionPreferences(refresh),
       subscribeRoomSnooze(refresh),
       subscribeRoomUnreadFilter(refresh),
+      subscribePrimaryNavPreferences(refresh),
       subscribeRoomSidebarOrganization(refresh),
       subscribeDesktopNotificationPause(refresh),
       subscribeGlobalSearchHistory(refresh),

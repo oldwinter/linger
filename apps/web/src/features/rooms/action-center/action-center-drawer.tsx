@@ -895,7 +895,8 @@ export function ActionCenterDrawer({
 
   const drawer = (
     <div
-      className="fixed inset-0 z-50 flex justify-end"
+      className="fixed inset-0 z-50 flex justify-start md:pl-(--app-rail-width)"
+      data-side="left"
       data-testid="action-center-backdrop"
     >
       <div
@@ -906,7 +907,8 @@ export function ActionCenterDrawer({
       <section
         aria-labelledby={titleId}
         aria-modal="true"
-        className="relative z-10 flex h-full w-full max-w-lg flex-col border-l border-border bg-card shadow-xl outline-none"
+        className="relative z-10 flex h-full w-full max-w-lg flex-col border-r border-border bg-card shadow-xl outline-none"
+        data-side="left"
         data-testid="action-center-drawer"
         ref={dialogRef}
         role="dialog"

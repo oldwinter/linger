@@ -72,7 +72,7 @@ const composingRenameKeys = [
 ];
 
 describe("Library Documents", () => {
-  it("titles the Workspace home without Wiki entry points or a sidebar", async () => {
+  it("titles the Workspace home without Wiki entry points and keeps the persistent Library sidebar", async () => {
     const runtime = await signedInRuntime();
     renderPage(runtime);
 
@@ -82,8 +82,8 @@ describe("Library Documents", () => {
     });
     expect(screen.queryByRole("heading", { name: "My Files" })).toBeNull();
     expect(
-      screen.queryByRole("complementary", { name: "Library sidebar" }),
-    ).toBeNull();
+      screen.getByRole("complementary", { name: "Library sidebar" }),
+    ).toBeVisible();
     expect(screen.queryByRole("link", { name: "Open Wiki" })).toBeNull();
     const header = heading.closest("header")!;
     expect(header).toHaveClass("workspace-files-heading");
@@ -3074,7 +3074,7 @@ function TreeSurface() {
       ),
   });
   return (
-    <LibrarySidebar active="overview" tenantId="tenant-northstar">
+    <LibrarySidebar active={null} tenantId="tenant-northstar">
       <MyDocumentsTree
         items={tree.data?.items ?? []}
         loadError={tree.error}

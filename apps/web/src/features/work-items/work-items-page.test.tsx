@@ -593,6 +593,9 @@ describe("Dashboard page", () => {
 
     expect(screen.getByRole("button", { name: "New issue" })).toBeVisible();
     const filters = screen.getByRole("group", { name: "Work Item filters" });
+    const sidebar = screen.queryByRole("complementary", {
+      name: "Dashboard sidebar",
+    });
     fireEvent.click(within(filters).getByRole("button", { name: /^More/ }));
     expect(
       within(filters).getByRole("button", { name: "Archived" }),
@@ -602,7 +605,9 @@ describe("Dashboard page", () => {
         .queryAllByRole("button", {
           name: /create|edit|archive|assign(?:ment)?|comment|start (?:agent )?run|cancel (?:agent )?run/i,
         })
-        .filter((button) => !filters.contains(button)),
+        .filter(
+          (button) => !filters.contains(button) && !sidebar?.contains(button),
+        ),
     ).toEqual([]);
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
   });

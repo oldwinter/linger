@@ -75,6 +75,8 @@ const notActions: Record<string, string> = {
     "raises privacy protection to the strictest level; 'Block high-risk credentials & keys' describes local secret blocking, not a destructive block action",
   "/src/features/wiki/wiki-refresh-status.tsx: wiki.diagHideDetails":
     "folds the inline refresh diagnostics panel in place; it closes nothing",
+  "/src/features/rooms/room-navigation.tsx: navigation.hideInMore":
+    "tucks a rail destination into the More overflow menu; it closes no dialog or panel",
 };
 
 type Need = "confirm" | "never" | "close";
