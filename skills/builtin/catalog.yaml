@@ -326,3 +326,11 @@ skills:
       - manifest_id: skill_manifest_simplexai_annual_weight_scale_1_0_0
         version: 1.0.0
         package_path: builtin/annual-weight-scale/1.0.0
+  - skill_id: simplexai_sunday_folding_zine
+    bootstrap_manifest_id: skill_manifest_simplexai_sunday_folding_zine_1_0_0
+    default_agent_types:
+      - anotherme
+    manifests:
+      - manifest_id: skill_manifest_simplexai_sunday_folding_zine_1_0_0
+        version: 1.0.0
+        package_path: builtin/sunday-folding-zine/1.0.0
