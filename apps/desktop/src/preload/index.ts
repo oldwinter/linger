@@ -125,6 +125,9 @@ const api: LingerDesktopApi = {
     getChangelog: () => ipcRenderer.invoke(IPC.updateChangelog),
     markChangelogSeen: (version) =>
       ipcRenderer.invoke(IPC.updateMarkChangelogSeen, version),
+    getGuardReport: () => ipcRenderer.invoke(IPC.updateGetGuardReport),
+    rollbackToPreviousVersion: () =>
+      ipcRenderer.invoke(IPC.updateRollbackToVersion),
   },
   connectorOAuth: {
     prepare: () => ipcRenderer.invoke(IPC.connectorOAuthPrepare),

@@ -194,11 +194,25 @@ export type DesktopChangelogIcon =
   | "layout"
   | "plug";
 
+export type DesktopChangelogModule =
+  | "rooms"
+  | "wiki"
+  | "studio"
+  | "briefing"
+  | "models"
+  | "voice"
+  | "shortcuts"
+  | "settings"
+  | "apps"
+  | "computers";
+
 export interface DesktopChangelogHighlight {
   readonly icon: DesktopChangelogIcon;
   readonly title: string;
   readonly summary: string;
   readonly image?: string;
+  readonly module?: DesktopChangelogModule;
+  readonly actionPath?: string;
 }
 
 export interface DesktopChangelogLocaleBlock {
@@ -231,6 +245,89 @@ export interface DesktopVersionInfo {
     readonly reason: string;
   };
 }
+
+export interface DesktopUpdateAttachTelemetry {
+  readonly attached: boolean;
+  readonly detachedDaemonsKept: number;
+  readonly keptActiveOperations: number;
+  readonly pendingBinaryRotation: boolean;
+  readonly autoResumedTasks: number;
+  readonly recordedAt?: string;
+}
+
+export interface DesktopUpdateRollbackHistoryItem {
+  readonly timestamp: string;
+  readonly failedVersion: string;
+  readonly restoredVersion: string;
+  readonly stage: "migrate" | "healthcheck" | "crash-watchdog";
+  readonly changedModules: readonly ("web" | "backend")[];
+  readonly failedServices: readonly string[];
+  readonly reason: string;
+  readonly rollbackSafe: boolean;
+  readonly dbBackupAvailable: boolean;
+  readonly dbRestored: boolean;
+  readonly manualRecoveryRequired: boolean;
+  readonly denylisted: boolean;
+}
+
+export type DesktopRollbackUnavailableReason =
+  | "no_previous_release"
+  | "rollback_unsafe"
+  | "schema_incompatible"
+  | "shell_incompatible"
+  | "bundle_integrity_failed"
+  | "previous_denylisted"
+  | "update_in_progress"
+  | "active_operations"
+  | "not_available";
+
+export interface DesktopUpdateRollbackCapability {
+  readonly available: boolean;
+  readonly rollbackSafe: boolean;
+  readonly targetVersion?: string;
+  readonly currentDbSchemaEpoch?: number;
+  readonly targetDbSchemaEpoch?: number;
+  readonly bundleVerified: boolean;
+  readonly reason?: DesktopRollbackUnavailableReason;
+  readonly manualRecoveryHint?: string;
+}
+
+export interface DesktopUpdateGuardReport {
+  readonly currentVersion: string;
+  readonly shellVersion: string;
+  readonly channel: UpdateChannel;
+  readonly upgradedFrom?: string;
+  readonly lastSeenChangelogVersion?: string;
+  readonly lastInstall?: {
+    readonly version: string;
+    readonly previousVersion?: string;
+    readonly installedAt: string;
+    readonly recoveredAt?: string;
+    readonly forced: boolean;
+    readonly interruptedRuns: number;
+    readonly mode?: UpdateScope;
+  };
+  readonly daemonTelemetry: DesktopUpdateAttachTelemetry;
+  readonly rollback: DesktopUpdateRollbackCapability;
+  readonly history: readonly DesktopUpdateRollbackHistoryItem[];
+}
+
+export type DesktopRollbackResult =
+  | {
+      readonly ok: true;
+      readonly fromVersion: string;
+      readonly toVersion: string;
+      readonly scope: UpdateScope;
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | DesktopRollbackUnavailableReason
+        | "invalid_request"
+        | "rollback_failed";
+      readonly message: string;
+      readonly manualRecoveryHint?: string;
+    };
 
 // The updater's progress as the page sees it; the same states the tray shows.
 export type DesktopUpdateState =
@@ -400,6 +497,9 @@ export interface LingerDesktopApi {
     // Structured bilingual release notes feed and What's New read tracking.
     getChangelog?(): Promise<DesktopChangelogFeed | null>;
     markChangelogSeen?(version: string): Promise<DesktopVersionInfo>;
+    // Post-upgrade guard report & verified 1-click previous-version rollback.
+    getGuardReport?(): Promise<DesktopUpdateGuardReport>;
+    rollbackToPreviousVersion?(): Promise<DesktopRollbackResult>;
   };
   readonly connectorOAuth: {
     prepare(): Promise<string>;
@@ -740,6 +840,8 @@ export const IPC = {
   updateDismissRollback: "update.dismiss-rollback",
   updateChangelog: "update.changelog",
   updateMarkChangelogSeen: "update.mark-changelog-seen",
+  updateGetGuardReport: "update:get-guard-report",
+  updateRollbackToVersion: "update:rollback-to-version",
   connectorOAuthPrepare: "connector-oauth.prepare",
   connectorOAuthReturn: "connector-oauth.return",
   previewFrameRefused: "preview.frame-refused",

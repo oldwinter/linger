@@ -131,10 +131,12 @@ const desktopConfig = z.object({
   lastUpdateInstall: z
     .object({
       version: z.string().min(1).max(64),
+      previousVersion: z.string().min(1).max(64).optional(),
       installedAt: z.string().min(1),
       forced: z.boolean().optional(),
       interruptedRuns: z.number().int().nonnegative().optional(),
       recoveredAt: z.string().min(1).optional(),
+      mode: z.enum(["shell", "backend", "web"]).optional(),
     })
     .optional()
     .catch(undefined),

@@ -17,11 +17,25 @@ export interface DesktopUpdateProgress {
   readonly changedModules?: readonly string[];
 }
 
+export type DesktopChangelogModule =
+  | "rooms"
+  | "wiki"
+  | "studio"
+  | "briefing"
+  | "models"
+  | "voice"
+  | "shortcuts"
+  | "settings"
+  | "apps"
+  | "computers";
+
 export interface DesktopChangelogHighlight {
   readonly icon?: string;
   readonly title: string;
   readonly summary: string;
   readonly image?: string;
+  readonly module?: DesktopChangelogModule;
+  readonly actionPath?: string;
 }
 
 export interface DesktopChangelogLocaleBlock {
@@ -55,6 +69,89 @@ export interface DesktopVersionInfo {
   };
 }
 
+export interface DesktopUpdateAttachTelemetry {
+  readonly attached: boolean;
+  readonly detachedDaemonsKept: number;
+  readonly keptActiveOperations: number;
+  readonly pendingBinaryRotation: boolean;
+  readonly autoResumedTasks: number;
+  readonly recordedAt?: string;
+}
+
+export interface DesktopUpdateRollbackHistoryItem {
+  readonly timestamp: string;
+  readonly failedVersion: string;
+  readonly restoredVersion: string;
+  readonly stage: "migrate" | "healthcheck" | "crash-watchdog";
+  readonly changedModules: readonly ("web" | "backend")[];
+  readonly failedServices: readonly string[];
+  readonly reason: string;
+  readonly rollbackSafe: boolean;
+  readonly dbBackupAvailable: boolean;
+  readonly dbRestored: boolean;
+  readonly manualRecoveryRequired: boolean;
+  readonly denylisted: boolean;
+}
+
+export type DesktopRollbackUnavailableReason =
+  | "no_previous_release"
+  | "rollback_unsafe"
+  | "schema_incompatible"
+  | "shell_incompatible"
+  | "bundle_integrity_failed"
+  | "previous_denylisted"
+  | "update_in_progress"
+  | "active_operations"
+  | "not_available";
+
+export interface DesktopUpdateRollbackCapability {
+  readonly available: boolean;
+  readonly rollbackSafe: boolean;
+  readonly targetVersion?: string;
+  readonly currentDbSchemaEpoch?: number;
+  readonly targetDbSchemaEpoch?: number;
+  readonly bundleVerified: boolean;
+  readonly reason?: DesktopRollbackUnavailableReason;
+  readonly manualRecoveryHint?: string;
+}
+
+export interface DesktopUpdateGuardReport {
+  readonly currentVersion: string;
+  readonly shellVersion: string;
+  readonly channel: "stable" | "beta" | "canary";
+  readonly upgradedFrom?: string;
+  readonly lastSeenChangelogVersion?: string;
+  readonly lastInstall?: {
+    readonly version: string;
+    readonly previousVersion?: string;
+    readonly installedAt: string;
+    readonly recoveredAt?: string;
+    readonly forced: boolean;
+    readonly interruptedRuns: number;
+    readonly mode?: DesktopUpdateScope;
+  };
+  readonly daemonTelemetry: DesktopUpdateAttachTelemetry;
+  readonly rollback: DesktopUpdateRollbackCapability;
+  readonly history: readonly DesktopUpdateRollbackHistoryItem[];
+}
+
+export type DesktopRollbackResult =
+  | {
+      readonly ok: true;
+      readonly fromVersion: string;
+      readonly toVersion: string;
+      readonly scope: DesktopUpdateScope;
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | DesktopRollbackUnavailableReason
+        | "invalid_request"
+        | "rollback_failed";
+      readonly message: string;
+      readonly manualRecoveryHint?: string;
+    };
+
 export type DesktopUpdateState =
   | { readonly kind: "idle" }
   | { readonly kind: "checking" }
@@ -86,6 +183,8 @@ export interface DesktopUpdateApi {
   dismissRollbackNotice?(): Promise<void>;
   getChangelog?(): Promise<DesktopChangelogFeed | null>;
   markChangelogSeen?(version: string): Promise<DesktopVersionInfo>;
+  getGuardReport?(): Promise<DesktopUpdateGuardReport>;
+  rollbackToPreviousVersion?(): Promise<DesktopRollbackResult>;
 }
 
 export interface DesktopShellUpdateHost {

@@ -11,9 +11,12 @@ import {
   changelogFeedUrls,
   compareVersions,
   isAllowedUpdateFeedUrl,
+  isRestrictedNetworkHost,
 } from "./update-manifest.js";
 
 const CHANGELOG_TIMEOUT_MS = 15_000;
+const MAX_CHANGELOG_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 export const MAX_CHANGELOG_BYTES = 512 * 1024;
 
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$/;
@@ -25,12 +28,28 @@ const httpsImageUrl = z
   .refine(
     (value) => {
       try {
-        return new URL(value).protocol === "https:";
+        const parsed = new URL(value);
+        return (
+          parsed.protocol === "https:" && !parsed.username && !parsed.password
+        );
       } catch {
         return false;
       }
     },
-    { message: "Highlight image URL must use https" },
+    { message: "Highlight image URL must use https without credentials" },
+  );
+
+const safeActionPath = z
+  .string()
+  .trim()
+  .min(1)
+  .max(120)
+  .refine(
+    (value) =>
+      /^[a-z0-9][a-z0-9/_-]{0,119}$/i.test(value) &&
+      !value.includes("..") &&
+      !value.includes("//"),
+    { message: "Highlight actionPath must be a safe in-app relative path" },
   );
 
 const changelogHighlightSchema = z.object({
@@ -47,11 +66,26 @@ const changelogHighlightSchema = z.object({
   title: z.string().min(1).max(200),
   summary: z.string().min(1).max(1000),
   image: httpsImageUrl.optional(),
+  module: z
+    .enum([
+      "rooms",
+      "wiki",
+      "studio",
+      "briefing",
+      "models",
+      "voice",
+      "shortcuts",
+      "settings",
+      "apps",
+      "computers",
+    ])
+    .optional(),
+  actionPath: safeActionPath.optional(),
 });
 
 const changelogLocaleBlockSchema = z.object({
   headline: z.string().min(1).max(200),
-  highlights: z.array(changelogHighlightSchema).min(1).max(12),
+  highlights: z.array(changelogHighlightSchema).max(12).default([]),
   fixes: z.array(z.string().min(1).max(500)).max(50).default([]),
 });
 
@@ -211,26 +245,8 @@ export class ChangelogClient implements ChangelogReader {
     for (const url of urls) {
       if (!isAllowedUpdateFeedUrl(url, { allowLoopback })) continue;
       try {
-        const res = await this.#fetch(url, {
-          cache: "no-store",
-          signal: AbortSignal.timeout(this.#timeoutMs),
-        });
-        if (!res.ok) continue;
-        if (res.url) {
-          let finalUrl: URL;
-          try {
-            finalUrl = new URL(res.url);
-          } catch {
-            this.#log?.warn("changelog.invalid_redirect_url", { url: res.url });
-            continue;
-          }
-          if (!isAllowedUpdateFeedUrl(finalUrl, { allowLoopback })) {
-            this.#log?.warn("changelog.disallowed_redirect_url", {
-              url: finalUrl.toString(),
-            });
-            continue;
-          }
-        }
+        const res = await this.#fetchWithSafeRedirects(url, allowLoopback);
+        if (!res || !res.ok) continue;
         const text = await readBoundedText(res, this.#maxBytes);
         if (text === null) {
           this.#log?.warn("changelog.payload_too_large", {
@@ -259,6 +275,103 @@ export class ChangelogClient implements ChangelogReader {
       }
     }
     return bestRemote;
+  }
+
+  async #fetchWithSafeRedirects(
+    initialUrl: URL,
+    allowLoopback: boolean,
+  ): Promise<Response | null> {
+    let current = initialUrl;
+    let requireHttps = initialUrl.protocol === "https:";
+    const initialRestricted = isRestrictedNetworkHost(initialUrl.hostname);
+    const signal = AbortSignal.timeout(this.#timeoutMs);
+
+    for (let hop = 0; hop <= MAX_CHANGELOG_REDIRECTS; hop += 1) {
+      if (!isAllowedUpdateFeedUrl(current, { allowLoopback })) {
+        this.#log?.warn("changelog.disallowed_redirect_url", {
+          url: current.toString(),
+        });
+        return null;
+      }
+      if (requireHttps && current.protocol !== "https:") {
+        this.#log?.warn("changelog.disallowed_redirect_url", {
+          url: current.toString(),
+        });
+        return null;
+      }
+      if (
+        hop > 0 &&
+        !initialRestricted &&
+        isRestrictedNetworkHost(current.hostname)
+      ) {
+        this.#log?.warn("changelog.disallowed_redirect_url", {
+          url: current.toString(),
+        });
+        return null;
+      }
+
+      const res = await this.#fetch(current, {
+        cache: "no-store",
+        redirect: "manual",
+        signal,
+      });
+
+      if (res.type === "opaqueredirect" || res.status === 0) {
+        await res.body?.cancel().catch(() => undefined);
+        this.#log?.warn("changelog.disallowed_redirect_url", {
+          url: current.toString(),
+        });
+        return null;
+      }
+
+      if (REDIRECT_STATUSES.has(res.status)) {
+        const location = res.headers.get("location");
+        await res.body?.cancel().catch(() => undefined);
+        if (!location || hop === MAX_CHANGELOG_REDIRECTS) {
+          this.#log?.warn("changelog.invalid_redirect_url", {
+            url: current.toString(),
+            status: res.status,
+          });
+          return null;
+        }
+        let nextUrl: URL;
+        try {
+          nextUrl = new URL(location, current);
+        } catch {
+          this.#log?.warn("changelog.invalid_redirect_url", { url: location });
+          return null;
+        }
+        if (current.protocol === "https:") requireHttps = true;
+        current = nextUrl;
+        continue;
+      }
+
+      if (res.url) {
+        let finalUrl: URL;
+        try {
+          finalUrl = new URL(res.url);
+        } catch {
+          await res.body?.cancel().catch(() => undefined);
+          this.#log?.warn("changelog.invalid_redirect_url", { url: res.url });
+          return null;
+        }
+        if (
+          !isAllowedUpdateFeedUrl(finalUrl, { allowLoopback }) ||
+          (requireHttps && finalUrl.protocol !== "https:") ||
+          (!initialRestricted && isRestrictedNetworkHost(finalUrl.hostname))
+        ) {
+          await res.body?.cancel().catch(() => undefined);
+          this.#log?.warn("changelog.disallowed_redirect_url", {
+            url: finalUrl.toString(),
+          });
+          return null;
+        }
+      }
+
+      return res;
+    }
+
+    return null;
   }
 
   async #readCache(): Promise<DesktopChangelogFeed | null> {

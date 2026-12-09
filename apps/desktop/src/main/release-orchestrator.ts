@@ -53,6 +53,7 @@ export interface ReleaseProgressUpdate {
 export interface ReleaseOrchestratorHooks {
   readonly activeOperations: () => number;
   readonly isVoiceIdle?: () => boolean | Promise<boolean>;
+  readonly isRollbackInProgress?: () => boolean;
   // Quiet window after running tasks drop to 0 before an automatic or
   // deferred V2 release transition begins.
   readonly idleDebounceMs?: number;
@@ -532,6 +533,15 @@ export class ReleaseOrchestratorModule implements Module {
     ) {
       return;
     }
+    if (this.#hooks.isRollbackInProgress?.()) {
+      this.#ctx.log.warn(
+        "release_orchestrator.idle_apply_blocked_by_rollback",
+        {
+          version,
+        },
+      );
+      return;
+    }
     const waitingState = this.#state;
     if (this.#waitingSource === "auto" && !this.#isAutoApplyEnabled()) {
       this.#clearCooldownTimer();
@@ -635,6 +645,12 @@ export class ReleaseOrchestratorModule implements Module {
     readonly userInitiated?: boolean;
   }): Promise<boolean> {
     if (this.#shuttingDown || !this.#ctx) return Promise.resolve(false);
+    if (this.#hooks.isRollbackInProgress?.()) {
+      this.#ctx.log.warn("release_orchestrator.apply_blocked_by_rollback", {
+        state: this.#state.kind,
+      });
+      return Promise.resolve(false);
+    }
     if (this.#applyingPromise) return this.#applyingPromise;
     const force = options?.force === true;
     const userInitiated = options?.userInitiated === true;
@@ -796,6 +812,12 @@ export class ReleaseOrchestratorModule implements Module {
     clearTimeout(this.#cooldownTimer);
     this.#cooldownTimer = undefined;
     if (this.#shuttingDown) return false;
+    if (this.#hooks.isRollbackInProgress?.()) {
+      ctx.log.warn("release_orchestrator.apply_blocked_by_rollback", {
+        version,
+      });
+      return false;
+    }
 
     this.#waitingSource = undefined;
     this.#waitingUserInitiated = false;

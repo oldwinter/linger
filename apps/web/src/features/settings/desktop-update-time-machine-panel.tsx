@@ -1,0 +1,678 @@
+import {
+  AlertCircleIcon,
+  CheckmarkCircle02Icon,
+  Clock01Icon,
+  GiftIcon,
+  RotateLeft01Icon,
+  Shield01Icon,
+} from "@hugeicons/core-free-icons";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+import { useInRouterContext, useNavigate } from "react-router";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
+import type {
+  DesktopChangelogFeed,
+  DesktopRollbackResult,
+  DesktopRollbackUnavailableReason,
+  DesktopUpdateGuardReport,
+  DesktopUpdateRollbackHistoryItem,
+} from "@/features/auth/desktop-update";
+import { openDesktopWhatsNewPanel } from "@/features/desktop-update/desktop-update-panel-trigger";
+import {
+  mergeReleaseHighlights,
+  rankHighlightsForUser,
+  readModuleActivity,
+  selectGuardReportSummary,
+} from "@/features/desktop-update/release-unbox-model";
+import { useTranslation } from "@/i18n/use-translation";
+
+import { desktopUpdatesSettingsMessages as m } from "./desktop-updates-settings.messages";
+
+const LazyDesktopWhatsNewCard = lazy(() =>
+  import("@/features/desktop-update/desktop-whats-new-card").then((mod) => ({
+    default: mod.DesktopWhatsNewCard,
+  })),
+);
+
+export interface DesktopUpdateTimeMachineBridge {
+  getGuardReport?(): Promise<DesktopUpdateGuardReport>;
+  rollbackToPreviousVersion?(): Promise<DesktopRollbackResult>;
+  getChangelog?(): Promise<DesktopChangelogFeed | null>;
+  markChangelogSeen?(version: string): Promise<unknown>;
+}
+
+function RouterNavHelper({
+  onReady,
+}: {
+  readonly onReady: (fn: ((to: string) => void) | null) => void;
+}) {
+  const navigate = useNavigate();
+  useEffect(() => {
+    onReady((to) => {
+      void navigate(to);
+    });
+    return () => onReady(null);
+  }, [navigate, onReady]);
+  return null;
+}
+
+function formatHistoryTimestamp(raw: unknown, locale: string): string {
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  const parsed = Date.parse(raw);
+  if (!Number.isFinite(parsed)) return raw;
+  try {
+    return new Intl.DateTimeFormat(locale, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(new Date(parsed));
+  } catch {
+    return raw;
+  }
+}
+
+function rollbackReasonCopy(
+  reason: DesktopRollbackUnavailableReason | undefined,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  switch (reason) {
+    case "no_previous_release":
+      return t(m.rollbackReasonNoPrevious);
+    case "rollback_unsafe":
+      return t(m.rollbackReasonUnsafe);
+    case "schema_incompatible":
+      return t(m.rollbackReasonSchema);
+    case "shell_incompatible":
+      return t(m.rollbackReasonShell);
+    case "bundle_integrity_failed":
+      return t(m.rollbackReasonIntegrity);
+    case "previous_denylisted":
+      return t(m.rollbackReasonDenylisted);
+    case "update_in_progress":
+      return t(m.rollbackReasonUpdateBusy);
+    case "active_operations":
+      return t(m.rollbackReasonActiveOps);
+    default:
+      return t(m.rollbackReasonUnavailable);
+  }
+}
+
+function rollbackResultErrorCopy(
+  code:
+    | DesktopRollbackUnavailableReason
+    | "invalid_request"
+    | "rollback_failed"
+    | undefined,
+  fallbackMessage: string | undefined,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  switch (code) {
+    case "no_previous_release":
+      return t(m.rollbackReasonNoPrevious);
+    case "rollback_unsafe":
+      return t(m.rollbackReasonUnsafe);
+    case "schema_incompatible":
+      return t(m.rollbackReasonSchema);
+    case "shell_incompatible":
+      return t(m.rollbackReasonShell);
+    case "bundle_integrity_failed":
+      return t(m.rollbackReasonIntegrity);
+    case "previous_denylisted":
+      return t(m.rollbackReasonDenylisted);
+    case "update_in_progress":
+      return t(m.rollbackReasonUpdateBusy);
+    case "active_operations":
+      return t(m.rollbackReasonActiveOps);
+    case "not_available":
+      return t(m.rollbackReasonUnavailable);
+    case "invalid_request":
+      return t(m.rollbackErrorInvalidRequest);
+    case "rollback_failed":
+      return t(m.rollbackErrorFailed);
+    default:
+      return fallbackMessage?.trim() || t(m.rollbackErrorFailed);
+  }
+}
+
+function formatHistoryReason(
+  rawReason: string | undefined,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  const trimmed = typeof rawReason === "string" ? rawReason.trim() : "";
+  if (!trimmed) return "";
+  if (trimmed === "User-initiated verified version rollback") {
+    return t(m.historyReasonManualRollback);
+  }
+  if (trimmed === "Automatic rollback recorded") {
+    return t(m.historyReasonAutomaticRollback);
+  }
+  return trimmed;
+}
+
+function stageLabel(
+  stage: DesktopUpdateRollbackHistoryItem["stage"],
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  switch (stage) {
+    case "migrate":
+      return t(m.historyStageMigrate);
+    case "crash-watchdog":
+      return t(m.historyStageWatchdog);
+    default:
+      return t(m.historyStageHealthcheck);
+  }
+}
+
+/**
+ * Lazy-loaded Time-Machine & Guard Report sub-panel for Settings -> Updates.
+ * Renders replay What's New Highlight, 1-click verified Version Rollback with
+ * double confirmation, and the redacted update health & rollback timeline.
+ */
+export function DesktopUpdateTimeMachinePanel({
+  updateApi,
+  updateStateKind,
+}: {
+  readonly updateApi: DesktopUpdateTimeMachineBridge;
+  readonly updateStateKind?: string;
+}) {
+  const { language, t } = useTranslation();
+  const isZh = language === "zh-CN";
+  const inRouter = useInRouterContext();
+  const [report, setReport] = useState<DesktopUpdateGuardReport | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [confirmChecked, setConfirmChecked] = useState(false);
+  const [rollingBack, setRollingBack] = useState(false);
+  const [feedback, setFeedback] = useState<
+    | { readonly tone: "success"; readonly text: string }
+    | { readonly tone: "danger"; readonly text: string }
+    | null
+  >(null);
+  const [localReplayOpen, setLocalReplayOpen] = useState(false);
+  const [localReplayLoading, setLocalReplayLoading] = useState(false);
+  const [localReplayError, setLocalReplayError] = useState(false);
+  const [localReplayFeed, setLocalReplayFeed] =
+    useState<DesktopChangelogFeed | null>(null);
+  const [routerNav, setRouterNav] = useState<((to: string) => void) | null>(
+    null,
+  );
+
+  const handleNavReady = useCallback((fn: ((to: string) => void) | null) => {
+    setRouterNav(() => fn);
+  }, []);
+
+  const refreshReport = useCallback(() => {
+    if (typeof updateApi.getGuardReport !== "function") return;
+    void updateApi
+      .getGuardReport()
+      .then((next) => {
+        if (next && typeof next === "object") {
+          setReport(next);
+        }
+      })
+      .catch(() => undefined);
+  }, [updateApi]);
+
+  useEffect(() => {
+    refreshReport();
+  }, [refreshReport, updateStateKind]);
+
+  const guardText = useMemo(() => {
+    const summary = selectGuardReportSummary(report);
+    switch (summary.kind) {
+      case "kept_operations":
+        return t(m.guardKeptOps, { count: summary.count });
+      case "auto_resumed":
+        return t(m.guardAutoResumed, { count: summary.count });
+      case "daemon_kept":
+        return t(m.guardDaemonKept);
+      case "clean_upgrade":
+        return t(m.guardCleanUpgrade);
+      case "none":
+        return null;
+    }
+  }, [report, t]);
+
+  const handleReplayWhatsNew = useCallback(() => {
+    if (openDesktopWhatsNewPanel()) {
+      return;
+    }
+    setLocalReplayOpen(true);
+    setLocalReplayError(false);
+    if (typeof updateApi.getChangelog === "function") {
+      setLocalReplayLoading(true);
+      void updateApi
+        .getChangelog()
+        .then((feed) => {
+          setLocalReplayLoading(false);
+          if (feed) {
+            setLocalReplayFeed(feed);
+            setLocalReplayError(false);
+          } else {
+            setLocalReplayFeed(null);
+            setLocalReplayError(true);
+          }
+        })
+        .catch(() => {
+          setLocalReplayLoading(false);
+          setLocalReplayFeed(null);
+          setLocalReplayError(true);
+        });
+    } else {
+      setLocalReplayLoading(false);
+    }
+  }, [updateApi]);
+
+  const localMergedReplay = useMemo(() => {
+    if (!localReplayOpen) return null;
+    return mergeReleaseHighlights({
+      feed: localReplayFeed,
+      baselineVersion: report?.upgradedFrom,
+      currentVersion: report?.currentVersion ?? "",
+      isZh,
+      replayLatest: true,
+    });
+  }, [
+    isZh,
+    localReplayFeed,
+    localReplayOpen,
+    report?.currentVersion,
+    report?.upgradedFrom,
+  ]);
+
+  const localRankedReplay = useMemo(() => {
+    if (!localMergedReplay) {
+      return { topHighlight: null, foldedHighlights: [], hiddenCount: 0 };
+    }
+    const pathname =
+      typeof window !== "undefined" ? window.location.pathname : "";
+    return rankHighlightsForUser(
+      localMergedReplay.highlights,
+      readModuleActivity(),
+      pathname,
+    );
+  }, [localMergedReplay]);
+
+  const handleLocalTryHighlight = useCallback(
+    (targetPath: string) => {
+      setLocalReplayOpen(false);
+      if (routerNav) {
+        routerNav(targetPath);
+        return;
+      }
+      if (typeof window !== "undefined") {
+        window.history.pushState({}, "", targetPath);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      }
+    },
+    [routerNav],
+  );
+
+  const handleConfirmRollback = useCallback(async () => {
+    if (typeof updateApi.rollbackToPreviousVersion !== "function") return;
+    setRollingBack(true);
+    setFeedback(null);
+    try {
+      const result = await updateApi.rollbackToPreviousVersion();
+      if (result?.ok) {
+        setConfirmOpen(false);
+        setConfirmChecked(false);
+        setFeedback({
+          tone: "success",
+          text: t(m.rollbackSuccess, { version: result.toVersion }),
+        });
+        refreshReport();
+      } else {
+        setFeedback({
+          tone: "danger",
+          text: t(m.rollbackFailed, {
+            error: rollbackResultErrorCopy(result?.code, result?.message, t),
+          }),
+        });
+      }
+    } catch (error) {
+      setFeedback({
+        tone: "danger",
+        text: t(m.rollbackFailed, {
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      });
+    } finally {
+      setRollingBack(false);
+    }
+  }, [refreshReport, t, updateApi]);
+
+  if (!report) {
+    return null;
+  }
+
+  const rollback = report.rollback;
+  const canRollback = Boolean(
+    rollback?.available === true &&
+    rollback?.rollbackSafe === true &&
+    typeof rollback?.targetVersion === "string" &&
+    rollback.targetVersion.trim().length > 0 &&
+    typeof updateApi.rollbackToPreviousVersion === "function",
+  );
+  const targetVersion =
+    typeof rollback?.targetVersion === "string" &&
+    rollback.targetVersion.trim().length > 0
+      ? rollback.targetVersion
+      : undefined;
+  const history = Array.isArray(report.history) ? report.history : [];
+
+  return (
+    <div
+      className="mt-5 space-y-5 border-t border-border pt-5"
+      data-testid="desktop-update-time-machine"
+    >
+      {inRouter ? <RouterNavHelper onReady={handleNavReady} /> : null}
+
+      {/* Replay What's New Highlight + 1-line Guard Report */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-medium text-foreground">
+              {t(m.replayWhatsNewLabel)}
+            </span>
+            {report.currentVersion ? (
+              <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-xs tabular-nums text-muted-foreground">
+                {report.upgradedFrom &&
+                report.upgradedFrom !== report.currentVersion
+                  ? t(m.upgradedFromSummary, {
+                      from: report.upgradedFrom,
+                      to: report.currentVersion,
+                    })
+                  : t(m.versionSummary, { version: report.currentVersion })}
+              </span>
+            ) : null}
+          </div>
+          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+            {t(m.replayWhatsNewHint, { version: report.currentVersion })}
+          </p>
+        </div>
+        <Button
+          className="min-h-11 self-start sm:min-h-8 sm:self-center"
+          data-testid="desktop-updates-replay-whats-new"
+          onClick={handleReplayWhatsNew}
+          size="compact"
+          tone="secondary"
+        >
+          <Icon icon={GiftIcon} size={14} />
+          <span>{t(m.replayWhatsNewButton)}</span>
+        </Button>
+      </div>
+
+      {guardText ? (
+        <div
+          className="flex items-start gap-2 rounded-xl border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3.5 py-2.5 text-xs leading-relaxed text-(--app-status-success-text)"
+          data-testid="desktop-updates-guard-report"
+          role="status"
+        >
+          <span aria-hidden="true" className="mt-0.5 shrink-0">
+            <Icon icon={Shield01Icon} size={14} />
+          </span>
+          <span>{guardText}</span>
+        </div>
+      ) : null}
+
+      {/* 1-Click Verified Version Rollback */}
+      <div
+        className="rounded-xl border border-border bg-muted/35 p-4"
+        data-testid="desktop-updates-rollback-card"
+      >
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-medium text-foreground">
+                {t(m.rollbackTitle)}
+              </h3>
+              <span
+                className={
+                  canRollback
+                    ? "inline-flex items-center gap-1 rounded-full border border-(--app-status-success-border) bg-(--app-status-success-surface) px-2 py-0.5 text-xs font-medium text-(--app-status-success-text)"
+                    : "inline-flex items-center gap-1 rounded-full border border-(--app-status-neutral-border) bg-(--app-status-neutral-surface) px-2 py-0.5 text-xs font-medium text-(--app-status-neutral-text)"
+                }
+                data-testid="desktop-updates-rollback-badge"
+              >
+                <Icon
+                  icon={canRollback ? CheckmarkCircle02Icon : AlertCircleIcon}
+                  size={12}
+                />
+                <span>
+                  {canRollback
+                    ? t(m.rollbackSafeBadge)
+                    : t(m.rollbackUnavailableBadge)}
+                </span>
+              </span>
+            </div>
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+              {t(m.rollbackDescription)}
+            </p>
+            <dl className="mt-3 grid grid-cols-2 gap-3 text-xs sm:max-w-sm">
+              <div className="rounded-lg border border-border bg-background px-3 py-2">
+                <dt className="text-muted-foreground">
+                  {t(m.rollbackCurrentLabel)}
+                </dt>
+                <dd className="mt-0.5 font-medium tabular-nums text-foreground">
+                  {report.currentVersion}
+                </dd>
+              </div>
+              <div className="rounded-lg border border-border bg-background px-3 py-2">
+                <dt className="text-muted-foreground">
+                  {t(m.rollbackPreviousLabel)}
+                </dt>
+                <dd className="mt-0.5 font-medium tabular-nums text-foreground">
+                  {targetVersion ?? t(m.rollbackNoPrevious)}
+                </dd>
+              </div>
+            </dl>
+          </div>
+          <Button
+            className="min-h-11 self-start sm:min-h-8"
+            data-testid="desktop-updates-rollback-btn"
+            disabled={!canRollback || rollingBack}
+            onClick={() => {
+              setConfirmChecked(false);
+              setFeedback(null);
+              setConfirmOpen(true);
+            }}
+            size="compact"
+            tone="secondary"
+          >
+            <Icon icon={RotateLeft01Icon} size={14} />
+            <span>
+              {rollingBack ? t(m.rollbackRollingBack) : t(m.rollbackButton)}
+            </span>
+          </Button>
+        </div>
+
+        {!canRollback ? (
+          <div
+            className="mt-3 rounded-lg border border-(--app-status-neutral-border) bg-background px-3 py-2 text-xs leading-relaxed text-muted-foreground"
+            data-testid="desktop-updates-rollback-disabled-reason"
+          >
+            <p>{rollbackReasonCopy(rollback?.reason, t)}</p>
+          </div>
+        ) : null}
+
+        {feedback ? (
+          <p
+            className={
+              feedback.tone === "success"
+                ? "mt-3 text-xs text-(--app-status-success-text)"
+                : "mt-3 text-xs text-(--app-status-danger-text)"
+            }
+            data-testid="desktop-updates-rollback-feedback"
+            role={feedback.tone === "danger" ? "alert" : "status"}
+          >
+            {feedback.text}
+          </p>
+        ) : null}
+      </div>
+
+      {/* Update Health & Rollback History Timeline */}
+      <div data-testid="desktop-updates-history">
+        <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+          <Icon icon={Clock01Icon} size={14} />
+          <h3>{t(m.historyTitle)}</h3>
+        </div>
+        {history.length === 0 ? (
+          <p className="mt-2 text-xs text-muted-foreground">
+            {t(m.historyEmpty)}
+          </p>
+        ) : (
+          <ol className="mt-2.5 space-y-2">
+            {history.map((item, idx) => (
+              <li
+                className="rounded-xl border border-border bg-background px-3.5 py-2.5 text-xs"
+                key={`${item.timestamp}-${item.failedVersion}-${idx}`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium tabular-nums text-foreground">
+                    {t(m.historyTransition, {
+                      from: item.failedVersion,
+                      to: item.restoredVersion,
+                    })}
+                  </span>
+                  <span className="tabular-nums text-muted-foreground">
+                    {formatHistoryTimestamp(item.timestamp, language)}
+                  </span>
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                    {stageLabel(item.stage, t)}
+                  </span>
+                  <span
+                    className={
+                      item.rollbackSafe
+                        ? "rounded-full border border-(--app-status-success-border) bg-(--app-status-success-surface) px-2 py-0.5 text-[11px] text-(--app-status-success-text)"
+                        : "rounded-full border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-2 py-0.5 text-[11px] text-(--app-status-warning-text)"
+                    }
+                  >
+                    {item.rollbackSafe
+                      ? t(m.historySafeTag)
+                      : t(m.historyUnsafeTag)}
+                  </span>
+                  {item.dbRestored ? (
+                    <span className="rounded-full border border-(--app-status-success-border) bg-(--app-status-success-surface) px-2 py-0.5 text-[11px] text-(--app-status-success-text)">
+                      {t(m.historyDbRestored)}
+                    </span>
+                  ) : null}
+                  {item.manualRecoveryRequired ? (
+                    <span className="rounded-full border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-2 py-0.5 text-[11px] text-(--app-status-warning-text)">
+                      {t(m.historyManualRecovery)}
+                    </span>
+                  ) : null}
+                </div>
+                {formatHistoryReason(item.reason, t) ? (
+                  <p className="mt-1.5 leading-relaxed text-muted-foreground">
+                    {formatHistoryReason(item.reason, t)}
+                  </p>
+                ) : null}
+              </li>
+            ))}
+          </ol>
+        )}
+      </div>
+
+      {/* Double-Confirmation Rollback Dialog */}
+      {confirmOpen && targetVersion ? (
+        <ModalDialog
+          closeOnBackdrop
+          description={t(m.rollbackConfirmDescription, {
+            from: report.currentVersion,
+            to: targetVersion,
+          })}
+          footer={
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Button
+                className="min-h-11 sm:min-h-8"
+                disabled={rollingBack}
+                onClick={() => setConfirmOpen(false)}
+                size="compact"
+                tone="ghost"
+              >
+                {t(m.rollbackConfirmCancel)}
+              </Button>
+              <Button
+                className="min-h-11 sm:min-h-8"
+                data-testid="desktop-updates-rollback-confirm-submit"
+                disabled={!confirmChecked || rollingBack}
+                onClick={() => void handleConfirmRollback()}
+                size="compact"
+                tone="primary"
+              >
+                {rollingBack
+                  ? t(m.rollbackRollingBack)
+                  : t(m.rollbackConfirmSubmit)}
+              </Button>
+            </div>
+          }
+          onClose={() => {
+            if (!rollingBack) setConfirmOpen(false);
+          }}
+          size="sm"
+          title={t(m.rollbackConfirmTitle)}
+        >
+          <div className="space-y-3 text-sm">
+            <div
+              className="flex items-start gap-2 rounded-xl border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3.5 py-3 text-xs leading-relaxed text-(--app-status-success-text)"
+              data-testid="desktop-updates-rollback-data-safe-note"
+            >
+              <span aria-hidden="true" className="mt-0.5 shrink-0">
+                <Icon icon={Shield01Icon} size={14} />
+              </span>
+              <span>{t(m.rollbackConfirmDataSafe)}</span>
+            </div>
+
+            <label className="flex min-h-11 cursor-pointer items-start gap-2.5 text-xs leading-relaxed text-foreground">
+              <input
+                checked={confirmChecked}
+                className="mt-0.5 size-4 shrink-0 accent-current"
+                data-testid="desktop-updates-rollback-confirm-checkbox"
+                disabled={rollingBack}
+                onChange={(event) => setConfirmChecked(event.target.checked)}
+                type="checkbox"
+              />
+              <span>
+                {t(m.rollbackConfirmCheckbox, { version: targetVersion })}
+              </span>
+            </label>
+          </div>
+        </ModalDialog>
+      ) : null}
+
+      {/* Standalone Modal Fallback when replaying What's New outside the shell */}
+      {localReplayOpen ? (
+        <Suspense fallback={null}>
+          <LazyDesktopWhatsNewCard
+            currentVersion={report.currentVersion}
+            foldedHighlights={localRankedReplay.foldedHighlights}
+            guardReport={report}
+            hiddenCount={localRankedReplay.hiddenCount}
+            loadError={localReplayError}
+            loading={localReplayLoading}
+            mode="modal"
+            onAcknowledge={() => setLocalReplayOpen(false)}
+            onCollapse={() => setLocalReplayOpen(false)}
+            onTryHighlight={handleLocalTryHighlight}
+            topHighlight={localRankedReplay.topHighlight}
+            upgradedFrom={report.upgradedFrom}
+          />
+        </Suspense>
+      ) : null}
+    </div>
+  );
+}
+
+export default DesktopUpdateTimeMachinePanel;

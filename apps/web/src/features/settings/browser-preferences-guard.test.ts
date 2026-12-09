@@ -21,6 +21,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Resized sidebar widths, per-Tenant layout state.",
   "features/auth/desktop-local-account.ts":
     "Persists the desktop explicit-logout marker across app restarts so automatic local sign-in stays paused after manual logout.",
+  "features/desktop-update/release-unbox-model.ts":
+    "Coarse local module visit counters (`linger.desktopUpdate.recentActivity.v1`) used strictly to rank What's New highlights locally; not a user preference.",
   "features/life-alchemy/life-alchemy-page.tsx":
     "Per-Tenant muted undercurrent experiment marker (`lingerx:life-alchemy:muted-undercurrent:*`), toggled and unmuted inline on the Life Alchemy page.",
   "features/live-studio/studio-whip-sound.ts":
