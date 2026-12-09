@@ -258,7 +258,7 @@ var secretDetectors = []secretDetector{
 	},
 	{
 		kind:    "pem_private_key_unclosed",
-		pattern: regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\r?\n[A-Za-z0-9+/= \t:-]{8,})+`),
+		pattern: regexp.MustCompile(`(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\r?\n[A-Za-z0-9+/= \t:-]{8,}["']?\r?$)+`),
 	},
 	{
 		kind:    "pem_private_key_header",
@@ -331,20 +331,30 @@ type RedactionResult struct {
 }
 
 // RedactSecrets scans input for credential patterns and replaces every match
-// with a deterministic [REDACTED:<kind>] placeholder.
+// with a deterministic [REDACTED:<kind>] placeholder. It repeats passes up to a
+// bounded fixed point so redacting one secret cannot leave an adjacent secret
+// exposed behind a newly formed boundary.
 func RedactSecrets(input string) RedactionResult {
 	current := input
 	total := 0
 	kindSet := map[string]bool{}
-	for _, detector := range secretDetectors {
-		matches := detector.pattern.FindAllStringIndex(current, -1)
-		if len(matches) == 0 {
-			continue
+	maxPasses := len(secretDetectors) + 1
+	for range maxPasses {
+		passMatches := 0
+		for _, detector := range secretDetectors {
+			matches := detector.pattern.FindAllStringIndex(current, -1)
+			if len(matches) == 0 {
+				continue
+			}
+			passMatches += len(matches)
+			total += len(matches)
+			kindSet[detector.kind] = true
+			replacement := "[REDACTED:" + detector.kind + "]"
+			current = detector.pattern.ReplaceAllString(current, replacement)
 		}
-		total += len(matches)
-		kindSet[detector.kind] = true
-		replacement := "[REDACTED:" + detector.kind + "]"
-		current = detector.pattern.ReplaceAllString(current, replacement)
+		if passMatches == 0 {
+			break
+		}
 	}
 	kinds := make([]string, 0, len(kindSet))
 	for kind := range kindSet {

@@ -384,10 +384,16 @@ func TestPropertyDaemonTeamHubHCMutatingDelegation(t *testing.T) {
 
 			var bin string
 			if unparseable {
-				// Bare, full-path, or quoted teamhub (see skipped known-bug subtest below for unparseable teamhub.exe).
-				bin = rapid.SampledFrom([]string{"teamhub", "/usr/local/bin/teamhub", "'teamhub'", `"teamhub"`}).Draw(t, "binUnp")
+				bin = rapid.SampledFrom([]string{
+					"teamhub", "teamhub.exe", "teamhub.EXE",
+					"/usr/local/bin/teamhub", "/usr/local/bin/teamhub.exe",
+					"'teamhub'", `"teamhub"`, "'teamhub.exe'", `"teamhub.exe"`,
+				}).Draw(t, "binUnp")
 			} else {
-				bin = rapid.SampledFrom([]string{"teamhub", "teamhub.exe", "/usr/local/bin/teamhub", "'teamhub'", `"teamhub"`}).Draw(t, "binParsed")
+				bin = rapid.SampledFrom([]string{
+					"teamhub", "teamhub.exe", "teamhub.EXE",
+					"/usr/local/bin/teamhub", "'teamhub'", `"teamhub"`,
+				}).Draw(t, "binParsed")
 			}
 
 			var flags []string
@@ -454,11 +460,11 @@ func TestPropertyDaemonTeamHubHCMutatingDelegation(t *testing.T) {
 		})
 	})
 
-	t.Run("KnownLiveBug_UnparseableTeamHubExeBypass", func(t *testing.T) {
-		t.Skip("known live bug in herdrcore.go:161: teamHubHerdrCoreMutatingPattern matches bare 'teamhub' without optional '.exe' suffix, so unparseable Windows Git Bash commands like `teamhub.exe computer hc run --line \"$HOME\"` return (nil, false)")
+	t.Run("UnparseableTeamHubExeDetected", func(t *testing.T) {
 		rapid.Check(t, func(t *rapid.T) {
 			sub := rapid.SampledFrom(mutatingSubs).Draw(t, "sub")
-			cmd := fmt.Sprintf(`teamhub.exe computer hc %s --line "$HOME"`, sub)
+			bin := rapid.SampledFrom([]string{"teamhub.exe", "teamhub.EXE", "TeamHub.Exe", "'teamhub.exe'", `"teamhub.exe"`}).Draw(t, "bin")
+			cmd := fmt.Sprintf(`%s computer hc %s --line "$HOME"`, bin, sub)
 			delegations, unread := HerdrCoreDelegations(cmd)
 			if len(delegations) == 0 && !unread {
 				t.Fatalf("unparseable teamhub.exe command %q bypassed HerdrCoreDelegations", cmd)

@@ -546,13 +546,15 @@ func TestPropertyBotImportSecretRedactionCoverage_c8126360c(t *testing.T) {
 		})
 	})
 
-	t.Run("known_live_bug_adjacent_token_idempotency", func(t *testing.T) {
-		t.Skip("known live bug: single-pass RedactSecrets can expose a new word boundary after a later detector runs, leaking an adjacent secret on pass 1 and failing idempotency; shrunk counterexample: \"gh\"+\"p_00000000000000000000api_key=00000000\" -> pass1 leaves github token unredacted, pass2 Count=1")
+	t.Run("adjacent_token_idempotency", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			tok := "gh" + "p_" + rapid.StringMatching(`^[A-Za-z0-9]{20,24}$`).Draw(rt, "gh_tail")
 			val := rapid.StringMatching(`^[a-z0-9]{8,12}$`).Draw(rt, "inline_val")
 			input := tok + "api_key=" + val
 			first := RedactSecrets(input)
+			if strings.Contains(first.Text, tok) || strings.Contains(first.Text, val) {
+				rt.Fatalf("RedactSecrets leaked adjacent secret on %q: first=%+v", input, first)
+			}
 			second := RedactSecrets(first.Text)
 			if second.Count != 0 || second.Text != first.Text {
 				rt.Fatalf("RedactSecrets not idempotent on %q: first=%+v second=%+v", input, first, second)
@@ -923,8 +925,7 @@ func TestPropertyBotImportBoundedIncrementalMemoryMerge_c8126360c(t *testing.T) 
 		})
 	})
 
-	t.Run("known_live_bug_off_by_one_merged_budget", func(t *testing.T) {
-		t.Skip("known live bug: mergeMemoryIncremental allows len(merged)==maxMergedMemoryBytes+1 (262145) when kept>=2; shrunk counterexample: existingLen=261944, line1Len=1, line2Len=176")
+	t.Run("enforces_exact_merged_budget_without_off_by_one", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			headerOverhead := len("\n\n## Imported Memory\n\n")
 			existingLen := rapid.IntRange(maxMergedMemoryBytes-200, maxMergedMemoryBytes-headerOverhead-40).Draw(rt, "existing_len")
@@ -944,8 +945,7 @@ func TestPropertyBotImportBoundedIncrementalMemoryMerge_c8126360c(t *testing.T) 
 		})
 	})
 
-	t.Run("known_live_bug_empty_existing_ignores_maxMergedMemoryBytes", func(t *testing.T) {
-		t.Skip("known live bug: mergeMemoryIncremental returns seedTrimmed+\"\\n\" unbounded when existingMemory is empty; shrunk counterexample: existing=\"\", seed=strings.Repeat(\"m\", 262145) -> len(merged)=262146")
+	t.Run("empty_existing_enforces_maxMergedMemoryBytes_and_dedup", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			existing := rapid.SampledFrom([]string{"", " ", "\n\t"}).Draw(rt, "empty_existing")
 			over := rapid.IntRange(1, 1024).Draw(rt, "over")
@@ -959,8 +959,7 @@ func TestPropertyBotImportBoundedIncrementalMemoryMerge_c8126360c(t *testing.T) 
 		})
 	})
 
-	t.Run("known_live_bug_intra_seed_duplicate_lines", func(t *testing.T) {
-		t.Skip("known live bug: mergeMemoryIncremental does not deduplicate identical lines within importedSeed; shrunk counterexample: existing=\"existing line\\n\", seed=\"aaa\\naaa\" -> added=2")
+	t.Run("intra_seed_duplicate_lines_are_deduplicated", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			existing := "existing line\n"
 			dup := rapid.StringMatching(`^[a-z]{3,12}$`).Draw(rt, "dup")

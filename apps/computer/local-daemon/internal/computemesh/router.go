@@ -161,10 +161,27 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 	defer r.mu.Unlock()
 	if existing, ok := r.peers[peer.PeerID]; ok {
 		existing.node = clonePeerNode(peer)
+		if !peer.IsLocal && len(r.peers) > r.cfg.MaxPeers {
+			now := r.now()
+			for len(r.peers) > r.cfg.MaxPeers {
+				if !r.evictOneRemotePeerLocked(now) {
+					break
+				}
+			}
+		}
 		return nil
 	}
 	if len(r.peers) >= r.cfg.MaxPeers {
-		r.evictOneRemotePeerLocked(r.now())
+		now := r.now()
+		for len(r.peers) >= r.cfg.MaxPeers {
+			if !r.evictOneRemotePeerLocked(now) {
+				break
+			}
+		}
+		// Never evict local nodes; drop remote overflow when capacity is full of local peers.
+		if !peer.IsLocal && len(r.peers) >= r.cfg.MaxPeers {
+			return nil
+		}
 	}
 	r.peers[peer.PeerID] = &peerRecord{
 		node:         clonePeerNode(peer),
@@ -175,8 +192,8 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 
 // evictOneRemotePeerLocked removes one remote peer to keep r.peers bounded,
 // preferring offline or stale peers first and then the oldest LastSeenAt.
-// Local nodes are never evicted.
-func (r *MeshRouter) evictOneRemotePeerLocked(now time.Time) {
+// Local nodes are never evicted. It reports whether a remote peer was evicted.
+func (r *MeshRouter) evictOneRemotePeerLocked(now time.Time) bool {
 	var (
 		victimID   string
 		victimRank int
@@ -203,7 +220,9 @@ func (r *MeshRouter) evictOneRemotePeerLocked(now time.Time) {
 	}
 	if victimID != "" {
 		delete(r.peers, victimID)
+		return true
 	}
+	return false
 }
 
 // RemovePeer deletes a peer from the mesh routing table.

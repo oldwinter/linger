@@ -411,7 +411,6 @@ func TestPropertyMeshRouterRTTValidationAndPeerEviction_6b73e87b5(t *testing.T) 
 	})
 
 	t.Run("MaxPeersBoundWhenLocalCountAtLeastMaxPeers", func(t *testing.T) {
-		t.Skip("known live bug: MeshRouter.UpsertPeer calls evictOneRemotePeerLocked (no-op when all peers are local) and still inserts the remote peer, exceeding max(MaxPeers, localCount). Shrunk counterexample: MaxPeers=1, localCount=1, UpsertPeer(remote) => len(peers)=2 > max(1,1)=1")
 		rapid.Check(t, func(rt *rapid.T) {
 			maxPeers := rapid.IntRange(1, 4).Draw(rt, "max_peers")
 			localCount := rapid.IntRange(maxPeers, maxPeers+2).Draw(rt, "local_count")

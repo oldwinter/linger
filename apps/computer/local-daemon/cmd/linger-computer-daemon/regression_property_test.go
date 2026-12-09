@@ -444,13 +444,31 @@ func TestPropertyRuntimeDiagnosticSignatureDedup_9b702999b(t *testing.T) {
 	})
 
 	t.Run("ExecutablePathChangeChangesSignatureAndEmitsInfo", func(t *testing.T) {
-		t.Skip("known live bug: provider.RuntimeDiagnostic.ExecutablePath has json:\"-\", so provider.DiagnosticsJSON omits it and runtimeDiagnosticSignature ignores ExecutablePath changes even though runtimeDiagnosticLogAttrs logs executable and runtimeDiagnosticSignature only clears CheckedAt/ExecutionPath/EntryPath. Shrunk counterexample: RuntimeDiagnostic{Type:\"codex\", Status:\"ready\", Version:\"0.0.0\", ExecutablePath:\"/usr/local/bin/codex\"} vs ExecutablePath:\"/usr/local/bin/codex-alt\" yields identical signature")
+		handler := &capturingLogHandler{}
+		prevLogger := slog.Default()
+		slog.SetDefault(slog.New(handler))
+		t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
 		rapid.Check(t, func(rt *rapid.T) {
+			handler.reset()
 			base := genRuntimeDiagnostic(rt, "codex")
 			changed := base
 			changed.ExecutablePath = base.ExecutablePath + "-alt"
 			if runtimeDiagnosticSignature(base) == runtimeDiagnosticSignature(changed) {
 				rt.Fatalf("changing ExecutablePath (%q -> %q) did not change runtimeDiagnosticSignature", base.ExecutablePath, changed.ExecutablePath)
+			}
+			// Wire JSON must still omit ExecutablePath to preserve the redaction boundary.
+			wirePayload, err := provider.DiagnosticsJSON([]provider.RuntimeDiagnostic{changed})
+			if err != nil {
+				rt.Fatalf("DiagnosticsJSON: %v", err)
+			}
+			if strings.Contains(string(wirePayload), changed.ExecutablePath) {
+				rt.Fatalf("DiagnosticsJSON leaked ExecutablePath %q: %s", changed.ExecutablePath, string(wirePayload))
+			}
+			logChangedRuntimeDiagnostics([]provider.RuntimeDiagnostic{base}, []provider.RuntimeDiagnostic{changed})
+			entries := handler.snapshot()
+			if len(entries) != 1 || entries[0].level != slog.LevelInfo {
+				rt.Fatalf("changing ExecutablePath logged %+v, want 1 INFO entry", entries)
 			}
 		})
 	})
