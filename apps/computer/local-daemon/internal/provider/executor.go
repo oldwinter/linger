@@ -199,7 +199,7 @@ func (e Executor) antigravityCredentialFingerprint() func(map[string]string) str
 	if e.AntigravityCredentialFingerprint != nil {
 		return e.AntigravityCredentialFingerprint
 	}
-	return localworkspace.AntigravityCredentialRevision
+	return localworkspace.AntigravityAccountIdentityFingerprint
 }
 
 func (e Executor) currentTime() time.Time {

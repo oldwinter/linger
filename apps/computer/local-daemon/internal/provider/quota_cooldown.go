@@ -254,7 +254,7 @@ func quotaCooldownBucketForFailure(spec OperationSpec, result Result) string {
 }
 
 func quotaCooldownScopeKey(spec OperationSpec) string {
-	return quotaCooldownScopeKeyFor(spec, localworkspace.AntigravityCredentialRevision, quotaCooldownBucketForSpec(spec))
+	return quotaCooldownScopeKeyFor(spec, localworkspace.AntigravityAccountIdentityFingerprint, quotaCooldownBucketForSpec(spec))
 }
 
 func quotaCooldownScopeKeyFor(
@@ -296,7 +296,7 @@ func quotaCooldownScopeKeyFor(
 		return base
 	}
 	if antigravityCredFingerprint == nil {
-		antigravityCredFingerprint = localworkspace.AntigravityCredentialRevision
+		antigravityCredFingerprint = localworkspace.AntigravityAccountIdentityFingerprint
 	}
 	if credRev := strings.TrimSpace(antigravityCredFingerprint(spec.Environment)); credRev != "" {
 		sum := sha256.Sum256([]byte(credRev))

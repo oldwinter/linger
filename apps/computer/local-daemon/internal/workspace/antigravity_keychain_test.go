@@ -166,6 +166,29 @@ func TestAntigravityKeychainEligibilityAndFallback(t *testing.T) {
 		t.Fatalf("isolated home = (%v, %s), want (false, isolated_home)", eligible, mode)
 	}
 
+	// AGY_CLI_FORCE_FILE_TOKEN_STORAGE truthy values force file_store on macOS desktop.
+	for _, tc := range []struct {
+		raw      string
+		eligible bool
+		mode     AntigravityCredentialStorageMode
+	}{
+		{"1", false, AntigravityStorageFileStore},
+		{"true", false, AntigravityStorageFileStore},
+		{"TRUE", false, AntigravityStorageFileStore},
+		{"yes", false, AntigravityStorageFileStore},
+		{"on", false, AntigravityStorageFileStore},
+		{"0", true, AntigravityStorageKeychain},
+		{"false", true, AntigravityStorageKeychain},
+		{"", true, AntigravityStorageKeychain},
+	} {
+		t.Run("force_file_token_storage_"+tc.raw, func(t *testing.T) {
+			env := map[string]string{"HOME": userHome, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": tc.raw}
+			if eligible, mode := AntigravityKeychainEligibility("darwin", env, appDataDir); eligible != tc.eligible || mode != tc.mode {
+				t.Fatalf("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=%q -> (%v, %s), want (%v, %s)", tc.raw, eligible, mode, tc.eligible, tc.mode)
+			}
+		})
+	}
+
 	// cache/antigravity-keyring-unavailable forces file_store on macOS desktop.
 	cacheDir := filepath.Join(appDataDir, "cache")
 	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
@@ -530,5 +553,126 @@ func TestAntigravityCredentialRevisionStableAcrossKeychainSwitches(t *testing.T)
 	revAfterMdatUpdate := AntigravityCredentialRevision(env)
 	if revAfterMdatUpdate == revBefore {
 		t.Fatal("AntigravityCredentialRevision did not change after Keychain mdat update")
+	}
+}
+
+func TestParseAntigravityNativeCredentialReadsIDTokenEmail(t *testing.T) {
+	v1 := []byte(`{"access_token":"tok-1","refresh_token":"ref-1","id_token_email":"alice@example.com","expiry":"2026-12-09T11:00:00Z"}`)
+	v2 := []byte(`{"access_token":"tok-2","refresh_token":"ref-1","id_token_email":"alice@example.com","expiry":"2026-12-09T12:00:00Z"}`)
+	other := []byte(`{"access_token":"tok-3","refresh_token":"ref-2","id_token_email":"bob@example.com","expiry":"2026-12-09T12:00:00Z"}`)
+
+	s1, err := ParseAntigravityNativeCredential(v1)
+	if err != nil {
+		t.Fatalf("ParseAntigravityNativeCredential(v1): %v", err)
+	}
+	if s1.Email != "alice@example.com" {
+		t.Fatalf("Email = %q, want alice@example.com", s1.Email)
+	}
+	s2, err := ParseAntigravityNativeCredential(v2)
+	if err != nil {
+		t.Fatalf("ParseAntigravityNativeCredential(v2): %v", err)
+	}
+	if s2.AccountKeyHash != s1.AccountKeyHash {
+		t.Fatalf("AccountKeyHash changed across access_token/expiry refresh: %q vs %q", s1.AccountKeyHash, s2.AccountKeyHash)
+	}
+	sOther, err := ParseAntigravityNativeCredential(other)
+	if err != nil {
+		t.Fatalf("ParseAntigravityNativeCredential(other): %v", err)
+	}
+	if sOther.AccountKeyHash == s1.AccountKeyHash {
+		t.Fatal("AccountKeyHash did not change when id_token_email changed")
+	}
+}
+
+func TestAntigravityAccountIdentityFingerprintIgnoresRoutineTokenRefresh(t *testing.T) {
+	userHome := t.TempDir()
+	env := map[string]string{"HOME": userHome}
+	sourceDir := AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var probeCalls atomic.Int32
+	currentStatus := AntigravityKeychainFound
+	currentMeta := AntigravityKeychainMetadata{
+		KeychainPath: "/Users/alice/Library/Keychains/login.keychain-db",
+		Version:      "512",
+		Class:        "genp",
+		Service:      AntigravityKeychainService,
+		Account:      AntigravityKeychainAccount,
+		CreatedAt:    "20261208192500Z",
+		ModifiedAt:   "20261208192500Z",
+	}
+	withAntigravityKeychainHooks(
+		t,
+		"darwin",
+		func(context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+			probeCalls.Add(1)
+			return currentMeta, currentStatus, nil
+		},
+		func() bool { return false },
+	)
+
+	tokenPath := filepath.Join(sourceDir, antigravityOAuthTokenFile)
+	if err := os.WriteFile(tokenPath, []byte(`{"access_token":"tok-1","refresh_token":"ref-alice","id_token_email":"alice@example.com","expiry":"2026-12-09T11:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	id1 := AntigravityAccountIdentityFingerprint(env)
+	rev1 := AntigravityCredentialRevision(env)
+	if id1 == "" || rev1 == "" {
+		t.Fatalf("expected non-empty fingerprints: id=%q rev=%q", id1, rev1)
+	}
+
+	// 1. Routine macOS Keychain mdat refresh AND file-store access_token/expiry
+	// refresh for the same account must keep AntigravityAccountIdentityFingerprint
+	// identical while AntigravityCredentialRevision continues tracking CAS changes.
+	currentMeta.ModifiedAt = "20261209105315Z"
+	if err := os.WriteFile(tokenPath, []byte(`{"access_token":"tok-2-refreshed","refresh_token":"ref-alice","id_token_email":"alice@example.com","expiry":"2026-12-09T12:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if idAfterRefresh := AntigravityAccountIdentityFingerprint(env); idAfterRefresh != id1 {
+		t.Fatalf("AntigravityAccountIdentityFingerprint changed on routine OAuth refresh: %q -> %q", id1, idAfterRefresh)
+	}
+	if revAfterRefresh := AntigravityCredentialRevision(env); revAfterRefresh == rev1 {
+		t.Fatal("AntigravityCredentialRevision did not track mdat/token refresh for CAS")
+	}
+
+	// 2. Real Keychain logout/relogin (cdat change) must change identity fingerprint.
+	currentMeta.CreatedAt = "20261209110000Z"
+	idAfterCdat := AntigravityAccountIdentityFingerprint(env)
+	if idAfterCdat == id1 {
+		t.Fatal("AntigravityAccountIdentityFingerprint did not change when Keychain cdat changed")
+	}
+
+	// 3. Keychain item deletion (exit 44 -> not_found) must change identity fingerprint.
+	currentStatus = AntigravityKeychainNotFound
+	idAfterNotFound := AntigravityAccountIdentityFingerprint(env)
+	if idAfterNotFound == idAfterCdat {
+		t.Fatal("AntigravityAccountIdentityFingerprint did not change on Keychain not_found")
+	}
+
+	// 4. AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 skips Keychain probing completely and
+	// distinguishes accounts by file-store identity while ignoring token refreshes.
+	forcedEnv := map[string]string{
+		"HOME":                             userHome,
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+	}
+	beforeCalls := probeCalls.Load()
+	idForced1 := AntigravityAccountIdentityFingerprint(forcedEnv)
+	if probeCalls.Load() != beforeCalls {
+		t.Fatalf("Keychain probe invoked (%d -> %d) despite AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1", beforeCalls, probeCalls.Load())
+	}
+	if err := os.WriteFile(tokenPath, []byte(`{"access_token":"tok-3-refreshed","refresh_token":"ref-alice","id_token_email":"alice@example.com","expiry":"2026-12-09T13:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if idForced2 := AntigravityAccountIdentityFingerprint(forcedEnv); idForced2 != idForced1 {
+		t.Fatalf("forced file-store identity changed on routine token refresh: %q -> %q", idForced1, idForced2)
+	}
+	if err := os.WriteFile(tokenPath, []byte(`{"access_token":"tok-bob","refresh_token":"ref-bob","id_token_email":"bob@example.com","expiry":"2026-12-09T13:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if idForcedBob := AntigravityAccountIdentityFingerprint(forcedEnv); idForcedBob == idForced1 {
+		t.Fatal("forced file-store identity did not change when switching to a different account")
 	}
 }
