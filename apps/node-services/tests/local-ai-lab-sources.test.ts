@@ -5,6 +5,9 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  applyLocalWikiSelfRefineRewrite,
+  loadLocalMyRulesCorrectionsForLoraForge,
+  loadLocalPocketNotesForLoraForge,
   loadLocalWikiDocumentsForSelfRefine,
   loadLocalWikiExcerptsForLoraForge,
 } from "../src/local-ai-lab-sources.js";
@@ -357,5 +360,297 @@ describe("local-ai-lab-sources", () => {
       expect(selfRefineDocs).toHaveLength(1);
       expect(loraDocs).toHaveLength(1);
     }
+  });
+
+  it("writes Self-Refine rewrites atomically inside memoryContextRoot, preserves frontmatter, and blocks traversal or symlink escapes", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "linger-refine-wb-"));
+    const outside = await fs.mkdtemp(
+      path.join(os.tmpdir(), "linger-refine-outside-"),
+    );
+    tempDirs.push(root, outside);
+
+    const projectsDir = path.join(
+      root,
+      "actor_owner",
+      "memory",
+      "knowledge",
+      "projects",
+    );
+    const dailyDir = path.join(
+      root,
+      "actor_owner",
+      "memory",
+      "timeline",
+      "daily",
+    );
+    await fs.mkdir(projectsDir, { recursive: true });
+    await fs.mkdir(dailyDir, { recursive: true });
+
+    const wikiPath = path.join(projectsDir, "local-llm.md");
+    await fs.writeFile(
+      wikiPath,
+      [
+        "---",
+        'title: "Local LLM Strategy"',
+        "tags: [omlx, memory]",
+        "---",
+        "# Local LLM Strategy",
+        "",
+        "Old rough draft content.",
+      ].join("\n"),
+      "utf8",
+    );
+    const dailyPath = path.join(dailyDir, "2026-12-09.md");
+    await fs.writeFile(
+      dailyPath,
+      "# 2026-12-09 Daily\n\nOriginal daily note.",
+      "utf8",
+    );
+
+    const docs = await loadLocalWikiDocumentsForSelfRefine(root);
+    const wikiDoc = docs.find((doc) => doc.kind === "wiki")!;
+    const dailyDoc = docs.find((doc) => doc.kind === "draft_note")!;
+    expect(wikiDoc).toBeDefined();
+    expect(dailyDoc).toBeDefined();
+
+    // Writeback preserves existing YAML frontmatter and replaces body atomically.
+    await applyLocalWikiSelfRefineRewrite(root, {
+      documentId: wikiDoc.id,
+      documentKind: "wiki",
+      rewrittenContent:
+        "# Local LLM Strategy\n\nRefined 24GB unified memory architecture.",
+    });
+    const updatedWiki = await fs.readFile(wikiPath, "utf8");
+    expect(updatedWiki).toBe(
+      [
+        "---",
+        'title: "Local LLM Strategy"',
+        "tags: [omlx, memory]",
+        "---",
+        "# Local LLM Strategy",
+        "",
+        "Refined 24GB unified memory architecture.",
+        "",
+      ].join("\n"),
+    );
+
+    // Draft note without frontmatter writes cleanly.
+    await applyLocalWikiSelfRefineRewrite(root, {
+      documentId: dailyDoc.id,
+      documentKind: "draft_note",
+      rewrittenContent: "# 2026-12-09 Daily\n\nRefined daily summary.",
+    });
+    expect(await fs.readFile(dailyPath, "utf8")).toBe(
+      "# 2026-12-09 Daily\n\nRefined daily summary.\n",
+    );
+
+    // Invalid ID, traversal, wrong documentKind, null bytes, and oversized body are rejected.
+    await expect(
+      applyLocalWikiSelfRefineRewrite(root, {
+        documentId: "../outside.md",
+        documentKind: "wiki",
+        rewrittenContent: "evil",
+      }),
+    ).rejects.toThrow(/Invalid Self-Refine documentId/i);
+
+    await expect(
+      applyLocalWikiSelfRefineRewrite(root, {
+        documentId: wikiDoc.id,
+        documentKind: "draft_note",
+        rewrittenContent: "wrong kind",
+      }),
+    ).rejects.toThrow(/not found/i);
+
+    await expect(
+      applyLocalWikiSelfRefineRewrite(root, {
+        documentId: wikiDoc.id,
+        documentKind: "wiki",
+        rewrittenContent: "A".repeat(140 * 1024),
+      }),
+    ).rejects.toThrow(/maximum size/i);
+
+    // Replacing target file with a symlink escaping outside root must fail without touching outside file.
+    const outsideTarget = path.join(outside, "victim.md");
+    await fs.writeFile(outsideTarget, "UNTOUCHED_OUTSIDE", "utf8");
+    await fs.unlink(wikiPath);
+    await fs.symlink(outsideTarget, wikiPath);
+    await expect(
+      applyLocalWikiSelfRefineRewrite(root, {
+        documentId: wikiDoc.id,
+        documentKind: "wiki",
+        rewrittenContent: "ESCAPED_WRITE",
+      }),
+    ).rejects.toThrow(/unreadable|escaped|not found/i);
+    expect(await fs.readFile(outsideTarget, "utf8")).toBe("UNTOUCHED_OUTSIDE");
+  });
+
+  it("loads bounded, symlink-safe pocketNotes and myRulesCorrections across Memory storage conventions", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "linger-sources-all-"),
+    );
+    const outside = await fs.mkdtemp(
+      path.join(os.tmpdir(), "linger-sources-out-"),
+    );
+    tempDirs.push(root, outside);
+
+    // 1. Canonical Pocket Notes under memory-state/evidence/<date>/sessions/pocket-note.md
+    const pocketSession1 = path.join(
+      root,
+      "actor_1",
+      "memory-state",
+      "evidence",
+      "2026-12-08",
+      "sessions",
+    );
+    const pocketSession2 = path.join(
+      root,
+      "actor_1",
+      "memory-state",
+      "evidence",
+      "2026-12-09",
+      "sessions",
+    );
+    const mirroredPocket = path.join(
+      root,
+      "actor_2",
+      "memory-state",
+      "evidence",
+      "2026-12-09",
+      "sessions",
+    );
+    const projectedPocket = path.join(
+      root,
+      "actor_1",
+      "memory",
+      "pocket-notes",
+    );
+    await fs.mkdir(pocketSession1, { recursive: true });
+    await fs.mkdir(pocketSession2, { recursive: true });
+    await fs.mkdir(mirroredPocket, { recursive: true });
+    await fs.mkdir(projectedPocket, { recursive: true });
+
+    const stagedNote = [
+      "---",
+      "type: Session Evidence",
+      'title: "2026-12-09 Pocket Note"',
+      "date: 2026-12-09",
+      "source_kind: pocket_note",
+      "---",
+      "",
+      "# 2026-12-09 Pocket Note",
+      "",
+      "## Authoritative Raw Evidence",
+      "",
+      "Cap local MLX context window to 32k on 24GB Macs.",
+    ].join("\n");
+    await fs.writeFile(
+      path.join(pocketSession2, "pocket-note.md"),
+      stagedNote,
+      "utf8",
+    );
+    // Exact duplicate under second agent must deduplicate.
+    await fs.writeFile(
+      path.join(mirroredPocket, "pocket-note.md"),
+      stagedNote,
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(pocketSession1, "pocket-note.md"),
+      "---\ndate: 2026-12-08\n---\nKeep daily standups under 3 bullet points.",
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(projectedPocket, "2026-12-07.md"),
+      "Always verify CI green before merging.",
+      "utf8",
+    );
+
+    // Symlink pocket note trap escaping outside must be skipped.
+    const outsideSecret = path.join(outside, "secret.md");
+    await fs.writeFile(outsideSecret, "OUTSIDE_POCKET_SECRET", "utf8");
+    await fs.symlink(
+      outsideSecret,
+      path.join(projectedPocket, "2026-12-10.md"),
+    );
+
+    const pocketNotes = await loadLocalPocketNotesForLoraForge(root);
+    expect(pocketNotes).toHaveLength(3);
+    expect(pocketNotes.map((note) => note.date)).toEqual([
+      "2026-12-09",
+      "2026-12-08",
+      "2026-12-07",
+    ]);
+    expect(pocketNotes[0]?.content).toBe(
+      "Cap local MLX context window to 32k on 24GB Macs.",
+    );
+    expect(
+      pocketNotes.some((note) =>
+        note.content.includes("OUTSIDE_POCKET_SECRET"),
+      ),
+    ).toBe(false);
+
+    // 2. My Rules & Corrections from memory/me/memory.md, my-rules.json, and rules.md
+    const meDir = path.join(root, "actor_1", "memory", "me");
+    await fs.mkdir(meDir, { recursive: true });
+    await fs.writeFile(
+      path.join(meDir, "memory.md"),
+      [
+        "# Memory",
+        "",
+        "## Profile",
+        "- Systems engineer [2026-12-01]",
+        "",
+        "## Communication & Working Style",
+        "- Lead with the conclusion first and keep replies brief [2026-12-05]",
+        "- Avoid filler greetings in technical updates [2026-12-08]",
+        "",
+        "## Career",
+        "- Building local-first AI runtimes [2026-12-01]",
+      ].join("\n"),
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(meDir, "my-rules.json"),
+      JSON.stringify({
+        corrections: [
+          {
+            id: "corr_1",
+            ruleText: "Use direct status updates without filler.",
+            prompt: "Summarize deploy status",
+            originalReply: "Certainly! I would be happy to summarize!",
+            correctedReply: "Deploy is live; error rate is nominal.",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    // Symlink rules trap must be ignored.
+    const outsideRules = path.join(outside, "evil-rules.json");
+    await fs.writeFile(
+      outsideRules,
+      JSON.stringify([
+        {
+          ruleText: "OUTSIDE_RULE_SECRET",
+          prompt: "p",
+          originalReply: "a",
+          correctedReply: "b",
+        },
+      ]),
+      "utf8",
+    );
+    await fs.symlink(outsideRules, path.join(meDir, "corrections.json"));
+
+    const rules = await loadLocalMyRulesCorrectionsForLoraForge(root);
+    expect(rules).toHaveLength(3);
+    expect(rules.some((r) => r.id === "corr_1" && r.originalReply !== "")).toBe(
+      true,
+    );
+    expect(
+      rules.some((r) => r.ruleText.includes("Lead with the conclusion first")),
+    ).toBe(true);
+    expect(rules.some((r) => r.ruleText.includes("OUTSIDE_RULE_SECRET"))).toBe(
+      false,
+    );
   });
 });

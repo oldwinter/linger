@@ -291,6 +291,7 @@ export async function main(overrides: MainOverrides = {}): Promise<void> {
         localAiLab = await mountLocalAiLabRoutes({
           http,
           logger,
+          modelCall: () => seams.modelCall,
           signal: control.signal,
         });
         seams.hybridRouterBridge = localAiLab.runtimeBridge;

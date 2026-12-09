@@ -48,6 +48,8 @@ export interface LoraTrainingJobConfig {
   readonly datasetDir: string;
   readonly outputAdapterDir: string;
   readonly allowedRootDir?: string;
+  /** Optional read-only allowed root for `baseModelPath` (e.g. downloaded oMLX models dir). */
+  readonly baseModelAllowedRootDir?: string;
   readonly datasetFormat: DatasetFormat;
   readonly datasetProvenance: AdapterDatasetProvenance;
   readonly hyperparameters?: Partial<LoraTrainingHyperparameters>;
@@ -314,7 +316,7 @@ export function buildTrainingCommandSpec(
   const baseModelPath = validateLocalForgePath(
     config.baseModelPath,
     "baseModelPath",
-    config.allowedRootDir,
+    config.baseModelAllowedRootDir ?? config.allowedRootDir,
   );
   const datasetDir = validateLocalForgePath(
     config.datasetDir,
@@ -968,10 +970,10 @@ export class LoraTrainer {
         config.hyperparameters?.maxSteps ?? DEFAULT_HYPERPARAMETERS.maxSteps;
 
       // Enforce live symlink confinement before creating directories or launching processes.
-      await assertSafeLocalForgePath(
+      const safeBaseModelPath = await assertSafeLocalForgePath(
         config.baseModelPath,
         "baseModelPath",
-        config.allowedRootDir,
+        config.baseModelAllowedRootDir ?? config.allowedRootDir,
       );
       await assertSafeLocalForgePath(
         config.datasetDir,
@@ -1137,7 +1139,9 @@ export class LoraTrainer {
           name: config.adapterName,
           backend: config.backend,
           baseModelId: config.baseModelId,
+          baseModelPath: safeBaseModelPath,
           weightsPath: commandSpec.cwd,
+          adapterPath: commandSpec.cwd,
           datasetProvenance: config.datasetProvenance,
           finalTrainLoss: lastProgress?.loss ?? 0,
           ...(lastProgress?.valLoss !== undefined
