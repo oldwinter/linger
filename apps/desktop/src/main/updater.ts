@@ -42,6 +42,7 @@ import type {
 import type {
   DesktopRollbackResult,
   DesktopRollbackUnavailableReason,
+  DesktopSigningInfo,
   UpdateScope,
 } from "../shared/api.js";
 import type { BundleStoreModule } from "./bundle-store.js";
@@ -798,6 +799,41 @@ export async function verifyMacAppBundleSignature(
     throw new UpdateError(
       "Staged app bundle identifier does not match the running app",
     );
+  }
+}
+
+export async function inspectMacAppSigning(
+  appBundle: string | undefined,
+  runCodesign: CodesignRunner = defaultCodesignRunner,
+): Promise<DesktopSigningInfo> {
+  if (!appBundle) {
+    return { mode: "unknown", stableIdentity: false };
+  }
+  try {
+    const out = await runCodesign(["-dvv", "--", appBundle]);
+    const details = parseCodesignDetails(`${out.stdout}\n${out.stderr}`);
+    if (details.adhoc) {
+      return { mode: "adhoc", stableIdentity: false };
+    }
+    const authority = details.authorities[0];
+    if (details.teamIdentifier) {
+      return {
+        mode: "developer-id",
+        stableIdentity: true,
+        ...(authority ? { authority } : {}),
+        teamIdentifier: details.teamIdentifier,
+      };
+    }
+    if (authority) {
+      return {
+        mode: "self-signed",
+        stableIdentity: true,
+        authority,
+      };
+    }
+    return { mode: "unknown", stableIdentity: false };
+  } catch {
+    return { mode: "unknown", stableIdentity: false };
   }
 }
 

@@ -120,7 +120,11 @@ import type {
   BundleModuleId,
   LocalReleaseDescriptor,
 } from "@linger/local-installation/release-descriptor";
-import { UpdaterModule, updateInstallFor } from "./updater.js";
+import {
+  inspectMacAppSigning,
+  UpdaterModule,
+  updateInstallFor,
+} from "./updater.js";
 import { WindowManagerModule, registerAppScheme } from "./window-manager.js";
 import { WorkspaceGrantsModule } from "./workspace-grants.js";
 import { leaveInstallDir } from "./working-directory.js";
@@ -432,6 +436,18 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     computerToolsDir: computerToolsDirectory(),
     log,
   });
+  const macPermissions =
+    process.platform === "darwin"
+      ? new MacPermissions({
+          home: app.getPath("home"),
+          asked: () => config.get().permissionsAsked,
+          markAsked: (id) => {
+            const asked = config.get().permissionsAsked;
+            if (!asked.includes(id))
+              config.update({ permissionsAsked: [...asked, id] });
+          },
+        })
+      : undefined;
   const setup = new SetupWindowModule({
     preload: path.join(here, "../preload/setup.cjs"),
     version: VERSION,
@@ -445,19 +461,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     driverUpdater,
     piPrewarmer,
     onClosedWithoutApp: () => app.quit(),
-    ...(process.platform === "darwin"
-      ? {
-          permissions: new MacPermissions({
-            home: app.getPath("home"),
-            asked: () => config.get().permissionsAsked,
-            markAsked: (id) => {
-              const asked = config.get().permissionsAsked;
-              if (!asked.includes(id))
-                config.update({ permissionsAsked: [...asked, id] });
-            },
-          }),
-        }
-      : {}),
+    ...(macPermissions ? { permissions: macPermissions } : {}),
   });
   const language = new LanguageModule({
     systemLanguages: () => app.getPreferredSystemLanguages(),
@@ -530,6 +534,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       },
     },
   });
+  let cachedSigningInfoPromise:
+    | Promise<Awaited<ReturnType<typeof inspectMacAppSigning>>>
+    | undefined;
   // The app's own macOS permissions, which the daemon asks about over stdio
   // and the page acts on over IPC.
   const desktopPermissions =
@@ -551,6 +558,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
               }),
             openExternal: (url) => shell.openExternal(url),
           }),
+          macPermissions,
+          signingInfo: () => {
+            cachedSigningInfoPromise ??= inspectMacAppSigning(macAppBundle);
+            return cachedSigningInfoPromise;
+          },
           openExternal: (url: string) => shell.openExternal(url),
           // The same quit and relaunch path an installed update takes.
           relaunch: () => {

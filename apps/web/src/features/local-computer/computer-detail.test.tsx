@@ -163,6 +163,27 @@ it("shows What this Mac can do only for macOS computers", () => {
     "href",
     "/t/tenant-northstar/settings/computers/comp-1/can-do",
   );
+
+  // Shows live attention status on both the System row and summary ProgressChip.
+  const onOpenCanDo = vi.fn();
+  rerender(
+    <MemoryRouter>
+      <ComputerDetail
+        {...props}
+        computer={{ ...base, platform: "darwin" }}
+        onOpenCanDo={onOpenCanDo}
+        permissionSummary={{
+          attention: 1,
+          granted: 1,
+          relaunchRequired: false,
+          total: 2,
+        }}
+      />
+    </MemoryRouter>,
+  );
+  expect(screen.getByText("1 needed")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Mac permissions" }));
+  expect(onOpenCanDo).toHaveBeenCalledOnce();
 });
 
 it("keeps Hint wrappers free of competing display classes and double tab stops on interactive chips", () => {

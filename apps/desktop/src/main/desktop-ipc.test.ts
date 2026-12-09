@@ -89,6 +89,23 @@ const fixture = async (
   const permissionCalls: string[] = [];
   const permissions = {
     permissions: {
+      status: vi.fn(() => [
+        {
+          id: "screen_recording" as const,
+          state: "granted" as const,
+          relaunch_required: false,
+        },
+        {
+          id: "accessibility" as const,
+          state: "denied" as const,
+          relaunch_required: false,
+        },
+        {
+          id: "microphone" as const,
+          state: "not_determined" as const,
+          relaunch_required: false,
+        },
+      ]),
       prompt: vi.fn(async (id: string) => {
         permissionCalls.push(`prompt:${id}`);
         return [];
@@ -98,6 +115,11 @@ const fixture = async (
         return [];
       }),
     },
+    signingInfo: vi.fn(async () => ({
+      mode: "self-signed" as const,
+      stableIdentity: true,
+      authority: "LingerX Self-Signed",
+    })),
     openExternal: vi.fn(async (url: string) => {
       permissionCalls.push(`external:${url}`);
     }),
@@ -1153,6 +1175,60 @@ describe("DesktopIpcModule permissions", () => {
         action: "open_settings",
         subject: "linger",
         permission: "camera",
+      }),
+    ).toThrow();
+    await f.host.stop("quit");
+  });
+
+  it("returns signing and permission overview and accepts extended open_settings steps", async () => {
+    const f = await fixture();
+    const overview = await f.invoke(IPC.permissionOverview, SERVER);
+    expect(overview).toEqual({
+      signing: {
+        mode: "self-signed",
+        stableIdentity: true,
+        authority: "LingerX Self-Signed",
+      },
+      permissions: [
+        {
+          id: "screen_recording",
+          state: "granted",
+          prompt: "available",
+          relaunch_required: false,
+        },
+        {
+          id: "accessibility",
+          state: "denied",
+          prompt: "available",
+          relaunch_required: false,
+        },
+        {
+          id: "microphone",
+          state: "not_determined",
+          prompt: "available",
+          relaunch_required: false,
+        },
+        {
+          id: "app_management",
+          state: "unknown",
+          prompt: "settings_only",
+          relaunch_required: false,
+        },
+      ],
+    });
+    await f.invoke(IPC.permissionAct, SERVER, {
+      action: "open_settings",
+      subject: "linger",
+      permission: "app_management",
+    });
+    expect(f.permissionCalls).toEqual([
+      "external:x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles",
+    ]);
+    expect(() =>
+      f.invoke(IPC.permissionAct, SERVER, {
+        action: "prompt",
+        subject: "linger",
+        permission: "app_management",
       }),
     ).toThrow();
     await f.host.stop("quit");
