@@ -21,7 +21,6 @@ import type { DesktopConfig } from "./config.js";
 import { homeRedactor } from "./diagnostics.js";
 import { redactDiagnostics } from "./diagnostics-redaction.js";
 import { compareVersions, isValidVersion } from "./update-manifest.js";
-import type { UpdateState } from "./updater.js";
 import {
   readRollbackHistory,
   type RollbackHistoryEntry,
@@ -67,10 +66,15 @@ export type RollbackBundleStoreView = Pick<
   | "moduleRelativePath"
 >;
 
+export interface UpdaterStateSnapshot {
+  readonly kind: string;
+  readonly version?: string;
+}
+
 export interface RollbackEligibilityInput {
   readonly bundleStore?: RollbackBundleStoreView;
   readonly shellVersion: string;
-  readonly updaterState?: UpdateState;
+  readonly updaterState?: UpdaterStateSnapshot;
   readonly orchestratorTransitioning?: boolean;
   readonly activeOperations?: number;
   readonly voiceIdle?: boolean;
@@ -413,7 +417,7 @@ export interface BuildUpdateGuardReportInput {
   readonly shellVersion: string;
   readonly bundleStore?: RollbackBundleStoreView;
   readonly attachTelemetry?: DaemonAttachTelemetry;
-  readonly updaterState?: UpdateState;
+  readonly updaterState?: UpdaterStateSnapshot;
   readonly orchestratorTransitioning?: boolean;
   readonly activeOperations?: number;
   readonly voiceIdle?: boolean;

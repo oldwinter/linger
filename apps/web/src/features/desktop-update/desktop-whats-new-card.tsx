@@ -130,6 +130,7 @@ export function DesktopWhatsNewCard({
         <button
           aria-label={t(m.close)}
           className="linger-gift-close"
+          data-voice-close
           onClick={onCollapse}
           type="button"
         >
