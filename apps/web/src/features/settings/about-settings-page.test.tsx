@@ -15,6 +15,7 @@ import type {
   DesktopUpdateState,
 } from "@/features/auth/desktop-update";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import {
@@ -98,9 +99,10 @@ describe("AboutSettingsPage", () => {
     const writeText = vi.fn<(text: string) => Promise<void>>(
       async () => undefined,
     );
-    Object.defineProperty(navigator, "clipboard", {
+    defineGlobalProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText },
+      writable: true,
     });
     const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
 

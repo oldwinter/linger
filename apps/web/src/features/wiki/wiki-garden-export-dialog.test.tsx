@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import { defineGlobalProperty } from "@/test/global-properties";
 import {
   createTestTeamHubRuntime,
   type TestTeamHubRuntime,
@@ -81,9 +82,10 @@ describe("WikiGardenExportDialog", () => {
     );
 
     const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, "clipboard", {
+    defineGlobalProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText },
+      writable: true,
     });
 
     renderDialog(runtime);

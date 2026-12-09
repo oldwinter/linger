@@ -9,10 +9,7 @@ import {
 } from "./computer-setup-instructions";
 import { ConnectComputerDialog } from "./computer-empty-states";
 
-const originalExecCommand = document.execCommand;
-
 afterEach(() => {
-  document.execCommand = originalExecCommand;
   vi.restoreAllMocks();
 });
 
@@ -72,16 +69,18 @@ describe("CopyValueButton", () => {
     setSecureContext(false);
     setClipboard(undefined);
     const copiedValues: string[] = [];
-    document.execCommand = vi.fn(() => {
-      const textarea = document.querySelector<HTMLTextAreaElement>(
-        "dialog[open] textarea",
-      );
-      if (!textarea) {
-        return false;
-      }
-      copiedValues.push(textarea.value);
-      return true;
-    });
+    setExecCommand(
+      vi.fn(() => {
+        const textarea = document.querySelector<HTMLTextAreaElement>(
+          "dialog[open] textarea",
+        );
+        if (!textarea) {
+          return false;
+        }
+        copiedValues.push(textarea.value);
+        return true;
+      }),
+    );
     render(
       <ConnectComputerDialog
         connected={false}
@@ -129,7 +128,7 @@ describe("CopyValueButton", () => {
   it("copies through the browser fallback outside secure contexts", async () => {
     setSecureContext(false);
     setClipboard(undefined);
-    document.execCommand = vi.fn(() => true);
+    const execCommand = setExecCommand(vi.fn(() => true));
     renderCopyButton();
     fireEvent.click(screen.getByRole("button", { name: "Copy command" }));
 
@@ -137,7 +136,7 @@ describe("CopyValueButton", () => {
       await screen.findByRole("button", { name: "Command copied" }),
     ).toBeVisible();
     expect(screen.getByRole("status")).toHaveTextContent("Copied to clipboard");
-    expect(document.execCommand).toHaveBeenCalledWith("copy");
+    expect(execCommand).toHaveBeenCalledWith("copy");
   });
 
   it("uses the browser fallback when Clipboard API access is rejected", async () => {
@@ -145,14 +144,14 @@ describe("CopyValueButton", () => {
     setClipboard({
       writeText: vi.fn().mockRejectedValue(new Error("Permission denied")),
     });
-    document.execCommand = vi.fn(() => true);
+    const execCommand = setExecCommand(vi.fn(() => true));
     renderCopyButton();
     fireEvent.click(screen.getByRole("button", { name: "Copy command" }));
 
     expect(
       await screen.findByRole("button", { name: "Command copied" }),
     ).toBeVisible();
-    expect(document.execCommand).toHaveBeenCalledWith("copy");
+    expect(execCommand).toHaveBeenCalledWith("copy");
   });
 
   it("selects the command only when every browser copy mechanism fails", async () => {
@@ -160,7 +159,7 @@ describe("CopyValueButton", () => {
     setClipboard({
       writeText: vi.fn().mockRejectedValue(new Error("Permission denied")),
     });
-    document.execCommand = vi.fn(() => false);
+    setExecCommand(vi.fn(() => false));
     renderCopyButton();
     fireEvent.click(screen.getByRole("button", { name: "Copy command" }));
 
@@ -173,7 +172,7 @@ describe("CopyValueButton", () => {
   it("does not report success when every copy mechanism fails", async () => {
     setSecureContext(false);
     setClipboard(undefined);
-    document.execCommand = vi.fn(() => false);
+    setExecCommand(vi.fn(() => false));
     render(
       <CopyValueButton
         selectionTargetRef={{ current: null }}
@@ -202,7 +201,17 @@ function setClipboard(clipboard: Pick<Clipboard, "writeText"> | undefined) {
   defineGlobalProperty(navigator, "clipboard", {
     configurable: true,
     value: clipboard,
+    writable: true,
   });
+}
+
+function setExecCommand<T extends Document["execCommand"]>(execCommand: T): T {
+  defineGlobalProperty(document, "execCommand", {
+    configurable: true,
+    value: execCommand,
+    writable: true,
+  });
+  return execCommand;
 }
 
 function renderCopyButton() {
