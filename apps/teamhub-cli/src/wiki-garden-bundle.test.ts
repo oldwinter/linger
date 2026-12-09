@@ -447,6 +447,63 @@ describe("wiki-garden-bundle XSS sanitization, offline static-html, quartz, and 
     expect(content).toContain("<script>console.log('code-example')</script>");
   });
 
+  it("escapes slash-attribute and newline-split HTML5 tags in --bundle quartz while keeping safe autolinks and math", () => {
+    const built = buildGardenBundle("quartz", [
+      {
+        document_id: "doc_qxss_bypass",
+        page_key: "topics/quartz-html5.md",
+        slug: "quartz-html5",
+        title: "Quartz HTML5 Edge Cases",
+        collection: "topics",
+        updated_at: "2026-12-09T12:00:00Z",
+        sanitized_markdown: [
+          "# Quartz HTML5 Edge Cases",
+          "",
+          '<a/href="javascript:alert(1)">click</a>',
+          "<img src=x onerror",
+          "=alert(1)>",
+          "<iframe",
+          'srcdoc="&#x3c;script&#x3e;alert(1)&#x3c;/script&#x3e;">',
+          "<!-- raw html comment -->",
+          "Math stays intact: a < b and 1 < 2.",
+          "Autolink stays clickable: <https://docs.example.org/autolink>.",
+          "Unsafe autolink neutralized: <javascript:alert(9)>.",
+          'Inline code stays intact: `<a/href="javascript:alert(0)">code</a>`.',
+          "",
+          "```html",
+          '<iframe\nsrcdoc="ok">',
+          "```",
+        ].join("\n"),
+      },
+    ]);
+
+    const noteFile = built.files.find(
+      (f) => f.relativePath === "content/topics/quartz-html5.md",
+    );
+    expect(noteFile).toBeTruthy();
+    const content = noteFile!.content;
+    const beforeFence = content.split("```html")[0] ?? "";
+    const withoutInlineCode = beforeFence.replace(
+      '`<a/href="javascript:alert(0)">code</a>`',
+      "",
+    );
+
+    // Zero raw HTML tag, comment, or declaration openers survive outside code spans.
+    expect(withoutInlineCode).not.toMatch(/<[a-z/!?]/iu);
+    expect(withoutInlineCode).toContain("&lt;a/href=");
+    expect(withoutInlineCode).toContain("&lt;img src=x onerror");
+    expect(withoutInlineCode).toContain("&lt;iframe");
+    expect(withoutInlineCode).toContain("&lt;!-- raw html comment -->");
+
+    // Legitimate math, safe autolinks, inline code, and fenced code stay intact.
+    expect(beforeFence).toContain("Math stays intact: a < b and 1 < 2.");
+    expect(beforeFence).toContain(
+      "[https://docs.example.org/autolink](https://docs.example.org/autolink)",
+    );
+    expect(beforeFence).toContain('`<a/href="javascript:alert(0)">code</a>`');
+    expect(content).toContain('<iframe\nsrcdoc="ok">');
+  });
+
   it("refuses symlinked --output directory for quartz, static-html, and nested missing subdirs without writing outside", async () => {
     const env = await createCliEnv(async () =>
       Response.json({
