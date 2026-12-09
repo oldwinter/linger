@@ -69,6 +69,7 @@ import dev.oldwinter.lingerx.ui.screens.LiveApprovalsScreen
 import dev.oldwinter.lingerx.ui.screens.MoreScreen
 import dev.oldwinter.lingerx.ui.screens.RoomChatScreen
 import dev.oldwinter.lingerx.ui.screens.RoomsScreen
+import dev.oldwinter.lingerx.ui.screens.SearchScreen
 import dev.oldwinter.lingerx.ui.screens.VoiceScreen
 import dev.oldwinter.lingerx.ui.screens.WorkScreen
 import dev.oldwinter.lingerx.ui.theme.TownTheme
@@ -79,6 +80,7 @@ private sealed interface TopLevelDestination {
     data object Main : TopLevelDestination
     data class RoomChat(val roomId: String) : TopLevelDestination
     data class Voice(val roomId: String, val roomName: String, val agentId: String) : TopLevelDestination
+    data class Search(val initialQuery: String) : TopLevelDestination
 }
 
 private data class ActiveToastPayload(
@@ -163,7 +165,7 @@ class MainActivity : ComponentActivity() {
                         targetValue = when (state.route) {
                             is AppRoute.Main -> 70.dp
                             is AppRoute.RoomChat -> 106.dp
-                            is AppRoute.Connect, is AppRoute.Voice -> 20.dp
+                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.Search -> 20.dp
                         },
                         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
                         label = "toast_bottom_padding",
@@ -192,7 +194,7 @@ class MainActivity : ComponentActivity() {
                                         } else {
                                             colors.canvasFlush
                                         }
-                                        is AppRoute.Voice -> colors.canvasFlush
+                                        is AppRoute.Voice, is AppRoute.Search -> colors.canvasFlush
                                     }
                                     Box(
                                         modifier = Modifier
@@ -370,11 +372,13 @@ private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) 
         roomName = roomName,
         agentId = agentId,
     )
+    is AppRoute.Search -> TopLevelDestination.Search(initialQuery = initialQuery)
 }
 
 private fun TopLevelDestination.layerZIndex(): Float = when (this) {
     is TopLevelDestination.Main -> 0f
     is TopLevelDestination.RoomChat -> 1f
+    is TopLevelDestination.Search -> 1f
     is TopLevelDestination.Voice -> 2f
     is TopLevelDestination.Connect -> 2f
 }
@@ -469,6 +473,7 @@ private fun LingerRootRouter(
                 is TopLevelDestination.Main -> "main"
                 is TopLevelDestination.RoomChat -> "room:${dest.roomId}"
                 is TopLevelDestination.Voice -> "voice:${dest.roomId}"
+                is TopLevelDestination.Search -> "search"
             }
         },
         label = "root_route_transition",
@@ -524,6 +529,7 @@ private fun LingerRootRouter(
                         viewModel.decideCard(dest.roomId, decisionId, decision, version)
                     },
                     onTogglePin = { pinned -> viewModel.toggleRoomPin(dest.roomId, pinned) },
+                    onSetParticipation = { status -> viewModel.setRoomParticipation(dest.roomId, status) },
                     onMarkRead = { viewModel.markRoomRead(dest.roomId) },
                     onShowToast = { msg, actionLabel, onAction ->
                         viewModel.showToast(
@@ -532,6 +538,16 @@ private fun LingerRootRouter(
                             onAction = onAction,
                         )
                     },
+                )
+            }
+
+            is TopLevelDestination.Search -> {
+                SearchScreen(
+                    initialQuery = dest.initialQuery,
+                    nativeCoreActive = state.nativeCoreActive,
+                    onBack = { viewModel.navigateBack() },
+                    onOpenRoom = { viewModel.openRoom(it) },
+                    onOpenWork = { viewModel.selectTab(RootTab.WORK) },
                 )
             }
 
@@ -582,6 +598,8 @@ private fun LingerRootRouter(
                                 onMarkAllRead = { viewModel.markAllRoomsRead() },
                                 onRestoreAllUnread = { prevMap -> viewModel.restoreAllRoomsUnread(prevMap) },
                                 onCreateRoom = { name, desc -> viewModel.createRoom(name, desc) },
+                                onSetParticipation = { id, status -> viewModel.setRoomParticipation(id, status) },
+                                onOpenGlobalSearch = { q -> viewModel.openSearch(RootTab.ROOMS, q) },
                                 onOpenLiveApprovals = { viewModel.selectTab(RootTab.LIVE) },
                                 onOpenHostConnect = { viewModel.openConnect() },
                                 onShowToast = { msg, actionLabel, onAction ->
@@ -620,6 +638,7 @@ private fun LingerRootRouter(
                                 onOpenAgentChat = { agentId, agentName ->
                                     viewModel.openDirectRoomWithAgent(agentId, agentName)
                                 },
+                                onOpenSearch = { viewModel.openSearch(RootTab.LIBRARY) },
                             )
 
                             RootTab.MORE -> MoreScreen(

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
-	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/deeplink"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
@@ -888,6 +887,14 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
+		if p.Status != "joined" && p.Status != "left" {
+			return nil, "INVALID_PAYLOAD", fmt.Errorf("corebridge: participation status must be joined or left, got %q", p.Status)
+		}
+		if d := r.demoRef(); d != nil {
+			d.setParticipation(p.RoomID, p.Status)
+			r.coalescer.MarkDirty("rooms", "room:"+p.RoomID)
+			return map[string]any{"updated": true, "demo": true}, "", nil
+		}
 		if err := r.store.SetRoomParticipation(ctx, p.RoomID, p.Status); err != nil {
 			return nil, "", err
 		}
@@ -1108,15 +1115,11 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		cs := r.store.Cache()
-		if cs == nil {
-			return map[string]any{"results": []cache.SearchResult{}}, "", nil
-		}
-		hits, err := cs.Search(ctx, p.Query, p.Limit)
+		res, err := r.globalSearch(ctx, p.Query, p.Limit)
 		if err != nil {
 			return nil, "", err
 		}
-		return map[string]any{"results": hits}, "", nil
+		return res, "", nil
 
 	case "media.fetch":
 		var p struct {
