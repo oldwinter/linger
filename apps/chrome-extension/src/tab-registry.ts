@@ -15,6 +15,7 @@ import {
 export interface ClaimTabOptions {
   readonly announce?: boolean;
   readonly createdByExtension?: boolean;
+  readonly allowReserved?: boolean;
 }
 
 /**
@@ -77,6 +78,11 @@ export class TabRegistry {
     if (api.windows.onFocusChanged) {
       listeners.add(api.windows.onFocusChanged, () => {
         void this.#refreshAllWindowVisibility();
+      });
+    }
+    if (api.windows.onRemoved) {
+      listeners.add(api.windows.onRemoved, (windowId) => {
+        this.#windowVisible.delete(windowId);
       });
     }
     listeners.add(api.debugger.onEvent, (source, method, params) => {
@@ -162,7 +168,10 @@ export class TabRegistry {
       throw new Error("This tab is already connected to another Agent session");
     }
     if (this.#reservedTabIds.has(tabId)) {
-      throw new Error("This tab is reserved for a connection page");
+      if (!options.allowReserved) {
+        throw new Error("This tab is reserved for a connection page");
+      }
+      this.#reservedTabIds.delete(tabId);
     }
     this.#tabs.set(
       tabId,
@@ -239,6 +248,9 @@ export class TabRegistry {
 
   #onTabRemoved(tabId: number, removeInfo: ChromeTabRemoveInfo): void {
     this.#reservedTabIds.delete(tabId);
+    if (removeInfo.isWindowClosing) {
+      this.#windowVisible.delete(removeInfo.windowId);
+    }
     const tab = this.#tabs.get(tabId);
     if (!tab) return;
     this.#tabs.delete(tabId);
@@ -253,7 +265,10 @@ export class TabRegistry {
 
   async #refreshWindowVisibility(windowId: number): Promise<void> {
     const win = await this.#api.windows.get(windowId).catch(() => undefined);
-    if (!win) return;
+    if (!win) {
+      this.#windowVisible.delete(windowId);
+      return;
+    }
     const visible = win.type === "normal" && win.state !== "minimized";
     this.#windowVisible.set(windowId, visible);
     for (const owned of this.#tabs.values()) {
@@ -264,15 +279,23 @@ export class TabRegistry {
   }
 
   async #refreshAllWindowVisibility(): Promise<void> {
-    const windows = await this.#api.windows.getAll().catch(() => []);
+    const windows = await this.#api.windows.getAll().catch(() => undefined);
+    if (!windows) return;
+    const activeWindowIds = new Set<number>();
     for (const win of windows) {
       if (win.id === undefined) continue;
+      activeWindowIds.add(win.id);
       const visible = win.type === "normal" && win.state !== "minimized";
       this.#windowVisible.set(win.id, visible);
       for (const owned of this.#tabs.values()) {
         if (owned.windowId === win.id) {
           owned.updateVisibility({ windowVisible: visible });
         }
+      }
+    }
+    for (const windowId of [...this.#windowVisible.keys()]) {
+      if (!activeWindowIds.has(windowId)) {
+        this.#windowVisible.delete(windowId);
       }
     }
   }
