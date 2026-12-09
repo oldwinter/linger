@@ -437,7 +437,7 @@ function isBlockedCategory(
   mode: PrivacyPolicyMode,
   explicitBlocked?: readonly EntityCategory[],
 ): boolean {
-  if (mode === "off") return false;
+  if (mode === "off" || mode === "permissive") return false;
   if (explicitBlocked && explicitBlocked.includes(category)) {
     return true;
   }

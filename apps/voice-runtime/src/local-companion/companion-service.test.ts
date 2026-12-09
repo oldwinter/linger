@@ -1004,4 +1004,118 @@ describe("VoiceCompanionService HTTP facade", () => {
       await closed;
     }
   });
+
+  it("keeps POST /meeting-coach/chunks fast (<200ms) with slow 5s local LLM and resets cleanly via POST /meeting-coach/reset", async () => {
+    const storageDir = await makeTempDir();
+    let aborted = false;
+    let resolveSlow!: (value: string) => void;
+    let slowTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const service = new VoiceCompanionService({
+      storageDir,
+      asrEndpointUrl: "http://127.0.0.1:8765/asr",
+      authToken: "coach-async-secret",
+      llmClient: {
+        endpointUrl: "http://127.0.0.1:8000",
+        completeJson: ({ signal }) =>
+          new Promise<string>((resolve) => {
+            resolveSlow = resolve;
+            slowTimer = setTimeout(() => {
+              resolve(
+                JSON.stringify({
+                  cards: [
+                    {
+                      category: "commitment_or_risk",
+                      title: "Late stale card",
+                      summary: "Should be blocked after reset.",
+                      dedupeKey: "late_stale",
+                      confidence: 0.9,
+                    },
+                  ],
+                }),
+              );
+            }, 5_000);
+            signal?.addEventListener(
+              "abort",
+              () => {
+                aborted = true;
+                if (slowTimer) clearTimeout(slowTimer);
+              },
+              { once: true },
+            );
+          }),
+      },
+    });
+    const handle = await startCompanionHttpServer(service);
+    activeServers.push(handle);
+    const headers = {
+      authorization: "Bearer coach-async-secret",
+      "content-type": "application/json",
+    };
+
+    const startedAt = performance.now();
+    const ingestRes = await fetch(
+      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/chunks`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          speaker: "Priya",
+          text: "Initial budget is $50k.",
+          timestampMs: 1_000,
+        }),
+      },
+    );
+    const elapsedMs = performance.now() - startedAt;
+    expect(ingestRes.status).toBe(200);
+    expect(elapsedMs).toBeLessThan(200);
+    const ingestBody = (await ingestRes.json()) as {
+      emittedCards: Array<{ origin: string }>;
+      enrichmentQueued: boolean;
+    };
+    expect(ingestBody.enrichmentQueued).toBe(true);
+    expect(ingestBody.emittedCards).toHaveLength(1);
+    expect(ingestBody.emittedCards[0]?.origin).toBe("deterministic");
+
+    const resetRes = await fetch(
+      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/reset`,
+      {
+        method: "POST",
+        headers,
+        body: "{}",
+      },
+    );
+    expect(resetRes.status).toBe(200);
+    const resetState = (await resetRes.json()) as {
+      cards: unknown[];
+      windowChunkCount: number;
+    };
+    expect(resetState.cards).toHaveLength(0);
+    expect(resetState.windowChunkCount).toBe(0);
+    expect(aborted).toBe(true);
+
+    // Late resolution from the cancelled LLM must never write back into state.
+    resolveSlow(
+      JSON.stringify({
+        cards: [
+          {
+            category: "commitment_or_risk",
+            title: "Late stale card",
+            summary: "Should be blocked after reset.",
+            dedupeKey: "late_stale",
+            confidence: 0.9,
+          },
+        ],
+      }),
+    );
+    await service.meetingCoach.flushPendingEnrichment();
+
+    const stateRes = await fetch(
+      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state`,
+      { headers: { authorization: "Bearer coach-async-secret" } },
+    );
+    expect(stateRes.status).toBe(200);
+    const stateJson = (await stateRes.json()) as { cards: unknown[] };
+    expect(stateJson.cards).toHaveLength(0);
+  });
 });

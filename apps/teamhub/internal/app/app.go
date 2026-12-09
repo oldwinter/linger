@@ -1260,6 +1260,7 @@ func (a *App) routes() *gin.Engine {
 	a.registerInternalSubscriptionSyncRoutes(engine)
 	a.registerInternalRunTokenRoutes(engine)
 	a.registerLocalMediaRoutes(engine)
+	a.registerLocalAiLabAuxiliaryRoutes(engine)
 	a.registerContractRoutes(engine)
 	return engine
 }
