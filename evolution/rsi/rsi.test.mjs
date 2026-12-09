@@ -16,12 +16,14 @@ import { validateFinding } from "../intake/finding-schema.mjs";
 import {
   analyzeTrajectories,
   classifyLeverForSignature,
+  isOpaqueDiagnosticlessCluster,
   normalizeRunErrorBucket,
 } from "./analyze-trajectories.mjs";
 import {
   buildTeamHubEventsSql,
   buildTeamHubMetadataSql,
   classifyToolFailureSignature,
+  extractActivityContent,
   extractTrajectories,
   normalizeDomainSlug,
   parseAntigravityTranscript,
@@ -1180,6 +1182,197 @@ assert secret_outside.is_file()
     execFileSync("python3", ["-B", "-c", pyScript, HERE, workDir], {
       stdio: "pipe",
     });
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("extractActivityContent, activity.updated fallback, and actionable failure signatures break out CLI/edit/git errors and suppress opaque diagnostic-less P1 intake spam (#635-#638)", async () => {
+  assert.equal(
+    extractActivityContent({ content: [{ type: "text", text: "boom text" }] }),
+    "boom text",
+  );
+  assert.equal(
+    extractActivityContent({ content: "plain string output" }),
+    "plain string output",
+  );
+  assert.equal(
+    extractActivityContent({ content: [], detail: "stderr detail" }),
+    "stderr detail",
+  );
+
+  // Activity updated detail is carried forward when activity.finished omits content.
+  const fallbackMd = renderTeamHubRunToHarness2({
+    run_id: "local-run-fallback",
+    status: "failed",
+    inputs: [{ source_kind: "trusted_turn", text: "Run command" }],
+    events: [
+      {
+        event_ordinal: 1,
+        event_type: "activity.started",
+        activity_id: "act_fallback",
+        payload: { title: "run_command", kind: "command" },
+      },
+      {
+        event_ordinal: 2,
+        event_type: "activity.updated",
+        activity_id: "act_fallback",
+        payload: { detail: "accepts at most 1 arg(s), received 4" },
+      },
+      {
+        event_ordinal: 3,
+        event_type: "activity.finished",
+        activity_id: "act_fallback",
+        outcome: "failed",
+        payload: {},
+      },
+    ],
+  });
+  assert.match(
+    fallbackMd,
+    /\[OBSERVATION ERROR\] accepts at most 1 arg\(s\), received 4/,
+  );
+
+  // Specific actionable signatures take precedence over generic exit_1 / failed buckets.
+  assert.equal(
+    classifyToolFailureSignature(
+      "run_command",
+      "command",
+      "Command exited with code 1.\n\nCommand output:\naccepts at most 1 arg(s), received 4",
+    ),
+    "cli:arg_count_or_flag_error",
+  );
+  assert.equal(
+    classifyToolFailureSignature(
+      "run_command",
+      "command",
+      "Error: unknown flag: --bogus",
+    ),
+    "cli:arg_count_or_flag_error",
+  );
+  assert.equal(
+    classifyToolFailureSignature(
+      "edit_file",
+      "edit",
+      "Target not found in file",
+    ),
+    "edit_file:target_mismatch",
+  );
+  assert.equal(
+    classifyToolFailureSignature(
+      "read_file",
+      "read",
+      "EISDIR: illegal operation on a directory",
+    ),
+    "read_file:directory_or_binary_rejected",
+  );
+  assert.equal(
+    classifyToolFailureSignature(
+      "run_command",
+      "command",
+      "fatal: not a git repository (or any of the parent directories): .git",
+    ),
+    "git:command_failed",
+  );
+  assert.equal(
+    classifyToolFailureSignature("run_command", "command", "   "),
+    "run_command:command:empty_failure",
+  );
+
+  assert.equal(
+    isOpaqueDiagnosticlessCluster({
+      signature: "run_command:command:failed",
+      samples: [{ run_id: "r1", excerpt: "" }],
+    }),
+    true,
+  );
+  assert.equal(
+    isOpaqueDiagnosticlessCluster({
+      signature: "run_command:command:empty_failure",
+      samples: [],
+    }),
+    true,
+  );
+  assert.equal(
+    isOpaqueDiagnosticlessCluster({
+      signature: "run_command:command:failed",
+      samples: [{ run_id: "r1", excerpt: "real error text" }],
+    }),
+    false,
+  );
+
+  // End-to-end analyzeTrajectories: opaque blank clusters stay in telemetry
+  // but do NOT crowd out actionable clusters or emit blank "Sample error: " lines,
+  // and later non-empty samples replace earlier empty samples.
+  const workDir = makeTempDir("lingerx-rsi-noise-test-");
+  try {
+    mkdirSync(path.join(workDir, "raw"), { recursive: true });
+    const runs = [];
+    for (let i = 0; i < 120; i += 1) {
+      runs.push({
+        schema_version: 1,
+        run_id: `run-opaque-${i}`,
+        domain: "linger-evolver",
+        status: "succeeded",
+        tool_call_count: 3,
+        failed_tool_call_count: 3,
+        failure_signatures: [
+          {
+            signature: "run_command:command:failed",
+            tool_title: "run_command",
+            tool_kind: "command",
+            event_ordinal: 1,
+            excerpt: "",
+          },
+          {
+            signature: "read_file:read:empty_failure",
+            tool_title: "read_file",
+            tool_kind: "read",
+            event_ordinal: 2,
+            excerpt: "",
+          },
+          {
+            signature: "cli:arg_count_or_flag_error",
+            tool_title: "run_command",
+            tool_kind: "command",
+            event_ordinal: 3,
+            // First 5 occurrences have empty excerpts; later ones carry the real error.
+            excerpt: i >= 5 ? "accepts at most 1 arg(s), received 4" : "",
+          },
+        ],
+      });
+    }
+    writeFileSync(
+      path.join(workDir, "raw", "runs.jsonl"),
+      `${runs.map((r) => JSON.stringify(r)).join("\n")}\n`,
+      "utf8",
+    );
+
+    const analysis = await analyzeTrajectories({
+      rawDir: workDir,
+      now: "2026-12-09T00:00:00Z",
+    });
+
+    // Telemetry still tracks all 3 clusters for visibility.
+    const sigs = analysis.report.tool_failure_clusters.map((c) => c.signature);
+    assert.ok(sigs.includes("run_command:command:failed"));
+    assert.ok(sigs.includes("read_file:read:empty_failure"));
+    assert.ok(sigs.includes("cli:arg_count_or_flag_error"));
+
+    // Intake findings exclude opaque blank clusters and surface the actionable cluster with its real excerpt.
+    const findings = readFileSync(
+      path.join(analysis.out_dir, "intake-findings.jsonl"),
+      "utf8",
+    )
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+
+    assert.equal(findings.length, 1);
+    assert.match(findings[0].title, /cli:arg_count_or_flag_error/);
+    assert.match(findings[0].summary, /accepts at most 1 arg\(s\), received 4/);
+    assert.doesNotMatch(findings[0].summary, /Sample error \([^)]+\):\s*$/);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
