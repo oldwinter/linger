@@ -4,13 +4,16 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { DesktopUpdateGuardReport } from "@/features/auth/desktop-update";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { DesktopUpdatesSettings } from "./desktop-updates-settings";
+import { desktopUpdatesSettingsMessages } from "./desktop-updates-settings.messages";
 
 afterEach(() => {
   delete (window as { lingerDesktop?: unknown }).lingerDesktop;
@@ -136,5 +139,201 @@ describe("DesktopUpdatesSettings", () => {
     expect(
       screen.getByText(zhCN.desktopUpdatesSettings.waitingForIdleServices),
     ).toBeInTheDocument();
+  });
+
+  it("renders Time-Machine panel, enforces double confirmation for rollbackSafe:true rollback, and invokes zero-arg rollback IPC", async () => {
+    const safeReport: DesktopUpdateGuardReport = {
+      currentVersion: "0.4.0",
+      shellVersion: "0.4.0",
+      channel: "stable",
+      upgradedFrom: "0.3.9",
+      daemonTelemetry: {
+        attached: true,
+        detachedDaemonsKept: 1,
+        keptActiveOperations: 0,
+        pendingBinaryRotation: false,
+        autoResumedTasks: 2,
+      },
+      rollback: {
+        available: true,
+        rollbackSafe: true,
+        targetVersion: "0.3.9",
+        currentDbSchemaEpoch: 15,
+        targetDbSchemaEpoch: 15,
+        bundleVerified: true,
+      },
+      history: [
+        {
+          timestamp: "2026-12-08T10:30:00Z",
+          failedVersion: "0.3.10",
+          restoredVersion: "0.3.9",
+          stage: "healthcheck",
+          changedModules: ["backend"],
+          failedServices: ["teamhub"],
+          reason: "Health probes timed out",
+          rollbackSafe: true,
+          dbBackupAvailable: false,
+          dbRestored: false,
+          manualRecoveryRequired: false,
+          denylisted: true,
+        },
+      ],
+    };
+    const rollbackToPreviousVersion = vi.fn(async () => ({
+      ok: true as const,
+      fromVersion: "0.4.0",
+      toVersion: "0.3.9",
+      scope: "web" as const,
+    }));
+    const getGuardReport = vi.fn(async () => safeReport);
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      settings: {
+        get: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+        set: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" })),
+        getGuardReport,
+        rollbackToPreviousVersion,
+        getChangelog: vi.fn(async () => null),
+      },
+    };
+
+    render(<DesktopUpdatesSettings />);
+
+    expect(
+      await screen.findByTestId("desktop-update-time-machine"),
+    ).toBeVisible();
+    expect(
+      screen.getByTestId("desktop-updates-guard-report"),
+    ).toHaveTextContent(
+      "Guard report: 2 tasks resumed automatically after the last upgrade.",
+    );
+    expect(
+      screen.getByTestId("desktop-updates-rollback-badge"),
+    ).toHaveTextContent("Rollback safe");
+    expect(screen.getByTestId("desktop-updates-history")).toHaveTextContent(
+      "0.3.10 \u2192 0.3.9",
+    );
+
+    // Clicking Version Rollback opens double-confirmation modal.
+    fireEvent.click(screen.getByTestId("desktop-updates-rollback-btn"));
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByTestId("desktop-updates-rollback-data-safe-note"),
+    ).toHaveTextContent(
+      "Your local data and conversation history remain unchanged after rolling back.",
+    );
+
+    const confirmSubmit = within(dialog).getByTestId(
+      "desktop-updates-rollback-confirm-submit",
+    );
+    expect(confirmSubmit).toBeDisabled();
+
+    fireEvent.click(
+      within(dialog).getByTestId("desktop-updates-rollback-confirm-checkbox"),
+    );
+    expect(confirmSubmit).toBeEnabled();
+
+    fireEvent.click(confirmSubmit);
+    await waitFor(() => {
+      expect(rollbackToPreviousVersion).toHaveBeenCalledExactlyOnceWith();
+    });
+    expect(
+      await screen.findByTestId("desktop-updates-rollback-feedback"),
+    ).toHaveTextContent(
+      "Restored LingerX 0.3.9. Local data and conversation history remain unchanged.",
+    );
+  });
+
+  it("disables Version Rollback when rollbackSafe is false, shows manual recovery hint, and handles zh-CN copy cleanly", async () => {
+    await setLanguage("zh-CN");
+    const unsafeReport: DesktopUpdateGuardReport = {
+      currentVersion: "0.4.0",
+      shellVersion: "0.4.0",
+      channel: "stable",
+      upgradedFrom: "0.3.9",
+      daemonTelemetry: {
+        attached: false,
+        detachedDaemonsKept: 0,
+        keptActiveOperations: 0,
+        pendingBinaryRotation: false,
+        autoResumedTasks: 0,
+      },
+      rollback: {
+        available: false,
+        rollbackSafe: false,
+        targetVersion: "0.3.9",
+        bundleVerified: true,
+        reason: "rollback_unsafe",
+        manualRecoveryHint: "Restore manually from an external backup.",
+      },
+      history: null as unknown as [],
+    };
+    const rollbackToPreviousVersion = vi.fn();
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      settings: {
+        get: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+        set: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" })),
+        getGuardReport: vi.fn(async () => unsafeReport),
+        rollbackToPreviousVersion,
+      },
+    };
+
+    render(<DesktopUpdatesSettings />);
+
+    const rollbackBtn = await screen.findByTestId(
+      "desktop-updates-rollback-btn",
+    );
+    expect(rollbackBtn).toBeDisabled();
+    expect(
+      screen.getByTestId("desktop-updates-rollback-badge"),
+    ).toHaveTextContent(zhCN.desktopUpdatesSettings.rollbackUnavailableBadge);
+    expect(
+      screen.getByTestId("desktop-updates-rollback-disabled-reason"),
+    ).toHaveTextContent(zhCN.desktopUpdatesSettings.rollbackReasonUnsafe);
+    expect(
+      screen.getByTestId("desktop-updates-rollback-disabled-reason"),
+    ).toHaveTextContent("Restore manually from an external backup.");
+    expect(screen.getByTestId("desktop-updates-history")).toHaveTextContent(
+      zhCN.desktopUpdatesSettings.historyEmpty,
+    );
+    expect(rollbackToPreviousVersion).not.toHaveBeenCalled();
+
+    // Verify canonical glossary terms and zero exclamation marks in all settings copy.
+    expect(desktopUpdatesSettingsMessages.rollbackTitle.source).toBe(
+      "Version Rollback",
+    );
+    expect(zhCN.desktopUpdatesSettings.rollbackTitle).toBe(
+      "\u7248\u672c\u56de\u6eda",
+    );
+    expect(zhCN.desktopUpdatesSettings.replayWhatsNewLabel).toBe(
+      "\u65b0\u7248\u672c\u4eae\u70b9",
+    );
+    expect(zhCN.desktopUpdatesSettings.rollbackConfirmDataSafe).toBe(
+      "\u56de\u6eda\u540e\u672c\u5730\u6570\u636e\u4e0e\u5bf9\u8bdd\u8bb0\u5f55\u4fdd\u6301\u4e0d\u53d8\u3002",
+    );
+    for (const [key, msg] of Object.entries(desktopUpdatesSettingsMessages)) {
+      const enVal = msg.source;
+      for (const form of typeof enVal === "string"
+        ? [enVal]
+        : Object.values(enVal)) {
+        expect(form).not.toMatch(/[!\uff01]/);
+      }
+      const zhVal =
+        zhCN.desktopUpdatesSettings[
+          key as keyof typeof zhCN.desktopUpdatesSettings
+        ];
+      for (const form of typeof zhVal === "string"
+        ? [zhVal]
+        : Object.values(zhVal)) {
+        expect(form).not.toMatch(/[!\uff01]/);
+      }
+    }
   });
 });

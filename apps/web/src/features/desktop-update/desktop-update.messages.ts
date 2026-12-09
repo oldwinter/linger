@@ -60,4 +60,26 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   tryAgain: "Try Again",
   checkForUpdates: "Check for Updates",
   checkingCta: "Checking…",
+
+  // 5-second What's New Highlight gift rail & guard report
+  giftTitle: "What's New Highlight",
+  giftOrbTooltip: "What's New Highlight · {version}",
+  giftVersionRange: "{from} \u2192 {to}",
+  giftVersionSingle: "v{version}",
+  giftTryIt: "Try it",
+  giftGotIt: "Got it",
+  giftMoreCount: "+{count} more",
+  giftFallbackFixes: "This release focuses on reliability and stability fixes.",
+  giftGuardKeptOps: {
+    one: "Guard report: {count} active task stayed online during upgrade.",
+    other: "Guard report: {count} active tasks stayed online during upgrade.",
+  },
+  giftGuardAutoResumed: {
+    one: "Guard report: {count} task resumed automatically after upgrade.",
+    other: "Guard report: {count} tasks resumed automatically after upgrade.",
+  },
+  giftGuardDaemonKept:
+    "Guard report: background daemon stayed connected during upgrade.",
+  giftGuardCleanUpgrade:
+    "Guard report: background upgrade completed with local data intact.",
 });

@@ -1,34 +1,80 @@
 import "./desktop-update.css";
 
-import { ArrowDown02Icon, ArrowUp02Icon } from "@hugeicons/core-free-icons";
+import {
+  ArrowDown02Icon,
+  ArrowUp02Icon,
+  GiftIcon,
+} from "@hugeicons/core-free-icons";
 import {
   lazy,
   Suspense,
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
+import { useInRouterContext, useLocation, useNavigate } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import type {
   DesktopChangelogEntry,
   DesktopChangelogFeed,
   DesktopShellUpdateHost,
+  DesktopUpdateGuardReport,
   DesktopUpdateProgress,
   DesktopUpdateState,
   DesktopVersionInfo,
 } from "@/features/auth/desktop-update";
-import { useT } from "@/i18n/use-translation";
+import { useTranslation } from "@/i18n/use-translation";
 
-import { registerDesktopUpdatePanelOpener } from "./desktop-update-panel-trigger";
+import {
+  registerDesktopUpdatePanelOpener,
+  registerDesktopWhatsNewOpener,
+} from "./desktop-update-panel-trigger";
 import { desktopUpdateMessages as m } from "./desktop-update.messages";
+import {
+  mergeReleaseHighlights,
+  normalizeSemver,
+  rankHighlightsForUser,
+  readModuleActivity,
+  recordModuleVisit,
+  resolveUnseenUpgradeRange,
+} from "./release-unbox-model";
 
 const LazyDesktopUpdateSheet = lazy(() =>
   import("./desktop-update-sheet").then((mod) => ({
     default: mod.DesktopUpdateSheet,
   })),
 );
+
+const LazyDesktopWhatsNewCard = lazy(() =>
+  import("./desktop-whats-new-card").then((mod) => ({
+    default: mod.DesktopWhatsNewCard,
+  })),
+);
+
+function RouterActivityAndNavBridge({
+  onNavigateReady,
+}: {
+  readonly onNavigateReady: (fn: ((to: string) => void) | null) => void;
+}) {
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    recordModuleVisit(location.pathname);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    onNavigateReady((to) => {
+      void navigate(to);
+    });
+    return () => onNavigateReady(null);
+  }, [navigate, onNavigateReady]);
+
+  return null;
+}
 
 const ORB_RADIUS = 13.2;
 const ORB_CIRCUMFERENCE = 2 * Math.PI * ORB_RADIUS;
@@ -89,11 +135,15 @@ function findReleaseEntry(
  * lazy-loaded centered macOS Software Update sheet on demand.
  */
 export function DesktopUpdateRuntime() {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const isZh = language === "zh-CN";
+  const inRouter = useInRouterContext();
   const [host] = useState(readDesktopHost);
   const api = host?.update;
   const [state, setState] = useState<DesktopUpdateState>();
   const [info, setInfo] = useState<Partial<DesktopVersionInfo>>();
+  const [guardReport, setGuardReport] =
+    useState<DesktopUpdateGuardReport | null>(null);
   const [open, setOpen] = useState(false);
   const [openCount, setOpenCount] = useState(0);
   const [changelogResult, setChangelogResult] = useState<{
@@ -102,11 +152,57 @@ export function DesktopUpdateRuntime() {
     readonly matched: boolean;
     readonly feed: DesktopChangelogFeed | null;
   } | null>(null);
+  const [unboxFeed, setUnboxFeed] = useState<DesktopChangelogFeed | null>(null);
+  const [unboxCheckedKey, setUnboxCheckedKey] = useState<string>("");
+  const [giftCardOpen, setGiftCardOpen] = useState(false);
+  const [giftCardReplay, setGiftCardReplay] = useState(false);
+  const [giftDismissedVersion, setGiftDismissedVersion] = useState<string>("");
+  const autoOpenedKeyRef = useRef<string>("");
+  const silentMarkedKeyRef = useRef<string>("");
+  const routerNavigateRef = useRef<((to: string) => void) | null>(null);
+
+  const handleRouterNavigateReady = useCallback(
+    (fn: ((to: string) => void) | null) => {
+      routerNavigateRef.current = fn;
+    },
+    [],
+  );
 
   const openPanel = useCallback(() => {
+    setGiftCardOpen(false);
     setOpen(true);
     setOpenCount((count) => count + 1);
   }, []);
+
+  const openWhatsNewReplay = useCallback(() => {
+    setOpen(false);
+    setGiftCardReplay(true);
+    setGiftCardOpen(true);
+    if (api?.getChangelog) {
+      void api
+        .getChangelog()
+        .then((feed) => {
+          if (feed) setUnboxFeed(feed);
+        })
+        .catch(() => undefined);
+    }
+    if (api?.getGuardReport) {
+      void api
+        .getGuardReport()
+        .then((report) => {
+          if (report) setGuardReport(report);
+        })
+        .catch(() => undefined);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    if (inRouter || typeof window === "undefined") return;
+    recordModuleVisit(window.location.pathname);
+    const onPopState = () => recordModuleVisit(window.location.pathname);
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [inRouter]);
 
   useEffect(() => {
     if (!api) return;
@@ -116,6 +212,12 @@ export function DesktopUpdateRuntime() {
         .getInfo?.()
         .then((next) => {
           if (active && next) setInfo(next);
+        })
+        .catch(() => undefined);
+      void api
+        .getGuardReport?.()
+        .then((report) => {
+          if (active && report) setGuardReport(report);
         })
         .catch(() => undefined);
     };
@@ -141,15 +243,23 @@ export function DesktopUpdateRuntime() {
 
   useEffect(() => {
     if (!api) return;
-    return registerDesktopUpdatePanelOpener(openPanel);
-  }, [api, openPanel]);
+    const offUpdate = registerDesktopUpdatePanelOpener(openPanel);
+    const offWhatsNew = registerDesktopWhatsNewOpener(openWhatsNewReplay);
+    return () => {
+      offUpdate();
+      offWhatsNew();
+    };
+  }, [api, openPanel, openWhatsNewReplay]);
 
   const currentVersion =
-    typeof info?.appVersion === "string"
-      ? info.appVersion
-      : typeof host?.version === "string"
-        ? host.version
-        : "";
+    typeof guardReport?.currentVersion === "string" &&
+    guardReport.currentVersion.trim()
+      ? guardReport.currentVersion
+      : typeof info?.appVersion === "string"
+        ? info.appVersion
+        : typeof host?.version === "string"
+          ? host.version
+          : "";
   const rollbackNotice = info?.rollbackNotice;
 
   const orbKind = useMemo(() => {
@@ -168,6 +278,180 @@ export function DesktopUpdateRuntime() {
     if (rollbackNotice) return "rollback";
     return null;
   }, [rollbackNotice, state]);
+
+  const normalizedCurrentVersion = normalizeSemver(currentVersion);
+  const lastSeenVersion =
+    giftDismissedVersion === normalizedCurrentVersion &&
+    normalizedCurrentVersion
+      ? normalizedCurrentVersion
+      : (info?.lastSeenChangelogVersion ??
+        guardReport?.lastSeenChangelogVersion);
+
+  const unseenRange = useMemo(
+    () =>
+      resolveUnseenUpgradeRange({
+        currentVersion,
+        upgradedFrom: guardReport?.upgradedFrom,
+        lastSeenChangelogVersion: lastSeenVersion,
+      }),
+    [currentVersion, guardReport?.upgradedFrom, lastSeenVersion],
+  );
+
+  const unboxRangeKey =
+    unseenRange.shouldCheck && unseenRange.baselineVersion
+      ? `${unseenRange.baselineVersion}->${normalizedCurrentVersion}`
+      : "";
+
+  useEffect(() => {
+    if (
+      !api?.getChangelog ||
+      !unseenRange.shouldCheck ||
+      !unboxRangeKey ||
+      unboxCheckedKey === unboxRangeKey
+    ) {
+      return;
+    }
+    let active = true;
+    void api
+      .getChangelog()
+      .then((feed) => {
+        if (!active) return;
+        setUnboxFeed(feed ?? null);
+        setUnboxCheckedKey(unboxRangeKey);
+      })
+      .catch(() => {
+        if (!active) return;
+        setUnboxCheckedKey(unboxRangeKey);
+      });
+    return () => {
+      active = false;
+    };
+  }, [api, unseenRange.shouldCheck, unboxRangeKey, unboxCheckedKey]);
+
+  const activeChangelogFeed = unboxFeed ?? changelogResult?.feed ?? null;
+
+  const mergedUnbox = useMemo(
+    () =>
+      mergeReleaseHighlights({
+        feed: activeChangelogFeed,
+        baselineVersion: unseenRange.baselineVersion,
+        currentVersion,
+        isZh,
+        replayLatest: giftCardReplay,
+      }),
+    [
+      activeChangelogFeed,
+      unseenRange.baselineVersion,
+      currentVersion,
+      isZh,
+      giftCardReplay,
+    ],
+  );
+
+  // 100% silence on pure bug-fix upgrades: no popup, no badge, silently advance watermark.
+  useEffect(() => {
+    if (
+      !unseenRange.shouldCheck ||
+      !unboxRangeKey ||
+      unboxCheckedKey !== unboxRangeKey ||
+      mergedUnbox.matchedReleaseCount === 0 ||
+      mergedUnbox.highlights.length > 0 ||
+      !normalizedCurrentVersion ||
+      silentMarkedKeyRef.current === unboxRangeKey
+    ) {
+      return;
+    }
+    silentMarkedKeyRef.current = unboxRangeKey;
+    setGiftDismissedVersion(normalizedCurrentVersion);
+    setInfo((prev) =>
+      prev
+        ? { ...prev, lastSeenChangelogVersion: normalizedCurrentVersion }
+        : { lastSeenChangelogVersion: normalizedCurrentVersion },
+    );
+    void api
+      ?.markChangelogSeen?.(normalizedCurrentVersion)
+      .catch(() => undefined);
+  }, [
+    api,
+    mergedUnbox.highlights.length,
+    mergedUnbox.matchedReleaseCount,
+    normalizedCurrentVersion,
+    unboxCheckedKey,
+    unboxRangeKey,
+    unseenRange.shouldCheck,
+  ]);
+
+  const hasUnseenHighlights = Boolean(
+    unseenRange.shouldCheck &&
+    unboxRangeKey &&
+    unboxCheckedKey === unboxRangeKey &&
+    mergedUnbox.highlights.length > 0 &&
+    giftDismissedVersion !== normalizedCurrentVersion,
+  );
+
+  // Auto-open the single merged Gift Card once for an unseen feature highlight upgrade.
+  useEffect(() => {
+    if (
+      !hasUnseenHighlights ||
+      orbKind !== null ||
+      open ||
+      autoOpenedKeyRef.current === unboxRangeKey
+    ) {
+      return;
+    }
+    autoOpenedKeyRef.current = unboxRangeKey;
+    setGiftCardReplay(false);
+    setGiftCardOpen(true);
+  }, [hasUnseenHighlights, open, orbKind, unboxRangeKey]);
+
+  const rankedUnbox = useMemo(() => {
+    if (!giftCardOpen) {
+      return { topHighlight: null, foldedHighlights: [], hiddenCount: 0 };
+    }
+    const pathname =
+      typeof window !== "undefined" ? window.location.pathname : "";
+    return rankHighlightsForUser(
+      mergedUnbox.highlights,
+      readModuleActivity(),
+      pathname,
+    );
+  }, [mergedUnbox.highlights, giftCardOpen]);
+
+  const handleGiftCollapse = useCallback(() => {
+    setGiftCardOpen(false);
+    setGiftCardReplay(false);
+  }, []);
+
+  const handleGiftAcknowledge = useCallback(() => {
+    setGiftCardOpen(false);
+    setGiftCardReplay(false);
+    if (normalizedCurrentVersion) {
+      setGiftDismissedVersion(normalizedCurrentVersion);
+      setInfo((prev) =>
+        prev
+          ? { ...prev, lastSeenChangelogVersion: normalizedCurrentVersion }
+          : { lastSeenChangelogVersion: normalizedCurrentVersion },
+      );
+      void api
+        ?.markChangelogSeen?.(normalizedCurrentVersion)
+        .catch(() => undefined);
+    }
+  }, [api, normalizedCurrentVersion]);
+
+  const handleGiftTryHighlight = useCallback(
+    (targetPath: string) => {
+      handleGiftAcknowledge();
+      if (routerNavigateRef.current) {
+        routerNavigateRef.current(targetPath);
+        return;
+      }
+      if (typeof window !== "undefined") {
+        window.history.pushState({}, "", targetPath);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      }
+    },
+    [handleGiftAcknowledge],
+  );
 
   const targetVersion = useMemo(() => {
     if (
@@ -284,7 +568,13 @@ export function DesktopUpdateRuntime() {
     [changelog, targetVersion],
   );
 
-  if (!api || (!orbKind && !open)) return null;
+  const showGiftOrb = !orbKind && hasUnseenHighlights;
+
+  if (!api || (!orbKind && !open && !showGiftOrb && !giftCardOpen)) {
+    return inRouter ? (
+      <RouterActivityAndNavBridge onNavigateReady={handleRouterNavigateReady} />
+    ) : null;
+  }
 
   const dlProgress = state?.kind === "downloading" ? state.progress : undefined;
   const pct = computeProgressPercent(dlProgress);
@@ -323,6 +613,11 @@ export function DesktopUpdateRuntime() {
 
   return (
     <>
+      {inRouter ? (
+        <RouterActivityAndNavBridge
+          onNavigateReady={handleRouterNavigateReady}
+        />
+      ) : null}
       {orbKind ? (
         <button
           aria-expanded={open}
@@ -381,6 +676,48 @@ export function DesktopUpdateRuntime() {
             {tooltip}
           </span>
         </button>
+      ) : showGiftOrb ? (
+        <button
+          aria-expanded={giftCardOpen}
+          aria-haspopup="dialog"
+          aria-label={t(m.giftOrbTooltip, { version: currentVersion })}
+          className="linger-gift-orb"
+          data-testid="desktop-whats-new-orb"
+          onClick={() => {
+            setGiftCardReplay(false);
+            setGiftCardOpen((prev) => !prev);
+          }}
+          type="button"
+        >
+          <span
+            aria-hidden="true"
+            className="linger-gift-orb-dot"
+            data-testid="desktop-whats-new-orb-dot"
+          />
+          <Icon icon={GiftIcon} size={13} />
+          <span aria-hidden="true" className="linger-gift-orb-tooltip">
+            {t(m.giftOrbTooltip, { version: currentVersion })}
+          </span>
+        </button>
+      ) : null}
+
+      {giftCardOpen ? (
+        <Suspense fallback={null}>
+          <LazyDesktopWhatsNewCard
+            currentVersion={currentVersion}
+            foldedHighlights={rankedUnbox.foldedHighlights}
+            guardReport={guardReport}
+            hiddenCount={rankedUnbox.hiddenCount}
+            mode={giftCardReplay ? "modal" : "popover"}
+            onAcknowledge={handleGiftAcknowledge}
+            onCollapse={handleGiftCollapse}
+            onTryHighlight={handleGiftTryHighlight}
+            topHighlight={rankedUnbox.topHighlight}
+            upgradedFrom={
+              unseenRange.baselineVersion ?? guardReport?.upgradedFrom
+            }
+          />
+        </Suspense>
       ) : null}
 
       {open ? (

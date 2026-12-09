@@ -58,6 +58,7 @@ import {
 } from "./system-permissions.js";
 import type { DesktopTrayHost } from "./tray.js";
 import { DEFAULT_FEED_URL } from "./update-manifest.js";
+import { buildUpdateGuardReport } from "./update-guard-report.js";
 import {
   cancelDownloadingDesktopUpdate,
   cancelWaitingDesktopUpdate,
@@ -939,6 +940,54 @@ export class DesktopIpcModule implements Module {
       const parsed = changelogVersionInput.parse(version);
       ctx.config.update({ lastSeenChangelogVersion: parsed });
       return versionInfo();
+    });
+    handle(IPC.updateGetGuardReport, async () => {
+      const shellVersion = this.#shellVersion ?? app.getVersion();
+      const activeOperations =
+        daemon.running() +
+        (typeof daemon.modelInvokes === "function" ? daemon.modelInvokes() : 0);
+      const voiceIdle =
+        typeof windows.hasVoiceWindow === "function"
+          ? !windows.hasVoiceWindow()
+          : true;
+      return buildUpdateGuardReport({
+        config: ctx.config.get(),
+        shellVersion,
+        bundleStore,
+        attachTelemetry:
+          typeof daemon.getLastAttachTelemetry === "function"
+            ? daemon.getLastAttachTelemetry()
+            : undefined,
+        updaterState: updater.state(),
+        orchestratorTransitioning: orchestrator?.isTransitioning() ?? false,
+        activeOperations,
+        voiceIdle,
+      });
+    });
+    handle(IPC.updateRollbackToVersion, async (...args) => {
+      if (args.some((arg) => arg !== undefined)) {
+        ctx.log.warn("ipc.rollback_rejected_arguments", {
+          arg_count: args.length,
+        });
+        throw new Error("Rollback arguments are not allowed");
+      }
+      if (typeof updater.rollbackToPreviousVersion !== "function") {
+        return {
+          ok: false,
+          code: "not_available",
+          message: "Version rollback is not available in this installation.",
+        } as const;
+      }
+      try {
+        return await updater.rollbackToPreviousVersion();
+      } catch (error) {
+        ctx.log.warn("ipc.rollback_failed", { error: String(error) });
+        return {
+          ok: false,
+          code: "rollback_failed",
+          message: sanitizeErrorForRenderer(error),
+        } as const;
+      }
     });
 
     const permissions = this.#permissions;

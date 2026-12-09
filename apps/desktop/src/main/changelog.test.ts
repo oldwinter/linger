@@ -108,6 +108,37 @@ describe("ChangelogClient", () => {
     (badImage.releases[0]!.en.highlights[0] as { image?: string }).image =
       "javascript:alert(1)";
     expect(parseChangelogFeed(badImage)).toBeNull();
+
+    const credImage = structuredClone(SAMPLE_FEED);
+    (credImage.releases[0]!.en.highlights[0] as { image?: string }).image =
+      "https://user:pass@cdn.example.com/img.png";
+    expect(parseChangelogFeed(credImage)).toBeNull();
+
+    const unsafeActionPath = structuredClone(SAMPLE_FEED);
+    (
+      unsafeActionPath.releases[0]!.en.highlights[0] as { actionPath?: string }
+    ).actionPath = "../etc/passwd";
+    expect(parseChangelogFeed(unsafeActionPath)).toBeNull();
+
+    const bugfixOnlyFeed: DesktopChangelogFeed = {
+      ...SAMPLE_FEED,
+      releases: [
+        {
+          ...SAMPLE_FEED.releases[0]!,
+          zh: {
+            headline: "Stability fixes",
+            highlights: [],
+            fixes: ["Fixed crash"],
+          },
+          en: {
+            headline: "Stability fixes",
+            highlights: [],
+            fixes: ["Fixed crash"],
+          },
+        },
+      ],
+    };
+    expect(parseChangelogFeed(bugfixOnlyFeed)).toEqual(bugfixOnlyFeed);
   });
 
   it("fetches from primary channel URL, falls back to latest, and caches to disk", async () => {

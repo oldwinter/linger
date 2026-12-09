@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
   DesktopChangelogFeed,
+  DesktopUpdateGuardReport,
   DesktopUpdateState,
   DesktopVersionInfo,
 } from "@/features/auth/desktop-update";
@@ -23,10 +24,16 @@ import {
   DesktopUpdateEntry,
   DesktopUpdateErrorBoundary,
 } from "./desktop-update-entry";
+import { desktopUpdateMessages } from "./desktop-update.messages";
 import {
   DESKTOP_UPDATE_PANEL_OPEN_EVENT,
   openDesktopUpdatePanel,
+  openDesktopWhatsNewPanel,
 } from "./desktop-update-panel-trigger";
+import {
+  MODULE_ACTIVITY_STORAGE_KEY,
+  recordModuleVisit,
+} from "./release-unbox-model";
 
 const desktopWindow = window as { lingerDesktop?: Record<string, unknown> };
 
@@ -85,6 +92,8 @@ function installMockUpdater(options: {
   info?: Partial<DesktopVersionInfo>;
   changelog?: DesktopChangelogFeed | null;
   getChangelog?: () => Promise<DesktopChangelogFeed | null>;
+  guardReport?: DesktopUpdateGuardReport;
+  markChangelogSeen?: (version: string) => Promise<DesktopVersionInfo>;
   installNow?: () => Promise<void>;
   cancelWait?: () => Promise<void>;
   cancelDownload?: () => Promise<void>;
@@ -105,6 +114,16 @@ function installMockUpdater(options: {
   const getChangelog = vi.fn(
     options.getChangelog ?? (async () => options.changelog ?? null),
   );
+  const markChangelogSeen = vi.fn(
+    options.markChangelogSeen ??
+      (async (version: string) => {
+        currentInfo = { ...currentInfo, lastSeenChangelogVersion: version };
+        return currentInfo;
+      }),
+  );
+  const getGuardReport = options.guardReport
+    ? vi.fn(async () => options.guardReport!)
+    : undefined;
   const getState = vi.fn(async () => options.initialState);
   const getInfo = vi.fn(async () => currentInfo);
   const onState = vi.fn((cb: (next: DesktopUpdateState) => void) => {
@@ -133,6 +152,8 @@ function installMockUpdater(options: {
       check,
       dismissRollbackNotice,
       getChangelog,
+      markChangelogSeen,
+      ...(getGuardReport ? { getGuardReport } : {}),
     },
   };
 
@@ -141,6 +162,8 @@ function installMockUpdater(options: {
     check,
     dismissRollbackNotice,
     getChangelog,
+    markChangelogSeen,
+    getGuardReport,
     setInfo: (next: DesktopVersionInfo) => {
       currentInfo = next;
     },
@@ -169,6 +192,8 @@ afterEach(async () => {
   restoreShowModal?.();
   restoreShowModal = undefined;
   delete desktopWindow.lingerDesktop;
+  window.localStorage.removeItem(MODULE_ACTIVITY_STORAGE_KEY);
+  window.history.replaceState({}, "", "/");
   await setLanguage("en");
 });
 
@@ -817,5 +842,275 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     } finally {
       consoleErrorSpy.mockRestore();
     }
+  });
+
+  it("stays 100% silent on pure bug-fix upgrades and silently advances markChangelogSeen", async () => {
+    const bugFixOnlyFeed: DesktopChangelogFeed = {
+      schema: 1,
+      generatedAt: "2026-12-09T00:00:00Z",
+      releases: [
+        {
+          version: "0.4.1",
+          publishedAt: "2026-12-09",
+          zh: {
+            headline: "Stability fixes",
+            highlights: [],
+            fixes: ["Fixed transient reconnect notice."],
+          },
+          en: {
+            headline: "Stability fixes",
+            highlights: [],
+            fixes: ["Fixed transient reconnect notice."],
+          },
+        },
+      ],
+    };
+
+    const mock = installMockUpdater({
+      initialState: { kind: "idle" },
+      info: {
+        appVersion: "0.4.1",
+        shellVersion: "0.4.1",
+        lastSeenChangelogVersion: "0.4.0",
+      },
+      guardReport: {
+        currentVersion: "0.4.1",
+        shellVersion: "0.4.1",
+        channel: "stable",
+        upgradedFrom: "0.4.0",
+        lastSeenChangelogVersion: "0.4.0",
+        daemonTelemetry: {
+          attached: false,
+          detachedDaemonsKept: 0,
+          keptActiveOperations: 0,
+          pendingBinaryRotation: false,
+          autoResumedTasks: 0,
+        },
+        rollback: {
+          available: false,
+          rollbackSafe: false,
+          bundleVerified: false,
+          reason: "no_previous_release",
+        },
+        history: [],
+      },
+      changelog: bugFixOnlyFeed,
+    });
+
+    render(<DesktopUpdateEntry />);
+
+    await waitFor(() =>
+      expect(mock.markChangelogSeen).toHaveBeenCalledExactlyOnceWith("0.4.1"),
+    );
+    expect(screen.queryByTestId("desktop-whats-new-card")).toBeNull();
+    expect(screen.queryByTestId("desktop-whats-new-orb")).toBeNull();
+    expect(screen.queryByTestId("desktop-update-orb")).toBeNull();
+  });
+
+  it("merges multi-version highlights into 1 personalized Top-1 Gift Card with live Try it, Guard Report, and restraint watermark semantics", async () => {
+    window.history.replaceState({}, "", "/t/tenant-42/rooms");
+    // Seed recent local usage favoring Voice Mode over Models.
+    recordModuleVisit("/t/tenant-42/settings/voice", Date.now());
+    recordModuleVisit("/t/tenant-42/settings/voice", Date.now());
+    recordModuleVisit("/t/tenant-42/settings/voice", Date.now());
+
+    const multiVersionFeed: DesktopChangelogFeed = {
+      schema: 1,
+      generatedAt: "2026-12-09T00:00:00Z",
+      releases: [
+        {
+          version: "0.4.0",
+          publishedAt: "2026-12-09",
+          zh: {
+            headline: "Release 0.4.0",
+            highlights: [
+              {
+                icon: "cpu",
+                title: "Dual-engine local models",
+                summary: "Faster startup on Apple silicon.",
+              },
+              {
+                icon: "message",
+                title: "<b>Streaming Voice Mode</b> javascript:alert(1)",
+                summary:
+                  "Low-latency local TTS replies with <script>x</script>.",
+                module: "voice",
+              },
+            ],
+            fixes: ["Fixed minor jitter"],
+          },
+          en: {
+            headline: "Release 0.4.0",
+            highlights: [
+              {
+                icon: "cpu",
+                title: "Dual-engine local models",
+                summary: "Faster startup on Apple silicon.",
+              },
+              {
+                icon: "message",
+                title: "<b>Streaming Voice Mode</b> javascript:alert(1)",
+                summary:
+                  "Low-latency local TTS replies with <script>x</script>.",
+                module: "voice",
+              },
+            ],
+            fixes: ["Fixed minor jitter"],
+          },
+        },
+        {
+          version: "0.3.9",
+          publishedAt: "2026-12-06",
+          zh: {
+            headline: "Release 0.3.9",
+            highlights: [
+              {
+                icon: "sparkles",
+                title: "Wiki report heatmap",
+                summary: "Monthly activity view in Wiki.",
+              },
+            ],
+            fixes: [],
+          },
+          en: {
+            headline: "Release 0.3.9",
+            highlights: [
+              {
+                icon: "sparkles",
+                title: "Wiki report heatmap",
+                summary: "Monthly activity view in Wiki.",
+              },
+            ],
+            fixes: [],
+          },
+        },
+      ],
+    };
+
+    const mock = installMockUpdater({
+      initialState: { kind: "idle" },
+      info: {
+        appVersion: "0.4.0",
+        shellVersion: "0.4.0",
+        lastSeenChangelogVersion: "0.3.8",
+      },
+      guardReport: {
+        currentVersion: "0.4.0",
+        shellVersion: "0.4.0",
+        channel: "stable",
+        upgradedFrom: "0.3.9",
+        lastSeenChangelogVersion: "0.3.8",
+        daemonTelemetry: {
+          attached: true,
+          detachedDaemonsKept: 1,
+          keptActiveOperations: 2,
+          pendingBinaryRotation: false,
+          autoResumedTasks: 0,
+        },
+        rollback: {
+          available: true,
+          rollbackSafe: true,
+          targetVersion: "0.3.9",
+          bundleVerified: true,
+        },
+        history: [],
+      },
+      changelog: multiVersionFeed,
+    });
+
+    render(<DesktopUpdateEntry />);
+
+    // Single merged Gift Card auto-opens with personalized Top-1 (Voice Mode) expanded.
+    const card = await screen.findByTestId("desktop-whats-new-card");
+    expect(card).toBeVisible();
+    expect(within(card).getByText("What's New Highlight")).toBeVisible();
+    expect(within(card).getByText("0.3.8 \u2192 0.4.0")).toBeVisible();
+
+    const topCard = within(card).getByTestId("desktop-whats-new-top-highlight");
+    expect(topCard).toHaveTextContent("Streaming Voice Mode");
+    // HTML tags and javascript: URIs are stripped cleanly.
+    expect(topCard.innerHTML).not.toContain("<script");
+    expect(topCard.textContent).not.toContain("javascript:");
+
+    // Remaining highlights from both 0.4.0 and 0.3.9 are folded as compact titles.
+    const folded = within(card).getByTestId("desktop-whats-new-folded-list");
+    expect(within(folded).getByText("Dual-engine local models")).toBeVisible();
+    expect(within(folded).getByText("Wiki report heatmap")).toBeVisible();
+
+    // Real 1-line Guard Report is displayed at the bottom.
+    expect(
+      within(card).getByTestId("desktop-whats-new-guard-report"),
+    ).toHaveTextContent(
+      "Guard report: 2 active tasks stayed online during upgrade.",
+    );
+
+    // Restraint watermark: closing with Close keeps Gift orb visible and does NOT mark seen.
+    fireEvent.click(within(card).getByRole("button", { name: "Close" }));
+    await waitFor(() =>
+      expect(screen.queryByTestId("desktop-whats-new-card")).toBeNull(),
+    );
+    expect(mock.markChangelogSeen).not.toHaveBeenCalled();
+    const giftOrb = screen.getByTestId("desktop-whats-new-orb");
+    expect(giftOrb).toBeVisible();
+
+    // Reopening via Gift orb and clicking Try it navigates to the live route & marks seen.
+    fireEvent.click(giftOrb);
+    const reopenedCard = await screen.findByTestId("desktop-whats-new-card");
+    fireEvent.click(
+      within(reopenedCard).getByTestId("desktop-whats-new-try-btn"),
+    );
+    await waitFor(() => {
+      expect(window.location.pathname).toBe("/t/tenant-42/settings/voice");
+      expect(mock.markChangelogSeen).toHaveBeenCalledExactlyOnceWith("0.4.0");
+      expect(screen.queryByTestId("desktop-whats-new-card")).toBeNull();
+      expect(screen.queryByTestId("desktop-whats-new-orb")).toBeNull();
+    });
+
+    // Replay anytime via openDesktopWhatsNewPanel() opens the modal Gift Card.
+    act(() => {
+      expect(openDesktopWhatsNewPanel()).toBe(true);
+    });
+    const replayed = await screen.findByTestId("desktop-whats-new-card");
+    expect(replayed).toBeVisible();
+    fireEvent.click(within(replayed).getByTestId("desktop-whats-new-got-it"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("desktop-whats-new-card")).toBeNull(),
+    );
+  });
+
+  it("uses only semantic CSS variables for Gift Rail styles and contains zero exclamation marks in new update copy", () => {
+    const updateCss = readFileSync(
+      path.resolve(import.meta.dirname, "./desktop-update.css"),
+      "utf8",
+    );
+    const giftCssStart = updateCss.indexOf(".linger-gift-orb");
+    expect(giftCssStart).toBeGreaterThan(-1);
+    const giftCss = updateCss.slice(giftCssStart);
+
+    expect(giftCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(giftCss).not.toMatch(/\brgba?\s*\(/i);
+    expect(giftCss).toContain("-webkit-app-region: no-drag");
+    expect(giftCss).toContain("prefers-reduced-motion: reduce");
+
+    const giftMsgKeys = Object.keys(desktopUpdateMessages).filter((k) =>
+      k.startsWith("gift"),
+    ) as Array<keyof typeof desktopUpdateMessages>;
+    expect(giftMsgKeys.length).toBeGreaterThan(0);
+    for (const key of giftMsgKeys) {
+      const enVal = desktopUpdateMessages[key].source;
+      const enForms =
+        typeof enVal === "string" ? [enVal] : Object.values(enVal);
+      for (const form of enForms) {
+        expect(form).not.toMatch(/[!\uff01]/);
+      }
+      const zhVal = zhCN.desktopUpdate[key];
+      const zhForms =
+        typeof zhVal === "string" ? [zhVal] : Object.values(zhVal);
+      for (const form of zhForms) {
+        expect(form).not.toMatch(/[!\uff01]/);
+      }
+    }
+    expect(desktopUpdateMessages.giftTitle.source).toBe("What's New Highlight");
+    expect(zhCN.desktopUpdate.giftTitle).toBe("\u65b0\u7248\u672c\u4eae\u70b9");
   });
 });

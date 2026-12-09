@@ -25,12 +25,28 @@ const httpsImageUrl = z
   .refine(
     (value) => {
       try {
-        return new URL(value).protocol === "https:";
+        const parsed = new URL(value);
+        return (
+          parsed.protocol === "https:" && !parsed.username && !parsed.password
+        );
       } catch {
         return false;
       }
     },
-    { message: "Highlight image URL must use https" },
+    { message: "Highlight image URL must use https without credentials" },
+  );
+
+const safeActionPath = z
+  .string()
+  .trim()
+  .min(1)
+  .max(120)
+  .refine(
+    (value) =>
+      /^[a-z0-9][a-z0-9/_-]{0,119}$/i.test(value) &&
+      !value.includes("..") &&
+      !value.includes("//"),
+    { message: "Highlight actionPath must be a safe in-app relative path" },
   );
 
 const changelogHighlightSchema = z.object({
@@ -47,11 +63,26 @@ const changelogHighlightSchema = z.object({
   title: z.string().min(1).max(200),
   summary: z.string().min(1).max(1000),
   image: httpsImageUrl.optional(),
+  module: z
+    .enum([
+      "rooms",
+      "wiki",
+      "studio",
+      "briefing",
+      "models",
+      "voice",
+      "shortcuts",
+      "settings",
+      "apps",
+      "computers",
+    ])
+    .optional(),
+  actionPath: safeActionPath.optional(),
 });
 
 const changelogLocaleBlockSchema = z.object({
   headline: z.string().min(1).max(200),
-  highlights: z.array(changelogHighlightSchema).min(1).max(12),
+  highlights: z.array(changelogHighlightSchema).max(12).default([]),
   fixes: z.array(z.string().min(1).max(500)).max(50).default([]),
 });
 

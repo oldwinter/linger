@@ -34,6 +34,17 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 
+import type {
+  BundleModuleId,
+  LocalReleaseDescriptor,
+} from "@linger/local-installation/release-descriptor";
+
+import type {
+  DesktopRollbackResult,
+  DesktopRollbackUnavailableReason,
+  UpdateScope,
+} from "../shared/api.js";
+import type { BundleStoreModule } from "./bundle-store.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
 import {
   allowLoopbackUpdateFeed,
@@ -52,6 +63,7 @@ import {
   sanitizeDiagnosticUrl,
 } from "./update-diagnostics.js";
 import { DEFAULT_UPDATE_IDLE_TIMEOUT_MS, updateFetch } from "./update-fetch.js";
+import { evaluateRollbackEligibility } from "./update-guard-report.js";
 import {
   DEFAULT_FEED_URL,
   ManifestError,
@@ -120,6 +132,19 @@ export interface InstallUpdateOptions {
   readonly force?: boolean;
   /** True when explicitly triggered by the user clicking an update action. */
   readonly userInitiated?: boolean;
+}
+
+export interface UpdateRollbackHooks {
+  readonly activatePreviousRelease: (
+    previous: LocalReleaseDescriptor,
+    changedModules: readonly BundleModuleId[],
+  ) => Promise<void>;
+  readonly isTransitioning?: () => boolean;
+  readonly onRollbackComplete?: (info: {
+    readonly fromVersion: string;
+    readonly toVersion: string;
+    readonly scope: UpdateScope;
+  }) => Promise<void> | void;
 }
 
 export interface UpdaterOptions {
@@ -193,6 +218,8 @@ export interface UpdaterOptions {
   readonly updateCooldownMs?: number;
   readonly failureEscalationThreshold?: number;
   readonly now?: () => number;
+  // Verified 1-click previous-version rollback hooks wired from the desktop host.
+  readonly rollback?: UpdateRollbackHooks;
 }
 
 export interface SetupProcess {
@@ -1634,6 +1661,7 @@ export class UpdaterModule implements Module {
   #idleDebounceTimer: NodeJS.Timeout | undefined;
   #waitingSource: "auto" | "manual" | undefined;
   #cooldownTimer: NodeJS.Timeout | undefined;
+  #rollingBack: Promise<DesktopRollbackResult> | undefined;
 
   constructor(options: UpdaterOptions) {
     this.#options = options;
@@ -2094,6 +2122,188 @@ export class UpdaterModule implements Module {
       }
     }
     await this.#executeInstall(version, force);
+  }
+
+  /**
+   * Executes a 4-lock verified rollback strictly to the locally stored
+   * `BundleStore` `previous.json` release:
+   *   - Lock 1: Rejects any renderer-supplied arguments; targets only the
+   *     verified local `previous.json` descriptor and re-checks bundle hashes.
+   *   - Lock 2: Requires strict `compat.rollbackSafe === true` and matching
+   *     `dbSchemaEpoch` across active and previous releases.
+   *   - Lock 3: Returns only redacted DTOs/messages without leaking host paths.
+   *   - Lock 4: Rejects concurrent updates, write fences, active operations, or
+   *     active voice sessions; activates services before promoting `current.json`.
+   */
+  rollbackToPreviousVersion(
+    ...unexpectedArgs: readonly unknown[]
+  ): Promise<DesktopRollbackResult> {
+    if (unexpectedArgs.some((arg) => arg !== undefined)) {
+      this.#ctx?.log.warn("update.rollback_rejected_arguments", {
+        arg_count: unexpectedArgs.length,
+      });
+      return Promise.resolve({
+        ok: false,
+        code: "invalid_request",
+        message:
+          "Rollback target is fixed to the locally verified previous release.",
+      });
+    }
+    if (this.#rollingBack) return this.#rollingBack;
+    const run = this.#executeRollbackToPreviousVersion().finally(() => {
+      if (this.#rollingBack === run) this.#rollingBack = undefined;
+    });
+    this.#rollingBack = run;
+    return run;
+  }
+
+  async #executeRollbackToPreviousVersion(): Promise<DesktopRollbackResult> {
+    const ctx = this.#ctx;
+    if (this.#stopped || !ctx) {
+      return {
+        ok: false,
+        code: "not_available",
+        message: "Updater is not ready for version rollback.",
+      };
+    }
+
+    let bundleStore: BundleStoreModule | undefined;
+    try {
+      bundleStore = ctx.get<BundleStoreModule>("BundleStore");
+    } catch {
+      bundleStore = undefined;
+    }
+
+    const runtime = ctx.get<ComputerDaemonModule>("ComputerDaemon");
+    const activeOperations = this.#activeWorkCount(runtime);
+    const voiceIdle = this.#options.isVoiceIdle
+      ? await Promise.resolve(this.#options.isVoiceIdle())
+          .then(Boolean)
+          .catch(() => false)
+      : true;
+
+    const eligibility = await evaluateRollbackEligibility({
+      bundleStore,
+      shellVersion: this.#options.version,
+      updaterState: this.#state,
+      orchestratorTransitioning:
+        this.#options.rollback?.isTransitioning?.() ?? false,
+      activeOperations,
+      voiceIdle,
+    });
+
+    if (!eligibility.eligible) {
+      const code = eligibility.capability.reason ?? "not_available";
+      ctx.log.warn("update.rollback_blocked", {
+        reason: code,
+        ...(eligibility.capability.targetVersion
+          ? { target_version: eligibility.capability.targetVersion }
+          : {}),
+      });
+      return {
+        ok: false,
+        code,
+        message: rollbackUnavailableMessage(code),
+        ...(eligibility.capability.manualRecoveryHint
+          ? { manualRecoveryHint: eligibility.capability.manualRecoveryHint }
+          : {}),
+      };
+    }
+
+    if (!bundleStore || !this.#options.rollback) {
+      return {
+        ok: false,
+        code: "not_available",
+        message: "Version rollback is not available in this installation.",
+      };
+    }
+
+    const { currentRelease, previousRelease } = eligibility;
+    const changedModules: BundleModuleId[] = [];
+    for (const mod of ["web", "backend"] as const) {
+      if (
+        currentRelease.modules[mod].sha256 !==
+        previousRelease.modules[mod].sha256
+      ) {
+        changedModules.push(mod);
+      }
+    }
+    const nodeDepsChanged =
+      currentRelease.infra.nodeDeps !== previousRelease.infra.nodeDeps;
+    if (nodeDepsChanged && !changedModules.includes("backend")) {
+      changedModules.push("backend");
+    }
+    if (changedModules.length === 0) {
+      changedModules.push("web", "backend");
+    }
+    const onlyWeb =
+      !nodeDepsChanged &&
+      changedModules.length === 1 &&
+      changedModules[0] === "web";
+    const scope: UpdateScope = onlyWeb ? "web" : "backend";
+
+    ctx.log.info("update.manual_rollback_starting", {
+      from_version: currentRelease.appVersion,
+      to_version: previousRelease.appVersion,
+      scope,
+      changed_modules: changedModules,
+    });
+
+    try {
+      await this.#options.rollback.activatePreviousRelease(
+        previousRelease,
+        changedModules,
+      );
+      await bundleStore.rollbackToPrevious(
+        currentRelease.appVersion,
+        "healthcheck",
+        "User-initiated verified version rollback",
+        { skipDenylist: true },
+      );
+      const nowIso = new Date(this.#now()).toISOString();
+      ctx.config.update({
+        lastUpdateInstall: {
+          version: previousRelease.appVersion,
+          previousVersion: currentRelease.appVersion,
+          installedAt: nowIso,
+          forced: false,
+          recoveredAt: nowIso,
+          mode: scope,
+        },
+        lastSeenChangelogVersion: previousRelease.appVersion,
+      });
+      ctx.log.info("update.manual_rollback_completed", {
+        from_version: currentRelease.appVersion,
+        to_version: previousRelease.appVersion,
+        scope,
+      });
+      ctx.bus.emit("update.changed", this.#state.kind);
+      await this.#options.rollback.onRollbackComplete?.({
+        fromVersion: currentRelease.appVersion,
+        toVersion: previousRelease.appVersion,
+        scope,
+      });
+      return {
+        ok: true,
+        fromVersion: currentRelease.appVersion,
+        toVersion: previousRelease.appVersion,
+        scope,
+      };
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      const message = redactDiagnostics(raw);
+      ctx.log.warn("update.manual_rollback_failed", {
+        from_version: currentRelease.appVersion,
+        to_version: previousRelease.appVersion,
+        error: message,
+      });
+      return {
+        ok: false,
+        code: "rollback_failed",
+        message:
+          "Could not restore the previous version. Local data remains unchanged.",
+      };
+    }
   }
 
   async #executeInstall(version: string, force: boolean): Promise<void> {
@@ -4011,12 +4221,19 @@ export class UpdaterModule implements Module {
     forced: boolean,
     interruptedRuns: number,
   ): void {
+    const previousVersion = isValidVersion(this.#options.version)
+      ? this.#options.version
+      : undefined;
     this.#ctx?.config.update({
       lastUpdateInstall: {
         version,
+        ...(previousVersion && previousVersion !== version
+          ? { previousVersion }
+          : {}),
         installedAt: new Date(this.#now()).toISOString(),
         forced,
         ...(interruptedRuns > 0 ? { interruptedRuns } : {}),
+        mode: "shell",
       },
     });
   }
@@ -4188,4 +4405,29 @@ export function updateInstallFor(
       return { kind: "windows-setup", installDir };
   }
   return { kind: "download" };
+}
+
+function rollbackUnavailableMessage(
+  code: DesktopRollbackUnavailableReason,
+): string {
+  switch (code) {
+    case "no_previous_release":
+      return "No verified previous version is available on this computer.";
+    case "rollback_unsafe":
+      return "This release includes schema changes that cannot be rolled back automatically.";
+    case "schema_incompatible":
+      return "Database schema version does not match the previous release.";
+    case "shell_incompatible":
+      return "The previous release is not compatible with the current desktop shell.";
+    case "bundle_integrity_failed":
+      return "The cached previous release failed integrity verification.";
+    case "previous_denylisted":
+      return "The previous release failed startup checks and cannot be restored.";
+    case "update_in_progress":
+      return "Finish or cancel the active update before rolling back.";
+    case "active_operations":
+      return "Wait for running tasks and voice sessions to finish before rolling back.";
+    case "not_available":
+      return "Version rollback is not available in this installation.";
+  }
 }

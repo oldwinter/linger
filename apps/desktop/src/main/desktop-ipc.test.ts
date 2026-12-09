@@ -110,6 +110,12 @@ const fixture = async (
     cancelDownload: vi.fn(async () => {}),
     openDownloadPage: vi.fn(async () => {}),
     check: vi.fn(async () => {}),
+    rollbackToPreviousVersion: vi.fn(async () => ({
+      ok: true as const,
+      fromVersion: "0.4.0",
+      toVersion: "0.3.9",
+      scope: "web" as const,
+    })),
     onAutoInstallPreferenceChanged: vi.fn(),
   };
   let bundleState: BundleUpdaterState = { kind: "idle" };
@@ -148,6 +154,13 @@ const fixture = async (
     connection: () => "online",
     state: () => "ready",
     running: () => 0,
+    getLastAttachTelemetry: () => ({
+      attached: true,
+      detachedDaemonsKept: 1,
+      keptActiveOperations: 2,
+      pendingBinaryRotation: false,
+      recordedAt: "2026-12-09T01:00:00Z",
+    }),
   };
   const driverUpdater = {
     capabilities: vi.fn(() => ({
@@ -1261,6 +1274,84 @@ describe("DesktopIpcModule changelog", () => {
       ).toThrow("Not allowed");
     }
     expect(getChangelog).not.toHaveBeenCalled();
+    await f.host.stop("quit");
+  });
+
+  it("serves redacted update:get-guard-report and enforces Lock 1 & Lock 4 boundaries on update:rollback-to-version", async () => {
+    const f = await fixture(
+      {},
+      {
+        shellVersion: "0.4.0",
+        config: {
+          updateChannel: "stable",
+          lastSeenChangelogVersion: "0.3.9",
+          lastUpdateInstall: {
+            version: "0.4.0",
+            previousVersion: "0.3.9",
+            installedAt: "2026-12-09T00:00:00Z",
+            recoveredAt: "2026-12-09T00:00:10Z",
+            forced: false,
+            interruptedRuns: 1,
+            mode: "backend",
+          },
+        },
+      },
+    );
+
+    const report = (await f.invoke(IPC.updateGetGuardReport)) as {
+      currentVersion: string;
+      upgradedFrom?: string;
+      daemonTelemetry: {
+        attached: boolean;
+        keptActiveOperations: number;
+        autoResumedTasks: number;
+      };
+      rollback: { available: boolean; rollbackSafe: boolean };
+    };
+    expect(report.currentVersion).toBe("0.4.0");
+    expect(report.upgradedFrom).toBe("0.3.9");
+    expect(report.daemonTelemetry).toMatchObject({
+      attached: true,
+      keptActiveOperations: 2,
+      autoResumedTasks: 1,
+    });
+
+    // Lock 1: Rejects any renderer-supplied version or filesystem path argument.
+    await expect(
+      f.invoke(IPC.updateRollbackToVersion, SERVER, "0.3.8"),
+    ).rejects.toThrow("Rollback arguments are not allowed");
+    await expect(
+      f.invoke(IPC.updateRollbackToVersion, SERVER, {
+        version: "0.3.8",
+        path: "/tmp/evil",
+      }),
+    ).rejects.toThrow("Rollback arguments are not allowed");
+    expect(f.updater.rollbackToPreviousVersion).not.toHaveBeenCalled();
+
+    // Lock 4: Rejects cross-origin and subframe callers.
+    expect(() =>
+      f.invoke(IPC.updateGetGuardReport, "https://evil.example.com"),
+    ).toThrow("Not allowed");
+    expect(() =>
+      f.invoke(IPC.updateRollbackToVersion, "https://evil.example.com"),
+    ).toThrow("Not allowed");
+    expect(() => f.invokeSubframe(IPC.updateRollbackToVersion, SERVER)).toThrow(
+      "Not allowed",
+    );
+    expect(f.updater.rollbackToPreviousVersion).not.toHaveBeenCalled();
+
+    // Zero-arg trusted main-frame invocation succeeds.
+    const rollbackRes = await f.invoke(IPC.updateRollbackToVersion);
+    expect(rollbackRes).toEqual({
+      ok: true,
+      fromVersion: "0.4.0",
+      toVersion: "0.3.9",
+      scope: "web",
+    });
+    expect(
+      f.updater.rollbackToPreviousVersion,
+    ).toHaveBeenCalledExactlyOnceWith();
+
     await f.host.stop("quit");
   });
 });
