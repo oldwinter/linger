@@ -71,11 +71,14 @@ import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
 import dev.oldwinter.lingerx.ui.components.TownToastBar
 import dev.oldwinter.lingerx.ui.screens.BiometricLockScreen
+import dev.oldwinter.lingerx.ui.screens.BriefingScreen
 import dev.oldwinter.lingerx.ui.screens.ConnectScreen
 import dev.oldwinter.lingerx.ui.screens.DocumentReaderScreen
 import dev.oldwinter.lingerx.ui.screens.LibraryScreen
 import dev.oldwinter.lingerx.ui.screens.LiveApprovalsScreen
 import dev.oldwinter.lingerx.ui.screens.MoreScreen
+import dev.oldwinter.lingerx.ui.screens.PinnedCardsScreen
+import dev.oldwinter.lingerx.ui.screens.QuickTalkSheet
 import dev.oldwinter.lingerx.ui.screens.RoomChatScreen
 import dev.oldwinter.lingerx.ui.screens.RoomInspectorScreen
 import dev.oldwinter.lingerx.ui.screens.RoomsScreen
@@ -106,6 +109,8 @@ private sealed interface TopLevelDestination {
     data class Workspace(val initialCwd: String? = null) : TopLevelDestination
     data object Terminals : TopLevelDestination
     data class TerminalDetail(val address: String, val computerId: String) : TopLevelDestination
+    data object Briefing : TopLevelDestination
+    data object PinnedCards : TopLevelDestination
 }
 
 private data class ActiveToastPayload(
@@ -193,7 +198,7 @@ class MainActivity : FragmentActivity() {
                             is AppRoute.Main -> 70.dp
                             is AppRoute.RoomChat -> 106.dp
                             is AppRoute.TerminalDetail -> 164.dp
-                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals -> 20.dp
+                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.Briefing, is AppRoute.PinnedCards -> 20.dp
                         },
                         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
                         label = "toast_bottom_padding",
@@ -222,7 +227,7 @@ class MainActivity : FragmentActivity() {
                                         } else {
                                             colors.canvasFlush
                                         }
-                                        is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.TerminalDetail -> colors.canvasFlush
+                                        is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.TerminalDetail, is AppRoute.Briefing, is AppRoute.PinnedCards -> colors.canvasFlush
                                     }
                                     Box(
                                         modifier = Modifier
@@ -302,6 +307,13 @@ class MainActivity : FragmentActivity() {
                                 )
                             }
                         }
+
+                        // QuickTalk modal intercom sheet (accessible from More or Rooms)
+                        QuickTalkSheet(
+                            controller = viewModel.companion,
+                            onDismiss = {},
+                            onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
+                        )
 
                         // App Lock cover: the Go core sets biometric_locked on cold start
                         // and on suspend while prefs.biometric_lock is on.
@@ -454,12 +466,16 @@ private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) 
     is AppRoute.Workspace -> TopLevelDestination.Workspace(initialCwd = initialCwd)
     is AppRoute.Terminals -> TopLevelDestination.Terminals
     is AppRoute.TerminalDetail -> TopLevelDestination.TerminalDetail(address = address, computerId = computerId)
+    is AppRoute.Briefing -> TopLevelDestination.Briefing
+    is AppRoute.PinnedCards -> TopLevelDestination.PinnedCards
 }
 
 private fun TopLevelDestination.layerZIndex(): Float = when (this) {
     is TopLevelDestination.Main -> 0f
     is TopLevelDestination.RoomChat -> 1f
     is TopLevelDestination.Terminals -> 1.2f
+    is TopLevelDestination.Briefing -> 1.4f
+    is TopLevelDestination.PinnedCards -> 1.4f
     is TopLevelDestination.RoomInspector -> 1.5f
     is TopLevelDestination.RunWatch -> 1.5f
     is TopLevelDestination.Search -> 1f
@@ -529,7 +545,11 @@ private fun LingerRootRouter(
                     to is TopLevelDestination.Terminals ||
                     from is TopLevelDestination.Terminals ||
                     to is TopLevelDestination.TerminalDetail ||
-                    from is TopLevelDestination.TerminalDetail -> {
+                    from is TopLevelDestination.TerminalDetail ||
+                    to is TopLevelDestination.Briefing ||
+                    from is TopLevelDestination.Briefing ||
+                    to is TopLevelDestination.PinnedCards ||
+                    from is TopLevelDestination.PinnedCards -> {
                     val forward = to.layerZIndex() >= from.layerZIndex()
                     ContentTransform(
                         targetContentEnter = slideInHorizontally(
@@ -610,6 +630,8 @@ private fun LingerRootRouter(
                 is TopLevelDestination.Workspace -> "workspace"
                 is TopLevelDestination.Terminals -> "terminals"
                 is TopLevelDestination.TerminalDetail -> "terminal_detail:${dest.address}"
+                is TopLevelDestination.Briefing -> "briefing"
+                is TopLevelDestination.PinnedCards -> "pinned_cards"
             }
         },
         label = "root_route_transition",
@@ -795,6 +817,23 @@ private fun LingerRootRouter(
                 )
             }
 
+            is TopLevelDestination.Briefing -> {
+                BriefingScreen(
+                    controller = viewModel.companion,
+                    onBack = { viewModel.navigateBack() },
+                    onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
+                )
+            }
+
+            is TopLevelDestination.PinnedCards -> {
+                PinnedCardsScreen(
+                    controller = viewModel.companion,
+                    availableRooms = state.roomsScope.rooms,
+                    onBack = { viewModel.navigateBack() },
+                    onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
+                )
+            }
+
             is TopLevelDestination.Voice -> {
                 val room = state.roomsScope.rooms.firstOrNull { it.id == dest.roomId }
                 val agentDisplay = room?.directPeer?.takeIf { it.id == dest.agentId || dest.agentId.isBlank() }?.displayName
@@ -855,6 +894,7 @@ private fun LingerRootRouter(
                                 },
                                 currentActorId = RoomOrganizationEngine.currentActorIdForTenant(state.core),
                                 roomAdmin = viewModel.roomAdmin,
+                                onOpenQuickTalk = { viewModel.openQuickTalk() },
                             )
 
                             RootTab.LIVE -> LiveApprovalsScreen(
@@ -932,6 +972,9 @@ private fun LingerRootRouter(
                                     onOpenConnect = { viewModel.openConnect() },
                                     onOpenWorkspace = { viewModel.openWorkspace() },
                                     onOpenTerminals = { viewModel.openTerminals(RootTab.MORE) },
+                                    onOpenBriefing = { viewModel.openBriefing() },
+                                    onOpenQuickTalk = { viewModel.openQuickTalk() },
+                                    onOpenPinnedCards = { viewModel.openPinnedCards() },
                                     onDisconnect = { viewModel.disconnectHost() },
                                     onShowToast = { viewModel.showToast(it) },
                                 )

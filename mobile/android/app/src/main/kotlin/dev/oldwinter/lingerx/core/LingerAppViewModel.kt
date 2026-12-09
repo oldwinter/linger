@@ -79,6 +79,8 @@ sealed interface AppRoute {
         val computerId: String = "",
         val returnToLive: Boolean = false,
     ) : AppRoute
+    data class Briefing(val returnRoute: AppRoute? = null) : AppRoute
+    data class PinnedCards(val returnRoute: AppRoute? = null) : AppRoute
 }
 
 data class MinimizedVoiceCall(
@@ -225,6 +227,14 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 viewModelScope.launch(Dispatchers.IO) { refreshScopes(listOf("core", "live")) }
             }
         },
+        showToast = { message, isError -> showToast(message, isError = isError) },
+        strings = { resId -> appString(resId) },
+    )
+
+    /** Wave 5 Companion Surfaces: Briefing, QuickTalk, and Pinned Cards. */
+    val companion = CompanionSurfacesController(
+        scope = viewModelScope,
+        isNativeCoreActive = { _uiState.value.nativeCoreActive },
         showToast = { message, isError -> showToast(message, isError = isError) },
         strings = { resId -> appString(resId) },
     )
@@ -840,8 +850,34 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun openBriefing() {
+        val current = _uiState.value.route
+        val backRoute = if (current is AppRoute.Briefing) current.returnRoute else current
+        _uiState.update { it.copy(route = AppRoute.Briefing(returnRoute = backRoute)) }
+    }
+
+    fun openPinnedCards() {
+        val current = _uiState.value.route
+        val backRoute = if (current is AppRoute.PinnedCards) current.returnRoute else current
+        _uiState.update { it.copy(route = AppRoute.PinnedCards(returnRoute = backRoute)) }
+    }
+
+    fun openQuickTalk(prefill: String = "") {
+        companion.openQuickTalk(prefill)
+    }
+
     fun navigateBack(): Boolean {
         return when (val route = _uiState.value.route) {
+            is AppRoute.Briefing -> {
+                val dest = route.returnRoute ?: AppRoute.Main(RootTab.MORE)
+                _uiState.update { it.copy(route = dest) }
+                true
+            }
+            is AppRoute.PinnedCards -> {
+                val dest = route.returnRoute ?: AppRoute.Main(RootTab.MORE)
+                _uiState.update { it.copy(route = dest) }
+                true
+            }
             is AppRoute.Workspace -> {
                 val dest = route.returnRoute ?: AppRoute.Main(RootTab.MORE)
                 _uiState.update { it.copy(route = dest) }
@@ -1742,6 +1778,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         docs.clearCaches()
         wikiMemory.reset()
         terminals.reset()
+        companion.reset()
         clearDemoRuntimeCaches()
         localMessages.clear()
         previousWorkStatuses.clear()
@@ -1970,6 +2007,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         toastDismissJob?.cancel()
         refreshJob?.cancel()
         terminals.reset()
+        companion.reset()
         voiceController.disconnect()
         CoreBridge.stop()
         super.onCleared()

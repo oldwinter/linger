@@ -133,6 +133,7 @@ fun RoomsScreen(
     modifier: Modifier = Modifier,
     currentActorId: String? = null,
     roomAdmin: RoomAdminController? = null,
+    onOpenQuickTalk: (() -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -366,6 +367,16 @@ fun RoomsScreen(
                     }
                 }
 
+                if (onOpenQuickTalk != null) {
+                    TownCompactIconButton(
+                        iconRes = R.drawable.ic_town_mic,
+                        contentDescription = stringResource(R.string.companion_quicktalk_open_a11y),
+                        onClick = {
+                            haptics?.tick()
+                            onOpenQuickTalk()
+                        },
+                    )
+                }
                 TownCompactIconButton(
                     iconRes = if (searchOpen) R.drawable.ic_town_close else R.drawable.ic_town_search,
                     contentDescription = stringResource(R.string.rooms_search_a11y),

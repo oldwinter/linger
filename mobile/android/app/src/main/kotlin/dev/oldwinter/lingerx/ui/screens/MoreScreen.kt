@@ -104,6 +104,9 @@ fun MoreScreen(
     onOpenWorkspace: () -> Unit = {},
     onDisconnect: () -> Unit,
     onOpenTerminals: () -> Unit = {},
+    onOpenBriefing: () -> Unit = {},
+    onOpenQuickTalk: () -> Unit = {},
+    onOpenPinnedCards: () -> Unit = {},
     onShowToast: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -319,6 +322,40 @@ fun MoreScreen(
                     tint = colors.inkSubtle,
                 )
             }
+        }
+
+        // Companion Surfaces (Briefing, QuickTalk, Pinned Cards)
+        SectionEyebrow(stringResource(R.string.companion_more_section))
+        SettingsCard(verticalPadding = 4.dp) {
+            CompanionEntryRow(
+                iconRes = R.drawable.ic_town_waveform,
+                title = stringResource(R.string.companion_entry_briefing_title),
+                subtitle = stringResource(R.string.companion_entry_briefing_subtitle),
+                onClick = {
+                    haptics?.tick()
+                    onOpenBriefing()
+                },
+            )
+            TownHairline()
+            CompanionEntryRow(
+                iconRes = R.drawable.ic_town_mic,
+                title = stringResource(R.string.companion_entry_quicktalk_title),
+                subtitle = stringResource(R.string.companion_entry_quicktalk_subtitle),
+                onClick = {
+                    haptics?.tick()
+                    onOpenQuickTalk()
+                },
+            )
+            TownHairline()
+            CompanionEntryRow(
+                iconRes = R.drawable.ic_town_pin,
+                title = stringResource(R.string.companion_entry_pinned_title),
+                subtitle = stringResource(R.string.companion_entry_pinned_subtitle),
+                onClick = {
+                    haptics?.tick()
+                    onOpenPinnedCards()
+                },
+            )
         }
 
         // Saved computers

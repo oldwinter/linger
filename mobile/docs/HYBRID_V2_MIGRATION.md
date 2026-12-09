@@ -84,9 +84,9 @@ Legend: core action ✓ means it already exists in `corebridge`; **new** means i
 | Paired devices list and revoke                                 | `screens/settings/settings.go`           | `settings` scope `companion_devices` ✓; revoke **new**     | Ported            |
 | Real microphone streaming for Live Voice                       | `internal/voice`, `screens/voice`        | `voice.prepareSession` ✓; needs `livekit-android`          | Pending           |
 | Push notifications (FCM)                                       | `internal/pushbridge`                    | `push.*` ✓; needs Firebase wiring                          | Pending           |
-| Briefing                                                       | `screens/briefing`                       | **new** (`voice_companion.go`)                             | Pending           |
-| QuickTalk                                                      | `screens/quicktalk`                      | **new**                                                    | Pending           |
-| Pinned widget cards                                            | `screens/pinnedcards`                    | **new** (`AppStore.*PinnedWidget`)                         | Pending           |
+| Briefing                                                       | `screens/briefing`                       | `briefing.{latest,generate,chapterAudio,control,bargeIn}` ✓ | Ported            |
+| QuickTalk                                                      | `screens/quicktalk`                      | `quicktalk.{transcribe,submit,pending,flush}` ✓            | Ported            |
+| Pinned widget cards                                            | `screens/pinnedcards`                    | `pinned.{list,create,update,delete}` ✓                     | Ported            |
 | Live Studio (Stage, Theater, Timelapse)                        | `screens/live/studio_*.go`               | **new**                                                    | Candidate to drop |
 | System telemetry and Speech                                    | `screens/live/telemetry.go`, `speech.go` | **new**                                                    | Candidate to drop |
 | Agent package trial                                            | `screens/live/package_trial.go`          | **new**                                                    | Candidate to drop |
