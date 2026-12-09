@@ -2,6 +2,7 @@ import { queryOptions, type QueryClient } from "@tanstack/react-query";
 
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type {
   TeamHubSideChatCreateInput,
   TeamHubSideChatList,
@@ -12,6 +13,44 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { roomQueryKey, teamHubQueryRoot } from "../room-queries";
+
+export function tenantSideChatsQueryKey(tenantId: string) {
+  return [...teamHubQueryRoot, tenantId, "side-chats"] as const;
+}
+
+export function tenantSideChatsQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+) {
+  return queryOptions<TeamHubSideChatList>({
+    queryKey: tenantSideChatsQueryKey(tenantId),
+    queryFn: async ({ signal }) => {
+      if (typeof client.api?.GET !== "function") {
+        return { items: [] };
+      }
+      try {
+        const result = await teamHubData(
+          client.api.GET("/v0/tenants/{tenantId}/side-chats", {
+            params: { path: { tenantId } },
+            signal,
+          }),
+        );
+        return {
+          items: Array.isArray(result.items) ? result.items : [],
+        };
+      } catch (error) {
+        // Older TeamHub servers do not expose the tenant-wide Side Chat index.
+        if (error instanceof TeamHubError && error.status === 404) {
+          return { items: [] };
+        }
+        throw error;
+      }
+    },
+    staleTime: 5_000,
+    refetchInterval: 10_000,
+    refetchIntervalInBackground: false,
+  });
+}
 
 export function roomSideChatsQueryRoot(tenantId: string, directRoomId: string) {
   return [
@@ -107,6 +146,9 @@ export function invalidateRoomSideChats(
 ) {
   void queryClient.invalidateQueries({
     queryKey: roomSideChatsQueryRoot(tenantId, directRoomId),
+  });
+  void queryClient.invalidateQueries({
+    queryKey: tenantSideChatsQueryKey(tenantId),
   });
   if (sideChatId) {
     void queryClient.invalidateQueries({

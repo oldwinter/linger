@@ -1706,6 +1706,7 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on("GET", "/v0/rooms/{roomId}/background-tasks", () => ({ items: [] }))
     .on("GET", "/v0/rooms/{roomId}/side-chats", () => ({ items: [] }))
+    .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({ items: [] }))
     .on("GET", "/v0/rooms/{roomId}/queued-messages", () => ({ items: [] }))
     .on(
       "POST",

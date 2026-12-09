@@ -15,7 +15,7 @@ import {
   Search01Icon,
   TickDouble02Icon,
 } from "@hugeicons/core-free-icons";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type CSSProperties,
   type DragEvent,
@@ -38,6 +38,7 @@ import type { ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
+import { showToast } from "@/components/ui/toast-store";
 import { jumpPath } from "@/features/jump/jump-path";
 import { jumpShortcutLabel } from "@/features/jump/jump-shortcut";
 import { searchShortcutLabel } from "@/features/search/search-shortcut";
@@ -46,9 +47,15 @@ import { whoIsAwakePath } from "./who-is-awake";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import { myRulesQueryOptions } from "@/features/settings/my-rules-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import {
+  formatRelativeActivityTime,
+  formatRelativeActivityTitle,
+  useRelativeTimeClock,
+} from "./relative-activity-time";
 import { latestShadowLine } from "./shadow-line";
 
 import { AgentCreateMenu } from "./agent-create-menu";
@@ -62,6 +69,7 @@ import { AwayRecapCard, type AwayRecapCatchUp } from "./away-recap-card";
 import { beginCatchUp, readCatchUpWalk } from "./catch-up";
 import type {
   TeamHubRoomListItem,
+  TeamHubSideChatSummary,
   TeamHubTenant,
 } from "@/features/teamhub/teamhub-types";
 
@@ -143,6 +151,29 @@ import {
   writeRoomFilterMode,
   type RoomFilterMode,
 } from "./room-unread-filter";
+import {
+  createRoomSideChat,
+  invalidateRoomSideChats,
+  tenantSideChatsQueryOptions,
+  updateRoomSideChat,
+} from "./side-chat/side-chat-queries";
+import { resolveNextRoomIdAfterClose } from "./side-chat/side-chat-strip-helpers";
+import { sideChatMessages } from "./side-chat/side-chat.messages";
+import {
+  filterVisibleSideChats,
+  indexActiveSideChats,
+  isSideChatRunning,
+  resolveParentActivityIso,
+  readCollapsedSideChatParents,
+  sideChatActivityIso,
+  summarizeParentSideChats,
+  writeCollapsedSideChatParents,
+  type ParentSideChatRollup,
+} from "./side-chat/sidebar-side-chats";
+import {
+  SidebarSideChatList,
+  SideChatTreeToggle,
+} from "./side-chat/sidebar-side-chat-tree";
 import type { CustomSectionDialogIntent } from "./sidebar-organization/custom-section-dialog";
 import {
   assignRoomToCustomSection,
@@ -197,6 +228,7 @@ function useDraftRoomIds(
 }
 
 const EMPTY_RUNNING_TASKS: readonly TenantRunningTask[] = [];
+const EMPTY_SIDE_CHATS: readonly TeamHubSideChatSummary[] = [];
 
 export function RoomSecondaryNavigation({
   accountId,
@@ -251,7 +283,74 @@ export function RoomSecondaryNavigation({
   tenant: TeamHubTenant;
 }) {
   const { client } = useTeamHubRuntime();
-  const t = useT();
+  const queryClient = useQueryClient();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
+  const relativeNow = useRelativeTimeClock();
+  const tenantSideChatsQuery = useQuery({
+    ...tenantSideChatsQueryOptions(client, tenant.id),
+    enabled: typeof client.api?.GET === "function",
+  });
+  const sideChatIndex = useMemo(
+    () => indexActiveSideChats(tenantSideChatsQuery.data?.items ?? []),
+    [tenantSideChatsQuery.data?.items],
+  );
+  const activeSideChatParentRoomId = activeRoomId
+    ? sideChatIndex.parentBySideChatId.get(activeRoomId)
+    : undefined;
+  const effectiveActiveParentRoomId =
+    activeSideChatParentRoomId ?? activeRoomId;
+  const [collapsedSideChatState, setCollapsedSideChatState] = useState<{
+    readonly collapsed: ReadonlySet<string>;
+    readonly tenantId: string;
+  }>(() => ({
+    collapsed: readCollapsedSideChatParents(tenant.id),
+    tenantId: tenant.id,
+  }));
+  const collapsedSideChatParents =
+    collapsedSideChatState.tenantId === tenant.id
+      ? collapsedSideChatState.collapsed
+      : readCollapsedSideChatParents(tenant.id);
+  const toggleSideChatParent = useCallback(
+    (roomId: string) => {
+      setCollapsedSideChatState((current) => {
+        const base =
+          current.tenantId === tenant.id
+            ? current.collapsed
+            : readCollapsedSideChatParents(tenant.id);
+        const next = new Set(base);
+        if (next.has(roomId)) {
+          next.delete(roomId);
+        } else {
+          next.add(roomId);
+        }
+        writeCollapsedSideChatParents(tenant.id, next);
+        return { collapsed: next, tenantId: tenant.id };
+      });
+    },
+    [tenant.id],
+  );
+  const expandSideChatParent = useCallback(
+    (roomId: string) => {
+      setCollapsedSideChatState((current) => {
+        const base =
+          current.tenantId === tenant.id
+            ? current.collapsed
+            : readCollapsedSideChatParents(tenant.id);
+        if (!base.has(roomId)) return current;
+        const next = new Set(base);
+        next.delete(roomId);
+        writeCollapsedSideChatParents(tenant.id, next);
+        return { collapsed: next, tenantId: tenant.id };
+      });
+    },
+    [tenant.id],
+  );
+  useEffect(() => {
+    if (activeSideChatParentRoomId) {
+      expandSideChatParent(activeSideChatParentRoomId);
+    }
+  }, [activeSideChatParentRoomId, expandSideChatParent]);
   const searchTitle = t(roomListMessages.searchShortcut, {
     shortcut: searchShortcutLabel(),
   });
@@ -321,7 +420,45 @@ export function RoomSecondaryNavigation({
     rooms,
     runningRoomIds,
   ]);
-  const failedRooms = new Set(failedRoomIds);
+  const failedRooms = useMemo(() => new Set(failedRoomIds), [failedRoomIds]);
+  const sideChatRollupByParentId = useMemo(() => {
+    const rollups = new Map<string, ParentSideChatRollup>();
+    for (const [parentId, items] of sideChatIndex.byParentRoomId) {
+      rollups.set(
+        parentId,
+        summarizeParentSideChats({
+          activeRoomId,
+          failedRoomIds: failedRooms,
+          runningRoomIds: runningRooms,
+          sideChats: items,
+        }),
+      );
+    }
+    return rollups;
+  }, [activeRoomId, failedRooms, runningRooms, sideChatIndex.byParentRoomId]);
+  const extraUnreadRoomIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const [parentId, rollup] of sideChatRollupByParentId) {
+      if (rollup.unreadCount > 0) ids.add(parentId);
+    }
+    return ids;
+  }, [sideChatRollupByParentId]);
+  const extraUnreadByRoomId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const [parentId, rollup] of sideChatRollupByParentId) {
+      if (rollup.unreadCount > 0) counts.set(parentId, rollup.unreadCount);
+    }
+    return counts;
+  }, [sideChatRollupByParentId]);
+  const latestActivityByRoomId = useMemo(() => {
+    const timestamps = new Map<string, number>();
+    for (const [parentId, rollup] of sideChatRollupByParentId) {
+      if (rollup.latestActivityMs > 0) {
+        timestamps.set(parentId, rollup.latestActivityMs);
+      }
+    }
+    return timestamps;
+  }, [sideChatRollupByParentId]);
   const draftRoomIds = useDraftRoomIds(accountId, tenant.id);
   const effectiveRunningTasksByRoom = useMemo(
     () => runningTasksByRoom ?? groupRunningTasksByRoom(runningTasks),
@@ -557,17 +694,23 @@ export function RoomSecondaryNavigation({
     for (const roomId of effectiveRunningTasksByRoom.keys()) {
       ids.add(roomId);
     }
+    for (const [parentId, rollup] of sideChatRollupByParentId) {
+      if (rollup.hasRunningChild) {
+        ids.add(parentId);
+      }
+    }
     return ids;
-  }, [effectiveRunningTasksByRoom, runningRoomIds]);
+  }, [effectiveRunningTasksByRoom, runningRoomIds, sideChatRollupByParentId]);
   const visibleChats = chats.filter((room) => visibleRoomIds.has(room.id));
   const runningChatCount = visibleChats.filter((room) =>
     activeActivityRoomIds.has(room.id),
   ).length;
   const listedChats = roomFilterRows(
     visibleChats,
-    activeRoomId,
+    effectiveActiveParentRoomId,
     filterMode,
     activeActivityRoomIds,
+    extraUnreadRoomIds,
   );
   // A snoozed Room leaves the list until its instant passes; the active Room
   // stays, so opening one never hides it. Hidden rows are still the same Rooms
@@ -575,13 +718,15 @@ export function RoomSecondaryNavigation({
   const { hidden: snoozedChats, visible: shownChats } = splitSnoozedRooms(
     listedChats,
     roomSnoozedIds(roomSnooze, now),
-    activeRoomId,
+    effectiveActiveParentRoomId,
   );
   const sections = useMemo(
     () =>
       buildSidebarSections({
         activeActivityRoomIds,
+        extraUnreadByRoomId,
         filterMode,
+        latestActivityByRoomId,
         organization,
         rooms: shownChats,
         runningRoomIds: runningRooms,
@@ -590,7 +735,9 @@ export function RoomSecondaryNavigation({
     [
       activeActivityRoomIds,
       effectiveRunningTasksByRoom,
+      extraUnreadByRoomId,
       filterMode,
+      latestActivityByRoomId,
       organization,
       runningRooms,
       shownChats,
@@ -761,8 +908,10 @@ export function RoomSecondaryNavigation({
     anotherMeRoomId,
     anotherMeThreadIds: new Set<string>(),
     archivedRoomIds: new Set<string>(),
+    expandSideChatParent,
     rooms,
     sections,
+    sideChatParentById: sideChatIndex.parentBySideChatId,
     updateOrganization,
   });
   useEffect(() => {
@@ -771,8 +920,10 @@ export function RoomSecondaryNavigation({
       anotherMeRoomId,
       anotherMeThreadIds: new Set(anotherMeThreads.map((room) => room.id)),
       archivedRoomIds: new Set(archivedChats.map((room) => room.id)),
+      expandSideChatParent,
       rooms,
       sections,
+      sideChatParentById: sideChatIndex.parentBySideChatId,
       updateOrganization,
     };
   }, [
@@ -780,8 +931,10 @@ export function RoomSecondaryNavigation({
     anotherMeRoomId,
     anotherMeThreads,
     archivedChats,
+    expandSideChatParent,
     rooms,
     sections,
+    sideChatIndex.parentBySideChatId,
     updateOrganization,
   ]);
   useEffect(() => {
@@ -790,27 +943,37 @@ export function RoomSecondaryNavigation({
       const currentRoomId = ctx.activeRoomId;
       if (!currentRoomId) return;
 
+      const sideChatParentId = ctx.sideChatParentById.get(currentRoomId);
       const currentRoom = ctx.rooms.find((room) => room.id === currentRoomId);
       const isAnotherMeThread =
         currentRoom?.kind === "thread" &&
         currentRoom.parent_room_id === ctx.anotherMeRoomId;
-      const targetId = isAnotherMeThread
-        ? currentRoomId
-        : currentRoom?.kind === "thread" && currentRoom.parent_room_id
+      const isAnotherMeSideChat =
+        Boolean(sideChatParentId) && sideChatParentId === ctx.anotherMeRoomId;
+      const sectionLookupId =
+        sideChatParentId ??
+        (currentRoom?.kind === "thread" && currentRoom.parent_room_id
           ? currentRoom.parent_room_id
-          : currentRoomId;
+          : currentRoomId);
+      const targetId =
+        isAnotherMeThread || Boolean(sideChatParentId)
+          ? currentRoomId
+          : sectionLookupId;
 
-      if (isAnotherMeThread) {
+      if (isAnotherMeThread || isAnotherMeSideChat) {
         setRevealAnotherMeNonce((value) => value + 1);
-      } else if (targetId !== ctx.anotherMeRoomId) {
+      } else if (sectionLookupId !== ctx.anotherMeRoomId) {
         setRevealMessagesNonce((value) => value + 1);
-        if (ctx.archivedRoomIds.has(targetId)) {
+        if (sideChatParentId) {
+          ctx.expandSideChatParent(sideChatParentId);
+        }
+        if (ctx.archivedRoomIds.has(sectionLookupId)) {
           setRevealArchivedNonce((value) => value + 1);
         }
         const containingSection = ctx.sections.find(
           (section) =>
             section.collapsed &&
-            section.rooms.some((room) => room.id === targetId),
+            section.rooms.some((room) => room.id === sectionLookupId),
         );
         if (containingSection) {
           ctx.updateOrganization((current) =>
@@ -847,6 +1010,67 @@ export function RoomSecondaryNavigation({
   const reorderKey = reorderKeyParts.join("|");
   useNavReorderFlip(listRef, reorderKey);
   const navigate = useNavigate();
+  const canMutateSideChats = typeof client.api?.POST === "function";
+  const createSideChatMutation = useMutation({
+    mutationFn: (directRoomId: string) =>
+      createRoomSideChat(client, directRoomId, {}),
+    onSuccess: (created, directRoomId) => {
+      expandSideChatParent(directRoomId);
+      invalidateRoomSideChats(queryClient, tenant.id, directRoomId);
+      onCloseMobile();
+      void navigate(
+        `/t/${encodeURIComponent(tenant.id)}/rooms/${encodeURIComponent(created.id)}/chat`,
+        { state: { focusComposer: true } },
+      );
+    },
+    onError: () => {
+      showToast({
+        message: t(sideChatMessages.createFailed),
+        tone: "danger",
+      });
+    },
+  });
+  const archiveSideChatMutation = useMutation({
+    mutationFn: (sideChat: TeamHubSideChatSummary) =>
+      updateRoomSideChat(client, sideChat.side_chat_of_room_id, sideChat.id, {
+        archived: true,
+      }),
+    onSuccess: (updated, sideChat) => {
+      const parentRoomId = sideChat.side_chat_of_room_id;
+      const siblings = sideChatIndex.byParentRoomId.get(parentRoomId) ?? [];
+      invalidateRoomSideChats(queryClient, tenant.id, parentRoomId, updated.id);
+      showToast({
+        message: t(sideChatMessages.archivedNotice),
+        tone: "neutral",
+      });
+      if (activeRoomId === sideChat.id) {
+        const nextRoomId = resolveNextRoomIdAfterClose(
+          siblings,
+          new Set([sideChat.id]),
+          activeRoomId,
+          parentRoomId,
+        );
+        if (nextRoomId) {
+          void navigate(
+            `/t/${encodeURIComponent(tenant.id)}/rooms/${encodeURIComponent(nextRoomId)}/chat`,
+          );
+        }
+      }
+    },
+    onError: () => {
+      showToast({
+        message: t(sideChatMessages.updateFailed),
+        tone: "danger",
+      });
+    },
+  });
+  const archivingSideChatId = archiveSideChatMutation.isPending
+    ? (archiveSideChatMutation.variables?.id ?? null)
+    : null;
+  const anotherMeSideChats = visibleAnotherMeRoom
+    ? (sideChatIndex.byParentRoomId.get(visibleAnotherMeRoom.id) ??
+      EMPTY_SIDE_CHATS)
+    : EMPTY_SIDE_CHATS;
   function completeNavigation(
     event: MouseEvent<HTMLAnchorElement>,
     roomId: string,
@@ -1065,14 +1289,21 @@ export function RoomSecondaryNavigation({
                 accountId={accountId}
                 active={visibleAnotherMeRoom.id === activeRoomId}
                 activeRoomId={activeRoomId}
+                archivingSideChatId={archivingSideChatId}
                 clockNow={workingClock.now}
                 duration={durationFor(visibleAnotherMeRoom.id)}
                 failed={failedRooms.has(visibleAnotherMeRoom.id)}
+                failedRoomIds={failedRooms}
+                locale={locale}
+                onArchiveSideChat={(sideChat) =>
+                  archiveSideChatMutation.mutate(sideChat)
+                }
                 onCloseMobile={onCloseMobile}
                 onNavigate={(event) =>
                   completeNavigation(event, visibleAnotherMeRoom.id)
                 }
                 onNavigateRoom={completeNavigation}
+                relativeNow={relativeNow}
                 revealSubItemsNonce={revealAnotherMeNonce}
                 room={visibleAnotherMeRoom}
                 runningRoomIds={runningRooms}
@@ -1081,6 +1312,7 @@ export function RoomSecondaryNavigation({
                   EMPTY_RUNNING_TASKS
                 }
                 shadowLine={shadowLine}
+                sideChats={anotherMeSideChats}
                 tenantId={tenant.id}
                 threads={anotherMeThreads}
                 working={runningRooms.has(visibleAnotherMeRoom.id)}
@@ -1392,6 +1624,19 @@ export function RoomSecondaryNavigation({
                               room.id,
                               now,
                             );
+                            const groupActivityIso =
+                              room.latest_message?.created_at;
+                            const groupActivityLabel =
+                              formatRelativeActivityTime(
+                                groupActivityIso,
+                                relativeNow,
+                              );
+                            const groupActivityTitle =
+                              formatRelativeActivityTitle(
+                                groupActivityIso,
+                                locale,
+                                relativeNow,
+                              );
                             return (
                               <NavRow
                                 {...rowDragProps}
@@ -1476,32 +1721,54 @@ export function RoomSecondaryNavigation({
                                     )}
                                   />
                                   <span className="min-w-0 flex-1 px-1">
-                                    <RoomRowTitle
-                                      draftName={
-                                        draftRoomIds.has(room.id)
-                                          ? room.name
-                                          : undefined
-                                      }
-                                      muted={muted}
-                                      pinned={Boolean(room.pinned_at)}
-                                      snoozed={snoozed}
-                                    >
-                                      {room.name}
-                                    </RoomRowTitle>
+                                    <span className="flex min-w-0 items-center gap-1.5">
+                                      <RoomRowTitle
+                                        className="min-w-0 flex-1"
+                                        draftName={
+                                          draftRoomIds.has(room.id)
+                                            ? room.name
+                                            : undefined
+                                        }
+                                        muted={muted}
+                                        pinned={Boolean(room.pinned_at)}
+                                        snoozed={snoozed}
+                                      >
+                                        {room.name}
+                                      </RoomRowTitle>
+                                      {groupActivityLabel ? (
+                                        <span
+                                          className="row-reveal-hide shrink-0 text-2xs leading-4 tabular-nums text-app-muted"
+                                          data-testid={`room-activity-time-${room.id}`}
+                                          title={groupActivityTitle}
+                                        >
+                                          {groupActivityLabel}
+                                        </span>
+                                      ) : null}
+                                    </span>
                                     {room.latest_message ? (
-                                      <span className="mt-0.5 block truncate text-xs leading-4 text-muted-foreground">
-                                        {markdownPlainText(
-                                          room.latest_message.raw_message,
-                                        )}
+                                      <span className="mt-0.5 flex min-w-0 items-center gap-1.5">
+                                        <span className="min-w-0 flex-1 truncate text-xs leading-4 text-muted-foreground">
+                                          {markdownPlainText(
+                                            room.latest_message.raw_message,
+                                          )}
+                                        </span>
+                                        <RoomRowStatus
+                                          duration={durationFor(room.id)}
+                                          failed={failedRooms.has(room.id)}
+                                          room={room}
+                                          working={runningRooms.has(room.id)}
+                                        />
                                       </span>
                                     ) : null}
                                   </span>
-                                  <RoomRowStatus
-                                    duration={durationFor(room.id)}
-                                    failed={failedRooms.has(room.id)}
-                                    room={room}
-                                    working={runningRooms.has(room.id)}
-                                  />
+                                  {!room.latest_message ? (
+                                    <RoomRowStatus
+                                      duration={durationFor(room.id)}
+                                      failed={failedRooms.has(room.id)}
+                                      room={room}
+                                      working={runningRooms.has(room.id)}
+                                    />
+                                  ) : null}
                                 </Link>
                               </NavRow>
                             );
@@ -1540,82 +1807,218 @@ export function RoomSecondaryNavigation({
                               />
                             );
                           }
-                          return (
-                            <NavRow
-                              {...rowDragProps}
-                              actions={
-                                <AgentRowMenu
-                                  agentId={
-                                    room.direct_peer_active === false
-                                      ? undefined
-                                      : peer.id
-                                  }
-                                  anchorPoint={menuAnchor}
-                                  anotherMeRoomId={anotherMeRoomId}
-                                  markReadThrough={roomMarkReadCursor(room)}
-                                  name={name}
-                                  onArchive={
-                                    canArchiveOrRestoreRoom(room)
-                                      ? () =>
-                                          roomArchive.mutate({
-                                            archived: true,
-                                            roomId: room.id,
-                                            roomName: name,
-                                          })
-                                      : undefined
-                                  }
-                                  onOpenChange={(nextOpen) =>
-                                    handleMenuOpenChange(room.id, nextOpen)
-                                  }
-                                  onStartRename={(registration) =>
-                                    setRenaming({
-                                      agentId: registration.actor.id,
-                                      expectedConfigurationRevision:
-                                        registration.configuration_revision,
-                                      kind: "agent",
-                                      roomId: room.id,
-                                    })
-                                  }
-                                  onTogglePin={() => togglePin(room)}
-                                  open={isMenuOpen}
-                                  organization={organizationActions}
-                                  pinned={Boolean(room.pinned_at)}
-                                  roomId={room.id}
-                                  tenantId={tenant.id}
-                                  working={isWorking}
-                                />
-                              }
-                              active={room.id === activeRoomId}
-                              badge={
-                                roomTasks.length > 0 ? (
+                          const roomSideChats =
+                            sideChatIndex.byParentRoomId.get(room.id) ??
+                            EMPTY_SIDE_CHATS;
+                          const sideChatRollup = sideChatRollupByParentId.get(
+                            room.id,
+                          );
+                          const hasSideChats = roomSideChats.length > 0;
+                          const forceExpandForFilter =
+                            (filterMode === "running" &&
+                              Boolean(sideChatRollup?.hasRunningChild)) ||
+                            (filterMode === "unread" &&
+                              (sideChatRollup?.unreadCount ?? 0) > 0);
+                          const isSideChatsExpanded =
+                            hasSideChats &&
+                            (forceExpandForFilter ||
+                              !collapsedSideChatParents.has(room.id));
+                          const visibleSideChats = isSideChatsExpanded
+                            ? filterVisibleSideChats({
+                                activeRoomId,
+                                mode: filterMode,
+                                runningRoomIds: runningRooms,
+                                sideChats: roomSideChats,
+                              })
+                            : EMPTY_SIDE_CHATS;
+                          const parentActivityIso = resolveParentActivityIso({
+                            collapsed: hasSideChats && !isSideChatsExpanded,
+                            homeLatestMessageIso:
+                              room.latest_message?.created_at,
+                            rollup: sideChatRollup,
+                          });
+                          const parentActivityLabel =
+                            formatRelativeActivityTime(
+                              parentActivityIso,
+                              relativeNow,
+                            );
+                          const parentActivityTitle =
+                            formatRelativeActivityTitle(
+                              parentActivityIso,
+                              locale,
+                              relativeNow,
+                            );
+                          const canCreateForAgent =
+                            canMutateSideChats &&
+                            room.direct_peer_active !== false;
+                          const sideChatListId = `agent-side-chats-list-${room.id}`;
+                          const trailingWidthPx =
+                            (roomTasks.length > 0 ? 50 : 0) +
+                            (hasSideChats
+                              ? isSideChatsExpanded
+                                ? 30
+                                : 46
+                              : 0);
+                          const actionsRightPx =
+                            trailingWidthPx > 0 ? trailingWidthPx + 4 : 4;
+                          const revealFadePx =
+                            actionsRightPx + (canCreateForAgent ? 64 : 32);
+                          const trailingContent =
+                            roomTasks.length > 0 ||
+                            (hasSideChats && sideChatRollup) ? (
+                              <div className="flex items-center gap-1">
+                                {roomTasks.length > 0 ? (
                                   <RoomRunningTasksBadge
                                     now={workingClock.now}
                                     roomName={name}
                                     tasks={roomTasks}
                                   />
-                                ) : undefined
-                              }
-                              key={room.id}
-                              menuOpen={isMenuOpen}
-                              onContextMenu={(event) =>
-                                handleRowContextMenu(event, room.id)
-                              }
-                            >
-                              <DirectRoomLink
+                                ) : null}
+                                {hasSideChats && sideChatRollup ? (
+                                  <SideChatTreeToggle
+                                    expanded={isSideChatsExpanded}
+                                    listId={sideChatListId}
+                                    name={name}
+                                    onToggle={() =>
+                                      toggleSideChatParent(room.id)
+                                    }
+                                    rollup={sideChatRollup}
+                                    roomId={room.id}
+                                  />
+                                ) : null}
+                              </div>
+                            ) : undefined;
+                          return (
+                            <div className="space-y-0.5" key={room.id}>
+                              <NavRow
+                                {...rowDragProps}
+                                actions={
+                                  <>
+                                    {canCreateForAgent ? (
+                                      <button
+                                        aria-label={t(
+                                          roomListMessages.newSideChatFor,
+                                          { name },
+                                        )}
+                                        className="flex size-7 shrink-0 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.075] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 max-md:size-9"
+                                        data-testid={`agent-new-side-chat-${room.id}`}
+                                        disabled={
+                                          createSideChatMutation.isPending
+                                        }
+                                        onClick={(event) => {
+                                          event.preventDefault();
+                                          event.stopPropagation();
+                                          createSideChatMutation.mutate(
+                                            room.id,
+                                          );
+                                        }}
+                                        title={t(roomListMessages.newSideChat)}
+                                        type="button"
+                                      >
+                                        <Icon icon={Add01Icon} size={14} />
+                                      </button>
+                                    ) : null}
+                                    <AgentRowMenu
+                                      agentId={
+                                        room.direct_peer_active === false
+                                          ? undefined
+                                          : peer.id
+                                      }
+                                      anchorPoint={menuAnchor}
+                                      anotherMeRoomId={anotherMeRoomId}
+                                      creatingSideChat={
+                                        createSideChatMutation.isPending
+                                      }
+                                      markReadThrough={roomMarkReadCursor(room)}
+                                      name={name}
+                                      onArchive={
+                                        canArchiveOrRestoreRoom(room)
+                                          ? () =>
+                                              roomArchive.mutate({
+                                                archived: true,
+                                                roomId: room.id,
+                                                roomName: name,
+                                              })
+                                          : undefined
+                                      }
+                                      onCreateSideChat={
+                                        canCreateForAgent
+                                          ? () =>
+                                              createSideChatMutation.mutate(
+                                                room.id,
+                                              )
+                                          : undefined
+                                      }
+                                      onOpenChange={(nextOpen) =>
+                                        handleMenuOpenChange(room.id, nextOpen)
+                                      }
+                                      onStartRename={(registration) =>
+                                        setRenaming({
+                                          agentId: registration.actor.id,
+                                          expectedConfigurationRevision:
+                                            registration.configuration_revision,
+                                          kind: "agent",
+                                          roomId: room.id,
+                                        })
+                                      }
+                                      onTogglePin={() => togglePin(room)}
+                                      open={isMenuOpen}
+                                      organization={organizationActions}
+                                      pinned={Boolean(room.pinned_at)}
+                                      roomId={room.id}
+                                      tenantId={tenant.id}
+                                      working={isWorking}
+                                    />
+                                  </>
+                                }
+                                actionsRight={`${actionsRightPx}px`}
                                 active={room.id === activeRoomId}
-                                draftName={
-                                  draftRoomIds.has(room.id) ? name : undefined
+                                badge={trailingContent}
+                                fade={`${revealFadePx}px`}
+                                menuOpen={isMenuOpen}
+                                onContextMenu={(event) =>
+                                  handleRowContextMenu(event, room.id)
                                 }
-                                duration={durationFor(room.id)}
-                                onNavigate={(event) =>
-                                  completeNavigation(event, room.id)
-                                }
-                                room={room}
-                                failed={failedRooms.has(room.id)}
-                                working={isWorking}
-                                tenantId={tenant.id}
-                              />
-                            </NavRow>
+                                parentActive={Boolean(
+                                  sideChatRollup?.hasActiveChild,
+                                )}
+                              >
+                                <DirectRoomLink
+                                  active={room.id === activeRoomId}
+                                  activityLabel={parentActivityLabel}
+                                  activityTitle={parentActivityTitle}
+                                  draftName={
+                                    draftRoomIds.has(room.id) ? name : undefined
+                                  }
+                                  duration={durationFor(room.id)}
+                                  failed={failedRooms.has(room.id)}
+                                  onNavigate={(event) =>
+                                    completeNavigation(event, room.id)
+                                  }
+                                  room={room}
+                                  tenantId={tenant.id}
+                                  working={isWorking}
+                                />
+                              </NavRow>
+                              {isSideChatsExpanded ? (
+                                <SidebarSideChatList
+                                  activeRoomId={activeRoomId}
+                                  archivingId={archivingSideChatId}
+                                  failedRoomIds={failedRooms}
+                                  listId={sideChatListId}
+                                  onArchive={(sideChat) =>
+                                    archiveSideChatMutation.mutate(sideChat)
+                                  }
+                                  onNavigate={completeNavigation}
+                                  parentName={name}
+                                  parentRoomId={room.id}
+                                  relativeNow={relativeNow}
+                                  runningRoomIds={runningRooms}
+                                  sideChats={visibleSideChats}
+                                  tenantId={tenant.id}
+                                />
+                              ) : null}
+                            </div>
                           );
                         })}
                       </div>
@@ -2064,6 +2467,7 @@ function roomNavClass() {
  */
 function NavRow({
   actions,
+  actionsRight,
   active,
   badge,
   children,
@@ -2077,10 +2481,12 @@ function NavRow({
   onDragOver,
   onDragStart,
   onDrop,
+  parentActive = false,
   roomId,
   showGripAlways = false,
 }: {
   actions?: ReactNode;
+  actionsRight?: string;
   active: boolean;
   badge?: ReactNode;
   children: ReactNode;
@@ -2094,21 +2500,27 @@ function NavRow({
   onDragOver?: (event: DragEvent<HTMLDivElement>) => void;
   onDragStart?: (event: DragEvent<HTMLDivElement>) => void;
   onDrop?: (event: DragEvent<HTMLDivElement>) => void;
+  parentActive?: boolean;
   roomId?: string;
   showGripAlways?: boolean;
 }) {
+  const effectiveFade = actionsRight ? fade : badge ? "80px" : fade;
+  const effectiveActionsRight = actionsRight ?? (badge ? "54px" : undefined);
   return (
     <div
       className={cn(
         "group relative flex items-center rounded-lg",
         active
           ? "bg-muted"
-          : menuOpen
-            ? "bg-muted/85"
-            : "transition-colors duration-150 hover:bg-muted/85",
+          : parentActive
+            ? "bg-muted/45 transition-colors duration-150 hover:bg-muted/85"
+            : menuOpen
+              ? "bg-muted/85"
+              : "transition-colors duration-150 hover:bg-muted/85",
         dragging ? "opacity-45" : "",
       )}
       data-menu-open={menuOpen ? "true" : undefined}
+      data-parent-active={parentActive ? "true" : undefined}
       data-reveal-room-id={roomId}
       data-room-row={roomId}
       draggable={draggable}
@@ -2117,7 +2529,7 @@ function NavRow({
       onDragOver={onDragOver}
       onDragStart={onDragStart}
       onDrop={onDrop}
-      style={{ "--row-reveal-fade": badge ? "80px" : fade } as CSSProperties}
+      style={{ "--row-reveal-fade": effectiveFade } as CSSProperties}
     >
       <div
         className={cn(
@@ -2147,7 +2559,9 @@ function NavRow({
       {actions ? (
         <div
           className="row-reveal-action flex items-center gap-0.5"
-          style={badge ? { right: "54px" } : undefined}
+          style={
+            effectiveActionsRight ? { right: effectiveActionsRight } : undefined
+          }
         >
           {actions}
         </div>
@@ -2185,12 +2599,14 @@ function RoomPinnedMarker() {
 
 function RoomRowTitle({
   children,
+  className,
   draftName,
   muted = false,
   pinned,
   snoozed = false,
 }: {
   children: ReactNode;
+  className?: string;
   /** The Room's name while it holds an unsent draft. */
   draftName?: string;
   muted?: boolean;
@@ -2211,7 +2627,12 @@ function RoomRowTitle({
         }
       : undefined;
   return (
-    <span className="flex min-w-0 items-center gap-1 text-sm leading-[18px] font-medium text-foreground">
+    <span
+      className={cn(
+        "flex min-w-0 items-center gap-1 text-sm leading-[18px] font-medium text-foreground",
+        className,
+      )}
+    >
       <span className="min-w-0 truncate">{children}</span>
       {draftName ? (
         <span
@@ -2237,6 +2658,8 @@ function RoomRowTitle({
 
 function DirectRoomLink({
   active,
+  activityLabel,
+  activityTitle,
   draftName,
   duration,
   failed,
@@ -2246,6 +2669,8 @@ function DirectRoomLink({
   tenantId,
 }: {
   active: boolean;
+  activityLabel?: string;
+  activityTitle?: string;
   draftName?: string;
   duration?: WorkingDuration;
   failed?: boolean;
@@ -2259,6 +2684,7 @@ function DirectRoomLink({
   const inactive = room.direct_peer_active === false;
   const t = useT();
   const [hovered, setHovered] = useState(false);
+  const hasSecondLine = inactive || Boolean(room.latest_message);
   return (
     <Link
       aria-current={active ? "page" : undefined}
@@ -2284,23 +2710,48 @@ function DirectRoomLink({
         size="nav"
       />
       <span className="min-w-0 flex-1 px-1">
-        <RoomRowTitle draftName={draftName} pinned={Boolean(room.pinned_at)}>
-          {displayName}
-        </RoomRowTitle>
-        {inactive || room.latest_message ? (
-          <span className="mt-0.5 block truncate text-xs leading-4 text-muted-foreground">
-            {inactive
-              ? t(roomListMessages.deleted)
-              : markdownPlainText(room.latest_message!.raw_message)}
+        <span className="flex min-w-0 items-center gap-1.5">
+          <RoomRowTitle
+            className="min-w-0 flex-1"
+            draftName={draftName}
+            pinned={Boolean(room.pinned_at)}
+          >
+            {displayName}
+          </RoomRowTitle>
+          {activityLabel ? (
+            <span
+              className="row-reveal-hide shrink-0 text-2xs leading-4 tabular-nums text-app-muted"
+              data-testid={`room-activity-time-${room.id}`}
+              title={activityTitle}
+            >
+              {activityLabel}
+            </span>
+          ) : null}
+        </span>
+        {hasSecondLine ? (
+          <span className="mt-0.5 flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 flex-1 truncate text-xs leading-4 text-muted-foreground">
+              {inactive
+                ? t(roomListMessages.deleted)
+                : markdownPlainText(room.latest_message!.raw_message)}
+            </span>
+            <RoomRowStatus
+              duration={duration}
+              failed={failed}
+              room={room}
+              working={working}
+            />
           </span>
         ) : null}
       </span>
-      <RoomRowStatus
-        duration={duration}
-        failed={failed}
-        room={room}
-        working={working}
-      />
+      {!hasSecondLine ? (
+        <RoomRowStatus
+          duration={duration}
+          failed={failed}
+          room={room}
+          working={working}
+        />
+      ) : null}
     </Link>
   );
 }
@@ -2355,17 +2806,23 @@ function AnotherMeCard({
   accountId,
   active,
   activeRoomId,
+  archivingSideChatId,
   clockNow,
   duration,
   failed,
+  failedRoomIds,
+  locale,
+  onArchiveSideChat,
   onCloseMobile,
   onNavigate,
   onNavigateRoom,
+  relativeNow,
   revealSubItemsNonce = 0,
   room,
   runningRoomIds,
   runningTasks = EMPTY_RUNNING_TASKS,
   shadowLine,
+  sideChats = EMPTY_SIDE_CHATS,
   tenantId,
   threads = [],
   working,
@@ -2373,20 +2830,26 @@ function AnotherMeCard({
   accountId?: string;
   active: boolean;
   activeRoomId?: string;
+  archivingSideChatId?: string | null;
   clockNow: number;
   duration?: WorkingDuration;
   failed: boolean;
+  failedRoomIds?: ReadonlySet<string>;
+  locale: string;
+  onArchiveSideChat?: (sideChat: TeamHubSideChatSummary) => void;
   onCloseMobile?: () => void;
   onNavigate: (event: MouseEvent<HTMLAnchorElement>) => void;
   onNavigateRoom?: (
     event: MouseEvent<HTMLAnchorElement>,
     roomId: string,
   ) => void;
+  relativeNow: number;
   revealSubItemsNonce?: number;
   room: TeamHubRoomListItem;
   runningRoomIds?: ReadonlySet<string>;
   runningTasks?: readonly TenantRunningTask[];
   shadowLine?: string;
+  sideChats?: readonly TeamHubSideChatSummary[];
   tenantId: string;
   threads?: readonly TeamHubRoomListItem[];
   working: boolean;
@@ -2423,9 +2886,12 @@ function AnotherMeCard({
     ? (luminance + 0.05) / 0.0597
     : 1.05 / (luminance + 0.05);
   const [hovered, setHovered] = useState(false);
-  const totalSubItems = runningTasks.length + threads.length;
+  const totalSubItems = runningTasks.length + sideChats.length + threads.length;
   const hasActiveChildThread = Boolean(
     activeRoomId && threads.some((thread) => thread.id === activeRoomId),
+  );
+  const hasActiveSideChat = Boolean(
+    activeRoomId && sideChats.some((sideChat) => sideChat.id === activeRoomId),
   );
   const subItemsStorageKey = `linger:another-me-subitems:${tenantId}`;
   const [subItemsState, setSubItemsState] = useState<{
@@ -2451,7 +2917,19 @@ function AnotherMeCard({
     totalSubItems > 0 &&
     (effectivePreference !== null
       ? effectivePreference === "expanded"
-      : runningTasks.length > 0 || hasActiveChildThread);
+      : runningTasks.length > 0 ||
+        sideChats.length > 0 ||
+        hasActiveChildThread ||
+        hasActiveSideChat);
+  const activityLabel = formatRelativeActivityTime(
+    room.latest_message?.created_at,
+    relativeNow,
+  );
+  const activityTitle = formatRelativeActivityTitle(
+    room.latest_message?.created_at,
+    locale,
+    relativeNow,
+  );
   function toggleSubItems() {
     const next = subItemsExpanded ? "collapsed" : "expanded";
     setSubItemsState({ nonce: revealSubItemsNonce, preference: next });
@@ -2540,8 +3018,19 @@ function AnotherMeCard({
             />
           </span>
           <span className="min-w-0 flex-1">
-            <span className="another-me-card-title block truncate text-sm leading-[18px] font-medium text-app-ink">
-              {name}
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="another-me-card-title min-w-0 flex-1 truncate text-sm leading-[18px] font-medium text-app-ink">
+                {name}
+              </span>
+              {activityLabel ? (
+                <span
+                  className="another-me-card-sub shrink-0 text-2xs leading-4 tabular-nums text-app-muted"
+                  data-testid={`room-activity-time-${room.id}`}
+                  title={activityTitle}
+                >
+                  {activityLabel}
+                </span>
+              ) : null}
             </span>
             <span className="another-me-card-sub mt-0.5 block truncate text-xs leading-4 text-app-muted">
               {quiet.label ??
@@ -2659,6 +3148,123 @@ function AnotherMeCard({
                   </li>
                 );
               })}
+              {sideChats.map((sideChat) => {
+                const isSideChatActive = sideChat.id === activeRoomId;
+                const sideChatRunning = isSideChatRunning(
+                  sideChat,
+                  runningRoomIds ?? new Set(),
+                );
+                const isSideChatFailed =
+                  !sideChatRunning && Boolean(failedRoomIds?.has(sideChat.id));
+                const sideChatHasUnread = sideChat.unread_message_count > 0;
+                const sideChatTitle =
+                  sideChat.title.trim() || t(sideChatMessages.newSideChat);
+                const sideChatIso = sideChatActivityIso(sideChat);
+                const sideChatTime = formatRelativeActivityTime(
+                  sideChatIso,
+                  relativeNow,
+                );
+                const sideChatTimeTitle = formatRelativeActivityTitle(
+                  sideChatIso,
+                  locale,
+                  relativeNow,
+                );
+                return (
+                  <li
+                    className={cn(
+                      "group relative flex items-center rounded-md transition-colors",
+                      isSideChatActive ? "bg-muted" : "hover:bg-app-hover",
+                    )}
+                    data-reveal-room-id={sideChat.id}
+                    data-testid={`sidebar-side-chat-row-${sideChat.id}`}
+                    key={`side-chat:${sideChat.id}`}
+                    style={{ "--row-reveal-fade": "28px" } as CSSProperties}
+                  >
+                    <Link
+                      aria-current={isSideChatActive ? "page" : undefined}
+                      className={cn(
+                        "flex min-h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        isSideChatActive || sideChatHasUnread
+                          ? "font-medium text-foreground"
+                          : "text-app-muted hover:text-app-ink",
+                      )}
+                      onClick={(event) => {
+                        if (onNavigateRoom) {
+                          onNavigateRoom(event, sideChat.id);
+                        } else {
+                          onCloseMobile?.();
+                        }
+                      }}
+                      title={sideChatTitle}
+                      to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(sideChat.id)}/chat`}
+                    >
+                      <span className="flex size-3.5 shrink-0 items-center justify-center">
+                        {sideChatRunning ? (
+                          <Spinner size={12} />
+                        ) : isSideChatFailed ? (
+                          <Icon
+                            className="text-app-danger"
+                            icon={AlertCircleIcon}
+                            size={12}
+                          />
+                        ) : (
+                          <Icon icon={MessageMultiple01Icon} size={13} />
+                        )}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">
+                        {sideChatTitle}
+                      </span>
+                      <span className="row-reveal-hide flex shrink-0 items-center gap-1.5">
+                        {sideChatHasUnread ? (
+                          <span
+                            aria-label={t(roomListMessages.unreadMessages, {
+                              count: sideChat.unread_message_count,
+                            })}
+                            className="inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded-full bg-(--app-unread) px-1 text-[10px] leading-none font-medium text-(--app-unread-foreground) tabular-nums"
+                          >
+                            {sideChat.unread_message_count > 99
+                              ? "99+"
+                              : sideChat.unread_message_count}
+                          </span>
+                        ) : null}
+                        {sideChatTime ? (
+                          <span
+                            className="shrink-0 text-2xs tabular-nums text-app-muted"
+                            data-testid={`side-chat-activity-time-${sideChat.id}`}
+                            title={sideChatTimeTitle}
+                          >
+                            {sideChatTime}
+                          </span>
+                        ) : null}
+                      </span>
+                    </Link>
+                    {onArchiveSideChat ? (
+                      <div className="row-reveal-action flex items-center">
+                        <button
+                          aria-label={t(
+                            roomListMessages.sideChatArchiveAction,
+                            { title: sideChatTitle },
+                          )}
+                          className="flex size-6 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-foreground/[0.08] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                          data-testid={`sidebar-side-chat-archive-${sideChat.id}`}
+                          data-voice-close=""
+                          data-voice-risk="never"
+                          disabled={archivingSideChatId === sideChat.id}
+                          onClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            onArchiveSideChat(sideChat);
+                          }}
+                          title={t(sideChatMessages.closeAction)}
+                          type="button"
+                        >
+                          <Icon icon={Archive02Icon} size={12} />
+                        </button>
+                      </div>
+                    ) : null}
+                  </li>
+                );
+              })}
               {threads.map((thread) => {
                 const isThreadActive = thread.id === activeRoomId;
                 const isThreadRunning = Boolean(runningRoomIds?.has(thread.id));
@@ -2671,11 +3277,11 @@ function AnotherMeCard({
                     ? markdownPlainText(thread.latest_message.raw_message)
                     : "") ||
                   t(roomListMessages.anotherMeThreadFallback);
-                const threadTime = formatCompactElapsed(
+                const threadTime = formatRelativeActivityTime(
                   thread.latest_message?.created_at ??
                     thread.updated_at ??
                     thread.created_at,
-                  clockNow,
+                  relativeNow,
                 );
                 return (
                   <li data-reveal-room-id={thread.id} key={thread.id}>

@@ -494,7 +494,7 @@ export function SideChatStrip({
     },
   });
 
-  if (!isSideChat && allItems.length === 0) {
+  if (!isSideChat && activeItems.length === 0) {
     return null;
   }
 
