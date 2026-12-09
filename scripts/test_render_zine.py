@@ -153,6 +153,50 @@ class TestRenderZineSecurityAndGeometry(unittest.TestCase):
             with self.assertRaises(render_zine.SecurityError):
                 render_zine.validate_asset_path("vector.svg", str(asset_root))
 
+            # Non-PDF output extensions fail; case-insensitive .PDF succeeds
+            for bad_out in (
+                str(asset_root / "zine.txt"),
+                str(asset_root / "zine"),
+                str(asset_root / ".pdf"),
+                str(asset_root / "zine.pdf.sh"),
+            ):
+                with self.subTest(bad_out=bad_out):
+                    with self.assertRaises(render_zine.SecurityError):
+                        render_zine.validate_output_path(bad_out)
+
+            upper_pdf = render_zine.validate_output_path(
+                str(asset_root / "SUNDAY-ZINE.PDF")
+            )
+            self.assertTrue(upper_pdf.endswith("SUNDAY-ZINE.PDF"))
+
+            # Direct O_NOFOLLOW + fstat checks on _read_bounded_local_image
+            inside_link = asset_root / "link-inside.png"
+            inside_link.symlink_to(inside_png)
+            with self.assertRaises(render_zine.SecurityError):
+                render_zine._read_bounded_local_image(str(inside_link))
+
+            with self.assertRaises(render_zine.SecurityError):
+                render_zine._read_bounded_local_image(str(asset_root))
+
+            empty_png = asset_root / "empty.png"
+            empty_png.write_bytes(b"")
+            with self.assertRaises(render_zine.SecurityError):
+                render_zine.validate_and_load_asset("empty.png", str(asset_root))
+
+            orig_max = render_zine.MAX_IMAGE_BYTES
+            try:
+                render_zine.MAX_IMAGE_BYTES = 16
+                with self.assertRaises(render_zine.SecurityError):
+                    render_zine.validate_and_load_asset("safe.png", str(asset_root))
+            finally:
+                render_zine.MAX_IMAGE_BYTES = orig_max
+
+            loaded_path, loaded_bytes = render_zine.validate_and_load_asset(
+                "safe.png", str(asset_root)
+            )
+            self.assertEqual(loaded_path, os.path.realpath(str(inside_png)))
+            self.assertEqual(loaded_bytes, inside_png.read_bytes())
+
             # Path traversal and symlink target on --output fail
             with self.assertRaises(render_zine.SecurityError):
                 render_zine.validate_output_path(str(asset_root / "../escape.pdf"))
@@ -328,6 +372,18 @@ class TestRenderZineReportLabPdf(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(pdf_single).st_mode), 0o600)
             single_pages = re.findall(rb"/Type\s*/Page\b", pdf_single.read_bytes())
             self.assertEqual(len(single_pages), 1)
+
+            # TOCTOU elimination: once load_zine_spec validates and loads image_bytes,
+            # removing the source file before render_zine_pdf still renders safely.
+            loaded_spec = render_zine.load_zine_spec(str(spec_path), str(asset_root))
+            self.assertIsNotNone(loaded_spec.panels[1].image_bytes)
+            doodle_path.unlink()
+            pdf_from_mem = Path(tmpdir) / "zine-from-mem.pdf"
+            render_zine.render_zine_pdf(
+                loaded_spec, str(pdf_from_mem), include_folding_guide=False
+            )
+            self.assertTrue(pdf_from_mem.is_file())
+            self.assertEqual(stat.S_IMODE(os.stat(pdf_from_mem).st_mode), 0o600)
 
 
 if __name__ == "__main__":

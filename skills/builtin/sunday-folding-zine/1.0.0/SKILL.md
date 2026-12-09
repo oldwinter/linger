@@ -48,10 +48,11 @@ While the local doodle renders (or right as the moment settles), send a compact 
 
 - Width fits `var(--chat-card-width, 500px)` (`width: 100%; box-sizing: border-box; padding: 16px`), no `<!DOCTYPE>`, `<html>`, `<head>`, or `<body>`.
 - Use **only** host CSS variables for all UI chrome: `--color-background-primary`, `--color-background-secondary`, `--color-text-primary`, `--color-text-secondary`, `--color-border-tertiary`, and `--color-accent`.
-- Guide one gentle 12-second cycle: **Inhale 4s -> Hold 2s -> Exhale 6s**.
-- Always include a one-tap **"Continue in background"** button so the user can dismiss the breathing view at any time without losing the local queue item.
-- Strictly honor `@media (prefers-reduced-motion: reduce)` by disabling pulse/scale animation and settling via static opacity.
-- Zero exclamation marks anywhere in the card copy.
+- Keep the top-right header corner clear of host `FragmentHostActions` overlays (`padding-right: 96px` on `.sz-head`) and place engine metadata (`z-image-turbo`) in the calmer secondary footer row.
+- Guide one gentle 12-second cycle with a zero-`innerHTML` script (`addEventListener` and `textContent` only): **Inhale 4s -> Hold 2s -> Exhale 6s -> Ink settled on paper**.
+- Always include a keyboard-accessible one-tap **"Continue in background"** button (`:focus-visible` outline and `min-height: 44px` on coarse pointers) that halts both the cadence timer and orb animation immediately without losing the local queue item.
+- Strictly honor `prefers-reduced-motion: reduce` in both CSS and script by halting the cadence interval and pulse animation immediately and showing the settled copy.
+- **Conversation language rule**: Translate all visible Chat Card strings (region `aria-label`, header kicker, 4-2-6 phase cadence labels, status line, footer metadata, and background button) into the active conversation language with zero exclamation marks anywhere.
 
 Write the snippet to `./playground/<scope-id>/breathing-reveal.html` and send it via `teamhub message send --message '{"segments":[{"type":"fragment","title":"Breathing ink reveal","content-path":"./playground/<scope-id>/breathing-reveal.html"}]}'`:
 
@@ -68,9 +69,10 @@ Write the snippet to `./playground/<scope-id>/breathing-reveal.html` and send it
     }
     .sz-head {
       display: flex;
-      justify-content: space-between;
+      flex-wrap: wrap;
       align-items: baseline;
-      gap: 8px;
+      gap: 6px;
+      padding-right: 96px;
       margin-bottom: 12px;
     }
     .sz-kicker {
@@ -97,8 +99,14 @@ Write the snippet to `./playground/<scope-id>/breathing-reveal.html` and send it
       background: var(--color-background-primary);
       animation: sz-breathe 12s ease-in-out infinite;
     }
+    .sz-card.sz-stopped .sz-orb {
+      animation: none;
+      transform: none;
+      opacity: 0.92;
+    }
     .sz-phase {
       font-size: 13px;
+      font-weight: 600;
       color: var(--color-text-primary);
       margin: 0;
     }
@@ -110,20 +118,41 @@ Write the snippet to `./playground/<scope-id>/breathing-reveal.html` and send it
     }
     .sz-foot {
       display: flex;
+      flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
       gap: 8px;
       margin-top: 12px;
     }
+    .sz-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
     .sz-btn {
       font: inherit;
       font-size: 12px;
+      min-height: 36px;
       padding: 6px 12px;
       border-radius: 8px;
       border: 1px solid var(--color-border-tertiary);
       background: var(--color-background-primary);
       color: var(--color-text-primary);
       cursor: pointer;
+    }
+    .sz-btn:focus-visible {
+      outline: 2px solid var(--color-accent);
+      outline-offset: 2px;
+    }
+    .sz-btn:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+    @media (pointer: coarse) {
+      .sz-btn {
+        min-height: 44px;
+      }
     }
     @keyframes sz-breathe {
       0%, 100% { transform: scale(0.84); opacity: 0.72; }
@@ -140,17 +169,80 @@ Write the snippet to `./playground/<scope-id>/breathing-reveal.html` and send it
   </style>
   <div class="sz-head">
     <span class="sz-kicker">Local ink doodle · 4-2-6 rhythm</span>
-    <span class="sz-kicker">z-image-turbo</span>
   </div>
   <div class="sz-stage">
     <div class="sz-orb" aria-hidden="true"></div>
-    <p class="sz-phase" id="sz-phase">Inhale slowly for 4 seconds</p>
-    <p class="sz-caption">Queued locally on this Mac. Ink settles once rendering completes.</p>
+    <p class="sz-phase" data-sz-phase aria-live="polite">Inhale slowly for 4 seconds</p>
+    <p class="sz-caption" data-sz-status>Queued locally on this Mac. Ink settles once rendering completes.</p>
   </div>
   <div class="sz-foot">
-    <span class="sz-kicker">Zero cloud upload</span>
-    <button type="button" class="sz-btn" onclick="this.closest('.sz-card').querySelector('#sz-phase').textContent='Continuing quietly in the background.'">Continue in background</button>
+    <div class="sz-meta">
+      <span class="sz-kicker">z-image-turbo · Zero cloud upload</span>
+    </div>
+    <button type="button" class="sz-btn" data-sz-bg>Continue in background</button>
   </div>
+  <script>
+    (function () {
+      var scriptEl = document.currentScript;
+      var card = scriptEl && scriptEl.closest ? scriptEl.closest(".sz-card") : document.querySelector(".sz-card");
+      if (card === null) {
+        return;
+      }
+      var phaseEl = card.querySelector("[data-sz-phase]");
+      var statusEl = card.querySelector("[data-sz-status]");
+      var orbEl = card.querySelector(".sz-orb");
+      var btn = card.querySelector("[data-sz-bg]");
+      if (phaseEl === null || statusEl === null || orbEl === null || btn === null) {
+        return;
+      }
+      var timer = 0;
+      var elapsed = 0;
+      function stopCadence(phaseText, statusText) {
+        if (timer) {
+          clearInterval(timer);
+          timer = 0;
+        }
+        card.classList.add("sz-stopped");
+        orbEl.style.animation = "none";
+        phaseEl.textContent = phaseText;
+        if (statusText) {
+          statusEl.textContent = statusText;
+        }
+      }
+      function updatePhase(sec) {
+        if (sec < 4) {
+          phaseEl.textContent = "Inhale slowly for 4 seconds";
+        } else if (sec < 6) {
+          phaseEl.textContent = "Hold softly for 2 seconds";
+        } else if (sec < 12) {
+          phaseEl.textContent = "Exhale slowly for 6 seconds";
+        } else {
+          stopCadence("Ink settled on paper", "Local doodle queued on this Mac.");
+        }
+      }
+      var mq = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+      if (mq && mq.matches) {
+        stopCadence("Ink settled on paper", "Reduced motion active. Local doodle queued on this Mac.");
+      } else {
+        updatePhase(0);
+        timer = setInterval(function () {
+          elapsed += 1;
+          updatePhase(elapsed);
+        }, 1000);
+        if (mq && typeof mq.addEventListener === "function") {
+          mq.addEventListener("change", function (ev) {
+            if (ev.matches) {
+              stopCadence("Ink settled on paper", "Reduced motion active. Local doodle queued on this Mac.");
+            }
+          });
+        }
+      }
+      btn.addEventListener("click", function () {
+        btn.disabled = true;
+        stopCadence("Continuing quietly in the background.", "Local queue remains active on this Mac.");
+      });
+    })();
+  </script>
 </div>
 ```
 

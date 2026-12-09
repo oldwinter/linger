@@ -56,7 +56,7 @@ export const SUNDAY_ZINE_IMPOSITION: readonly ImpositionSlot[] = [
 ] as const;
 
 export const MAX_ZINE_MOMENT_LENGTH = 220;
-const MAX_STORED_MOMENTS = 12;
+export const MAX_STORED_MOMENTS = 12;
 
 const MOTIF_CYCLE: readonly ZineMotifKind[] = [
   "teacup",
@@ -71,8 +71,13 @@ const MOTIF_CYCLE: readonly ZineMotifKind[] = [
 
 // Local credential/secret guard matching Life Alchemy's screenshot-safe posture.
 const SENSITIVE_PATTERNS: readonly RegExp[] = [
-  /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{12,}/u,
+  /\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}/u,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}/u,
+  /\bgithub_pat_[A-Za-z0-9_]{16,}/u,
+  /\bth_(?:agent|run|sess|svc)_[A-Za-z0-9_-]{4,}/u,
+  /\b(?:mcp|cli)_ctx_[A-Za-z0-9_-]{4,}/u,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/u,
+  /:\/\/[^/\s:@]+:[^/\s@]+@/u,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}/u,
   /\bAKIA[0-9A-Z]{16}\b/u,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/u,
@@ -325,6 +330,36 @@ function deriveShortTitle(text: string): string {
   return `${cut}\u2026`;
 }
 
-export function buildLocalSkillPrompt(weekLabel: string): string {
-  return `/sunday-folding-zine Compile ${weekLabel} locally with z-image-turbo ink doodles and render a single-sheet A4 origami PDF.`;
+const MAX_PROMPT_MOMENTS = 6;
+const MAX_PROMPT_MOMENT_CHARS = 96;
+
+export function buildLocalSkillPrompt(
+  weekLabel: string,
+  moments: readonly SundayZineMoment[] = [],
+): string {
+  const base = `/sunday-folding-zine Compile ${weekLabel} locally with z-image-turbo ink doodles and render a single-sheet A4 origami PDF.`;
+  const safeMoments = moments
+    .map((item) => sanitizeMomentText(item.text))
+    .filter((text) => text.length > 0 && !containsSensitiveSecret(text))
+    .map((text) => {
+      const calm = text
+        .replace(/[!\uFF01]+/gu, "")
+        .replace(/\s+/gu, " ")
+        .trim();
+      if (calm.length <= MAX_PROMPT_MOMENT_CHARS) {
+        return calm;
+      }
+      return `${calm.slice(0, MAX_PROMPT_MOMENT_CHARS - 1).trimEnd()}\u2026`;
+    })
+    .filter((text) => text.length > 0)
+    .slice(0, MAX_PROMPT_MOMENTS);
+
+  if (safeMoments.length === 0) {
+    return base;
+  }
+  const summary = safeMoments
+    .map((text, index) => `(${index + 1}) ${text}`)
+    .join("; ");
+  const suffix = /[.\u3002\u2026]$/u.test(summary) ? "" : ".";
+  return `${base} Moments: ${summary}${suffix}`;
 }

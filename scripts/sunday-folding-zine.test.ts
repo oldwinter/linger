@@ -24,6 +24,38 @@ describe("sunday-folding-zine built-in Skill and deterministic renderer", () => 
     // Keep all user-facing copy free of exclamation marks (allow <!DOCTYPE> technical mention only).
     const stripped = skillMd.replaceAll("<!DOCTYPE>", "");
     expect(stripped).not.toMatch(/[!\uFF01]/u);
+
+    // Breathing Chat Card hardening: zero innerHTML/onclick in fragment, 4-2-6 live cadence,
+    // host overlay clearance, focus ring + coarse pointer touch target, and language rule.
+    const fragmentHtml = skillMd.match(/```html\n([\s\S]*?)\n```/u)?.[1];
+    expect(fragmentHtml).toBeDefined();
+    expect(fragmentHtml).not.toContain("innerHTML");
+    expect(fragmentHtml).not.toContain("onclick=");
+    expect(fragmentHtml).toContain("addEventListener");
+    expect(fragmentHtml).toContain("textContent");
+    expect(fragmentHtml).toContain("clearInterval");
+    expect(fragmentHtml).toContain("btn.disabled = true");
+    expect(fragmentHtml).toContain("Inhale slowly for 4 seconds");
+    expect(fragmentHtml).toContain("Hold softly for 2 seconds");
+    expect(fragmentHtml).toContain("Exhale slowly for 6 seconds");
+    expect(fragmentHtml).toContain("Ink settled on paper");
+    expect(fragmentHtml).toContain("padding-right: 96px");
+    expect(fragmentHtml).toContain(".sz-btn:focus-visible");
+    expect(fragmentHtml).toContain("@media (pointer: coarse)");
+    expect(fragmentHtml).toContain("min-height: 44px");
+    expect(skillMd).toContain("Conversation language rule");
+
+    // Engine metadata pill must sit in the footer row, never in the top-right header overlay zone.
+    const headBlock = fragmentHtml!.match(
+      /<div class="sz-head">[\s\S]*?<\/div>/u,
+    )?.[0];
+    const footBlock = fragmentHtml!.match(
+      /<div class="sz-foot">[\s\S]*?<\/div>/u,
+    )?.[0];
+    expect(headBlock).toBeDefined();
+    expect(footBlock).toBeDefined();
+    expect(headBlock).not.toContain("z-image-turbo");
+    expect(footBlock).toContain("z-image-turbo");
   });
 
   it("passes render_zine.py geometry, XML escaping, sandbox, and 0o600 unit tests", () => {

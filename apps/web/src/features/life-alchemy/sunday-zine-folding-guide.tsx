@@ -175,7 +175,7 @@ export function SundayZineImpositionPreview({
                     <span className="font-semibold text-app-ink tabular-nums">
                       P{slot.page}
                     </span>
-                    <span className="text-[10px]">180°</span>
+                    <span className="sz-print-hide text-[10px]">180°</span>
                   </div>
                   <ZineInkVignette motif={panel.motif} size={30} />
                   <span className="line-clamp-2 w-full text-center text-[11px] font-medium leading-[1.3] text-app-ink">
@@ -195,8 +195,8 @@ export function SundayZineImpositionPreview({
           className="grid grid-cols-[1fr_2fr_1fr] items-center gap-1.5 py-0.5"
           data-testid="sunday-zine-center-slit"
         >
-          <span className="border-t border-dotted border-app-border-strong" />
-          <span className="inline-flex items-center justify-center gap-1.5 border-t-[1.5px] border-dashed border-app-ink px-2 py-0.5 text-app-ink">
+          <span className="sz-a4-slit-outer border-t border-dotted border-app-border-strong" />
+          <span className="sz-a4-slit-cut inline-flex items-center justify-center gap-1.5 border-t-[1.5px] border-dashed border-app-ink px-2 py-0.5 text-app-ink">
             <svg
               className="shrink-0"
               fill="none"
@@ -229,7 +229,7 @@ export function SundayZineImpositionPreview({
               {t(m.sundayZineCenterSlitLabel)}
             </span>
           </span>
-          <span className="border-t border-dotted border-app-border-strong" />
+          <span className="sz-a4-slit-outer border-t border-dotted border-app-border-strong" />
         </div>
 
         <div className="sz-a4-row grid grid-cols-2 gap-1.5 sm:grid-cols-4">
@@ -252,13 +252,17 @@ export function SundayZineImpositionPreview({
                     <span className="font-semibold text-app-ink tabular-nums">
                       P{slot.page}
                     </span>
-                    <span className="text-[10px]">
-                      {slot.page === 1
-                        ? t(m.sundayZineFrontTag)
-                        : slot.page === 8
-                          ? t(m.sundayZineBackTag)
-                          : "0°"}
-                    </span>
+                    {slot.page === 1 ? (
+                      <span className="text-[10px]">
+                        {t(m.sundayZineFrontTag)}
+                      </span>
+                    ) : slot.page === 8 ? (
+                      <span className="text-[10px]">
+                        {t(m.sundayZineBackTag)}
+                      </span>
+                    ) : (
+                      <span className="sz-print-hide text-[10px]">0°</span>
+                    )}
                   </div>
                   <ZineInkVignette motif={panel.motif} size={30} />
                   <span className="line-clamp-2 w-full text-center text-[11px] font-medium leading-[1.3] text-app-ink">

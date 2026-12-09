@@ -24,6 +24,7 @@ import {
   ZineInkVignette,
 } from "./sunday-zine-folding-guide";
 import {
+  MAX_STORED_MOMENTS,
   MAX_ZINE_MOMENT_LENGTH,
   buildLocalSkillPrompt,
   buildSundayZinePanels,
@@ -63,43 +64,105 @@ const SUNDAY_ZINE_MOTION_AND_PRINT_CSS = `
     size: A4 landscape;
     margin: 6mm;
   }
+  html,
+  body,
+  #root {
+    width: 100% !important;
+    height: 100% !important;
+    min-height: 0 !important;
+    max-height: 100% !important;
+    overflow: hidden !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: Canvas !important;
+    color: CanvasText !important;
+    color-scheme: light !important;
+  }
+  .app-work-surface,
+  .workspace-content-viewport {
+    container-type: normal !important;
+    contain: none !important;
+    transform: none !important;
+  }
   body * {
-    visibility: hidden;
+    visibility: hidden !important;
   }
   .sz-a4-sheet,
   .sz-a4-sheet * {
-    visibility: visible;
+    visibility: visible !important;
   }
   .sz-a4-sheet {
-    position: fixed;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    padding: 0;
-    border: none;
-    border-radius: 0;
-    gap: 0;
-    justify-content: space-between;
+    position: fixed !important;
+    inset: 0 !important;
+    box-sizing: border-box !important;
+    width: 100% !important;
+    height: 100% !important;
+    max-height: 100% !important;
+    overflow: hidden !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    border-radius: 0 !important;
+    gap: 0 !important;
+    justify-content: space-between !important;
+    color-scheme: light !important;
+    background: Canvas !important;
+    color: CanvasText !important;
+    box-shadow: none !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    break-after: avoid !important;
+    page-break-after: avoid !important;
+  }
+  .sz-a4-sheet * {
+    color: inherit !important;
+    background: transparent !important;
+    box-shadow: none !important;
   }
   .sz-a4-row {
-    flex: 1 1 0;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 0;
+    flex: 1 1 0 !important;
+    min-height: 0 !important;
+    display: grid !important;
+    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+    gap: 0 !important;
   }
-  .sz-a4-panel {
-    height: 100%;
-    border-radius: 0;
-    padding: 10pt;
-    justify-content: space-between;
+  .sz-a4-sheet .sz-a4-panel {
+    box-sizing: border-box !important;
+    height: 100% !important;
+    min-height: 0 !important;
+    border: 0.5pt dashed GrayText !important;
+    border-radius: 0 !important;
+    outline: none !important;
+    box-shadow: none !important;
+    padding: 10pt !important;
+    justify-content: space-between !important;
+    color-scheme: light !important;
+    background: Canvas !important;
+    color: CanvasText !important;
+  }
+  .sz-a4-sheet .sz-a4-panel-inner {
+    height: 100% !important;
+    justify-content: space-between !important;
   }
   .sz-a4-panel--inverted .sz-a4-panel-inner {
     transform: rotate(180deg);
   }
+  .sz-a4-sheet .sz-a4-slit-outer {
+    border-top: 0.5pt dotted GrayText !important;
+  }
+  .sz-a4-sheet .sz-a4-slit-cut {
+    border-top: 1.5pt dashed CanvasText !important;
+    color: CanvasText !important;
+  }
   .sz-a4-print-caption {
-    display: block;
+    display: block !important;
     font-size: 9pt;
     line-height: 1.35;
     text-align: center;
+  }
+  .sz-a4-sheet .sz-print-hide,
+  .sz-print-hide {
+    display: none !important;
   }
 }
 `;
@@ -125,6 +188,34 @@ function phaseAtSecond(elapsedSeconds: number): BreathingPhase {
   if (elapsedSeconds < 4) return "inhale";
   if (elapsedSeconds < 6) return "hold";
   return "exhale";
+}
+
+function copyTextWithExecCommandFallback(text: string): boolean {
+  if (
+    typeof document === "undefined" ||
+    !document.body ||
+    typeof document.execCommand !== "function"
+  ) {
+    return false;
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  textarea.style.pointerEvents = "none";
+  textarea.style.left = "-9999px";
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    textarea.remove();
+  }
 }
 
 function prefersReducedMotionNow(): boolean {
@@ -244,8 +335,8 @@ export function SundayZineSection({
     [referenceDay],
   );
   const skillCommand = useMemo(
-    () => buildLocalSkillPrompt(weekLabel),
-    [weekLabel],
+    () => buildLocalSkillPrompt(weekLabel, moments),
+    [moments, weekLabel],
   );
 
   const zine = useMemo(
@@ -292,7 +383,7 @@ export function SundayZineSection({
         prev.tenantId === tenantId
           ? prev.moments
           : readStoredZineMoments(tenantId);
-      const next = [moment, ...base];
+      const next = [moment, ...base].slice(0, MAX_STORED_MOMENTS);
       writeStoredZineMoments(tenantId, next);
       return { moments: next, tenantId };
     });
@@ -469,8 +560,18 @@ export function SundayZineSection({
         return;
       }
     } catch {
-      // Fall through to honest inline copy guidance.
+      // Fall through to execCommand fallback or inline copy guidance.
     }
+
+    if (copyTextWithExecCommandFallback(skillCommand)) {
+      setStatusMessage({
+        text: t(m.sundayZineCommandCopied),
+        tone: "neutral",
+      });
+      return;
+    }
+
+    setPreviewOpen(true);
     setStatusMessage({
       text: t(m.sundayZineCommandFallback),
       tone: "neutral",
@@ -684,7 +785,7 @@ export function SundayZineSection({
             </span>
           </div>
           <ul className="mt-2 flex flex-col gap-2">
-            {moments.slice(0, 6).map((item) => (
+            {moments.map((item) => (
               <li
                 className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-app-border bg-app-surface px-3 py-2.5"
                 key={item.id}

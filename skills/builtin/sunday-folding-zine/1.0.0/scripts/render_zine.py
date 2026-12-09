@@ -28,6 +28,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -126,6 +127,7 @@ class PanelSpec:
     caption: str
     image_path: str | None
     motif: str
+    image_bytes: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +176,10 @@ def validate_output_path(output_arg: str) -> str:
     """Validate --output path and return a resolved target path."""
     trimmed = _reject_unsafe_path_chars(output_arg, "output path")
     candidate = Path(trimmed)
+    if candidate.suffix.lower() != ".pdf":
+        raise SecurityError(
+            f"output path must end with .pdf: {candidate.name or trimmed}"
+        )
     if candidate.is_symlink():
         raise SecurityError("output path must not be a symlink")
     if candidate.exists() and candidate.is_dir():
@@ -190,8 +196,51 @@ def validate_output_path(output_arg: str) -> str:
     return final_path
 
 
-def validate_asset_path(image_arg: str, asset_root: str | None) -> str:
-    """Validate an image reference and enforce confinement under --asset-root."""
+def _read_bounded_local_image(resolved_path: str) -> bytes:
+    """Open a resolved image with O_NOFOLLOW + fstat and read bounded bytes."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(resolved_path, flags)
+    except OSError as exc:
+        raise SecurityError(
+            f"image file cannot be opened safely: {resolved_path}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SecurityError(
+                f"image path is not a regular file: {resolved_path}"
+            )
+        if st.st_size <= 0 or st.st_size > MAX_IMAGE_BYTES:
+            raise SecurityError(
+                f"image size out of allowed bounds: {st.st_size} bytes"
+            )
+        chunks: list[bytes] = []
+        remaining = MAX_IMAGE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if len(data) <= 0 or len(data) > MAX_IMAGE_BYTES:
+        raise SecurityError(
+            f"image size out of allowed bounds: {len(data)} bytes"
+        )
+    return data
+
+
+def validate_and_load_asset(
+    image_arg: str, asset_root: str | None
+) -> tuple[str, bytes]:
+    """Validate an image under --asset-root and return (resolved_path, bytes)."""
     trimmed = _reject_unsafe_path_chars(image_arg, "image path")
     if not asset_root or not str(asset_root).strip():
         raise SecurityError("asset_root is required when panel images are specified")
@@ -213,14 +262,16 @@ def validate_asset_path(image_arg: str, asset_root: str | None) -> str:
         raise SecurityError("image path escapes asset_root") from exc
     if common != root_real:
         raise SecurityError(f"image path escapes asset_root: {trimmed}")
-    if not os.path.isfile(resolved):
-        raise SecurityError(f"image file does not exist: {trimmed}")
     ext = Path(resolved).suffix.lower()
     if ext not in ALLOWED_IMAGE_EXTENSIONS:
         raise SecurityError(f"unsupported image extension: {ext}")
-    size_bytes = os.path.getsize(resolved)
-    if size_bytes <= 0 or size_bytes > MAX_IMAGE_BYTES:
-        raise SecurityError(f"image size out of allowed bounds: {size_bytes} bytes")
+    data = _read_bounded_local_image(resolved)
+    return resolved, data
+
+
+def validate_asset_path(image_arg: str, asset_root: str | None) -> str:
+    """Validate an image reference and enforce confinement under --asset-root."""
+    resolved, _ = validate_and_load_asset(image_arg, asset_root)
     return resolved
 
 
@@ -268,8 +319,11 @@ def load_zine_spec(input_path: str, asset_root: str | None) -> ZineSpec:
             continue
         raw_image = entry.get("image")
         validated_image: str | None = None
+        validated_image_bytes: bytes | None = None
         if raw_image is not None and str(raw_image).strip():
-            validated_image = validate_asset_path(str(raw_image), asset_root)
+            validated_image, validated_image_bytes = validate_and_load_asset(
+                str(raw_image), asset_root
+            )
         raw_motif = sanitize_text(entry.get("motif"), 24).lower()
         motif = (
             raw_motif
@@ -283,6 +337,7 @@ def load_zine_spec(input_path: str, asset_root: str | None) -> ZineSpec:
             caption=sanitize_text(entry.get("caption"), 320),
             image_path=validated_image,
             motif=motif,
+            image_bytes=validated_image_bytes,
         )
 
     return ZineSpec(
@@ -490,9 +545,14 @@ def _draw_panel_image_or_motif(
     pdf.roundRect(x, y, width, height, 4, stroke=1, fill=1)
     pdf.restoreState()
 
-    if panel and panel.image_path:
+    if panel and (panel.image_bytes is not None or panel.image_path):
+        image_data = (
+            panel.image_bytes
+            if panel.image_bytes is not None
+            else _read_bounded_local_image(panel.image_path or "")
+        )
         try:
-            reader = ImageReader(panel.image_path)
+            reader = ImageReader(io.BytesIO(image_data))
             img_w, img_h = reader.getSize()
             if img_w > 0 and img_h > 0:
                 pad = 6.0
@@ -683,7 +743,9 @@ def _draw_single_panel(
     pdf.line(content_x, top_y - 14, content_x + content_w, top_y - 14)
     pdf.restoreState()
 
-    has_moment = panel is not None and bool(panel.title or panel.caption or panel.image_path)
+    has_moment = panel is not None and bool(
+        panel.title or panel.caption or panel.image_path or panel.image_bytes
+    )
     if has_moment and panel is not None:
         _draw_panel_image_or_motif(
             pdf,
