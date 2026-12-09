@@ -219,6 +219,7 @@ data class CoreScopeDto(
     @SerialName("active_endpoint") val activeEndpoint: String? = null,
     @SerialName("relay_encrypted") val relayEncrypted: Boolean = false,
     @SerialName("tenant_id") val tenantId: String? = null,
+    val identity: CurrentIdentityDto? = null,
     @SerialName("needs_you_available") val needsYouAvailable: Boolean = false,
     @SerialName("needs_you_counts") val needsYouCounts: NeedsYouInboxCountsDto = NeedsYouInboxCountsDto(),
     @SerialName("pending_decision_count") val pendingDecisionCount: Int = 0,
@@ -279,6 +280,8 @@ data class RoomListItemDto(
     val description: String? = null,
     @SerialName("created_by") val createdBy: ActorRefDto = ActorRefDto(),
     @SerialName("direct_peer") val directPeer: ActorRefDto? = null,
+    @SerialName("parent_room_id") val parentRoomId: String? = null,
+    @SerialName("root_message_id") val rootMessageId: String? = null,
     @SerialName("member_preview") val memberPreview: List<ActorRefDto> = emptyList(),
     @SerialName("latest_message") val latestMessage: LatestMessageSummaryDto? = null,
     @SerialName("latest_room_seq") val latestRoomSeq: Long = 0L,
@@ -409,6 +412,9 @@ data class MessageDto(
     val card: DecisionCardDto? = null,
     @SerialName("card_title") val cardTitle: String? = null,
     @SerialName("card_kind") val cardKind: String? = null,
+    val reactions: List<MessageReactionDto> = emptyList(),
+    @SerialName("reply_to_message_id") val replyToMessageId: String? = null,
+    val thread: MessageThreadSummaryDto? = null,
     @SerialName("created_at") val createdAt: String = "",
 )
 

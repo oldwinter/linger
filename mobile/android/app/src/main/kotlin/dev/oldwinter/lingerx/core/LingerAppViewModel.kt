@@ -25,6 +25,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -53,7 +54,11 @@ enum class RootTab(val index: Int) {
 sealed interface AppRoute {
     data object Connect : AppRoute
     data class Main(val tab: RootTab = RootTab.ROOMS) : AppRoute
-    data class RoomChat(val roomId: String) : AppRoute
+    data class RoomChat(
+        val roomId: String,
+        val parentRoomId: String? = null,
+        val parentRoomName: String? = null,
+    ) : AppRoute
     data class Voice(val roomId: String, val roomName: String, val agentId: String) : AppRoute
     data class RunWatch(val roomId: String, val runId: String, val fromChat: Boolean = false) : AppRoute
     data class Search(val returnTab: RootTab = RootTab.LIBRARY, val initialQuery: String = "") : AppRoute
@@ -155,6 +160,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         strings = { resId -> appString(resId) },
         onHostSwitched = { clearPerHostCaches() },
         onSignedOut = { clearPerHostCaches(); resetToConnect() },
+    )
+
+    /** Wave 2 chat actions: uploads, reactions, pins, forward, threads, attachment share. */
+    val chatActions = ChatActionsController(
+        scope = viewModelScope,
+        isNativeCoreActive = { _uiState.value.nativeCoreActive },
+        refreshScopes = { scopes -> refreshScopes(scopes) },
     )
 
     private fun seedLocalDemoCaches(seed: LingerUiState) {
@@ -524,7 +536,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(route = AppRoute.Search(returnTab, initialQuery.trim())) }
     }
 
-    fun openRoom(roomId: String) {
+    fun openRoom(
+        roomId: String,
+        parentRoomId: String? = null,
+        parentRoomName: String? = null,
+    ) {
         val state = _uiState.value
         val activeVoiceRoute = state.route as? AppRoute.Voice
         val preservedMinimized = if (activeVoiceRoute != null && state.activeVoiceSession != null) {
@@ -542,10 +558,16 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         roomDetailsCache[roomId] = seededDetail
         demoUnreadOverrides.remove(roomId)
 
+        val targetRoute = AppRoute.RoomChat(
+            roomId = roomId,
+            parentRoomId = parentRoomId,
+            parentRoomName = parentRoomName,
+        )
+
         if (!state.nativeCoreActive || isLocalDemoRoom(roomId)) {
             _uiState.update {
                 it.copy(
-                    route = AppRoute.RoomChat(roomId),
+                    route = targetRoute,
                     activeRoomDetail = seededDetail,
                     minimizedVoice = preservedMinimized,
                 )
@@ -556,11 +578,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
         _uiState.update {
             it.copy(
-                route = AppRoute.RoomChat(roomId),
+                route = targetRoute,
                 activeRoomDetail = seededDetail,
                 minimizedVoice = preservedMinimized,
             )
         }
+        chatActions.loadPins(roomId)
         viewModelScope.launch(Dispatchers.IO) {
             CoreBridge.dispatch("rooms.loadMessages", buildJsonObject {
                 put("room_id", roomId)
@@ -705,7 +728,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 true
             }
             is AppRoute.RoomChat -> {
-                _uiState.update { it.copy(route = AppRoute.Main(RootTab.ROOMS)) }
+                val parentId = route.parentRoomId
+                if (!parentId.isNullOrBlank()) {
+                    openRoom(parentId)
+                } else {
+                    _uiState.update { it.copy(route = AppRoute.Main(RootTab.ROOMS)) }
+                }
                 true
             }
             is AppRoute.Search -> {
@@ -970,14 +998,24 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         })
     }
 
-    fun sendMessage(roomId: String, text: String) {
+    fun sendMessage(roomId: String, text: String, uploadIds: List<String> = emptyList()) {
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
+        val cleanUploads = uploadIds.map { it.trim() }.filter { it.isNotEmpty() }
+        if (trimmed.isEmpty() && cleanUploads.isEmpty()) return
         demoUnreadOverrides.remove(roomId)
 
         if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
             val timestamp = currentLocalHHmm()
             localMsgSeq += 1
+            val previewAttachments = cleanUploads.mapIndexed { idx, id ->
+                MessageAttachmentDto(
+                    documentId = "doc_$id",
+                    documentVersionId = "dv_$id",
+                    filename = "attachment_${idx + 1}",
+                    mediaType = "application/octet-stream",
+                    sizeBytes = 1024L,
+                )
+            }
             val msg = MessageDto(
                 id = "msg_local_$localMsgSeq",
                 tenantId = _uiState.value.core.tenantId ?: "ten_demo",
@@ -991,18 +1029,20 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 ),
                 messageKind = "conversation",
                 rawMessage = trimmed,
+                attachments = previewAttachments,
                 createdAt = timestamp,
             )
             val updatedList = localMessages[roomId].orEmpty() + msg
             localMessages[roomId] = updatedList
             _uiState.update { st ->
+                val summaryText = trimmed.ifBlank { "[${previewAttachments.size} attachment(s)]" }
                 val rooms = st.roomsScope.rooms.map { rm ->
                     if (rm.id == roomId) {
                         rm.copy(
                             latestMessage = LatestMessageSummaryDto(
                                 id = msg.id,
                                 roomSeq = localMsgSeq,
-                                rawMessage = trimmed,
+                                rawMessage = summaryText,
                                 author = msg.author,
                                 createdAt = timestamp,
                             ),
@@ -1041,6 +1081,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         dispatchAsync("rooms.sendMessage", buildJsonObject {
             put("room_id", roomId)
             put("text", trimmed)
+            if (cleanUploads.isNotEmpty()) {
+                put("upload_ids", buildJsonArray { cleanUploads.forEach { add(JsonPrimitive(it)) } })
+            }
         }, scopes = listOf("rooms", "room:$roomId"))
     }
 

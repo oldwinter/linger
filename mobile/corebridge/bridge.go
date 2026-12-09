@@ -826,7 +826,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		if msg, ok, err := r.demoSendMessage(p.RoomID, p.Text); ok {
+		if msg, ok, err := r.demoSendMessageWithUploads(p.RoomID, p.Text, p.UploadIDs); ok {
 			if err != nil {
 				return nil, "INVALID_PAYLOAD", err
 			}
@@ -1464,6 +1464,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"text": text, "locale": i18n.ActiveLocale()}, "", nil
 
 	default:
+		if data, code, handled, err := r.dispatchChatAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
 		return nil, "UNKNOWN_ACTION", fmt.Errorf("corebridge: unknown action %q", actionType)
 	}
 }

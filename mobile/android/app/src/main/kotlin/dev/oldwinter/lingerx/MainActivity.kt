@@ -61,6 +61,7 @@ import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RootTab
+import dev.oldwinter.lingerx.core.currentActorId
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
 import dev.oldwinter.lingerx.ui.components.TownToastBar
@@ -81,7 +82,11 @@ import java.util.Locale
 private sealed interface TopLevelDestination {
     data object Connect : TopLevelDestination
     data object Main : TopLevelDestination
-    data class RoomChat(val roomId: String) : TopLevelDestination
+    data class RoomChat(
+        val roomId: String,
+        val parentRoomId: String? = null,
+        val parentRoomName: String? = null,
+    ) : TopLevelDestination
     data class Voice(val roomId: String, val roomName: String, val agentId: String) : TopLevelDestination
     data class RunWatch(val roomId: String, val runId: String) : TopLevelDestination
     data class Search(val initialQuery: String) : TopLevelDestination
@@ -395,7 +400,11 @@ private fun rememberActiveToast(
 private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) {
     is AppRoute.Connect -> TopLevelDestination.Connect
     is AppRoute.Main -> TopLevelDestination.Main
-    is AppRoute.RoomChat -> TopLevelDestination.RoomChat(roomId = roomId)
+    is AppRoute.RoomChat -> TopLevelDestination.RoomChat(
+        roomId = roomId,
+        parentRoomId = parentRoomId,
+        parentRoomName = parentRoomName,
+    )
     is AppRoute.Voice -> TopLevelDestination.Voice(
         roomId = roomId,
         roomName = roomName,
@@ -492,6 +501,21 @@ private fun LingerRootRouter(
                     )
                 }
 
+                from is TopLevelDestination.RoomChat && to is TopLevelDestination.RoomChat -> {
+                    val forward = to.parentRoomId != null
+                    ContentTransform(
+                        targetContentEnter = slideInHorizontally(
+                            animationSpec = tween(durationMillis = 230, easing = FastOutSlowInEasing),
+                            initialOffsetX = { if (forward) (it * 0.28f).toInt() else -(it * 0.14f).toInt() },
+                        ) + fadeIn(tween(170)),
+                        initialContentExit = slideOutHorizontally(
+                            animationSpec = tween(durationMillis = 230, easing = FastOutSlowInEasing),
+                            targetOffsetX = { if (forward) -(it * 0.14f).toInt() else (it * 0.28f).toInt() },
+                        ) + fadeOut(tween(170)),
+                        targetContentZIndex = z,
+                    )
+                }
+
                 from is TopLevelDestination.RoomChat && to is TopLevelDestination.Main -> {
                     ContentTransform(
                         targetContentEnter = slideInHorizontally(
@@ -583,6 +607,22 @@ private fun LingerRootRouter(
                     onMarkRead = { viewModel.markRoomRead(dest.roomId) },
                     onOpenRunWatch = { runId -> viewModel.openRunWatch(dest.roomId, runId) },
                     returnKeySends = state.core.composerReturnSends || state.core.prefs.composerReturnSends,
+                    chatActions = viewModel.chatActions,
+                    rooms = state.roomsScope.rooms,
+                    currentActorId = state.core.currentActorId(),
+                    parentRoomId = dest.parentRoomId,
+                    parentRoomName = dest.parentRoomName,
+                    onOpenThread = { threadRoomId ->
+                        viewModel.openRoom(
+                            roomId = threadRoomId,
+                            parentRoomId = dest.roomId,
+                            parentRoomName = detail.room?.name ?: dest.roomId,
+                        )
+                    },
+                    onOpenParentRoom = { parentId -> viewModel.openRoom(parentId) },
+                    onSendMessageWithUploads = { text, uploadIds ->
+                        viewModel.sendMessage(dest.roomId, text, uploadIds)
+                    },
                     onShowToast = { msg, actionLabel, onAction ->
                         viewModel.showToast(
                             message = msg,

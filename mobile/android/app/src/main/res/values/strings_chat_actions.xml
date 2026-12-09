@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Message long-press action sheet & reactions -->
+    <string name="chat_actions_sheet_title">Message actions</string>
+    <string name="chat_actions_long_press_hint">Message actions</string>
+    <string name="chat_actions_react_a11y">React with %1$s</string>
+    <string name="chat_actions_reaction_pill_a11y">Reaction %1$s, %2$d</string>
+    <string name="chat_actions_reply_thread">Reply in thread</string>
+    <string name="chat_actions_pin_message">Pin message</string>
+    <string name="chat_actions_unpin_message">Unpin message</string>
+    <string name="chat_actions_forward_message">Forward</string>
+    <string name="chat_actions_copy_text">Copy text</string>
+    <string name="chat_actions_pinned_toast">Message pinned</string>
+    <string name="chat_actions_unpinned_toast">Message unpinned</string>
+    <string name="chat_actions_action_failed">Action failed. Try again.</string>
+
+    <!-- Forward room picker -->
+    <string name="chat_actions_forward_title">Forward to room</string>
+    <string name="chat_actions_forward_empty">No other rooms available</string>
+    <string name="chat_actions_forwarded_toast">Forwarded to %1$s</string>
+    <string name="chat_actions_forward_direct_subtitle">Direct</string>
+    <string name="chat_actions_forward_group_subtitle">%1$d members</string>
+
+    <!-- Threads -->
+    <string name="chat_actions_thread_title">Thread</string>
+    <string name="chat_actions_thread_in">In %1$s</string>
+    <string name="chat_actions_thread_back_parent">Back to %1$s</string>
+    <string name="chat_actions_thread_reply_one">1 reply</string>
+    <string name="chat_actions_thread_replies">%1$d replies</string>
+    <string name="chat_actions_thread_open_a11y">Open thread</string>
+
+    <!-- Composer photo & file uploads -->
+    <string name="chat_actions_uploading">Uploading...</string>
+    <string name="chat_actions_upload_failed">Upload failed</string>
+    <string name="chat_actions_upload_too_large">File exceeds 25 MB limit</string>
+    <string name="chat_actions_upload_read_failed">Couldn\'t read selected file</string>
+    <string name="chat_actions_upload_cancel_a11y">Cancel upload %1$s</string>
+    <string name="chat_actions_upload_remove_a11y">Remove attachment %1$s</string>
+    <string name="chat_actions_upload_retry_a11y">Retry upload %1$s</string>
+    <string name="chat_actions_attach_photo_subtitle">Choose from gallery</string>
+    <string name="chat_actions_attach_file_subtitle">Choose document or file</string>
+
+    <!-- Attachment download & share -->
+    <string name="chat_actions_share_attachment">Share</string>
+    <string name="chat_actions_share_attachment_a11y">Share %1$s</string>
+    <string name="chat_actions_share_chooser_title">Share attachment</string>
+    <string name="chat_actions_share_failed">Couldn\'t download attachment</string>
+    <string name="chat_actions_share_unavailable">Sharing requires an active host connection</string>
+</resources>

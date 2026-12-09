@@ -67,11 +67,14 @@ fun MessageAttachments(
     muted: Color,
     tileBackground: Color,
     modifier: Modifier = Modifier,
+    onShareAttachment: ((MessageAttachmentDto) -> Unit)? = null,
+    sharingAttachmentIds: Set<String> = emptySet(),
 ) {
     var lightbox by remember { mutableStateOf<Pair<MessageAttachmentDto, ImageBitmap?>?>(null) }
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         attachments.forEach { att ->
             val path = att.contentPath
+            val attKey = att.documentVersionId.ifBlank { att.documentId }
             if (att.isImage && path != null) {
                 AttachmentImage(
                     attachment = att,
@@ -81,16 +84,30 @@ fun MessageAttachments(
                     onOpen = { bitmap -> lightbox = att to bitmap },
                 )
             } else {
-                AttachmentFileRow(attachment = att, ink = ink, muted = muted, tileBackground = tileBackground)
+                AttachmentFileRow(
+                    attachment = att,
+                    ink = ink,
+                    muted = muted,
+                    tileBackground = tileBackground,
+                    isSharing = attKey in sharingAttachmentIds,
+                    onShare = if (onShareAttachment != null && path != null) {
+                        { onShareAttachment(att) }
+                    } else {
+                        null
+                    },
+                )
             }
         }
     }
     lightbox?.let { (att, preview) ->
         att.contentPath?.let { url ->
+            val attKey = att.documentVersionId.ifBlank { att.documentId }
             AttachmentLightbox(
                 url = url,
                 filename = att.filename,
                 preview = preview,
+                isSharing = attKey in sharingAttachmentIds,
+                onShare = onShareAttachment?.let { share -> { share(att) } },
                 onDismiss = { lightbox = null },
             )
         }
@@ -171,15 +188,33 @@ private fun AttachmentFileRow(
     ink: Color,
     muted: Color,
     tileBackground: Color,
+    isSharing: Boolean = false,
+    onShare: (() -> Unit)? = null,
 ) {
     val detail = listOf(attachment.mediaType.trim(), formatAttachmentSize(attachment.sizeBytes))
         .filter { it.isNotEmpty() }
         .joinToString(" · ")
+    val shareLabel = stringResource(
+        R.string.chat_actions_share_attachment_a11y,
+        attachment.filename.ifBlank { attachment.documentId },
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .background(tileBackground)
+            .then(
+                if (onShare != null) {
+                    Modifier.clickable(
+                        enabled = !isSharing,
+                        role = Role.Button,
+                        onClickLabel = shareLabel,
+                        onClick = onShare,
+                    )
+                } else {
+                    Modifier
+                },
+            )
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -206,6 +241,22 @@ private fun AttachmentFileRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        if (onShare != null) {
+            if (isSharing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 1.8.dp,
+                    color = muted,
+                )
+            } else {
+                TownIcon(
+                    resId = R.drawable.ic_town_send_up,
+                    contentDescription = shareLabel,
+                    size = 15.dp,
+                    tint = muted,
+                )
+            }
+        }
     }
 }
 
@@ -215,6 +266,8 @@ private fun AttachmentLightbox(
     url: String,
     filename: String,
     preview: ImageBitmap?,
+    isSharing: Boolean = false,
+    onShare: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     var full by remember(url) { mutableStateOf(AttachmentImageLoader.cached(url, ATTACHMENT_FULL_MAX_SIDE)) }
@@ -269,16 +322,42 @@ private fun AttachmentLightbox(
             } else {
                 CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp, color = Color.White)
             }
-            TownCompactIconButton(
-                iconRes = R.drawable.ic_town_close,
-                contentDescription = stringResource(R.string.attachment_lightbox_close_a11y),
-                tint = Color.White,
-                onClick = onDismiss,
+            Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .statusBarsPadding()
                     .padding(8.dp),
-            )
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (onShare != null) {
+                    if (isSharing) {
+                        Box(
+                            modifier = Modifier.size(TownTheme.spacing.touchTarget),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White,
+                            )
+                        }
+                    } else {
+                        TownCompactIconButton(
+                            iconRes = R.drawable.ic_town_send_up,
+                            contentDescription = stringResource(R.string.chat_actions_share_attachment_a11y, filename),
+                            tint = Color.White,
+                            onClick = onShare,
+                        )
+                    }
+                }
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_close,
+                    contentDescription = stringResource(R.string.attachment_lightbox_close_a11y),
+                    tint = Color.White,
+                    onClick = onDismiss,
+                )
+            }
         }
     }
 }
