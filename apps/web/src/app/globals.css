@@ -3191,7 +3191,12 @@ a[href][aria-disabled="true"],
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-markdown
-  :is(:not(pre) > code, pre) {
+  :not(pre)
+  > code,
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-markdown
+  > pre {
   background: hsl(0 0% 100% / 0.14);
   color: inherit;
 }
@@ -3199,7 +3204,12 @@ a[href][aria-disabled="true"],
 .room-message-card[data-current-actor="true"]
   .room-message-bubble[data-bot-bubble="true"]
   .message-markdown
-  :is(:not(pre) > code, pre) {
+  :not(pre)
+  > code,
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bot-bubble="true"]
+  .message-markdown
+  > pre {
   background: var(--bot-bubble-code-bg, hsl(0 0% 100% / 0.14));
   color: inherit;
 }

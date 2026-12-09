@@ -458,6 +458,20 @@
   text-decoration: underline;
 }
 
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-markdown
+  a,
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bot-bubble="true"]
+  .message-markdown
+  a {
+  text-decoration: underline;
+  text-decoration-color: currentColor;
+  text-decoration-thickness: from-font;
+  text-underline-offset: 2px;
+}
+
 .message-markdown strong,
 .message-markdown b {
   font-weight: 580;
@@ -620,6 +634,12 @@ button.agent-mention:focus-visible {
 
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
+  .message-markdown
+  .message-code-block
+  pre,
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bot-bubble="true"]
+  .message-markdown
   .message-code-block
   pre {
   background: transparent;

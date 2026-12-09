@@ -41,6 +41,27 @@ function contrastRatio(bgHex: string, fgHex: string): number {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
+function compositeRgbaOverHex(rgba: string, bgHex: string): string {
+  const match =
+    /^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)$/u.exec(
+      rgba.trim(),
+    );
+  if (!match) {
+    throw new Error(`Expected rgba() codeBg, received: ${rgba}`);
+  }
+  const [br, bg, bb] = parseRgb(bgHex);
+  const r = Number(match[1]);
+  const g = Number(match[2]);
+  const b = Number(match[3]);
+  const alpha = Number(match[4]);
+  const toHex = (value: number) =>
+    Math.max(0, Math.min(255, Math.round(value)))
+      .toString(16)
+      .padStart(2, "0")
+      .toUpperCase();
+  return `#${toHex(br * (1 - alpha) + r * alpha)}${toHex(bg * (1 - alpha) + g * alpha)}${toHex(bb * (1 - alpha) + b * alpha)}`;
+}
+
 describe("bot-bubble-theme", () => {
   it("resolves target bot from direct peer, mentioned agent, or reference segment", () => {
     const fox = {
@@ -103,6 +124,50 @@ describe("bot-bubble-theme", () => {
         expect(
           ratio,
           `${key} (${color}) in ${theme} mode -> bg=${palette!.background} text=${palette!.text} ratio=${ratio.toFixed(2)}`,
+        ).toBeGreaterThanOrEqual(4.5);
+        const compositedCodeHex = compositeRgbaOverHex(
+          palette!.codeBg,
+          palette!.background,
+        );
+        const codeRatio = contrastRatio(compositedCodeHex, palette!.text);
+        expect(
+          codeRatio,
+          `${key} (${color}) inline code in ${theme} mode -> codeBg=${palette!.codeBg} composited=${compositedCodeHex} text=${palette!.text} ratio=${codeRatio.toFixed(2)}`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
+  it("maintains WCAG AA inline-code contrast for pastel, mid-tone, and extreme custom colors in both light and dark modes", () => {
+    const customColors = [
+      "#356B70",
+      "#BA4734",
+      "#E6D1CE",
+      "#FFFFFF",
+      "#000000",
+      "#777777",
+      "#808080",
+      "#00FF00",
+      "#FFFF00",
+      "#FF00FF",
+    ];
+    for (const color of customColors) {
+      for (const theme of ["light", "dark"] as const) {
+        const palette = computeBotBubblePalette(color, theme);
+        expect(palette).toBeDefined();
+        const textRatio = contrastRatio(palette!.background, palette!.text);
+        expect(
+          textRatio,
+          `${color} text in ${theme} mode -> bg=${palette!.background} text=${palette!.text} ratio=${textRatio.toFixed(2)}`,
+        ).toBeGreaterThanOrEqual(4.5);
+        const compositedCodeHex = compositeRgbaOverHex(
+          palette!.codeBg,
+          palette!.background,
+        );
+        const codeRatio = contrastRatio(compositedCodeHex, palette!.text);
+        expect(
+          codeRatio,
+          `${color} inline code in ${theme} mode -> codeBg=${palette!.codeBg} composited=${compositedCodeHex} text=${palette!.text} ratio=${codeRatio.toFixed(2)}`,
         ).toBeGreaterThanOrEqual(4.5);
       }
     }
