@@ -20,7 +20,7 @@ import {
   modelPackagesRoot,
 } from "../model-packages.js";
 import { mirrorHome } from "../paths.js";
-import { readOMLXRuntimeDescriptor } from "../memory/local-retrieval-client.js";
+import { readLocalArenaOmlxDescriptor } from "../local-arena/omlx-runtime.js";
 import {
   assertLoopbackUrl,
   DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
@@ -104,7 +104,10 @@ export function resolveCompanionLocalLlmEnv(
   }
 
   if (descriptorFile) {
-    const descriptor = readOMLXRuntimeDescriptor(descriptorFile);
+    const descriptor = readLocalArenaOmlxDescriptor(
+      descriptorFile,
+      assertLoopbackUrl,
+    );
     if (descriptor?.baseUrl) {
       try {
         assertLoopbackUrl(descriptor.baseUrl);

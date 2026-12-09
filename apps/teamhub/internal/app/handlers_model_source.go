@@ -303,7 +303,7 @@ func (a *App) switchLocalComputerModelSource(c *gin.Context) {
 		targetRuntime     string
 		targetModel       string
 		effort            string
-		effectiveDirectPi = directPi
+		effectiveDirectPi bool
 		runAgentSwitch    = true
 	)
 	if skipHostApply {

@@ -221,6 +221,33 @@ function parseDescriptorContent(
 }
 
 /**
+ * Reads and validates a single snapshot of the daemon-managed `omlx-runtime.json`
+ * v1 descriptor, rejecting symlinks, oversized files, and non-loopback URLs.
+ */
+export function readLocalArenaOmlxDescriptor(
+  descriptorPath: string | undefined,
+  assertLoopback: (rawUrl: string) => URL,
+): LocalArenaOmlxDescriptor | undefined {
+  const trimmed = descriptorPath?.trim() ?? "";
+  if (!trimmed || hasControlChars(trimmed)) return undefined;
+  try {
+    const stat = lstatSync(trimmed);
+    if (
+      stat.isSymbolicLink() ||
+      !stat.isFile() ||
+      stat.size <= 0 ||
+      stat.size > MAX_OMLX_DESCRIPTOR_BYTES
+    ) {
+      return undefined;
+    }
+    const raw = readFileSync(trimmed, "utf8");
+    return parseDescriptorContent(raw, assertLoopback).descriptor;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Cooldown-gated `mtime` watcher for `omlx-runtime.json` so arena callers pick
  * up daemon restarts, fallback ports, and API key rotation without disk churn.
  */
