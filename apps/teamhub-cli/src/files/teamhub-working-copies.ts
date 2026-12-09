@@ -18,8 +18,9 @@ export class TeamHubFileError extends Error {
     readonly code: string,
     message: string,
     readonly details: Readonly<Record<string, string>> = {},
+    cause?: unknown,
   ) {
-    super(message);
+    super(message, cause !== undefined ? { cause } : undefined);
   }
 }
 
@@ -209,7 +210,16 @@ export class TeamHubWorkingCopies {
   ): Promise<TeamHubFileBase> {
     const filePath = this.#files.normalize(targetPath);
     const current = await this.#files.inspect(filePath);
-    const previous = await this.#readBase(filePath);
+    let previous: TeamHubFileBase | undefined;
+    let skipReceiptWrite = false;
+    try {
+      previous = await this.#readBase(filePath);
+    } catch (error) {
+      if (!options?.ignoreReceiptWriteError?.(error)) {
+        throw error;
+      }
+      skipReceiptWrite = true;
+    }
     if (current && current.sha256 !== previous?.sha256) {
       throw new TeamHubFileError(
         "file_exists",
@@ -225,11 +235,13 @@ export class TeamHubWorkingCopies {
       currentSha256: current?.sha256 ?? null,
       files: this.#files,
     });
-    try {
-      await this.#writeBase(filePath, base);
-    } catch (error) {
-      if (!options?.ignoreReceiptWriteError?.(error)) {
-        throw error;
+    if (!skipReceiptWrite) {
+      try {
+        await this.#writeBase(filePath, base);
+      } catch (error) {
+        if (!options?.ignoreReceiptWriteError?.(error)) {
+          throw error;
+        }
       }
     }
     return base;
@@ -306,8 +318,8 @@ export class TeamHubWorkingCopies {
     let content: Uint8Array | null;
     try {
       content = await this.#stateFiles.read(recordName(filePath), 1 << 20);
-    } catch {
-      throw stateError();
+    } catch (error) {
+      throw stateError(error);
     }
     if (!content) return undefined;
     try {
@@ -362,10 +374,12 @@ function verifyContent(content: Uint8Array, expected: string) {
     );
   }
 }
-const stateError = () =>
+const stateError = (cause?: unknown) =>
   new TeamHubFileError(
     "state_unavailable",
     "Host working-copy state is missing or corrupt; publication stopped",
+    {},
+    cause,
   );
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);

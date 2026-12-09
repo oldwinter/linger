@@ -268,8 +268,8 @@ export function createHostTeamHubWorkingCopyStateFiles(input: {
                 throw error;
             });
           }
-          const child = await open(relative, flags).catch(() => {
-            throw invalidStateDirectory();
+          const child = await open(relative, flags).catch((error: unknown) => {
+            throw invalidStateDirectory(error);
           });
           handles.push(child);
           const { dev, ino } = await child.stat({ bigint: true });
@@ -598,10 +598,12 @@ const invalidWindowsSegment = (segment: string): boolean =>
   /[. ]$/u.test(segment) ||
   isWindowsReservedName(segment);
 
-const invalidStateDirectory = () =>
+const invalidStateDirectory = (cause?: unknown) =>
   new TeamHubFileError(
     "state_unavailable",
     "TeamHub working-copy metadata is unavailable",
+    {},
+    cause,
   );
 
 const invalidEntry = () =>

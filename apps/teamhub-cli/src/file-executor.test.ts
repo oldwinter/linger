@@ -885,4 +885,138 @@ describe("independent CLI local files", () => {
       await chmod(nsDir, 0o700);
     }
   });
+
+  it("reports target-directory write failures during docs get as unwritable without leaking temporary filenames", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    const f = await fixture();
+    const lockedDir = path.join(f.cwd, "locked-target");
+    await mkdir(lockedDir, { mode: 0o700 });
+    const target = path.join(lockedDir, "report.md");
+    const body = "# locked\n";
+    f.fetcher.mockResolvedValueOnce(
+      new Response(body, {
+        headers: {
+          "x-content-sha256": digest(body),
+          "x-document-version-id": "rev_locked",
+          "x-document-read-only": "true",
+          "x-document-filename": Buffer.from("report.md").toString("base64url"),
+        },
+      }),
+    );
+    await chmod(lockedDir, 0o500);
+    try {
+      await expect(
+        executeFileCommand(
+          {
+            route: "docs/get",
+            body: { name: "document_locked", target_path: target },
+          },
+          f.client,
+          async () => {},
+        ),
+      ).rejects.toMatchObject({
+        code: "invalid_input",
+        message: "A local file could not be written.",
+        details: {
+          issues: [
+            {
+              path: "file",
+              code: "unwritable",
+              message: `${target}: permission denied.`,
+            },
+          ],
+        },
+      });
+    } finally {
+      await chmod(lockedDir, 0o700);
+    }
+  });
+
+  it("falls back cleanly on docs get --format html when pre-existing state namespace directory is inaccessible during base read", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    const f = await fixture();
+    const stateRoot = path.join(f.cwd, "inaccessible-state");
+    const firstFile = path.join(f.cwd, "first.html");
+    const htmlA = "<p>first</p>";
+    f.fetcher.mockResolvedValueOnce(
+      new Response(htmlA, {
+        headers: {
+          "x-content-sha256": digest(htmlA),
+          "x-document-version-id": "rev_1",
+          "x-document-read-only": "true",
+          "x-document-filename":
+            Buffer.from("first.html").toString("base64url"),
+        },
+      }),
+    );
+    await executeFileCommand(
+      {
+        route: "docs/get",
+        body: { name: "document_a", target_path: firstFile, format: "html" },
+      },
+      f.client,
+      async () => {},
+      undefined,
+      stateRoot,
+    );
+
+    const filesDir = path.join(stateRoot, ".teamhub", "files");
+    const namespaces = await readdir(filesDir);
+    const nsDir = path.join(filesDir, namespaces[0]!);
+    await chmod(nsDir, 0o000);
+    try {
+      // Existing file must still be protected (fail closed with file_exists).
+      f.fetcher.mockClear();
+      await expect(
+        executeFileCommand(
+          {
+            route: "docs/get",
+            body: {
+              name: "document_a",
+              target_path: firstFile,
+              format: "html",
+            },
+          },
+          f.client,
+          async () => {},
+          undefined,
+          stateRoot,
+        ),
+      ).rejects.toMatchObject({ code: "file_exists" });
+      expect(f.fetcher).not.toHaveBeenCalled();
+
+      // Fresh target path downloads once without save_command.
+      const secondFile = path.join(f.cwd, "second.html");
+      const htmlB = "<p>second</p>";
+      f.fetcher.mockResolvedValueOnce(
+        new Response(htmlB, {
+          headers: {
+            "x-content-sha256": digest(htmlB),
+            "x-document-version-id": "rev_2",
+            "x-document-read-only": "true",
+            "x-document-filename":
+              Buffer.from("second.html").toString("base64url"),
+          },
+        }),
+      );
+      const emit = vi.fn<(result: Record<string, unknown>) => Promise<void>>(
+        async () => {},
+      );
+      await executeFileCommand(
+        {
+          route: "docs/get",
+          body: { name: "document_b", target_path: secondFile, format: "html" },
+        },
+        f.client,
+        emit,
+        undefined,
+        stateRoot,
+      );
+      expect(await readFile(secondFile, "utf8")).toBe(htmlB);
+      expect(f.fetcher).toHaveBeenCalledTimes(1);
+      expect(emit.mock.calls[0]![0]).not.toHaveProperty("save_command");
+    } finally {
+      await chmod(nsDir, 0o700);
+    }
+  });
 });

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -173,6 +173,121 @@ describe("command errors name what to fix", () => {
     expect(file.stderr).toMatch(
       /Issue: --output: unwritable: .*cli\.errors\.test\.ts: not a directory\./u,
     );
+  });
+
+  it("rejects directory targets and unwritable output directories for docs get before network access", async () => {
+    const dirTarget = await mkdtemp(path.join(tmpdir(), "teamhub-dir-target-"));
+    roots.push(dirTarget);
+
+    const existingDir = await run([
+      "docs",
+      "get",
+      "document_abc",
+      "-o",
+      dirTarget,
+    ]);
+    expect(existingDir.code).toBe(2);
+    expect(existingDir.fetcher).not.toHaveBeenCalled();
+    expect(existingDir.stderr).toContain(
+      "teamhub: invalid_input: The -o path could not be written.",
+    );
+    expect(existingDir.stderr).toContain(
+      `Issue: -o: unwritable: ${dirTarget}: is a directory.`,
+    );
+
+    const trailingSlash = await run([
+      "docs",
+      "get",
+      "document_abc",
+      "--output",
+      "missing-dir/",
+    ]);
+    expect(trailingSlash.code).toBe(2);
+    expect(trailingSlash.fetcher).not.toHaveBeenCalled();
+    expect(trailingSlash.stderr).toContain(
+      "teamhub: invalid_input: The --output path could not be written.",
+    );
+    expect(trailingSlash.stderr).toContain(
+      "Issue: --output: unwritable: missing-dir/: is a directory.",
+    );
+
+    const workDir = await mkdtemp(path.join(tmpdir(), "teamhub-doc-dir-cwd-"));
+    roots.push(workDir);
+    await mkdir(path.join(workDir, "document_abc"));
+    const stderrDefaultDir: string[] = [];
+    const fetcherDefaultDir = vi.fn<typeof fetch>();
+    const defaultDirCode = await runCli(["docs", "get", "document_abc"], {
+      cwd: workDir,
+      env: writeCliConfig(path.join(workDir, "config"), {
+        scope: { kind: "room", id: "room_fixture" },
+      }),
+      fetch: fetcherDefaultDir,
+      stdout: () => {},
+      stderr: (text) => {
+        stderrDefaultDir.push(text);
+      },
+    });
+    expect(defaultDirCode).toBe(2);
+    expect(fetcherDefaultDir).not.toHaveBeenCalled();
+    expect(stderrDefaultDir.join("")).toContain(
+      "teamhub: invalid_input: A local file could not be written.",
+    );
+    expect(stderrDefaultDir.join("")).toContain(
+      "Issue: file: unwritable: document_abc: is a directory.",
+    );
+
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+
+    const lockedOut = path.join(dirTarget, "locked-out");
+    await mkdir(lockedOut, { mode: 0o700 });
+    const lockedCwd = path.join(dirTarget, "locked-cwd");
+    await mkdir(lockedCwd, { mode: 0o700 });
+    const configDir = path.join(dirTarget, "cfg");
+    const env = writeCliConfig(configDir, {
+      scope: { kind: "room", id: "room_fixture" },
+    });
+    await chmod(lockedOut, 0o500);
+    await chmod(lockedCwd, 0o500);
+    try {
+      const readOnlyFlag = await run([
+        "docs",
+        "get",
+        "document_abc",
+        "-o",
+        path.join(lockedOut, "out.md"),
+      ]);
+      expect(readOnlyFlag.code).toBe(2);
+      expect(readOnlyFlag.fetcher).not.toHaveBeenCalled();
+      expect(readOnlyFlag.stderr).toContain(
+        "teamhub: invalid_input: The -o path could not be written.",
+      );
+      expect(readOnlyFlag.stderr).toContain(
+        `Issue: -o: unwritable: ${lockedOut}: permission denied.`,
+      );
+
+      const stderrLockedCwd: string[] = [];
+      const fetcherLockedCwd = vi.fn<typeof fetch>();
+      const lockedCwdCode = await runCli(["docs", "get", "document_abc"], {
+        cwd: lockedCwd,
+        env,
+        fetch: fetcherLockedCwd,
+        stdout: () => {},
+        stderr: (text) => {
+          stderrLockedCwd.push(text);
+        },
+      });
+      expect(lockedCwdCode).toBe(2);
+      expect(fetcherLockedCwd).not.toHaveBeenCalled();
+      expect(stderrLockedCwd.join("")).toContain(
+        "teamhub: invalid_input: A local file could not be written.",
+      );
+      expect(stderrLockedCwd.join("")).toContain(
+        "Issue: file: unwritable: .: permission denied.",
+      );
+    } finally {
+      await chmod(lockedOut, 0o700);
+      await chmod(lockedCwd, 0o700);
+    }
   });
 
   it("replaces TeamHub's prose with the code's template but keeps its issues", async () => {
