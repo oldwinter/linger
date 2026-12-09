@@ -137,6 +137,19 @@ function formatBytes(bytes: number | undefined): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
+const timestampFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getTimestampFormatter(locale: string): Intl.DateTimeFormat {
+  const existing = timestampFormatters.get(locale);
+  if (existing) return existing;
+  const created = new Intl.DateTimeFormat(locale, {
+    dateStyle: "short",
+    timeStyle: "medium",
+  });
+  timestampFormatters.set(locale, created);
+  return created;
+}
+
 function formatTimestamp(
   iso: string | undefined,
   locale: string,
@@ -145,10 +158,7 @@ function formatTimestamp(
   const parsed = Date.parse(iso);
   if (!Number.isFinite(parsed)) return iso;
   try {
-    return new Intl.DateTimeFormat(locale, {
-      dateStyle: "short",
-      timeStyle: "medium",
-    }).format(new Date(parsed));
+    return getTimestampFormatter(locale).format(new Date(parsed));
   } catch {
     return iso;
   }
@@ -283,7 +293,6 @@ export function AboutSettingsPage() {
   const [pathError, setPathError] = useState<string | null>(null);
   const [mirrorDraft, setMirrorDraft] = useState("");
   const [feedDraft, setFeedDraft] = useState("");
-  const [draftsSeeded, setDraftsSeeded] = useState(false);
 
   const updatesHeadingId = useId();
   const channelLabelId = useId();
@@ -296,6 +305,7 @@ export function AboutSettingsPage() {
     const aboutApi = host.about;
     const updateApi = host.update;
     let active = true;
+    let draftsSeeded = false;
 
     const refreshAbout = () => {
       if (typeof aboutApi?.getInfo !== "function") return;
@@ -304,13 +314,11 @@ export function AboutSettingsPage() {
         .then((next) => {
           if (!active || !next) return;
           setAboutInfo(next);
-          setDraftsSeeded((already) => {
-            if (!already) {
-              setMirrorDraft(next.updateMirrorUrl ?? "");
-              setFeedDraft(next.customUpdateFeedUrl ?? "");
-            }
-            return true;
-          });
+          if (!draftsSeeded) {
+            draftsSeeded = true;
+            setMirrorDraft(next.updateMirrorUrl ?? "");
+            setFeedDraft(next.customUpdateFeedUrl ?? "");
+          }
         })
         .catch(() => undefined);
     };
@@ -575,10 +583,10 @@ export function AboutSettingsPage() {
     : [];
 
   const mirrorDirty =
-    draftsSeeded &&
+    Boolean(aboutInfo) &&
     mirrorDraft.trim() !== (aboutInfo?.updateMirrorUrl ?? "").trim();
   const feedDirty =
-    draftsSeeded &&
+    Boolean(aboutInfo) &&
     feedDraft.trim() !== (aboutInfo?.customUpdateFeedUrl ?? "").trim();
 
   return (
@@ -808,8 +816,8 @@ export function AboutSettingsPage() {
                 role="progressbar"
               >
                 <div
-                  className="h-full rounded-full bg-foreground transition-[width] duration-200"
-                  style={{ width: `${dlPercent ?? 15}%` }}
+                  className="h-full w-full origin-left rounded-full bg-foreground transition-transform duration-200"
+                  style={{ transform: `scaleX(${(dlPercent ?? 15) / 100})` }}
                 />
               </div>
             ) : null}
