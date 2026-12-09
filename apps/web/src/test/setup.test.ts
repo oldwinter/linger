@@ -3,6 +3,7 @@ import { render, screen } from "@testing-library/react";
 import { createElement } from "react";
 import { describe, expect, it, vi } from "vitest";
 
+import { defineGlobalProperty } from "./global-properties";
 import { assertRealTimerGlobalsForTest } from "./setup";
 
 const SETUP_WRAPPED = Symbol.for("linger.test.setupWrapped");
@@ -242,5 +243,69 @@ describe("Motion frame loop continuity across tests", () => {
     expect(
       await screen.findByText("Notice", {}, { timeout: 1_000 }),
     ).toBeInTheDocument();
+  });
+});
+
+describe("shared jsdom clipboard and execCommand descriptor isolation", () => {
+  it("leaks read-only document.execCommand and navigator.clipboard via raw Object.defineProperty without restoring", () => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: vi.fn(() => true),
+    });
+    expect(
+      Object.getOwnPropertyDescriptor(document, "execCommand")?.writable,
+    ).toBe(false);
+    expect(
+      Object.getOwnPropertyDescriptor(navigator, "clipboard")?.writable,
+    ).toBe(false);
+  });
+
+  it("restores clean document.execCommand and navigator.clipboard descriptors before the next test", () => {
+    expect(
+      Object.getOwnPropertyDescriptor(document, "execCommand"),
+    ).toBeUndefined();
+    expect(
+      Object.getOwnPropertyDescriptor(navigator, "clipboard"),
+    ).toBeUndefined();
+
+    // Direct assignment must not throw TypeError from an earlier read-only leak.
+    const fallbackCopy = vi.fn(() => true);
+    document.execCommand = fallbackCopy;
+    expect(document.execCommand("copy")).toBe(true);
+    expect(fallbackCopy).toHaveBeenCalledWith("copy");
+  });
+
+  it("restores layered defineGlobalProperty overrides for navigator.clipboard and document.execCommand", () => {
+    const firstWriteText = vi.fn(async () => undefined);
+    defineGlobalProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: firstWriteText },
+      writable: true,
+    });
+    defineGlobalProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+      writable: true,
+    });
+    defineGlobalProperty(document, "execCommand", {
+      configurable: true,
+      value: vi.fn(() => true),
+      writable: true,
+    });
+    expect(navigator.clipboard).toBeUndefined();
+    expect(document.execCommand("copy")).toBe(true);
+  });
+
+  it("leaves no own clipboard or execCommand descriptors after layered defineGlobalProperty cleanup", () => {
+    expect(
+      Object.getOwnPropertyDescriptor(document, "execCommand"),
+    ).toBeUndefined();
+    expect(
+      Object.getOwnPropertyDescriptor(navigator, "clipboard"),
+    ).toBeUndefined();
   });
 });

@@ -15,10 +15,22 @@ const SETUP_WRAPPED = Symbol.for("linger.test.setupWrapped");
 // Shared per-worker handle registry so every test file loading this setup can
 // cancel undrained jsdom animation frames at teardown.
 const ANIMATION_FRAME_TRACKER = Symbol.for("linger.test.animationFrameTracker");
+// Initial own property descriptors for shared jsdom clipboard/execCommand
+// globals, captured once per worker before any test file can mutate them.
+const INITIAL_CLIPBOARD_DESCRIPTORS = Symbol.for(
+  "linger.test.initialClipboardDescriptors",
+);
 
 interface AnimationFrameTracker {
   pending: Map<number, FrameRequestCallback>;
   rawCancel: typeof cancelAnimationFrame;
+}
+
+interface SavedGlobalDescriptor {
+  label: string;
+  target: object;
+  key: PropertyKey;
+  descriptor: PropertyDescriptor | undefined;
 }
 
 // Tests assert the Room timing diagnostics, which are off by default in browsers.
@@ -161,9 +173,97 @@ if (!(SETUP_WRAPPED in vi.waitFor)) {
 const initialHeadNodes =
   typeof document === "undefined" ? [] : [...document.head.childNodes];
 const initialUrl = typeof window === "undefined" ? "" : window.location.href;
+const initialClipboardDescriptors: SavedGlobalDescriptor[] =
+  typeof document === "undefined"
+    ? []
+    : ((
+        globalThis as {
+          [INITIAL_CLIPBOARD_DESCRIPTORS]?: SavedGlobalDescriptor[];
+        }
+      )[INITIAL_CLIPBOARD_DESCRIPTORS] ??= [
+        {
+          label: "document.execCommand",
+          target: document,
+          key: "execCommand",
+          descriptor: Object.getOwnPropertyDescriptor(document, "execCommand"),
+        },
+        {
+          label: "Document.prototype.execCommand",
+          target: Document.prototype,
+          key: "execCommand",
+          descriptor: Object.getOwnPropertyDescriptor(
+            Document.prototype,
+            "execCommand",
+          ),
+        },
+        {
+          label: "navigator.clipboard",
+          target: navigator,
+          key: "clipboard",
+          descriptor: Object.getOwnPropertyDescriptor(navigator, "clipboard"),
+        },
+        {
+          label: "Navigator.prototype.clipboard",
+          target: Navigator.prototype,
+          key: "clipboard",
+          descriptor: Object.getOwnPropertyDescriptor(
+            Navigator.prototype,
+            "clipboard",
+          ),
+        },
+      ]);
 
-function resetDocumentGlobals() {
-  if (typeof document === "undefined") return;
+function samePropertyDescriptor(
+  left: PropertyDescriptor | undefined,
+  right: PropertyDescriptor | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.value === right.value &&
+    left.get === right.get &&
+    left.set === right.set &&
+    left.writable === right.writable &&
+    left.enumerable === right.enumerable &&
+    left.configurable === right.configurable
+  );
+}
+
+// Restores shared jsdom clipboard/execCommand descriptors even if a test
+// mutated them with raw Object.defineProperty without defineGlobalProperty.
+function restoreSharedClipboardDescriptors(): string[] {
+  const unrecoverable: string[] = [];
+  for (const {
+    label,
+    target,
+    key,
+    descriptor,
+  } of initialClipboardDescriptors) {
+    const current = Object.getOwnPropertyDescriptor(target, key);
+    if (samePropertyDescriptor(current, descriptor)) continue;
+    try {
+      if (descriptor) {
+        Object.defineProperty(target, key, descriptor);
+      } else if (!Reflect.deleteProperty(target, key)) {
+        unrecoverable.push(label);
+      }
+    } catch {
+      unrecoverable.push(label);
+    }
+  }
+  return unrecoverable;
+}
+
+function assertSharedClipboardDescriptorsRestored(unrecoverable: string[]) {
+  if (unrecoverable.length === 0) return;
+  throw new Error(
+    `This test left a non-configurable ${unrecoverable.join(", ")} property on the shared jsdom environment. ` +
+      "Use defineGlobalProperty() from @/test/global-properties instead of Object.defineProperty().",
+  );
+}
+
+function resetDocumentGlobals(): string[] {
+  if (typeof document === "undefined") return [];
   // A test may stub storage with a plain object; vi.stubGlobal restores the
   // real one afterwards, which that test never wrote to.
   for (const storage of [localStorage, sessionStorage]) {
@@ -183,6 +283,7 @@ function resetDocumentGlobals() {
   if (window.location.href !== initialUrl) {
     window.history.replaceState(null, "", initialUrl);
   }
+  return restoreSharedClipboardDescriptors();
 }
 
 // The worker's real timer functions, captured by the first file to load this
@@ -305,7 +406,7 @@ afterEach(() => {
     // would pause every later file's queries in this worker.
     focusManager.setFocused(undefined);
     onlineManager.setOnline(true);
-    resetDocumentGlobals();
+    const unrecoverableClipboardGlobals = resetDocumentGlobals();
     resetComposerAttachmentDraftsForTest();
     // The language, theme, and active toasts are module state shared within a worker.
     resetLanguageForTest();
@@ -319,6 +420,7 @@ afterEach(() => {
     } finally {
       cancelPendingAnimationFrames();
     }
+    assertSharedClipboardDescriptorsRestored(unrecoverableClipboardGlobals);
     assertNoUnhandledTestRoutes();
   }
 });

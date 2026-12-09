@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import { defineGlobalProperty } from "@/test/global-properties";
 
 import type {
   ReadOnlyKnowledgeSource,
@@ -327,9 +328,10 @@ describe("WikiLintStrip", () => {
 
     cleanup();
     const writeText = vi.fn(async () => undefined);
-    Object.defineProperty(navigator, "clipboard", {
+    defineGlobalProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText },
+      writable: true,
     });
 
     render(
@@ -347,14 +349,16 @@ describe("WikiLintStrip", () => {
 
     // Synchronous hidden textarea + document.execCommand("copy") fallback when clipboard API is unavailable.
     cleanup();
-    Object.defineProperty(navigator, "clipboard", {
+    defineGlobalProperty(navigator, "clipboard", {
       configurable: true,
       value: undefined,
+      writable: true,
     });
     const execCommand = vi.fn(() => true);
-    Object.defineProperty(document, "execCommand", {
+    defineGlobalProperty(document, "execCommand", {
       configurable: true,
       value: execCommand,
+      writable: true,
     });
 
     render(
