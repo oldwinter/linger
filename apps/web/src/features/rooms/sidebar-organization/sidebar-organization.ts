@@ -54,17 +54,31 @@ export function activityTimestamp(room: TeamHubRoomListItem): number {
   return Number.isFinite(value) ? value : 0;
 }
 
+function effectiveActivityTimestamp(
+  room: TeamHubRoomListItem,
+  latestActivityByRoomId?: ReadonlyMap<string, number>,
+): number {
+  const base = activityTimestamp(room);
+  const rolledUp = latestActivityByRoomId?.get(room.id) ?? 0;
+  return rolledUp > base ? rolledUp : base;
+}
+
 function compareByRecentActivity(
   left: TeamHubRoomListItem,
   right: TeamHubRoomListItem,
+  latestActivityByRoomId?: ReadonlyMap<string, number>,
 ): number {
-  return activityTimestamp(right) - activityTimestamp(left);
+  return (
+    effectiveActivityTimestamp(right, latestActivityByRoomId) -
+    effectiveActivityTimestamp(left, latestActivityByRoomId)
+  );
 }
 
 function compareByPinnedOrder(
   left: TeamHubRoomListItem,
   right: TeamHubRoomListItem,
   pinnedIndex: ReadonlyMap<string, number>,
+  latestActivityByRoomId?: ReadonlyMap<string, number>,
 ): number {
   const leftRank = pinnedIndex.get(left.id);
   const rightRank = pinnedIndex.get(right.id);
@@ -77,7 +91,7 @@ function compareByPinnedOrder(
   if (leftRank !== undefined && rightRank === undefined) return 1;
   return (
     (right.pinned_at ?? "").localeCompare(left.pinned_at ?? "") ||
-    compareByRecentActivity(left, right)
+    compareByRecentActivity(left, right, latestActivityByRoomId)
   );
 }
 
@@ -85,6 +99,7 @@ function compareByManualOrder(
   left: TeamHubRoomListItem,
   right: TeamHubRoomListItem,
   manualIndex: ReadonlyMap<string, number>,
+  latestActivityByRoomId?: ReadonlyMap<string, number>,
 ): number {
   const leftRank = manualIndex.get(left.id);
   const rightRank = manualIndex.get(right.id);
@@ -94,7 +109,7 @@ function compareByManualOrder(
   // Ordered rooms keep their locked slots; brand-new unranked rooms append cleanly.
   if (leftRank !== undefined) return -1;
   if (rightRank !== undefined) return 1;
-  return compareByRecentActivity(left, right);
+  return compareByRecentActivity(left, right, latestActivityByRoomId);
 }
 
 function compareByRunningPriority(
@@ -133,6 +148,7 @@ export function summarizeSectionActivity(
   rooms: readonly TeamHubRoomListItem[],
   runningRoomIds: ReadonlySet<string>,
   runningTasksByRoom: ReadonlyMap<string, readonly TenantRunningTask[]>,
+  extraUnreadByRoomId?: ReadonlyMap<string, number>,
 ): SidebarSectionSummary {
   let unreadCount = 0;
   let hasMentions = false;
@@ -142,10 +158,9 @@ export function summarizeSectionActivity(
 
   for (const room of rooms) {
     if (room.unread_mention_count > 0) hasMentions = true;
-    unreadCount += Math.max(
-      room.unread_message_count,
-      room.unread_mention_count,
-    );
+    unreadCount +=
+      Math.max(room.unread_message_count, room.unread_mention_count) +
+      (extraUnreadByRoomId?.get(room.id) ?? 0);
     const tasks = runningTasksByRoom.get(room.id) ?? [];
     for (const task of tasks) {
       seenTaskIds.add(task.task_id);
@@ -173,14 +188,18 @@ export function summarizeSectionActivity(
  */
 export function buildSidebarSections({
   activeActivityRoomIds,
+  extraUnreadByRoomId,
   filterMode,
+  latestActivityByRoomId,
   organization,
   rooms,
   runningRoomIds,
   runningTasksByRoom,
 }: {
   activeActivityRoomIds: ReadonlySet<string>;
+  extraUnreadByRoomId?: ReadonlyMap<string, number>;
   filterMode: RoomFilterMode;
+  latestActivityByRoomId?: ReadonlyMap<string, number>;
   organization: RoomSidebarOrganization;
   rooms: readonly TeamHubRoomListItem[];
   runningRoomIds: ReadonlySet<string>;
@@ -246,14 +265,14 @@ export function buildSidebarSections({
         const aPinned = a.pinned_at ? 1 : 0;
         const bPinned = b.pinned_at ? 1 : 0;
         if (aPinned !== bPinned) return bPinned - aPinned;
-        return compareByRecentActivity(a, b);
+        return compareByRecentActivity(a, b, latestActivityByRoomId);
       },
     ),
   );
 
   pinnedRooms.sort((left, right) => {
     const pinnedCompare = (a: TeamHubRoomListItem, b: TeamHubRoomListItem) =>
-      compareByPinnedOrder(a, b, pinnedIndex);
+      compareByPinnedOrder(a, b, pinnedIndex, latestActivityByRoomId);
     if (organization.sortMode === "running-first") {
       return compareByRunningPriority(
         left,
@@ -269,7 +288,12 @@ export function buildSidebarSections({
   const sortDefaultBucket = (items: TeamHubRoomListItem[]) => {
     items.sort((left, right) => {
       if (organization.sortMode === "manual") {
-        return compareByManualOrder(left, right, manualIndex);
+        return compareByManualOrder(
+          left,
+          right,
+          manualIndex,
+          latestActivityByRoomId,
+        );
       }
       if (organization.sortMode === "running-first") {
         return compareByRunningPriority(
@@ -277,10 +301,10 @@ export function buildSidebarSections({
           right,
           activeActivityRoomIds,
           runningTasksByRoom,
-          compareByRecentActivity,
+          (a, b) => compareByRecentActivity(a, b, latestActivityByRoomId),
         );
       }
-      return compareByRecentActivity(left, right);
+      return compareByRecentActivity(left, right, latestActivityByRoomId);
     });
   };
   sortDefaultBucket(groupRooms);
@@ -315,6 +339,7 @@ export function buildSidebarSections({
       sectionRooms,
       runningRoomIds,
       runningTasksByRoom,
+      extraUnreadByRoomId,
     ),
   });
 
@@ -348,7 +373,7 @@ export function buildSidebarSections({
       const manualCompare = (a: TeamHubRoomListItem, b: TeamHubRoomListItem) =>
         (roomIndex.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
           (roomIndex.get(b.id) ?? Number.MAX_SAFE_INTEGER) ||
-        compareByRecentActivity(a, b);
+        compareByRecentActivity(a, b, latestActivityByRoomId);
       if (organization.sortMode === "running-first") {
         return compareByRunningPriority(
           left,

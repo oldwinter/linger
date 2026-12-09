@@ -22,8 +22,11 @@ export function roomFilterRows(
   activeRoomId: string | undefined,
   mode: RoomFilterMode,
   runningRoomIds?: ReadonlySet<string>,
+  extraUnreadRoomIds?: ReadonlySet<string>,
 ): TeamHubRoomListItem[] {
-  if (mode === "unread") return unreadRoomRows(rooms, activeRoomId, true);
+  if (mode === "unread") {
+    return unreadRoomRows(rooms, activeRoomId, true, extraUnreadRoomIds);
+  }
   if (mode === "mentions") return mentionRoomRows(rooms, activeRoomId);
   if (mode === "running") {
     return runningRoomRows(rooms, activeRoomId, runningRoomIds);
@@ -36,13 +39,15 @@ export function unreadRoomRows(
   rooms: readonly TeamHubRoomListItem[],
   activeRoomId: string | undefined,
   unreadOnly: boolean,
+  extraUnreadRoomIds?: ReadonlySet<string>,
 ): TeamHubRoomListItem[] {
   if (!unreadOnly) return [...rooms];
   return rooms.filter(
     (room) =>
       room.id === activeRoomId ||
       room.unread_message_count > 0 ||
-      room.unread_mention_count > 0,
+      room.unread_mention_count > 0 ||
+      Boolean(extraUnreadRoomIds?.has(room.id)),
   );
 }
 

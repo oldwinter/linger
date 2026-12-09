@@ -6,6 +6,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -576,15 +577,29 @@ describe("Side Chat UI", () => {
     });
   });
 
-  it("omits Close all Side Chats from Main chat context menu when only archived Side Chats exist", async () => {
+  it("hides SideChatStrip on Main chat when only archived Side Chats exist and omits Close all while viewing an archived Side Chat", async () => {
     const archived = makeSideChat({
       id: "room_sc_arch",
       title: "Archived note",
       archived_at: "2026-12-06T02:00:00Z",
     });
 
-    renderStrip({
+    const first = renderStrip({
       currentRoom: makeRoom(),
+      sideChats: [archived],
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("side-chat-strip")).not.toBeInTheDocument();
+    });
+    first.unmount();
+
+    renderStrip({
+      currentRoom: makeRoom({
+        id: archived.id,
+        name: archived.title,
+        side_chat_of_room_id: "room_dm_1",
+        archived_at: archived.archived_at,
+      }),
       sideChats: [archived],
     });
 
@@ -1127,7 +1142,7 @@ describe("Side Chat UI", () => {
       }
     });
 
-    it("hides the top-right + Side Chat button when only archived Side Chats exist", async () => {
+    it("hides SideChatStrip, keeps + Side Chat in header, and exposes archived Side Chats in header menu when only archived Side Chats exist", async () => {
       const router = await renderDirectRoomSurface({
         sideChats: [
           makeSideChat({
@@ -1140,12 +1155,20 @@ describe("Side Chat UI", () => {
         ],
       });
       try {
-        expect(await screen.findByTestId("side-chat-strip")).toBeVisible();
-        expect(screen.getByTestId("side-chat-archived-toggle")).toBeVisible();
-        expect(screen.getByTestId("side-chat-strip-add")).toBeVisible();
         expect(
-          screen.queryByTestId("side-chat-create-button"),
-        ).not.toBeInTheDocument();
+          await screen.findByTestId("side-chat-create-button"),
+        ).toBeVisible();
+        expect(screen.queryByTestId("side-chat-strip")).not.toBeInTheDocument();
+
+        fireEvent.click(
+          screen.getByRole("button", { name: "More actions for Codex" }),
+        );
+        const menu = await screen.findByRole("menu", {
+          name: "More actions for Codex",
+        });
+        expect(
+          within(menu).getByRole("menuitem", { name: /Archived \(1\)/ }),
+        ).toBeVisible();
       } finally {
         router.dispose();
       }

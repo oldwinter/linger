@@ -37,6 +37,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { needsYouInboxQueryKey } from "./action-center/use-needs-you-inbox";
+import { tenantSideChatsQueryKey } from "./side-chat/side-chat-queries";
 import {
   anotherMeQueryKey,
   isTenantTeamHubQuery,
@@ -110,10 +111,16 @@ async function applyRoomEvent(
       ? queryClient.invalidateQueries({ queryKey: roomQueriesKey(tenantId) })
       : undefined,
     roomDirectoryEventKinds.has(event.event_type)
-      ? refreshQueriesInBackground(queryClient, {
-          exact: true,
-          queryKey: tenantRoomsQueryKey(tenantId),
-        })
+      ? Promise.all([
+          refreshQueriesInBackground(queryClient, {
+            exact: true,
+            queryKey: tenantRoomsQueryKey(tenantId),
+          }),
+          refreshQueriesInBackground(queryClient, {
+            exact: true,
+            queryKey: tenantSideChatsQueryKey(tenantId),
+          }),
+        ])
       : undefined,
     // A message or Run status change updates the Tenant's Room activity
     // immediately so the sidebar stays aligned with active Room Runs.
@@ -121,6 +128,7 @@ async function applyRoomEvent(
     event.event_type === "agent_run.status_changed"
       ? refreshActiveQueries(queryClient, [
           tenantRoomActivityQueryKey(tenantId),
+          tenantSideChatsQueryKey(tenantId),
           needsYouInboxQueryKey(tenantId),
         ])
       : undefined,
@@ -147,6 +155,10 @@ async function applyInvalidation(
         refreshQueriesInBackground(queryClient, {
           exact: true,
           queryKey: tenantRoomsQueryKey(tenantId),
+        }),
+        refreshQueriesInBackground(queryClient, {
+          exact: true,
+          queryKey: tenantSideChatsQueryKey(tenantId),
         }),
         refreshQueriesInBackground(queryClient, {
           exact: true,
@@ -181,6 +193,7 @@ async function applyInvalidation(
     case "room-run-status":
       await refreshActiveQueries(queryClient, [
         tenantRoomActivityQueryKey(tenantId),
+        tenantSideChatsQueryKey(tenantId),
         needsYouInboxQueryKey(tenantId),
       ]);
       return;

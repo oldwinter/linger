@@ -1054,11 +1054,37 @@ function RoomHeader({
     ...roomSideChatsQueryOptions(client, tenantId, room.id, true),
     enabled: canCreateSideChat && !isSideChat,
   });
+  const allSideChats = sideChatsQuery.data?.items ?? [];
+  const activeSideChats = allSideChats.filter((item) => !item.archived_at);
+  const archivedSideChats = allSideChats.filter((item) =>
+    Boolean(item.archived_at),
+  );
   const showHeaderSideChatButton =
     canCreateSideChat &&
     !isSideChat &&
     !sideChatsQuery.isPending &&
-    (sideChatsQuery.data?.items.length ?? 0) === 0;
+    activeSideChats.length === 0;
+  const archivedSideChatsMenuAction =
+    !isSideChat && activeSideChats.length === 0 && archivedSideChats.length > 0
+      ? [
+          {
+            children: archivedSideChats.map((item) => ({
+              label: item.title,
+              onSelect: () => {
+                void navigate(
+                  `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.id)}/chat`,
+                );
+              },
+            })),
+            icon: <Icon icon={Archive02Icon} size={14} />,
+            label: t(sideChatMessages.archivedToggle, {
+              count: archivedSideChats.length,
+            }),
+            separatorBefore: true,
+            voiceRisk: "never" as const,
+          },
+        ]
+      : [];
   const isArchived = Boolean(room.archived_at);
   const canManageArchive = currentActorIsOwner && isArchivableRoom(room);
   const headerPeer =
@@ -1341,6 +1367,7 @@ function RoomHeader({
                 ]
               : []),
             ...roomActions,
+            ...archivedSideChatsMenuAction,
             ...(canManageArchive
               ? [
                   {
