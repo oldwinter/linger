@@ -782,3 +782,137 @@ func TestMonthKeysInRangeSpansMonthAndYearBoundaries(t *testing.T) {
 		t.Fatalf("monthKeysInRange mid-month=%v want [2026-06]", midKeys)
 	}
 }
+
+func TestBuildSnapshotClearsStaleQuotaCanceledTasksAndResolvedErrors(t *testing.T) {
+	now := time.Date(2026, 12, 10, 2, 30, 0, 0, time.UTC)
+	futureReset := now.Add(48 * time.Hour)
+	oldQuotaAt := now.Add(-6 * time.Hour)
+	newerOKAt := now.Add(-10 * time.Minute)
+	recentFailAt := now.Add(-5 * time.Minute)
+	resolvedAt := now.Add(-1 * time.Minute)
+
+	snap := BuildSnapshot(SnapshotInput{
+		Now: now,
+		Agents: []AgentProfile{
+			{ActorID: "actor_zombie_quota", DisplayName: "ZombieQuota"},
+			{ActorID: "actor_recovered_quota", DisplayName: "RecoveredQuota"},
+			{ActorID: "actor_working_quota", DisplayName: "WorkingQuota"},
+			{ActorID: "actor_canceled_task", DisplayName: "CanceledTask"},
+			{ActorID: "actor_resolved_err", DisplayName: "ResolvedErr"},
+			{ActorID: "actor_unmanaged_wip", DisplayName: "UnmanagedWIP"},
+		},
+		WorkItems: []WorkItemSignal{
+			{
+				ID:                  "wi_zombie",
+				Title:               "Stopped while waiting",
+				State:               "waiting",
+				TaskExecutionStatus: "canceled",
+				WakeSource:          taskexecution.QuotaWakeSource,
+				WaitReason:          taskexecution.FormatQuotaWaitReason("antigravity", futureReset),
+				AssigneeActorIDs:    []string{"actor_zombie_quota"},
+				UpdatedAt:           oldQuotaAt,
+			},
+			{
+				ID:                      "wi_recovered",
+				Title:                   "Old quota pause superseded by healthy runs",
+				State:                   "waiting",
+				TaskExecutionStatus:     "idle",
+				TaskExecutionReasonCode: taskexecution.QuotaStopReasonCode,
+				WakeSource:              taskexecution.QuotaWakeSource,
+				WaitReason:              taskexecution.FormatQuotaWaitReason("antigravity", futureReset),
+				AssigneeActorIDs:        []string{"actor_recovered_quota"},
+				UpdatedAt:               oldQuotaAt,
+			},
+			{
+				ID:                      "wi_working_old_quota",
+				Title:                   "Old quota pause while running another task",
+				State:                   "waiting",
+				TaskExecutionStatus:     "idle",
+				TaskExecutionReasonCode: taskexecution.QuotaStopReasonCode,
+				WakeSource:              taskexecution.QuotaWakeSource,
+				WaitReason:              taskexecution.FormatQuotaWaitReason("antigravity", futureReset),
+				AssigneeActorIDs:        []string{"actor_working_quota"},
+				UpdatedAt:               oldQuotaAt,
+			},
+			{
+				ID:                  "wi_canceled",
+				Title:               "Canceled managed task",
+				State:               "in_progress",
+				TaskExecutionStatus: "canceled",
+				AssigneeActorIDs:    []string{"actor_canceled_task"},
+				UpdatedAt:           oldQuotaAt,
+			},
+			{
+				ID:                  "wi_resolved",
+				Title:               "Resolved after earlier offline failure",
+				State:               "resolved",
+				TaskExecutionStatus: "failed",
+				AssigneeActorIDs:    []string{"actor_resolved_err"},
+				UpdatedAt:           resolvedAt,
+			},
+			{
+				ID:               "wi_issue_wip",
+				Title:            "Unmanaged in-progress issue",
+				State:            "in_progress",
+				AssigneeActorIDs: []string{"actor_unmanaged_wip"},
+				UpdatedAt:        now.Add(-2 * time.Minute),
+			},
+		},
+		Runs: []RunSignal{
+			{
+				RunID:        "run_ok_after_quota",
+				AgentActorID: "actor_recovered_quota",
+				Status:       "succeeded",
+				FinishedAt:   &newerOKAt,
+				CreatedAt:    newerOKAt.Add(-time.Minute),
+				UpdatedAt:    newerOKAt,
+			},
+			{
+				RunID:           "run_active_now",
+				AgentActorID:    "actor_working_quota",
+				WorkItemID:      "wi_active_new",
+				Status:          "running",
+				VisibilityTitle: "Active Cycle #19 fix",
+				CreatedAt:       now.Add(-2 * time.Minute),
+				UpdatedAt:       now.Add(-5 * time.Second),
+			},
+			{
+				RunID:        "run_failed_on_resolved",
+				AgentActorID: "actor_resolved_err",
+				WorkItemID:   "wi_resolved",
+				Status:       "failed",
+				ErrorMessage: "Local Computer is offline",
+				FinishedAt:   &recentFailAt,
+				CreatedAt:    recentFailAt.Add(-time.Minute),
+				UpdatedAt:    recentFailAt,
+			},
+		},
+	})
+
+	if snap.StudioLighting != httpapi.StudioLightingDay || snap.QuotaResetAt != nil {
+		t.Fatalf("studio lighting=%q quota_reset_at=%v want day/nil", snap.StudioLighting, snap.QuotaResetAt)
+	}
+
+	gotByID := make(map[string]httpapi.LiveStudioAgentEntry, len(snap.Agents))
+	for _, a := range snap.Agents {
+		gotByID[a.ActorId] = a
+	}
+
+	wantStates := map[string]httpapi.StudioAgentState{
+		"actor_zombie_quota":    httpapi.StudioAgentStateIdle,
+		"actor_recovered_quota": httpapi.StudioAgentStateIdle,
+		"actor_working_quota":   httpapi.StudioAgentStateWorking,
+		"actor_canceled_task":   httpapi.StudioAgentStateIdle,
+		"actor_resolved_err":    httpapi.StudioAgentStateIdle,
+		"actor_unmanaged_wip":   httpapi.StudioAgentStateWorking,
+	}
+	for actorID, want := range wantStates {
+		got := gotByID[actorID]
+		if got.State != want {
+			t.Fatalf("agent %s state=%q want %q (entry=%+v)", actorID, got.State, want, got)
+		}
+	}
+	if gotByID["actor_resolved_err"].ErrorStreak != 0 {
+		t.Fatalf("resolved work item failure leaked error_streak=%d", gotByID["actor_resolved_err"].ErrorStreak)
+	}
+}
