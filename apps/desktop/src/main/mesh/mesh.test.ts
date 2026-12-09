@@ -22,6 +22,7 @@ import {
   TailscaleMeshGateway,
   incomingScheme,
   isAllowedMeshPeerIp,
+  rewriteDocumentPreviewUrl,
   rewriteEnrollmentGatewayUrl,
   rewriteInstallScriptOrigin,
 } from "./gateway.js";
@@ -1928,5 +1929,206 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
         reason: "wrong proof",
       }),
     );
+  });
+
+  it("supports tailscale serve loopback proxy X-Forwarded-Host, IPv6 Tailscale hosts, and document preview rewriting", async () => {
+    const observedHeaders: http.IncomingHttpHeaders[] = [];
+    const upstream = http.createServer((req, res) => {
+      observedHeaders.push(req.headers);
+      if (
+        req.method === "POST" &&
+        req.url === "/v0/local-computer-enrollments/enr_ts/exchange"
+      ) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            computer_id: "computer_remote",
+            tenant_id: "tenant_1",
+            gateway_url: "ws://127.0.0.1:58802/v1/runner-gateway",
+            gateway_token: "sr1.fake.token",
+          }),
+        );
+        return;
+      }
+      if (
+        req.method === "POST" &&
+        req.url === "/v0/document-versions/ver_1/preview-sessions"
+      ) {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            preview_url:
+              "http://localhost:58798/v0/document-previews/tok123/report.html?v=1",
+            expires_at: "2026-12-10T10:00:00Z",
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ origin: req.headers.origin ?? null }));
+    });
+    upstream.on("upgrade", (req, socket) => {
+      observedHeaders.push(req.headers);
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+      );
+      socket.end();
+    });
+    await new Promise<void>((resolve) =>
+      upstream.listen(0, "127.0.0.1", resolve),
+    );
+    const upstreamPort = (upstream.address() as AddressInfo).port;
+    const upstreamOrigin = `http://127.0.0.1:${upstreamPort}`;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          upstream.closeAllConnections?.();
+          upstream.close(() => resolve());
+        }),
+    );
+
+    const gateway = new TailscaleMeshGateway({
+      bindHost: "127.0.0.1",
+      port: 0,
+      hostName: () => "Mac Mini Hub",
+      hostname: "mac-mini",
+      getUpstreamOrigin: () => upstreamOrigin,
+      getAddresses: () => ({
+        lan: ["192.168.1.10"],
+        tailscale: ["100.69.249.28", "fd7a:115c:a1e0::1"],
+        allIps: [
+          "127.0.0.1",
+          "192.168.1.10",
+          "100.69.249.28",
+          "fd7a:115c:a1e0::1",
+        ],
+      }),
+      getTailscaleDnsName: () => "mac-mini.tail1234.ts.net",
+      invites: new MeshInviteManager(),
+      mintSession: async () => undefined,
+    });
+    const port = await gateway.start();
+    cleanups.push(() => gateway.stop());
+
+    const requestRaw = (
+      method: string,
+      reqPath: string,
+      headers: http.OutgoingHttpHeaders,
+      body?: string,
+    ) =>
+      new Promise<{ status: number; text: string }>((resolve, reject) => {
+        const req = http.request(
+          {
+            agent: false,
+            hostname: "127.0.0.1",
+            port,
+            method,
+            path: reqPath,
+            headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                text: Buffer.concat(chunks).toString("utf8"),
+              }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.end(body);
+      });
+
+    // 1. `tailscale serve` forwarding with Host=127.0.0.1:<port> + X-Forwarded-Host/Proto.
+    const serveExchange = await requestRaw(
+      "POST",
+      "/v0/local-computer-enrollments/enr_ts/exchange",
+      {
+        host: `127.0.0.1:${port}`,
+        "x-forwarded-host": "mac-mini.tail1234.ts.net",
+        "x-forwarded-proto": "https",
+        "content-type": "application/json",
+      },
+      "{}",
+    );
+    expect(serveExchange.status).toBe(200);
+    expect(JSON.parse(serveExchange.text).gateway_url).toBe(
+      "wss://mac-mini.tail1234.ts.net/v1/runner-gateway",
+    );
+    expect(observedHeaders.at(-1)?.["x-forwarded-host"]).toBe(
+      "mac-mini.tail1234.ts.net",
+    );
+    expect(observedHeaders.at(-1)?.["x-forwarded-proto"]).toBe("https");
+
+    // 2. Document preview session rewrites loopback preview_url to the Tailscale Serve origin.
+    const previewRes = await requestRaw(
+      "POST",
+      "/v0/document-versions/ver_1/preview-sessions",
+      {
+        host: `127.0.0.1:${port}`,
+        "x-forwarded-host": "mac-mini.tail1234.ts.net",
+        "x-forwarded-proto": "https",
+        origin: "https://mac-mini.tail1234.ts.net",
+        "content-type": "application/json",
+      },
+      "{}",
+    );
+    expect(previewRes.status).toBe(201);
+    expect(JSON.parse(previewRes.text).preview_url).toBe(
+      "https://mac-mini.tail1234.ts.net/v0/document-previews/tok123/report.html?v=1",
+    );
+    expect(observedHeaders.at(-1)?.origin).toBe(upstreamOrigin);
+
+    // 3. WebSocket upgrade through `tailscale serve` forwards MagicDNS host and https proto.
+    await new Promise<void>((resolve, reject) => {
+      const socket = net.connect(port, "127.0.0.1", () => {
+        socket.write(
+          `GET /v1/runner-gateway HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nX-Forwarded-Host: mac-mini.tail1234.ts.net\r\nX-Forwarded-Proto: https\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`,
+        );
+      });
+      socket.once("data", (chunk) => {
+        expect(chunk.toString("utf8")).toContain("101 Switching Protocols");
+        socket.destroy();
+        resolve();
+      });
+      socket.once("error", reject);
+    });
+    expect(observedHeaders.at(-1)?.["x-forwarded-host"]).toBe(
+      "mac-mini.tail1234.ts.net",
+    );
+    expect(observedHeaders.at(-1)?.["x-forwarded-proto"]).toBe("https");
+
+    // 4. Tailscale IPv6 Host is allowed and rewrites enrollment gateway_url cleanly.
+    const ipv6Exchange = await requestRaw(
+      "POST",
+      "/v0/local-computer-enrollments/enr_ts/exchange",
+      {
+        host: `[fd7a:115c:a1e0::1]:${port}`,
+        "content-type": "application/json",
+      },
+      "{}",
+    );
+    expect(ipv6Exchange.status).toBe(200);
+    expect(JSON.parse(ipv6Exchange.text).gateway_url).toBe(
+      `ws://[fd7a:115c:a1e0::1]:${port}/v1/runner-gateway`,
+    );
+
+    // 5. Untrusted X-Forwarded-Host from loopback is rejected fail-closed (403).
+    const badForwarded = await requestRaw("GET", "/v0/test", {
+      host: `127.0.0.1:${port}`,
+      "x-forwarded-host": "evil.example.com",
+      "x-forwarded-proto": "https",
+    });
+    expect(badForwarded.status).toBe(403);
+
+    // 6. Direct unit check: rewriteDocumentPreviewUrl keeps non-loopback preview URLs untouched.
+    const externalPreview = JSON.stringify({
+      preview_url: "https://cdn.example.com/v0/document-previews/tok/file.html",
+    });
+    expect(
+      rewriteDocumentPreviewUrl(externalPreview, "100.69.249.28:48220", "http"),
+    ).toBe(externalPreview);
   });
 });

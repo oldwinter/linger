@@ -12,6 +12,7 @@ import {
   EnrollmentModule,
   enrollComputer,
   readDaemonId,
+  resolveEnrollmentGatewayUrl,
 } from "./enrollment.js";
 import { EventBus } from "./modules.js";
 import { stubModule, tempDirectory, testHost } from "./test-support.js";
@@ -707,5 +708,59 @@ describe("EnrollmentModule", () => {
     expect(credentials.read()).toEqual(original);
     expect(changed).not.toHaveBeenCalled();
     await host.stop("quit");
+  });
+
+  it("rewrites a loopback gateway_url to the remote Tailscale/LAN serverUrl during enrollment", async () => {
+    expect(
+      resolveEnrollmentGatewayUrl(
+        "ws://127.0.0.1:58802/v1/runner-gateway",
+        "https://mac-mini.tail1234.ts.net",
+      ),
+    ).toBe("wss://mac-mini.tail1234.ts.net/v1/runner-gateway");
+    expect(
+      resolveEnrollmentGatewayUrl(
+        "ws://127.0.0.1:58802/v1/runner-gateway",
+        "http://100.69.249.28:48220",
+      ),
+    ).toBe("ws://100.69.249.28:48220/v1/runner-gateway");
+    expect(
+      resolveEnrollmentGatewayUrl(
+        "ws://127.0.0.1:58802/v1/runner-gateway",
+        "http://[fd7a:115c:a1e0::1]:48220",
+      ),
+    ).toBe("ws://[fd7a:115c:a1e0::1]:48220/v1/runner-gateway");
+    // Same-machine loopback enrollment keeps its direct loopback port.
+    expect(
+      resolveEnrollmentGatewayUrl(
+        "ws://127.0.0.1:58802/v1/runner-gateway",
+        "http://localhost:58798",
+      ),
+    ).toBe("ws://127.0.0.1:58802/v1/runner-gateway");
+    // Explicit non-loopback gateway URL is preserved as-is.
+    expect(
+      resolveEnrollmentGatewayUrl(
+        "wss://gateway.linger.example/v1/runner-gateway",
+        "https://web.linger.example",
+      ),
+    ).toBe("wss://gateway.linger.example/v1/runner-gateway");
+
+    const server = fakeServer({
+      bundle: {
+        computer_id: "computer_1",
+        tenant_id: "tenant_acme",
+        gateway_url: "ws://127.0.0.1:58802/v1/runner-gateway",
+        gateway_token: TOKEN,
+        credential_expires_at: "2026-11-16T08:00:00Z",
+      },
+    });
+    const enrolled = await enrollComputer({
+      serverUrl: "https://mac-mini.tail1234.ts.net",
+      cookie: "teamhub_session=abc",
+      displayName: "Remote Laptop",
+      fetch: server.fetch,
+    });
+    expect(enrolled.gatewayUrl).toBe(
+      "wss://mac-mini.tail1234.ts.net/v1/runner-gateway",
+    );
   });
 });
