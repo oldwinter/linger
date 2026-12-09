@@ -183,21 +183,23 @@ export function LibraryLayout() {
                 </LibrarySidebar>
               </NavigationDrawer>
             ) : hasList && !hasUnifiedToggle ? (
-              <button
-                aria-expanded={false}
-                aria-label={t(
-                  isWikiSidebar ? m.showWikiSidebar : m.showLibrarySidebar,
-                )}
-                className="absolute top-3 left-3 z-20 hidden size-8 items-center justify-center rounded-lg border border-border bg-card text-app-muted shadow-xs transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus sm:inline-flex"
-                data-testid="expand-library-sidebar"
-                onClick={() => setDesktopSidebarCollapsed(false)}
-                title={t(
-                  isWikiSidebar ? m.showWikiSidebar : m.showLibrarySidebar,
-                )}
-                type="button"
-              >
-                <Icon icon={SidebarLeftIcon} size={16} />
-              </button>
+              <div className="hidden shrink-0 items-start border-r border-border bg-app-surface px-1.5 pt-3 sm:flex">
+                <button
+                  aria-expanded={false}
+                  aria-label={t(
+                    isWikiSidebar ? m.showWikiSidebar : m.showLibrarySidebar,
+                  )}
+                  className="inline-flex size-8 items-center justify-center rounded-lg border border-border bg-card text-app-muted shadow-xs transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                  data-testid="expand-library-sidebar"
+                  onClick={() => setDesktopSidebarCollapsed(false)}
+                  title={t(
+                    isWikiSidebar ? m.showWikiSidebar : m.showLibrarySidebar,
+                  )}
+                  type="button"
+                >
+                  <Icon icon={SidebarLeftIcon} size={16} />
+                </button>
+              </div>
             ) : null}
             {content}
           </div>

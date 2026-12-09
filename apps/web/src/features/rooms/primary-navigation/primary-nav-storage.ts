@@ -18,6 +18,10 @@ import {
 const PREFERENCE_PREFIX = ACCOUNT_PREFERENCE_KEY_PREFIXES.primaryNavigation;
 const PREFERENCE_CHANGED_EVENT = "primary-navigation-preferences-changed";
 
+// In-memory fallback used when `localStorage` is blocked or over quota so
+// preference updates survive subscriber refreshes within the current session.
+const memoryFallbackPreferences = new Map<string, PrimaryNavPreferences>();
+
 function storageKey(accountId: string | undefined): string {
   return `${PREFERENCE_PREFIX}${accountId?.trim() || "default"}`;
 }
@@ -25,11 +29,14 @@ function storageKey(accountId: string | undefined): string {
 export function readPrimaryNavPreferences(
   accountId: string | undefined,
 ): PrimaryNavPreferences {
+  const key = storageKey(accountId);
+  const fallback = memoryFallbackPreferences.get(key);
+  if (fallback) return fallback;
   if (typeof window === "undefined") {
     return DEFAULT_PRIMARY_NAV_PREFERENCES;
   }
   try {
-    const raw = window.localStorage.getItem(storageKey(accountId));
+    const raw = window.localStorage.getItem(key);
     if (!raw) return DEFAULT_PRIMARY_NAV_PREFERENCES;
     return normalizePrimaryNavPreferences(JSON.parse(raw));
   } catch {
@@ -41,16 +48,23 @@ export function writePrimaryNavPreferences(
   accountId: string | undefined,
   preferences: PrimaryNavPreferences,
 ): void {
+  const key = storageKey(accountId);
   const normalized = normalizePrimaryNavPreferences(preferences);
+  const isDefault = isDefaultPrimaryNavPreferences(normalized);
   try {
-    const key = storageKey(accountId);
-    if (isDefaultPrimaryNavPreferences(normalized)) {
+    if (isDefault) {
       window.localStorage.removeItem(key);
     } else {
       window.localStorage.setItem(key, JSON.stringify(normalized));
     }
+    memoryFallbackPreferences.delete(key);
   } catch {
-    // Blocked or full storage degrades silently to in-memory state.
+    // Blocked or full storage degrades to in-memory state for this session.
+    if (isDefault) {
+      memoryFallbackPreferences.delete(key);
+    } else {
+      memoryFallbackPreferences.set(key, normalized);
+    }
   }
   notifyPreferenceChange(PREFERENCE_CHANGED_EVENT);
 }
@@ -62,10 +76,14 @@ export function resetPrimaryNavPreferences(
 }
 
 export function hasPrimaryNavPreferences(): boolean {
-  return storedPreferenceKeys([PREFERENCE_PREFIX]).length > 0;
+  return (
+    memoryFallbackPreferences.size > 0 ||
+    storedPreferenceKeys([PREFERENCE_PREFIX]).length > 0
+  );
 }
 
 export function clearPrimaryNavPreferences(): void {
+  memoryFallbackPreferences.clear();
   removePreferenceKeys([PREFERENCE_PREFIX]);
   notifyPreferenceChange(PREFERENCE_CHANGED_EVENT);
 }

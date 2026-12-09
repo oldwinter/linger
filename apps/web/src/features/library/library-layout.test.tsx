@@ -77,6 +77,9 @@ describe("Library layout", () => {
       name: "Show Library sidebar",
     });
     expect(expandButton).toBeVisible();
+    // Collapsed expand button sits in its own in-flow flex rail rather than
+    // absolutely overlaying the Library/Wiki page heading (#740).
+    expect(expandButton.className).not.toContain("absolute");
     fireEvent.click(expandButton);
     expect(
       screen.getByRole("complementary", { name: "Library sidebar" }),

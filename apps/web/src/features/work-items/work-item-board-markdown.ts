@@ -58,8 +58,9 @@ function workItemLine(
   if (item.task_execution?.status === "waiting_for_approval") {
     parts.push("Waiting for approval");
   }
-  const assignees = item.assignees
-    .map(({ actor }) => actor.display_name)
+  const assignees = (Array.isArray(item.assignees) ? item.assignees : [])
+    .map((assignee) => assignee?.actor?.display_name?.trim())
+    .filter((name): name is string => Boolean(name))
     .join(", ");
   if (assignees) parts.push(`Assigned to ${assignees}`);
   return parts.join(" · ");
