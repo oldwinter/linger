@@ -64,9 +64,11 @@ import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.BiometricLock
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
+import dev.oldwinter.lingerx.core.PushBridgeHost
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
+import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.ui.components.GlobalUpdateBannerHost
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
@@ -85,6 +87,7 @@ import dev.oldwinter.lingerx.ui.screens.RoomInspectorScreen
 import dev.oldwinter.lingerx.ui.screens.RoomsScreen
 import dev.oldwinter.lingerx.ui.screens.RunWatchScreen
 import dev.oldwinter.lingerx.ui.screens.SearchScreen
+import dev.oldwinter.lingerx.ui.screens.SettingsDetailHost
 import dev.oldwinter.lingerx.ui.screens.TerminalDetailScreen
 import dev.oldwinter.lingerx.ui.screens.TerminalsScreen
 import dev.oldwinter.lingerx.ui.screens.VoiceScreen
@@ -112,6 +115,7 @@ private sealed interface TopLevelDestination {
     data class TerminalDetail(val address: String, val computerId: String) : TopLevelDestination
     data object Briefing : TopLevelDestination
     data object PinnedCards : TopLevelDestination
+    data class SettingsDetail(val section: SettingsDetailSection) : TopLevelDestination
 }
 
 private data class ActiveToastPayload(
@@ -138,7 +142,8 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        intent?.dataString?.let { viewModel.handleDeepLink(it) }
+        PushBridgeHost.ensureChannels(this)
+        handleIncomingIntent(intent)
 
         setContent {
             val osDark = isSystemInDarkTheme()
@@ -199,7 +204,7 @@ class MainActivity : FragmentActivity() {
                             is AppRoute.Main -> 70.dp
                             is AppRoute.RoomChat -> 106.dp
                             is AppRoute.TerminalDetail -> 164.dp
-                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.Briefing, is AppRoute.PinnedCards -> 20.dp
+                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.Briefing, is AppRoute.PinnedCards, is AppRoute.SettingsDetail -> 20.dp
                         },
                         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
                         label = "toast_bottom_padding",
@@ -228,6 +233,7 @@ class MainActivity : FragmentActivity() {
                                         } else {
                                             colors.canvasFlush
                                         }
+                                        is AppRoute.SettingsDetail -> colors.canvas
                                         is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.TerminalDetail, is AppRoute.Briefing, is AppRoute.PinnedCards -> colors.canvasFlush
                                     }
                                     Box(
@@ -336,7 +342,13 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        intent.dataString?.let { viewModel.handleDeepLink(it) }
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val tap = PushBridgeHost.extractNotificationTap(intent)
+        tap.pushPayloadJson?.let { viewModel.notifyPushOpened(it) }
+        tap.deepLinkUri?.let { viewModel.handleDeepLink(it) }
     }
 
     override fun onStart() {
@@ -469,6 +481,7 @@ private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) 
     is AppRoute.TerminalDetail -> TopLevelDestination.TerminalDetail(address = address, computerId = computerId)
     is AppRoute.Briefing -> TopLevelDestination.Briefing
     is AppRoute.PinnedCards -> TopLevelDestination.PinnedCards
+    is AppRoute.SettingsDetail -> TopLevelDestination.SettingsDetail(section = section)
 }
 
 private fun TopLevelDestination.layerZIndex(): Float = when (this) {
@@ -477,6 +490,7 @@ private fun TopLevelDestination.layerZIndex(): Float = when (this) {
     is TopLevelDestination.Terminals -> 1.2f
     is TopLevelDestination.Briefing -> 1.4f
     is TopLevelDestination.PinnedCards -> 1.4f
+    is TopLevelDestination.SettingsDetail -> 1.4f
     is TopLevelDestination.RoomInspector -> 1.5f
     is TopLevelDestination.RunWatch -> 1.5f
     is TopLevelDestination.Search -> 1f
@@ -550,7 +564,9 @@ private fun LingerRootRouter(
                     to is TopLevelDestination.Briefing ||
                     from is TopLevelDestination.Briefing ||
                     to is TopLevelDestination.PinnedCards ||
-                    from is TopLevelDestination.PinnedCards -> {
+                    from is TopLevelDestination.PinnedCards ||
+                    to is TopLevelDestination.SettingsDetail ||
+                    from is TopLevelDestination.SettingsDetail -> {
                     val forward = to.layerZIndex() >= from.layerZIndex()
                     ContentTransform(
                         targetContentEnter = slideInHorizontally(
@@ -633,6 +649,7 @@ private fun LingerRootRouter(
                 is TopLevelDestination.TerminalDetail -> "terminal_detail:${dest.address}"
                 is TopLevelDestination.Briefing -> "briefing"
                 is TopLevelDestination.PinnedCards -> "pinned_cards"
+                is TopLevelDestination.SettingsDetail -> "settings_detail:${dest.section.name}"
             }
         },
         label = "root_route_transition",
@@ -835,6 +852,17 @@ private fun LingerRootRouter(
                 )
             }
 
+            is TopLevelDestination.SettingsDetail -> {
+                SettingsDetailHost(
+                    section = dest.section,
+                    hostKey = "${state.core.activeHost?.id.orEmpty()}:${state.core.demoMode}:${state.core.phase}",
+                    nativeCoreActive = state.nativeCoreActive,
+                    onBack = { viewModel.navigateBack() },
+                    onRefreshSettingsScope = { viewModel.refreshSettingsScope() },
+                    onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
+                )
+            }
+
             is TopLevelDestination.Voice -> {
                 val room = state.roomsScope.rooms.firstOrNull { it.id == dest.roomId }
                 val agentDisplay = room?.directPeer?.takeIf { it.id == dest.agentId || dest.agentId.isBlank() }?.displayName
@@ -992,6 +1020,7 @@ private fun LingerRootRouter(
                                     onOpenBriefing = { viewModel.openBriefing() },
                                     onOpenQuickTalk = { viewModel.openQuickTalk() },
                                     onOpenPinnedCards = { viewModel.openPinnedCards() },
+                                    onOpenSettingsDetail = { viewModel.openSettingsDetail(it) },
                                     onDisconnect = { viewModel.disconnectHost() },
                                     onShowToast = { viewModel.showToast(it) },
                                 )

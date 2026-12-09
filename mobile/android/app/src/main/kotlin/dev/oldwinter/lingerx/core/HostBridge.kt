@@ -177,6 +177,46 @@ class HostBridge(
                 }
             }
 
+            "push.configure" -> {
+                val projectId = (req.args["project_id"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val appId = (req.args["app_id"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val apiKey = (req.args["api_key"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val senderId = (req.args["sender_id"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                PushBridgeHost.ensureChannels(appContext)
+                PushBridgeHost.currentProvider().configure(projectId, appId, apiKey, senderId).fold(
+                    onSuccess = { HostCallResponseDto(ok = true) },
+                    onFailure = { err ->
+                        val code = if (err is UnsupportedOperationException) "Unsupported" else "PUSH_ERROR"
+                        HostCallResponseDto(ok = false, code = code, message = err.message ?: "Push configure failed")
+                    },
+                )
+            }
+
+            "push.register" -> {
+                PushBridgeHost.ensureChannels(appContext)
+                PushBridgeHost.currentProvider().registerToken().fold(
+                    onSuccess = { token ->
+                        HostCallResponseDto(
+                            ok = true,
+                            data = buildJsonObject { put("token", token) },
+                        )
+                    },
+                    onFailure = { err ->
+                        val code = if (err is UnsupportedOperationException) "Unsupported" else "PUSH_ERROR"
+                        HostCallResponseDto(ok = false, code = code, message = err.message ?: "Push register unavailable")
+                    },
+                )
+            }
+
+            "notify.androidProgress" -> {
+                val handled = PushBridgeHost.handleAndroidProgressOp(appContext, req.args)
+                HostCallResponseDto(
+                    ok = handled,
+                    code = if (handled) null else "NOTIFICATION_UNAVAILABLE",
+                    message = if (handled) null else "Android notification permission disabled or invalid payload",
+                )
+            }
+
             else -> HostCallResponseDto(
                 ok = false,
                 code = "Unsupported",

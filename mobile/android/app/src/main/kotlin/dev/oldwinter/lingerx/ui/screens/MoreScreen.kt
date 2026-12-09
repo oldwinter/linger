@@ -50,6 +50,7 @@ import dev.oldwinter.lingerx.core.HostProfileDto
 import dev.oldwinter.lingerx.core.RoutePreference
 import dev.oldwinter.lingerx.core.SettingsBusy
 import dev.oldwinter.lingerx.core.SettingsController
+import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.core.SettingsScopeDto
 import dev.oldwinter.lingerx.core.SettingsUiState
 import dev.oldwinter.lingerx.core.UpdatePhase
@@ -107,6 +108,7 @@ fun MoreScreen(
     onOpenBriefing: () -> Unit = {},
     onOpenQuickTalk: () -> Unit = {},
     onOpenPinnedCards: () -> Unit = {},
+    onOpenSettingsDetail: (SettingsDetailSection) -> Unit = {},
     onShowToast: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -441,6 +443,87 @@ fun MoreScreen(
                 enabled = biometricAvailable || core.prefs.biometricLock,
                 onCheckedChange = { controller.setBiometricLock(it) },
             )
+        }
+
+        // Workspace & AI Settings (Rules, Profile, Connectors & Keys, Edge AI, Privacy Router, Push)
+        SectionEyebrow(stringResource(R.string.sdepth_more_section))
+        SettingsCard(verticalPadding = 4.dp) {
+            val entries = listOf(
+                Triple(
+                    SettingsDetailSection.RULES,
+                    R.drawable.ic_town_work,
+                    R.string.sdepth_more_rules_title to R.string.sdepth_more_rules_sub,
+                ),
+                Triple(
+                    SettingsDetailSection.PROFILE,
+                    R.drawable.ic_town_library,
+                    R.string.sdepth_more_profile_title to R.string.sdepth_more_profile_sub,
+                ),
+                Triple(
+                    SettingsDetailSection.INTEGRATIONS,
+                    R.drawable.ic_town_globe,
+                    R.string.sdepth_more_integ_title to R.string.sdepth_more_integ_sub,
+                ),
+                Triple(
+                    SettingsDetailSection.EDGE_AI,
+                    R.drawable.ic_town_sparkles,
+                    R.string.sdepth_more_edge_title to R.string.sdepth_more_edge_sub,
+                ),
+                Triple(
+                    SettingsDetailSection.PRIVACY_ROUTER,
+                    R.drawable.ic_town_shield,
+                    R.string.sdepth_more_privacy_title to R.string.sdepth_more_privacy_sub,
+                ),
+                Triple(
+                    SettingsDetailSection.PUSH_NOTIFICATIONS,
+                    R.drawable.ic_town_live,
+                    R.string.sdepth_more_push_title to R.string.sdepth_more_push_sub,
+                ),
+            )
+            entries.forEachIndexed { idx, (section, iconRes, textPair) ->
+                if (idx > 0) TownHairline()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp)
+                        .clickable(role = Role.Button) {
+                            haptics?.tick()
+                            onOpenSettingsDetail(section)
+                        }
+                        .padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    TownIcon(
+                        resId = iconRes,
+                        contentDescription = null,
+                        size = 18.dp,
+                        tint = colors.ink,
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = stringResource(textPair.first),
+                            style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+                            color = colors.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = stringResource(textPair.second),
+                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TownIcon(
+                        resId = R.drawable.ic_town_chevron_right,
+                        contentDescription = null,
+                        size = 15.dp,
+                        tint = colors.inkSubtle,
+                    )
+                }
+            }
         }
 
         // Offline cache
