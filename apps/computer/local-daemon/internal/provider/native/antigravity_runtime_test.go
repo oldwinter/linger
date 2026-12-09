@@ -2980,3 +2980,169 @@ func TestAntigravityDroppedStaleSessionPersistsNewIDOnSchedulerYieldCancel(t *te
 		t.Fatalf("expected structured dropped_stale_created_new log, got:\n%s", gotLog)
 	}
 }
+
+func TestAntigravityDetectsMidTurnInlineExecutorErrors(t *testing.T) {
+	t.Run("midturn_quota_429_after_tool_call_fails_with_rate_limited", func(t *testing.T) {
+		h := newAgyHarness(t, "midturn-quota-429", nil)
+		runtimeHome := t.TempDir()
+		run, err := h.runtime.Start(t.Context(), "dispatch wave 49", RunSpec{
+			Dir:         h.dir,
+			RuntimeHome: runtimeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "rate_limited" {
+			t.Fatalf("outcome = %+v, want status=failed failureCode=rate_limited", outcome)
+		}
+		if outcome.Diagnostics.StatusCode == nil || *outcome.Diagnostics.StatusCode != 429 || outcome.Diagnostics.Code != "RESOURCE_EXHAUSTED" {
+			t.Fatalf("diagnostics = %+v, want status=429 code=RESOURCE_EXHAUSTED", outcome.Diagnostics)
+		}
+		if outcome.Output != "" {
+			t.Fatalf("output = %q, want empty on failed turn", outcome.Output)
+		}
+		wantErr := "\u26a0 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 33m27s."
+		if outcome.Error != wantErr || outcome.PublicDetail != wantErr {
+			t.Fatalf("error=%q publicDetail=%q, want %q", outcome.Error, outcome.PublicDetail, wantErr)
+		}
+	})
+
+	t.Run("midturn_quota_429_appended_after_text_fails_with_clean_warning", func(t *testing.T) {
+		h := newAgyHarness(t, "midturn-quota-429-after-text", nil)
+		runtimeHome := t.TempDir()
+		run, err := h.runtime.Start(t.Context(), "check pr", RunSpec{
+			Dir:         h.dir,
+			RuntimeHome: runtimeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "rate_limited" {
+			t.Fatalf("outcome = %+v, want status=failed failureCode=rate_limited", outcome)
+		}
+		wantErr := "\u26a0 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 122h46m56s."
+		if outcome.Error != wantErr || outcome.Output != "" {
+			t.Fatalf("error=%q output=%q, want error=%q output=\"\"", outcome.Error, outcome.Output, wantErr)
+		}
+	})
+
+	t.Run("midturn_network_error_fails_turn", func(t *testing.T) {
+		h := newAgyHarness(t, "midturn-network-error", nil)
+		runtimeHome := t.TempDir()
+		run, err := h.runtime.Start(t.Context(), "run task", RunSpec{
+			Dir:         h.dir,
+			RuntimeHome: runtimeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.Output != "" {
+			t.Fatalf("outcome = %+v, want status=failed with empty output", outcome)
+		}
+		wantErr := "\u26a0 There was a network issue connecting to the server, please try again."
+		if outcome.Error != wantErr {
+			t.Fatalf("error = %q, want %q", outcome.Error, wantErr)
+		}
+	})
+
+	t.Run("midturn_unavailable_503_fails_with_model_service_error", func(t *testing.T) {
+		h := newAgyHarness(t, "midturn-unavailable-503", nil)
+		runtimeHome := t.TempDir()
+		run, err := h.runtime.Start(t.Context(), "run task", RunSpec{
+			Dir:         h.dir,
+			RuntimeHome: runtimeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "model_service_error" {
+			t.Fatalf("outcome = %+v, want status=failed failureCode=model_service_error", outcome)
+		}
+		if outcome.Diagnostics.StatusCode == nil || *outcome.Diagnostics.StatusCode != 503 {
+			t.Fatalf("diagnostics = %+v, want status=503", outcome.Diagnostics)
+		}
+	})
+
+	t.Run("midturn_structured_inline_error_without_log_file_fails", func(t *testing.T) {
+		h := newAgyHarness(t, "midturn-structured-inline-no-log", nil)
+		run, err := h.runtime.Start(t.Context(), "run task", RunSpec{Dir: h.dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "model_service_error" {
+			t.Fatalf("outcome = %+v, want status=failed failureCode=model_service_error", outcome)
+		}
+		if outcome.Diagnostics.StatusCode == nil || *outcome.Diagnostics.StatusCode != 503 {
+			t.Fatalf("diagnostics = %+v, want status=503", outcome.Diagnostics)
+		}
+	})
+
+	t.Run("normal_prose_with_warning_emoji_stays_completed", func(t *testing.T) {
+		h := newAgyHarness(t, "midturn-warning-prose-ok", nil)
+		runtimeHome := t.TempDir()
+		// Seed a stale executor error from an earlier turn before this turn starts;
+		// the offset tracking must ignore prior log lines.
+		acpLog := localworkspace.AntigravityACPLogPath(runtimeHome)
+		if err := os.WriteFile(acpLog, []byte("E1209 18:00:00.000000 1 errorreport.go:282] agent executor error: old turn 429: RESOURCE_EXHAUSTED (code 429)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run, err := h.runtime.Start(t.Context(), "review pr", RunSpec{
+			Dir:         h.dir,
+			RuntimeHome: runtimeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusCompleted {
+			t.Fatalf("outcome = %+v, want completed for normal warning prose", outcome)
+		}
+		if !strings.Contains(outcome.Output, "verify PR #731") {
+			t.Fatalf("output = %q, want normal reply preserved", outcome.Output)
+		}
+	})
+
+	t.Run("resident_reuse_turn1_succeeds_then_turn2_midturn_429_fails_and_retires_resident", func(t *testing.T) {
+		h := newAgyResidentHarness(t, "resident-ok-then-midturn-429", nil)
+		runtimeHome := t.TempDir()
+
+		run1, err := h.runtime().Start(t.Context(), "turn one", RunSpec{
+			Dir:         h.dir,
+			RuntimeHome: runtimeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, out1 := drainAgy(t, run1)
+		if out1.Status != statusCompleted || out1.SessionID == "" {
+			t.Fatalf("turn 1 outcome = %+v, want completed with session ID", out1)
+		}
+		if !ContextHasParkedResident(h.profile.ContextKey) {
+			t.Fatal("expected resident parked after clean turn 1")
+		}
+
+		run2, err := h.runtime().Start(t.Context(), "turn two", RunSpec{
+			Dir:         h.dir,
+			RuntimeHome: runtimeHome,
+			ResumeID:    out1.SessionID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, out2 := drainAgy(t, run2)
+		if out2.Status != statusFailed || out2.FailureCode != "rate_limited" {
+			t.Fatalf("turn 2 outcome = %+v, want failed rate_limited", out2)
+		}
+		if out2.SessionID != out1.SessionID {
+			t.Fatalf("turn 2 sessionID = %q, want %q preserved", out2.SessionID, out1.SessionID)
+		}
+		if ContextHasParkedResident(h.profile.ContextKey) {
+			t.Fatal("errored resident must not remain parked after mid-turn 429 failure")
+		}
+	})
+}

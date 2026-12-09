@@ -97,6 +97,34 @@ func (m AntigravityKeychainMetadata) Fingerprint() string {
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
+// StableIdentityFingerprint computes a SHA-256 hex digest over Keychain
+// attributes that stay constant across routine OAuth access-token refreshes
+// (excluding `mdat`, which macOS Keychain updates on every token refresh).
+// Item creation/recreation (`cdat`), keychain path, service, and account
+// changes still produce a distinct fingerprint.
+func (m AntigravityKeychainMetadata) StableIdentityFingerprint() string {
+	sum := sha256.New()
+	if m.KeychainPath == "" && m.Version == "" && m.Class == "" &&
+		m.Service == "" && m.Account == "" && m.CreatedAt == "" {
+		if m.rawDigest == "" {
+			return ""
+		}
+		_, _ = fmt.Fprintf(sum, "raw\x00%s\n", m.rawDigest)
+		return hex.EncodeToString(sum.Sum(nil))
+	}
+	_, _ = fmt.Fprintf(
+		sum,
+		"keychain=%s\x00version=%s\x00class=%s\x00service=%s\x00account=%s\x00cdat=%s\n",
+		m.KeychainPath,
+		m.Version,
+		m.Class,
+		m.Service,
+		m.Account,
+		m.CreatedAt,
+	)
+	return hex.EncodeToString(sum.Sum(nil))
+}
+
 // ParseAntigravityKeychainMetadata extracts non-secret item metadata (keychain
 // path, version, class, service, account, cdat, mdat) from the stdout of
 // `security find-generic-password` invoked without -w or -g.
@@ -373,6 +401,15 @@ func isAntigravityHeadlessOrContainerEnv(environment map[string]string) bool {
 	return hasContainerMarkers()
 }
 
+func isAntigravityFileTokenStorageForced(environment map[string]string) bool {
+	switch strings.ToLower(strings.TrimSpace(EnvLookup(environment, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 // AntigravityKeychainEligibility reports whether agy should use macOS Keychain
 // for environment and appDataDir, and returns the baseline storage mode before
 // probing Keychain item existence (exit 44 falls back to file_store).
@@ -385,6 +422,9 @@ func AntigravityKeychainEligibility(
 		return false, AntigravityStorageIsolatedHome
 	}
 	if goos != "darwin" {
+		return false, AntigravityStorageFileStore
+	}
+	if isAntigravityFileTokenStorageForced(environment) {
 		return false, AntigravityStorageFileStore
 	}
 	if antigravityKeyringUnavailableExists(appDataDir) {
