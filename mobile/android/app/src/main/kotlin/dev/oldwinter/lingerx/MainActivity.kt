@@ -1,12 +1,17 @@
 package dev.oldwinter.lingerx
 
 import android.Manifest
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.res.AssetManager
 import android.content.res.Configuration
+import android.content.res.Resources
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -345,6 +350,8 @@ private fun LocalizedContextProvider(
 ) {
     val baseContext = LocalContext.current
     val baseConfig = LocalConfiguration.current
+    val activityResultRegistryOwner = LocalActivityResultRegistryOwner.current
+    val onBackPressedDispatcherOwner = LocalOnBackPressedDispatcherOwner.current
     val localizedContext = remember(languagePref, baseContext, baseConfig) {
         val systemLocale = baseConfig.locales.takeIf { !it.isEmpty }?.get(0) ?: Locale.getDefault()
         val targetLocale = when (languagePref) {
@@ -356,13 +363,30 @@ private fun LocalizedContextProvider(
             setLocale(targetLocale)
             setLayoutDirection(targetLocale)
         }
-        baseContext.createConfigurationContext(updatedConfig)
+        // Wrap baseContext (rather than returning the bare ContextImpl from
+        // createConfigurationContext) so ContextWrapper unwrapping still reaches
+        // the host Activity for ActivityResultRegistry, WebView, and share intents.
+        val configContext = baseContext.createConfigurationContext(updatedConfig)
+        object : ContextWrapper(baseContext) {
+            override fun getResources(): Resources = configContext.resources
+            override fun getAssets(): AssetManager = configContext.assets
+        }
     }
 
+    val providers = buildList {
+        add(LocalContext provides localizedContext)
+        add(LocalConfiguration provides localizedContext.resources.configuration)
+        add(LocalResources provides localizedContext.resources)
+        if (activityResultRegistryOwner != null) {
+            add(LocalActivityResultRegistryOwner provides activityResultRegistryOwner)
+        }
+        if (onBackPressedDispatcherOwner != null) {
+            add(LocalOnBackPressedDispatcherOwner provides onBackPressedDispatcherOwner)
+        }
+    }.toTypedArray()
+
     CompositionLocalProvider(
-        LocalContext provides localizedContext,
-        LocalConfiguration provides localizedContext.resources.configuration,
-        LocalResources provides localizedContext.resources,
+        *providers,
         content = content,
     )
 }
