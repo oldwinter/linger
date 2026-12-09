@@ -8,7 +8,11 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { MessageRow } from "./message-row";
-import { useRoomMessagePresentations } from "./room-message-presentations";
+import {
+  mergePresentationActors,
+  resolveRoomMessagePresentations,
+  useRoomMessagePresentations,
+} from "./room-message-presentations";
 
 const nova: TeamHubActorRef = {
   display_name: "Nova",
@@ -110,5 +114,32 @@ describe("Room Message presentations", () => {
 
     expect(container.querySelector(".message-row-body")).toBe(body);
     expect(body).toHaveTextContent("Hello world");
+  });
+
+  it("handles null segments, null attachments, and null actor groups without throwing (#612)", () => {
+    const nilSegmentsMessage: TeamHubMessage = {
+      ...message("message-nil", "Fallback"),
+      attachments: null as unknown as TeamHubMessage["attachments"],
+      segments: null as unknown as TeamHubMessage["segments"],
+    };
+
+    const resolved = resolveRoomMessagePresentations({
+      deliveryPresentations: {},
+      mentionOptions: null as unknown as TeamHubActorRef[],
+      messages: [nilSegmentsMessage],
+      roomMessagePresentations: {},
+    });
+
+    expect(resolved["message-nil"]).toEqual({
+      attachments: [],
+      mentions: [],
+    });
+    expect(
+      mergePresentationActors(
+        null,
+        [nova, null as unknown as TeamHubActorRef],
+        [nova],
+      ),
+    ).toEqual([nova]);
   });
 });

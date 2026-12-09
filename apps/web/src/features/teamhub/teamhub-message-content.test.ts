@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import type { TeamHubActorRef } from "./teamhub-types";
+import type { TeamHubActorRef, TeamHubMessageSegment } from "./teamhub-types";
 import {
   createTeamHubMessageContent,
   findTeamHubMessageTokenMatches,
   formatTeamHubMentionToken,
+  isDocumentCardSegment,
   isTeamHubMessageContent,
   referencedMessageActors,
 } from "./teamhub-message-content";
@@ -357,5 +358,42 @@ describe("TeamHub Message content validation", () => {
         text: "@A1 please compare",
       }),
     ).toThrow("matches more than one Actor");
+  });
+
+  it("returns empty results instead of throwing for Go nil slices and null segment entries (#612)", () => {
+    expect(referencedMessageActors(null, [human, agent])).toEqual([]);
+    expect(referencedMessageActors(undefined, [human, agent])).toEqual([]);
+    expect(
+      referencedMessageActors(
+        [
+          null as unknown as TeamHubMessageSegment,
+          {
+            content: "@A1",
+            target: agent.id,
+            target_type: "agent",
+            type: "reference",
+          },
+        ],
+        [null as unknown as TeamHubActorRef, agent],
+      ),
+    ).toEqual([agent]);
+    expect(
+      referencedMessageActors(
+        [
+          {
+            content: "@A1",
+            target: agent.id,
+            target_type: "agent",
+            type: "reference",
+          },
+        ],
+        null,
+      ),
+    ).toEqual([]);
+    expect(isDocumentCardSegment(null)).toBe(false);
+    expect(findTeamHubMessageTokenMatches("@A1 hello", null)).toEqual([]);
+    expect(
+      findTeamHubMessageTokenMatches(null as unknown as string, ["@A1"]),
+    ).toEqual([]);
   });
 });

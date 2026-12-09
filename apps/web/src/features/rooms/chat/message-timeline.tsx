@@ -91,6 +91,9 @@ const EMPTY_RUNTIME_EVENTS: Readonly<
   Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
 > = {};
 
+const EMPTY_MESSAGES: TeamHubMessage[] = [];
+const EMPTY_PENDING_MESSAGES: PendingRoomMessage[] = [];
+const EMPTY_PRESENTATIONS: Record<string, TeamHubMessagePresentation> = {};
 const EMPTY_STATIC_AGENT_ACTOR_IDS: ReadonlySet<string> = new Set();
 const EMPTY_VOICE_LIVE_REPLIES: readonly VoiceLiveReply[] = [];
 
@@ -253,8 +256,45 @@ export function MessageTimeline({
     }),
     [documentMetadata, documentTitles],
   );
+  const safeMessages = useMemo(
+    () =>
+      Array.isArray(messages)
+        ? messages.every(Boolean)
+          ? messages
+          : messages.filter(Boolean)
+        : EMPTY_MESSAGES,
+    [messages],
+  );
+  const safePendingMessages = useMemo(
+    () =>
+      Array.isArray(pendingMessages)
+        ? pendingMessages.every(Boolean)
+          ? pendingMessages
+          : pendingMessages.filter(Boolean)
+        : EMPTY_PENDING_MESSAGES,
+    [pendingMessages],
+  );
+  const safeRunStatuses = useMemo(
+    () =>
+      Array.isArray(runStatuses)
+        ? runStatuses.every(Boolean)
+          ? runStatuses
+          : runStatuses.filter(Boolean)
+        : EMPTY_RUN_STATUSES,
+    [runStatuses],
+  );
+  const safeVoiceLiveReplies = useMemo(
+    () =>
+      Array.isArray(voiceLiveReplies)
+        ? voiceLiveReplies.every(Boolean)
+          ? voiceLiveReplies
+          : voiceLiveReplies.filter(Boolean)
+        : EMPTY_VOICE_LIVE_REPLIES,
+    [voiceLiveReplies],
+  );
+  const safePresentations = presentations ?? EMPTY_PRESENTATIONS;
   const { candidateMessages, openedAtNewest, startsOwnGroup } =
-    useTimelineMessageGroups(messages, currentActorId);
+    useTimelineMessageGroups(safeMessages, currentActorId);
   const answerPairs = useMemo(
     () =>
       pairedAgentAnswers(candidateMessages, {
@@ -297,16 +337,16 @@ export function MessageTimeline({
     () =>
       buildRuntimeTimelineViews({
         cache: runtimeViewCache.current,
-        runStatuses,
+        runStatuses: safeRunStatuses,
         runtimePresentationEventsByRunStatusId,
         t,
       }),
-    [runStatuses, runtimePresentationEventsByRunStatusId, t],
+    [safeRunStatuses, runtimePresentationEventsByRunStatusId, t],
   );
   const terminalRunNotices = useMemo(
     () =>
       timelineTerminalRunStatuses(
-        runStatuses,
+        safeRunStatuses,
         runtimePresentationEventsByRunStatusId,
         runtimeViewCache.current,
         t,
@@ -315,7 +355,7 @@ export function MessageTimeline({
       ),
     [
       agentRuntimeUpdatedAtByActorId,
-      runStatuses,
+      safeRunStatuses,
       runtimePresentationEventsByRunStatusId,
       t,
       waitingDecisionSince,
@@ -323,15 +363,15 @@ export function MessageTimeline({
   );
   const hasTimelineContent = Boolean(
     candidateMessages.length ||
-    pendingMessages.length ||
+    safePendingMessages.length ||
     voiceLiveDraft ||
-    voiceLiveReplies.length ||
+    safeVoiceLiveReplies.length ||
     terminalRunNotices.length ||
     terminalNotice,
   );
   const pendingTurnIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const message of pendingMessages) {
+    for (const message of safePendingMessages) {
       if (message.voiceLiveTurn?.turn_id) {
         ids.add(message.voiceLiveTurn.turn_id);
       }
@@ -341,7 +381,7 @@ export function MessageTimeline({
       }
     }
     return ids;
-  }, [pendingMessages]);
+  }, [safePendingMessages]);
   const {
     entries: voiceLiveEntries,
     hasLeadingReplies: hasLeadingLiveReplies,
@@ -350,13 +390,13 @@ export function MessageTimeline({
       buildVoiceLiveTimelineEntries({
         draft: voiceLiveDraft,
         pendingTurnIds,
-        replies: voiceLiveReplies,
+        replies: safeVoiceLiveReplies,
       }),
-    [pendingTurnIds, voiceLiveDraft, voiceLiveReplies],
+    [pendingTurnIds, safeVoiceLiveReplies, voiceLiveDraft],
   );
   const draftStartsConversation = Boolean(
     voiceLiveDraft &&
-    pendingMessages.length === 0 &&
+    safePendingMessages.length === 0 &&
     !hasLeadingLiveReplies &&
     voiceLiveDraft.startedAt !== undefined &&
     timeStartsConversation(
@@ -481,7 +521,7 @@ export function MessageTimeline({
         onCardDecision={onCardDecision}
         onOpenArtifact={onOpenArtifact}
         onOpenMessageFile={previewMessageFile}
-        presentation={presentations[message.id]}
+        presentation={safePresentations[message.id]}
         onOpenProfile={onOpenProfile}
         onOpenDirectChat={onOpenDirectChat}
         onOpenUrl={onOpenUrl}
@@ -546,7 +586,7 @@ export function MessageTimeline({
           onMentionAuthor={onMentionAuthor}
           onReply={onReply}
           onReplyWithQuote={onReplyWithQuote}
-          presentations={presentations}
+          presentations={safePresentations}
           selectedContextMessageIds={selectedContextMessageIds}
           tenantId={tenantId}
           workspaceAgentIds={workspaceAgentIds}
@@ -628,13 +668,13 @@ export function MessageTimeline({
                 </Fragment>
               );
             })}
-            {pendingMessages.map((message, index) => {
+            {safePendingMessages.map((message, index) => {
               // A sending Message shows the time line its committed row
               // will show, so the commit does not insert one above it.
               const startsConversation = timeStartsConversation(
                 message.createdAt,
                 index > 0
-                  ? pendingMessages[index - 1]!.createdAt
+                  ? safePendingMessages[index - 1]!.createdAt
                   : candidateMessages.at(-1)?.created_at,
               );
               return (
@@ -674,11 +714,11 @@ export function MessageTimeline({
             {(() => {
               const lastCommitted = candidateMessages.at(-1);
               let previousAuthorId =
-                pendingMessages.length > 0
+                safePendingMessages.length > 0
                   ? currentActorId
                   : lastCommitted?.author.id;
               let previousIsNotice = Boolean(
-                pendingMessages.length === 0 &&
+                safePendingMessages.length === 0 &&
                 lastCommitted &&
                 isRoomNotice(lastCommitted),
               );

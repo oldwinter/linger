@@ -5,9 +5,11 @@ import { isRecord } from "@linger/service-kit";
 const messageIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 /** A delivered Document shown as a card; a canvas is a card that also opens in the panel. */
-export function isDocumentCardSegment(segment: TeamHubMessageSegment) {
+export function isDocumentCardSegment(
+  segment: TeamHubMessageSegment | null | undefined,
+) {
   return (
-    segment.type === "document" &&
+    segment?.type === "document" &&
     (segment.presentation === "card" || segment.presentation === "canvas")
   );
 }
@@ -50,14 +52,23 @@ export function createTeamHubMessageContent({
   skillReferences?: TeamHubMessageSkillReference[];
   text: string;
 }): TeamHubStructuredMessageContent {
+  const safeFiles = Array.isArray(files) ? files.filter(Boolean) : [];
+  const safeMentions = Array.isArray(mentions) ? mentions.filter(Boolean) : [];
+  const safeDocumentReferences = Array.isArray(documentReferences)
+    ? documentReferences.filter(Boolean)
+    : [];
+  const safeSkillReferences = Array.isArray(skillReferences)
+    ? skillReferences.filter(Boolean)
+    : [];
+  const safeText = typeof text === "string" ? text : "";
   const segments = textSegments(
-    text,
-    mentions,
-    documentReferences,
-    skillReferences,
+    safeText,
+    safeMentions,
+    safeDocumentReferences,
+    safeSkillReferences,
   );
 
-  for (const file of files) {
+  for (const file of safeFiles) {
     if (segments.length) {
       segments.push({ content: "\n", type: "text" });
     }
@@ -105,15 +116,31 @@ export function isTeamHubMessageContent(
 }
 
 export function referencedMessageActors(
-  segments: TeamHubMessageSegment[],
-  actors: TeamHubActorRef[],
-) {
-  const actorsById = new Map(actors.map((actor) => [actor.id, actor]));
+  segments: readonly TeamHubMessageSegment[] | null | undefined,
+  actors: readonly TeamHubActorRef[] | null | undefined,
+): TeamHubActorRef[] {
+  if (!Array.isArray(segments) || !Array.isArray(actors)) {
+    return [];
+  }
+  const actorsById = new Map<string, TeamHubActorRef>();
+  for (const actor of actors) {
+    if (actor && typeof actor.id === "string") {
+      actorsById.set(actor.id, actor);
+    }
+  }
+  if (actorsById.size === 0) {
+    return [];
+  }
   const referenced: TeamHubActorRef[] = [];
   const seen = new Set<string>();
 
   for (const segment of segments) {
-    if (segment.type !== "reference" || seen.has(segment.target)) {
+    if (
+      !segment ||
+      segment.type !== "reference" ||
+      typeof segment.target !== "string" ||
+      seen.has(segment.target)
+    ) {
       continue;
     }
     const actor = actorsById.get(segment.target);
@@ -127,7 +154,9 @@ export function referencedMessageActors(
 }
 
 export function formatTeamHubMentionToken(actor: TeamHubActorRef) {
-  const name = actor.display_name.trim().replace(/^@+/, "");
+  const displayName =
+    typeof actor?.display_name === "string" ? actor.display_name : "";
+  const name = displayName.trim().replace(/^@+/, "");
   return `@${name.replace(/\s+/g, " ")}`;
 }
 
@@ -139,12 +168,22 @@ export function teamHubMentionTokenAliases(actor: TeamHubActorRef) {
 
 export function findTeamHubMessageTokenMatches(
   text: string,
-  tokens: Iterable<string>,
+  tokens: Iterable<string> | null | undefined,
 ) {
+  if (
+    typeof text !== "string" ||
+    !text ||
+    !tokens ||
+    typeof tokens[Symbol.iterator] !== "function"
+  ) {
+    return [];
+  }
   const candidates = [...new Set(tokens)]
-    .filter(Boolean)
+    .filter(
+      (token): token is string => typeof token === "string" && token.length > 0,
+    )
     .sort((left, right) => right.length - left.length);
-  if (!text || candidates.length === 0) {
+  if (candidates.length === 0) {
     return [];
   }
   // A token starts at the beginning, after punctuation, or after a character of

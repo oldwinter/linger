@@ -50,6 +50,7 @@ import type {
   TeamHubMessageDocumentSegment,
   TeamHubMessageFileSegment,
   TeamHubMessageReactionId,
+  TeamHubMessageSegment,
   TeamHubVoiceLiveTurnMarker,
 } from "@/features/teamhub/teamhub-types";
 
@@ -396,6 +397,7 @@ function CardNotice({
 
 const EMPTY_MESSAGE_MENTIONS: TeamHubActorRef[] = [];
 const EMPTY_ATTACHMENTS: TeamHubPresentedAttachment[] = [];
+const EMPTY_SEGMENTS: TeamHubMessageSegment[] = [];
 
 function ConversationMessageRow({
   actorDisplayNames,
@@ -441,14 +443,44 @@ function ConversationMessageRow({
     if (!body) return;
     return applySearchTermHighlight(body, focusHighlight);
   }, [focused, focusHighlight, message.raw_message, message.segments]);
+  const safeSegments = useMemo(
+    () =>
+      Array.isArray(message.segments)
+        ? message.segments.every(Boolean)
+          ? message.segments
+          : message.segments.filter(Boolean)
+        : EMPTY_SEGMENTS,
+    [message.segments],
+  );
+  const presentationAttachments = Array.isArray(presentation?.attachments)
+    ? presentation.attachments.every((attachment) =>
+        Boolean(attachment?.document),
+      )
+      ? presentation.attachments
+      : presentation.attachments.filter((attachment) =>
+          Boolean(attachment?.document),
+        )
+    : EMPTY_ATTACHMENTS;
+  const presentationMentions = Array.isArray(presentation?.mentions)
+    ? presentation.mentions.every(Boolean)
+      ? presentation.mentions
+      : presentation.mentions.filter(Boolean)
+    : EMPTY_MESSAGE_MENTIONS;
+  const safeContextMessages = Array.isArray(message.context_messages)
+    ? message.context_messages.every(Boolean)
+      ? message.context_messages
+      : message.context_messages.filter(Boolean)
+    : [];
   const isAgent = message.author.kind === "agent";
   const isOwn = message.author.id === currentActorId;
   const targetBot = isOwn
     ? resolveTargetBotForMessage({
         actorDisplayNames,
         directAgentPeer,
-        mentions: presentation?.mentions,
-        segments: message.segments,
+        mentions: presentationMentions.length
+          ? presentationMentions
+          : undefined,
+        segments: safeSegments.length ? safeSegments : undefined,
       })
     : undefined;
   const botBubble = useOwnBotBubblePresentation(targetBot);
@@ -490,8 +522,8 @@ function ConversationMessageRow({
         }
       : undefined;
   const bodyBlocks = useMemo(
-    () => messageBodyBlocks(message.segments),
-    [message.segments],
+    () => messageBodyBlocks(safeSegments),
+    [safeSegments],
   );
   const firstProfileBlock = profileDelivery && bodyBlocks[0];
   const profileParts =
@@ -527,7 +559,7 @@ function ConversationMessageRow({
     />
   ) : null;
   const reactionsUnderBubble = Boolean(
-    reactionBar && message.reactions?.length,
+    reactionBar && Array.isArray(message.reactions) && message.reactions.length,
   );
   const togglePin = onTogglePin
     ? () => {
@@ -559,25 +591,19 @@ function ConversationMessageRow({
       tenantId={tenantId}
     />
   );
-  const presentationAttachments = Array.isArray(presentation?.attachments)
-    ? presentation.attachments
-    : EMPTY_ATTACHMENTS;
   const attachmentByDocument = new Map(
     presentationAttachments.map((attachment) => [
       attachment.document.id,
       attachment,
     ]),
   );
-  const presentationMentions = Array.isArray(presentation?.mentions)
-    ? presentation.mentions
-    : EMPTY_MESSAGE_MENTIONS;
   const documentSegments = useMemo(
     () =>
-      (Array.isArray(message.segments) ? message.segments : []).filter(
+      safeSegments.filter(
         (segment): segment is TeamHubMessageDocumentSegment =>
           segment.type === "document" && !isDocumentCardSegment(segment),
       ),
-    [message.segments],
+    [safeSegments],
   );
   // A typed card shows its own content, and a delivery card only its title,
   // so neither shows the Message text; their files still show once each.
@@ -620,7 +646,10 @@ function ConversationMessageRow({
           onOpenMessageFile({
             ...document,
             content:
-              documentTitles[document.document_id] ?? document.content.slice(1),
+              documentTitles[document.document_id] ??
+              (typeof document.content === "string"
+                ? document.content.slice(1)
+                : ""),
           })
         }
       />
@@ -662,16 +691,20 @@ function ConversationMessageRow({
       );
     }
     if (block.kind === "html_fragment") {
+      const html =
+        typeof block.segment.html === "string" ? block.segment.html : "";
+      const title =
+        typeof block.segment.content === "string" ? block.segment.content : "";
       return (
         <MessageHtmlFragment
-          html={block.segment.html}
-          key={`html-fragment:${block.segment.content}:${block.segment.html.length}:${block.segment.html.slice(0, 32)}`}
+          html={html}
+          key={`html-fragment:${title}:${html.length}:${html.slice(0, 32)}`}
           pinContext={{
             tenantId,
             sourceRoomId: message.room_id,
             sourceMessageId: message.id,
           }}
-          title={block.segment.content}
+          title={title}
         />
       );
     }
@@ -686,6 +719,8 @@ function ConversationMessageRow({
     }
     if (block.kind === "document_card") {
       const metadata = documentMetadata[block.segment.document_id];
+      const documentName =
+        typeof block.segment.content === "string" ? block.segment.content : "";
       // An attached file already knows its type and version, so it shows as
       // what it is before the Document metadata arrives.
       const attachment = attachmentByDocument.get(block.segment.document_id);
@@ -695,11 +730,11 @@ function ConversationMessageRow({
         !metadata && loadingDocumentIds.has(block.segment.document_id) ? (
           <MessageFileItemSkeleton
             key={block.segment.document_id}
-            name={block.segment.content}
+            name={documentName}
           />
         ) : (
           <MessageFileAttachment
-            {...documentFile(block.segment.document_id, block.segment.content)}
+            {...documentFile(block.segment.document_id, documentName)}
             // A live Document opens in its editor rather than previewing.
             actionLabel={metadata?.format === "blocknote" ? "Open" : undefined}
             key={block.segment.document_id}
@@ -730,7 +765,12 @@ function ConversationMessageRow({
         file
       );
     }
-    const attachedName = block.segment.filename ?? block.segment.content;
+    const attachedName =
+      typeof block.segment.filename === "string"
+        ? block.segment.filename
+        : typeof block.segment.content === "string"
+          ? block.segment.content
+          : "";
     return (
       <MessageFileAttachment
         {...documentFile(block.segment.document_id, attachedName)}
@@ -861,13 +901,16 @@ function ConversationMessageRow({
             <span className="truncate">{message.routine_name}</span>
           </div>
         ) : null}
-        {message.context_messages?.length ? (
+        {safeContextMessages.length ? (
           <ReplyContext
             label={t(chatMessages.replyContext)}
-            messages={message.context_messages.map((contextMessage) => ({
+            messages={safeContextMessages.map((contextMessage) => ({
               author: contextMessage.author,
               key: contextMessage.message_id,
-              rawMessage: contextMessage.raw_message,
+              rawMessage:
+                typeof contextMessage.raw_message === "string"
+                  ? contextMessage.raw_message
+                  : "",
             }))}
             own={isOwn}
           />
@@ -1186,6 +1229,9 @@ function ConversationMessageActions({
       });
   }
 
+  const rawMessage =
+    typeof message.raw_message === "string" ? message.raw_message : "";
+
   overflowItems.push({
     icon: <Icon icon={Link01Icon} size={14} />,
     label: t(chatMessages.copyLink),
@@ -1199,8 +1245,7 @@ function ConversationMessageActions({
   overflowItems.push({
     icon: <Icon icon={Copy01Icon} size={14} />,
     label: t(chatMessages.copyText),
-    onSelect: () =>
-      copyToClipboard("text", messagePlainText(message.raw_message)),
+    onSelect: () => copyToClipboard("text", messagePlainText(rawMessage)),
   });
   overflowItems.push({
     icon: <Icon icon={TextQuoteIcon} size={14} />,
@@ -1211,7 +1256,7 @@ function ConversationMessageActions({
         messageQuoteText({
           authorName,
           createdAt: message.created_at,
-          message: message.raw_message,
+          message: rawMessage,
         }),
       ),
   });
@@ -1247,7 +1292,7 @@ function ConversationMessageActions({
           quoteReplyFromMessage({
             authorName,
             createdAt: message.created_at,
-            message: message.raw_message,
+            message: rawMessage,
           }),
         ),
     });
@@ -1314,7 +1359,9 @@ function ConversationMessageActions({
           onClose={() => setReactionPickerOpen(false)}
           reacted={
             new Set(
-              (message.reactions ?? []).map((reaction) => reaction.reaction_id),
+              (Array.isArray(message.reactions) ? message.reactions : [])
+                .filter(Boolean)
+                .map((reaction) => reaction.reaction_id),
             )
           }
           onSelect={onToggleReaction}
@@ -1331,7 +1378,7 @@ function ConversationMessageActions({
       ) : null}
       <MessageActionButton
         aria-label={t(chatMessages.copyMessage)}
-        onClick={() => copyToClipboard("message", message.raw_message)}
+        onClick={() => copyToClipboard("message", rawMessage)}
         tooltip={
           messageCopyStatus === "copied"
             ? t(commonMessages.copied)
@@ -1452,10 +1499,20 @@ export function PendingMessageRow({
   onRetry: (clientId: string) => void;
 }) {
   const t = useT();
+  const body = typeof message.body === "string" ? message.body : "";
+  const contextMessages = Array.isArray(message.contextMessages)
+    ? message.contextMessages.filter(Boolean)
+    : [];
+  const attachments = Array.isArray(message.attachments)
+    ? message.attachments.filter(Boolean)
+    : [];
+  const mentions = Array.isArray(message.mentions)
+    ? message.mentions.filter(Boolean)
+    : EMPTY_MESSAGE_MENTIONS;
   const botBubble = useOwnBotBubblePresentation(
     resolveTargetBotForMessage({
       directAgentPeer,
-      mentions: message.mentions,
+      mentions,
     }),
   );
   // A send that commits quickly never shows a status line, so the committed
@@ -1490,10 +1547,10 @@ export function PendingMessageRow({
         ) : null}
       </div>
       <div className="room-message-content min-w-0 flex-1">
-        {message.contextMessages.length ? (
+        {contextMessages.length ? (
           <ReplyContext
             label={t(chatMessages.pendingReplyContext)}
-            messages={message.contextMessages.map((contextMessage) => ({
+            messages={contextMessages.map((contextMessage) => ({
               author: contextMessage.author,
               key: contextMessage.id,
               rawMessage: contextMessage.raw_message,
@@ -1501,12 +1558,12 @@ export function PendingMessageRow({
             own
           />
         ) : null}
-        {message.body ? (
+        {body ? (
           <div className="room-message-body-line flex min-w-0 items-end">
             <div className="room-message-body-main min-w-0">
               <MessageBubble
                 className="room-message-bubble ml-auto w-fit min-w-0 text-app-ink"
-                contentKey={message.body}
+                contentKey={body}
                 data-bot-bubble={botBubble ? "true" : undefined}
                 data-bubble-tone={botBubble?.tone}
                 style={botBubble?.style}
@@ -1514,8 +1571,8 @@ export function PendingMessageRow({
                 <div className="message-row-body text-app-ink">
                   <MessageMarkdown
                     authorKind="human"
-                    body={message.body}
-                    mentions={message.mentions}
+                    body={body}
+                    mentions={mentions}
                     onOpenActor={onOpenProfile}
                     onOpenUrl={onOpenUrl}
                   />
@@ -1524,13 +1581,10 @@ export function PendingMessageRow({
             </div>
           </div>
         ) : null}
-        {message.attachments.map((attachment, index) => (
+        {attachments.map((attachment, index) => (
           // Spaced like the committed row, whose first block has no margin.
           <div
-            className={cn(
-              "flex justify-end",
-              (index > 0 || message.body) && "mt-1.5",
-            )}
+            className={cn("flex justify-end", (index > 0 || body) && "mt-1.5")}
             key={attachment.clientId}
           >
             {selectArtifactRenderer({
@@ -1571,8 +1625,7 @@ export function PendingMessageRow({
             <span className="text-app-muted">{t(chatMessages.notSent)}</span>
             <ChatNoticeRetryButton onClick={() => onRetry(message.clientId)} />
             {onRestoreToDraft &&
-            (message.body.trim().length > 0 ||
-              message.contextMessages.length > 0) ? (
+            (body.trim().length > 0 || contextMessages.length > 0) ? (
               <Button
                 aria-label={t(chatMessages.restoreToDraft)}
                 className="size-7 shrink-0 text-app-subtle hover:text-app-ink"

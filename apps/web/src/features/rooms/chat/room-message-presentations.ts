@@ -62,19 +62,37 @@ export function resolveRoomMessagePresentations({
     ...roomMessagePresentations,
   };
 
-  for (const message of messages) {
-    const deliveryPresentation = deliveryPresentations[message.id];
-    const roomPresentation = roomMessagePresentations[message.id];
-    const mentions = roomPresentation?.mentions.length
-      ? roomPresentation.mentions
-      : deliveryPresentation?.mentions.length
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (!message) continue;
+    const deliveryPresentation = deliveryPresentations?.[message.id];
+    const roomPresentation = roomMessagePresentations?.[message.id];
+    const roomMentions = Array.isArray(roomPresentation?.mentions)
+      ? roomPresentation.mentions.every(Boolean)
+        ? roomPresentation.mentions
+        : roomPresentation.mentions.filter(Boolean)
+      : [];
+    const deliveryMentions = Array.isArray(deliveryPresentation?.mentions)
+      ? deliveryPresentation.mentions.every(Boolean)
         ? deliveryPresentation.mentions
+        : deliveryPresentation.mentions.filter(Boolean)
+      : [];
+    const mentions = roomMentions.length
+      ? roomMentions
+      : deliveryMentions.length
+        ? deliveryMentions
         : referencedMessageActors(message.segments, mentionOptions);
+    const messageAttachments = Array.isArray(message.attachments)
+      ? presentTeamHubMessageAttachments(
+          message.attachments.every(Boolean)
+            ? message
+            : { ...message, attachments: message.attachments.filter(Boolean) },
+        )
+      : [];
     presentations[message.id] = {
       attachments: firstPresentedAttachments(
         roomPresentation?.attachments,
         deliveryPresentation?.attachments,
-        presentTeamHubMessageAttachments(message),
+        messageAttachments,
       ),
       mentions,
     };
@@ -84,13 +102,14 @@ export function resolveRoomMessagePresentations({
 }
 
 export function mergePresentationActors(
-  ...groups: ReadonlyArray<readonly TeamHubActorRef[]>
+  ...groups: ReadonlyArray<readonly TeamHubActorRef[] | null | undefined>
 ): TeamHubActorRef[] {
   const seen = new Set<string>();
   const actors: TeamHubActorRef[] = [];
   for (const group of groups) {
+    if (!Array.isArray(group)) continue;
     for (const actor of group) {
-      if (seen.has(actor.id)) continue;
+      if (!actor || seen.has(actor.id)) continue;
       seen.add(actor.id);
       actors.push(actor);
     }
@@ -99,10 +118,12 @@ export function mergePresentationActors(
 }
 
 function firstPresentedAttachments(
-  ...candidates: Array<TeamHubMessagePresentation["attachments"] | undefined>
+  ...candidates: Array<
+    TeamHubMessagePresentation["attachments"] | null | undefined
+  >
 ): TeamHubMessagePresentation["attachments"] {
   for (const candidate of candidates) {
-    if (candidate?.length) return candidate;
+    if (Array.isArray(candidate) && candidate.length) return candidate;
   }
   return [];
 }
