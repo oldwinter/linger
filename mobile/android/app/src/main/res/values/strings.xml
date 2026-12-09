@@ -203,4 +203,14 @@
     <string name="more_engine_label">Core engine</string>
     <string name="more_version_label">Version</string>
     <string name="more_refreshed_toast">Refreshed</string>
+
+    <!-- Foldable & large-screen adaptive layouts -->
+    <string name="fold_select_room_title">Select a room</string>
+    <string name="fold_select_room_body">Pick a conversation on the left to read messages, review approvals, or start live voice.</string>
+    <string name="fold_select_settings_title">Workspace &amp; AI settings</string>
+    <string name="fold_select_settings_body">Choose a section on the left to manage rules, profile, connectors, Edge AI, privacy, or notifications.</string>
+    <string name="fold_select_terminal_title">Select a terminal</string>
+    <string name="fold_select_terminal_body">Choose a session on the left to inspect live output and send quick approval keys.</string>
+    <string name="fold_nav_host_a11y">Connection and hosts</string>
+    <string name="fold_nav_search_a11y">Global search</string>
 </resources>

@@ -1,15 +1,20 @@
 package dev.oldwinter.lingerx.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -28,6 +33,7 @@ import dev.oldwinter.lingerx.ui.theme.TownTheme
 /**
  * Opaque App Lock cover shown while `core.biometric_locked` is true. It swallows
  * all touches so nothing underneath is reachable until [onUnlock] succeeds.
+ * On book-posture foldables, aligns the unlock card cleanly off the physical hinge.
  */
 @Composable
 fun BiometricLockScreen(
@@ -35,19 +41,24 @@ fun BiometricLockScreen(
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(colors.canvas)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = {},
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
+    val adaptive = TownTheme.adaptive
+    val splitStart = adaptive.fullWindowSplitStart
+
+    val unlockPrompt: @Composable () -> Unit = {
         Column(
-            modifier = Modifier.padding(32.dp),
+            modifier = Modifier
+                .widthIn(max = 360.dp)
+                .then(
+                    if (adaptive.isMediumOrExpanded) {
+                        Modifier
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(colors.surface)
+                            .border(0.75.dp, colors.borderHairline, RoundedCornerShape(18.dp))
+                            .padding(horizontal = 32.dp, vertical = 28.dp)
+                    } else {
+                        Modifier.padding(32.dp)
+                    },
+                ),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -78,6 +89,35 @@ fun BiometricLockScreen(
                 onClick = onUnlock,
                 modifier = Modifier.width(200.dp),
             )
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.canvas)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {},
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (adaptive.isBookPosture && splitStart != null) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                Spacer(Modifier.width(splitStart + adaptive.fullWindowHingeGap))
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    unlockPrompt()
+                }
+            }
+        } else {
+            unlockPrompt()
         }
     }
 }

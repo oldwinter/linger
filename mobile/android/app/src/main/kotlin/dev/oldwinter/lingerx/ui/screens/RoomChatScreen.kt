@@ -16,6 +16,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -65,6 +66,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
@@ -111,12 +113,15 @@ import dev.oldwinter.lingerx.ui.components.TownMarkdown
 import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
 import dev.oldwinter.lingerx.ui.components.TownMarkdownStyle
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
+import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.components.rememberComposerAttachmentPickers
 import dev.oldwinter.lingerx.ui.theme.BotBubblePalette
 import dev.oldwinter.lingerx.ui.theme.BotBubbleTheme
+import dev.oldwinter.lingerx.ui.theme.TownAdaptiveLayout
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -164,9 +169,11 @@ fun RoomChatScreen(
     skillManifests: List<SkillManifestDto> = emptyList(),
     focusMessageId: String? = null,
     onOpenInspector: () -> Unit = {},
+    showBackButton: Boolean = true,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val adaptive = TownTheme.adaptive
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     @Suppress("DEPRECATION")
@@ -329,344 +336,404 @@ fun RoomChatScreen(
         showAttachSheet = false
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(colors.canvasChat)
-            .imePadding(),
-    ) {
-        // Flush Desktop-style header
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(start = 4.dp, end = 6.dp, top = 4.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TownCompactIconButton(
-                iconRes = R.drawable.ic_town_back,
-                contentDescription = stringResource(R.string.chat_back_a11y),
-                onClick = {
-                    haptics?.tick()
-                    onBack()
-                },
-            )
+    val chatHeaderAndStream: @Composable (Modifier) -> Unit = { containerMod ->
+        Column(modifier = containerMod.fillMaxWidth()) {
+            // Flush Desktop-style header
             Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = TownTheme.spacing.touchTarget)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(role = Role.Button) {
-                        haptics?.tick()
-                        onOpenInspector()
-                    }
-                    .padding(horizontal = 4.dp),
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(
+                        start = if (showBackButton) 4.dp else 14.dp,
+                        end = 6.dp,
+                        top = 4.dp,
+                        bottom = 6.dp,
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (room != null) {
-                    TownRoomAvatar(
-                        room = room,
-                        actorAvatars = detail.actorAvatars,
-                        size = 30.dp,
-                        cutoutColor = colors.canvasChat,
-                    )
-                    Spacer(Modifier.width(10.dp))
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (isThreadView && room == null) {
-                            stringResource(R.string.chat_actions_thread_title)
-                        } else {
-                            room?.name ?: detail.roomId
+                if (showBackButton) {
+                    TownCompactIconButton(
+                        iconRes = R.drawable.ic_town_back,
+                        contentDescription = stringResource(R.string.chat_back_a11y),
+                        onClick = {
+                            haptics?.tick()
+                            onBack()
                         },
-                        style = TownTheme.typography.subScreenTitle,
-                        color = colors.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = stringResource(R.string.chat_members_count, memberCount),
-                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                        color = colors.inkMuted,
-                        maxLines = 1,
                     )
                 }
-            }
-            TownCompactIconButton(
-                iconRes = R.drawable.ic_town_waveform,
-                contentDescription = stringResource(R.string.chat_voice_a11y),
-                onClick = {
-                    haptics?.tick()
-                    onStartVoice()
-                },
-            )
-            TownCompactIconButton(
-                iconRes = R.drawable.ic_town_more_horiz,
-                contentDescription = stringResource(R.string.chat_more_a11y),
-                onClick = {
-                    haptics?.tick()
-                    showOptionsSheet = true
-                },
-            )
-        }
-        TownHairline(color = colors.borderHairline)
-        if (isThreadView && !effectiveParentId.isNullOrBlank() && !resolvedParentName.isNullOrBlank()) {
-            ThreadParentBanner(
-                parentRoomName = resolvedParentName,
-                onOpenParentRoom = { onOpenParentRoom(effectiveParentId) },
-            )
-        }
-        RunWatchChatBanner(runs = detail.runStatuses, onOpenRunWatch = onOpenRunWatch)
-
-        // Message stream or quiet empty-room state
-        if (detail.messages.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(horizontal = 32.dp, vertical = 24.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = stringResource(R.string.chat_empty_room),
-                    style = TownTheme.typography.meta,
-                    color = colors.inkMuted,
-                    textAlign = TextAlign.Center,
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = TownTheme.spacing.touchTarget)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(role = Role.Button) {
+                            haptics?.tick()
+                            onOpenInspector()
+                        }
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (room != null) {
+                        TownRoomAvatar(
+                            room = room,
+                            actorAvatars = detail.actorAvatars,
+                            size = 30.dp,
+                            cutoutColor = colors.canvasChat,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isThreadView && room == null) {
+                                stringResource(R.string.chat_actions_thread_title)
+                            } else {
+                                room?.name ?: detail.roomId
+                            },
+                            style = TownTheme.typography.subScreenTitle,
+                            color = colors.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = stringResource(R.string.chat_members_count, memberCount),
+                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_waveform,
+                    contentDescription = stringResource(R.string.chat_voice_a11y),
+                    onClick = {
+                        haptics?.tick()
+                        onStartVoice()
+                    },
+                )
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_more_horiz,
+                    contentDescription = stringResource(R.string.chat_more_a11y),
+                    onClick = {
+                        haptics?.tick()
+                        showOptionsSheet = true
+                    },
                 )
             }
-        } else {
-            LazyColumn(
-                state = listState,
+            TownHairline(color = colors.borderHairline)
+            if (isThreadView && !effectiveParentId.isNullOrBlank() && !resolvedParentName.isNullOrBlank()) {
+                ThreadParentBanner(
+                    parentRoomName = resolvedParentName,
+                    onOpenParentRoom = { onOpenParentRoom(effectiveParentId) },
+                )
+            }
+            RunWatchChatBanner(runs = detail.runStatuses, onOpenRunWatch = onOpenRunWatch)
+
+            // Message stream or quiet empty-room state (proportionally bounded for foldables)
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                itemsIndexed(
-                    items = detail.messages,
-                    key = { _, msg -> msg.id },
-                ) { index, msg ->
-                    val prev = detail.messages.getOrNull(index - 1)
-                    val next = detail.messages.getOrNull(index + 1)
-                    val showTimeDivider = shouldShowTimeDivider(
-                        index = index,
-                        prev = prev,
-                        current = msg,
-                        justNowLabel = justNowLabel,
-                    )
-                    val sameAuthor = !showTimeDivider &&
-                        prev != null &&
-                        prev.author.id == msg.author.id &&
-                        prev.card == null &&
-                        msg.card == null
+                val effectiveStreamWidth = maxWidth.coerceAtMost(adaptive.readableMaxWidth)
+                val bubbleMaxWidth = TownAdaptiveLayout.chatBubbleMaxWidth(effectiveStreamWidth)
+                val streamHorizontalPadding = if (maxWidth >= 600.dp) 22.dp else 16.dp
 
-                    if (showTimeDivider && msg.createdAt.isNotBlank()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = if (index == 0) 0.dp else 6.dp, bottom = 6.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = formatCompactTimestamp(msg.createdAt, justNowLabel = justNowLabel),
-                                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                                color = colors.inkSubtle,
-                            )
-                        }
+                if (detail.messages.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 32.dp, vertical = 24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.chat_empty_room),
+                            style = TownTheme.typography.meta,
+                            color = colors.inkMuted,
+                            textAlign = TextAlign.Center,
+                        )
                     }
-
-                    val isOwn = msg.author.kind.equals("human", ignoreCase = true)
-                    when {
-                        msg.card != null -> {
-                            InlineApprovalMessageRow(
-                                message = msg,
-                                card = msg.card,
-                                actorAvatars = detail.actorAvatars,
-                                currentActorId = currentActorId,
-                                justNowLabel = justNowLabel,
-                                onSubmitDecision = { submission, onDone ->
-                                    val submitHandler = onSubmitDecision
-                                    if (submitHandler != null) {
-                                        submitHandler(msg.card.decisionId, submission) { ok, err ->
-                                            onDone(ok, err)
-                                            if (ok) {
-                                                val toast = if (submission.decision == DecisionVerb.DENY || submission.decision == DecisionVerb.SKIPPED) {
-                                                    skippedToast
-                                                } else {
-                                                    approvedToast
-                                                }
-                                                onShowToast(toast, null, null)
-                                            }
-                                        }
-                                    } else {
-                                        onDecideCard(msg.card.decisionId, submission.decision, submission.expectedVersion)
-                                        onDone(true, null)
-                                        val isDeny = submission.decision == DecisionVerb.DENY || submission.decision == DecisionVerb.SKIPPED
-                                        onShowToast(if (isDeny) skippedToast else approvedToast, null, null)
-                                    }
-                                },
-                                onOpenConfigureHint = { hint -> onShowToast(hint, null, null) },
-                            )
-                        }
-
-                        isOwn -> {
-                            val nextStartsNewDivider = next != null && shouldShowTimeDivider(
-                                index = index + 1,
-                                prev = msg,
-                                current = next,
-                                justNowLabel = justNowLabel,
-                            )
-                            val showOwnTimestamp = next == null ||
-                                nextStartsNewDivider ||
-                                next.author.id != msg.author.id ||
-                                next.card != null
-                            val targetBotId = remember(detail.room?.directPeer, msg.segments) {
-                                BotBubbleTheme.resolveTargetBotActorId(
-                                    directPeer = detail.room?.directPeer,
-                                    segments = msg.segments,
+                } else {
+                    TownReadableContainer(
+                        maxWidth = adaptive.readableMaxWidth,
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = streamHorizontalPadding, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            itemsIndexed(
+                                items = detail.messages,
+                                key = { _, msg -> msg.id },
+                            ) { index, msg ->
+                                val prev = detail.messages.getOrNull(index - 1)
+                                val next = detail.messages.getOrNull(index + 1)
+                                val showTimeDivider = shouldShowTimeDivider(
+                                    index = index,
+                                    prev = prev,
+                                    current = msg,
+                                    justNowLabel = justNowLabel,
                                 )
-                            }
-                            val targetBotHex = remember(targetBotId, detail.actorAvatars) {
-                                targetBotId?.let { botId ->
-                                    val resolved = detail.actorAvatars[botId]
-                                    resolved?.bgHex?.takeIf { it.isNotBlank() }
-                                        ?: TownAvatars.resolveEntry(null, botId).first.let { entry ->
-                                            val argb = entry.defaultBg
-                                            String.format(
-                                                java.util.Locale.ROOT,
-                                                "#%02X%02X%02X",
-                                                (argb.red * 255f).toInt(),
-                                                (argb.green * 255f).toInt(),
-                                                (argb.blue * 255f).toInt(),
+                                val sameAuthor = !showTimeDivider &&
+                                    prev != null &&
+                                    prev.author.id == msg.author.id &&
+                                    prev.card == null &&
+                                    msg.card == null
+
+                                if (showTimeDivider && msg.createdAt.isNotBlank()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = if (index == 0) 0.dp else 6.dp, bottom = 6.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = formatCompactTimestamp(msg.createdAt, justNowLabel = justNowLabel),
+                                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                                            color = colors.inkSubtle,
+                                        )
+                                    }
+                                }
+
+                                val isOwn = msg.author.kind.equals("human", ignoreCase = true)
+                                when {
+                                    msg.card != null -> {
+                                        InlineApprovalMessageRow(
+                                            message = msg,
+                                            card = msg.card,
+                                            actorAvatars = detail.actorAvatars,
+                                            currentActorId = currentActorId,
+                                            justNowLabel = justNowLabel,
+                                            onSubmitDecision = { submission, onDone ->
+                                                val submitHandler = onSubmitDecision
+                                                if (submitHandler != null) {
+                                                    submitHandler(msg.card.decisionId, submission) { ok, err ->
+                                                        onDone(ok, err)
+                                                        if (ok) {
+                                                            val toast = if (submission.decision == DecisionVerb.DENY || submission.decision == DecisionVerb.SKIPPED) {
+                                                                skippedToast
+                                                            } else {
+                                                                approvedToast
+                                                            }
+                                                            onShowToast(toast, null, null)
+                                                        }
+                                                    }
+                                                } else {
+                                                    onDecideCard(msg.card.decisionId, submission.decision, submission.expectedVersion)
+                                                    onDone(true, null)
+                                                    val isDeny = submission.decision == DecisionVerb.DENY || submission.decision == DecisionVerb.SKIPPED
+                                                    onShowToast(if (isDeny) skippedToast else approvedToast, null, null)
+                                                }
+                                            },
+                                            onOpenConfigureHint = { hint -> onShowToast(hint, null, null) },
+                                        )
+                                    }
+
+                                    isOwn -> {
+                                        val nextStartsNewDivider = next != null && shouldShowTimeDivider(
+                                            index = index + 1,
+                                            prev = msg,
+                                            current = next,
+                                            justNowLabel = justNowLabel,
+                                        )
+                                        val showOwnTimestamp = next == null ||
+                                            nextStartsNewDivider ||
+                                            next.author.id != msg.author.id ||
+                                            next.card != null
+                                        val targetBotId = remember(detail.room?.directPeer, msg.segments) {
+                                            BotBubbleTheme.resolveTargetBotActorId(
+                                                directPeer = detail.room?.directPeer,
+                                                segments = msg.segments,
                                             )
                                         }
+                                        val targetBotHex = remember(targetBotId, detail.actorAvatars) {
+                                            targetBotId?.let { botId ->
+                                                val resolved = detail.actorAvatars[botId]
+                                                resolved?.bgHex?.takeIf { it.isNotBlank() }
+                                                    ?: TownAvatars.resolveEntry(null, botId).first.let { entry ->
+                                                        val argb = entry.defaultBg
+                                                        String.format(
+                                                            java.util.Locale.ROOT,
+                                                            "#%02X%02X%02X",
+                                                            (argb.red * 255f).toInt(),
+                                                            (argb.green * 255f).toInt(),
+                                                            (argb.blue * 255f).toInt(),
+                                                        )
+                                                    }
+                                            }
+                                        }
+                                        val botBubblePalette = remember(targetBotHex, colors.isDark) {
+                                            BotBubbleTheme.computePalette(targetBotHex, colors.isDark)
+                                        }
+                                        OwnMessageBubble(
+                                            message = msg,
+                                            botPalette = botBubblePalette,
+                                            bubbleMaxWidth = bubbleMaxWidth,
+                                            reactions = chatActionsState.effectiveReactions(msg),
+                                            isThreadView = isThreadView,
+                                            currentActorId = currentActorId,
+                                            showTimestamp = showOwnTimestamp,
+                                            justNowLabel = justNowLabel,
+                                            longPressHint = longPressHint,
+                                            onLongPress = {
+                                                haptics?.confirm()
+                                                actionTargetMessage = msg
+                                            },
+                                            onToggleReaction = { reactionId ->
+                                                chatActions?.toggleReaction(
+                                                    roomId = detail.roomId,
+                                                    message = msg,
+                                                    reactionId = reactionId,
+                                                    currentActorId = currentActorId,
+                                                    onError = { err -> onShowToast(err.ifBlank { actionFailedToast }, null, null) },
+                                                )
+                                            },
+                                            onOpenThread = onOpenThread,
+                                            onShareAttachment = { att -> shareAttachment(att) },
+                                            sharingAttachmentIds = chatActionsState.sharingAttachmentIds,
+                                            onOpenMailCanvas = { mailController.open(it) },
+                                            onOpenHtmlPreview = { htmlPreviewTarget = it },
+                                        )
+                                    }
+
+                                    else -> {
+                                        PeerMessageRow(
+                                            message = msg,
+                                            bubbleMaxWidth = bubbleMaxWidth,
+                                            reactions = chatActionsState.effectiveReactions(msg),
+                                            isThreadView = isThreadView,
+                                            currentActorId = currentActorId,
+                                            actorAvatars = detail.actorAvatars,
+                                            groupedWithPrevious = sameAuthor,
+                                            justNowLabel = justNowLabel,
+                                            longPressHint = longPressHint,
+                                            onLongPress = {
+                                                haptics?.confirm()
+                                                actionTargetMessage = msg
+                                            },
+                                            onToggleReaction = { reactionId ->
+                                                chatActions?.toggleReaction(
+                                                    roomId = detail.roomId,
+                                                    message = msg,
+                                                    reactionId = reactionId,
+                                                    currentActorId = currentActorId,
+                                                    onError = { err -> onShowToast(err.ifBlank { actionFailedToast }, null, null) },
+                                                )
+                                            },
+                                            onOpenThread = onOpenThread,
+                                            onShareAttachment = { att -> shareAttachment(att) },
+                                            sharingAttachmentIds = chatActionsState.sharingAttachmentIds,
+                                            onOpenMailCanvas = { mailController.open(it) },
+                                            onOpenHtmlPreview = { htmlPreviewTarget = it },
+                                        )
+                                    }
                                 }
                             }
-                            val botBubblePalette = remember(targetBotHex, colors.isDark) {
-                                BotBubbleTheme.computePalette(targetBotHex, colors.isDark)
-                            }
-                            OwnMessageBubble(
-                                message = msg,
-                                botPalette = botBubblePalette,
-                                reactions = chatActionsState.effectiveReactions(msg),
-                                isThreadView = isThreadView,
-                                currentActorId = currentActorId,
-                                showTimestamp = showOwnTimestamp,
-                                justNowLabel = justNowLabel,
-                                longPressHint = longPressHint,
-                                onLongPress = {
-                                    haptics?.confirm()
-                                    actionTargetMessage = msg
-                                },
-                                onToggleReaction = { reactionId ->
-                                    chatActions?.toggleReaction(
-                                        roomId = detail.roomId,
-                                        message = msg,
-                                        reactionId = reactionId,
-                                        currentActorId = currentActorId,
-                                        onError = { err -> onShowToast(err.ifBlank { actionFailedToast }, null, null) },
-                                    )
-                                },
-                                onOpenThread = onOpenThread,
-                                onShareAttachment = { att -> shareAttachment(att) },
-                                sharingAttachmentIds = chatActionsState.sharingAttachmentIds,
-                                onOpenMailCanvas = { mailController.open(it) },
-                                onOpenHtmlPreview = { htmlPreviewTarget = it },
-                            )
-                        }
-
-                        else -> {
-                            PeerMessageRow(
-                                message = msg,
-                                reactions = chatActionsState.effectiveReactions(msg),
-                                isThreadView = isThreadView,
-                                currentActorId = currentActorId,
-                                actorAvatars = detail.actorAvatars,
-                                groupedWithPrevious = sameAuthor,
-                                justNowLabel = justNowLabel,
-                                longPressHint = longPressHint,
-                                onLongPress = {
-                                    haptics?.confirm()
-                                    actionTargetMessage = msg
-                                },
-                                onToggleReaction = { reactionId ->
-                                    chatActions?.toggleReaction(
-                                        roomId = detail.roomId,
-                                        message = msg,
-                                        reactionId = reactionId,
-                                        currentActorId = currentActorId,
-                                        onError = { err -> onShowToast(err.ifBlank { actionFailedToast }, null, null) },
-                                    )
-                                },
-                                onOpenThread = onOpenThread,
-                                onShareAttachment = { att -> shareAttachment(att) },
-                                sharingAttachmentIds = chatActionsState.sharingAttachmentIds,
-                                onOpenMailCanvas = { mailController.open(it) },
-                                onOpenHtmlPreview = { htmlPreviewTarget = it },
-                            )
                         }
                     }
                 }
             }
         }
+    }
 
-        // Pending photo/file upload chips directly above the floating composer
-        ComposerUploadChipRow(
-            uploads = roomUploads,
-            onCancelOrRemove = { localId -> chatActions?.cancelOrRemoveUpload(detail.roomId, localId) },
-            onRetry = { localId -> chatActions?.retryUpload(detail.roomId, localId) },
-        )
+    val composerDeck: @Composable () -> Unit = {
+        TownReadableContainer(maxWidth = adaptive.readableMaxWidth) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Pending photo/file upload chips directly above the floating composer
+                ComposerUploadChipRow(
+                    uploads = roomUploads,
+                    onCancelOrRemove = { localId -> chatActions?.cancelOrRemoveUpload(detail.roomId, localId) },
+                    onRetry = { localId -> chatActions?.retryUpload(detail.roomId, localId) },
+                )
 
-        val (isJurySlash, jurySlashTopic) = remember(draft) { parseJurySlashTopic(draft) }
-        if (isJurySlash) {
-            JurySlashQuickBar(
-                topic = jurySlashTopic,
-                onOpenJury = {
-                    juryController.open(jurySlashTopic)
-                    showJurySheet = true
-                },
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-            )
-        } else {
-            InlineSkillSuggestionStrip(
-                draft = draft,
-                skills = skillManifests,
-                onSelectSkill = { skill, activeQuery ->
-                    val updated = SkillPickerLogic.insertSkillIntoDraft(draft, skill, activeQuery)
-                    draft = updated
-                    onDraftChange(updated)
-                },
-                onOpenPicker = { query ->
-                    skillPickerInitialQuery = query
-                    showSkillPicker = true
-                },
-            )
+                val (isJurySlash, jurySlashTopic) = remember(draft) { parseJurySlashTopic(draft) }
+                if (isJurySlash) {
+                    JurySlashQuickBar(
+                        topic = jurySlashTopic,
+                        onOpenJury = {
+                            juryController.open(jurySlashTopic)
+                            showJurySheet = true
+                        },
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                } else {
+                    InlineSkillSuggestionStrip(
+                        draft = draft,
+                        skills = skillManifests,
+                        onSelectSkill = { skill, activeQuery ->
+                            val updated = SkillPickerLogic.insertSkillIntoDraft(draft, skill, activeQuery)
+                            draft = updated
+                            onDraftChange(updated)
+                        },
+                        onOpenPicker = { query ->
+                            skillPickerInitialQuery = query
+                            showSkillPicker = true
+                        },
+                    )
+                }
+
+                // Desktop-minimal floating composer (16dp radius, single animated voice/send circle)
+                DesktopMinimalComposer(
+                    draft = draft,
+                    canSend = canSendNow,
+                    webEnabled = webEnabled,
+                    returnKeySends = returnKeySends,
+                    onDraftChange = {
+                        draft = it
+                        onDraftChange(it)
+                    },
+                    onOpenAttach = { showAttachSheet = true },
+                    onToggleWeb = {
+                        val next = !webEnabled
+                        webEnabled = next
+                        onShowToast(if (next) webOnToast else webOffToast, null, null)
+                    },
+                    onStartVoice = onStartVoice,
+                    onSend = { sendCurrentDraft() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                )
+            }
         }
+    }
 
-        // Desktop-minimal floating composer (16dp radius, single animated voice/send circle)
-        DesktopMinimalComposer(
-            draft = draft,
-            canSend = canSendNow,
-            webEnabled = webEnabled,
-            returnKeySends = returnKeySends,
-            onDraftChange = {
-                draft = it
-                onDraftChange(it)
+    val tabletopTop = adaptive.tabletopTopHeight
+    if (adaptive.isTabletop && tabletopTop != null && !adaptive.supportsTwoPane) {
+        TownTabletopLayout(
+            topHalfHeight = tabletopTop,
+            hingeGap = adaptive.tabletopHingeGap,
+            seamColor = colors.canvas,
+            modifier = modifier
+                .fillMaxSize()
+                .background(colors.canvasChat)
+                .imePadding(),
+            topPane = {
+                chatHeaderAndStream(Modifier.fillMaxSize())
             },
-            onOpenAttach = { showAttachSheet = true },
-            onToggleWeb = {
-                val next = !webEnabled
-                webEnabled = next
-                onShowToast(if (next) webOnToast else webOffToast, null, null)
+            bottomPane = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(colors.canvas),
+                    contentAlignment = Alignment.BottomCenter,
+                ) {
+                    composerDeck()
+                }
             },
-            onStartVoice = onStartVoice,
-            onSend = { sendCurrentDraft() },
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
         )
+    } else {
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .background(colors.canvasChat)
+                .imePadding(),
+        ) {
+            chatHeaderAndStream(Modifier.weight(1f))
+            composerDeck()
+        }
     }
 
     if (showOptionsSheet) {
@@ -1193,6 +1260,7 @@ private fun QuickInsertChip(
 private fun OwnMessageBubble(
     message: MessageDto,
     botPalette: BotBubblePalette?,
+    bubbleMaxWidth: Dp,
     reactions: List<MessageReactionDto>,
     isThreadView: Boolean,
     currentActorId: String,
@@ -1223,7 +1291,7 @@ private fun OwnMessageBubble(
         ) {
             Box(
                 modifier = Modifier
-                    .widthIn(max = 286.dp)
+                    .widthIn(max = bubbleMaxWidth)
                     .clip(TownTheme.shapes.bubble) // Uniform 12dp radius per DESIGN.md 8.1
                     .background(bubbleBg)
                     .then(
@@ -1285,6 +1353,7 @@ private fun OwnMessageBubble(
 @Composable
 private fun PeerMessageRow(
     message: MessageDto,
+    bubbleMaxWidth: Dp,
     reactions: List<MessageReactionDto>,
     isThreadView: Boolean,
     currentActorId: String,
@@ -1347,7 +1416,7 @@ private fun PeerMessageRow(
             // Borderless warm stone peer bubble (uniform 12dp radius) with long-press message actions
             Box(
                 modifier = Modifier
-                    .widthIn(max = 290.dp)
+                    .widthIn(max = bubbleMaxWidth)
                     .clip(TownTheme.shapes.bubble)
                     .background(colors.bubblePeer)
                     .combinedClickable(

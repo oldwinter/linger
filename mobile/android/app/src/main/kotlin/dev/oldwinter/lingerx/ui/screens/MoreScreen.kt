@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -68,6 +70,7 @@ import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
@@ -111,9 +114,11 @@ fun MoreScreen(
     onOpenSettingsDetail: (SettingsDetailSection) -> Unit = {},
     onShowToast: (String) -> Unit = {},
     modifier: Modifier = Modifier,
+    selectedDetailSection: SettingsDetailSection? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val adaptive = TownTheme.adaptive
     val context = LocalContext.current
     val refreshedToast = stringResource(R.string.more_refreshed_toast)
     val shareTitle = stringResource(R.string.settings_diag_share_title)
@@ -132,16 +137,22 @@ fun MoreScreen(
         }
     }
 
-    Column(
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(colors.canvas)
             .statusBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp)
-            .padding(bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .then(if (adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier)
+            .verticalScroll(rememberScrollState()),
     ) {
+        TownReadableContainer {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = adaptive.pageHorizontalPadding)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
         Text(
             text = stringResource(R.string.tab_more),
             style = TownTheme.typography.rootHeader,
@@ -179,33 +190,72 @@ fun MoreScreen(
                 )
             }
             TownHairline()
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SettingsInlineButton(
-                    label = stringResource(R.string.more_pair_action),
-                    onClick = {
-                        haptics?.tick()
-                        onOpenConnect()
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-                SettingsInlineButton(
-                    label = stringResource(R.string.common_refresh),
-                    onClick = {
-                        haptics?.tick()
-                        onRefresh()
-                        onShowToast(refreshedToast)
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-                SettingsInlineButton(
-                    label = stringResource(R.string.more_disconnect_action),
-                    destructive = true,
-                    onClick = {
-                        haptics?.confirm()
-                        onDisconnect()
-                    },
-                    modifier = Modifier.weight(1f),
-                )
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                if (maxWidth < 236.dp) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SettingsInlineButton(
+                                label = stringResource(R.string.more_pair_action),
+                                onClick = {
+                                    haptics?.tick()
+                                    onOpenConnect()
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            SettingsInlineButton(
+                                label = stringResource(R.string.common_refresh),
+                                onClick = {
+                                    haptics?.tick()
+                                    onRefresh()
+                                    onShowToast(refreshedToast)
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        SettingsInlineButton(
+                            label = stringResource(R.string.more_disconnect_action),
+                            destructive = true,
+                            onClick = {
+                                haptics?.confirm()
+                                onDisconnect()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                } else {
+                    val compactRow = maxWidth < 280.dp
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(if (compactRow) 6.dp else 8.dp),
+                    ) {
+                        SettingsInlineButton(
+                            label = stringResource(R.string.more_pair_action),
+                            onClick = {
+                                haptics?.tick()
+                                onOpenConnect()
+                            },
+                            modifier = Modifier.weight(if (compactRow) 0.8f else 1f),
+                        )
+                        SettingsInlineButton(
+                            label = stringResource(R.string.common_refresh),
+                            onClick = {
+                                haptics?.tick()
+                                onRefresh()
+                                onShowToast(refreshedToast)
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        SettingsInlineButton(
+                            label = stringResource(R.string.more_disconnect_action),
+                            destructive = true,
+                            onClick = {
+                                haptics?.confirm()
+                                onDisconnect()
+                            },
+                            modifier = Modifier.weight(if (compactRow) 1.25f else 1f),
+                        )
+                    }
+                }
             }
             if (host != null && host.routeOptions().isNotEmpty()) {
                 TownHairline()
@@ -482,15 +532,18 @@ fun MoreScreen(
             )
             entries.forEachIndexed { idx, (section, iconRes, textPair) ->
                 if (idx > 0) TownHairline()
+                val isSelected = selectedDetailSection == section
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 54.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isSelected) colors.selectedRow else androidx.compose.ui.graphics.Color.Transparent)
                         .clickable(role = Role.Button) {
                             haptics?.tick()
                             onOpenSettingsDetail(section)
                         }
-                        .padding(vertical = 8.dp),
+                        .padding(horizontal = if (isSelected) 6.dp else 0.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -606,6 +659,8 @@ fun MoreScreen(
         }
 
         Spacer(Modifier.height(4.dp))
+            }
+        }
     }
 
     MoreSheets(
@@ -1029,20 +1084,44 @@ private fun SettingsPillRow(
     selectedKey: String,
     onSelect: (String) -> Unit,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = label,
-            style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
-            color = TownTheme.colors.ink,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).padding(end = 8.dp),
-        )
-        TownSegmentedPill(options = options, selectedKey = selectedKey, onSelect = onSelect, width = 176.dp)
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val availableWidth = maxWidth
+        if (availableWidth < 290.dp) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = label,
+                    style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+                    color = TownTheme.colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                TownSegmentedPill(
+                    options = options,
+                    selectedKey = selectedKey,
+                    onSelect = onSelect,
+                    width = availableWidth,
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = label,
+                    style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+                    color = TownTheme.colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                )
+                TownSegmentedPill(options = options, selectedKey = selectedKey, onSelect = onSelect, width = 176.dp)
+            }
+        }
     }
 }
 
@@ -1146,7 +1225,7 @@ private fun SettingsInlineButton(
                 .height(34.dp)
                 .clip(shape)
                 .background(if (destructive) colors.dangerSoft else colors.muted)
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 8.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(

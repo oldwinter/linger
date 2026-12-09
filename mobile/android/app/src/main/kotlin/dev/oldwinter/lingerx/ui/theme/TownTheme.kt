@@ -43,6 +43,8 @@ data class TownColors(
     val canvasFlush: Color,
     val canvasChat: Color,
     val canvas: Color,
+    val sidebar: Color,
+    val selectedRow: Color,
     val surface: Color,
     val muted: Color,
     val mutedHover: Color,
@@ -96,6 +98,8 @@ val TownLightColors = TownColors(
     canvasFlush = Color(0xFFFDFDFC),
     canvasChat = Color(0xFFFFFFFF),
     canvas = Color(0xFFF7F7F3),
+    sidebar = Color(0xFFF3F3EE),
+    selectedRow = Color(0xFFF0F0EA),
     surface = Color(0xFFFFFFFF),
     muted = Color(0xFFF0F0EA),
     mutedHover = Color(0xFFEAEAE3),
@@ -149,6 +153,8 @@ val TownDarkColors = TownColors(
     canvasFlush = Color(0xFF141412),
     canvasChat = Color(0xFF161614),
     canvas = Color(0xFF161614),
+    sidebar = Color(0xFF191917),
+    selectedRow = Color(0xFF22221E),
     surface = Color(0xFF1B1B18),
     muted = Color(0xFF22221E),
     mutedHover = Color(0xFF2C2C27),
@@ -405,6 +411,7 @@ val LocalTownShapes = staticCompositionLocalOf { TownShapes() }
 val LocalTownTypography = staticCompositionLocalOf { TownTypography() }
 val LocalTownSpacing = staticCompositionLocalOf { TownSpacing() }
 val LocalTownHaptics = staticCompositionLocalOf<TownHaptics?> { null }
+val LocalTownAdaptive = staticCompositionLocalOf { TownAdaptiveLayout.CompactDefault }
 
 object TownTheme {
     val colors: TownColors
@@ -431,12 +438,18 @@ object TownTheme {
         @Composable
         @ReadOnlyComposable
         get() = LocalTownHaptics.current
+
+    val adaptive: TownAdaptiveLayout
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalTownAdaptive.current
 }
 
 @Composable
 fun TownTheme(
     darkTheme: Boolean,
     hapticsEnabled: Boolean = true,
+    adaptive: TownAdaptiveLayout = TownAdaptiveLayout.CompactDefault,
     content: @Composable () -> Unit,
 ) {
     val colors = if (darkTheme) TownDarkColors else TownLightColors
@@ -526,6 +539,7 @@ fun TownTheme(
         LocalTownTypography provides typography,
         LocalTownSpacing provides spacing,
         LocalTownHaptics provides haptics,
+        LocalTownAdaptive provides adaptive,
         LocalRippleConfiguration provides quietRipple,
     ) {
         MaterialTheme(

@@ -33,12 +33,15 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
@@ -74,7 +77,10 @@ import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.ui.components.GlobalUpdateBannerHost
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
+import dev.oldwinter.lingerx.ui.components.TownEmptyDetailPane
+import dev.oldwinter.lingerx.ui.components.TownNavigationRail
 import dev.oldwinter.lingerx.ui.components.TownToastBar
+import dev.oldwinter.lingerx.ui.components.TownTwoPaneLayout
 import dev.oldwinter.lingerx.ui.screens.BiometricLockScreen
 import dev.oldwinter.lingerx.ui.screens.BriefingScreen
 import dev.oldwinter.lingerx.ui.screens.ConnectScreen
@@ -95,7 +101,9 @@ import dev.oldwinter.lingerx.ui.screens.TerminalsScreen
 import dev.oldwinter.lingerx.ui.screens.VoiceScreen
 import dev.oldwinter.lingerx.ui.screens.WorkScreen
 import dev.oldwinter.lingerx.ui.screens.WorkspaceScreen
+import dev.oldwinter.lingerx.ui.theme.TownAdaptiveLayout
 import dev.oldwinter.lingerx.ui.theme.TownTheme
+import dev.oldwinter.lingerx.ui.theme.rememberTownAdaptiveLayout
 import java.util.Locale
 
 private sealed interface TopLevelDestination {
@@ -192,11 +200,16 @@ class MainActivity : FragmentActivity() {
             }
 
             LocalizedContextProvider(languagePref = state.core.prefs.language) {
+                val adaptive = rememberTownAdaptiveLayout()
                 TownTheme(
                     darkTheme = isDark,
                     hapticsEnabled = !state.core.prefs.hapticsDisabled,
+                    adaptive = adaptive,
                 ) {
                     val colors = TownTheme.colors
+                    val showNavRail = adaptive.useNavRail &&
+                        state.route !is AppRoute.Connect &&
+                        state.route !is AppRoute.Voice
                     val showMinimizedVoice = state.minimizedVoice != null && state.route !is AppRoute.Voice
                     var lastMinimizedVoice by remember { mutableStateOf(state.minimizedVoice) }
                     if (state.minimizedVoice != null) {
@@ -211,8 +224,8 @@ class MainActivity : FragmentActivity() {
 
                     val toastBottomPadding by animateDpAsState(
                         targetValue = when (state.route) {
-                            is AppRoute.Main -> 70.dp
-                            is AppRoute.RoomChat -> 106.dp
+                            is AppRoute.Main -> if (showNavRail) 18.dp else 70.dp
+                            is AppRoute.RoomChat -> if (showNavRail) 96.dp else 106.dp
                             is AppRoute.TerminalDetail -> 164.dp
                             is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.Briefing, is AppRoute.PinnedCards, is AppRoute.SettingsDetail -> 20.dp
                         },
@@ -252,6 +265,7 @@ class MainActivity : FragmentActivity() {
                                             .background(barBackdrop)
                                             .statusBarsPadding()
                                             .padding(horizontal = 16.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center,
                                     ) {
                                         MinimizedVoiceBar(
                                             title = minVoice.agentName,
@@ -308,7 +322,7 @@ class MainActivity : FragmentActivity() {
                                 .navigationBarsPadding()
                                 .imePadding()
                                 .padding(
-                                    start = 16.dp,
+                                    start = 16.dp + if (showNavRail) adaptive.navRailWidth else 0.dp,
                                     end = 16.dp,
                                     bottom = toastBottomPadding,
                                 ),
@@ -518,6 +532,57 @@ private fun TopLevelDestination.layerZIndex(): Float = when (this) {
     is TopLevelDestination.Connect -> 2f
 }
 
+internal fun resolveNavigationRailTab(route: AppRoute, fallbackTab: RootTab): RootTab = when (route) {
+    is AppRoute.Main -> route.tab
+    is AppRoute.RoomChat, is AppRoute.RoomInspector -> RootTab.ROOMS
+    is AppRoute.RunWatch -> if (route.fromChat) RootTab.ROOMS else RootTab.LIVE
+    is AppRoute.Terminals -> if (fallbackTab == RootTab.MORE) RootTab.MORE else RootTab.LIVE
+    is AppRoute.TerminalDetail -> if (route.returnToLive) RootTab.LIVE else if (fallbackTab == RootTab.MORE) RootTab.MORE else RootTab.LIVE
+    is AppRoute.DocumentReader -> when (val ret = route.returnRoute) {
+        is AppRoute.Main -> ret.tab
+        is AppRoute.RoomInspector, is AppRoute.RoomChat -> RootTab.ROOMS
+        else -> RootTab.LIBRARY
+    }
+    is AppRoute.SettingsDetail, is AppRoute.Briefing, is AppRoute.PinnedCards, is AppRoute.Workspace -> RootTab.MORE
+    is AppRoute.Search -> route.returnTab
+    is AppRoute.Connect, is AppRoute.Voice -> fallbackTab
+}
+
+internal enum class FoldableShellKind {
+    IMMERSIVE,
+    ROOMS_TWO_PANE,
+    MORE_TWO_PANE,
+    TERMINALS_TWO_PANE,
+    LIVE_RUN_TWO_PANE,
+    LIBRARY_DOC_TWO_PANE,
+    SINGLE_PANE,
+}
+
+internal fun resolveFoldableShellKind(route: AppRoute, supportsTwoPane: Boolean): FoldableShellKind {
+    if (route is AppRoute.Connect || route is AppRoute.Voice) return FoldableShellKind.IMMERSIVE
+    if (!supportsTwoPane) return FoldableShellKind.SINGLE_PANE
+    return when (route) {
+        is AppRoute.Main -> when (route.tab) {
+            RootTab.ROOMS -> FoldableShellKind.ROOMS_TWO_PANE
+            RootTab.MORE -> FoldableShellKind.MORE_TWO_PANE
+            else -> FoldableShellKind.SINGLE_PANE
+        }
+        is AppRoute.RoomChat, is AppRoute.RoomInspector -> FoldableShellKind.ROOMS_TWO_PANE
+        is AppRoute.RunWatch -> if (route.fromChat) FoldableShellKind.ROOMS_TWO_PANE else FoldableShellKind.LIVE_RUN_TWO_PANE
+        is AppRoute.SettingsDetail -> FoldableShellKind.MORE_TWO_PANE
+        is AppRoute.Terminals, is AppRoute.TerminalDetail -> FoldableShellKind.TERMINALS_TWO_PANE
+        is AppRoute.DocumentReader -> {
+            val ret = route.returnRoute
+            if (ret == null || (ret is AppRoute.Main && ret.tab == RootTab.LIBRARY)) {
+                FoldableShellKind.LIBRARY_DOC_TWO_PANE
+            } else {
+                FoldableShellKind.SINGLE_PANE
+            }
+        }
+        else -> FoldableShellKind.SINGLE_PANE
+    }
+}
+
 @Composable
 private fun LingerRootRouter(
     state: LingerUiState,
@@ -527,6 +592,7 @@ private fun LingerRootRouter(
     biometricAvailable: Boolean,
     onRequestCameraPermission: () -> Unit,
 ) {
+    val adaptive = TownTheme.adaptive
     var lastMainTab by remember { mutableStateOf(RootTab.ROOMS) }
     val currentMainTab = (state.route as? AppRoute.Main)?.tab
     if (currentMainTab != null) {
@@ -534,6 +600,20 @@ private fun LingerRootRouter(
     }
     val activeMainTab = currentMainTab ?: lastMainTab
     val destination = state.route.toTopLevelDestination()
+
+    if (adaptive.useNavRail) {
+        FoldableWorkspaceRouter(
+            state = state,
+            viewModel = viewModel,
+            adaptive = adaptive,
+            isDark = isDark,
+            cameraGranted = cameraGranted,
+            biometricAvailable = biometricAvailable,
+            activeMainTab = activeMainTab,
+            onRequestCameraPermission = onRequestCameraPermission,
+        )
+        return
+    }
 
     AnimatedContent(
         targetState = destination,
@@ -672,239 +752,88 @@ private fun LingerRootRouter(
         label = "root_route_transition",
     ) { dest ->
         when (dest) {
-            is TopLevelDestination.Connect -> {
-                ConnectScreen(
-                    discovered = state.discovered,
-                    themePref = state.core.prefs.theme,
-                    languagePref = state.core.prefs.language,
-                    isDark = isDark,
-                    busy = state.busy,
-                    errorMessage = state.bannerError,
-                    pinProbe = state.pinProbe,
-                    pinProbeBusy = state.pinProbeBusy,
-                    cameraPermissionGranted = cameraGranted,
-                    isActiveDestination = state.route is AppRoute.Connect,
-                    onPairHost = { viewModel.enableDemoAndEnter() },
-                    onPairWithPin = { url, pin, confirmedFp, allowHttp ->
-                        viewModel.pairWithPin(url, pin, confirmedFp, allowHttp)
-                    },
-                    onProbePin = { url, allowHttp -> viewModel.probePin(url, allowHttp) },
-                    onClearPinProbe = { viewModel.clearPinProbe() },
-                    onPairWithUri = { uri, allowHttp ->
-                        viewModel.pairWithUri(uri, allowHttp)
-                    },
-                    onPairWithRelayUri = { uri -> viewModel.pairWithUri(uri, relay = true) },
-                    onDirectLogin = { url, email, pass, allowHttp ->
-                        viewModel.loginDirect(url, email, pass, allowHttp)
-                    },
-                    onSelectTheme = { viewModel.setThemePreference(it) },
-                    onSelectLanguage = { viewModel.setLanguagePreference(it) },
-                    onEnterDemo = { viewModel.enableDemoAndEnter() },
-                    onRequestCameraPermission = onRequestCameraPermission,
-                    onDecodeQrFrame = { width, height, luma ->
-                        viewModel.decodeQrFrame(width, height, luma)
-                    },
-                )
-            }
+            is TopLevelDestination.Connect -> RenderConnectDestination(
+                state = state,
+                viewModel = viewModel,
+                isDark = isDark,
+                cameraGranted = cameraGranted,
+                onRequestCameraPermission = onRequestCameraPermission,
+            )
 
-            is TopLevelDestination.RoomChat -> {
-                val detail = state.activeRoomDetail?.takeIf { it.roomId == dest.roomId }
-                    ?: RoomDetailScopeDto(
-                        roomId = dest.roomId,
-                        room = state.roomsScope.rooms.firstOrNull { it.id == dest.roomId },
-                        actorAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars,
-                    )
-                RoomChatScreen(
-                    detail = detail,
-                    onBack = { viewModel.navigateBack() },
-                    onStartVoice = { viewModel.openVoice(dest.roomId) },
-                    onDraftChange = { viewModel.setDraft(dest.roomId, it) },
-                    onSendMessage = { viewModel.sendMessage(dest.roomId, it) },
-                    onDecideCard = { decisionId, decision, version ->
-                        viewModel.decideCard(dest.roomId, decisionId, decision, version)
-                    },
-                    onSubmitDecision = { decisionId, submission, onDone ->
-                        viewModel.submitDecision(dest.roomId, decisionId, submission, onDone)
-                    },
-                    currentActorId = state.core.currentActorId(),
-                    nativeCoreActive = state.nativeCoreActive,
-                    onTogglePin = { pinned -> viewModel.toggleRoomPin(dest.roomId, pinned) },
-                    onSetParticipation = { status -> viewModel.setRoomParticipation(dest.roomId, status) },
-                    onMarkRead = { viewModel.markRoomRead(dest.roomId) },
-                    onOpenRunWatch = { runId -> viewModel.openRunWatch(dest.roomId, runId) },
-                    returnKeySends = state.core.composerReturnSends || state.core.prefs.composerReturnSends,
-                    chatActions = viewModel.chatActions,
-                    rooms = state.roomsScope.rooms,
-                    parentRoomId = dest.parentRoomId,
-                    parentRoomName = dest.parentRoomName,
-                    onOpenThread = { threadRoomId ->
-                        viewModel.openRoom(
-                            roomId = threadRoomId,
-                            parentRoomId = dest.roomId,
-                            parentRoomName = detail.room?.name ?: dest.roomId,
-                        )
-                    },
-                    onOpenParentRoom = { parentId -> viewModel.openRoom(parentId) },
-                    onSendMessageWithUploads = { text, uploadIds ->
-                        viewModel.sendMessage(dest.roomId, text, uploadIds)
-                    },
-                    skillManifests = state.libraryScope.skillManifests,
-                    focusMessageId = dest.focusMessageId,
-                    onOpenInspector = { viewModel.openRoomInspector(dest.roomId) },
-                    onShowToast = { msg, actionLabel, onAction ->
-                        viewModel.showToast(
-                            message = msg,
-                            actionLabel = actionLabel,
-                            onAction = onAction,
-                        )
-                    },
-                )
-            }
+            is TopLevelDestination.RoomChat -> RenderRoomChatDestination(
+                state = state,
+                viewModel = viewModel,
+                roomId = dest.roomId,
+                parentRoomId = dest.parentRoomId,
+                parentRoomName = dest.parentRoomName,
+                focusMessageId = dest.focusMessageId,
+                showBackButton = true,
+            )
 
-            is TopLevelDestination.RoomInspector -> {
-                val mergedActors = (state.libraryScope.actors + state.libraryScope.agents.map { it.actor })
-                    .distinctBy { it.id }
-                val mergedAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars
-                RoomInspectorScreen(
-                    roomId = dest.roomId,
-                    fallbackRoom = state.roomsScope.rooms.firstOrNull { it.id == dest.roomId }
-                        ?: state.activeRoomDetail?.takeIf { it.roomId == dest.roomId }?.room,
-                    availableActors = mergedActors,
-                    actorAvatars = mergedAvatars,
-                    currentActorId = RoomOrganizationEngine.currentActorIdForTenant(state.core),
-                    demoMode = state.core.demoMode,
-                    controller = viewModel.roomAdmin,
-                    onBack = { viewModel.navigateBack() },
-                    onJumpToMessage = { messageId -> viewModel.openRoom(dest.roomId, focusMessageId = messageId) },
-                    onOpenDocument = { docId, title -> viewModel.openDocument(docId, title) },
-                    onShowToast = { msg -> viewModel.showToast(msg) },
-                )
-            }
+            is TopLevelDestination.RoomInspector -> RenderRoomInspectorDestination(
+                state = state,
+                viewModel = viewModel,
+                roomId = dest.roomId,
+            )
 
-            is TopLevelDestination.RunWatch -> {
-                val runMeta = state.liveScope.activeRuns.firstOrNull { it.runId == dest.runId }
-                    ?: state.activeRoomDetail?.runStatuses?.firstOrNull { it.runId == dest.runId }
-                RunWatchScreen(
-                    roomId = dest.roomId,
-                    runId = dest.runId,
-                    runMeta = runMeta,
-                    roomName = state.roomsScope.rooms.firstOrNull { it.id == dest.roomId }?.name.orEmpty(),
-                    agentAvatar = runMeta?.agent?.id?.let { id ->
-                        state.liveScope.actorAvatars[id] ?: state.roomsScope.actorAvatars[id]
-                    },
-                    nativeCoreActive = state.nativeCoreActive,
-                    dirtyScopes = viewModel.dirtyScopes,
-                    onBack = { viewModel.navigateBack() },
-                    onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
-                )
-            }
+            is TopLevelDestination.RunWatch -> RenderRunWatchDestination(
+                state = state,
+                viewModel = viewModel,
+                roomId = dest.roomId,
+                runId = dest.runId,
+            )
 
-            is TopLevelDestination.Search -> {
-                SearchScreen(
-                    initialQuery = dest.initialQuery,
-                    nativeCoreActive = state.nativeCoreActive,
-                    onBack = { viewModel.navigateBack() },
-                    onOpenRoom = { viewModel.openRoom(it) },
-                    onOpenWork = { viewModel.selectTab(RootTab.WORK) },
-                    onOpenDocument = { docId, title -> viewModel.openDocument(docId, title) },
-                )
-            }
+            is TopLevelDestination.Search -> RenderSearchDestination(
+                state = state,
+                viewModel = viewModel,
+                initialQuery = dest.initialQuery,
+            )
 
-            is TopLevelDestination.DocumentReader -> {
-                DocumentReaderScreen(
-                    docId = dest.docId,
-                    initialTitle = dest.initialTitle,
-                    controller = viewModel.docs,
-                    onBack = { viewModel.navigateBack() },
-                    onDeleted = { viewModel.navigateBack() },
-                    onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
-                )
-            }
+            is TopLevelDestination.DocumentReader -> RenderDocumentReaderDestination(
+                viewModel = viewModel,
+                docId = dest.docId,
+                initialTitle = dest.initialTitle,
+            )
 
-            is TopLevelDestination.Workspace -> {
-                WorkspaceScreen(
-                    initialCwd = dest.initialCwd,
-                    hostKey = "${state.core.activeHost?.id.orEmpty()}:${state.core.demoMode}:${state.core.phase}",
-                    nativeCoreActive = state.nativeCoreActive,
-                    onBack = { viewModel.navigateBack() },
-                    onOpenConnect = { viewModel.openConnect() },
-                    onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
-                )
-            }
+            is TopLevelDestination.Workspace -> RenderWorkspaceDestination(
+                state = state,
+                viewModel = viewModel,
+                initialCwd = dest.initialCwd,
+            )
 
-            is TopLevelDestination.Terminals -> {
-                TerminalsScreen(
-                    controller = viewModel.terminals,
-                    onBack = { viewModel.navigateBack() },
-                    onOpenDetail = { address, computerId ->
-                        viewModel.openTerminalDetail(address = address, computerId = computerId, returnToLive = false)
-                    },
-                    onOpenConnect = { viewModel.openConnect() },
-                )
-            }
+            is TopLevelDestination.Terminals -> RenderTerminalsDestination(
+                viewModel = viewModel,
+                selectedAddress = null,
+                showBackButton = true,
+            )
 
-            is TopLevelDestination.TerminalDetail -> {
-                TerminalDetailScreen(
-                    address = dest.address,
-                    computerId = dest.computerId,
-                    controller = viewModel.terminals,
-                    onBack = { viewModel.navigateBack() },
-                    onShowToast = { msg -> viewModel.showToast(msg) },
-                )
-            }
+            is TopLevelDestination.TerminalDetail -> RenderTerminalDetailDestination(
+                viewModel = viewModel,
+                address = dest.address,
+                computerId = dest.computerId,
+                showBackButton = true,
+            )
 
-            is TopLevelDestination.Briefing -> {
-                BriefingScreen(
-                    controller = viewModel.companion,
-                    onBack = { viewModel.navigateBack() },
-                    onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
-                )
-            }
+            is TopLevelDestination.Briefing -> RenderBriefingDestination(viewModel = viewModel)
 
-            is TopLevelDestination.PinnedCards -> {
-                PinnedCardsScreen(
-                    controller = viewModel.companion,
-                    availableRooms = state.roomsScope.rooms,
-                    onBack = { viewModel.navigateBack() },
-                    onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
-                )
-            }
+            is TopLevelDestination.PinnedCards -> RenderPinnedCardsDestination(state = state, viewModel = viewModel)
 
-            is TopLevelDestination.SettingsDetail -> {
-                SettingsDetailHost(
-                    section = dest.section,
-                    hostKey = "${state.core.activeHost?.id.orEmpty()}:${state.core.demoMode}:${state.core.phase}",
-                    nativeCoreActive = state.nativeCoreActive,
-                    onBack = { viewModel.navigateBack() },
-                    onRefreshSettingsScope = { viewModel.refreshSettingsScope() },
-                    onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
-                )
-            }
+            is TopLevelDestination.SettingsDetail -> RenderSettingsDetailDestination(
+                state = state,
+                viewModel = viewModel,
+                section = dest.section,
+                showBackButton = true,
+            )
 
-            is TopLevelDestination.Voice -> {
-                val room = state.roomsScope.rooms.firstOrNull { it.id == dest.roomId }
-                val agentDisplay = room?.directPeer?.takeIf { it.id == dest.agentId || dest.agentId.isBlank() }?.displayName
-                    ?: room?.memberPreview?.firstOrNull { it.id == dest.agentId }?.displayName
-                    ?: state.libraryScope.agents.firstOrNull { it.actor.id == dest.agentId }?.actor?.displayName
-                    ?: room?.directPeer?.displayName
-                    ?: stringResource(R.string.common_default_agent)
-                VoiceScreen(
-                    roomName = dest.roomName,
-                    agentId = dest.agentId,
-                    agentName = agentDisplay,
-                    agentAvatar = state.roomsScope.actorAvatars[dest.agentId]
-                        ?: state.libraryScope.actorAvatars[dest.agentId],
-                    preparedSession = state.activeVoiceSession,
-                    mediaController = viewModel.voiceController,
-                    onMinimize = { viewModel.minimizeVoice() },
-                    onSwitchToKeyboard = { viewModel.openRoom(dest.roomId) },
-                    onEndCall = { viewModel.endVoice() },
-                    onRetry = { viewModel.openVoice(dest.roomId) },
-                )
-            }
+            is TopLevelDestination.Voice -> RenderVoiceDestination(
+                state = state,
+                viewModel = viewModel,
+                roomId = dest.roomId,
+                roomName = dest.roomName,
+                agentId = dest.agentId,
+            )
 
             is TopLevelDestination.Main -> {
-                val mergedAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars
                 var updateBannerVisible by remember { mutableStateOf(false) }
                 Column(modifier = Modifier.fillMaxSize()) {
                     GlobalUpdateBannerHost(
@@ -929,121 +858,12 @@ private fun LingerRootRouter(
                                 },
                             ),
                     ) { tab ->
-                        when (tab) {
-                            RootTab.ROOMS -> RoomsScreen(
-                                hostName = state.core.activeHost?.name.orEmpty(),
-                                online = state.core.online,
-                                isDemo = state.core.demoMode,
-                                isRefreshing = state.isRefreshing,
-                                scope = state.roomsScope,
-                                onRefresh = { viewModel.refreshAll() },
-                                onOpenRoom = { viewModel.openRoom(it) },
-                                onTogglePin = { id, pinned -> viewModel.toggleRoomPin(id, pinned) },
-                                onToggleUnread = { viewModel.toggleRoomUnread(it) },
-                                onRestoreUnread = { id, prev -> viewModel.restoreRoomUnread(id, prev) },
-                                onMarkAllRead = { viewModel.markAllRoomsRead() },
-                                onRestoreAllUnread = { prevMap -> viewModel.restoreAllRoomsUnread(prevMap) },
-                                onCreateRoom = { name, desc -> viewModel.createRoom(name, desc) },
-                                onSetParticipation = { id, status -> viewModel.setRoomParticipation(id, status) },
-                                onOpenGlobalSearch = { q -> viewModel.openSearch(RootTab.ROOMS, q) },
-                                onOpenLiveApprovals = { viewModel.selectTab(RootTab.LIVE) },
-                                onOpenHostConnect = { viewModel.openConnect() },
-                                onShowToast = { msg, actionLabel, onAction ->
-                                    viewModel.showToast(
-                                        message = msg,
-                                        actionLabel = actionLabel,
-                                        onAction = onAction,
-                                    )
-                                },
-                                currentActorId = RoomOrganizationEngine.currentActorIdForTenant(state.core),
-                                roomAdmin = viewModel.roomAdmin,
-                                onOpenQuickTalk = { viewModel.openQuickTalk() },
-                            )
-
-                            RootTab.LIVE -> LiveApprovalsScreen(
-                                scope = state.liveScope,
-                                isRefreshing = state.isRefreshing,
-                                onOpenRoom = { viewModel.openRoom(it) },
-                                onDecideCard = { roomId, decId, decision, version ->
-                                    viewModel.decideCard(roomId, decId, decision, version)
-                                },
-                                onSubmitDecision = { roomId, decId, submission, onDone ->
-                                    viewModel.submitDecision(roomId, decId, submission, onDone)
-                                },
-                                currentActorId = state.core.currentActorId(),
-                                onReplyTerminal = { term, text -> viewModel.replyBlockedTerminal(term, text) },
-                                onOpenTerminals = { viewModel.openTerminals(RootTab.LIVE) },
-                                onOpenTerminalDetail = { addr, compId ->
-                                    viewModel.openTerminalDetail(address = addr, computerId = compId, returnToLive = true)
-                                },
-                                onWatchRun = { roomId, runId -> viewModel.openRunWatch(roomId, runId) },
-                                roomNames = state.roomsScope.rooms.associate { it.id to it.name },
-                                nativeCoreActive = state.nativeCoreActive,
-                                onRefresh = { viewModel.refreshAll() },
-                                onShowToast = { viewModel.showToast(it) },
-                                onOpenDirectAgent = { agentId, agentName ->
-                                    viewModel.openDirectRoomWithAgent(agentId, agentName)
-                                },
-                                dirtyScopes = viewModel.dirtyScopes,
-                            )
-
-                            RootTab.WORK -> {
-                                val mergedWorkActors = remember(state.libraryScope.actors, state.libraryScope.agents) {
-                                    (state.libraryScope.actors + state.libraryScope.agents.map { it.actor })
-                                        .distinctBy { it.id }
-                                }
-                                WorkScreen(
-                                    availableRooms = state.roomsScope.rooms,
-                                    availableActors = mergedWorkActors,
-                                    actorAvatars = mergedAvatars,
-                                    currentActorId = RoomOrganizationEngine.currentActorIdForTenant(state.core),
-                                    nativeCoreActive = state.nativeCoreActive,
-                                    dirtyScopes = viewModel.dirtyScopes,
-                                    onOpenRoom = { viewModel.openRoom(it) },
-                                    onShowToast = { msg, isError ->
-                                        viewModel.showToast(message = msg, isError = isError)
-                                    },
-                                )
-                            }
-
-                            RootTab.LIBRARY -> LibraryScreen(
-                                scope = state.libraryScope,
-                                docs = state.libraryDocs,
-                                onOpenAgentChat = { agentId, agentName ->
-                                    viewModel.openDirectRoomWithAgent(agentId, agentName)
-                                },
-                                onOpenSearch = { viewModel.openSearch(RootTab.LIBRARY) },
-                                docsController = viewModel.docs,
-                                rooms = state.roomsScope.rooms,
-                                onOpenDocument = { docId, title -> viewModel.openDocument(docId, title) },
-                                wikiMemoryController = viewModel.wikiMemory,
-                            )
-
-                            RootTab.MORE -> {
-                                val settingsUi by viewModel.settings.ui.collectAsState()
-                                MoreScreen(
-                                    core = state.core,
-                                    settings = state.settingsScope,
-                                    settingsUi = settingsUi,
-                                    controller = viewModel.settings,
-                                    nativeCoreActive = state.nativeCoreActive,
-                                    biometricAvailable = biometricAvailable,
-                                    onSelectTheme = { viewModel.setThemePreference(it) },
-                                    onSelectLanguage = { viewModel.setLanguagePreference(it) },
-                                    onToggleHaptics = { viewModel.setHapticsEnabled(it) },
-                                    onRefresh = { viewModel.refreshAll() },
-                                    onOpenConnect = { viewModel.openConnect() },
-                                    onOpenWorkspace = { viewModel.openWorkspace() },
-                                    onOpenTerminals = { viewModel.openTerminals(RootTab.MORE) },
-                                    onOpenBriefing = { viewModel.openBriefing() },
-                                    onOpenQuickTalk = { viewModel.openQuickTalk() },
-                                    onOpenPinnedCards = { viewModel.openPinnedCards() },
-                                    onOpenSettingsDetail = { viewModel.openSettingsDetail(it) },
-                                    onDisconnect = { viewModel.disconnectHost() },
-                                    onShowToast = { viewModel.showToast(it) },
-                                )
-                            }
-                        }
+                        RenderMainTabContent(
+                            tab = tab,
+                            state = state,
+                            viewModel = viewModel,
+                            biometricAvailable = biometricAvailable,
+                        )
                     }
 
                     TownBottomBar(
@@ -1056,4 +876,794 @@ private fun LingerRootRouter(
             }
         }
     }
+}
+
+@Composable
+private fun FoldableWorkspaceRouter(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+    adaptive: TownAdaptiveLayout,
+    isDark: Boolean,
+    cameraGranted: Boolean,
+    biometricAvailable: Boolean,
+    activeMainTab: RootTab,
+    onRequestCameraPermission: () -> Unit,
+) {
+    val route = state.route
+    val shellKind = resolveFoldableShellKind(route, adaptive.supportsTwoPane)
+
+    // Immersive full-window flows (Connect QR scanner & Live Voice) use their own book/tabletop splits.
+    if (shellKind == FoldableShellKind.IMMERSIVE) {
+        when (route) {
+            is AppRoute.Connect -> RenderConnectDestination(
+                state = state,
+                viewModel = viewModel,
+                isDark = isDark,
+                cameraGranted = cameraGranted,
+                onRequestCameraPermission = onRequestCameraPermission,
+            )
+            is AppRoute.Voice -> RenderVoiceDestination(
+                state = state,
+                viewModel = viewModel,
+                roomId = route.roomId,
+                roomName = route.roomName,
+                agentId = route.agentId,
+            )
+            else -> Unit
+        }
+        return
+    }
+
+    val railTab = resolveNavigationRailTab(route, activeMainTab)
+    val colors = TownTheme.colors
+    var updateBannerVisible by remember { mutableStateOf(false) }
+
+    Row(modifier = Modifier.fillMaxSize()) {
+        TownNavigationRail(
+            activeTab = railTab,
+            unreadRooms = state.core.unreadRoomTotal,
+            needsYouCount = state.core.pendingDecisionCount + state.core.blockedTerminalCount,
+            online = state.core.online,
+            isDemo = state.core.demoMode,
+            onSelect = { viewModel.selectTab(it) },
+            onOpenHostConnect = { viewModel.openConnect() },
+            onOpenQuickTalk = { viewModel.openQuickTalk() },
+            onOpenSearch = { viewModel.openSearch(railTab) },
+        )
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight(),
+        ) {
+            GlobalUpdateBannerHost(
+                update = state.settingsScope.update,
+                activeTab = railTab,
+                onOpenUpdates = { viewModel.selectTab(RootTab.MORE) },
+                onInstallUpdate = { viewModel.settings.installUpdate() },
+                onVisibilityChange = { updateBannerVisible = it },
+            )
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .then(
+                        if (updateBannerVisible) {
+                            Modifier.consumeWindowInsets(WindowInsets.statusBars)
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) {
+                when (shellKind) {
+                    FoldableShellKind.ROOMS_TWO_PANE -> {
+                        val selectedRoomId = when (route) {
+                            is AppRoute.RoomChat -> route.parentRoomId ?: route.roomId
+                            is AppRoute.RoomInspector -> route.roomId
+                            is AppRoute.RunWatch -> route.roomId
+                            else -> null
+                        }
+                        TownTwoPaneLayout(
+                            masterPane = {
+                                RenderRoomsDestination(
+                                    state = state,
+                                    viewModel = viewModel,
+                                    selectedRoomId = selectedRoomId,
+                                )
+                            },
+                            detailPane = {
+                                AnimatedContent(
+                                    targetState = route,
+                                    transitionSpec = {
+                                        fadeIn(tween(150)) togetherWith fadeOut(tween(120))
+                                    },
+                                    contentKey = { r ->
+                                        when (r) {
+                                            is AppRoute.RoomChat -> "chat:${r.roomId}"
+                                            is AppRoute.RoomInspector -> "inspector:${r.roomId}"
+                                            is AppRoute.RunWatch -> "run:${r.runId}"
+                                            else -> "empty_rooms"
+                                        }
+                                    },
+                                    label = "fold_rooms_detail",
+                                ) { detailRoute ->
+                                    when (detailRoute) {
+                                        is AppRoute.RoomChat -> RenderRoomChatDestination(
+                                            state = state,
+                                            viewModel = viewModel,
+                                            roomId = detailRoute.roomId,
+                                            parentRoomId = detailRoute.parentRoomId,
+                                            parentRoomName = detailRoute.parentRoomName,
+                                            focusMessageId = detailRoute.focusMessageId,
+                                            showBackButton = !detailRoute.parentRoomId.isNullOrBlank(),
+                                        )
+                                        is AppRoute.RoomInspector -> RenderRoomInspectorDestination(
+                                            state = state,
+                                            viewModel = viewModel,
+                                            roomId = detailRoute.roomId,
+                                        )
+                                        is AppRoute.RunWatch -> RenderRunWatchDestination(
+                                            state = state,
+                                            viewModel = viewModel,
+                                            roomId = detailRoute.roomId,
+                                            runId = detailRoute.runId,
+                                        )
+                                        else -> TownEmptyDetailPane(
+                                            iconRes = R.drawable.ic_town_rooms,
+                                            title = stringResource(R.string.fold_select_room_title),
+                                            subtitle = stringResource(R.string.fold_select_room_body),
+                                            backgroundColor = colors.canvasChat,
+                                        )
+                                    }
+                                }
+                            },
+                        )
+                    }
+
+                    FoldableShellKind.MORE_TWO_PANE -> {
+                        val activeSection = (route as? AppRoute.SettingsDetail)?.section
+                        TownTwoPaneLayout(
+                            masterPane = {
+                                RenderMoreDestination(
+                                    state = state,
+                                    viewModel = viewModel,
+                                    biometricAvailable = biometricAvailable,
+                                    selectedDetailSection = activeSection,
+                                )
+                            },
+                            detailPane = {
+                                Crossfade(
+                                    targetState = activeSection,
+                                    animationSpec = tween(durationMillis = 150),
+                                    label = "fold_more_detail",
+                                ) { sec ->
+                                    if (sec != null) {
+                                        RenderSettingsDetailDestination(
+                                            state = state,
+                                            viewModel = viewModel,
+                                            section = sec,
+                                            showBackButton = false,
+                                        )
+                                    } else {
+                                        TownEmptyDetailPane(
+                                            iconRes = R.drawable.ic_town_sparkles,
+                                            title = stringResource(R.string.fold_select_settings_title),
+                                            subtitle = stringResource(R.string.fold_select_settings_body),
+                                            backgroundColor = colors.canvas,
+                                        )
+                                    }
+                                }
+                            },
+                        )
+                    }
+
+                    FoldableShellKind.TERMINALS_TWO_PANE -> {
+                        val activeDetail = route as? AppRoute.TerminalDetail
+                        TownTwoPaneLayout(
+                            masterPane = {
+                                RenderTerminalsDestination(
+                                    viewModel = viewModel,
+                                    selectedAddress = activeDetail?.address,
+                                    showBackButton = true,
+                                )
+                            },
+                            detailPane = {
+                                if (activeDetail != null) {
+                                    RenderTerminalDetailDestination(
+                                        viewModel = viewModel,
+                                        address = activeDetail.address,
+                                        computerId = activeDetail.computerId,
+                                        showBackButton = false,
+                                    )
+                                } else {
+                                    TownEmptyDetailPane(
+                                        iconRes = R.drawable.ic_town_terminal,
+                                        title = stringResource(R.string.fold_select_terminal_title),
+                                        subtitle = stringResource(R.string.fold_select_terminal_body),
+                                        backgroundColor = colors.canvasFlush,
+                                    )
+                                }
+                            },
+                        )
+                    }
+
+                    FoldableShellKind.LIVE_RUN_TWO_PANE -> {
+                        val runRoute = route as AppRoute.RunWatch
+                        TownTwoPaneLayout(
+                            masterPane = { RenderLiveDestination(state = state, viewModel = viewModel) },
+                            detailPane = {
+                                RenderRunWatchDestination(
+                                    state = state,
+                                    viewModel = viewModel,
+                                    roomId = runRoute.roomId,
+                                    runId = runRoute.runId,
+                                )
+                            },
+                        )
+                    }
+
+                    FoldableShellKind.LIBRARY_DOC_TWO_PANE -> {
+                        val docRoute = route as AppRoute.DocumentReader
+                        TownTwoPaneLayout(
+                            masterPane = { RenderLibraryDestination(state = state, viewModel = viewModel) },
+                            detailPane = {
+                                RenderDocumentReaderDestination(
+                                    viewModel = viewModel,
+                                    docId = docRoute.docId,
+                                    initialTitle = docRoute.initialTitle,
+                                )
+                            },
+                        )
+                    }
+
+                    FoldableShellKind.SINGLE_PANE, FoldableShellKind.IMMERSIVE -> {
+                        when (route) {
+                            is AppRoute.Main -> Crossfade(
+                                targetState = route.tab,
+                                animationSpec = tween(durationMillis = 150),
+                                label = "fold_single_tab",
+                            ) { tab ->
+                                RenderMainTabContent(
+                                    tab = tab,
+                                    state = state,
+                                    viewModel = viewModel,
+                                    biometricAvailable = biometricAvailable,
+                                )
+                            }
+                            is AppRoute.RoomChat -> RenderRoomChatDestination(
+                                state = state,
+                                viewModel = viewModel,
+                                roomId = route.roomId,
+                                parentRoomId = route.parentRoomId,
+                                parentRoomName = route.parentRoomName,
+                                focusMessageId = route.focusMessageId,
+                                showBackButton = true,
+                            )
+                            is AppRoute.RoomInspector -> RenderRoomInspectorDestination(
+                                state = state,
+                                viewModel = viewModel,
+                                roomId = route.roomId,
+                            )
+                            is AppRoute.RunWatch -> RenderRunWatchDestination(
+                                state = state,
+                                viewModel = viewModel,
+                                roomId = route.roomId,
+                                runId = route.runId,
+                            )
+                            is AppRoute.Search -> RenderSearchDestination(
+                                state = state,
+                                viewModel = viewModel,
+                                initialQuery = route.initialQuery,
+                            )
+                            is AppRoute.DocumentReader -> RenderDocumentReaderDestination(
+                                viewModel = viewModel,
+                                docId = route.docId,
+                                initialTitle = route.initialTitle,
+                            )
+                            is AppRoute.Workspace -> RenderWorkspaceDestination(
+                                state = state,
+                                viewModel = viewModel,
+                                initialCwd = route.initialCwd,
+                            )
+                            is AppRoute.Terminals -> RenderTerminalsDestination(
+                                viewModel = viewModel,
+                                selectedAddress = null,
+                                showBackButton = true,
+                            )
+                            is AppRoute.TerminalDetail -> RenderTerminalDetailDestination(
+                                viewModel = viewModel,
+                                address = route.address,
+                                computerId = route.computerId,
+                                showBackButton = true,
+                            )
+                            is AppRoute.Briefing -> RenderBriefingDestination(viewModel = viewModel)
+                            is AppRoute.PinnedCards -> RenderPinnedCardsDestination(state = state, viewModel = viewModel)
+                            is AppRoute.SettingsDetail -> RenderSettingsDetailDestination(
+                                state = state,
+                                viewModel = viewModel,
+                                section = route.section,
+                                showBackButton = true,
+                            )
+                            is AppRoute.Connect, is AppRoute.Voice -> Unit
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RenderMainTabContent(
+    tab: RootTab,
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+    biometricAvailable: Boolean,
+) {
+    when (tab) {
+        RootTab.ROOMS -> RenderRoomsDestination(state = state, viewModel = viewModel, selectedRoomId = null)
+        RootTab.LIVE -> RenderLiveDestination(state = state, viewModel = viewModel)
+        RootTab.WORK -> RenderWorkDestination(state = state, viewModel = viewModel)
+        RootTab.LIBRARY -> RenderLibraryDestination(state = state, viewModel = viewModel)
+        RootTab.MORE -> RenderMoreDestination(
+            state = state,
+            viewModel = viewModel,
+            biometricAvailable = biometricAvailable,
+            selectedDetailSection = null,
+        )
+    }
+}
+
+@Composable
+private fun RenderConnectDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+    isDark: Boolean,
+    cameraGranted: Boolean,
+    onRequestCameraPermission: () -> Unit,
+) {
+    ConnectScreen(
+        discovered = state.discovered,
+        themePref = state.core.prefs.theme,
+        languagePref = state.core.prefs.language,
+        isDark = isDark,
+        busy = state.busy,
+        errorMessage = state.bannerError,
+        pinProbe = state.pinProbe,
+        pinProbeBusy = state.pinProbeBusy,
+        cameraPermissionGranted = cameraGranted,
+        isActiveDestination = state.route is AppRoute.Connect,
+        onPairHost = { viewModel.enableDemoAndEnter() },
+        onPairWithPin = { url, pin, confirmedFp, allowHttp ->
+            viewModel.pairWithPin(url, pin, confirmedFp, allowHttp)
+        },
+        onProbePin = { url, allowHttp -> viewModel.probePin(url, allowHttp) },
+        onClearPinProbe = { viewModel.clearPinProbe() },
+        onPairWithUri = { uri, allowHttp ->
+            viewModel.pairWithUri(uri, allowHttp)
+        },
+        onPairWithRelayUri = { uri -> viewModel.pairWithUri(uri, relay = true) },
+        onDirectLogin = { url, email, pass, allowHttp ->
+            viewModel.loginDirect(url, email, pass, allowHttp)
+        },
+        onSelectTheme = { viewModel.setThemePreference(it) },
+        onSelectLanguage = { viewModel.setLanguagePreference(it) },
+        onEnterDemo = { viewModel.enableDemoAndEnter() },
+        onRequestCameraPermission = onRequestCameraPermission,
+        onDecodeQrFrame = { width, height, luma ->
+            viewModel.decodeQrFrame(width, height, luma)
+        },
+    )
+}
+
+@Composable
+private fun RenderRoomsDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+    selectedRoomId: String?,
+) {
+    RoomsScreen(
+        hostName = state.core.activeHost?.name.orEmpty(),
+        online = state.core.online,
+        isDemo = state.core.demoMode,
+        isRefreshing = state.isRefreshing,
+        scope = state.roomsScope,
+        onRefresh = { viewModel.refreshAll() },
+        onOpenRoom = { viewModel.openRoom(it) },
+        onTogglePin = { id, pinned -> viewModel.toggleRoomPin(id, pinned) },
+        onToggleUnread = { viewModel.toggleRoomUnread(it) },
+        onRestoreUnread = { id, prev -> viewModel.restoreRoomUnread(id, prev) },
+        onMarkAllRead = { viewModel.markAllRoomsRead() },
+        onRestoreAllUnread = { prevMap -> viewModel.restoreAllRoomsUnread(prevMap) },
+        onCreateRoom = { name, desc -> viewModel.createRoom(name, desc) },
+        onSetParticipation = { id, status -> viewModel.setRoomParticipation(id, status) },
+        onOpenGlobalSearch = { q -> viewModel.openSearch(RootTab.ROOMS, q) },
+        onOpenLiveApprovals = { viewModel.selectTab(RootTab.LIVE) },
+        onOpenHostConnect = { viewModel.openConnect() },
+        onShowToast = { msg, actionLabel, onAction ->
+            viewModel.showToast(
+                message = msg,
+                actionLabel = actionLabel,
+                onAction = onAction,
+            )
+        },
+        currentActorId = RoomOrganizationEngine.currentActorIdForTenant(state.core),
+        roomAdmin = viewModel.roomAdmin,
+        onOpenQuickTalk = { viewModel.openQuickTalk() },
+        selectedRoomId = selectedRoomId,
+    )
+}
+
+@Composable
+private fun RenderRoomChatDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+    roomId: String,
+    parentRoomId: String?,
+    parentRoomName: String?,
+    focusMessageId: String?,
+    showBackButton: Boolean,
+) {
+    val detail = state.activeRoomDetail?.takeIf { it.roomId == roomId }
+        ?: RoomDetailScopeDto(
+            roomId = roomId,
+            room = state.roomsScope.rooms.firstOrNull { it.id == roomId },
+            actorAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars,
+        )
+    RoomChatScreen(
+        detail = detail,
+        onBack = { viewModel.navigateBack() },
+        onStartVoice = { viewModel.openVoice(roomId) },
+        onDraftChange = { viewModel.setDraft(roomId, it) },
+        onSendMessage = { viewModel.sendMessage(roomId, it) },
+        onDecideCard = { decisionId, decision, version ->
+            viewModel.decideCard(roomId, decisionId, decision, version)
+        },
+        onSubmitDecision = { decisionId, submission, onDone ->
+            viewModel.submitDecision(roomId, decisionId, submission, onDone)
+        },
+        currentActorId = state.core.currentActorId(),
+        nativeCoreActive = state.nativeCoreActive,
+        onTogglePin = { pinned -> viewModel.toggleRoomPin(roomId, pinned) },
+        onSetParticipation = { status -> viewModel.setRoomParticipation(roomId, status) },
+        onMarkRead = { viewModel.markRoomRead(roomId) },
+        onOpenRunWatch = { runId -> viewModel.openRunWatch(roomId, runId) },
+        returnKeySends = state.core.composerReturnSends || state.core.prefs.composerReturnSends,
+        chatActions = viewModel.chatActions,
+        rooms = state.roomsScope.rooms,
+        parentRoomId = parentRoomId,
+        parentRoomName = parentRoomName,
+        onOpenThread = { threadRoomId ->
+            viewModel.openRoom(
+                roomId = threadRoomId,
+                parentRoomId = roomId,
+                parentRoomName = detail.room?.name ?: roomId,
+            )
+        },
+        onOpenParentRoom = { parentId -> viewModel.openRoom(parentId) },
+        onSendMessageWithUploads = { text, uploadIds ->
+            viewModel.sendMessage(roomId, text, uploadIds)
+        },
+        skillManifests = state.libraryScope.skillManifests,
+        focusMessageId = focusMessageId,
+        onOpenInspector = { viewModel.openRoomInspector(roomId) },
+        onShowToast = { msg, actionLabel, onAction ->
+            viewModel.showToast(
+                message = msg,
+                actionLabel = actionLabel,
+                onAction = onAction,
+            )
+        },
+        showBackButton = showBackButton,
+    )
+}
+
+@Composable
+private fun RenderRoomInspectorDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+    roomId: String,
+) {
+    val mergedActors = (state.libraryScope.actors + state.libraryScope.agents.map { it.actor })
+        .distinctBy { it.id }
+    val mergedAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars
+    RoomInspectorScreen(
+        roomId = roomId,
+        fallbackRoom = state.roomsScope.rooms.firstOrNull { it.id == roomId }
+            ?: state.activeRoomDetail?.takeIf { it.roomId == roomId }?.room,
+        availableActors = mergedActors,
+        actorAvatars = mergedAvatars,
+        currentActorId = RoomOrganizationEngine.currentActorIdForTenant(state.core),
+        demoMode = state.core.demoMode,
+        controller = viewModel.roomAdmin,
+        onBack = { viewModel.navigateBack() },
+        onJumpToMessage = { messageId -> viewModel.openRoom(roomId, focusMessageId = messageId) },
+        onOpenDocument = { docId, title -> viewModel.openDocument(docId, title) },
+        onShowToast = { msg -> viewModel.showToast(msg) },
+    )
+}
+
+@Composable
+private fun RenderRunWatchDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+    roomId: String,
+    runId: String,
+) {
+    val runMeta = state.liveScope.activeRuns.firstOrNull { it.runId == runId }
+        ?: state.activeRoomDetail?.runStatuses?.firstOrNull { it.runId == runId }
+    RunWatchScreen(
+        roomId = roomId,
+        runId = runId,
+        runMeta = runMeta,
+        roomName = state.roomsScope.rooms.firstOrNull { it.id == roomId }?.name.orEmpty(),
+        agentAvatar = runMeta?.agent?.id?.let { id ->
+            state.liveScope.actorAvatars[id] ?: state.roomsScope.actorAvatars[id]
+        },
+        nativeCoreActive = state.nativeCoreActive,
+        dirtyScopes = viewModel.dirtyScopes,
+        onBack = { viewModel.navigateBack() },
+        onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
+    )
+}
+
+@Composable
+private fun RenderLiveDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+) {
+    LiveApprovalsScreen(
+        scope = state.liveScope,
+        isRefreshing = state.isRefreshing,
+        onOpenRoom = { viewModel.openRoom(it) },
+        onDecideCard = { roomId, decId, decision, version ->
+            viewModel.decideCard(roomId, decId, decision, version)
+        },
+        onSubmitDecision = { roomId, decId, submission, onDone ->
+            viewModel.submitDecision(roomId, decId, submission, onDone)
+        },
+        currentActorId = state.core.currentActorId(),
+        onReplyTerminal = { term, text -> viewModel.replyBlockedTerminal(term, text) },
+        onOpenTerminals = { viewModel.openTerminals(RootTab.LIVE) },
+        onOpenTerminalDetail = { addr, compId ->
+            viewModel.openTerminalDetail(address = addr, computerId = compId, returnToLive = true)
+        },
+        onWatchRun = { roomId, runId -> viewModel.openRunWatch(roomId, runId) },
+        roomNames = state.roomsScope.rooms.associate { it.id to it.name },
+        nativeCoreActive = state.nativeCoreActive,
+        onRefresh = { viewModel.refreshAll() },
+        onShowToast = { viewModel.showToast(it) },
+        onOpenDirectAgent = { agentId, agentName ->
+            viewModel.openDirectRoomWithAgent(agentId, agentName)
+        },
+        dirtyScopes = viewModel.dirtyScopes,
+    )
+}
+
+@Composable
+private fun RenderWorkDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+) {
+    val mergedAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars
+    val mergedWorkActors = remember(state.libraryScope.actors, state.libraryScope.agents) {
+        (state.libraryScope.actors + state.libraryScope.agents.map { it.actor })
+            .distinctBy { it.id }
+    }
+    WorkScreen(
+        availableRooms = state.roomsScope.rooms,
+        availableActors = mergedWorkActors,
+        actorAvatars = mergedAvatars,
+        currentActorId = RoomOrganizationEngine.currentActorIdForTenant(state.core),
+        nativeCoreActive = state.nativeCoreActive,
+        dirtyScopes = viewModel.dirtyScopes,
+        onOpenRoom = { viewModel.openRoom(it) },
+        onShowToast = { msg, isError ->
+            viewModel.showToast(message = msg, isError = isError)
+        },
+    )
+}
+
+@Composable
+private fun RenderLibraryDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+) {
+    LibraryScreen(
+        scope = state.libraryScope,
+        docs = state.libraryDocs,
+        onOpenAgentChat = { agentId, agentName ->
+            viewModel.openDirectRoomWithAgent(agentId, agentName)
+        },
+        onOpenSearch = { viewModel.openSearch(RootTab.LIBRARY) },
+        docsController = viewModel.docs,
+        rooms = state.roomsScope.rooms,
+        onOpenDocument = { docId, title -> viewModel.openDocument(docId, title) },
+        wikiMemoryController = viewModel.wikiMemory,
+    )
+}
+
+@Composable
+private fun RenderMoreDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+    biometricAvailable: Boolean,
+    selectedDetailSection: SettingsDetailSection?,
+) {
+    val settingsUi by viewModel.settings.ui.collectAsState()
+    MoreScreen(
+        core = state.core,
+        settings = state.settingsScope,
+        settingsUi = settingsUi,
+        controller = viewModel.settings,
+        nativeCoreActive = state.nativeCoreActive,
+        biometricAvailable = biometricAvailable,
+        onSelectTheme = { viewModel.setThemePreference(it) },
+        onSelectLanguage = { viewModel.setLanguagePreference(it) },
+        onToggleHaptics = { viewModel.setHapticsEnabled(it) },
+        onRefresh = { viewModel.refreshAll() },
+        onOpenConnect = { viewModel.openConnect() },
+        onOpenWorkspace = { viewModel.openWorkspace() },
+        onOpenTerminals = { viewModel.openTerminals(RootTab.MORE) },
+        onOpenBriefing = { viewModel.openBriefing() },
+        onOpenQuickTalk = { viewModel.openQuickTalk() },
+        onOpenPinnedCards = { viewModel.openPinnedCards() },
+        onOpenSettingsDetail = { viewModel.openSettingsDetail(it) },
+        onDisconnect = { viewModel.disconnectHost() },
+        onShowToast = { viewModel.showToast(it) },
+        selectedDetailSection = selectedDetailSection,
+    )
+}
+
+@Composable
+private fun RenderSettingsDetailDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+    section: SettingsDetailSection,
+    showBackButton: Boolean,
+) {
+    SettingsDetailHost(
+        section = section,
+        hostKey = "${state.core.activeHost?.id.orEmpty()}:${state.core.demoMode}:${state.core.phase}",
+        nativeCoreActive = state.nativeCoreActive,
+        onBack = { viewModel.navigateBack() },
+        onRefreshSettingsScope = { viewModel.refreshSettingsScope() },
+        onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
+        showBackButton = showBackButton,
+    )
+}
+
+@Composable
+private fun RenderSearchDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+    initialQuery: String,
+) {
+    SearchScreen(
+        initialQuery = initialQuery,
+        nativeCoreActive = state.nativeCoreActive,
+        onBack = { viewModel.navigateBack() },
+        onOpenRoom = { viewModel.openRoom(it) },
+        onOpenWork = { viewModel.selectTab(RootTab.WORK) },
+        onOpenDocument = { docId, title -> viewModel.openDocument(docId, title) },
+    )
+}
+
+@Composable
+private fun RenderDocumentReaderDestination(
+    viewModel: LingerAppViewModel,
+    docId: String,
+    initialTitle: String,
+) {
+    DocumentReaderScreen(
+        docId = docId,
+        initialTitle = initialTitle,
+        controller = viewModel.docs,
+        onBack = { viewModel.navigateBack() },
+        onDeleted = { viewModel.navigateBack() },
+        onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
+    )
+}
+
+@Composable
+private fun RenderWorkspaceDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+    initialCwd: String?,
+) {
+    WorkspaceScreen(
+        initialCwd = initialCwd,
+        hostKey = "${state.core.activeHost?.id.orEmpty()}:${state.core.demoMode}:${state.core.phase}",
+        nativeCoreActive = state.nativeCoreActive,
+        onBack = { viewModel.navigateBack() },
+        onOpenConnect = { viewModel.openConnect() },
+        onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
+    )
+}
+
+@Composable
+private fun RenderTerminalsDestination(
+    viewModel: LingerAppViewModel,
+    selectedAddress: String?,
+    showBackButton: Boolean,
+) {
+    TerminalsScreen(
+        controller = viewModel.terminals,
+        onBack = { viewModel.navigateBack() },
+        onOpenDetail = { address, computerId ->
+            viewModel.openTerminalDetail(address = address, computerId = computerId, returnToLive = false)
+        },
+        onOpenConnect = { viewModel.openConnect() },
+        selectedAddress = selectedAddress,
+        showBackButton = showBackButton,
+    )
+}
+
+@Composable
+private fun RenderTerminalDetailDestination(
+    viewModel: LingerAppViewModel,
+    address: String,
+    computerId: String,
+    showBackButton: Boolean,
+) {
+    TerminalDetailScreen(
+        address = address,
+        computerId = computerId,
+        controller = viewModel.terminals,
+        onBack = { viewModel.navigateBack() },
+        onShowToast = { msg -> viewModel.showToast(msg) },
+        showBackButton = showBackButton,
+    )
+}
+
+@Composable
+private fun RenderBriefingDestination(viewModel: LingerAppViewModel) {
+    BriefingScreen(
+        controller = viewModel.companion,
+        onBack = { viewModel.navigateBack() },
+        onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
+    )
+}
+
+@Composable
+private fun RenderPinnedCardsDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+) {
+    PinnedCardsScreen(
+        controller = viewModel.companion,
+        availableRooms = state.roomsScope.rooms,
+        onBack = { viewModel.navigateBack() },
+        onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
+    )
+}
+
+@Composable
+private fun RenderVoiceDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+    roomId: String,
+    roomName: String,
+    agentId: String,
+) {
+    val room = state.roomsScope.rooms.firstOrNull { it.id == roomId }
+    val agentDisplay = room?.directPeer?.takeIf { it.id == agentId || agentId.isBlank() }?.displayName
+        ?: room?.memberPreview?.firstOrNull { it.id == agentId }?.displayName
+        ?: state.libraryScope.agents.firstOrNull { it.actor.id == agentId }?.actor?.displayName
+        ?: room?.directPeer?.displayName
+        ?: stringResource(R.string.common_default_agent)
+    VoiceScreen(
+        roomName = roomName,
+        agentId = agentId,
+        agentName = agentDisplay,
+        agentAvatar = state.roomsScope.actorAvatars[agentId]
+            ?: state.libraryScope.actorAvatars[agentId],
+        preparedSession = state.activeVoiceSession,
+        mediaController = viewModel.voiceController,
+        onMinimize = { viewModel.minimizeVoice() },
+        onSwitchToKeyboard = { viewModel.openRoom(roomId) },
+        onEndCall = { viewModel.endVoice() },
+        onRetry = { viewModel.openVoice(roomId) },
+    )
 }

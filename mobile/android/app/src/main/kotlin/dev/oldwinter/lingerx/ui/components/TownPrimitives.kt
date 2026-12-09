@@ -12,6 +12,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,7 +33,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -311,6 +314,209 @@ fun TownBottomBar(
 }
 
 /**
+ * Foldable / tablet left navigation rail matching DESIGN.md section 5.4:
+ * calm --town-sidebar (#F3F3EE / #191917), 0.5dp right hairline, LingerX brand mark tile
+ * with live host status dot at top, soft warm active item tiles (Radius 9), quiet semantic
+ * indicator pips, and quick bottom utilities for QuickTalk and global Search.
+ */
+@Composable
+fun TownNavigationRail(
+    activeTab: RootTab,
+    unreadRooms: Long,
+    needsYouCount: Int,
+    online: Boolean,
+    isDemo: Boolean,
+    onSelect: (RootTab) -> Unit,
+    onOpenHostConnect: () -> Unit,
+    onOpenQuickTalk: () -> Unit,
+    onOpenSearch: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val railWidth = TownTheme.adaptive.navRailWidth.coerceAtLeast(68.dp)
+    val hostDotColor = when {
+        isDemo -> colors.inkSubtle
+        online -> colors.successDot
+        else -> colors.dangerDot
+    }
+
+    Row(
+        modifier = modifier
+            .width(railWidth)
+            .fillMaxHeight()
+            .background(colors.sidebar),
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            // Top LingerX brand tile + live host status dot
+            Box(
+                modifier = Modifier
+                    .size(TownTheme.spacing.touchTarget)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(role = Role.Button) {
+                        haptics?.tick()
+                        onOpenHostConnect()
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Image(
+                        painter = painterResource(R.drawable.linger_brand_mark),
+                        contentDescription = stringResource(R.string.fold_nav_host_a11y),
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(9.dp)),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .offset(x = 3.dp, y = 3.dp)
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(colors.sidebar)
+                            .padding(1.8.dp)
+                            .clip(CircleShape)
+                            .background(hostDotColor),
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // Primary 5 destinations
+            Column(
+                modifier = Modifier.weight(1f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                BottomTabs.forEach { spec ->
+                    val selected = spec.tab == activeTab
+                    val contentColor by animateColorAsState(
+                        targetValue = if (selected) colors.ink else colors.inkMuted,
+                        animationSpec = tween(durationMillis = 140),
+                        label = "rail_tab_color_${spec.tab.name}",
+                    )
+                    val tileBg by animateColorAsState(
+                        targetValue = when {
+                            selected && !colors.isDark -> colors.surface
+                            selected -> colors.muted
+                            else -> Color.Transparent
+                        },
+                        animationSpec = tween(durationMillis = 140),
+                        label = "rail_tab_bg_${spec.tab.name}",
+                    )
+                    val showDotPip = when (spec.tab) {
+                        RootTab.ROOMS -> unreadRooms > 0L && !selected
+                        RootTab.LIVE -> needsYouCount > 0
+                        else -> false
+                    }
+                    val pipColor = if (spec.tab == RootTab.LIVE) colors.dangerDot else colors.ink
+                    val cutout = if (selected) tileBg else colors.sidebar
+                    val tileShape = RoundedCornerShape(9.dp)
+
+                    Column(
+                        modifier = Modifier
+                            .width(54.dp)
+                            .heightIn(min = 50.dp)
+                            .clip(tileShape)
+                            .background(tileBg)
+                            .then(
+                                if (selected && !colors.isDark) {
+                                    Modifier.border(0.5.dp, colors.borderHairline, tileShape)
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.Tab,
+                                onClick = {
+                                    if (!selected) {
+                                        haptics?.tick()
+                                    }
+                                    onSelect(spec.tab)
+                                },
+                            )
+                            .padding(vertical = 6.dp, horizontal = 2.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            TownIcon(
+                                resId = spec.iconRes,
+                                contentDescription = stringResource(spec.labelRes),
+                                size = 20.dp,
+                                tint = contentColor,
+                            )
+                            if (showDotPip) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .offset(x = 5.dp, y = (-2).dp)
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(cutout)
+                                        .padding(1.2.dp)
+                                        .clip(CircleShape)
+                                        .background(pipColor),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = stringResource(spec.labelRes),
+                            style = TownTheme.typography.navLabel.copy(
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            color = contentColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            // Bottom quiet workspace utilities: Search & QuickTalk
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_search,
+                    contentDescription = stringResource(R.string.fold_nav_search_a11y),
+                    tint = colors.inkMuted,
+                    onClick = {
+                        haptics?.tick()
+                        onOpenSearch()
+                    },
+                )
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_mic,
+                    contentDescription = stringResource(R.string.companion_quicktalk_open_a11y),
+                    tint = colors.ink,
+                    containerColor = if (colors.isDark) colors.muted else colors.surface,
+                    onClick = {
+                        haptics?.tick()
+                        onOpenQuickTalk()
+                    },
+                )
+            }
+        }
+
+        TownVerticalHairline(color = colors.borderHairline)
+    }
+}
+
+/**
  * Minimal aligned segmented pill selector shared by Connect and More screens.
  * Provides a full 44dp accessible vertical touch target around the crisp 32dp visual track
  * and 27dp raised active thumb (symmetric 2.5dp inset), with tactile tick on change.
@@ -414,6 +620,7 @@ fun TownUnderlineTabs(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
     horizontalPadding: Dp = TownTheme.spacing.pageHorizontal,
+    itemSpacing: Dp = 20.dp,
     showBottomHairline: Boolean = true,
 ) {
     val colors = TownTheme.colors
@@ -424,7 +631,7 @@ fun TownUnderlineTabs(
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = horizontalPadding),
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
+            horizontalArrangement = Arrangement.spacedBy(itemSpacing),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             tabs.forEach { tab ->
@@ -531,6 +738,7 @@ fun TownToastBar(
 
     Row(
         modifier = modifier
+            .widthIn(max = TownTheme.adaptive.toastMaxWidth)
             .fillMaxWidth()
             .heightIn(min = TownTheme.spacing.touchTarget)
             .shadow(
@@ -639,6 +847,7 @@ fun MinimizedVoiceBar(
 
     Row(
         modifier = modifier
+            .widthIn(max = 520.dp)
             .fillMaxWidth()
             .height(44.dp)
             .shadow(
