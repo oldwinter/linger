@@ -581,6 +581,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
         throw localRunFailure(error, false, this.#runtime.type);
       }
     }
+    let replacedSession: OpaqueObject | undefined;
     if (mutableSession.threadId === "") {
       const checkpoint = first.value.session;
       if (
@@ -599,6 +600,29 @@ export class RemoteRuntimeProvider implements AgentProvider {
         });
       }
       replaceOpaqueObject(mutableSession, checkpoint);
+    } else if (
+      first.value.session?.canYield === true &&
+      typeof first.value.session.threadId === "string" &&
+      first.value.session.threadId.trim()
+    ) {
+      const reportedId = first.value.session.threadId;
+      if (
+        this.#runtime.type === "antigravity" &&
+        typeof mutableSession.threadId === "string" &&
+        reportedId !== mutableSession.threadId
+      ) {
+        replacedSession = { threadId: reportedId };
+      } else if (
+        this.#runtime.type === "claude" &&
+        typeof mutableSession.sessionId === "string" &&
+        reportedId !== mutableSession.sessionId
+      ) {
+        replacedSession = {
+          provider: "claude",
+          sessionId: reportedId,
+          lingerMaterialized: true,
+        };
+      }
     }
     const reviewPermission = this.#onPermissionReview;
     const stopHook = spec.onStopHook;
@@ -727,6 +751,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
         ? {}
         : { dispatchedAtUnixMs: first.value.dispatched_at_unix_ms }),
       session: mutableSession,
+      ...(replacedSession ? { replacedSession } : {}),
       cancel: (reason) => this.#cancel(operation, reason),
       inputContextViewRef: () =>
         this.#contextRunResources.currentContextViewRef(),
@@ -1068,6 +1093,7 @@ class RemoteAgentRun implements AgentRun {
   readonly #stream: StreamingAgentRun;
   readonly #streamAbortController: AbortController;
   readonly #session: OpaqueObject;
+  readonly #replacedSession?: OpaqueObject;
   readonly #cancelOperation: (reason: string) => Promise<void>;
   readonly #inputContextViewRef: () => ContextViewRef;
   readonly #withContextView?: RemoteContextRunResourceResolver["withContextView"];
@@ -1083,6 +1109,7 @@ class RemoteAgentRun implements AgentRun {
     processReused?: boolean;
     dispatchedAtUnixMs?: number;
     session: OpaqueObject;
+    replacedSession?: OpaqueObject;
     cancel(reason: string): Promise<void>;
     inputContextViewRef(): ContextViewRef;
     withContextView?: RemoteContextRunResourceResolver["withContextView"];
@@ -1093,6 +1120,7 @@ class RemoteAgentRun implements AgentRun {
     if (options.dispatchedAtUnixMs !== undefined)
       this.dispatchedAtUnixMs = options.dispatchedAtUnixMs;
     this.#session = options.session;
+    this.#replacedSession = options.replacedSession;
     this.#cancelOperation = options.cancel;
     this.#inputContextViewRef = options.inputContextViewRef;
     this.#withContextView = options.withContextView;
@@ -1194,6 +1222,8 @@ class RemoteAgentRun implements AgentRun {
     } catch (error) {
       if (error instanceof ProviderRunYieldedError)
         replaceOpaqueObject(this.#session, error.session);
+      else if (this.#replacedSession)
+        replaceOpaqueObject(this.#session, this.#replacedSession);
       throw localRunFailure(error, true);
     }
   }

@@ -1037,13 +1037,11 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 		return session, nil
 	}
-	// A resumed session is known before agy loads it, which takes seconds,
-	// so the Run starts now; a new session reports its id once agy names it.
+	// Wait until session/resume, session/load, or stale-session fallback
+	// session/new settles the authoritative sessionID before emitting
+	// run.started. Otherwise a dropped_stale_created_new replacement followed
+	// by scheduler_yield cancellation would persist the stale ResumeID again.
 	resumed := spec.ResumeID != ""
-	startedEarly := resumed && spec.ExposeTurnStarted
-	if startedEarly {
-		t.started(spec.ResumeID, started)
-	}
 
 	var sessionID string
 	if !t.reused || t.adopted {
@@ -1372,9 +1370,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	t.prompting = true
 	t.mu.Unlock()
 	dispatched := time.Now()
-	if !startedEarly {
-		t.started(sessionID, dispatched)
-	}
+	t.started(sessionID, dispatched)
 	modelName := spec.Model
 	if modelName == "" {
 		modelName = antigravityDefaultModel
