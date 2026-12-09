@@ -2,9 +2,11 @@ package dev.oldwinter.lingerx.ui.screens
 
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,10 +39,12 @@ import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,6 +53,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -64,6 +69,7 @@ import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.PendingDecisionDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
+import dev.oldwinter.lingerx.core.RoomParticipation
 import dev.oldwinter.lingerx.core.RoomsScopeDto
 import dev.oldwinter.lingerx.ui.components.AvatarPresence
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
@@ -112,6 +118,8 @@ fun RoomsScreen(
     onMarkAllRead: () -> Unit,
     onRestoreAllUnread: (Map<String, Long>) -> Unit,
     onCreateRoom: (name: String, description: String) -> Unit,
+    onSetParticipation: (roomId: String, status: String) -> Unit,
+    onOpenGlobalSearch: (query: String) -> Unit,
     onOpenLiveApprovals: () -> Unit,
     onOpenHostConnect: () -> Unit,
     onShowToast: (message: String, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
@@ -124,6 +132,8 @@ fun RoomsScreen(
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var showCreateSheet by remember { mutableStateOf(false) }
+    var actionsTarget by remember { mutableStateOf<RoomListItemDto?>(null) }
+    var leaveTarget by remember { mutableStateOf<RoomListItemDto?>(null) }
 
     val pendingRoomIds = remember(scope.pendingDecisions) {
         scope.pendingDecisions.map { it.roomId }.toSet()
@@ -170,6 +180,36 @@ fun RoomsScreen(
     val markedUnreadMsg = stringResource(R.string.rooms_marked_unread_toast)
     val pinnedMsg = stringResource(R.string.rooms_pinned_toast)
     val unpinnedMsg = stringResource(R.string.rooms_unpinned_toast)
+    val leftToastFmt = stringResource(R.string.participation_left_toast)
+    val rejoinedToastFmt = stringResource(R.string.participation_rejoined_toast)
+
+    fun toggleUnreadWithToast(latestRoom: RoomListItemDto) {
+        val prevUnread = latestRoom.unreadMessageCount
+        onToggleUnread(latestRoom.id)
+        if (prevUnread > 0L) {
+            onShowToast(markedReadMsg, undoLabel) {
+                onRestoreUnread(latestRoom.id, prevUnread)
+            }
+        } else {
+            onShowToast(markedUnreadMsg, null, null)
+        }
+    }
+
+    fun togglePinWithToast(latestRoom: RoomListItemDto) {
+        val nextPinned = !latestRoom.isPinned
+        onTogglePin(latestRoom.id, nextPinned)
+        onShowToast(if (nextPinned) pinnedMsg else unpinnedMsg, null, null)
+    }
+
+    // Rejoin is immediate; leaving asks for confirmation first (legacy parity).
+    fun requestParticipationChange(latestRoom: RoomListItemDto) {
+        if (latestRoom.isLeft) {
+            onSetParticipation(latestRoom.id, RoomParticipation.JOINED)
+            onShowToast(rejoinedToastFmt.format(latestRoom.name), null, null)
+        } else {
+            leaveTarget = latestRoom
+        }
+    }
 
     val filterTabs = RoomsFilter.entries.map { tab ->
         TownTabItem(
@@ -467,6 +507,11 @@ fun RoomsScreen(
                                             label = stringResource(R.string.rooms_search_clear),
                                             onClick = { searchQuery = "" },
                                         )
+                                        TownSecondaryButton(
+                                            label = stringResource(R.string.search_everywhere),
+                                            leadingIconRes = R.drawable.ic_town_search,
+                                            onClick = { onOpenGlobalSearch(searchQuery) },
+                                        )
                                     }
                                 } else {
                                     Text(
@@ -499,26 +544,13 @@ fun RoomsScreen(
                                     isWorking = isWorking,
                                     justNowLabel = justNowLabel,
                                     onClick = { onOpenRoom(room.id) },
-                                    onTogglePin = { latestRoom ->
-                                        val nextPinned = !latestRoom.isPinned
-                                        onTogglePin(latestRoom.id, nextPinned)
-                                        onShowToast(
-                                            if (nextPinned) pinnedMsg else unpinnedMsg,
-                                            null,
-                                            null,
-                                        )
+                                    onLongClick = { latestRoom ->
+                                        haptics?.confirm()
+                                        actionsTarget = latestRoom
                                     },
-                                    onToggleUnread = { latestRoom ->
-                                        val prevUnread = latestRoom.unreadMessageCount
-                                        onToggleUnread(latestRoom.id)
-                                        if (prevUnread > 0L) {
-                                            onShowToast(markedReadMsg, undoLabel) {
-                                                onRestoreUnread(latestRoom.id, prevUnread)
-                                            }
-                                        } else {
-                                            onShowToast(markedUnreadMsg, null, null)
-                                        }
-                                    },
+                                    onTogglePin = { latestRoom -> togglePinWithToast(latestRoom) },
+                                    onToggleUnread = { latestRoom -> toggleUnreadWithToast(latestRoom) },
+                                    onParticipation = { latestRoom -> requestParticipationChange(latestRoom) },
                                 )
 
                                 if (index < visibleRooms.lastIndex) {
@@ -557,6 +589,41 @@ fun RoomsScreen(
             },
         )
     }
+
+    actionsTarget?.let { target ->
+        // Act on the freshest copy so the sheet reflects SSE updates while open.
+        val latest = scope.rooms.firstOrNull { it.id == target.id } ?: target
+        RoomRowActionsSheet(
+            room = latest,
+            onDismiss = { actionsTarget = null },
+            onTogglePin = {
+                actionsTarget = null
+                togglePinWithToast(latest)
+            },
+            onToggleUnread = {
+                actionsTarget = null
+                toggleUnreadWithToast(latest)
+            },
+            onParticipation = {
+                actionsTarget = null
+                requestParticipationChange(latest)
+            },
+        )
+    }
+
+    leaveTarget?.let { target ->
+        LeaveRoomConfirmSheet(
+            room = target,
+            onDismiss = { leaveTarget = null },
+            onConfirm = {
+                leaveTarget = null
+                onSetParticipation(target.id, RoomParticipation.LEFT)
+                onShowToast(leftToastFmt.format(target.name), undoLabel) {
+                    onSetParticipation(target.id, RoomParticipation.JOINED)
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -567,14 +634,19 @@ private fun SwipeableRoomRow(
     isWorking: Boolean,
     justNowLabel: String,
     onClick: () -> Unit,
+    onLongClick: (RoomListItemDto) -> Unit,
     onTogglePin: (RoomListItemDto) -> Unit,
     onToggleUnread: (RoomListItemDto) -> Unit,
+    onParticipation: (RoomListItemDto) -> Unit,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val currentRoom by rememberUpdatedState(room)
     val currentOnTogglePin by rememberUpdatedState(onTogglePin)
     val currentOnToggleUnread by rememberUpdatedState(onToggleUnread)
+    val currentOnParticipation by rememberUpdatedState(onParticipation)
+    var rowWidthPx by remember { mutableIntStateOf(0) }
+    var endAction by remember { mutableStateOf(RoomEndSwipeAction.TOGGLE_READ) }
 
     val dismissState = rememberSwipeToDismissBoxState(
         confirmValueChange = { value ->
@@ -586,7 +658,10 @@ private fun SwipeableRoomRow(
                 }
                 SwipeToDismissBoxValue.EndToStart -> {
                     haptics?.tick()
-                    currentOnToggleUnread(currentRoom)
+                    when (endAction) {
+                        RoomEndSwipeAction.TOGGLE_READ -> currentOnToggleUnread(currentRoom)
+                        RoomEndSwipeAction.PARTICIPATION -> currentOnParticipation(currentRoom)
+                    }
                     false
                 }
                 SwipeToDismissBoxValue.Settled -> false
@@ -594,15 +669,31 @@ private fun SwipeableRoomRow(
         },
     )
 
+    // Track whether the current drag is deep enough for Leave / Rejoin, ticking once on crossing.
+    LaunchedEffect(dismissState, rowWidthPx) {
+        snapshotFlow { runCatching { dismissState.requireOffset() }.getOrDefault(0f) }
+            .collect { offset ->
+                val next = roomEndSwipeAction(offset, rowWidthPx)
+                if (next != endAction && next == RoomEndSwipeAction.PARTICIPATION) {
+                    haptics?.tick()
+                }
+                endAction = next
+            }
+    }
+
     SwipeToDismissBox(
         state = dismissState,
+        modifier = Modifier.onSizeChanged { rowWidthPx = it.width },
         backgroundContent = {
             val direction = dismissState.dismissDirection
             val isStart = direction == SwipeToDismissBoxValue.StartToEnd
-            val bg = when (direction) {
-                SwipeToDismissBoxValue.StartToEnd -> colors.swipePin
-                SwipeToDismissBoxValue.EndToStart -> colors.swipeRead
-                SwipeToDismissBoxValue.Settled -> colors.muted
+            val deep = direction == SwipeToDismissBoxValue.EndToStart &&
+                endAction == RoomEndSwipeAction.PARTICIPATION
+            val bg = when {
+                direction == SwipeToDismissBoxValue.StartToEnd -> colors.swipePin
+                deep -> if (room.isLeft) colors.ok else colors.danger
+                direction == SwipeToDismissBoxValue.EndToStart -> colors.swipeRead
+                else -> colors.muted
             }
             val isUnread = room.unreadMessageCount > 0L
             Box(
@@ -619,6 +710,8 @@ private fun SwipeableRoomRow(
                     TownIcon(
                         resId = when {
                             isStart -> R.drawable.ic_town_pin
+                            deep && room.isLeft -> R.drawable.ic_town_refresh
+                            deep -> R.drawable.ic_town_archive
                             isUnread -> R.drawable.ic_town_check
                             else -> R.drawable.ic_town_rooms
                         },
@@ -627,10 +720,12 @@ private fun SwipeableRoomRow(
                         tint = Color.White,
                     )
                     Text(
-                        text = if (isStart) {
-                            stringResource(if (room.isPinned) R.string.rooms_swipe_unpin else R.string.rooms_swipe_pin)
-                        } else {
-                            stringResource(if (isUnread) R.string.rooms_swipe_read else R.string.rooms_swipe_unread)
+                        text = when {
+                            isStart -> stringResource(if (room.isPinned) R.string.rooms_swipe_unpin else R.string.rooms_swipe_pin)
+                            deep -> stringResource(
+                                if (room.isLeft) R.string.participation_swipe_rejoin else R.string.participation_swipe_leave,
+                            )
+                            else -> stringResource(if (isUnread) R.string.rooms_swipe_read else R.string.rooms_swipe_unread)
                         },
                         style = TownTheme.typography.badge,
                         color = Color.White,
@@ -646,10 +741,12 @@ private fun SwipeableRoomRow(
             isWorking = isWorking,
             justNowLabel = justNowLabel,
             onClick = onClick,
+            onLongClick = { onLongClick(currentRoom) },
         )
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FlushRoomRow(
     room: RoomListItemDto,
@@ -658,6 +755,7 @@ private fun FlushRoomRow(
     isWorking: Boolean,
     justNowLabel: String,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
     val colors = TownTheme.colors
     val hasUnread = room.unreadMessageCount > 0L
@@ -675,7 +773,12 @@ private fun FlushRoomRow(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.canvasFlush)
-            .clickable(role = Role.Button, onClick = onClick)
+            .combinedClickable(
+                role = Role.Button,
+                onClick = onClick,
+                onLongClickLabel = stringResource(R.string.participation_actions_title),
+                onLongClick = onLongClick,
+            )
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -737,6 +840,14 @@ private fun FlushRoomRow(
                             .size(5.5.dp)
                             .clip(CircleShape)
                             .background(colors.successDot),
+                    )
+                }
+                if (room.isLeft) {
+                    Text(
+                        text = stringResource(R.string.participation_left_label),
+                        style = TownTheme.typography.badge,
+                        color = colors.inkSubtle,
+                        maxLines = 1,
                     )
                 }
                 Text(
@@ -917,6 +1028,8 @@ private fun RoomsScreenPreview() {
             onMarkAllRead = {},
             onRestoreAllUnread = {},
             onCreateRoom = { _, _ -> },
+            onSetParticipation = { _, _ -> },
+            onOpenGlobalSearch = {},
             onOpenLiveApprovals = {},
             onOpenHostConnect = {},
             onShowToast = { _, _, _ -> },

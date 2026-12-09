@@ -56,6 +56,7 @@ sealed interface AppRoute {
     data class RoomChat(val roomId: String) : AppRoute
     data class Voice(val roomId: String, val roomName: String, val agentId: String) : AppRoute
     data class RunWatch(val roomId: String, val runId: String, val fromChat: Boolean = false) : AppRoute
+    data class Search(val returnTab: RootTab = RootTab.LIBRARY, val initialQuery: String = "") : AppRoute
 }
 
 data class MinimizedVoiceCall(
@@ -519,6 +520,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(route = AppRoute.Connect) }
     }
 
+    fun openSearch(returnTab: RootTab, initialQuery: String = "") {
+        _uiState.update { it.copy(route = AppRoute.Search(returnTab, initialQuery.trim())) }
+    }
+
     fun openRoom(roomId: String) {
         val state = _uiState.value
         val activeVoiceRoute = state.route as? AppRoute.Voice
@@ -703,6 +708,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 _uiState.update { it.copy(route = AppRoute.Main(RootTab.ROOMS)) }
                 true
             }
+            is AppRoute.Search -> {
+                val returnTab = (_uiState.value.route as AppRoute.Search).returnTab
+                _uiState.update { it.copy(route = AppRoute.Main(returnTab)) }
+                true
+            }
             is AppRoute.Connect -> {
                 if (_uiState.value.core.isConnected) {
                     _uiState.update { it.copy(route = AppRoute.Main(RootTab.ROOMS)) }
@@ -787,6 +797,27 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         dispatchAsync("rooms.togglePin", buildJsonObject {
             put("room_id", roomId)
             put("pinned", pinned)
+        }, scopes = listOf("rooms", "room:$roomId"))
+    }
+
+    /** Leave (`left`) or rejoin (`joined`) a Room; preview mode updates the local list only. */
+    fun setRoomParticipation(roomId: String, status: String) {
+        if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
+            localDemoRooms[roomId]?.let { localDemoRooms[roomId] = it.copy(participation = status) }
+            _uiState.update { st ->
+                val updated = st.roomsScope.rooms.map { if (it.id == roomId) it.copy(participation = status) else it }
+                st.copy(
+                    roomsScope = st.roomsScope.copy(rooms = updated),
+                    activeRoomDetail = st.activeRoomDetail?.let { detail ->
+                        if (detail.roomId == roomId) detail.copy(room = detail.room?.copy(participation = status)) else detail
+                    },
+                )
+            }
+            return
+        }
+        dispatchAsync("rooms.setParticipation", buildJsonObject {
+            put("room_id", roomId)
+            put("status", status)
         }, scopes = listOf("rooms", "room:$roomId"))
     }
 

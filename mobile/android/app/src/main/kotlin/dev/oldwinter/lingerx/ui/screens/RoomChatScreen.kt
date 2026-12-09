@@ -59,13 +59,10 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -77,11 +74,16 @@ import dev.oldwinter.lingerx.core.MessageDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
+import dev.oldwinter.lingerx.core.RoomParticipation
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownMarkdown
+import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
+import dev.oldwinter.lingerx.ui.components.TownMarkdownStyle
+import dev.oldwinter.lingerx.ui.components.MessageAttachments
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
@@ -114,6 +116,7 @@ fun RoomChatScreen(
     onSendMessage: (String) -> Unit,
     onDecideCard: (decisionId: String, decision: String, expectedVersion: Long) -> Unit,
     onTogglePin: (pinned: Boolean) -> Unit,
+    onSetParticipation: (status: String) -> Unit,
     onMarkRead: () -> Unit,
     onShowToast: (message: String, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
     modifier: Modifier = Modifier,
@@ -129,6 +132,7 @@ fun RoomChatScreen(
     var webEnabled by remember { mutableStateOf(false) }
     var showOptionsSheet by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
+    var showLeaveConfirm by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val justNowLabel = stringResource(R.string.common_just_now)
@@ -142,6 +146,9 @@ fun RoomChatScreen(
     val unpinnedToast = stringResource(R.string.rooms_unpinned_toast)
     val markedReadToast = stringResource(R.string.rooms_marked_read_toast)
     val comingSoonToast = stringResource(R.string.chat_attach_coming_soon)
+    val leftToastFmt = stringResource(R.string.participation_left_toast)
+    val rejoinedToastFmt = stringResource(R.string.participation_rejoined_toast)
+    val undoLabel = stringResource(R.string.common_undo)
 
     LaunchedEffect(detail.messages.size) {
         if (detail.messages.isNotEmpty()) {
@@ -405,6 +412,29 @@ fun RoomChatScreen(
                 onMarkRead()
                 onShowToast(markedReadToast, null, null)
             },
+            onParticipation = {
+                showOptionsSheet = false
+                if (room?.isLeft == true) {
+                    onSetParticipation(RoomParticipation.JOINED)
+                    onShowToast(rejoinedToastFmt.format(room.name), null, null)
+                } else {
+                    showLeaveConfirm = true
+                }
+            },
+        )
+    }
+
+    if (showLeaveConfirm && room != null) {
+        LeaveRoomConfirmSheet(
+            room = room,
+            onDismiss = { showLeaveConfirm = false },
+            onConfirm = {
+                showLeaveConfirm = false
+                onSetParticipation(RoomParticipation.LEFT)
+                onShowToast(leftToastFmt.format(room.name), undoLabel) {
+                    onSetParticipation(RoomParticipation.JOINED)
+                }
+            },
         )
     }
 
@@ -431,6 +461,7 @@ private fun RoomOptionsSheet(
     onStartVoice: () -> Unit,
     onTogglePin: () -> Unit,
     onMarkRead: () -> Unit,
+    onParticipation: () -> Unit,
 ) {
     val colors = TownTheme.colors
     val members = remember(room) {
@@ -510,6 +541,17 @@ private fun RoomOptionsSheet(
             showChevron = false,
             onClick = onMarkRead,
         )
+        if (room != null) {
+            TownSheetActionRow(
+                iconRes = if (room.isLeft) R.drawable.ic_town_refresh else R.drawable.ic_town_archive,
+                label = stringResource(
+                    if (room.isLeft) R.string.participation_rejoin_action else R.string.participation_leave_action,
+                ),
+                showChevron = false,
+                destructive = !room.isLeft,
+                onClick = onParticipation,
+            )
+        }
     }
 }
 
@@ -694,30 +736,7 @@ private fun OwnMessageBubble(
     onCopy: () -> Unit,
 ) {
     val colors = TownTheme.colors
-    val styled = remember(message.rawMessage, message.segments, colors) {
-        buildAnnotatedString {
-            val segs = message.segments
-            if (!segs.isNullOrEmpty()) {
-                segs.forEach { seg ->
-                    if (seg.type == "mention") {
-                        withStyle(
-                            SpanStyle(
-                                background = colors.mentionOwnBg,
-                                color = colors.mentionOwnInk,
-                                fontWeight = FontWeight.Medium,
-                            ),
-                        ) {
-                            append(seg.content)
-                        }
-                    } else {
-                        append(seg.content)
-                    }
-                }
-            } else {
-                append(message.rawMessage)
-            }
-        }
-    }
+    val mentions = remember(message.segments) { messageMentions(message) }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -739,10 +758,11 @@ private fun OwnMessageBubble(
                     )
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
-                Text(
-                    text = styled,
-                    style = TownTheme.typography.body,
-                    color = colors.bubbleOwnInk,
+                MessageBody(
+                    message = message,
+                    markdownStyle = TownMarkdownDefaults.own(),
+                    mentions = mentions,
+                    attachmentTile = colors.bubbleOwnInk.copy(alpha = 0.12f),
                 )
             }
 
@@ -828,12 +848,41 @@ private fun PeerMessageRow(
                     )
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
-                Text(
-                    text = message.rawMessage,
-                    style = TownTheme.typography.body,
-                    color = colors.ink,
+                MessageBody(
+                    message = message,
+                    markdownStyle = TownMarkdownDefaults.peer(),
+                    mentions = remember(message.segments) { messageMentions(message) },
+                    attachmentTile = colors.muted,
                 )
             }
+        }
+    }
+}
+
+/** Mention tokens from structured segments, highlighted inside the Markdown body. */
+private fun messageMentions(message: MessageDto): List<String> =
+    message.segments.orEmpty().filter { it.type == "mention" && it.content.isNotBlank() }.map { it.content }
+
+/** Markdown text followed by any attachments, shared by own and peer bubbles. */
+@Composable
+private fun MessageBody(
+    message: MessageDto,
+    markdownStyle: TownMarkdownStyle,
+    mentions: List<String>,
+    attachmentTile: Color,
+) {
+    val text = message.rawMessage.ifBlank { message.segments.orEmpty().joinToString("") { it.content } }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (text.isNotBlank()) {
+            TownMarkdown(markdown = text, style = markdownStyle, mentions = mentions)
+        }
+        if (message.attachments.isNotEmpty()) {
+            MessageAttachments(
+                attachments = message.attachments,
+                ink = markdownStyle.ink,
+                muted = markdownStyle.muted,
+                tileBackground = attachmentTile,
+            )
         }
     }
 }
@@ -1443,6 +1492,7 @@ private fun RoomChatScreenPreview() {
             onSendMessage = {},
             onDecideCard = { _, _, _ -> },
             onTogglePin = {},
+            onSetParticipation = {},
             onMarkRead = {},
             onShowToast = { _, _, _ -> },
         )

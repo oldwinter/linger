@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="attachment_open_image_a11y">Open image %1$s</string>
+    <string name="attachment_image_failed">Image unavailable. Tap to retry.</string>
+    <string name="attachment_file_a11y">Attachment %1$s</string>
+    <string name="attachment_lightbox_close_a11y">Close image</string>
+</resources>

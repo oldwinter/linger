@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="attachment_open_image_a11y">查看图片 %1$s</string>
+    <string name="attachment_image_failed">图片无法加载，轻触重试。</string>
+    <string name="attachment_file_a11y">附件 %1$s</string>
+    <string name="attachment_lightbox_close_a11y">关闭图片</string>
+</resources>

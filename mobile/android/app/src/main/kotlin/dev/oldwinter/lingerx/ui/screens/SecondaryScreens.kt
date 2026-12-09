@@ -58,6 +58,7 @@ import dev.oldwinter.lingerx.core.WorkItemDto
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
@@ -441,6 +442,7 @@ fun LibraryScreen(
     scope: LibraryScopeDto,
     docs: List<LibraryDocDto>,
     onOpenAgentChat: (agentId: String, agentName: String) -> Unit,
+    onOpenSearch: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
@@ -470,7 +472,7 @@ fun LibraryScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -483,6 +485,15 @@ fun LibraryScreen(
             if (totalCount > 0) {
                 TownBadge(label = totalCount.toString())
             }
+            Spacer(Modifier.weight(1f))
+            TownCompactIconButton(
+                iconRes = R.drawable.ic_town_search,
+                contentDescription = stringResource(R.string.search_open_a11y),
+                onClick = {
+                    haptics?.tick()
+                    onOpenSearch()
+                },
+            )
         }
 
         TownUnderlineTabs(

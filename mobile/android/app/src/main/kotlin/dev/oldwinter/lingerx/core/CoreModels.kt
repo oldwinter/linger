@@ -286,10 +286,12 @@ data class RoomListItemDto(
     @SerialName("unread_message_count") val unreadMessageCount: Long = 0L,
     @SerialName("unread_mention_count") val unreadMentionCount: Long = 0L,
     @SerialName("pinned_at") val pinnedAt: String? = null,
+    val participation: String? = null,
     @SerialName("created_at") val createdAt: String = "",
     @SerialName("updated_at") val updatedAt: String = "",
 ) {
     val isPinned: Boolean get() = !pinnedAt.isNullOrBlank()
+    val isLeft: Boolean get() = participation == RoomParticipation.LEFT
     val isDirect: Boolean get() = kind == "direct"
     val isGroup: Boolean get() = kind == "group" || kind == "work"
 }
@@ -403,6 +405,7 @@ data class MessageDto(
     @SerialName("message_kind") val messageKind: String = "conversation",
     @SerialName("raw_message") val rawMessage: String = "",
     val segments: List<MessageSegmentDto>? = null,
+    val attachments: List<MessageAttachmentDto> = emptyList(),
     val card: DecisionCardDto? = null,
     @SerialName("card_title") val cardTitle: String? = null,
     @SerialName("card_kind") val cardKind: String? = null,
