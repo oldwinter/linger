@@ -21,12 +21,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/wikisync"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -67,252 +64,24 @@ var (
 	errGardenGuideBusy        = errors.New("public garden guide busy")
 )
 
-type wikiPublishApprovalWrite struct {
-	PageKey         string
-	PublishApproved bool
-}
+type wikiPublishApprovalWrite = wikisync.PublishApprovalWrite
 
-type wikiGardenSnapshotRecord struct {
-	ID             string
-	TenantID       string
-	OwnerActorID   string
-	Title          string
-	Description    string
-	WikiRevisionID string
-	PageCount      int
-	GuideEnabled   bool
-	RevokedAt      *time.Time
-	CreatedAt      time.Time
-}
+type wikiGardenSnapshotRecord = wikisync.SnapshotRecord
 
-type wikiGardenSnapshotPageRecord struct {
-	SnapshotID        string
-	PageKey           string
-	Slug              string
-	Title             string
-	Collection        string
-	SanitizedMarkdown string
-	RedactionSummary  []byte
-	SHA256            string
-}
+type wikiGardenSnapshotPageRecord = wikisync.SnapshotPageRecord
 
-type createWikiGardenSnapshotRecord struct {
-	ID             string
-	TenantID       string
-	OwnerActorID   string
-	TokenHash      []byte
-	Title          string
-	Description    string
-	WikiRevisionID string
-	GuideEnabled   bool
-	Pages          []wikiGardenSnapshotPageRecord
-}
+type createWikiGardenSnapshotRecord = wikisync.CreateSnapshotRecord
 
-type wikiGardenSnapshotStore interface {
-	ListPublishApprovedPageKeys(ctx context.Context, tenantID, ownerActorID string) (map[string]bool, error)
-	SetPublishApprovals(ctx context.Context, tenantID, ownerActorID string, updates []wikiPublishApprovalWrite) error
-	CreateSnapshot(ctx context.Context, input createWikiGardenSnapshotRecord) (wikiGardenSnapshotRecord, error)
-	ListSnapshots(ctx context.Context, tenantID, ownerActorID string) ([]wikiGardenSnapshotRecord, error)
-	RevokeSnapshot(ctx context.Context, tenantID, ownerActorID, snapshotID string) error
-	GetActiveSnapshotByTokenHash(ctx context.Context, tokenHash []byte) (wikiGardenSnapshotRecord, []wikiGardenSnapshotPageRecord, error)
-}
-
-type defaultWikiGardenSnapshotStore struct {
-	pool *pgxpool.Pool
-}
-
-func (s defaultWikiGardenSnapshotStore) ListPublishApprovedPageKeys(ctx context.Context, tenantID, ownerActorID string) (map[string]bool, error) {
-	if s.pool == nil {
-		return nil, document.ErrRuntimeUnavailable
-	}
-	rows, err := store.New(s.pool).ListWikiPublishApprovedPages(ctx, store.ListWikiPublishApprovedPagesParams{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-	})
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]bool, len(rows))
-	for _, row := range rows {
-		if row.PublishApproved {
-			out[wikisync.NormalizeGardenPageLookupKey(row.PageKey)] = true
-		}
-	}
-	return out, nil
-}
-
-func (s defaultWikiGardenSnapshotStore) SetPublishApprovals(ctx context.Context, tenantID, ownerActorID string, updates []wikiPublishApprovalWrite) error {
-	if s.pool == nil {
-		return document.ErrRuntimeUnavailable
-	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	q := store.New(tx)
-	for _, u := range updates {
-		if _, err := q.UpsertWikiPagePublishApproval(ctx, store.UpsertWikiPagePublishApprovalParams{
-			TenantID:        tenantID,
-			OwnerActorID:    ownerActorID,
-			PageKey:         u.PageKey,
-			PublishApproved: u.PublishApproved,
-		}); err != nil {
-			return err
-		}
-	}
-	return tx.Commit(ctx)
-}
-
-func (s defaultWikiGardenSnapshotStore) CreateSnapshot(ctx context.Context, input createWikiGardenSnapshotRecord) (wikiGardenSnapshotRecord, error) {
-	if s.pool == nil {
-		return wikiGardenSnapshotRecord{}, document.ErrRuntimeUnavailable
-	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return wikiGardenSnapshotRecord{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	q := store.New(tx)
-	row, err := q.CreateWikiGardenSnapshot(ctx, store.CreateWikiGardenSnapshotParams{
-		ID:             input.ID,
-		TenantID:       input.TenantID,
-		OwnerActorID:   input.OwnerActorID,
-		TokenHash:      input.TokenHash,
-		Title:          input.Title,
-		Description:    input.Description,
-		WikiRevisionID: input.WikiRevisionID,
-		PageCount:      int32(len(input.Pages)),
-		GuideEnabled:   input.GuideEnabled,
-	})
-	if err != nil {
-		return wikiGardenSnapshotRecord{}, err
-	}
-	for _, p := range input.Pages {
-		summary := p.RedactionSummary
-		if len(summary) == 0 {
-			summary = []byte("[]")
-		}
-		if err := q.InsertWikiGardenSnapshotPage(ctx, store.InsertWikiGardenSnapshotPageParams{
-			SnapshotID:        input.ID,
-			PageKey:           p.PageKey,
-			Slug:              p.Slug,
-			Title:             p.Title,
-			Collection:        p.Collection,
-			SanitizedMarkdown: p.SanitizedMarkdown,
-			RedactionSummary:  summary,
-			Sha256:            p.SHA256,
-		}); err != nil {
-			return wikiGardenSnapshotRecord{}, err
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return wikiGardenSnapshotRecord{}, err
-	}
-	return wikiGardenSnapshotFromRow(row.ID, row.TenantID, row.OwnerActorID, row.Title, row.Description, row.WikiRevisionID, int(row.PageCount), row.GuideEnabled, row.RevokedAt, row.CreatedAt), nil
-}
-
-func (s defaultWikiGardenSnapshotStore) ListSnapshots(ctx context.Context, tenantID, ownerActorID string) ([]wikiGardenSnapshotRecord, error) {
-	if s.pool == nil {
-		return nil, document.ErrRuntimeUnavailable
-	}
-	rows, err := store.New(s.pool).ListWikiGardenSnapshots(ctx, store.ListWikiGardenSnapshotsParams{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-	})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]wikiGardenSnapshotRecord, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, wikiGardenSnapshotFromRow(row.ID, row.TenantID, row.OwnerActorID, row.Title, row.Description, row.WikiRevisionID, int(row.PageCount), row.GuideEnabled, row.RevokedAt, row.CreatedAt))
-	}
-	return out, nil
-}
-
-func (s defaultWikiGardenSnapshotStore) RevokeSnapshot(ctx context.Context, tenantID, ownerActorID, snapshotID string) error {
-	if s.pool == nil {
-		return document.ErrRuntimeUnavailable
-	}
-	n, err := store.New(s.pool).RevokeWikiGardenSnapshot(ctx, store.RevokeWikiGardenSnapshotParams{
-		ID:           snapshotID,
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-	})
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return pgx.ErrNoRows
-	}
-	return nil
-}
-
-func (s defaultWikiGardenSnapshotStore) GetActiveSnapshotByTokenHash(ctx context.Context, tokenHash []byte) (wikiGardenSnapshotRecord, []wikiGardenSnapshotPageRecord, error) {
-	if s.pool == nil {
-		return wikiGardenSnapshotRecord{}, nil, document.ErrRuntimeUnavailable
-	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return wikiGardenSnapshotRecord{}, nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	q := store.New(tx)
-	row, err := q.GetActiveWikiGardenSnapshotByTokenHash(ctx, tokenHash)
-	if err != nil {
-		return wikiGardenSnapshotRecord{}, nil, err
-	}
-	pageRows, err := q.ListWikiGardenSnapshotPages(ctx, row.ID)
-	if err != nil {
-		return wikiGardenSnapshotRecord{}, nil, err
-	}
-	pages := make([]wikiGardenSnapshotPageRecord, 0, len(pageRows))
-	for _, p := range pageRows {
-		pages = append(pages, wikiGardenSnapshotPageRecord{
-			SnapshotID:        p.SnapshotID,
-			PageKey:           p.PageKey,
-			Slug:              p.Slug,
-			Title:             p.Title,
-			Collection:        p.Collection,
-			SanitizedMarkdown: p.SanitizedMarkdown,
-			RedactionSummary:  p.RedactionSummary,
-			SHA256:            p.Sha256,
-		})
-	}
-	snap := wikiGardenSnapshotFromRow(row.ID, row.TenantID, row.OwnerActorID, row.Title, row.Description, row.WikiRevisionID, int(row.PageCount), row.GuideEnabled, pgtype.Timestamptz{}, row.CreatedAt)
-	return snap, pages, nil
-}
-
-func wikiGardenSnapshotFromRow(
-	id, tenantID, ownerActorID, title, description, revID string,
-	pageCount int,
-	guideEnabled bool,
-	revokedAt, createdAt pgtype.Timestamptz,
-) wikiGardenSnapshotRecord {
-	var revoked *time.Time
-	if revokedAt.Valid {
-		t := revokedAt.Time.UTC()
-		revoked = &t
-	}
-	return wikiGardenSnapshotRecord{
-		ID:             id,
-		TenantID:       tenantID,
-		OwnerActorID:   ownerActorID,
-		Title:          title,
-		Description:    description,
-		WikiRevisionID: revID,
-		PageCount:      pageCount,
-		GuideEnabled:   guideEnabled,
-		RevokedAt:      revoked,
-		CreatedAt:      createdAt.Time.UTC(),
-	}
-}
+type wikiGardenSnapshotStore = wikisync.SnapshotStore
 
 func (a *App) wikiGardenStore() wikiGardenSnapshotStore {
 	if a.wikiGardenStoreOverride != nil {
 		return a.wikiGardenStoreOverride
 	}
-	return defaultWikiGardenSnapshotStore{pool: a.pool}
+	if a.wikiGardenSnapshots != nil {
+		return a.wikiGardenSnapshots
+	}
+	return wikisync.NewPostgresSnapshotStore(nil)
 }
 
 func (a *App) wikiGardenGuideRunner() wikiGardenGuideRunner {

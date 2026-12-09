@@ -17,7 +17,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/wikisync"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -78,27 +77,18 @@ type WikiCorrectionSink interface {
 type defaultWikiSyncStore struct {
 	documents     *document.Service
 	agentPackages agentPackageService
-	queries       *store.Queries
+	gardenStore   wikisync.SnapshotStore
 }
 
 func (s defaultWikiSyncStore) ListPublishApprovedPageKeys(ctx context.Context, tenantID, ownerActorID string) (map[string]bool, error) {
-	if s.queries == nil {
+	if s.gardenStore == nil {
 		return map[string]bool{}, nil
 	}
-	rows, err := s.queries.ListWikiPublishApprovedPages(ctx, store.ListWikiPublishApprovedPagesParams{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-	})
-	if err != nil {
-		return nil, err
+	approved, err := s.gardenStore.ListPublishApprovedPageKeys(ctx, tenantID, ownerActorID)
+	if errors.Is(err, wikisync.ErrStoreUnavailable) {
+		return map[string]bool{}, nil
 	}
-	out := make(map[string]bool, len(rows))
-	for _, row := range rows {
-		if row.PublishApproved {
-			out[wikisync.NormalizeGardenPageLookupKey(row.PageKey)] = true
-		}
-	}
-	return out, nil
+	return approved, err
 }
 
 func (s defaultWikiSyncStore) GetPersonalWiki(ctx context.Context, accountID, tenantID string) (document.PersonalWiki, error) {
@@ -257,7 +247,7 @@ func (a *App) wikiSyncStore() wikiSyncStore {
 	if a.wikiSyncStoreOverride != nil {
 		return a.wikiSyncStoreOverride
 	}
-	return defaultWikiSyncStore{documents: a.documents, agentPackages: a.agentPackages, queries: a.queries}
+	return defaultWikiSyncStore{documents: a.documents, agentPackages: a.agentPackages, gardenStore: a.wikiGardenStore()}
 }
 
 func (a *App) wikiCorrectionSink() WikiCorrectionSink {
@@ -1146,7 +1136,7 @@ func (a *App) writeAgentWikiSyncError(c *gin.Context, action string, err error) 
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Wiki request is invalid or exceeds payload limits")
 	case errors.Is(err, document.ErrNotFound):
 		a.writeAgentAPIError(c, http.StatusNotFound, api.AgentApiErrorCodeNotFound, "Published Personal Wiki page or revision was not found")
-	case errors.Is(err, document.ErrObjectStoreUnavailable), errors.Is(err, document.ErrRuntimeUnavailable):
+	case errors.Is(err, document.ErrObjectStoreUnavailable), errors.Is(err, document.ErrRuntimeUnavailable), errors.Is(err, wikisync.ErrStoreUnavailable):
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, api.AgentApiErrorCodeDependencyUnavailable, "Personal Wiki storage is temporarily unavailable")
 	default:
 		if a.logger != nil {
@@ -1168,7 +1158,7 @@ func (a *App) writePublicWikiSyncError(c *gin.Context, action string, err error)
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Personal Wiki Knowledge Garden export request is invalid or exceeds size limits")
 	case errors.Is(err, document.ErrNotFound):
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "Published Personal Wiki page was not found")
-	case errors.Is(err, document.ErrObjectStoreUnavailable), errors.Is(err, document.ErrRuntimeUnavailable):
+	case errors.Is(err, document.ErrObjectStoreUnavailable), errors.Is(err, document.ErrRuntimeUnavailable), errors.Is(err, wikisync.ErrStoreUnavailable):
 		a.writeError(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Personal Wiki storage is temporarily unavailable")
 	default:
 		a.internalError(c, action, err)
