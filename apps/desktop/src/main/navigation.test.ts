@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  HTML_FRAGMENT_FRAME_PREFIX,
   allowAppSchemeRequest,
+  allowDefaultSessionRequest,
+  allowSubframeNavigation,
   framableHeaders,
   refusesFraming,
   navigationDecision,
@@ -10,6 +13,7 @@ import {
   sameOrigin,
   sanitizeExternalHttpUrl,
   isSafeSubframeUrl,
+  isSandboxedFragmentFrame,
   serverSwitch,
   windowLoadDecision,
   isVoiceIslandFrameName,
@@ -333,6 +337,124 @@ describe("window policy", () => {
         referrer: "",
       }),
     ).toBe(false);
+  });
+
+  it("blocks about:srcdoc and Chat Card fragment iframes from navigating or issuing outbound network requests (#610)", () => {
+    const fragmentName = `${HTML_FRAGMENT_FRAME_PREFIX}card-1`;
+    expect(isSandboxedFragmentFrame({ url: "about:srcdoc" })).toBe(true);
+    expect(isSandboxedFragmentFrame({ name: fragmentName })).toBe(true);
+    expect(
+      isSandboxedFragmentFrame({
+        url: "https://docs.example.com/page",
+        name: "linger-url-preview:1",
+      }),
+    ).toBe(false);
+
+    // Self-navigation escape from about:srcdoc (e.g. window.location.replace) is strictly blocked.
+    for (const target of [
+      "http://127.0.0.1:45251/__exfil/5-js-location-escape?leak=secret",
+      "https://evil.example.com/steal",
+      "data:text/html,<script>alert(1)</script>",
+      "blob:https://linger.example.com/uuid",
+      "app://offline/reset",
+      "file:///etc/passwd",
+    ]) {
+      expect(
+        allowSubframeNavigation({
+          url: target,
+          frameUrl: "about:srcdoc",
+        }),
+      ).toBe(false);
+      expect(
+        allowSubframeNavigation({
+          url: target,
+          frameName: fragmentName,
+        }),
+      ).toBe(false);
+      expect(
+        allowSubframeNavigation({
+          url: target,
+          frameUrl: "https://docs.example.com",
+          initiatorUrl: "about:srcdoc",
+        }),
+      ).toBe(false);
+    }
+
+    // Initial srcdoc load and clearing to about:blank stay allowed.
+    expect(
+      allowSubframeNavigation({
+        url: "about:srcdoc",
+        frameUrl: "about:srcdoc",
+      }),
+    ).toBe(true);
+    expect(
+      allowSubframeNavigation({
+        url: "about:blank",
+        frameUrl: "about:srcdoc",
+      }),
+    ).toBe(true);
+    // Normal link preview subframes keep navigating to https/http pages.
+    expect(
+      allowSubframeNavigation({
+        url: "https://docs.example.com/guide",
+        frameUrl: "https://docs.example.com/",
+        frameName: "linger-url-preview:1",
+      }),
+    ).toBe(true);
+
+    // Default session webRequest guard cancels outbound navigation and subresource egress from srcdoc/fragment frames.
+    expect(
+      allowDefaultSessionRequest({
+        url: "http://127.0.0.1:45251/__exfil/5-js-location-escape",
+        resourceType: "subFrame",
+        frameUrl: "about:srcdoc",
+        serverUrl: server,
+      }),
+    ).toBe(false);
+    expect(
+      allowDefaultSessionRequest({
+        url: `${server}/api/secret`,
+        resourceType: "xhr",
+        frameUrl: "about:srcdoc",
+        frameName: fragmentName,
+        serverUrl: server,
+      }),
+    ).toBe(false);
+    expect(
+      allowDefaultSessionRequest({
+        url: "https://evil.example.com/pixel.png",
+        resourceType: "image",
+        frameUrl: "about:srcdoc",
+        serverUrl: server,
+      }),
+    ).toBe(false);
+    // Data/blob images inside Chat Cards and same-origin dev module scripts in generic srcdoc previews stay allowed.
+    expect(
+      allowDefaultSessionRequest({
+        url: "data:image/png;base64,AAAA",
+        resourceType: "image",
+        frameUrl: "about:srcdoc",
+        frameName: fragmentName,
+        serverUrl: server,
+      }),
+    ).toBe(true);
+    expect(
+      allowDefaultSessionRequest({
+        url: `${server}/src/features/rooms/files/office-preview-frame.ts`,
+        resourceType: "script",
+        frameUrl: "about:srcdoc",
+        serverUrl: server,
+      }),
+    ).toBe(true);
+    // Regular app/main-frame requests remain unaffected.
+    expect(
+      allowDefaultSessionRequest({
+        url: `${server}/rooms/1`,
+        resourceType: "mainFrame",
+        frameUrl: `${server}/`,
+        serverUrl: server,
+      }),
+    ).toBe(true);
   });
 });
 

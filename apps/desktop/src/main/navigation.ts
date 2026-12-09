@@ -12,6 +12,8 @@ import {
 export const OFFLINE_ORIGIN = "app://offline";
 // The local title bar page.
 export const SHELL_ORIGIN = "app://shell";
+// Sandboxed Chat Card / HTML fragment iframes set a frame name with this prefix.
+export const HTML_FRAGMENT_FRAME_PREFIX = "linger-html-fragment:";
 
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
@@ -76,6 +78,64 @@ export const isSafeSubframeUrl = (rawUrl: string): boolean => {
   } catch {
     return false;
   }
+};
+
+export const isAboutSrcdocUrl = (url: string | undefined): boolean =>
+  typeof url === "string" && url.trim().toLowerCase() === "about:srcdoc";
+
+export const isSandboxedFragmentFrame = (
+  frame?: { readonly url?: string; readonly name?: string } | null,
+): boolean => {
+  if (!frame) return false;
+  if (isAboutSrcdocUrl(frame.url)) return true;
+  return (
+    typeof frame.name === "string" &&
+    frame.name.startsWith(HTML_FRAGMENT_FRAME_PREFIX)
+  );
+};
+
+export const isAllowedSrcdocNavigationTarget = (rawUrl: string): boolean => {
+  if (typeof rawUrl !== "string" || hasControlChars(rawUrl)) return false;
+  const lower = rawUrl.trim().toLowerCase();
+  return lower === "about:srcdoc" || lower === "about:blank";
+};
+
+export interface SubframeNavigationDetails {
+  readonly url: string;
+  readonly frameUrl?: string;
+  readonly frameName?: string;
+  readonly initiatorUrl?: string;
+  readonly initiatorName?: string;
+}
+
+/**
+ * Decides whether a subframe navigation or redirect may proceed.
+ * Blocks unsafe schemes for all subframes AND strictly prevents any
+ * `about:srcdoc` or Chat Card fragment iframe from navigating away from
+ * `about:srcdoc` / `about:blank` (stopping `window.location.replace(...)`
+ * and `<meta http-equiv="refresh">` CSP escapes).
+ */
+export const allowSubframeNavigation = (
+  details: SubframeNavigationDetails,
+): boolean => {
+  if (!isSafeSubframeUrl(details.url)) return false;
+  if (
+    isSandboxedFragmentFrame({
+      ...(details.frameUrl !== undefined ? { url: details.frameUrl } : {}),
+      ...(details.frameName !== undefined ? { name: details.frameName } : {}),
+    }) ||
+    isSandboxedFragmentFrame({
+      ...(details.initiatorUrl !== undefined
+        ? { url: details.initiatorUrl }
+        : {}),
+      ...(details.initiatorName !== undefined
+        ? { name: details.initiatorName }
+        : {}),
+    })
+  ) {
+    return isAllowedSrcdocNavigationTarget(details.url);
+  }
+  return true;
 };
 
 export interface ServerSwitch {
@@ -286,6 +346,63 @@ export const allowAppSchemeRequest = (details: AppRequestDetails): boolean => {
     return true;
   }
   if (details.frameUrl && appHost(details.frameUrl) === targetHost) {
+    return true;
+  }
+  return false;
+};
+
+export interface DefaultSessionRequestDetails extends AppRequestDetails {
+  readonly frameName?: string;
+  readonly serverUrl?: string;
+}
+
+/**
+ * Network-layer request guard for the default Electron session.
+ * Enforces `allowAppSchemeRequest` for all `app://` URLs and cancels
+ * outbound navigations or network exfiltration requests originating from
+ * `about:srcdoc` or Chat Card fragment frames.
+ */
+export const allowDefaultSessionRequest = (
+  details: DefaultSessionRequestDetails,
+): boolean => {
+  if (typeof details.url !== "string" || hasControlChars(details.url)) {
+    return false;
+  }
+  const trimmedUrl = details.url.trim();
+  if (/^app:/i.test(trimmedUrl)) {
+    return allowAppSchemeRequest(details);
+  }
+
+  const isNamedFragment =
+    typeof details.frameName === "string" &&
+    details.frameName.startsWith(HTML_FRAGMENT_FRAME_PREFIX);
+  const fromSrcdoc = isAboutSrcdocUrl(details.frameUrl);
+  if (!isNamedFragment && !fromSrcdoc) {
+    return true;
+  }
+
+  if (
+    details.resourceType === "subFrame" ||
+    details.resourceType === "mainFrame"
+  ) {
+    return isAllowedSrcdocNavigationTarget(trimmedUrl);
+  }
+
+  const lower = trimmedUrl.toLowerCase();
+  if (lower.startsWith("data:") || lower.startsWith("blob:")) {
+    return true;
+  }
+  // Named Chat Card fragments never issue network subresource requests.
+  if (isNamedFragment) {
+    return false;
+  }
+  // Allow same-origin module scripts loaded by internal srcdoc previews (e.g.
+  // office-preview-adapter in Vite dev mode), while blocking external egress.
+  if (
+    details.resourceType === "script" &&
+    details.serverUrl &&
+    sameOrigin(trimmedUrl, details.serverUrl)
+  ) {
     return true;
   }
   return false;

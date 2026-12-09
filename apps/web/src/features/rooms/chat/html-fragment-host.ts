@@ -1,13 +1,46 @@
 export const htmlFragmentSizeMessageType = "linger-html-fragment-size";
+export const htmlFragmentFramePrefix = "linger-html-fragment:";
 
 export const htmlFragmentContentSecurityPolicy =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: 'self'; connect-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
 const htmlFragmentCspMetaTag = `<meta http-equiv="Content-Security-Policy" content="${htmlFragmentContentSecurityPolicy}" />`;
-const trustedHostedDocumentPrefix = `<!DOCTYPE html>\n<html lang="en">\n<head>\n  <meta charset="utf-8" />\n  ${htmlFragmentCspMetaTag}\n`;
 
 const safeHtmlRootAttrNameRe = /^(?:lang|dir|class|data-[a-z0-9-]+)$/i;
-const safeBodyAttrNameRe = /^[a-zA-Z_:][a-zA-Z0-9_.:-]*$/;
+const safeBodyAttrNameRe =
+  /^(?:id|class|style|dir|lang|title|role|tabindex|hidden|translate|aria-[a-z0-9-]+|data-[a-z0-9-]+)$/i;
+const inlineEventHandlerAttrRe = /^on/i;
+
+const blockedMetaHttpEquivValues = new Set([
+  "refresh",
+  "location",
+  "set-cookie",
+  "content-security-policy",
+  "content-security-policy-report-only",
+]);
+
+const blockedLinkRelTokens = new Set([
+  "prerender",
+  "prefetch",
+  "dns-prefetch",
+  "preconnect",
+  "preload",
+  "modulepreload",
+]);
+
+// Bounded set of exact sanitized documents created by wrapHtmlFragment in this
+// realm. Never relies on forgeable string prefix/suffix matching.
+const MAX_TRACKED_WRAPPED_DOCUMENTS = 256;
+const sanitizedWrappedDocuments = new Set<string>();
+
+function rememberSanitizedWrappedDocument(docHtml: string): void {
+  if (sanitizedWrappedDocuments.has(docHtml)) return;
+  if (sanitizedWrappedDocuments.size >= MAX_TRACKED_WRAPPED_DOCUMENTS) {
+    const oldest = sanitizedWrappedDocuments.values().next().value;
+    if (oldest !== undefined) sanitizedWrappedDocuments.delete(oldest);
+  }
+  sanitizedWrappedDocuments.add(docHtml);
+}
 
 function escapeHtmlAttrValue(value: string): string {
   return value
@@ -18,6 +51,10 @@ function escapeHtmlAttrValue(value: string): string {
     .replaceAll(">", "&gt;");
 }
 
+function escapeTextareaRcdata(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;");
+}
+
 function serializeElementAttributes(
   element: Element | null,
   namePattern: RegExp,
@@ -25,26 +62,82 @@ function serializeElementAttributes(
   if (!element) return "";
   let attrs = "";
   for (const attr of Array.from(element.attributes)) {
-    if (!namePattern.test(attr.name)) continue;
+    if (
+      inlineEventHandlerAttrRe.test(attr.name) ||
+      !namePattern.test(attr.name)
+    ) {
+      continue;
+    }
     attrs += ` ${attr.name}="${escapeHtmlAttrValue(attr.value)}"`;
   }
   return attrs;
 }
 
-function stripMetaRefreshElements(doc: Document): void {
-  for (const meta of Array.from(doc.querySelectorAll("meta[http-equiv]"))) {
+function sanitizeDocumentTree(
+  root: Document | DocumentFragment | Element,
+): void {
+  for (const meta of Array.from(root.querySelectorAll("meta"))) {
     const equiv = meta.getAttribute("http-equiv")?.trim().toLowerCase();
-    if (equiv === "refresh") {
+    if (equiv && blockedMetaHttpEquivValues.has(equiv)) {
       meta.remove();
+    }
+  }
+  for (const base of Array.from(root.querySelectorAll("base"))) {
+    base.remove();
+  }
+  for (const link of Array.from(root.querySelectorAll("link[rel]"))) {
+    const tokens = (link.getAttribute("rel") ?? "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (tokens.some((token) => blockedLinkRelTokens.has(token))) {
+      link.remove();
+    }
+  }
+  for (const tpl of Array.from(root.querySelectorAll("template"))) {
+    if ("content" in tpl && tpl.content) {
+      sanitizeDocumentTree(tpl.content);
     }
   }
 }
 
-function isTrustedWrappedFragmentDocument(html: string): boolean {
-  return (
-    html.startsWith(trustedHostedDocumentPrefix) &&
-    html.endsWith(`\n  ${fragmentSizeReporterScript()}\n</body>\n</html>\n`)
-  );
+function stripDangerousMarkupFallback(html: string): string {
+  return html
+    .replace(/<meta\b[^>]*\bhttp-equiv\b[^>]*>/gi, "")
+    .replace(/<base\b[^>]*>/gi, "")
+    .replace(
+      /<link\b[^>]*\brel\s*=\s*(?:"[^"]*\b(?:prerender|prefetch|dns-prefetch|preconnect|preload|modulepreload)\b[^"]*"|'[^']*\b(?:prerender|prefetch|dns-prefetch|preconnect|preload|modulepreload)\b[^']*'|[^\s>]*\b(?:prerender|prefetch|dns-prefetch|preconnect|preload|modulepreload)\b[^\s>]*)[^>]*>/gi,
+      "",
+    )
+    .replace(
+      /<(html|body)\b([^>]*)>/gi,
+      (_match, tag: string, attrs: string) => {
+        const cleanedAttrs = attrs.replace(
+          /[\s/]+on[a-z0-9_.:-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi,
+          "",
+        );
+        return `<${tag}${cleanedAttrs}>`;
+      },
+    );
+}
+
+function sanitizeHtmlFragmentMarkup(markup: string): string {
+  const trimmed = markup.trim();
+  if (!trimmed) return "";
+
+  if (typeof DOMParser === "function") {
+    const doc = new DOMParser().parseFromString(
+      "<!DOCTYPE html><html><head></head><body></body></html>",
+      "text/html",
+    );
+    const tpl = doc.createElement("template");
+    tpl.innerHTML = trimmed;
+    sanitizeDocumentTree(tpl.content);
+    return tpl.innerHTML.trim();
+  }
+
+  return stripDangerousMarkupFallback(trimmed).trim();
 }
 
 /**
@@ -55,13 +148,21 @@ function isTrustedWrappedFragmentDocument(html: string): boolean {
  * the sandbox Content-Security-Policy.
  */
 function hostCompleteHtmlDocument(html: string): string {
-  if (isTrustedWrappedFragmentDocument(html)) {
+  if (sanitizedWrappedDocuments.has(html)) {
     return html;
   }
 
   if (typeof DOMParser === "function") {
     const doc = new DOMParser().parseFromString(html, "text/html");
-    stripMetaRefreshElements(doc);
+    sanitizeDocumentTree(doc);
+    // Avoid duplicating charset meta when rebuilding <head>.
+    if (doc.head) {
+      for (const charsetMeta of Array.from(
+        doc.head.querySelectorAll("meta[charset]"),
+      )) {
+        charsetMeta.remove();
+      }
+    }
     const htmlAttrs = serializeElementAttributes(
       doc.documentElement,
       safeHtmlRootAttrNameRe,
@@ -77,14 +178,87 @@ function hostCompleteHtmlDocument(html: string): string {
     return `<!DOCTYPE html>\n<html${htmlAttrs}>\n<head>\n  <meta charset="utf-8" />\n  ${htmlFragmentCspMetaTag}\n${headHtml}\n</head>\n<body${bodyAttrs}>${bodyHtml}${reporter}</body>\n</html>`;
   }
 
-  // Non-DOM fallback: unconditionally prepend a real <head> containing our CSP
-  // at byte 0 after stripping only a clean leading doctype.
-  const withoutDoctype = html.replace(
+  // Non-DOM fallback: strip dangerous meta/base/event-handler markup and
+  // unconditionally prepend a real <head> containing our CSP at byte 0.
+  const sanitized = stripDangerousMarkupFallback(html);
+  const withoutDoctype = sanitized.replace(
     /^[\uFEFF\s]*(?:<!DOCTYPE\s+html\s*>[\s]*)?/i,
     "",
   );
   const cspShell = `<!DOCTYPE html>\n<html>\n<head>\n  <meta charset="utf-8" />\n  ${htmlFragmentCspMetaTag}\n</head>\n${withoutDoctype}`;
   return ensureFragmentSizeReporter(cspShell);
+}
+
+/**
+ * Wraps a sanitized fragment HTML document inside an outer sandboxed srcdoc
+ * cage that enforces `frame-src 'none'`. Because `about:srcdoc` is permitted
+ * while any subsequent navigation of the inner iframe (such as
+ * `window.location.replace("http://...")`, `location.href = ...`, anchor
+ * clicks, or dynamically injected `<meta http-equiv="refresh">`) is checked
+ * against the outer frame's `frame-src 'none'`, the browser blocks navigation
+ * exfiltration natively with zero network requests while preserving full
+ * interactive scripts, Canvas/SVG, and `postMessage` auto-sizing.
+ */
+export function cageHtmlFragmentDocument(
+  innerDocument: string,
+  options?: { readonly title?: string; readonly frameName?: string },
+): string {
+  const safeTitle = escapeHtmlAttrValue(options?.title || "Fragment content");
+  const frameNameAttr = options?.frameName
+    ? ` name="${escapeHtmlAttrValue(options.frameName)}"`
+    : "";
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  ${htmlFragmentCspMetaTag}
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+    }
+    iframe {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: transparent;
+    }
+  </style>
+</head>
+<body>
+  <textarea id="linger-fragment-srcdoc" hidden>${escapeTextareaRcdata(innerDocument)}</textarea>
+  <iframe id="linger-fragment-inner"${frameNameAttr} sandbox="allow-scripts" title="${safeTitle}"></iframe>
+  <script>
+    (() => {
+      const payload = document.getElementById("linger-fragment-srcdoc");
+      const frame = document.getElementById("linger-fragment-inner");
+      if (!payload || !frame) return;
+      const innerDoc = payload.value;
+      payload.remove();
+      frame.srcdoc = innerDoc;
+      window.addEventListener("message", (event) => {
+        if (event.source !== frame.contentWindow) return;
+        const data = event.data;
+        if (!data || data.type !== "${htmlFragmentSizeMessageType}") return;
+        parent.postMessage(
+          {
+            type: "${htmlFragmentSizeMessageType}",
+            height: data.height,
+            width: data.width,
+          },
+          "*",
+        );
+      });
+    })();
+  </script>
+</body>
+</html>
+`;
 }
 
 function fragmentSizeReporterScript() {
@@ -185,7 +359,7 @@ function extractHtmlFragmentDocumentParts(
   if (typeof DOMParser !== "function") return null;
 
   const document = new DOMParser().parseFromString(trimmed, "text/html");
-  stripMetaRefreshElements(document);
+  sanitizeDocumentTree(document);
   const presentationHead = Array.from(
     document.head.querySelectorAll('style, link[rel~="stylesheet"]'),
   )
@@ -339,15 +513,17 @@ export function wrapHtmlFragment(
   theme: FragmentTheme = defaultFragmentTheme,
   fontFaces = "",
 ): string {
-  const widget = body.trim();
-  return `<!DOCTYPE html>
+  const widget = sanitizeHtmlFragmentMarkup(body);
+  const safePresentationHead = sanitizeHtmlFragmentMarkup(presentationHead);
+  const safeFontFaces = fontFaces.replace(/<\/style/gi, "<\\/style");
+  const wrapped = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   ${htmlFragmentCspMetaTag}
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  ${presentationHead}
-  ${fontFaces ? `<style>${fontFaces}</style>` : ""}
+  ${safePresentationHead}
+  ${safeFontFaces ? `<style>${safeFontFaces}</style>` : ""}
   <style>
     :root {
 ${fragmentThemeDeclarations(theme)}
@@ -443,6 +619,8 @@ ${fragmentThemeDeclarations(theme)}
 </body>
 </html>
 `;
+  rememberSanitizedWrappedDocument(wrapped);
+  return wrapped;
 }
 
 export function hostedHtmlDocument(body: string): string {

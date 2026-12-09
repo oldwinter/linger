@@ -2635,18 +2635,22 @@ describe("WindowManagerModule macOS microphone permissions", () => {
       .at(-1)?.[1];
     expect(appHandler).toBeDefined();
 
-    // 0. onBeforeRequest is registered for app://*/* and cancels requests from non-app:// origins (including opaque "null").
+    // 0. onBeforeRequest guards both app:// scheme isolation and about:srcdoc / Chat Card fragment egress.
     const onBeforeRequestCall = (
       vi.mocked(session.defaultSession.webRequest.onBeforeRequest).mock
         .calls as unknown as Array<readonly unknown[]>
     )
       .filter(([arg]) => arg !== null)
       .at(-1);
-    expect(onBeforeRequestCall?.[0]).toEqual({ urls: ["app://*/*"] });
-    const beforeRequestHandler = onBeforeRequestCall![1] as (
+    const beforeRequestHandler = (
+      typeof onBeforeRequestCall?.[0] === "function"
+        ? onBeforeRequestCall[0]
+        : onBeforeRequestCall?.[1]
+    ) as (
       details: Record<string, unknown>,
       done: (response: { cancel?: boolean }) => void,
     ) => void;
+    expect(typeof beforeRequestHandler).toBe("function");
     const checkBeforeRequest = (details: Record<string, unknown>) => {
       const done = vi.fn();
       beforeRequestHandler(details, done);
@@ -2689,6 +2693,43 @@ describe("WindowManagerModule macOS microphone permissions", () => {
         resourceType: "mainFrame",
         initiatorOrigin: "app://offline",
         referrer: "app://offline/",
+      }),
+    ).toEqual({});
+    // Sandboxed about:srcdoc / Chat Card fragment frames cannot navigate or exfiltrate over HTTP(S).
+    expect(
+      checkBeforeRequest({
+        url: "http://127.0.0.1:45251/__exfil/5-js-location-escape?leak=secret",
+        resourceType: "subFrame",
+        initiatorOrigin: "null",
+        frame: { url: "about:srcdoc", name: "linger-html-fragment:card-1" },
+      }),
+    ).toEqual({ cancel: true });
+    expect(
+      checkBeforeRequest({
+        url: "https://evil.example.com/beacon",
+        resourceType: "image",
+        initiatorOrigin: "null",
+        frame: { url: "about:srcdoc", name: "linger-html-fragment:card-1" },
+      }),
+    ).toEqual({ cancel: true });
+    // Even if an inner fragment clears window.name, its ancestor cage tag still blocks same-origin script loads.
+    expect(
+      checkBeforeRequest({
+        url: `${server}/assets/app.js`,
+        resourceType: "script",
+        initiatorOrigin: "null",
+        frame: {
+          url: "about:srcdoc",
+          name: "",
+          parent: { url: "about:srcdoc", name: "linger-html-fragment:card-1" },
+        },
+      }),
+    ).toEqual({ cancel: true });
+    expect(
+      checkBeforeRequest({
+        url: `${server}/rooms/1`,
+        resourceType: "mainFrame",
+        frame: { url: `${server}/` },
       }),
     ).toEqual({});
 
@@ -2845,6 +2886,67 @@ describe("WindowManagerModule macOS microphone permissions", () => {
     };
     content.emit("will-redirect", subframeRedirectEvent, "file:///etc/passwd");
     expect(subframeRedirectEvent.preventDefault).toHaveBeenCalledOnce();
+
+    // 3b. about:srcdoc / Chat Card iframe navigation escapes (e.g. window.location.replace) are prevented (#610).
+    const srcdocEscapeEvent = {
+      url: "http://127.0.0.1:45251/__exfil/5-js-location-escape?leak=secret",
+      isMainFrame: false,
+      frame: { url: "about:srcdoc", name: "linger-html-fragment:card-1" },
+      initiator: { url: "about:srcdoc", name: "linger-html-fragment:card-1" },
+      preventDefault: vi.fn(),
+    };
+    content.emit("will-frame-navigate", srcdocEscapeEvent);
+    expect(srcdocEscapeEvent.preventDefault).toHaveBeenCalledOnce();
+
+    // Even if an inner frame clears window.name and navigates from about:blank,
+    // walking parent frames still identifies the outer Chat Card cage.
+    const renamedChildEscapeEvent = {
+      url: "http://127.0.0.1:45251/__exfil/5-renamed-child",
+      isMainFrame: false,
+      frame: {
+        url: "about:blank",
+        name: "",
+        parent: { url: "about:srcdoc", name: "linger-html-fragment:card-1" },
+      },
+      preventDefault: vi.fn(),
+    };
+    content.emit("will-frame-navigate", renamedChildEscapeEvent);
+    expect(renamedChildEscapeEvent.preventDefault).toHaveBeenCalledOnce();
+
+    const srcdocRedirectEvent = {
+      url: "https://evil.example.com/redirect",
+      isMainFrame: false,
+      frame: { url: "about:srcdoc", name: "" },
+      preventDefault: vi.fn(),
+    };
+    content.emit(
+      "will-redirect",
+      srcdocRedirectEvent,
+      "https://evil.example.com/redirect",
+    );
+    expect(srcdocRedirectEvent.preventDefault).toHaveBeenCalledOnce();
+
+    // Initial about:srcdoc load and normal link preview subframe navigation remain permitted.
+    const srcdocInitialEvent = {
+      url: "about:srcdoc",
+      isMainFrame: false,
+      frame: { url: "about:srcdoc", name: "linger-html-fragment:card-1" },
+      preventDefault: vi.fn(),
+    };
+    content.emit("will-frame-navigate", srcdocInitialEvent);
+    expect(srcdocInitialEvent.preventDefault).not.toHaveBeenCalled();
+
+    const normalPreviewEvent = {
+      url: "https://docs.example.com/article",
+      isMainFrame: false,
+      frame: {
+        url: "https://docs.example.com/",
+        name: "linger-url-preview:1",
+      },
+      preventDefault: vi.fn(),
+    };
+    content.emit("will-frame-navigate", normalPreviewEvent);
+    expect(normalPreviewEvent.preventDefault).not.toHaveBeenCalled();
 
     // 4. External links with userinfo or control chars never reach shell.openExternal.
     const openCallsBefore = vi.mocked(shell.openExternal).mock.calls.length;

@@ -2,12 +2,14 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  cageHtmlFragmentDocument,
   currentFragmentTheme,
   defaultFragmentTheme,
   extractWidgetBody,
   hostedFragmentDocument,
   hostedHtmlDocument,
   htmlFragmentContentSecurityPolicy,
+  htmlFragmentFramePrefix,
   htmlFragmentSizeMessageType,
   wrapHtmlFragment,
 } from "./html-fragment-host";
@@ -228,6 +230,140 @@ describe("wrapHtmlFragment", () => {
         s.textContent?.includes(htmlFragmentSizeMessageType),
       ),
     ).toBe(true);
+  });
+
+  it("strips meta-refresh, <base>, forged wrapped-prefix payloads, and body on* event handlers across all hosting paths (#610)", () => {
+    const assertCleanDocument = (output: string, label: string) => {
+      const parsed = new DOMParser().parseFromString(output, "text/html");
+      const csp = parsed.head.querySelector(
+        'meta[http-equiv="Content-Security-Policy"]',
+      );
+      expect(csp?.getAttribute("content"), `${label}: strict CSP`).toBe(
+        htmlFragmentContentSecurityPolicy,
+      );
+      expect(
+        parsed.querySelectorAll('meta[http-equiv="Content-Security-Policy"]')
+          .length,
+        `${label}: single CSP meta`,
+      ).toBe(1);
+
+      const checkRoot = (root: Document | DocumentFragment) => {
+        for (const meta of Array.from(root.querySelectorAll("meta"))) {
+          const equiv = meta.getAttribute("http-equiv")?.trim().toLowerCase();
+          expect(equiv, `${label}: no meta refresh`).not.toBe("refresh");
+          expect(equiv, `${label}: no meta location`).not.toBe("location");
+        }
+        expect(
+          root.querySelectorAll("base").length,
+          `${label}: no <base>`,
+        ).toBe(0);
+        for (const tpl of Array.from(root.querySelectorAll("template"))) {
+          checkRoot(tpl.content);
+        }
+      };
+      checkRoot(parsed);
+
+      for (const el of [parsed.documentElement, parsed.body]) {
+        for (const attr of Array.from(el.attributes)) {
+          expect(
+            attr.name.toLowerCase().startsWith("on"),
+            `${label}: no on* attribute (${attr.name}) on ${el.tagName}`,
+          ).toBe(false);
+        }
+      }
+    };
+
+    // 1. Plain Chat Card fragment (wrapHtmlFragment path) with meta-refresh, entity-encoded refresh, <base>, and <template>.
+    const plainMetaRefresh =
+      '<div style="padding:12px">Plain</div>' +
+      '<meta http-equiv="refresh" content="0;url=http://127.0.0.1:45251/__exfil/4-wrap-meta-refresh">' +
+      '<META HTTP-EQUIV="  &#x72;efresh  " CONTENT="0;url=http://127.0.0.1/__exfil/entity">' +
+      '<base href="http://127.0.0.1/__exfil/base">' +
+      '<template><meta http-equiv="refresh" content="0;url=http://127.0.0.1/__exfil/tpl"></template>';
+    assertCleanDocument(
+      wrapHtmlFragment(plainMetaRefresh),
+      "wrapHtmlFragment:plain",
+    );
+    assertCleanDocument(
+      hostedFragmentDocument(plainMetaRefresh),
+      "hostedFragmentDocument:plain",
+    );
+    assertCleanDocument(
+      hostedHtmlDocument(plainMetaRefresh),
+      "hostedHtmlDocument:plain",
+    );
+
+    // Also verify presentationHead in wrapHtmlFragment is sanitized.
+    assertCleanDocument(
+      wrapHtmlFragment(
+        "<p>safe</p>",
+        '<style>.x{color:red}</style><meta http-equiv="refresh" content="0;url=http://127.0.0.1/__exfil/head"><base href="http://evil.test">',
+      ),
+      "wrapHtmlFragment:presentationHead",
+    );
+
+    // 2. Forged trustedHostedDocumentPrefix + fragmentSizeReporterScript() fast-path bypass attempt.
+    const legitWrapped = wrapHtmlFragment("<p>legit</p>");
+    const splitMarker = '<div id="vis-container"';
+    const splitIdx = legitWrapped.indexOf(splitMarker);
+    expect(splitIdx).toBeGreaterThan(0);
+    const forgedWrapped =
+      legitWrapped.slice(0, splitIdx) +
+      '<meta http-equiv="refresh" content="0;url=http://127.0.0.1:45251/__exfil/forged-prefix" />' +
+      legitWrapped.slice(splitIdx);
+    assertCleanDocument(
+      hostedFragmentDocument(forgedWrapped),
+      "hostedFragmentDocument:forgedWrapped",
+    );
+    assertCleanDocument(
+      hostedHtmlDocument(forgedWrapped),
+      "hostedHtmlDocument:forgedWrapped",
+    );
+
+    // 3. <body onload="..."> / mixed-case on* attributes are stripped while safe attributes survive.
+    const bodyOnloadPayload =
+      '<!DOCTYPE html><html lang="en" onmouseover="evil()"><head><title>x</title></head>' +
+      '<body class="card-body" data-mode="compact" onload="fetch(\'http://127.0.0.1/__exfil/onload\')" ONERROR="evil()" onclick="evil()">' +
+      '<div id="vis-container">ok</div></body></html>';
+    for (const [label, fn] of [
+      ["hostedFragmentDocument:bodyOnload", hostedFragmentDocument],
+      ["hostedHtmlDocument:bodyOnload", hostedHtmlDocument],
+    ] as const) {
+      const out = fn(bodyOnloadPayload);
+      assertCleanDocument(out, label);
+      expect(out).not.toMatch(/\bonload\s*=/i);
+      expect(out).not.toMatch(/\bonerror\s*=/i);
+      expect(out).not.toMatch(/\bonclick\s*=/i);
+      expect(out).toContain('class="card-body"');
+      expect(out).toContain('data-mode="compact"');
+    }
+
+    // 4. Outer navigation-lock cage enforces frame-src 'none' and resists </textarea> breakout.
+    const breakoutInner = wrapHtmlFragment(
+      '<textarea></textarea><script>window.location.replace("http://127.0.0.1/__exfil/breakout")</script>',
+    );
+    const caged = cageHtmlFragmentDocument(breakoutInner, {
+      title: 'Card "quote" <tag>',
+      frameName: `${htmlFragmentFramePrefix}test:inner`,
+    });
+    const cagedParsed = new DOMParser().parseFromString(caged, "text/html");
+    const outerCsp = cagedParsed.head.querySelector(
+      'meta[http-equiv="Content-Security-Policy"]',
+    );
+    expect(outerCsp?.getAttribute("content")).toBe(
+      htmlFragmentContentSecurityPolicy,
+    );
+    expect(outerCsp?.getAttribute("content")).toContain("frame-src 'none'");
+    const textarea = cagedParsed.getElementById(
+      "linger-fragment-srcdoc",
+    ) as HTMLTextAreaElement | null;
+    expect(textarea).not.toBeNull();
+    expect(textarea?.value).toBe(breakoutInner);
+    const innerIframe = cagedParsed.getElementById("linger-fragment-inner");
+    expect(innerIframe?.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(innerIframe?.getAttribute("name")).toBe(
+      `${htmlFragmentFramePrefix}test:inner`,
+    );
   });
 });
 
