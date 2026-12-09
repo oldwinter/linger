@@ -16,6 +16,11 @@ import {
 import { personalWikiNodeTypeForPath } from "./personal-wiki-node-types.js";
 import { entityParts } from "./wiki-entity-registry.js";
 import { isPublishableWikiMarkdownPath } from "./actor-wiki/wiki-workspace.js";
+import {
+  MAX_WIKI_LINT_WARNINGS,
+  normalizeWikiLintWarnings,
+  sanitizeWikiLintSourceRef,
+} from "./wiki-lint.js";
 import { isNodeError, isRecord } from "@linger/service-kit";
 import { sha256Hex } from "@linger/service-kit/node";
 
@@ -413,6 +418,11 @@ function inspectCandidatePage(
       page: relativePath,
     })),
   );
+  if (okf.fields && Object.hasOwn(okf.fields, "lint_warnings")) {
+    issues.push(
+      ...inspectLintWarningsMetadata(relativePath, okf.fields.lint_warnings),
+    );
+  }
   if (
     !isIndexPage(relativePath) &&
     (options.enforceRegisteredNodes ||
@@ -928,8 +938,84 @@ export function normalizeRegisteredNodeMetadata(
     fields.sources = normalizedSources;
     changed = true;
   }
+  if (Object.hasOwn(fields, "lint_warnings")) {
+    const normalizedWarnings = normalizeWikiLintWarnings(fields.lint_warnings);
+    if (normalizedWarnings.length === 0) {
+      delete fields.lint_warnings;
+      changed = true;
+    } else if (
+      JSON.stringify(fields.lint_warnings) !==
+      JSON.stringify(normalizedWarnings)
+    ) {
+      fields.lint_warnings = normalizedWarnings;
+      changed = true;
+    }
+  }
   if (!changed) return content;
   return `---\n${JSON.stringify(fields, null, 2)}\n---\n${(frontmatter[3] ?? "").replace(/^\r?\n/u, "")}`;
+}
+
+function inspectLintWarningsMetadata(
+  page: string,
+  value: unknown,
+): WikiCandidateIssue[] {
+  if (!Array.isArray(value)) {
+    return [
+      {
+        code: "invalid_okf",
+        page,
+        detail:
+          "lint_warnings must be a list of at most 2 lint warning objects",
+      },
+    ];
+  }
+  if (value.length > MAX_WIKI_LINT_WARNINGS) {
+    return [
+      {
+        code: "invalid_okf",
+        page,
+        detail: `lint_warnings must contain at most ${MAX_WIKI_LINT_WARNINGS} items`,
+      },
+    ];
+  }
+  const issues: WikiCandidateIssue[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) {
+      issues.push({
+        code: "invalid_okf",
+        page,
+        detail: "every lint_warnings entry must be an object",
+      });
+      continue;
+    }
+    if (
+      Object.hasOwn(item, "publish") ||
+      Object.hasOwn(item, "publish_approved")
+    ) {
+      issues.push({
+        code: "invalid_publication",
+        page,
+        detail:
+          "lint_warnings entries must never carry publication control fields",
+      });
+      continue;
+    }
+    if (
+      !isNonEmptyString(item.claim) ||
+      !isNonEmptyString(item.concern) ||
+      !isNonEmptyString(item.checked_by) ||
+      (item.severity !== "high" && item.severity !== "medium") ||
+      !sanitizeWikiLintSourceRef(item.source_ref)
+    ) {
+      issues.push({
+        code: "invalid_okf",
+        page,
+        detail:
+          "every lint_warnings entry requires valid claim, concern, safe source_ref, severity, and checked_by",
+      });
+    }
+  }
+  return issues;
 }
 
 function compareEvidenceLabels(left: string, right: string): number {

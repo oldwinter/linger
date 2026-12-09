@@ -5,7 +5,773 @@ import {
   SESSION_SECTIONS,
 } from "@linger/knowledge-format/sections";
 
+import { isWikiCitationHref } from "@/features/wiki/wiki-citation-links";
+
 export type ReadOnlyMarkdownPresentation = "default" | "knowledge";
+
+export const MAX_READ_ONLY_LINT_WARNINGS = 2;
+
+export interface ReadOnlyKnowledgeSource {
+  readonly id: string;
+  readonly label: string;
+  readonly href: string;
+  readonly line?: number;
+  readonly endLine?: number;
+}
+
+export interface ReadOnlyWikiLintWarning {
+  readonly id: string;
+  readonly claim: string;
+  readonly concern: string;
+  readonly sourceRef: string;
+  readonly sourceLine?: number;
+  readonly sourceEndLine?: number;
+  readonly severity: "high" | "medium";
+  readonly checkedBy: string;
+}
+
+export interface ReadOnlyKnowledgeMetadata {
+  readonly sources: Readonly<Record<string, ReadOnlyKnowledgeSource>>;
+  readonly lintWarnings: readonly ReadOnlyWikiLintWarning[];
+  readonly pageResource?: string;
+}
+
+export interface PrepareReadOnlyMarkdownOptions {
+  /**
+   * When true in knowledge presentation, converts resolvable `[R1]` / `[R1, R2]`
+   * citations and `^[page.md:L18-27]` anchors into clickable safe Markdown links.
+   */
+  readonly provenanceChips?: boolean;
+}
+
+export interface ProvenanceLineRange {
+  readonly startLine: number;
+  readonly endLine?: number;
+}
+
+const FORBIDDEN_PROVENANCE_SCHEMES = new Set([
+  "javascript",
+  "data",
+  "vbscript",
+  "file",
+  "http",
+  "https",
+  "mailto",
+  "ftp",
+  "blob",
+  "about",
+  "tel",
+  "ws",
+  "wss",
+]);
+
+const MAX_PROVENANCE_REF_CHARS = 240;
+const MAX_LINT_CLAIM_CHARS = 240;
+const MAX_LINT_CONCERN_CHARS = 360;
+const MAX_LINT_CHECKED_BY_CHARS = 120;
+
+/** Parses a `#L18`, `#L18-27`, `:L18`, `:L18-27`, or `L18-27` line anchor. */
+export function parseProvenanceLineAnchor(
+  reference: string,
+): ProvenanceLineRange | null {
+  const trimmed = reference.trim();
+  const match = /(?:^|#|[:])L(\d+)(?:-(\d+))?$/u.exec(trimmed);
+  if (!match) return null;
+  const startLine = Number(match[1]);
+  if (!Number.isInteger(startLine) || startLine < 1 || startLine > 1_000_000) {
+    return null;
+  }
+  if (match[2] === undefined) {
+    return { startLine };
+  }
+  const endLine = Number(match[2]);
+  if (
+    !Number.isInteger(endLine) ||
+    endLine < startLine ||
+    endLine > 1_000_000
+  ) {
+    return null;
+  }
+  return { startLine, endLine };
+}
+
+/** Validates whether an href is safe for inline provenance chips and lint jumps. */
+export function isSafeProvenanceHref(reference: string): boolean {
+  return normalizeSafeProvenanceHref(reference) !== null;
+}
+
+function normalizeSafeProvenanceHref(reference: unknown): {
+  readonly href: string;
+  readonly line?: number;
+  readonly endLine?: number;
+} | null {
+  if (typeof reference !== "string") return null;
+  // eslint-disable-next-line no-control-regex -- intentionally rejecting control characters
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(reference)) return null;
+  const trimmed = reference.trim();
+  if (!trimmed || trimmed.length > MAX_PROVENANCE_REF_CHARS) return null;
+  if (/[\s<>"'`\\]/u.test(trimmed)) return null;
+
+  if (isWikiCitationHref(trimmed)) {
+    return { href: trimmed };
+  }
+
+  // Same-page line anchor (`#L18`, `#L18-27`, `L18`, `L18-27`).
+  const samePageMatch = /^#?L(\d+)(?:-(\d+))?$/u.exec(trimmed);
+  if (samePageMatch) {
+    const start = Number(samePageMatch[1]);
+    const end =
+      samePageMatch[2] !== undefined ? Number(samePageMatch[2]) : undefined;
+    if (
+      !Number.isInteger(start) ||
+      start < 1 ||
+      start > 1_000_000 ||
+      (end !== undefined &&
+        (!Number.isInteger(end) || end < start || end > 1_000_000))
+    ) {
+      return null;
+    }
+    return {
+      href: end !== undefined ? `#L${start}-${end}` : `#L${start}`,
+      line: start,
+      ...(end !== undefined ? { endLine: end } : {}),
+    };
+  }
+
+  if (/[?%]/u.test(trimmed)) return null;
+
+  const lineSuffixMatch = /^(.*?)(?:(?::|#)L(\d+)(?:-(\d+))?)?$/u.exec(trimmed);
+  if (!lineSuffixMatch) return null;
+  const base = lineSuffixMatch[1] ?? "";
+  const rawStart = lineSuffixMatch[2];
+  const rawEnd = lineSuffixMatch[3];
+  if (!base) return null;
+
+  let line: number | undefined;
+  let endLine: number | undefined;
+  let hashSuffix = "";
+  if (rawStart !== undefined) {
+    const start = Number(rawStart);
+    if (!Number.isInteger(start) || start < 1 || start > 1_000_000) {
+      return null;
+    }
+    line = start;
+    if (rawEnd !== undefined) {
+      const end = Number(rawEnd);
+      if (!Number.isInteger(end) || end < start || end > 1_000_000) {
+        return null;
+      }
+      endLine = end;
+      hashSuffix = `#L${start}-${end}`;
+    } else {
+      hashSuffix = `#L${start}`;
+    }
+  }
+
+  if (base.includes(":") || base.includes("#")) return null;
+  if (FORBIDDEN_PROVENANCE_SCHEMES.has(base.toLowerCase())) return null;
+  if (
+    base.startsWith("/") ||
+    base.startsWith(".") ||
+    base.startsWith("~") ||
+    base.endsWith("/") ||
+    base.endsWith(".")
+  ) {
+    return null;
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/u.test(base)) return null;
+  const segments = base.split("/");
+  if (
+    segments.some(
+      (segment) =>
+        segment.length === 0 ||
+        segment === "." ||
+        segment === ".." ||
+        segment.includes(".."),
+    )
+  ) {
+    return null;
+  }
+  if (!base.toLowerCase().endsWith(".md") && segments.length < 2) {
+    return null;
+  }
+
+  return {
+    href: `${base}${hashSuffix}`,
+    ...(line !== undefined ? { line } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+  };
+}
+
+function normalizeSafeLintSourceRef(reference: unknown): {
+  readonly sourceRef: string;
+  readonly sourceLine?: number;
+  readonly sourceEndLine?: number;
+} | null {
+  if (typeof reference !== "string") return null;
+  // eslint-disable-next-line no-control-regex -- intentionally rejecting control characters
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(reference)) return null;
+  const trimmed = reference.trim();
+  if (!trimmed || trimmed.length > MAX_PROVENANCE_REF_CHARS) return null;
+  if (/[\s<>"'`\\?%]/u.test(trimmed)) return null;
+
+  const citationRefMatch = /^(R\d+)(?:(?::|#)L(\d+)(?:-(\d+))?)?$/u.exec(
+    trimmed,
+  );
+  if (citationRefMatch) {
+    const id = citationRefMatch[1]!;
+    const rawStart = citationRefMatch[2];
+    const rawEnd = citationRefMatch[3];
+    if (rawStart === undefined) {
+      return { sourceRef: id };
+    }
+    const start = Number(rawStart);
+    const end = rawEnd !== undefined ? Number(rawEnd) : undefined;
+    if (
+      !Number.isInteger(start) ||
+      start < 1 ||
+      start > 1_000_000 ||
+      (end !== undefined &&
+        (!Number.isInteger(end) || end < start || end > 1_000_000))
+    ) {
+      return null;
+    }
+    return {
+      sourceRef:
+        end !== undefined ? `${id}:L${start}-${end}` : `${id}:L${start}`,
+      sourceLine: start,
+      ...(end !== undefined ? { sourceEndLine: end } : {}),
+    };
+  }
+
+  const normalizedHref = normalizeSafeProvenanceHref(trimmed);
+  if (!normalizedHref) return null;
+  if (isWikiCitationHref(normalizedHref.href)) {
+    return { sourceRef: normalizedHref.href };
+  }
+  const sourceRef = normalizedHref.href.replace(/#L(\d+(?:-\d+)?)$/u, ":L$1");
+  return {
+    sourceRef,
+    ...(normalizedHref.line !== undefined
+      ? { sourceLine: normalizedHref.line }
+      : {}),
+    ...(normalizedHref.endLine !== undefined
+      ? { sourceEndLine: normalizedHref.endLine }
+      : {}),
+  };
+}
+
+/**
+ * Resolves a citation ID (`R1`, `R1:L18`), relative Wiki path (`page.md:L18-27`),
+ * or line anchor (`#L18`) to a validated safe href suitable for links or jumps.
+ */
+export function resolveProvenanceTargetHref(
+  reference: string,
+  sources: Readonly<Record<string, ReadOnlyKnowledgeSource>>,
+  fallbackLine?: number,
+): string | null {
+  const trimmed = reference.trim();
+  if (!trimmed) return null;
+
+  const citationMatch = /^(R\d+)(?:(?::|#)L(\d+)(?:-(\d+))?)?$/u.exec(trimmed);
+  if (citationMatch) {
+    const source = sources[citationMatch[1]!];
+    if (!source) return null;
+    const baseHref = normalizeSafeProvenanceHref(source.href)?.href;
+    if (!baseHref) return null;
+    if (isWikiCitationHref(baseHref)) return baseHref;
+    const rawStart = citationMatch[2];
+    const rawEnd = citationMatch[3];
+    if (rawStart !== undefined && !baseHref.includes("#")) {
+      const start = Number(rawStart);
+      const end = rawEnd !== undefined ? Number(rawEnd) : undefined;
+      if (
+        Number.isInteger(start) &&
+        start >= 1 &&
+        start <= 1_000_000 &&
+        (end === undefined ||
+          (Number.isInteger(end) && end >= start && end <= 1_000_000))
+      ) {
+        return end !== undefined
+          ? `${baseHref}#L${start}-${end}`
+          : `${baseHref}#L${start}`;
+      }
+    }
+    if (
+      fallbackLine !== undefined &&
+      Number.isInteger(fallbackLine) &&
+      fallbackLine >= 1 &&
+      !baseHref.includes("#")
+    ) {
+      return `${baseHref}#L${fallbackLine}`;
+    }
+    return baseHref;
+  }
+
+  const normalized = normalizeSafeProvenanceHref(trimmed);
+  if (!normalized) return null;
+  if (
+    fallbackLine !== undefined &&
+    Number.isInteger(fallbackLine) &&
+    fallbackLine >= 1 &&
+    fallbackLine <= 1_000_000 &&
+    !isWikiCitationHref(normalized.href) &&
+    !normalized.href.includes("#")
+  ) {
+    return `${normalized.href}#L${fallbackLine}`;
+  }
+  return normalized.href;
+}
+
+function sanitizeInlineText(value: unknown, maxLength: number): string {
+  if (typeof value !== "string") return "";
+  const cleaned = value
+    .replace(/[\r\n\t\u2028\u2029]+/gu, " ")
+    // eslint-disable-next-line no-control-regex -- intentionally stripping control characters
+    .replace(/[\u0000-\u001f\u007f-\u009f]/gu, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (!cleaned) return "";
+  return Array.from(cleaned).slice(0, maxLength).join("").trim();
+}
+
+function parseYamlScalar(rawValue: string): unknown {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return "";
+  if (trimmed === "null" || trimmed === "~") return null;
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (/^-?\d+$/u.test(trimmed)) {
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : trimmed;
+  }
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    return trimmed.slice(1, -1).replaceAll("''", "'");
+  }
+  return trimmed;
+}
+
+function parseFrontmatterBlock(
+  lines: readonly string[],
+): Record<string, unknown> | null {
+  const firstContentLine = lines.findIndex((line) => line.trim() !== "");
+  if (firstContentLine < 0 || lines[firstContentLine]?.trim() !== "---") {
+    return null;
+  }
+  let closeIndex = -1;
+  for (let index = firstContentLine + 1; index < lines.length; index += 1) {
+    if (/^(?:---|\.\.\.)\s*$/u.test(lines[index]?.trim() ?? "")) {
+      closeIndex = index;
+      break;
+    }
+  }
+  if (closeIndex < 0) return null;
+
+  const fmLines = lines.slice(firstContentLine + 1, closeIndex);
+  const rawJoined = fmLines.join("\n").trim();
+  if (!rawJoined) return null;
+
+  if (rawJoined.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(rawJoined);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  return parseSimpleYamlFrontmatter(fmLines);
+}
+
+/**
+ * Lightweight, zero-dependency, fail-safe YAML frontmatter parser for top-level
+ * `sources` and `lint_warnings` collections (sequences of mappings, scalar
+ * sequences, or flat string maps).
+ */
+function parseSimpleYamlFrontmatter(
+  fmLines: readonly string[],
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  let index = 0;
+
+  while (index < fmLines.length) {
+    const line = fmLines[index] ?? "";
+    if (!line.trim() || line.trimStart().startsWith("#")) {
+      index += 1;
+      continue;
+    }
+    const topMatch = /^([A-Za-z_][A-Za-z0-9_-]*):(?:\s*(.*))?$/u.exec(line);
+    if (!topMatch) {
+      index += 1;
+      continue;
+    }
+    const key = topMatch[1]!;
+    const inlineValue = (topMatch[2] ?? "").trim();
+    if (inlineValue) {
+      if (inlineValue.startsWith("[") || inlineValue.startsWith("{")) {
+        try {
+          result[key] = JSON.parse(inlineValue);
+        } catch {
+          result[key] = parseYamlScalar(inlineValue);
+        }
+      } else {
+        result[key] = parseYamlScalar(inlineValue);
+      }
+      index += 1;
+      continue;
+    }
+
+    // Collect indented block belonging to this top-level key.
+    const blockLines: string[] = [];
+    index += 1;
+    while (index < fmLines.length) {
+      const next = fmLines[index] ?? "";
+      if (next.trim() === "") {
+        blockLines.push(next);
+        index += 1;
+        continue;
+      }
+      if (!/^\s/u.test(next)) break;
+      blockLines.push(next);
+      index += 1;
+    }
+
+    if (key === "sources" || key === "lint_warnings") {
+      result[key] = parseIndentedYamlCollection(blockLines);
+    }
+  }
+
+  return result;
+}
+
+function parseIndentedYamlCollection(blockLines: readonly string[]): unknown {
+  const nonEmpty = blockLines.filter(
+    (line) => line.trim() !== "" && !line.trimStart().startsWith("#"),
+  );
+  if (nonEmpty.length === 0) return [];
+
+  const first = nonEmpty[0]!;
+  const baseIndent = /^(\s*)/u.exec(first)![1]!.length;
+
+  // Block sequence: `- ...`
+  if (/^\s*-\s+/u.test(first) || /^\s*-$/u.test(first)) {
+    const items: unknown[] = [];
+    let currentObj: Record<string, unknown> | null = null;
+
+    const flushCurrent = () => {
+      if (currentObj !== null) {
+        items.push(currentObj);
+        currentObj = null;
+      }
+    };
+
+    for (const line of nonEmpty) {
+      const indent = /^(\s*)/u.exec(line)![1]!.length;
+      const trimmed = line.trim();
+      if (
+        indent === baseIndent &&
+        (trimmed === "-" || trimmed.startsWith("- "))
+      ) {
+        flushCurrent();
+        const afterDash = trimmed === "-" ? "" : trimmed.slice(2).trim();
+        if (!afterDash) {
+          currentObj = {};
+          continue;
+        }
+        if (afterDash.startsWith("{") && afterDash.endsWith("}")) {
+          try {
+            items.push(JSON.parse(afterDash));
+            continue;
+          } catch {
+            // Fall through to key: value check.
+          }
+        }
+        const kv = /^([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*))?$/u.exec(afterDash);
+        if (kv) {
+          currentObj = { [kv[1]!]: parseYamlScalar(kv[2] ?? "") };
+        } else {
+          items.push(parseYamlScalar(afterDash));
+        }
+      } else if (indent > baseIndent && currentObj !== null) {
+        const kv = /^([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*))?$/u.exec(trimmed);
+        if (kv) {
+          currentObj[kv[1]!] = parseYamlScalar(kv[2] ?? "");
+        }
+      }
+    }
+    flushCurrent();
+    return items;
+  }
+
+  // Mapping: `R1: architecture-lessons.md:L18-27` or nested `R1:\n  href: ...`
+  const mapping: Record<string, unknown> = {};
+  let currentKey: string | null = null;
+  let currentNested: Record<string, unknown> | null = null;
+  for (const line of nonEmpty) {
+    const indent = /^(\s*)/u.exec(line)![1]!.length;
+    const trimmed = line.trim();
+    const kv = /^([A-Za-z0-9_-]+):(?:\s+(.*))?$/u.exec(trimmed);
+    if (!kv) continue;
+    if (indent === baseIndent) {
+      const key = kv[1]!;
+      const rawValue = (kv[2] ?? "").trim();
+      if (rawValue) {
+        mapping[key] = parseYamlScalar(rawValue);
+        currentKey = null;
+        currentNested = null;
+      } else {
+        currentKey = key;
+        currentNested = {};
+        mapping[key] = currentNested;
+      }
+    } else if (indent > baseIndent && currentKey && currentNested) {
+      currentNested[kv[1]!] = parseYamlScalar(kv[2] ?? "");
+    }
+  }
+  return mapping;
+}
+
+function addSourceEntry(
+  target: Record<string, ReadOnlyKnowledgeSource>,
+  idRaw: unknown,
+  rawHref: unknown,
+  rawLabel?: unknown,
+  rawLine?: unknown,
+): void {
+  if (typeof idRaw !== "string") return;
+  const id = idRaw.trim();
+  if (!/^R\d+$/u.test(id)) return;
+  const normalized = normalizeSafeProvenanceHref(rawHref);
+  if (!normalized) return;
+
+  let href = normalized.href;
+  let line = normalized.line;
+  const endLine = normalized.endLine;
+
+  if (
+    line === undefined &&
+    typeof rawLine === "number" &&
+    Number.isInteger(rawLine) &&
+    rawLine >= 1 &&
+    rawLine <= 1_000_000
+  ) {
+    line = rawLine;
+    if (!isWikiCitationHref(href) && !href.includes("#")) {
+      href = `${href}#L${rawLine}`;
+    }
+  }
+
+  const label = sanitizeInlineText(rawLabel, 120) || id;
+  target[id] = {
+    id,
+    label,
+    href,
+    ...(line !== undefined ? { line } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+  };
+}
+
+function extractSourcesFromSection(
+  lines: readonly string[],
+  target: Record<string, ReadOnlyKnowledgeSource>,
+): void {
+  let sourcesHeadingLevel: number | null = null;
+  let fence: string | undefined;
+
+  for (const line of lines) {
+    const marker = /^\s{0,3}(`{3,}|~{3,})/u.exec(line)?.[1];
+    if (fence || marker) {
+      if (!fence) fence = marker;
+      else if (marker && marker[0] === fence[0] && line.trim() === marker) {
+        fence = undefined;
+      }
+      continue;
+    }
+
+    const heading = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/u.exec(line);
+    if (heading) {
+      const level = heading[1]!.length;
+      const title = heading[2] ?? "";
+      if (sourcesHeadingLevel !== null && level <= sourcesHeadingLevel) {
+        sourcesHeadingLevel = null;
+      }
+      if (sourcesHeadingLevel === null && isKnowledgeSourceHeading(title)) {
+        sourcesHeadingLevel = level;
+      }
+      continue;
+    }
+
+    if (sourcesHeadingLevel === null) continue;
+
+    // Match `- [R1] [Label](href)` or `- R1: [Label](href)` or `- [R1]: href`.
+    const linkMatch =
+      /^\s*(?:[-*+]|\d+[.)])\s+(?:\[?(R\d+)\]?[:\s-]+)\[([^\]\n]+)\]\(([^)\s]+)\)/u.exec(
+        line,
+      );
+    if (linkMatch) {
+      const id = linkMatch[1]!;
+      if (!Object.hasOwn(target, id)) {
+        addSourceEntry(target, id, linkMatch[3], linkMatch[2]);
+      }
+      continue;
+    }
+
+    const bareMatch =
+      /^\s*(?:[-*+]|\d+[.)])\s+\[?(R\d+)\]?\s*[:\s-]\s*(\S+)/u.exec(line);
+    if (bareMatch) {
+      const id = bareMatch[1]!;
+      if (!Object.hasOwn(target, id)) {
+        addSourceEntry(target, id, bareMatch[2], id);
+      }
+    }
+  }
+}
+
+function extractLintWarningsFromFrontmatter(
+  rawWarnings: unknown,
+): ReadOnlyWikiLintWarning[] {
+  if (!Array.isArray(rawWarnings)) return [];
+  const warnings: ReadOnlyWikiLintWarning[] = [];
+  const seenIds = new Set<string>();
+
+  for (let index = 0; index < rawWarnings.length; index += 1) {
+    const raw = rawWarnings[index];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    const claim = sanitizeInlineText(item.claim, MAX_LINT_CLAIM_CHARS);
+    const concern = sanitizeInlineText(item.concern, MAX_LINT_CONCERN_CHARS);
+    if (!claim || !concern) continue;
+
+    const severity =
+      item.severity === "high" || item.severity === "medium"
+        ? item.severity
+        : undefined;
+    if (!severity) continue;
+
+    const parsedRef = normalizeSafeLintSourceRef(
+      item.source_ref ?? item.sourceRef,
+    );
+    if (!parsedRef) continue;
+
+    const explicitLine = item.source_line ?? item.sourceLine;
+    const sourceLine =
+      typeof explicitLine === "number" &&
+      Number.isInteger(explicitLine) &&
+      explicitLine >= 1 &&
+      explicitLine <= 1_000_000
+        ? explicitLine
+        : parsedRef.sourceLine;
+
+    const checkedBy =
+      sanitizeInlineText(
+        item.checked_by ?? item.checkedBy,
+        MAX_LINT_CHECKED_BY_CHARS,
+      ) || "unknown";
+
+    const explicitId = sanitizeInlineText(item.id, 64);
+    const id =
+      explicitId ||
+      `lint_${index}_${severity}_${parsedRef.sourceRef.slice(0, 24)}`;
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    warnings.push({
+      id,
+      claim,
+      concern,
+      sourceRef: parsedRef.sourceRef,
+      ...(sourceLine !== undefined ? { sourceLine } : {}),
+      ...(parsedRef.sourceEndLine !== undefined
+        ? { sourceEndLine: parsedRef.sourceEndLine }
+        : {}),
+      severity,
+      checkedBy,
+    });
+  }
+
+  return warnings
+    .sort((left, right) => {
+      if (left.severity === right.severity) return 0;
+      return left.severity === "high" ? -1 : 1;
+    })
+    .slice(0, MAX_READ_ONLY_LINT_WARNINGS);
+}
+
+/**
+ * Extracts validated `sources` and defensively capped (`<= 2`) `lintWarnings`
+ * from YAML/JSON frontmatter (and optional `## Sources` section) without
+ * crashing on malformed input or passing through unsafe URIs.
+ */
+export function extractReadOnlyKnowledgeMetadata(
+  markdown: string,
+): ReadOnlyKnowledgeMetadata {
+  const lines = markdown.replace(/^\uFEFF/u, "").split(/\r?\n/u);
+  const frontmatter = parseFrontmatterBlock(lines);
+  const sources: Record<string, ReadOnlyKnowledgeSource> = {};
+
+  const rawSources = frontmatter?.sources;
+  if (Array.isArray(rawSources)) {
+    for (const entry of rawSources) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const record = entry as Record<string, unknown>;
+      addSourceEntry(
+        sources,
+        record.id,
+        record.href ?? record.resource ?? record.path ?? record.url,
+        record.label ?? record.title ?? record.name,
+        record.line,
+      );
+    }
+  } else if (rawSources && typeof rawSources === "object") {
+    for (const [id, value] of Object.entries(
+      rawSources as Record<string, unknown>,
+    )) {
+      if (typeof value === "string") {
+        addSourceEntry(sources, id, value, id);
+      } else if (value && typeof value === "object" && !Array.isArray(value)) {
+        const record = value as Record<string, unknown>;
+        addSourceEntry(
+          sources,
+          id,
+          record.href ?? record.resource ?? record.path ?? record.url,
+          record.label ?? record.title ?? record.name,
+          record.line,
+        );
+      }
+    }
+  }
+
+  extractSourcesFromSection(lines, sources);
+
+  const lintWarnings = extractLintWarningsFromFrontmatter(
+    frontmatter?.lint_warnings ?? frontmatter?.lintWarnings,
+  );
+  const rawResource = frontmatter?.resource;
+  const normalizedResource =
+    typeof rawResource === "string"
+      ? normalizeSafeProvenanceHref(rawResource)?.href.split("#")[0]
+      : undefined;
+  const pageResource =
+    normalizedResource && !isWikiCitationHref(normalizedResource)
+      ? normalizedResource
+      : undefined;
+
+  return {
+    sources,
+    lintWarnings,
+    ...(pageResource ? { pageResource } : {}),
+  };
+}
 
 /** Shared by Markdown previews and the collaborative Wiki reading projection. */
 export function isKnowledgeSourceHeading(title: string): boolean {
@@ -161,8 +927,14 @@ export function prepareReadOnlyMarkdown(
   presentation: ReadOnlyMarkdownPresentation = "default",
   documentTitle?: string,
   hiddenSectionTitles: readonly string[] = [],
+  options?: PrepareReadOnlyMarkdownOptions,
 ): string {
   if (presentation !== "knowledge") return markdown;
+
+  const enableProvenanceChips = options?.provenanceChips === true;
+  const sources = enableProvenanceChips
+    ? extractReadOnlyKnowledgeMetadata(markdown).sources
+    : undefined;
 
   let lines = markdown.replace(/^\uFEFF/u, "").split(/\r?\n/u);
   lines = stripFrontmatter(lines);
@@ -171,12 +943,85 @@ export function prepareReadOnlyMarkdown(
   lines = stripDuplicateTitle(lines, documentTitle);
   lines = normalizeDirectoryLinks(lines);
   lines = stripRoomSessionReferences(lines);
+  if (enableProvenanceChips && sources) {
+    lines = convertProvenanceAnchors(lines, sources);
+  }
   lines = stripCitationLabels(lines);
 
   return lines
     .join("\n")
     .replace(/\n{3,}/gu, "\n\n")
     .trim();
+}
+
+const explicitProvenanceAnchorPattern = /([ \t\u3000]*)\^\[([^\]\r\n]+)\]/gu;
+const bracketCitationGroupPattern =
+  /\\?\[(\s*R\d+(?:\s*(?:[,;，；、]|and|&)\s*R\d+)*\s*)\\?\](?![(:])/gu;
+
+function convertProvenanceAnchorsInText(
+  text: string,
+  sources: Readonly<Record<string, ReadOnlyKnowledgeSource>>,
+): string {
+  let updated = text.replace(
+    explicitProvenanceAnchorPattern,
+    (_whole, lead: string, rawTarget: string) => {
+      const trimmedTarget = rawTarget.trim();
+      const safeHref = resolveProvenanceTargetHref(trimmedTarget, sources);
+      if (!safeHref) return "";
+      const label = trimmedTarget.startsWith("#")
+        ? trimmedTarget.slice(1)
+        : trimmedTarget;
+      return `${lead}[${label}](${safeHref})`;
+    },
+  );
+
+  if (Object.keys(sources).length > 0) {
+    updated = updated.replace(
+      bracketCitationGroupPattern,
+      (whole, inner: string) => {
+        const ids = [...inner.matchAll(/R\d+/gu)].map((match) => match[0]);
+        const links: string[] = [];
+        for (const id of ids) {
+          const href = resolveProvenanceTargetHref(id, sources);
+          if (href) {
+            links.push(`[${id}](${href})`);
+          }
+        }
+        return links.length > 0 ? links.join(" ") : whole;
+      },
+    );
+  }
+
+  return updated;
+}
+
+function convertProvenanceAnchors(
+  lines: string[],
+  sources: Readonly<Record<string, ReadOnlyKnowledgeSource>>,
+): string[] {
+  let fence: string | undefined;
+  return lines.map((line) => {
+    const marker = /^\s{0,3}(`{3,}|~{3,})/u.exec(line)?.[1];
+    if (fence || marker) {
+      if (!fence) fence = marker;
+      else if (marker && marker[0] === fence[0] && line.trim() === marker)
+        fence = undefined;
+      return line;
+    }
+    const indent = /^\s*(?:(?:[-+*]|\d+[.)])\s+)?/u.exec(line)![0];
+    return (
+      indent +
+      line
+        .slice(indent.length)
+        .split(/(`[^`]*`)/u)
+        .map((part, index) =>
+          index % 2 === 1
+            ? part
+            : convertProvenanceAnchorsInText(part, sources),
+        )
+        .join("")
+    );
+  });
 }
 
 /** A Wiki page for one Room conversation, hidden from readers like the graph

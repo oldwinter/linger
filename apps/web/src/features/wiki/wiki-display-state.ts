@@ -116,6 +116,41 @@ export function wikiDisplayStatesQueryOptions(
   });
 }
 
+const WIKI_LINT_DISMISSED_STORAGE_KEY = `${WIKI_DISPLAY_PREFIX}lint-dismissed`;
+const MAX_STORED_DISMISSED_WIKI_LINT_IDS = 500;
+
+/** Reads persisted dismissed Nightly Wiki Lint warning IDs from browser storage. */
+export function readDismissedWikiLintIds(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(WIKI_LINT_DISMISSED_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(
+      parsed.filter((entry): entry is string => typeof entry === "string"),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+/** Persists dismissed Nightly Wiki Lint warning IDs (removing the key when empty). */
+export function writeDismissedWikiLintIds(ids: ReadonlySet<string>): void {
+  try {
+    const bounded = [...ids].slice(-MAX_STORED_DISMISSED_WIKI_LINT_IDS);
+    if (bounded.length === 0) {
+      window.localStorage.removeItem(WIKI_LINT_DISMISSED_STORAGE_KEY);
+      return;
+    }
+    window.localStorage.setItem(
+      WIKI_LINT_DISMISSED_STORAGE_KEY,
+      JSON.stringify(bounded),
+    );
+  } catch {
+    /* Ignore unavailable or full browser storage. */
+  }
+}
+
 function readLegacyLocalDecisions(
   storageKey: string,
 ): Record<string, WikiPageDisplayState> {
