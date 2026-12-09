@@ -1024,6 +1024,31 @@ var actionPolicyTable = map[string]ActionPolicy{
 		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     true,
 	},
+
+	// PR-21 (Wave 1B): Local Jury & Overnight MAGI Reading Club.
+	"jury_guard": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"jury_run": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
+	"jury_post_verdict": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
 }
 
 // LookupActionPolicy returns the declared ActionPolicy for action. Any action

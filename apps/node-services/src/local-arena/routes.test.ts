@@ -48,7 +48,7 @@ describe("createLocalArenaApp HTTP routes", () => {
     const personasBody = (await personasRes.json()) as {
       presets: { id: string }[];
     };
-    expect(personasBody.presets).toHaveLength(4);
+    expect(personasBody.presets).toHaveLength(7);
 
     const startBattleRes = await app.request(
       "/internal/v1/local-arena/battles",

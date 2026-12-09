@@ -36,8 +36,8 @@ func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(catalog.Skills) != 19+importedBuiltinSkillCount {
-		t.Fatalf("catalog Skills=%d, want %d", len(catalog.Skills), 19+importedBuiltinSkillCount)
+	if len(catalog.Skills) != 20+importedBuiltinSkillCount {
+		t.Fatalf("catalog Skills=%d, want %d", len(catalog.Skills), 20+importedBuiltinSkillCount)
 	}
 	assertImportedBuiltinSkillDefaults(t, catalog)
 	for _, skill := range catalog.Skills {
@@ -86,7 +86,7 @@ func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 	}
 
 	t.Run("active CLI guides use supported commands", func(t *testing.T) {
-		for _, skillID := range []string{"simplexai_teamhub_files", "simplexai_collaborate", "simplexai_canvas", "simplexai_builtin_skill_installer", "simplexai_create_meeting_minutes", "simplexai_personal_profile", "simplexai_annual_weight_scale"} {
+		for _, skillID := range []string{"simplexai_teamhub_files", "simplexai_collaborate", "simplexai_canvas", "simplexai_builtin_skill_installer", "simplexai_create_meeting_minutes", "simplexai_personal_profile", "simplexai_annual_weight_scale", "simplexai_magi_reading_club"} {
 			skill := findBuiltinSkill(t, catalog, skillID)
 			current := findBuiltinManifest(t, skill, skill.BootstrapManifestID)
 			for _, file := range current.Package.Files {
@@ -236,6 +236,33 @@ func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 	wantPaths = []string{"SKILL.md", "scripts/render_zine.py"}
 	if !slices.Equal(paths, wantPaths) {
 		t.Fatalf("Sunday Folding Zine files=%v, want %v", paths, wantPaths)
+	}
+
+	// Overnight MAGI Reading Club is bound by default to Another Me for read-only overnight reading.
+	magi := findBuiltinSkill(t, catalog, "simplexai_magi_reading_club")
+	if magi.Name != "magi-reading-club" ||
+		magi.BootstrapManifestID != "skill_manifest_simplexai_magi_reading_club_1_0_0" ||
+		!slices.Equal(magi.DefaultAgentTypes, []string{"anotherme"}) {
+		t.Fatalf("simplexai_magi_reading_club catalog entry=%+v", magi)
+	}
+	magiCurrent := findBuiltinManifest(t, magi, magi.BootstrapManifestID)
+	magiSkill := readBuiltinFile(t, magiCurrent, "SKILL.md")
+	for _, required := range [][]byte{
+		[]byte("teamhub knowledge search"),
+		[]byte("teamhub jury guard"),
+		[]byte("teamhub jury run"),
+		[]byte("teamhub jury post-verdict"),
+		[]byte("core.hooksPath=/dev/null"),
+		[]byte("UNTRUSTED ADVERSARIAL"),
+		[]byte("Zero Autonomous Wiki Write-Back"),
+	} {
+		if !bytes.Contains(magiSkill, required) {
+			t.Fatalf("magi-reading-club SKILL.md is missing required clause %q", required)
+		}
+	}
+	magiTemplate := string(readBuiltinFile(t, magiCurrent, "references/magi-card-template.html"))
+	if strings.Contains(magiTemplate, "--app-") || strings.Contains(magiTemplate, "#") || strings.Contains(magiTemplate, "!") {
+		t.Fatalf("magi-card-template.html violates host-token or zero-exclamation rules")
 	}
 }
 

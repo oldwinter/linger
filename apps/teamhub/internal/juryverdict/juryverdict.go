@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"html"
 	"math"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -26,9 +27,18 @@ const (
 	MaxJurors = 8
 	// MaxListItems bounds consensus, divergence, and next-step bullet lists.
 	MaxListItems = 12
+	// MaxMagiPropositions caps Overnight MAGI Reading decision propositions.
+	MaxMagiPropositions = 3
 	// MaxRequestBytes caps the JSON payload accepted by POST /v0/rooms/:roomId/jury-verdicts.
 	MaxRequestBytes = 96 * 1024
 )
+
+var extraVerdictSecretPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`\b(?:mcp|cli)_ctx_[A-Za-z0-9._-]{8,}\b`),
+	regexp.MustCompile(`(?i)\bPLAYWRIGHT_MCP_EXTENSION_TOKEN\s*[:=]\s*["']?[A-Za-z0-9._-]{8,}["']?`),
+	regexp.MustCompile(`(?i)(?:^|[\s;])(?:set-)?cookie\s*:\s*(?:[^\s"'\x60;]{8,}|(?:[A-Za-z0-9_.-]+=[^\s"'\x60;]+(?:\s*;\s*[A-Za-z0-9_.-]+=[^\s"'\x60;]+)*))`),
+	regexp.MustCompile(`(?i)\bproxy-authorization\s*[:=]\s*[^\s"'\x60]{8,}`),
+}
 
 var (
 	// ErrInvalidVerdict reports a malformed or out-of-bounds JuryVerdictCard.
@@ -177,10 +187,71 @@ func Validate(card httpapi.JuryVerdictCard) (httpapi.JuryVerdictCard, error) {
 	if err != nil {
 		return httpapi.JuryVerdictCard{}, err
 	}
-	if findings := agentpackage.ScanContent("verdict_card.json", string(raw)); len(findings) > 0 {
+	if hasSensitiveVerdictContent(card, string(raw)) {
 		return httpapi.JuryVerdictCard{}, ErrSensitiveVerdict
 	}
+
+	if IsMagiReadingVerdict(card) {
+		card.DetailsCollapsedByDefault = true
+		if len(card.RecommendedNextSteps) > MaxMagiPropositions {
+			card.RecommendedNextSteps = card.RecommendedNextSteps[:MaxMagiPropositions]
+		}
+	}
 	return card, nil
+}
+
+func hasSensitiveVerdictContent(card httpapi.JuryVerdictCard, rawJSON string) bool {
+	if findings := agentpackage.ScanContent("verdict_card.json", rawJSON); len(findings) > 0 {
+		return true
+	}
+	plain := collectVerdictPlaintext(card)
+	if findings := agentpackage.ScanContent("verdict_card.txt", plain); len(findings) > 0 {
+		return true
+	}
+	for _, pattern := range extraVerdictSecretPatterns {
+		if pattern.MatchString(plain) || pattern.MatchString(rawJSON) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectVerdictPlaintext(card httpapi.JuryVerdictCard) string {
+	var b strings.Builder
+	write := func(s string) {
+		if s == "" {
+			return
+		}
+		b.WriteString(s)
+		b.WriteByte('\n')
+	}
+	write(card.DebateId)
+	write(card.Topic)
+	write(card.Summary)
+	for _, j := range card.Jurors {
+		write(j.PersonaId)
+		write(j.Name)
+		write(j.RoleLabel)
+		write(j.ModelId)
+		write(j.Headline)
+	}
+	for _, item := range card.Consensus {
+		write(item)
+	}
+	for _, div := range card.Divergences {
+		write(div.Topic)
+		for _, pos := range div.Positions {
+			write(pos.PersonaId)
+			write(pos.Stance)
+		}
+	}
+	for _, step := range card.RecommendedNextSteps {
+		write(step)
+	}
+	if card.MemoryGuard.ActiveLocalModelId != nil {
+		write(*card.MemoryGuard.ActiveLocalModelId)
+	}
+	return b.String()
 }
 
 // RenderPlainSummary produces a compact, searchable single-message text summary
@@ -205,10 +276,97 @@ func RenderPlainSummary(card httpapi.JuryVerdictCard) string {
 	return b.String()
 }
 
+// IsMagiReadingVerdict reports whether card was produced by the 3 MAGI Reading
+// Club Sages (MELCHIOR, BALTHASAR, CASPER).
+func IsMagiReadingVerdict(card httpapi.JuryVerdictCard) bool {
+	for _, j := range card.Jurors {
+		switch j.PersonaId {
+		case "magi_melchior", "magi_balthasar", "magi_casper":
+			return true
+		}
+	}
+	return false
+}
+
+// FormatMagiSyncRate produces a concise sync-rate label from a MAGI verdict
+// card's tallies:
+//   - leading == 0 (all abstained / no votes) -> "No votes"
+//   - leading == 1 or tied leading stances -> "No consensus"
+//   - leading >= 2 with support majority -> "{leading}/{total} Consensus" (+ divergence suffix)
+//   - leading >= 2 with caution/oppose majority -> "{leading}/{total} aligned ({stance})" (+ divergence suffix)
+func FormatMagiSyncRate(card httpapi.JuryVerdictCard) string {
+	total := len(card.Jurors)
+	if total == 0 {
+		return "No votes"
+	}
+	support := max(0, card.Tallies.Support)
+	caution := max(0, card.Tallies.Caution)
+	oppose := max(0, card.Tallies.Oppose)
+
+	rawLeading := support
+	leadingStance := "support"
+	if caution > rawLeading {
+		rawLeading = caution
+		leadingStance = "caution"
+	}
+	if oppose > rawLeading {
+		rawLeading = oppose
+		leadingStance = "oppose"
+	}
+	leading := min(total, rawLeading)
+	if leading == 0 {
+		return "No votes"
+	}
+
+	ties := 0
+	if support == rawLeading {
+		ties++
+	}
+	if caution == rawLeading {
+		ties++
+	}
+	if oppose == rawLeading {
+		ties++
+	}
+	if leading < 2 || ties > 1 {
+		return "No consensus"
+	}
+
+	divCount := len(card.Divergences)
+	if divCount == 0 && total > leading {
+		divCount = total - leading
+	}
+	base := fmt.Sprintf("%d/%d Consensus", leading, total)
+	if leadingStance != "support" {
+		base = fmt.Sprintf("%d/%d aligned (%s)", leading, total, leadingStance)
+	}
+	if divCount == 0 {
+		return base
+	}
+	if divCount == 1 {
+		return base + " · 1 Divergence"
+	}
+	return fmt.Sprintf("%s · %d Divergences", base, divCount)
+}
+
+type badgeVisualStyle struct {
+	background string
+	foreground string
+	border     string
+}
+
 // RenderCollapsedHTMLCard builds a self-contained, zero-network, strictly
 // HTML-escaped collapsible <details> verdict card designed for LingerX's
 // sandboxed html_fragment frame and Desktop Pinned Live Cards.
 func RenderCollapsedHTMLCard(card httpapi.JuryVerdictCard) (string, error) {
+	isMagi := IsMagiReadingVerdict(card)
+	if isMagi {
+		card.DetailsCollapsedByDefault = true
+		if len(card.RecommendedNextSteps) > MaxMagiPropositions {
+			card.RecommendedNextSteps = card.RecommendedNextSteps[:MaxMagiPropositions]
+		}
+	}
+
 	encodedJSON, err := json.Marshal(card)
 	if err != nil {
 		return "", err
@@ -220,46 +378,79 @@ func RenderCollapsedHTMLCard(card httpapi.JuryVerdictCard) (string, error) {
 		"&", `\u0026`,
 	).Replace(string(encodedJSON))
 
-	badgeColor := map[httpapi.JuryVerdictLabel]string{
-		httpapi.Consensus: "#16a34a",
-		httpapi.Caution:   "#d97706",
-		httpapi.Split:     "#dc2626",
+	badgeStyle := map[httpapi.JuryVerdictLabel]badgeVisualStyle{
+		httpapi.Consensus: {
+			background: "var(--color-accent, #1a1a17)",
+			foreground: "var(--color-on-accent, #ffffff)",
+			border:     "transparent",
+		},
+		httpapi.Caution: {
+			background: "var(--color-background-secondary, #f4f4f0)",
+			foreground: "var(--color-text-warning, #7a4700)",
+			border:     "var(--color-text-warning, #7a4700)",
+		},
+		httpapi.Split: {
+			background: "var(--color-background-secondary, #f4f4f0)",
+			foreground: "var(--color-text-danger, #991b1b)",
+			border:     "var(--color-text-danger, #991b1b)",
+		},
 	}[card.VerdictLabel]
-	if badgeColor == "" {
-		badgeColor = "#64748b"
+	if badgeStyle.background == "" {
+		badgeStyle = badgeVisualStyle{
+			background: "var(--color-background-secondary, #f4f4f0)",
+			foreground: "var(--color-text-primary, #1a1a17)",
+			border:     "var(--color-border-secondary, rgba(128,128,128,.35))",
+		}
 	}
 
 	openAttr := ""
-	if !card.DetailsCollapsedByDefault {
+	if !isMagi && !card.DetailsCollapsedByDefault {
 		openAttr = " open"
 	}
 
 	var b strings.Builder
-	b.WriteString(`<section class="jv-card" style="max-width:600px;font-family:system-ui,-apple-system,sans-serif;border:1px solid rgba(128,128,128,.22);border-radius:12px;padding:12px 14px;line-height:1.4;">`)
-	b.WriteString(`<header style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">`)
-	fmt.Fprintf(&b, `<span style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;padding:2px 8px;border-radius:999px;background:%s;color:#fff;">%s</span>`,
-		badgeColor, html.EscapeString(string(card.VerdictLabel)))
-	fmt.Fprintf(&b, `<span style="font-size:11px;opacity:.72;font-variant-numeric:tabular-nums;">%dS · %dC · %dO · %dA · %d tok</span>`,
+	b.WriteString(`<section class="jv-card" style="width:100%;max-width:500px;box-sizing:border-box;font-family:var(--font-sans,system-ui,-apple-system,sans-serif);color:var(--color-text-primary,inherit);background:var(--color-background-primary,transparent);border:1px solid var(--color-border-tertiary,rgba(128,128,128,.22));border-radius:12px;padding:14px 16px;line-height:1.4;">`)
+	b.WriteString(`<header style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding-right:84px;margin-bottom:6px;">`)
+	b.WriteString(`<div style="display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;">`)
+	fmt.Fprintf(&b, `<span style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;padding:2px 8px;border-radius:999px;background:%s;color:%s;border:1px solid %s;">%s</span>`,
+		badgeStyle.background, badgeStyle.foreground, badgeStyle.border, html.EscapeString(string(card.VerdictLabel)))
+	if isMagi {
+		fmt.Fprintf(&b, `<span data-magi-sync-rate="1" style="font-size:11px;font-weight:600;font-family:var(--font-mono,ui-monospace,monospace);padding:2px 8px;border-radius:999px;background:var(--color-background-secondary,rgba(128,128,128,.12));color:var(--color-text-primary,inherit);border:1px solid var(--color-border-tertiary,rgba(128,128,128,.24));">MAGI · %s</span>`,
+			html.EscapeString(FormatMagiSyncRate(card)))
+	}
+	b.WriteString(`</div>`)
+	fmt.Fprintf(&b, `<span style="font-size:11px;color:var(--color-text-secondary,inherit);opacity:.78;font-variant-numeric:tabular-nums;">%dS · %dC · %dO · %dA · %d tok</span>`,
 		card.Tallies.Support, card.Tallies.Caution, card.Tallies.Oppose, card.Tallies.Abstain, card.TotalTokens)
 	b.WriteString(`</header>`)
-	fmt.Fprintf(&b, `<h3 style="margin:0 0 4px;font-size:14px;font-weight:600;">%s</h3>`, html.EscapeString(card.Topic))
-	fmt.Fprintf(&b, `<p style="margin:0 0 10px;font-size:13px;opacity:.9;">%s</p>`, html.EscapeString(card.Summary))
+	fmt.Fprintf(&b, `<h3 style="margin:0 0 4px;font-size:14px;font-weight:600;color:var(--color-text-primary,inherit);">%s</h3>`, html.EscapeString(card.Topic))
+	fmt.Fprintf(&b, `<p style="margin:0 0 10px;font-size:13px;color:var(--color-text-secondary,inherit);opacity:.92;">%s</p>`, html.EscapeString(card.Summary))
 
 	if card.AirlockRedactedCount != nil && *card.AirlockRedactedCount > 0 {
-		fmt.Fprintf(&b, `<div style="font-size:11px;opacity:.8;margin-bottom:8px;">Airlock redacted %d sensitive item(s) before cloud routing.</div>`, *card.AirlockRedactedCount)
+		fmt.Fprintf(&b, `<div style="font-size:11px;color:var(--color-text-secondary,inherit);opacity:.82;margin-bottom:8px;">Airlock redacted %d sensitive item(s) before cloud routing.</div>`, *card.AirlockRedactedCount)
 	}
 
 	b.WriteString(`<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">`)
 	for _, j := range card.Jurors {
 		dot := lampHex(j.Light)
-		fmt.Fprintf(&b, `<span style="display:inline-flex;align-items:center;gap:5px;font-size:11px;padding:3px 8px;border-radius:999px;border:1px solid rgba(128,128,128,.25);">`+
+		fmt.Fprintf(&b, `<span style="display:inline-flex;align-items:center;gap:5px;font-size:11px;padding:3px 8px;border-radius:999px;background:var(--color-background-secondary,transparent);border:1px solid var(--color-border-tertiary,rgba(128,128,128,.25));">`+
 			`<span style="width:7px;height:7px;border-radius:50%%;background:%s;display:inline-block;"></span>`+
-			`<strong>%s</strong> <span style="opacity:.7;">%s</span></span>`,
+			`<strong>%s</strong> <span style="color:var(--color-text-secondary,inherit);opacity:.78;">%s</span></span>`,
 			dot, html.EscapeString(j.Name), html.EscapeString(string(j.Stance)))
 	}
 	b.WriteString(`</div>`)
 
-	fmt.Fprintf(&b, `<details%s style="font-size:12px;border-top:1px solid rgba(128,128,128,.16);padding-top:8px;">`, openAttr)
+	if isMagi && len(card.RecommendedNextSteps) > 0 {
+		limit := min(len(card.RecommendedNextSteps), MaxMagiPropositions)
+		b.WriteString(`<div data-magi-propositions="1" style="margin-bottom:8px;padding:8px 10px;border-radius:8px;background:var(--color-background-secondary,rgba(128,128,128,.08));border:1px solid var(--color-border-tertiary,rgba(128,128,128,.18));">`)
+		b.WriteString(`<div style="font-size:11px;font-weight:600;margin-bottom:4px;color:var(--color-text-secondary,inherit);">Decision propositions (read-only until you choose)</div>`)
+		b.WriteString(`<ol style="margin:0;padding-left:16px;font-size:12px;">`)
+		for i := 0; i < limit; i++ {
+			fmt.Fprintf(&b, `<li style="margin-bottom:2px;">%s</li>`, html.EscapeString(card.RecommendedNextSteps[i]))
+		}
+		b.WriteString(`</ol></div>`)
+	}
+
+	fmt.Fprintf(&b, `<details%s style="font-size:12px;border-top:1px solid var(--color-border-tertiary,rgba(128,128,128,.16));padding-top:8px;">`, openAttr)
 	fmt.Fprintf(&b, `<summary style="cursor:pointer;font-weight:600;user-select:none;">Juror breakdown (%d round(s))</summary>`, card.RoundsCompleted)
 	b.WriteString(`<ul style="margin:8px 0 0;padding-left:18px;">`)
 	for _, j := range card.Jurors {
@@ -278,7 +469,18 @@ func RenderCollapsedHTMLCard(card httpapi.JuryVerdictCard) (string, error) {
 		}
 		b.WriteString(`</ul>`)
 	}
-	if len(card.RecommendedNextSteps) > 0 {
+	if len(card.Divergences) > 0 {
+		b.WriteString(`<div style="margin-top:8px;font-weight:600;">Divergences</div><ul style="margin:4px 0 0;padding-left:18px;">`)
+		for _, div := range card.Divergences {
+			fmt.Fprintf(&b, `<li><strong>%s</strong>`, html.EscapeString(div.Topic))
+			for _, pos := range div.Positions {
+				fmt.Fprintf(&b, ` — %s: %s`, html.EscapeString(pos.PersonaId), html.EscapeString(pos.Stance))
+			}
+			b.WriteString(`</li>`)
+		}
+		b.WriteString(`</ul>`)
+	}
+	if len(card.RecommendedNextSteps) > 0 && !isMagi {
 		b.WriteString(`<div style="margin-top:8px;font-weight:600;">Next steps</div><ul style="margin:4px 0 0;padding-left:18px;">`)
 		for _, item := range card.RecommendedNextSteps {
 			fmt.Fprintf(&b, `<li>%s</li>`, html.EscapeString(item))
@@ -294,13 +496,13 @@ func RenderCollapsedHTMLCard(card httpapi.JuryVerdictCard) (string, error) {
 func lampHex(light httpapi.JuryVoteLight) string {
 	switch light {
 	case httpapi.JuryVoteLightGreen:
-		return "#16a34a"
+		return "var(--color-text-success, #15803d)"
 	case httpapi.JuryVoteLightAmber:
-		return "#d97706"
+		return "var(--color-text-warning, #955804)"
 	case httpapi.JuryVoteLightRed:
-		return "#dc2626"
+		return "var(--color-text-danger, #c63a0b)"
 	default:
-		return "#64748b"
+		return "var(--color-text-tertiary, #64748b)"
 	}
 }
 

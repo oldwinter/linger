@@ -8,10 +8,15 @@ import {
   type BlindBattleManager,
 } from "./blind-battle.js";
 import {
+  BUILT_IN_PERSONA_PRESETS,
   createBuiltInPersona,
   createCustomPersona,
+  createMagiReadingPersonas,
+  isMagiReadingPresetId,
+  isMagiReadingPresetSet,
   JuryMemoryGuardError,
   listBuiltInPersonaPresets,
+  MAGI_MAX_ROUNDS,
   type BuiltInPersonaPresetId,
   type CyberDebateOrchestrator,
   type DebatePersona,
@@ -45,12 +50,9 @@ export interface LocalArenaRouteServices {
   }) => Promise<void> | void;
 }
 
-const VALID_PRESETS = new Set<BuiltInPersonaPresetId>([
-  "sharp_pm",
-  "paranoid_security",
-  "pragmatic_architect",
-  "cost_controller",
-]);
+const VALID_PRESETS = new Set<BuiltInPersonaPresetId>(
+  Object.keys(BUILT_IN_PERSONA_PRESETS) as BuiltInPersonaPresetId[],
+);
 
 const VALID_CATEGORIES = new Set<BattleCategory>([
   "coding",
@@ -146,6 +148,15 @@ function parsePersonasInput(raw: unknown): DebatePersona[] {
     const presetId = typeof item.presetId === "string" ? item.presetId : "";
     const provider = parseOptionalProvider(item.provider, "persona.provider");
     if (presetId && VALID_PRESETS.has(presetId as BuiltInPersonaPresetId)) {
+      if (
+        isMagiReadingPresetId(presetId) &&
+        typeof item.systemPrompt === "string" &&
+        item.systemPrompt.trim().length > 0
+      ) {
+        throw new Error(
+          "MAGI Reading Club sage personas do not allow custom systemPrompt overrides",
+        );
+      }
       personas.push(
         createBuiltInPersona(
           presetId as BuiltInPersonaPresetId,
@@ -218,7 +229,38 @@ export function createLocalArenaApp(
     }
 
     try {
-      const personas = parsePersonasInput(body.personas);
+      const presetPack =
+        typeof body.presetPack === "string"
+          ? body.presetPack.trim()
+          : typeof body.preset_pack === "string"
+            ? body.preset_pack.trim()
+            : "";
+      let personas: DebatePersona[];
+      if (presetPack === "magi_reading_club") {
+        if (body.personas !== undefined) {
+          return jsonError(
+            400,
+            "invalid_request",
+            'presetPack "magi_reading_club" cannot be combined with custom personas',
+          );
+        }
+        const rawModelId =
+          typeof body.modelId === "string" && body.modelId.trim().length > 0
+            ? body.modelId
+            : typeof body.model_id === "string" &&
+                body.model_id.trim().length > 0
+              ? body.model_id
+              : "local-default";
+        personas = createMagiReadingPersonas(rawModelId, "local");
+      } else if (presetPack !== "") {
+        return jsonError(
+          400,
+          "invalid_request",
+          'presetPack must be "magi_reading_club"',
+        );
+      } else {
+        personas = parsePersonasInput(body.personas);
+      }
       if (body.context !== undefined && typeof body.context !== "string") {
         return jsonError(400, "invalid_request", "context must be a string");
       }
@@ -236,7 +278,29 @@ export function createLocalArenaApp(
         body.moderatorProvider,
         "moderatorProvider",
       );
-      const rounds = readOptionalFiniteNumber(body.rounds, "rounds");
+      const isMagiMode =
+        presetPack === "magi_reading_club" || isMagiReadingPresetSet(personas);
+      if (isMagiMode) {
+        if (moderatorProvider === "cloud") {
+          return jsonError(
+            400,
+            "invalid_request",
+            "MAGI Reading Club is strictly local-only and cannot use cloud moderatorProvider",
+          );
+        }
+        if (personas.some((p) => p.provider === "cloud")) {
+          return jsonError(
+            400,
+            "invalid_request",
+            "MAGI Reading Club is strictly local-only and cannot use cloud personas",
+          );
+        }
+      }
+      const rawRounds = readOptionalFiniteNumber(body.rounds, "rounds");
+      const rounds =
+        rawRounds !== undefined && isMagiMode
+          ? Math.min(MAGI_MAX_ROUNDS, rawRounds)
+          : rawRounds;
       const maxConcurrency = readOptionalFiniteNumber(
         body.maxConcurrency,
         "maxConcurrency",
@@ -252,6 +316,9 @@ export function createLocalArenaApp(
       const result = await services.debateOrchestrator.runDebate({
         topic: typeof body.topic === "string" ? body.topic : "",
         context: typeof body.context === "string" ? body.context : undefined,
+        ...(presetPack === "magi_reading_club"
+          ? { presetPack: "magi_reading_club" as const }
+          : {}),
         personas,
         rounds,
         moderatorModelId:

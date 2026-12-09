@@ -57,6 +57,8 @@ const (
 	AgentApiErrorCodeInvalidInput               AgentApiErrorCode = "invalid_input"
 	AgentApiErrorCodeInvalidRequest             AgentApiErrorCode = "invalid_request"
 	AgentApiErrorCodeInvalidToolArguments       AgentApiErrorCode = "invalid_tool_arguments"
+	AgentApiErrorCodeJuryBusy                   AgentApiErrorCode = "jury_busy"
+	AgentApiErrorCodeMultiLocalModelBlocked     AgentApiErrorCode = "multi_local_model_blocked"
 	AgentApiErrorCodeNotFound                   AgentApiErrorCode = "not_found"
 	AgentApiErrorCodeOperationForbidden         AgentApiErrorCode = "operation_forbidden"
 	AgentApiErrorCodePayloadTooLarge            AgentApiErrorCode = "payload_too_large"
@@ -69,6 +71,7 @@ const (
 	AgentApiErrorCodeProviderUnavailable        AgentApiErrorCode = "provider_unavailable"
 	AgentApiErrorCodeSearchKeyRequested         AgentApiErrorCode = "search_key_requested"
 	AgentApiErrorCodeSearchQuotaExhausted       AgentApiErrorCode = "search_quota_exhausted"
+	AgentApiErrorCodeSensitiveVerdictBlocked    AgentApiErrorCode = "sensitive_verdict_blocked"
 	AgentApiErrorCodeTaskFinishConflict         AgentApiErrorCode = "task_finish_conflict"
 	AgentApiErrorCodeTaskLimitReached           AgentApiErrorCode = "task_limit_reached"
 	AgentApiErrorCodeTeamMdDocumentInvalid      AgentApiErrorCode = "team_md_document_invalid"
@@ -121,6 +124,10 @@ func (e AgentApiErrorCode) Valid() bool {
 		return true
 	case AgentApiErrorCodeInvalidToolArguments:
 		return true
+	case AgentApiErrorCodeJuryBusy:
+		return true
+	case AgentApiErrorCodeMultiLocalModelBlocked:
+		return true
 	case AgentApiErrorCodeNotFound:
 		return true
 	case AgentApiErrorCodeOperationForbidden:
@@ -144,6 +151,8 @@ func (e AgentApiErrorCode) Valid() bool {
 	case AgentApiErrorCodeSearchKeyRequested:
 		return true
 	case AgentApiErrorCodeSearchQuotaExhausted:
+		return true
+	case AgentApiErrorCodeSensitiveVerdictBlocked:
 		return true
 	case AgentApiErrorCodeTaskFinishConflict:
 		return true
@@ -599,6 +608,54 @@ func (e AgentKnowledgeSearchRequestScope) Valid() bool {
 	case Originals:
 		return true
 	case Summaries:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentLocalArenaPersonaInputPresetId.
+const (
+	AgentLocalArenaPresetCostController     AgentLocalArenaPersonaInputPresetId = "cost_controller"
+	AgentLocalArenaPresetMagiBalthasar      AgentLocalArenaPersonaInputPresetId = "magi_balthasar"
+	AgentLocalArenaPresetMagiCasper         AgentLocalArenaPersonaInputPresetId = "magi_casper"
+	AgentLocalArenaPresetMagiMelchior       AgentLocalArenaPersonaInputPresetId = "magi_melchior"
+	AgentLocalArenaPresetParanoidSecurity   AgentLocalArenaPersonaInputPresetId = "paranoid_security"
+	AgentLocalArenaPresetPragmaticArchitect AgentLocalArenaPersonaInputPresetId = "pragmatic_architect"
+	AgentLocalArenaPresetSharpPm            AgentLocalArenaPersonaInputPresetId = "sharp_pm"
+)
+
+// Valid indicates whether the value is a known member of the AgentLocalArenaPersonaInputPresetId enum.
+func (e AgentLocalArenaPersonaInputPresetId) Valid() bool {
+	switch e {
+	case AgentLocalArenaPresetCostController:
+		return true
+	case AgentLocalArenaPresetMagiBalthasar:
+		return true
+	case AgentLocalArenaPresetMagiCasper:
+		return true
+	case AgentLocalArenaPresetMagiMelchior:
+		return true
+	case AgentLocalArenaPresetParanoidSecurity:
+		return true
+	case AgentLocalArenaPresetPragmaticArchitect:
+		return true
+	case AgentLocalArenaPresetSharpPm:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentLocalArenaPresetPack.
+const (
+	AgentLocalArenaPresetPackMagiReadingClub AgentLocalArenaPresetPack = "magi_reading_club"
+)
+
+// Valid indicates whether the value is a known member of the AgentLocalArenaPresetPack enum.
+func (e AgentLocalArenaPresetPack) Valid() bool {
+	switch e {
+	case AgentLocalArenaPresetPackMagiReadingClub:
 		return true
 	default:
 		return false
@@ -1537,28 +1594,28 @@ func (e AgentTaskStatus) Valid() bool {
 
 // Defines values for AgentTemplateCategory.
 const (
-	Coding   AgentTemplateCategory = "coding"
-	Ops      AgentTemplateCategory = "ops"
-	Personal AgentTemplateCategory = "personal"
-	Planning AgentTemplateCategory = "planning"
-	Releases AgentTemplateCategory = "releases"
-	Support  AgentTemplateCategory = "support"
+	AgentTemplateCategoryCoding   AgentTemplateCategory = "coding"
+	AgentTemplateCategoryOps      AgentTemplateCategory = "ops"
+	AgentTemplateCategoryPersonal AgentTemplateCategory = "personal"
+	AgentTemplateCategoryPlanning AgentTemplateCategory = "planning"
+	AgentTemplateCategoryReleases AgentTemplateCategory = "releases"
+	AgentTemplateCategorySupport  AgentTemplateCategory = "support"
 )
 
 // Valid indicates whether the value is a known member of the AgentTemplateCategory enum.
 func (e AgentTemplateCategory) Valid() bool {
 	switch e {
-	case Coding:
+	case AgentTemplateCategoryCoding:
 		return true
-	case Ops:
+	case AgentTemplateCategoryOps:
 		return true
-	case Personal:
+	case AgentTemplateCategoryPersonal:
 		return true
-	case Planning:
+	case AgentTemplateCategoryPlanning:
 		return true
-	case Releases:
+	case AgentTemplateCategoryReleases:
 		return true
-	case Support:
+	case AgentTemplateCategorySupport:
 		return true
 	default:
 		return false
@@ -1922,6 +1979,147 @@ func (e HerdrCoreToolName) Valid() bool {
 	}
 }
 
+// Defines values for JuryMode.
+const (
+	HybridLocalPlusCloud    JuryMode = "hybrid_local_plus_cloud"
+	MultiLocal              JuryMode = "multi_local"
+	SingleLocalMultiPersona JuryMode = "single_local_multi_persona"
+)
+
+// Valid indicates whether the value is a known member of the JuryMode enum.
+func (e JuryMode) Valid() bool {
+	switch e {
+	case HybridLocalPlusCloud:
+		return true
+	case MultiLocal:
+		return true
+	case SingleLocalMultiPersona:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for JuryParseMode.
+const (
+	Fallback   JuryParseMode = "fallback"
+	Structured JuryParseMode = "structured"
+)
+
+// Valid indicates whether the value is a known member of the JuryParseMode enum.
+func (e JuryParseMode) Valid() bool {
+	switch e {
+	case Fallback:
+		return true
+	case Structured:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for JuryPersonaProvider.
+const (
+	JuryPersonaProviderCloud JuryPersonaProvider = "cloud"
+	JuryPersonaProviderLocal JuryPersonaProvider = "local"
+)
+
+// Valid indicates whether the value is a known member of the JuryPersonaProvider enum.
+func (e JuryPersonaProvider) Valid() bool {
+	switch e {
+	case JuryPersonaProviderCloud:
+		return true
+	case JuryPersonaProviderLocal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for JuryVerdictCardSchemaVersion.
+const (
+	N1 JuryVerdictCardSchemaVersion = 1
+)
+
+// Valid indicates whether the value is a known member of the JuryVerdictCardSchemaVersion enum.
+func (e JuryVerdictCardSchemaVersion) Valid() bool {
+	switch e {
+	case N1:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for JuryVerdictLabel.
+const (
+	Caution   JuryVerdictLabel = "caution"
+	Consensus JuryVerdictLabel = "consensus"
+	Split     JuryVerdictLabel = "split"
+)
+
+// Valid indicates whether the value is a known member of the JuryVerdictLabel enum.
+func (e JuryVerdictLabel) Valid() bool {
+	switch e {
+	case Caution:
+		return true
+	case Consensus:
+		return true
+	case Split:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for JuryVoteLight.
+const (
+	JuryVoteLightAmber   JuryVoteLight = "amber"
+	JuryVoteLightGreen   JuryVoteLight = "green"
+	JuryVoteLightNeutral JuryVoteLight = "neutral"
+	JuryVoteLightRed     JuryVoteLight = "red"
+)
+
+// Valid indicates whether the value is a known member of the JuryVoteLight enum.
+func (e JuryVoteLight) Valid() bool {
+	switch e {
+	case JuryVoteLightAmber:
+		return true
+	case JuryVoteLightGreen:
+		return true
+	case JuryVoteLightNeutral:
+		return true
+	case JuryVoteLightRed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for JuryVoteStance.
+const (
+	JuryVoteStanceAbstain JuryVoteStance = "abstain"
+	JuryVoteStanceCaution JuryVoteStance = "caution"
+	JuryVoteStanceOppose  JuryVoteStance = "oppose"
+	JuryVoteStanceSupport JuryVoteStance = "support"
+)
+
+// Valid indicates whether the value is a known member of the JuryVoteStance enum.
+func (e JuryVoteStance) Valid() bool {
+	switch e {
+	case JuryVoteStanceAbstain:
+		return true
+	case JuryVoteStanceCaution:
+		return true
+	case JuryVoteStanceOppose:
+		return true
+	case JuryVoteStanceSupport:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LookAroundCadencePreset.
 const (
 	LookAroundCadencePresetCustomHours LookAroundCadencePreset = "custom_hours"
@@ -2147,6 +2345,24 @@ func (e ReferenceSegmentTargetType) Valid() bool {
 	case Agent:
 		return true
 	case User:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomJuryVerdictFormat.
+const (
+	HtmlCard    RoomJuryVerdictFormat = "html_card"
+	TextSummary RoomJuryVerdictFormat = "text_summary"
+)
+
+// Valid indicates whether the value is a known member of the RoomJuryVerdictFormat enum.
+func (e RoomJuryVerdictFormat) Valid() bool {
+	switch e {
+	case HtmlCard:
+		return true
+	case TextSummary:
 		return true
 	default:
 		return false
@@ -4034,6 +4250,88 @@ type AgentListRoutinesResponse struct {
 	Routines []AgentRoutine `json:"routines"`
 }
 
+// AgentLocalArenaDebateRequest Bounded, read-only local multi-persona jury deliberation request executed under the 24 GB unified-memory guard.
+type AgentLocalArenaDebateRequest struct {
+	// Context Optional reading excerpt and personal Wiki/Obsidian context. All untrusted excerpts are XML-fenced on the server.
+	Context *string `json:"context,omitempty"`
+
+	// IncludeTranscript When false or omitted, returns only the compact verdict_card (<700 tokens) without full turn transcripts.
+	IncludeTranscript *bool `json:"include_transcript,omitempty"`
+
+	// ModelId Local model identifier used when preset_pack is specified or as the default moderator model.
+	ModelId          *string `json:"model_id,omitempty"`
+	ModeratorModelId *string `json:"moderator_model_id,omitempty"`
+
+	// ModeratorProvider Execution provider backing an individual juror persona.
+	ModeratorProvider *JuryPersonaProvider           `json:"moderator_provider,omitempty"`
+	Personas          *[]AgentLocalArenaPersonaInput `json:"personas,omitempty"`
+
+	// PresetPack Named built-in juror preset bundle. magi_reading_club expands to the 3 Overnight MAGI Reading Sages (MELCHIOR, BALTHASAR, CASPER) sharing one local model for oMLX prefix KV caching.
+	PresetPack *AgentLocalArenaPresetPack `json:"preset_pack,omitempty"`
+
+	// Rounds Bounded number of debate rounds (1 to 3).
+	Rounds *int   `json:"rounds,omitempty"`
+	Topic  string `json:"topic"`
+}
+
+// AgentLocalArenaDebateResponse defines model for AgentLocalArenaDebateResponse.
+type AgentLocalArenaDebateResponse struct {
+	BudgetExhausted  bool   `json:"budget_exhausted"`
+	CompletedRounds  int    `json:"completed_rounds"`
+	DebateId         string `json:"debate_id"`
+	ModeratorModelId string `json:"moderator_model_id"`
+	RequestedRounds  int    `json:"requested_rounds"`
+
+	// Rounds Included only when include_transcript=true was requested.
+	Rounds      *[]AgentLocalArenaDebateRound `json:"rounds,omitempty"`
+	Topic       string                        `json:"topic"`
+	TotalTokens int                           `json:"total_tokens"`
+
+	// VerdictCard Structured /jury single-card verdict payload (schema_version = 1), aligned byte-for-byte with node-services local-arena CyberDebate output.
+	VerdictCard JuryVerdictCard `json:"verdict_card"`
+}
+
+// AgentLocalArenaDebateRound defines model for AgentLocalArenaDebateRound.
+type AgentLocalArenaDebateRound struct {
+	RoundNumber int                         `json:"round_number"`
+	Turns       []AgentLocalArenaDebateTurn `json:"turns"`
+}
+
+// AgentLocalArenaDebateTurn defines model for AgentLocalArenaDebateTurn.
+type AgentLocalArenaDebateTurn struct {
+	CompletionTokens int       `json:"completion_tokens"`
+	Content          string    `json:"content"`
+	CreatedAt        time.Time `json:"created_at"`
+	LatencyMs        int       `json:"latency_ms"`
+	ModelId          string    `json:"model_id"`
+	PersonaId        string    `json:"persona_id"`
+	PersonaName      string    `json:"persona_name"`
+	PromptTokens     int       `json:"prompt_tokens"`
+	RoleLabel        string    `json:"role_label"`
+	Round            int       `json:"round"`
+	TurnId           string    `json:"turn_id"`
+}
+
+// AgentLocalArenaPersonaInput defines model for AgentLocalArenaPersonaInput.
+type AgentLocalArenaPersonaInput struct {
+	FocusTags *[]string                            `json:"focus_tags,omitempty"`
+	Id        *string                              `json:"id,omitempty"`
+	ModelId   string                               `json:"model_id"`
+	Name      *string                              `json:"name,omitempty"`
+	PresetId  *AgentLocalArenaPersonaInputPresetId `json:"preset_id,omitempty"`
+
+	// Provider Execution provider backing an individual juror persona.
+	Provider     *JuryPersonaProvider `json:"provider,omitempty"`
+	RoleLabel    *string              `json:"role_label,omitempty"`
+	SystemPrompt *string              `json:"system_prompt,omitempty"`
+}
+
+// AgentLocalArenaPersonaInputPresetId defines model for AgentLocalArenaPersonaInput.PresetId.
+type AgentLocalArenaPersonaInputPresetId string
+
+// AgentLocalArenaPresetPack Named built-in juror preset bundle. magi_reading_club expands to the 3 Overnight MAGI Reading Sages (MELCHIOR, BALTHASAR, CASPER) sharing one local model for oMLX prefix KV caching.
+type AgentLocalArenaPresetPack string
+
 // AgentLookAroundConfig Proactive read-only Look Around sweep configuration and runtime health for one Agent.
 type AgentLookAroundConfig struct {
 	ActiveHoursEnd   int `json:"active_hours_end"`
@@ -4786,6 +5084,40 @@ type AgentPersonalProfileWriteResponse struct {
 
 	// RevisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RevisionId Id `json:"revision_id"`
+}
+
+// AgentPostRoomJuryVerdictRequest defines model for AgentPostRoomJuryVerdictRequest.
+type AgentPostRoomJuryVerdictRequest struct {
+	// Format Single-message rendering format posted into the Room. html_card renders a server-escaped collapsible HTML verdict card alongside a plain-text summary; text_summary writes only the compact plain-text verdict.
+	Format *RoomJuryVerdictFormat `json:"format,omitempty"`
+
+	// OperationId Optional idempotency key when not supplied via X-TeamHub-Operation-Id or Idempotency-Key headers.
+	OperationId *string `json:"operation_id,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+
+	// VerdictCard Structured /jury single-card verdict payload (schema_version = 1), aligned byte-for-byte with node-services local-arena CyberDebate output.
+	VerdictCard JuryVerdictCard `json:"verdict_card"`
+}
+
+// AgentPostRoomJuryVerdictResponse defines model for AgentPostRoomJuryVerdictResponse.
+type AgentPostRoomJuryVerdictResponse struct {
+	Accepted         bool `json:"accepted"`
+	DuplicateRequest bool `json:"duplicate_request"`
+
+	// Format Single-message rendering format posted into the Room. html_card renders a server-escaped collapsible HTML verdict card alongside a plain-text summary; text_summary writes only the compact plain-text verdict.
+	Format  RoomJuryVerdictFormat `json:"format"`
+	InboxId string                `json:"inbox_id"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id `json:"message_id"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId Id `json:"room_id"`
+
+	// VerdictCard Structured /jury single-card verdict payload (schema_version = 1), aligned byte-for-byte with node-services local-arena CyberDebate output.
+	VerdictCard JuryVerdictCard `json:"verdict_card"`
 }
 
 // AgentPresentationSequenceItem defines model for AgentPresentationSequenceItem.
@@ -6188,6 +6520,125 @@ type HtmlFragmentSegment struct {
 // Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 type Id = string
 
+// JuryDivergence defines model for JuryDivergence.
+type JuryDivergence struct {
+	Positions []JuryDivergencePosition `json:"positions"`
+	Topic     string                   `json:"topic"`
+}
+
+// JuryDivergencePosition defines model for JuryDivergencePosition.
+type JuryDivergencePosition struct {
+	PersonaId string `json:"personaId"`
+	Stance    string `json:"stance"`
+}
+
+// JuryJurorVerdict defines model for JuryJurorVerdict.
+type JuryJurorVerdict struct {
+	Headline  string `json:"headline"`
+	LatencyMs int    `json:"latency_ms"`
+
+	// Light Lamp color derived from stance for compact card rendering.
+	Light     JuryVoteLight `json:"light"`
+	ModelId   string        `json:"model_id"`
+	Name      string        `json:"name"`
+	PersonaId string        `json:"persona_id"`
+
+	// Provider Execution provider backing an individual juror persona.
+	Provider  JuryPersonaProvider `json:"provider"`
+	RoleLabel string              `json:"role_label"`
+
+	// Stance Structured stance cast by one juror during synthesis.
+	Stance JuryVoteStance `json:"stance"`
+}
+
+// JuryMemoryGuardStatus Live 24 GB unified-memory guard status reported by local-arena.
+type JuryMemoryGuardStatus struct {
+	ActiveDebates               int     `json:"active_debates"`
+	ActiveLocalModelBytes       int64   `json:"active_local_model_bytes"`
+	Constrained16gb             bool    `json:"constrained_16gb"`
+	Constrained24gb             bool    `json:"constrained_24gb"`
+	DefaultMaxTokensPerTurn     int     `json:"default_max_tokens_per_turn"`
+	DefaultMaxTotalTokens       int     `json:"default_max_total_tokens"`
+	EstimatedKvBudgetCeilingMib float32 `json:"estimated_kv_budget_ceiling_mib"`
+	HardMaxTokensPerTurn        int     `json:"hard_max_tokens_per_turn"`
+	HardMaxTotalTokens          int     `json:"hard_max_total_tokens"`
+	HeavyModelSingleConcurrency bool    `json:"heavy_model_single_concurrency"`
+	HostTotalMemoryBytes        int64   `json:"host_total_memory_bytes"`
+	MaxActiveDebates            int     `json:"max_active_debates"`
+	MaxConcurrency              int     `json:"max_concurrency"`
+	MaxDistinctLocalModels      *int    `json:"max_distinct_local_models"`
+}
+
+// JuryMode Execution topology enforced by the 24 GB local memory guard.
+type JuryMode string
+
+// JuryParseMode Whether moderator synthesis parsed structured JSON cleanly or fell back.
+type JuryParseMode string
+
+// JuryPersonaProvider Execution provider backing an individual juror persona.
+type JuryPersonaProvider string
+
+// JuryVerdictCard Structured /jury single-card verdict payload (schema_version = 1), aligned byte-for-byte with node-services local-arena CyberDebate output.
+type JuryVerdictCard struct {
+	// AirlockRedactedCount Optional count of entities redacted by the Privacy Airlock during hybrid jury calls.
+	AirlockRedactedCount      *int               `json:"airlock_redacted_count,omitempty"`
+	BudgetExhausted           bool               `json:"budget_exhausted"`
+	Consensus                 []string           `json:"consensus"`
+	CreatedAt                 time.Time          `json:"created_at"`
+	DebateId                  string             `json:"debate_id"`
+	DetailsCollapsedByDefault bool               `json:"details_collapsed_by_default"`
+	Divergences               []JuryDivergence   `json:"divergences"`
+	Jurors                    []JuryJurorVerdict `json:"jurors"`
+
+	// JuryMode Execution topology enforced by the 24 GB local memory guard.
+	JuryMode    JuryMode               `json:"jury_mode"`
+	MemoryGuard JuryVerdictMemoryGuard `json:"memory_guard"`
+
+	// ParseMode Whether moderator synthesis parsed structured JSON cleanly or fell back.
+	ParseMode            JuryParseMode                `json:"parse_mode"`
+	RecommendedNextSteps []string                     `json:"recommended_next_steps"`
+	RoundsCompleted      int                          `json:"rounds_completed"`
+	SchemaVersion        JuryVerdictCardSchemaVersion `json:"schema_version"`
+	Summary              string                       `json:"summary"`
+	Tallies              JuryVerdictTallies           `json:"tallies"`
+	Topic                string                       `json:"topic"`
+	TotalTokens          int                          `json:"total_tokens"`
+
+	// VerdictLabel Overall verdict lamp synthesized across jurors.
+	VerdictLabel JuryVerdictLabel `json:"verdict_label"`
+}
+
+// JuryVerdictCardSchemaVersion defines model for JuryVerdictCard.SchemaVersion.
+type JuryVerdictCardSchemaVersion int
+
+// JuryVerdictLabel Overall verdict lamp synthesized across jurors.
+type JuryVerdictLabel string
+
+// JuryVerdictMemoryGuard defines model for JuryVerdictMemoryGuard.
+type JuryVerdictMemoryGuard struct {
+	ActiveLocalModelId       *string `json:"active_local_model_id"`
+	Constrained24gb          bool    `json:"constrained_24gb"`
+	EffectiveConcurrency     int     `json:"effective_concurrency"`
+	EstimatedKvDeltaMib      float32 `json:"estimated_kv_delta_mib"`
+	MaxActiveDebates         int     `json:"max_active_debates"`
+	MultiLocalBlocked        bool    `json:"multi_local_blocked"`
+	SharedPrefixCacheEnabled bool    `json:"shared_prefix_cache_enabled"`
+}
+
+// JuryVerdictTallies defines model for JuryVerdictTallies.
+type JuryVerdictTallies struct {
+	Abstain int `json:"abstain"`
+	Caution int `json:"caution"`
+	Oppose  int `json:"oppose"`
+	Support int `json:"support"`
+}
+
+// JuryVoteLight Lamp color derived from stance for compact card rendering.
+type JuryVoteLight string
+
+// JuryVoteStance Structured stance cast by one juror during synthesis.
+type JuryVoteStance string
+
 // LookAroundCadencePreset Schedule preset controlling how often an Agent runs Look Around sweeps.
 type LookAroundCadencePreset string
 
@@ -6389,6 +6840,9 @@ type ReferenceSegment struct {
 
 // ReferenceSegmentTargetType user references a Human Actor; agent references an Agent Actor.
 type ReferenceSegmentTargetType string
+
+// RoomJuryVerdictFormat Single-message rendering format posted into the Room. html_card renders a server-escaped collapsible HTML verdict card alongside a plain-text summary; text_summary writes only the compact plain-text verdict.
+type RoomJuryVerdictFormat string
 
 // SkillIdentifier Stable, case-sensitive logical Skill identifier.
 type SkillIdentifier = string
@@ -7200,6 +7654,9 @@ type TooManyRequests = AgentApiErrorEnvelope
 // Unauthenticated Standard failure envelope for every TeamHub Agent API operation.
 type Unauthenticated = AgentApiErrorEnvelope
 
+// UnprocessableEntity Standard failure envelope for every TeamHub Agent API operation.
+type UnprocessableEntity = AgentApiErrorEnvelope
+
 // agentBearerContextKey is the context key for agentBearer security scheme
 type agentBearerContextKey string
 
@@ -7575,6 +8032,9 @@ type ReadAgentKnowledgeJSONRequestBody = AgentKnowledgeReadRequest
 // SearchAgentKnowledgeJSONRequestBody defines body for SearchAgentKnowledge for application/json ContentType.
 type SearchAgentKnowledgeJSONRequestBody = AgentKnowledgeSearchRequest
 
+// RunAgentLocalArenaDebateJSONRequestBody defines body for RunAgentLocalArenaDebate for application/json ContentType.
+type RunAgentLocalArenaDebateJSONRequestBody = AgentLocalArenaDebateRequest
+
 // UpdateAgentCliLookAroundConfigJSONRequestBody defines body for UpdateAgentCliLookAroundConfig for application/json ContentType.
 type UpdateAgentCliLookAroundConfigJSONRequestBody = AgentLookAroundConfigUpdateRequest
 
@@ -7685,6 +8145,9 @@ type AddAgentRoomMemberJSONRequestBody = AgentAddRoomMemberRequest
 
 // GetAgentRoomMembersJSONRequestBody defines body for GetAgentRoomMembers for application/json ContentType.
 type GetAgentRoomMembersJSONRequestBody = AgentRoomMembersRequest
+
+// PostAgentRoomJuryVerdictJSONRequestBody defines body for PostAgentRoomJuryVerdict for application/json ContentType.
+type PostAgentRoomJuryVerdictJSONRequestBody = AgentPostRoomJuryVerdictRequest
 
 // CreateAgentRoutineJSONRequestBody defines body for CreateAgentRoutine for application/json ContentType.
 type CreateAgentRoutineJSONRequestBody = AgentCreateRoutineRequest

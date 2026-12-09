@@ -34,6 +34,9 @@ func TestAppActionPolicyTableCrossCheck(t *testing.T) {
 		"wiki_sync_export",
 		"wiki_sync_pull",
 		"wiki_garden_export",
+		"jury_guard",
+		"jury_run",
+		"jury_post_verdict",
 	} {
 		if _, ok := agentauth.LookupActionPolicy(action); !ok {
 			t.Errorf("expected pre-Wave-0 action %q in ActionPolicyTable", action)

@@ -1,0 +1,379 @@
+<style>
+  .magi-card {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 12px 14px;
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--color-text-primary);
+    background: var(--color-background-primary);
+    line-height: 1.35;
+  }
+  .magi-card[data-crt="on"] {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
+    letter-spacing: 0.01em;
+    background-image: repeating-linear-gradient(
+      0deg,
+      transparent 0px,
+      transparent 3px,
+      color-mix(in srgb, var(--color-border-tertiary) 18%, transparent) 4px
+    );
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .magi-card,
+    .magi-card * {
+      transition: none;
+      animation: none;
+    }
+    .magi-card[data-crt="on"] {
+      background-image: none;
+    }
+  }
+  .magi-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding-right: 84px;
+    margin-bottom: 6px;
+  }
+  .magi-sync {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--color-background-secondary);
+    color: var(--color-text-primary);
+    border: 1px solid var(--color-border-tertiary);
+  }
+  .magi-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--color-accent);
+    display: inline-block;
+  }
+  .magi-summary {
+    margin: 0 0 6px;
+    font-size: 12px;
+    color: var(--color-text-secondary);
+  }
+  .magi-sages {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-bottom: 6px;
+  }
+  .magi-sage {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--color-background-secondary);
+    border: 1px solid var(--color-border-tertiary);
+    color: var(--color-text-primary);
+  }
+  .magi-props {
+    list-style: none;
+    margin: 0 0 6px;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .magi-prop {
+    padding: 6px 9px;
+    border-radius: 8px;
+    background: var(--color-background-secondary);
+    border: 1px solid var(--color-border-tertiary);
+    font-size: 12px;
+  }
+  .magi-prop-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    margin-bottom: 2px;
+  }
+  .magi-prop-tags {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+  .magi-badge {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--color-border-tertiary);
+    color: var(--color-text-primary);
+    background: var(--color-background-primary);
+  }
+  .magi-meta {
+    font-size: 10px;
+    color: var(--color-text-secondary);
+  }
+  .magi-choices {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .magi-choice-btn,
+  .magi-copy-btn,
+  .magi-crt-btn {
+    font: inherit;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--color-border-tertiary);
+    background: var(--color-background-primary);
+    color: var(--color-text-secondary);
+    cursor: pointer;
+  }
+  .magi-choice-btn[aria-pressed="true"],
+  .magi-crt-btn[aria-pressed="true"] {
+    background: var(--color-accent);
+    color: var(--color-on-accent);
+    border-color: var(--color-accent);
+  }
+  .magi-prop-text {
+    font-size: 12px;
+    color: var(--color-text-primary);
+  }
+  .magi-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .magi-footer-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .magi-copy-status {
+    font-size: 11px;
+    color: var(--color-text-secondary);
+  }
+  .magi-details {
+    border-top: 1px solid var(--color-border-tertiary);
+    padding-top: 6px;
+    font-size: 12px;
+    color: var(--color-text-secondary);
+  }
+  .magi-details summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--color-text-primary);
+  }
+  .magi-crt-btn:focus-visible,
+  .magi-copy-btn:focus-visible,
+  .magi-choice-btn:focus-visible,
+  .magi-details summary:focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+  @media (pointer: coarse) {
+    .magi-crt-btn,
+    .magi-copy-btn,
+    .magi-choice-btn {
+      min-height: 44px;
+      padding: 6px 12px;
+      font-size: 12px;
+    }
+    .magi-details summary {
+      min-height: 44px;
+      display: flex;
+      align-items: center;
+    }
+  }
+</style>
+<section class="magi-card" data-crt="off" data-magi-reading-card="1">
+  <header class="magi-top">
+    <span class="magi-sync">
+      <span class="magi-dot" aria-hidden="true"></span>
+      <span>MAGI Sync · 2/3 Consensus · 1 Divergence</span>
+    </span>
+  </header>
+
+  <p class="magi-summary">
+    Read-only overnight review against Obsidian and Wiki notes. No Wiki pages changed.
+  </p>
+
+  <div class="magi-sages">
+    <span class="magi-sage"><strong>MELCHIOR</strong> · Support</span>
+    <span class="magi-sage"><strong>BALTHASAR</strong> · Oppose</span>
+    <span class="magi-sage"><strong>CASPER</strong> · Support</span>
+  </div>
+
+  <ol class="magi-props" data-magi-proposition-list="1">
+    <li class="magi-prop" data-prop-index="1" data-choice="Adopt">
+      <div class="magi-prop-head">
+        <span class="magi-prop-tags">
+          <span class="magi-badge">Adopt into Wiki</span>
+          <span class="magi-meta">Sec 4.2, L118</span>
+        </span>
+        <span class="magi-choices" role="group" aria-label="Decision for proposition 1">
+          <button class="magi-choice-btn" type="button" data-value="Adopt" aria-pressed="true">Adopt</button>
+          <button class="magi-choice-btn" type="button" data-value="Experiment" aria-pressed="false">Experiment</button>
+          <button class="magi-choice-btn" type="button" data-value="Reject" aria-pressed="false">Reject</button>
+        </span>
+      </div>
+      <div class="magi-prop-text">Record verified decode throughput gains; keep long-context recall pending.</div>
+    </li>
+    <li class="magi-prop" data-prop-index="2" data-choice="Experiment">
+      <div class="magi-prop-head">
+        <span class="magi-prop-tags">
+          <span class="magi-badge">Mark for Experiment</span>
+          <span class="magi-badge">citation-gap</span>
+          <span class="magi-meta">vs [[Personal Note]]</span>
+        </span>
+        <span class="magi-choices" role="group" aria-label="Decision for proposition 2">
+          <button class="magi-choice-btn" type="button" data-value="Adopt" aria-pressed="false">Adopt</button>
+          <button class="magi-choice-btn" type="button" data-value="Experiment" aria-pressed="true">Experiment</button>
+          <button class="magi-choice-btn" type="button" data-value="Reject" aria-pressed="false">Reject</button>
+        </span>
+      </div>
+      <div class="magi-prop-text">Run a 15-minute 16k recall replay against prior local benchmarks first.</div>
+    </li>
+    <li class="magi-prop" data-prop-index="3" data-choice="Reject">
+      <div class="magi-prop-head">
+        <span class="magi-prop-tags">
+          <span class="magi-badge">Reject &amp; Archive</span>
+          <span class="magi-meta">Appendix B</span>
+        </span>
+        <span class="magi-choices" role="group" aria-label="Decision for proposition 3">
+          <button class="magi-choice-btn" type="button" data-value="Adopt" aria-pressed="false">Adopt</button>
+          <button class="magi-choice-btn" type="button" data-value="Experiment" aria-pressed="false">Experiment</button>
+          <button class="magi-choice-btn" type="button" data-value="Reject" aria-pressed="true">Reject</button>
+        </span>
+      </div>
+      <div class="magi-prop-text">Skip custom CUDA kernel patches inapplicable to Apple Silicon unified memory.</div>
+    </li>
+  </ol>
+
+  <div class="magi-footer">
+    <div class="magi-footer-left">
+      <button class="magi-copy-btn" type="button">Copy decisions</button>
+      <span class="magi-copy-status" role="status" aria-live="polite"></span>
+    </div>
+    <button class="magi-crt-btn" type="button" aria-pressed="false">CRT Mono</button>
+  </div>
+
+  <details class="magi-details">
+    <summary>Collapsed 3-Sage transcript summary (read-only)</summary>
+    <p>
+      MELCHIOR audited quantitative claims and flagged missing 32k baselines.
+      BALTHASAR surfaced conflict with [[Personal Note]].
+      CASPER isolated a bounded morning replay experiment.
+    </p>
+  </details>
+</section>
+<script>
+  (function () {
+    var cards = document.querySelectorAll('[data-magi-reading-card="1"]');
+    for (var i = 0; i < cards.length; i += 1) {
+      var card = cards[i];
+      if (card.dataset.magiBound === "1") {
+        continue;
+      }
+      card.dataset.magiBound = "1";
+
+      var crtBtn = card.querySelector(".magi-crt-btn");
+      if (crtBtn) {
+        crtBtn.addEventListener("click", function (ev) {
+          var btn = ev.currentTarget;
+          var root = btn.closest('[data-magi-reading-card="1"]');
+          if (root === null) {
+            return;
+          }
+          var next = root.dataset.crt === "on" ? "off" : "on";
+          root.dataset.crt = next;
+          btn.setAttribute("aria-pressed", String(next === "on"));
+        });
+      }
+
+      var choiceBtns = card.querySelectorAll(".magi-choice-btn");
+      for (var j = 0; j < choiceBtns.length; j += 1) {
+        choiceBtns[j].addEventListener("click", function (ev) {
+          var btn = ev.currentTarget;
+          var item = btn.closest(".magi-prop");
+          if (item === null) {
+            return;
+          }
+          var val = btn.dataset.value || "";
+          item.dataset.choice = val;
+          var siblings = item.querySelectorAll(".magi-choice-btn");
+          for (var k = 0; k < siblings.length; k += 1) {
+            siblings[k].setAttribute("aria-pressed", String(siblings[k] === btn));
+          }
+        });
+      }
+
+      var copyBtn = card.querySelector(".magi-copy-btn");
+      if (copyBtn) {
+        copyBtn.addEventListener("click", function (ev) {
+          var btn = ev.currentTarget;
+          var root = btn.closest('[data-magi-reading-card="1"]');
+          if (root === null) {
+            return;
+          }
+          var statusEl = root.querySelector(".magi-copy-status");
+          var props = root.querySelectorAll(".magi-prop");
+          var lines = ["MAGI decisions:"];
+          for (var p = 0; p < props.length; p += 1) {
+            var prop = props[p];
+            var choice = prop.dataset.choice || "Unset";
+            var textNode = prop.querySelector(".magi-prop-text");
+            var label = textNode ? (textNode.textContent || "").trim() : "";
+            lines.push(String(p + 1) + ". [" + choice + "] " + label);
+          }
+          var payload = lines.join("\n");
+
+          var fallbackCopy = function () {
+            var ta = document.createElement("textarea");
+            ta.value = payload;
+            ta.setAttribute("readonly", "");
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            ta.style.pointerEvents = "none";
+            document.body.appendChild(ta);
+            ta.select();
+            var copied = false;
+            try {
+              copied = document.execCommand("copy");
+            } catch (_err) {
+              copied = false;
+            }
+            document.body.removeChild(ta);
+            if (statusEl) {
+              statusEl.textContent = copied ? "Copied" : "Copy unavailable";
+            }
+          };
+
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            navigator.clipboard.writeText(payload).then(
+              function () {
+                if (statusEl) {
+                  statusEl.textContent = "Copied";
+                }
+              },
+              function () {
+                fallbackCopy();
+              }
+            );
+          } else {
+            fallbackCopy();
+          }
+        });
+      }
+    }
+  })();
+</script>
