@@ -144,6 +144,18 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private val demoUnreadOverrides = ConcurrentHashMap<String, Long>()
     private val previousWorkStatuses = ConcurrentHashMap<String, String>()
 
+    /** More/Settings connection management actions (SettingsController.kt). */
+    val settings = SettingsController(
+        scope = viewModelScope,
+        currentState = { _uiState.value },
+        updateState = { transform -> _uiState.update(transform) },
+        refresh = { scopes -> refreshScopes(scopes) },
+        showMessage = { message, isError -> showToast(message, isError = isError) },
+        strings = { resId -> appString(resId) },
+        onHostSwitched = { clearPerHostCaches() },
+        onSignedOut = { clearPerHostCaches(); resetToConnect() },
+    )
+
     private fun seedLocalDemoCaches(seed: LingerUiState) {
         val msgsByRoom = defaultPreviewMessages()
         localMessages.clear()
@@ -1353,7 +1365,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }.getOrNull()
     }
 
-    fun pairWithUri(uri: String, allowPlainHttp: Boolean = false) {
+    fun pairWithUri(uri: String, allowPlainHttp: Boolean = false, relay: Boolean = false) {
         val trimmed = uri.trim()
         if (trimmed.isEmpty()) return
         if (!_uiState.value.nativeCoreActive) {
@@ -1363,10 +1375,14 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(busy = true, bannerError = null) }
-            val resp = CoreBridge.dispatch("pair.withUri", buildJsonObject {
-                put("uri", trimmed)
-                put("allow_plain_http", allowPlainHttp)
-            })
+            val resp = if (relay) {
+                CoreBridge.dispatch("pair.withRelayUri", buildJsonObject { put("uri", trimmed) })
+            } else {
+                CoreBridge.dispatch("pair.withUri", buildJsonObject {
+                    put("uri", trimmed)
+                    put("allow_plain_http", allowPlainHttp)
+                })
+            }
             if (resp.ok) {
                 clearDemoRuntimeCaches()
             }
@@ -1477,49 +1493,43 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun disconnectHost() {
+    private fun clearPerHostCaches() {
         voiceController.disconnect()
         clearDemoRuntimeCaches()
         localMessages.clear()
         previousWorkStatuses.clear()
+    }
+
+    // Drop per-host private UI state immediately so the next host never
+    // sees the previous host's rooms, approvals, work or library (#620).
+    private fun resetToConnect() {
+        _uiState.update {
+            it.copy(
+                core = it.core.copy(phase = "disconnected", demoMode = false),
+                activeVoiceSession = null,
+                minimizedVoice = null,
+                activeRoomDetail = null,
+                roomsScope = RoomsScopeDto(),
+                liveScope = LiveScopeDto(),
+                libraryScope = LibraryScopeDto(),
+                workItems = emptyList(),
+                libraryDocs = emptyList(),
+                pinProbe = null,
+                route = AppRoute.Connect,
+            )
+        }
+    }
+
+    fun disconnectHost() {
+        clearPerHostCaches()
         if (!_uiState.value.nativeCoreActive) {
-            _uiState.update {
-                it.copy(
-                    core = it.core.copy(phase = "disconnected", demoMode = false),
-                    activeVoiceSession = null,
-                    minimizedVoice = null,
-                    activeRoomDetail = null,
-                    roomsScope = RoomsScopeDto(),
-                    liveScope = LiveScopeDto(),
-                    libraryScope = LibraryScopeDto(),
-                    workItems = emptyList(),
-                    libraryDocs = emptyList(),
-                    pinProbe = null,
-                    route = AppRoute.Connect,
-                )
-            }
+            resetToConnect()
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
             CoreBridge.dispatch("demo.disable")
             CoreBridge.dispatch("host.disconnect")
-            // Drop per-host private UI state immediately so the next host never
-            // sees the previous host's rooms, approvals, work or library (#620).
-            _uiState.update {
-                it.copy(
-                    core = it.core.copy(phase = "disconnected", demoMode = false),
-                    activeVoiceSession = null,
-                    minimizedVoice = null,
-                    activeRoomDetail = null,
-                    roomsScope = RoomsScopeDto(),
-                    liveScope = LiveScopeDto(),
-                    libraryScope = LibraryScopeDto(),
-                    workItems = emptyList(),
-                    libraryDocs = emptyList(),
-                    pinProbe = null,
-                    route = AppRoute.Connect,
-                )
-            }
+            resetToConnect()
             refreshScopes(
                 listOf("core", "discovered", "rooms", "live", "work", "library", "settings"),
             )

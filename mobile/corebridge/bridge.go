@@ -775,6 +775,30 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "work", "library", "settings")
 		return map[string]any{"unpaired": true}, "", nil
 
+	case "companion.devices":
+		devices, err := r.store.FetchCompanionDevices(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("settings")
+		return map[string]any{"devices": nonNilSlice(devices)}, "", nil
+
+	case "companion.revokeDevice":
+		var p struct {
+			DeviceID string `json:"device_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if strings.TrimSpace(p.DeviceID) == "" {
+			return nil, "INVALID_PAYLOAD", errors.New("corebridge: companion.revokeDevice requires device_id")
+		}
+		if err := r.store.RevokeCompanionDevice(ctx, p.DeviceID); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "settings")
+		return map[string]any{"revoked": true, "device_id": p.DeviceID}, "", nil
+
 	// --- Rooms & Chat ---
 	case "rooms.loadMessages":
 		var p struct {

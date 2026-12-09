@@ -1,0 +1,267 @@
+package dev.oldwinter.lingerx.core
+
+import dev.oldwinter.lingerx.R
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.put
+
+/** Long-running More/Settings operation that disables its own control while in flight. */
+enum class SettingsBusy {
+    SWITCH_HOST,
+    ROTATE_TOKEN,
+    UNPAIR,
+    CLEAR_CACHE,
+    REVOKE_DEVICE,
+    DIAGNOSTICS,
+}
+
+data class SettingsUiState(
+    val busy: SettingsBusy? = null,
+)
+
+/**
+ * Settings and connection management actions for the More tab (host switching,
+ * token rotation, unpairing, route preference, composer/biometric preferences,
+ * offline cache, updater, paired devices, diagnostics).
+ *
+ * Owns no snapshot state: scope data stays in [LingerUiState]; this class only
+ * dispatches core actions and refreshes the affected scopes.
+ */
+class SettingsController(
+    private val scope: CoroutineScope,
+    private val currentState: () -> LingerUiState,
+    private val updateState: ((LingerUiState) -> LingerUiState) -> Unit,
+    private val refresh: (List<String>) -> Unit,
+    private val showMessage: (message: String, isError: Boolean) -> Unit,
+    private val strings: (Int) -> String,
+    private val onHostSwitched: () -> Unit,
+    private val onSignedOut: () -> Unit,
+    private val dispatch: (String, JsonElement?) -> ActionResponseDto = { type, payload ->
+        CoreBridge.dispatch(type, payload)
+    },
+) {
+    private val _ui = MutableStateFlow(SettingsUiState())
+    val ui: StateFlow<SettingsUiState> = _ui.asStateFlow()
+
+    private val nativeActive: Boolean get() = currentState().nativeCoreActive
+
+    fun switchHost(host: HostProfileDto) {
+        run(
+            busy = SettingsBusy.SWITCH_HOST,
+            type = "host.connect",
+            payload = buildJsonObject { put("host_id", host.id) },
+            scopes = HOST_SCOPES,
+            onOk = {
+                onHostSwitched()
+                showMessage(strings(R.string.settings_toast_switched).format(host.name.ifBlank { host.id }), false)
+            },
+        )
+    }
+
+    fun rotateToken() {
+        run(
+            busy = SettingsBusy.ROTATE_TOKEN,
+            type = "host.rotateToken",
+            payload = null,
+            scopes = listOf("core", "settings"),
+            onOk = { showMessage(strings(R.string.settings_toast_token_rotated), false) },
+        )
+    }
+
+    fun unpair(host: HostProfileDto) {
+        val wasActive = currentState().core.activeHost?.id == host.id
+        run(
+            busy = SettingsBusy.UNPAIR,
+            type = "host.unpair",
+            payload = buildJsonObject { put("host_id", host.id) },
+            scopes = HOST_SCOPES,
+            onOk = { showMessage(strings(R.string.settings_toast_unpaired), false) },
+            afterRefresh = { ok ->
+                if (ok && wasActive && currentState().settingsScope.hosts.isEmpty()) onSignedOut()
+            },
+        )
+    }
+
+    fun setPreferredRoute(host: HostProfileDto, route: String) {
+        updateState { st ->
+            fun HostProfileDto.patched() = if (id == host.id) copy(preferredRoute = route) else this
+            st.copy(
+                core = st.core.copy(activeHost = st.core.activeHost?.patched()),
+                settingsScope = st.settingsScope.copy(
+                    hosts = st.settingsScope.hosts.map { it.patched() },
+                    activeHost = st.settingsScope.activeHost?.patched(),
+                ),
+            )
+        }
+        runQuiet(
+            "host.setPreferredRoute",
+            buildJsonObject {
+                put("host_id", host.id)
+                put("route", route)
+            },
+            listOf("core", "settings"),
+        )
+    }
+
+    fun setComposerReturnSends(enabled: Boolean) {
+        updateState { st ->
+            st.copy(
+                core = st.core.copy(
+                    composerReturnSends = enabled,
+                    prefs = st.core.prefs.copy(composerReturnSends = enabled),
+                ),
+                settingsScope = st.settingsScope.copy(prefs = st.settingsScope.prefs.copy(composerReturnSends = enabled)),
+            )
+        }
+        runQuiet("prefs.setComposerReturnSends", buildJsonObject { put("enabled", enabled) }, listOf("core", "settings"))
+    }
+
+    fun setBiometricLock(enabled: Boolean) {
+        updateState { st ->
+            st.copy(
+                core = st.core.copy(prefs = st.core.prefs.copy(biometricLock = enabled)),
+                settingsScope = st.settingsScope.copy(prefs = st.settingsScope.prefs.copy(biometricLock = enabled)),
+            )
+        }
+        runQuiet("prefs.setBiometric", buildJsonObject { put("enabled", enabled) }, listOf("core", "settings"))
+    }
+
+    fun reportBiometricLocked(locked: Boolean) {
+        updateState { st -> st.copy(core = st.core.copy(biometricLocked = locked)) }
+        runQuiet("lifecycle.setBiometricLocked", buildJsonObject { put("locked", locked) }, emptyList())
+    }
+
+    fun clearCache() {
+        run(
+            busy = SettingsBusy.CLEAR_CACHE,
+            type = "cache.clear",
+            payload = null,
+            scopes = listOf("core", "settings"),
+            onOk = { showMessage(strings(R.string.settings_toast_cache_cleared), false) },
+        )
+    }
+
+    fun checkForUpdate() = runUpdater("updater.check")
+
+    fun downloadUpdate() = runUpdater("updater.download")
+
+    fun installUpdate() = runUpdater("updater.install")
+
+    /** Fetches the active Companion host's paired devices; silent on failure. */
+    fun refreshDevices() {
+        val st = currentState()
+        val host = st.core.activeHost ?: return
+        if (!nativeActive || st.core.demoMode || !st.core.isConnected || host.mode != "companion") return
+        scope.launch(Dispatchers.IO) {
+            if (dispatch("companion.devices", null).ok) refresh(listOf("settings"))
+        }
+    }
+
+    fun revokeDevice(device: CompanionDeviceDto) {
+        run(
+            busy = SettingsBusy.REVOKE_DEVICE,
+            type = "companion.revokeDevice",
+            payload = buildJsonObject { put("device_id", device.deviceId) },
+            scopes = listOf("settings"),
+            onOk = {
+                showMessage(
+                    strings(R.string.settings_toast_device_revoked).format(device.deviceName.ifBlank { device.deviceId }),
+                    false,
+                )
+            },
+        )
+    }
+
+    /** Builds the diagnostics report and hands it to [onReady] on the main thread. */
+    fun exportDiagnostics(onReady: (String) -> Unit) {
+        if (!nativeActive) {
+            showMessage(strings(R.string.settings_core_unavailable), true)
+            return
+        }
+        if (_ui.value.busy != null) return
+        _ui.update { it.copy(busy = SettingsBusy.DIAGNOSTICS) }
+        scope.launch(Dispatchers.IO) {
+            try {
+                val resp = CoreBridge.snapshot(listOf("diagnostics"))
+                val text = resp.data["diagnostics"]?.let { el ->
+                    runCatching { CoreBridgeJson.decodeFromJsonElement<DiagnosticsScopeDto>(el) }.getOrNull()?.text
+                }.orEmpty()
+                if (text.isBlank()) {
+                    showMessage(resp.message?.takeIf { it.isNotBlank() } ?: strings(R.string.settings_diag_empty), true)
+                } else {
+                    withContext(Dispatchers.Main) { onReady(text) }
+                }
+            } finally {
+                _ui.update { it.copy(busy = null) }
+            }
+        }
+    }
+
+    private fun runUpdater(type: String) {
+        if (!nativeActive) {
+            showMessage(strings(R.string.settings_core_unavailable), true)
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val resp = dispatch(type, null)
+            refresh(listOf("settings"))
+            if (!resp.ok) {
+                showMessage(resp.message?.takeIf { it.isNotBlank() } ?: strings(R.string.settings_update_unsupported), true)
+            }
+        }
+    }
+
+    /** Fire-and-forget preference write; optimistic state was already applied. */
+    private fun runQuiet(type: String, payload: JsonObject?, scopes: List<String>) {
+        if (!nativeActive) return
+        scope.launch(Dispatchers.IO) {
+            val resp = dispatch(type, payload)
+            if (!resp.ok && !resp.message.isNullOrBlank()) showMessage(resp.message, true)
+            if (scopes.isNotEmpty()) refresh(scopes)
+        }
+    }
+
+    private fun run(
+        busy: SettingsBusy,
+        type: String,
+        payload: JsonObject?,
+        scopes: List<String>,
+        onOk: () -> Unit,
+        afterRefresh: (ok: Boolean) -> Unit = {},
+    ) {
+        if (!nativeActive) {
+            showMessage(strings(R.string.settings_core_unavailable), true)
+            return
+        }
+        if (_ui.value.busy != null) return
+        _ui.update { it.copy(busy = busy) }
+        scope.launch(Dispatchers.IO) {
+            try {
+                val resp = dispatch(type, payload)
+                if (resp.ok) {
+                    onOk()
+                } else {
+                    showMessage(resp.message?.takeIf { it.isNotBlank() } ?: strings(R.string.settings_action_failed), true)
+                }
+                refresh(scopes)
+                afterRefresh(resp.ok)
+            } finally {
+                _ui.update { it.copy(busy = null) }
+            }
+        }
+    }
+
+    private companion object {
+        val HOST_SCOPES = listOf("core", "hosts", "rooms", "live", "work", "library", "settings")
+    }
+}

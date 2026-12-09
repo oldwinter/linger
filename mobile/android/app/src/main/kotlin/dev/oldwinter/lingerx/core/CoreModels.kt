@@ -166,6 +166,9 @@ data class HostProfileDto(
     @SerialName("primary_url") val primaryUrl: String = "",
     @SerialName("tailscale_url") val tailscaleUrl: String? = null,
     @SerialName("relay_url") val relayUrl: String? = null,
+    @SerialName("relay_urls") val relayUrls: List<String> = emptyList(),
+    @SerialName("lan_noise_urls") val lanNoiseUrls: List<String> = emptyList(),
+    @SerialName("host_public_key") val hostPublicKey: String? = null,
     @SerialName("preferred_route") val preferredRoute: String? = null,
     val tls: Boolean = true,
     @SerialName("tls_fingerprint") val tlsFingerprint: String? = null,
@@ -646,6 +649,9 @@ data class SettingsScopeDto(
     @SerialName("active_locale") val activeLocale: String = "en",
     val hosts: List<HostProfileDto> = emptyList(),
     @SerialName("active_host") val activeHost: HostProfileDto? = null,
+    @SerialName("companion_devices") val companionDevices: List<CompanionDeviceDto> = emptyList(),
+    @SerialName("cache_stats") val cacheStats: CacheStatsDto = CacheStatsDto(),
+    val update: UpdaterSnapshotDto = UpdaterSnapshotDto(),
 )
 
 @Serializable
