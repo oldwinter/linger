@@ -79,6 +79,7 @@ sealed interface AppRoute {
         val computerId: String = "",
         val returnToLive: Boolean = false,
     ) : AppRoute
+    data class SettingsDetail(val section: SettingsDetailSection) : AppRoute
 }
 
 data class MinimizedVoiceCall(
@@ -840,8 +841,34 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun openSettingsDetail(section: SettingsDetailSection) {
+        _uiState.update { it.copy(route = AppRoute.SettingsDetail(section)) }
+    }
+
+    fun refreshSettingsScope() {
+        if (!_uiState.value.nativeCoreActive) return
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshScopes(listOf("core", "hosts", "settings"))
+        }
+    }
+
+    fun notifyPushOpened(payloadJson: String) {
+        val trimmed = payloadJson.trim()
+        if (trimmed.isEmpty() || !_uiState.value.nativeCoreActive) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val parsed = CoreBridgeJson.parseToJsonElement(trimmed)
+                CoreBridge.dispatch("push.notificationOpened", parsed)
+            }
+        }
+    }
+
     fun navigateBack(): Boolean {
         return when (val route = _uiState.value.route) {
+            is AppRoute.SettingsDetail -> {
+                _uiState.update { it.copy(route = AppRoute.Main(RootTab.MORE)) }
+                true
+            }
             is AppRoute.Workspace -> {
                 val dest = route.returnRoute ?: AppRoute.Main(RootTab.MORE)
                 _uiState.update { it.copy(route = dest) }
