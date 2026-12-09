@@ -4,12 +4,17 @@ import { describe, expect, it } from "vitest";
 
 import {
   discoverAddresses,
+  extractHostName,
   isBenchmarkOrProxyTunIpv4,
+  isIpv6LinkLocal,
+  isIpv6Loopback,
+  isIpv6Ula,
   isLocalMdnsName,
   isMeshReachableHost,
   isPrivateLanHost,
   isPrivateLanIpv6,
   isVirtualOrNonLanInterface,
+  normalizeCustomHost,
 } from "./network.js";
 
 function iface(
@@ -136,5 +141,49 @@ describe("companion network address discovery", () => {
     expect(isMeshReachableHost("mac-mini.tail1234.ts.net")).toBe(true);
     expect(isMeshReachableHost("example.com")).toBe(false);
     expect(isMeshReachableHost("1.1.1.1")).toBe(false);
+  });
+
+  it("rejects shell metacharacters and control chars in extractHostName and normalizeCustomHost (#733)", () => {
+    expect(extractHostName("hub';id;echo'")).toBeNull();
+    expect(extractHostName("hub$(id)")).toBeNull();
+    expect(extractHostName("hub`id`.ts.net")).toBeNull();
+    expect(extractHostName("hub\x00.ts.net")).toBeNull();
+    expect(extractHostName("hub\r\n.ts.net")).toBeNull();
+    expect(extractHostName("https://mac.tail123.ts.net")).toBeNull();
+    expect(extractHostName("mac-mini.tail1234.ts.net:48220")).toBe(
+      "mac-mini.tail1234.ts.net",
+    );
+    expect(extractHostName("[fd7a:115c:a1e0::1]:48220")).toBe(
+      "fd7a:115c:a1e0::1",
+    );
+
+    expect(normalizeCustomHost("hub';id;echo'")).toBeUndefined();
+    expect(normalizeCustomHost("hub$(id)")).toBeUndefined();
+    expect(normalizeCustomHost("hub\x00.ts.net")).toBeUndefined();
+    expect(normalizeCustomHost("https://mac.tail123.ts.net")).toBeUndefined();
+    expect(normalizeCustomHost("mac-mini.tail1234.ts.net")).toBe(
+      "mac-mini.tail1234.ts.net",
+    );
+    expect(normalizeCustomHost("fd7a:115c:a1e0::1")).toBe("fd7a:115c:a1e0::1");
+  });
+
+  it("validates IPv6 ULA/link-local/loopback by 16-bit group instead of string prefix (#733)", () => {
+    expect(isIpv6Ula("fc00::1")).toBe(true);
+    expect(isIpv6Ula("fdff::1")).toBe(true);
+    expect(isIpv6Ula("fc::1")).toBe(false);
+    expect(isIpv6Ula("fd::1")).toBe(false);
+
+    expect(isPrivateLanIpv6("fc::1")).toBe(false);
+    expect(isPrivateLanIpv6("fd::1")).toBe(false);
+    expect(isPrivateLanIpv6("fd12:3456::1")).toBe(true);
+
+    expect(isIpv6LinkLocal("fe80::1")).toBe(true);
+    expect(isIpv6LinkLocal("febf::1")).toBe(true);
+    expect(isIpv6LinkLocal("fe8::1")).toBe(false);
+    expect(isIpv6LinkLocal("fec0::1")).toBe(false);
+
+    expect(isIpv6Loopback("::1")).toBe(true);
+    expect(isIpv6Loopback("0:0:0:0:0:0:0:1")).toBe(true);
+    expect(isIpv6Loopback("::2")).toBe(false);
   });
 });
