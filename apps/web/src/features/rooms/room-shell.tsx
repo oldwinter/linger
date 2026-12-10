@@ -700,6 +700,83 @@ function RoomShellContent({
       );
   }, [closeGlobalSearch, inert, onOpenActionCenter]);
   useEffect(() => {
+    const handleNewRoomCommand = () => {
+      if (inert) return;
+      requestPocketNoteClose();
+      closeGlobalSearch();
+      setAccountMenuOpen(false);
+      setMobileNavigationOpen(false);
+      setCreateRoomOpen(true);
+    };
+    window.addEventListener("linger:new-room", handleNewRoomCommand);
+    return () =>
+      window.removeEventListener("linger:new-room", handleNewRoomCommand);
+  }, [closeGlobalSearch, inert]);
+  useEffect(() => {
+    if (inert) return;
+    function onAltRoomSwitch(event: KeyboardEvent) {
+      if (
+        !event.altKey ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        (event.key !== "ArrowUp" && event.key !== "ArrowDown")
+      ) {
+        return;
+      }
+      if (
+        onShortcutsSettings ||
+        isEditableEventTarget(event.target) ||
+        isEditableEventTarget(document.activeElement) ||
+        hasOpenModal()
+      ) {
+        return;
+      }
+      const switchableRooms = rooms
+        .filter((room) => room.kind !== "thread" && !room.archived_at)
+        .sort((left, right) => {
+          const leftAnotherMe = left.id === anotherMeRoomId ? 0 : 1;
+          const rightAnotherMe = right.id === anotherMeRoomId ? 0 : 1;
+          return leftAnotherMe - rightAnotherMe;
+        });
+      if (switchableRooms.length === 0) return;
+      const roomMatch = location.pathname.match(/^\/t\/[^/]+\/rooms\/([^/]+)/);
+      const currentRoomId = roomMatch?.[1]
+        ? decodeURIComponent(roomMatch[1])
+        : undefined;
+      const currentIndex = currentRoomId
+        ? switchableRooms.findIndex((room) => room.id === currentRoomId)
+        : -1;
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      const nextIndex =
+        currentIndex === -1
+          ? step > 0
+            ? 0
+            : switchableRooms.length - 1
+          : (currentIndex + step + switchableRooms.length) %
+            switchableRooms.length;
+      const targetRoom = switchableRooms[nextIndex];
+      if (!targetRoom || targetRoom.id === currentRoomId) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void navigate(
+        `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(targetRoom.id)}/chat`,
+      );
+    }
+    window.addEventListener("keydown", onAltRoomSwitch, true);
+    return () => window.removeEventListener("keydown", onAltRoomSwitch, true);
+  }, [
+    anotherMeRoomId,
+    inert,
+    location.pathname,
+    navigate,
+    onShortcutsSettings,
+    rooms,
+    tenantId,
+  ]);
+  useEffect(() => {
     if (inert) return;
     function onKeyDown(event: KeyboardEvent) {
       if (

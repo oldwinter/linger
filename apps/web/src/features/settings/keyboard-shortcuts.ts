@@ -51,6 +51,10 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
         keys: { mac: "⌘[ / ⌘]", other: "Ctrl [ / Ctrl ]" },
       },
       {
+        action: "Switch to the previous or next Room",
+        keys: { mac: "⌥↑ / ⌥↓", other: "Alt ↑ / Alt ↓" },
+      },
+      {
         action: "Open Quick Ask Another Me panel from any app",
         keys: { mac: "⌘⌥Space", other: "Ctrl Alt Space" },
         note: "Desktop app only — configurable in Desktop global shortcuts.",
@@ -128,6 +132,10 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
         keys: { mac: "Enter" },
       },
       {
+        action: "Steer a running Agent immediately",
+        keys: { mac: "⌘⇧↵ / ⌥↵", other: "Ctrl Shift ↵ / Alt ↵" },
+      },
+      {
         action: "Start a new line",
         keys: { mac: "Shift + Enter" },
       },
@@ -164,6 +172,10 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
     description:
       "Works on the Work Items board when no input or dialog has focus.",
     shortcuts: [
+      {
+        action: "Create a new Work Item",
+        keys: { mac: "C" },
+      },
       {
         action: "Select the next Work Item card",
         keys: { mac: "J or ↓" },

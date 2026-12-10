@@ -399,6 +399,13 @@ export function placeIcon(id: string): IconSvgElement {
   if (id === "who-is-awake") return FlashIcon;
   if (id === "catch-up") return SparklesIcon;
   if (id === "cycle-theme") return Sun03Icon;
+  if (id === "new-room") return Message01Icon;
+  if (id === "new-work-item") return DashboardSquare01Icon;
+  if (id === "new-document") return LibrariesIcon;
+  if (id === "capture-spark") return Idea01Icon;
+  if (id === "new-goal") return Flag01Icon;
+  if (id === "open-action-center") return Activity01Icon;
+  if (id === "toggle-sidebar") return Compass01Icon;
   return Compass01Icon;
 }
 

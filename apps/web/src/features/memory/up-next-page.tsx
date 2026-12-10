@@ -21,6 +21,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { meetingsTabPath } from "./meetings-panel";
 import { useMeetings } from "./memory-queries";
 import { memorySubpagesMessages as m } from "./memory-subpages.messages";
+import { MemoryTimelineTabs } from "./memory-timeline-tabs";
 import {
   chooseUpNext,
   describeUpNext,
@@ -110,6 +111,9 @@ export function UpNextPage() {
           }
           title={t(m.upNextTitle)}
         />
+        {isLibraryRoute ? (
+          <MemoryTimelineTabs active="up-next" tenantId={tenantId} />
+        ) : null}
         {isLoading ? (
           <p className="text-sm text-muted-foreground" role="status">
             {t(m.checkingClock)}

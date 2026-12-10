@@ -11,6 +11,7 @@ import { useNavigate } from "react-router";
 
 import { registerVoiceSearch } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { tenantRoomsQueryKey } from "@/features/rooms/room-queries";
+import { OPEN_ACTION_CENTER_EVENT } from "@/features/rooms/action-center/action-center-events";
 import { roomChatPath } from "@/features/rooms/room-routes";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -97,6 +98,21 @@ export function useOpenResult({
       if (result.command.action === "cycle-theme") {
         window.dispatchEvent(new CustomEvent("linger:cycle-theme"));
         onClose();
+        return;
+      }
+      if (result.command.action === "new-room") {
+        onClose();
+        window.dispatchEvent(new CustomEvent("linger:new-room"));
+        return;
+      }
+      if (result.command.action === "open-action-center") {
+        onClose();
+        window.dispatchEvent(new CustomEvent(OPEN_ACTION_CENTER_EVENT));
+        return;
+      }
+      if (result.command.action === "toggle-sidebar") {
+        onClose();
+        window.dispatchEvent(new CustomEvent("linger:toggle-sidebar"));
         return;
       }
       if (result.command.path) {

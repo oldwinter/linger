@@ -16,6 +16,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { LiveStudioPage } from "./live-studio-page";
+import { resolveStudioLocalTimeOfDay } from "./studio-micro-office";
 import {
   classifyDecisionRisk,
   decisionDrawerTitle,
@@ -1422,5 +1423,17 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     expect(
       await within(drawer).findByText("Pending card with null requester"),
     ).toBeVisible();
+  });
+
+  it("maps local browser hours to day, evening, and night studio lighting", () => {
+    expect(resolveStudioLocalTimeOfDay(new Date(2026, 11, 10, 10, 0))).toBe(
+      "day",
+    );
+    expect(resolveStudioLocalTimeOfDay(new Date(2026, 11, 10, 19, 30))).toBe(
+      "evening",
+    );
+    expect(resolveStudioLocalTimeOfDay(new Date(2026, 11, 10, 2, 30))).toBe(
+      "night",
+    );
   });
 });

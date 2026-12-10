@@ -620,6 +620,13 @@ export function RoomNavigation({
     enabled: showUnifiedSidebarToggle,
     toggleRef: chatListToggleRef,
   });
+  useEffect(() => {
+    if (!showUnifiedSidebarToggle || inert) return;
+    const handleCommandToggle = () => handleToggleActiveSidebar();
+    window.addEventListener("linger:toggle-sidebar", handleCommandToggle);
+    return () =>
+      window.removeEventListener("linger:toggle-sidebar", handleCommandToggle);
+  }, [handleToggleActiveSidebar, inert, showUnifiedSidebarToggle]);
   const chatListShortcut = chatListToggleShortcutLabel();
   const backShortcut = historyBackShortcutLabel();
   const forwardShortcut = historyForwardShortcutLabel();

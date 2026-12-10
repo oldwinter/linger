@@ -74,6 +74,7 @@ export function LocalComputerGate({
   const desktop = useDesktopComputer();
   const cliInstallAvailable = useCliInstallAvailable();
   const [platform, setPlatform] = useState(browserComputerPlatform);
+  const [cliStepsOpen, setCliStepsOpen] = useState(true);
   // The desktop preloads this page hidden so "Open Linger" can reveal a
   // rendered Room, and the realtime stream is closed while hidden, so the gate
   // keeps polling in the background or it never sees Another Me arrive.
@@ -96,6 +97,9 @@ export function LocalComputerGate({
   const command = computerCommand();
 
   const dismissGate = onBrowseReadOnly ?? keepGateOpen;
+  const showWebExploreCard =
+    !ready && !desktop && !computer && Boolean(onBrowseReadOnly);
+  const showCliSteps = !showWebExploreCard || cliStepsOpen;
 
   return (
     <ModalDialog
@@ -112,10 +116,40 @@ export function LocalComputerGate({
         <p className="mt-1 text-sm text-app-muted">
           {t(computersMessages.gateIntro)}
         </p>
-        {desktop ? null : (
+        {desktop || !showCliSteps ? null : (
           <ComputerPlatformSelector onChange={setPlatform} value={platform} />
         )}
       </header>
+
+      {showWebExploreCard && onBrowseReadOnly ? (
+        <div
+          className="mx-4 mb-4 rounded-xl border border-border bg-app-surface p-4 sm:mx-6"
+          data-testid="gate-web-explore-card"
+        >
+          <p className="text-sm font-medium text-app-ink">
+            {t(computersMessages.gateExploreTitle)}
+          </p>
+          <p className="mt-1 text-xs leading-relaxed text-app-muted">
+            {t(computersMessages.gateExploreBody)}
+          </p>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <Button onClick={onBrowseReadOnly} size="compact" tone="primary">
+              {t(computersMessages.browseReadOnly)}
+            </Button>
+            <Button
+              aria-expanded={cliStepsOpen}
+              data-testid="gate-cli-toggle"
+              onClick={() => setCliStepsOpen((open) => !open)}
+              size="compact"
+              tone="secondary"
+            >
+              {cliStepsOpen
+                ? t(computersMessages.gateHideCliSetup)
+                : t(computersMessages.gateShowCliSetup)}
+            </Button>
+          </div>
+        </div>
+      ) : null}
 
       {computers.isError ? (
         <div className="px-4 pt-4 sm:px-6">
@@ -149,7 +183,7 @@ export function LocalComputerGate({
           <Spinner size={14} />
           {t(computersMessages.gateReady)}
         </p>
-      ) : (
+      ) : showCliSteps ? (
         <ol className="px-4 sm:px-6">
           {desktopOnlyStep && desktop ? (
             <GateStep
@@ -207,8 +241,8 @@ export function LocalComputerGate({
             )}
           </GateStep>
         </ol>
-      )}
-      {ready || desktop ? null : (
+      ) : null}
+      {ready || desktop || !showCliSteps ? null : (
         <div className="px-4 pb-5 sm:px-6">
           <ServerConnection tenantId={tenantId} />
         </div>
@@ -217,10 +251,12 @@ export function LocalComputerGate({
       <footer
         className={cn(
           "flex flex-wrap items-center gap-2 bg-muted/40 px-4 py-3 sm:px-6",
-          onBrowseReadOnly ? "justify-between" : "justify-end",
+          onBrowseReadOnly && !showWebExploreCard
+            ? "justify-between"
+            : "justify-end",
         )}
       >
-        {onBrowseReadOnly ? (
+        {onBrowseReadOnly && !showWebExploreCard ? (
           <Button onClick={onBrowseReadOnly} tone="secondary">
             {t(computersMessages.browseReadOnly)}
           </Button>

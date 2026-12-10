@@ -330,6 +330,11 @@ export const computersMessages = defineMessages("computers", {
   setUpAiApp: "Set up an AI app",
   availableOnceOnline: "Available once your computer is online.",
   browseReadOnly: "Browse in read-only mode",
+  gateExploreTitle: "Explore your workspace first",
+  gateExploreBody:
+    "You can browse existing Rooms and documents read-only right away, or connect a computer via terminal whenever you are ready to run Agents.",
+  gateShowCliSetup: "Connect via terminal",
+  gateHideCliSetup: "Hide terminal setup",
   signOut: "Sign out",
   waitingForComputer:
     "Waiting for your computer. Approve the request when it opens in your browser.",

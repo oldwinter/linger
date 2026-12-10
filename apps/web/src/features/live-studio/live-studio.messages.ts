@@ -11,6 +11,8 @@ export const liveStudioMessages = defineMessages("liveStudio", {
 
   // Lighting & quota cooldown
   lightingDayLabel: "Daylight studio",
+  lightingEveningLabel: "Evening studio",
+  lightingNightLabel: "Late-night studio",
   lightingNightQuotaLabel: "Quota cooldown · Night light",
   quotaCountdownLabel: "Next quota window in {countdown}",
   quotaReadySoon: "Resuming shortly",

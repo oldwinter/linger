@@ -1,8 +1,8 @@
 /** Paths sharing a secondary navigation keep their layout mounted. */
 export function routeLayoutKey(pathname: string): string {
-  // An opened Document sits inside the Workspace layout beside Library pages.
+  // Opened Documents and Wiki previews sit inside the Workspace layout beside Library pages.
   const workspace = pathname.match(
-    /^(\/t\/[^/]+)\/(?:library|documents)(?=\/|$)/,
+    /^(\/t\/[^/]+)\/(?:library|documents|wiki-preview)(?=\/|$)/,
   );
   if (workspace) return `${workspace[1]}/library`;
   return (

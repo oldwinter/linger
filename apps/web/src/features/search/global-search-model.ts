@@ -129,7 +129,11 @@ export const HIGHLIGHT_MAX_LENGTH = 200;
 /** A message row shows a preview, not the whole Message. */
 const MESSAGE_PREVIEW_LENGTH = 300;
 
-export type SearchCommandAction = "cycle-theme";
+export type SearchCommandAction =
+  | "cycle-theme"
+  | "new-room"
+  | "open-action-center"
+  | "toggle-sidebar";
 
 export interface SearchCommand {
   action?: SearchCommandAction;
@@ -476,10 +480,120 @@ export function buildSearchPlaces(
 
 /** Executable command-palette actions matched during search. */
 export function buildSearchCommands(
-  _tenantId: string,
+  tenantId: string,
   t: Translate = translate,
 ): SearchCommand[] {
+  const encodedTenant = encodeURIComponent(tenantId);
   return [
+    {
+      action: "new-room",
+      detail: t(m.actionNewRoomDetail),
+      id: "new-room",
+      keywords: [
+        "new",
+        "create",
+        "room",
+        "chat",
+        "group",
+        "\u65b0\u5efa",
+        "\u521b\u5efa",
+        "\u7fa4\u804a",
+        "\u5bf9\u8bdd",
+      ],
+      title: t(m.actionNewRoom),
+    },
+    {
+      detail: t(m.actionNewWorkItemDetail),
+      id: "new-work-item",
+      keywords: [
+        "new",
+        "create",
+        "issue",
+        "task",
+        "work item",
+        "todo",
+        "\u65b0\u5efa\u5de5\u4f5c\u9879",
+        "\u65b0\u5efa\u4efb\u52a1",
+        "\u5f85\u529e",
+      ],
+      path: `/t/${encodedTenant}/dashboard?new=1`,
+      title: t(m.actionNewWorkItem),
+    },
+    {
+      detail: t(m.actionNewDocumentDetail),
+      id: "new-document",
+      keywords: [
+        "new",
+        "create",
+        "doc",
+        "document",
+        "page",
+        "note",
+        "\u65b0\u5efa\u6587\u6863",
+        "\u65b0\u5efa\u9875\u9762",
+      ],
+      path: `/t/${encodedTenant}/library`,
+      title: t(m.actionNewDocument),
+    },
+    {
+      detail: t(m.actionCaptureSparkDetail),
+      id: "capture-spark",
+      keywords: [
+        "spark",
+        "idea",
+        "capture",
+        "jot",
+        "\u901f\u8bb0",
+        "\u70b9\u5b50",
+        "\u7075\u611f",
+      ],
+      path: `/t/${encodedTenant}/ideas`,
+      title: t(m.actionCaptureSpark),
+    },
+    {
+      detail: t(m.actionNewGoalDetail),
+      id: "new-goal",
+      keywords: [
+        "goal",
+        "brief",
+        "objective",
+        "\u521b\u5efa\u76ee\u6807",
+        "\u65b0\u5efa\u76ee\u6807",
+      ],
+      path: `/t/${encodedTenant}/goals`,
+      title: t(m.actionNewGoal),
+    },
+    {
+      action: "open-action-center",
+      detail: t(m.actionOpenActionCenterDetail),
+      id: "open-action-center",
+      keywords: [
+        "action",
+        "center",
+        "inbox",
+        "needs you",
+        "approvals",
+        "\u5b9e\u65f6\u4e2d\u5fc3",
+        "\u5f85\u5904\u7406",
+        "\u5ba1\u6279",
+      ],
+      title: t(m.actionOpenActionCenter),
+    },
+    {
+      action: "toggle-sidebar",
+      detail: t(m.actionToggleSidebarDetail),
+      id: "toggle-sidebar",
+      keywords: [
+        "sidebar",
+        "panel",
+        "collapse",
+        "expand",
+        "toggle",
+        "\u5207\u6362\u4fa7\u680f",
+        "\u6298\u53e0\u4fa7\u680f",
+      ],
+      title: t(m.actionToggleSidebar),
+    },
     {
       action: "cycle-theme",
       detail: t(m.actionToggleAppearanceDetail),
@@ -516,6 +630,24 @@ export function buildStartViewQuickCommands(
   const encodedTenant = encodeURIComponent(tenantId);
   return {
     actions: [
+      {
+        action: "new-room",
+        detail: t(m.actionNewRoomDetail),
+        id: "new-room",
+        title: t(m.actionNewRoom),
+      },
+      {
+        detail: t(m.actionNewWorkItemDetail),
+        id: "new-work-item",
+        path: `/t/${encodedTenant}/dashboard?new=1`,
+        title: t(m.actionNewWorkItem),
+      },
+      {
+        action: "open-action-center",
+        detail: t(m.actionOpenActionCenterDetail),
+        id: "open-action-center",
+        title: t(m.actionOpenActionCenter),
+      },
       {
         action: "cycle-theme",
         detail: t(m.actionToggleAppearanceDetail),

@@ -5,6 +5,7 @@ import { Link, useParams } from "react-router";
 import { Button } from "@/components/ui/button";
 import { dayKey } from "@/lib/date-format";
 import { formatMeetingDay } from "@/features/memory/meetings-calendar";
+import { MemoryTimelineTabs } from "@/features/memory/memory-timeline-tabs";
 import { weekMemoryPath } from "@/features/memory/week-memory";
 import { documentDetailPath } from "@/features/rooms/files/document-detail-routes";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
@@ -82,6 +83,7 @@ export function LibraryWeekPage() {
       })}
       title={t(m.weekTitle)}
     >
+      <MemoryTimelineTabs active="changed" tenantId={tenantId} />
       {documents.isPending ? (
         <p className="text-sm text-muted-foreground" role="status">
           {t(m.loadingLibrary)}

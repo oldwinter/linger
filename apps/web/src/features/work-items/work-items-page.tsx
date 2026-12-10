@@ -545,10 +545,58 @@ function WorkItemsLoadedView({
 }) {
   const t = useT();
   const [closedExpanded, setClosedExpanded] = useState(true);
-  const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const wantsCreateFromQuery = searchParams.get("new") === "1";
+  const [createDialogOpen, setCreateDialogOpen] =
+    useState(wantsCreateFromQuery);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!wantsCreateFromQuery) return;
+    setCreateDialogOpen(true);
+    const next = new URLSearchParams(searchParams);
+    next.delete("new");
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams, wantsCreateFromQuery]);
+
+  useEffect(() => {
+    function handleCreateShortcut(event: KeyboardEvent) {
+      if (
+        event.defaultPrevented ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.key.toLowerCase() !== "c"
+      ) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (
+        document.querySelector(
+          'dialog[open], [role="dialog"][aria-modal="true"], [role="menu"]',
+        )
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setCreateDialogOpen(true);
+    }
+    window.addEventListener("keydown", handleCreateShortcut);
+    return () => window.removeEventListener("keydown", handleCreateShortcut);
+  }, []);
   const [collapsedListGroups, setCollapsedListGroups] = useState<
     ReadonlySet<DashboardColumnId>
   >(() => new Set());

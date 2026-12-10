@@ -462,6 +462,7 @@ function useMessageComposer(
     command.onSelect(remainder);
   }
   const { handleKeyDown } = useComposerKeyDown({
+    agentWorking,
     clearReplyContext,
     draft,
     history,

@@ -2943,4 +2943,41 @@ describe("MessageComposer history", () => {
     expect(screen.getByText("Laptop Helper")).toBeVisible();
     expect(screen.getByText("MacBook Pro")).toBeVisible();
   });
+
+  it("submits directly as steer on Cmd+Shift+Enter or Alt+Enter while an Agent is working", async () => {
+    const onSend = vi.fn();
+    render(<MessageComposer agentWorking onSend={onSend} />);
+
+    const editor = screen.getByRole("textbox");
+    fireEvent.change(editor, { target: { value: "Focus on tests first" } });
+    fireEvent.keyDown(editor, {
+      key: "Enter",
+      metaKey: true,
+      shiftKey: true,
+    });
+
+    await waitFor(() => {
+      expect(onSend).toHaveBeenCalledWith(
+        expect.objectContaining({
+          body: "Focus on tests first",
+          deliveryMode: "steer",
+        }),
+      );
+    });
+
+    fireEvent.change(editor, { target: { value: "Skip snapshots" } });
+    fireEvent.keyDown(editor, {
+      altKey: true,
+      key: "Enter",
+    });
+
+    await waitFor(() => {
+      expect(onSend).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          body: "Skip snapshots",
+          deliveryMode: "steer",
+        }),
+      );
+    });
+  });
 });

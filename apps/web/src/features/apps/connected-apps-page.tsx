@@ -438,10 +438,10 @@ export function ConnectedAppsPage() {
                 ) : null}
               </label>
             </div>
-            <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
               <div
                 aria-label={t(m.connectorCategories)}
-                className="flex min-w-0 flex-1 flex-wrap items-center gap-2"
+                className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                 role="group"
               >
                 {filters.map((item) => (

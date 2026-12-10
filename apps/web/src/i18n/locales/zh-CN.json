@@ -1948,7 +1948,11 @@
     "viewProfile": "查看个人资料",
     "watchWork": "查看实时进度",
     "whoCanManage": "管理权限",
-    "widgetActions": "小组件操作"
+    "widgetActions": "小组件操作",
+    "emptyTimelineStartersLabel": "快捷开场提示",
+    "emptyTimelineStarterPriorities": "先帮我梳理当下最该推进的重点",
+    "emptyTimelineStarterPlan": "快速拟定计划并明确下一步分工",
+    "emptyTimelineStarterQuestions": "梳理目前未决问题与潜在风险"
   },
   "chatLinkMenu": {
     "menuLabel": "链接操作",
@@ -2873,7 +2877,11 @@
     "whatThisMacCanDoHint": "屏幕录制、辅助功能、麦克风、文件与应用更新权限",
     "workspaceHint": "Agent 在这台电脑上存放工作内容的位置",
     "backToLingerX": "返回 LingerX",
-    "openComputersSettings": "打开电脑设置"
+    "openComputersSettings": "打开电脑设置",
+    "gateExploreTitle": "先浏览你的工作区",
+    "gateExploreBody": "你可以先以只读模式查看现有 Room 和文档，准备好运行 Agent 时再通过终端连接本地电脑。",
+    "gateShowCliSetup": "通过终端连接",
+    "gateHideCliSetup": "收起终端配置步骤"
   },
   "connectors": {
     "accessUnavailable": "无法为这个 Agent 设置访问权限",
@@ -4692,7 +4700,9 @@
     "whipPromptSteer": "请加紧推进当前核心任务，聚焦关键路径并做好完整验证后尽快交付。",
     "whipPromptWake": "请检查当前待办与进展，继续主动推进下一步工作。",
     "whipSoundOffAria": "开启鞭响音效",
-    "whipSoundOnAria": "静音鞭响音效"
+    "whipSoundOnAria": "静音鞭响音效",
+    "lightingEveningLabel": "傍晚工作室",
+    "lightingNightLabel": "深夜工作室"
   },
   "localJury": {
     "escalationActionEscalateClean": "继续委派给 {target}",
@@ -6161,7 +6171,9 @@
     "storyBeatFinished": "已完成：{text}",
     "storyBeatOpen": "待跟进：{text}",
     "storyBeatDecision": "已决定：{text}",
-    "reminderInstructionTemplate": "来自{meeting}的提醒：\n\n{text}"
+    "reminderInstructionTemplate": "来自{meeting}的提醒：\n\n{text}",
+    "tabChanged": "本周变更",
+    "tabUpNext": "下一项日程"
   },
   "mermaidPreview": {
     "diagramCanvas": "图表画布",
@@ -8391,7 +8403,21 @@
     "thisRoom": "当前 Room",
     "threadIn": "#{name} · 话题",
     "unavailable": "搜索暂不可用。",
-    "openJumpPage": "完整快速跳转页"
+    "openJumpPage": "完整快速跳转页",
+    "actionNewRoom": "新建 Room",
+    "actionNewRoomDetail": "发起新对话或协作群组 Room",
+    "actionNewWorkItem": "新建工作项",
+    "actionNewWorkItemDetail": "在看板上创建新的事项或任务",
+    "actionNewDocument": "新建文档",
+    "actionNewDocumentDetail": "打开知识库创建新文档",
+    "actionCaptureSpark": "速记点子",
+    "actionCaptureSparkDetail": "在本地点子案头记下一条灵感",
+    "actionNewGoal": "新建目标简报",
+    "actionNewGoalDetail": "设定带有清晰验收标准的长周期目标",
+    "actionOpenActionCenter": "打开实时中心",
+    "actionOpenActionCenterDetail": "查看待审批、提及与运行中的任务",
+    "actionToggleSidebar": "切换侧栏",
+    "actionToggleSidebarDetail": "展开或收起当前导航侧栏"
   },
   "settings": {
     "about": "关于",
@@ -8587,7 +8613,10 @@
     "or": "或",
     "pressPrompt": "按下任意快捷键，这里会显示它的功能与适用范围。",
     "stageLabel": "按下的快捷键",
-    "title": "快捷键"
+    "title": "快捷键",
+    "actionSwitchRoom": "切换到上一个或下一个 Room",
+    "actionSteerRunningAgent": "在 Agent 运行中立即发送转向指令",
+    "actionCreateWorkItem": "创建新的工作项"
   },
   "sideChat": {
     "archiveAction": "归档",

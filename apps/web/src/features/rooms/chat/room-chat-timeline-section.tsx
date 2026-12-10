@@ -24,6 +24,7 @@ import {
 import { formatMessageTime, timelineMessages } from "./message-grouping";
 import { JumpToLatestButton } from "./jump-to-latest-button";
 import { MessageTimeline } from "./message-timeline";
+import { MessageTimelineEmptyState } from "./message-timeline-placeholders";
 import { roomAgreedMessage } from "./room-agreed";
 import { RoomAgreedLine } from "./room-agreed-line";
 import { RoomUnreadJump } from "./room-unread-jump";
@@ -185,6 +186,22 @@ export function RoomChatTimelineSection({
   }, [scrollToLatest]);
   const { composerRef, holdReply } = interactions;
   const { cancelMessage } = delivery;
+  const onSelectStarterPrompt = useCallback(
+    (prompt: string) => {
+      composerRef.current?.restoreDraft({
+        body: prompt,
+        mentions: [],
+      });
+    },
+    [composerRef],
+  );
+  const emptyStateMembers = useMemo(
+    () =>
+      members.items
+        .map((member) => member.actor)
+        .filter((actor) => actor.id !== currentActorId),
+    [currentActorId, members.items],
+  );
   const onRestoreToDraft = useCallback(
     async (clientId: string) => {
       const pending = conversation.pendingMessages.find(
@@ -264,7 +281,12 @@ export function RoomChatTimelineSection({
               peer={directAgentPeer}
               recentlyCompletedItems={directRoomWorkItems.recentlyCompleted}
             />
-          ) : undefined
+          ) : (
+            <MessageTimelineEmptyState
+              members={emptyStateMembers}
+              onSelectStarterPrompt={onSelectStarterPrompt}
+            />
+          )
         }
         onEarlierConversation={onEarlierConversation}
         onJumpToLatest={onJumpToLatest}
