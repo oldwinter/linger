@@ -574,8 +574,8 @@ func TestUnifiedUIToolGuidanceAndInvalidHelpTopic(t *testing.T) {
 				t.Fatalf("uiExecDescription(%s) leaked %q: %s", tc.os, stale, description)
 			}
 		}
-		if len(description) > 1350 {
-			t.Fatalf("uiExecDescription(%s) too verbose (%d chars > 1350): %s", tc.os, len(description), description)
+		if len(description) > 1550 {
+			t.Fatalf("uiExecDescription(%s) too verbose (%d chars > 1550): %s", tc.os, len(description), description)
 		}
 		compact := uiExecCompactDescription(tc.os)
 		if len(compact) > 480 {

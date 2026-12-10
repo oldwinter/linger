@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -255,6 +256,10 @@ done
 	if err := os.WriteFile(cursorPath, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// Warm the temp shell fixture outside the 200ms probe budget so macOS first-exec scanning does not flake.
+	if out, err := exec.CommandContext(t.Context(), cursorPath, "--version").CombinedOutput(); err != nil {
+		t.Fatalf("warm fixture: %v (%s)", err, out)
+	}
 	setMode := func(m string) {
 		t.Helper()
 		if err := os.WriteFile(modeFile, []byte(m+"\n"), 0o600); err != nil {
@@ -272,7 +277,7 @@ done
 	setMode("ready")
 	env := map[string]string{
 		"HOME":       root,
-		"PATH":       root + ":" + os.Getenv("PATH"),
+		"PATH":       "/usr/bin:/bin",
 		"MODE_FILE":  modeFile,
 		"COUNT_FILE": countFile,
 	}
@@ -405,10 +410,14 @@ done
 	if err := os.WriteFile(cursorPath, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// Warm the temp shell fixture outside the 200ms probe budget so macOS first-exec scanning does not flake.
+	if out, err := exec.CommandContext(t.Context(), cursorPath, "--version").CombinedOutput(); err != nil {
+		t.Fatalf("warm fixture: %v (%s)", err, out)
+	}
 	res, err := Discover(t.Context(), DiscoveryOptions{
 		Runtimes:        []string{"cursor"},
 		ConfiguredPaths: map[string]string{"cursor": cursorPath},
-		Environment:     map[string]string{"HOME": root, "PATH": root + ":" + os.Getenv("PATH")},
+		Environment:     map[string]string{"HOME": root, "PATH": "/usr/bin:/bin"},
 		Timeout:         550 * time.Millisecond,
 	})
 	if err != nil {

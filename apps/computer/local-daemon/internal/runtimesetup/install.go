@@ -250,6 +250,7 @@ func (m *Manager) runFallbackInstall(
 
 func runAntigravityUpdater(ctx context.Context, executable string, env map[string]string) error {
 	cmd := exec.CommandContext(ctx, executable, "update")
+	process.Prepare(cmd)
 	return runSetupCommand(ctx, cmd, env)
 }
 
@@ -276,6 +277,7 @@ func runOfficialInstaller(ctx context.Context, runtimeKind string, env map[strin
 			cmd = exec.CommandContext(ctx, "bash", "-c", fmt.Sprintf("set -o pipefail; curl -fsSL %s | bash", scriptURL))
 		}
 	}
+	process.Prepare(cmd)
 	return runSetupCommand(ctx, cmd, env)
 }
 

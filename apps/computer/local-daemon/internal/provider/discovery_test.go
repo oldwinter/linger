@@ -370,7 +370,11 @@ func TestDiscoverRejectsBelowMinimumRuntime(t *testing.T) {
 	if err := os.WriteFile(codex, []byte("#!/bin/sh\necho codex-cli 0.99.0\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	result, err := Discover(context.Background(), DiscoveryOptions{ConfiguredPaths: map[string]string{"codex": codex}, Environment: map[string]string{"PATH": root, "HOME": root}})
+	emptyPath := filepath.Join(root, "empty-path")
+	if err := os.MkdirAll(emptyPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Discover(context.Background(), DiscoveryOptions{ConfiguredPaths: map[string]string{"codex": codex}, Environment: map[string]string{"PATH": emptyPath, "HOME": root}})
 	if err != nil {
 		t.Fatal(err)
 	}
