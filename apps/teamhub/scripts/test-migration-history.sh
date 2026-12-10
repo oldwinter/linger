@@ -353,4 +353,18 @@ expect_rejected 'missing published migration: apps/teamhub/migrations/00960_side
 rm "$fixture_repository/apps/teamhub/migrations/00961_side_chat_quick_ask.sql"
 expect_rejected 'missing published migration: apps/teamhub/migrations/00960_side_chat_quick_ask.sql'
 
+new_repository renumbered_collision_00965
+printf '%s\n' '-- +goose Up' 'SELECT 965;' >"$fixture_repository/apps/teamhub/migrations/00965_wiki_dev_source_whitelist.sql"
+cp "$script_dir/../migrations/00966_btw_stealth_side_chats.sql" "$fixture_repository/apps/teamhub/migrations/00965_btw_stealth_side_chats.sql"
+git -C "$fixture_repository" add .
+git -C "$fixture_repository" commit -qm "colliding-00965"
+git -C "$fixture_repository" branch -f target HEAD
+mv "$fixture_repository/apps/teamhub/migrations/00965_btw_stealth_side_chats.sql" \
+  "$fixture_repository/apps/teamhub/migrations/00966_btw_stealth_side_chats.sql"
+(cd "$fixture_repository" && bash "$checker" target) >/dev/null
+printf 'SELECT 1;\n' >>"$fixture_repository/apps/teamhub/migrations/00966_btw_stealth_side_chats.sql"
+expect_rejected 'missing published migration: apps/teamhub/migrations/00965_btw_stealth_side_chats.sql'
+rm "$fixture_repository/apps/teamhub/migrations/00966_btw_stealth_side_chats.sql"
+expect_rejected 'missing published migration: apps/teamhub/migrations/00965_btw_stealth_side_chats.sql'
+
 printf 'PASS: migration history preserves target SQL and rejects stale or colliding versions\n'
