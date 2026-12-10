@@ -330,14 +330,15 @@ function ComputerSystemMonitor({
   return (
     <div className="space-y-4">
       {/* Header & Live Controls */}
-      <header className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-        <div className="flex min-w-0 flex-wrap items-center gap-3">
-          <div className="min-w-0">
-            <h1 className="text-2xl text-foreground">{t(m.title)}</h1>
-            <p className="mt-0.5 text-sm text-muted-foreground">
-              {t(m.subtitle)}
-            </p>
-          </div>
+      <header className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
+        <div className="min-w-0">
+          <h1 className="text-2xl text-foreground">{t(m.title)}</h1>
+          <p className="mt-0.5 text-sm text-muted-foreground">
+            {t(m.subtitle)}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
           {pickerOptions.length > 1 && computer ? (
             <ComputerPicker
               onSelect={onSelectComputer}
@@ -345,16 +346,14 @@ function ComputerSystemMonitor({
               value={computerId}
             />
           ) : (
-            <span className="max-w-full truncate rounded-full border border-border bg-muted/60 px-2.5 py-1 text-xs font-medium text-foreground">
+            <span className="inline-flex h-7 max-w-full items-center truncate rounded-md border border-border bg-muted/50 px-2.5 text-xs font-medium text-foreground">
               {computerLabel}
             </span>
           )}
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
           <span
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium",
+              "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium",
               streamBadgeTone(effectiveStatus),
             )}
             data-stream-status={effectiveStatus}

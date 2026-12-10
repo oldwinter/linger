@@ -9,7 +9,6 @@ import {
   Search01Icon,
   Shield01Icon,
   ShuffleIcon,
-  SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
@@ -773,12 +772,9 @@ function WikiOverview({
                 {t(m.noPagesMatch, { query: needle })}
               </p>
               <span
-                className="inline-flex items-center gap-1 rounded-full border border-app-border bg-muted/60 px-2.5 py-0.5 text-xs text-app-muted"
+                className="inline-flex items-center gap-1 rounded-md border border-app-border bg-muted/60 px-2 py-0.5 text-xs text-app-muted"
                 role="status"
               >
-                {searchModeBadge.isHybrid ? (
-                  <Icon className="shrink-0" icon={SparklesIcon} size={12} />
-                ) : null}
                 <span>{searchModeBadge.label}</span>
               </span>
               <Button
@@ -809,14 +805,11 @@ function WikiOverview({
                 <span
                   className={
                     searchModeBadge.isHybrid
-                      ? "inline-flex items-center gap-1 rounded-full border border-app-border bg-accent/60 px-2.5 py-0.5 text-xs font-medium text-app-ink"
-                      : "inline-flex items-center gap-1 rounded-full border border-app-border bg-muted/60 px-2.5 py-0.5 text-xs font-medium text-app-muted"
+                      ? "inline-flex items-center gap-1 rounded-md border border-app-border bg-accent/60 px-2 py-0.5 text-xs font-medium text-app-ink"
+                      : "inline-flex items-center gap-1 rounded-md border border-app-border bg-muted/60 px-2 py-0.5 text-xs font-medium text-app-muted"
                   }
                   data-wiki-search-mode={hybridSearch.mode}
                 >
-                  {searchModeBadge.isHybrid ? (
-                    <Icon className="shrink-0" icon={SparklesIcon} size={12} />
-                  ) : null}
                   <span>{searchModeBadge.label}</span>
                 </span>
               </div>
@@ -824,7 +817,7 @@ function WikiOverview({
                 <section aria-label={group.label} key={group.collection}>
                   <h2 className="landing-section-title mb-3">
                     {group.label}
-                    <span className="ml-2 inline-flex rounded-full bg-muted px-2 py-0.5 align-middle text-xs font-medium text-muted-foreground tabular-nums">
+                    <span className="ml-2 inline-flex rounded bg-muted px-1.5 py-0.5 align-middle font-mono text-xs font-medium text-muted-foreground tabular-nums">
                       {group.matches.length}
                     </span>
                   </h2>
@@ -858,8 +851,7 @@ function WikiOverview({
                             </span>
                             {item.matchSource === "semantic" ||
                             item.matchSource === "hybrid" ? (
-                              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                <Icon icon={SparklesIcon} size={11} />
+                              <span className="inline-flex shrink-0 items-center rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
                                 {t(
                                   item.matchSource === "semantic"
                                     ? m.semanticMatchBadge

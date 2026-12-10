@@ -1,5 +1,4 @@
 import {
-  Building02Icon,
   Cancel01Icon,
   CheckmarkCircle02Icon,
   Film02Icon,
@@ -89,21 +88,14 @@ export function LiveStudioPage() {
       data-paused={visible ? "false" : "true"}
       data-testid="live-studio-page"
     >
-      <div className="mx-auto flex w-full max-w-6xl flex-col gap-5">
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6">
         {/* Page header */}
-        <header className="flex flex-wrap items-start justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl border border-border bg-app-surface text-app-ink shadow-sm">
-              <Icon icon={Building02Icon} size={18} />
-            </div>
-            <div>
-              <h1 className="text-xl font-semibold tracking-tight text-app-ink">
-                {t(m.pageTitle)}
-              </h1>
-              <p className="mt-0.5 text-xs text-app-muted">
-                {t(m.pageSubtitle)}
-              </p>
-            </div>
+        <header className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-5">
+          <div>
+            <h1 className="text-2xl font-medium tracking-tight text-app-ink">
+              {t(m.pageTitle)}
+            </h1>
+            <p className="mt-1.5 text-sm text-app-muted">{t(m.pageSubtitle)}</p>
           </div>
 
           <Button
@@ -128,14 +120,14 @@ export function LiveStudioPage() {
         {/* Dismissible morning overnight timelapse banner */}
         {showMorningBanner ? (
           <div
-            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-app-surface px-4 py-3 shadow-sm"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-app-surface px-4 py-3"
             data-testid="morning-timelapse-banner"
           >
             <div className="flex items-center gap-2.5 text-sm font-medium text-app-ink">
               <Icon
                 className="shrink-0 text-app-muted"
                 icon={Film02Icon}
-                size={17}
+                size={16}
               />
               <span className="tabular-nums">
                 {t(m.morningBannerTitle, {

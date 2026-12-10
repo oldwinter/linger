@@ -841,10 +841,10 @@ export function MagpieGatewayCard({
         aria-busy={cardState === "switching" || undefined}
         aria-label={t(m.sectionLabel)}
         className={cn(
-          "mt-5 rounded-2xl border p-5 shadow-outline transition-colors duration-150 motion-reduce:transition-none",
+          "mt-5 rounded-2xl p-5 shadow-outline transition-colors duration-150 motion-reduce:transition-none",
           isWarningSurface
-            ? "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]"
-            : "border-border/60 bg-card",
+            ? "border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]"
+            : "bg-card",
         )}
         data-gateway="extgw-magpie"
         data-gateway-placement={placement}
@@ -853,6 +853,15 @@ export function MagpieGatewayCard({
         <div className="flex flex-col items-start justify-between gap-3 sm:flex-row sm:items-start">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
+              <h2 className="flex items-center gap-2 text-[15px] font-semibold tracking-[-0.015em] text-foreground">
+                {cardState === "switching" ? (
+                  <Spinner
+                    className="motion-safe:animate-spin motion-reduce:animate-none"
+                    size={15}
+                  />
+                ) : null}
+                <span>{headline}</span>
+              </h2>
               <StatusPill tone={badgeTone}>{badgeText}</StatusPill>
               {status?.airlock_active &&
               (cardState === "ready" ||
@@ -864,16 +873,6 @@ export function MagpieGatewayCard({
                 <StatusPill tone="neutral">{t(m.badgeReadOnly)}</StatusPill>
               ) : null}
             </div>
-
-            <h2 className="mt-2.5 flex items-center gap-2 text-[15px] font-semibold tracking-[-0.015em] text-foreground">
-              {cardState === "switching" ? (
-                <Spinner
-                  className="motion-safe:animate-spin motion-reduce:animate-none"
-                  size={15}
-                />
-              ) : null}
-              <span>{headline}</span>
-            </h2>
 
             {description ? (
               <p
@@ -1111,7 +1110,7 @@ export function MagpieGatewayCard({
               <div className="flex flex-wrap items-center gap-1.5">
                 {eligibleCapabilities.map((item) => (
                   <span
-                    className="inline-flex items-center gap-1 rounded-full bg-muted/70 px-2.5 py-0.5 font-medium text-foreground"
+                    className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-muted/45 px-2 py-0.5 font-medium text-foreground"
                     key={item.runtime}
                   >
                     {runtimeLabel(item.runtime)}

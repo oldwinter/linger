@@ -1,6 +1,5 @@
 import {
   Alert02Icon,
-  FlashIcon,
   LaptopIcon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
@@ -155,7 +154,7 @@ export function ComputeMeshSection({
     >
       <div className="flex flex-wrap items-center justify-between gap-2 px-1">
         <div className="min-w-0">
-          <h2 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+          <h2 className="text-xs font-medium text-muted-foreground">
             {t(m.sectionTitle)}
           </h2>
           <p className="mt-0.5 text-xs text-muted-foreground">
@@ -183,7 +182,7 @@ export function ComputeMeshSection({
         </Button>
       </div>
 
-      <div className="overflow-hidden rounded-2xl border border-border/60 bg-card shadow-outline">
+      <div className="overflow-hidden rounded-2xl bg-card shadow-outline">
         {meshQuery.isPending ? (
           <p className="px-4 py-4 text-xs text-muted-foreground">
             {t(m.loading)}
@@ -207,11 +206,6 @@ export function ComputeMeshSection({
             <div className="flex flex-wrap items-start justify-between gap-3 px-4 py-3.5">
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Icon
-                    className="shrink-0 text-muted-foreground"
-                    icon={FlashIcon}
-                    size={15}
-                  />
                   <span className="text-sm font-medium text-foreground">
                     {t(m.gameModeTitle)}
                   </span>

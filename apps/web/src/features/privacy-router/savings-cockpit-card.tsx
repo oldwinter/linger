@@ -1,6 +1,3 @@
-import { CoinsDollarIcon } from "@hugeicons/core-free-icons";
-
-import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
 import { formatLocale } from "@/i18n/language";
@@ -102,12 +99,7 @@ export function SavingsCockpitCard({
     >
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-1">
-          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-app-muted">
-            <Icon
-              className="shrink-0 text-app-success"
-              icon={CoinsDollarIcon}
-              size={16}
-            />
+          <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-app-muted">
             <span>{t(m.savingsHeading)}</span>
             <span className="text-muted-foreground">·</span>
             <span>
@@ -116,7 +108,7 @@ export function SavingsCockpitCard({
           </div>
           <div className="flex flex-wrap items-baseline gap-3">
             <span
-              className="text-3xl font-bold tracking-tight tabular-nums text-app-ink"
+              className="text-3xl font-semibold tracking-tight tabular-nums text-app-ink"
               data-savings-usd="true"
             >
               {formatUsdAmount(snapshot?.month_saved_usd ?? 0)}
@@ -189,8 +181,8 @@ export function SavingsCockpitCard({
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-        <div className="rounded-xl bg-muted/50 px-3 py-2.5">
+      <div className="grid grid-cols-2 divide-y divide-border/60 overflow-hidden rounded-xl border border-border/70 bg-card sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+        <div className="px-3.5 py-2.5">
           <p className="text-[11px] text-app-muted">
             {t(m.savingsLocalCallsLabel)}
           </p>
@@ -198,7 +190,7 @@ export function SavingsCockpitCard({
             {totalLocalCalls.toLocaleString(locale)}
           </p>
         </div>
-        <div className="rounded-xl bg-muted/50 px-3 py-2.5">
+        <div className="px-3.5 py-2.5">
           <p className="text-[11px] text-app-muted">
             {t(m.savingsCloudCallsLabel)}
           </p>
@@ -206,7 +198,7 @@ export function SavingsCockpitCard({
             {totalCloudCalls.toLocaleString(locale)}
           </p>
         </div>
-        <div className="rounded-xl bg-muted/50 px-3 py-2.5">
+        <div className="px-3.5 py-2.5">
           <p className="text-[11px] text-app-muted">
             {t(m.savingsEscalatedCallsLabel)}
           </p>
@@ -214,7 +206,7 @@ export function SavingsCockpitCard({
             {totalEscalatedCalls.toLocaleString(locale)}
           </p>
         </div>
-        <div className="rounded-xl bg-muted/50 px-3 py-2.5">
+        <div className="px-3.5 py-2.5">
           <p className="text-[11px] text-app-muted">
             {t(m.savingsCloudSpendLabel)}
           </p>
@@ -229,7 +221,7 @@ export function SavingsCockpitCard({
           {t(m.savingsBreakdownHeading)}
         </h3>
         {activeRows.length === 0 ? (
-          <p className="rounded-xl bg-muted/40 px-3 py-4 text-center text-xs text-muted-foreground">
+          <p className="border-t border-border/60 pt-3 text-xs text-muted-foreground">
             {t(m.savingsBreakdownEmpty)}
           </p>
         ) : (

@@ -955,11 +955,11 @@ function WorkItemsLoadedView({
                   <Icon icon={SidebarLeftIcon} size={16} />
                 </button>
               ) : null}
-              <div className="flex items-baseline gap-2">
-                <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
+              <div className="flex items-center gap-2.5">
+                <h1 className="text-xl font-medium tracking-tight text-foreground sm:text-2xl">
                   {t(m.dashboard)}
                 </h1>
-                <span className="text-xs tabular-nums text-app-muted sm:text-sm">
+                <span className="rounded-md bg-muted px-2 py-0.5 font-mono text-xs tabular-nums text-app-muted">
                   {filteredItems.length === items.length
                     ? t(m.itemCount, { count: items.length })
                     : t(m.filteredCount, {
@@ -1544,21 +1544,21 @@ function WorkItemsLoadedView({
               )
             ) : (
               <section className="flex min-h-0 flex-1 items-center justify-center px-6 py-12 text-center">
-                <div>
-                  <span className="mx-auto flex size-10 items-center justify-center rounded-md bg-muted text-muted-foreground">
+                <div className="w-full max-w-md rounded-xl border border-border bg-muted/25 px-8 py-10">
+                  <span className="mx-auto flex size-10 items-center justify-center rounded-lg border border-border bg-card text-muted-foreground">
                     <Icon icon={CheckListIcon} size={16} />
                   </span>
-                  <h2 className="mt-3 text-sm font-semibold text-app-ink">
+                  <h2 className="mt-4 text-sm font-medium text-app-ink">
                     {t(m.noWorkItems)}
                   </h2>
-                  <p className="mt-1 max-w-sm text-sm text-muted-foreground">
+                  <p className="mx-auto mt-1.5 max-w-xs text-xs leading-relaxed text-muted-foreground">
                     {t(m.emptyBoardHint)}
                   </p>
-                  <div className="mt-4 flex justify-center">
+                  <div className="mt-5 flex justify-center">
                     <Button
                       className="rounded-lg"
                       onClick={() => setCreateDialogOpen(true)}
-                      size="compact"
+                      size="default"
                       tone="primary"
                     >
                       {t(m.newIssue)}

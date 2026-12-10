@@ -77,7 +77,9 @@ export function RecentDocumentCards({
           {error.message || t(m.recentUnavailable)}
         </p>
       ) : documents.length === 0 ? (
-        <p className="py-6 text-sm text-app-muted">{t(m.noRecent)}</p>
+        <p className="rounded-lg border border-border/80 bg-muted/35 px-4 py-3 text-xs text-app-muted">
+          {t(m.noRecent)}
+        </p>
       ) : (
         <div className="workspace-recent-cards">
           {documents.map((document) => {
@@ -229,7 +231,7 @@ export function LibraryDocumentResults({
       );
     }
     return (
-      <div className="flex flex-col items-center justify-center gap-4 py-16 text-center">
+      <div className="mt-4 flex flex-col items-center justify-center gap-4 rounded-xl border border-border bg-muted/25 px-6 py-12 text-center">
         <p className="text-sm text-app-muted">{activeView.empty}</p>
         {emptyActions ? (
           <div className="flex flex-wrap items-center justify-center gap-2">

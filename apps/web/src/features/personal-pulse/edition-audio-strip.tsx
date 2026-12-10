@@ -57,7 +57,7 @@ export function EditionAudioStrip({
   }
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/60 px-3.5 py-2.5">
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3 py-2.5">
       <div className="flex min-w-0 flex-1 items-center gap-3">
         <Button
           aria-pressed={speaking}
@@ -73,18 +73,15 @@ export function EditionAudioStrip({
 
         <div
           aria-hidden="true"
-          className="hidden h-5 items-center gap-[3px] sm:flex"
+          className="hidden h-4 items-center gap-[3px] sm:flex"
         >
           {WAVEFORM_BAR_HEIGHTS.map((height, idx) => (
             <span
-              className={`w-[2px] rounded-full transition-all duration-300 ${
-                speaking
-                  ? "motion-safe:animate-pulse bg-foreground"
-                  : "bg-muted-foreground/45"
+              className={`w-[2px] rounded-sm transition-opacity duration-200 ${
+                speaking ? "bg-foreground opacity-90" : "bg-muted-foreground/45"
               }`}
               key={idx}
               style={{
-                animationDelay: `${idx * 70}ms`,
                 height: `${Math.max(24, Math.round(height * (speaking ? 0.95 : 0.55)))}%`,
               }}
             />

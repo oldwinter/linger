@@ -505,15 +505,15 @@ export function StudioTimelapsePanel({
   return (
     <section
       aria-label={t(m.timelapseHeading)}
-      className="rounded-2xl border border-border bg-app-surface p-5 shadow-sm"
+      className="rounded-xl border border-border bg-app-surface p-5"
       data-testid="studio-timelapse-panel"
       ref={sectionRef}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
-            <Icon className="text-app-muted" icon={Film02Icon} size={18} />
-            <h2 className="text-base font-semibold text-app-ink">
+            <Icon className="text-app-muted" icon={Film02Icon} size={16} />
+            <h2 className="text-base font-medium text-app-ink">
               {t(m.timelapseHeading)}
             </h2>
             {previewSample && !hasLiveEvents ? (
@@ -522,7 +522,7 @@ export function StudioTimelapsePanel({
               </StatusPill>
             ) : null}
           </div>
-          <p className="mt-0.5 text-xs text-app-muted">
+          <p className="mt-1 text-xs text-app-muted">
             {t(m.timelapseSubtitle)}
           </p>
         </div>
@@ -565,7 +565,7 @@ export function StudioTimelapsePanel({
       </div>
 
       {/* Default privacy redaction checkbox + inline unredact confirmation */}
-      <div className="mt-4 rounded-xl border border-border bg-app-surface-soft px-3.5 py-2.5">
+      <div className="mt-4 border-y border-border/70 py-3">
         <label className="flex cursor-pointer items-center gap-2.5 text-xs font-medium text-app-ink">
           <input
             checked={redact}
@@ -577,7 +577,7 @@ export function StudioTimelapsePanel({
           <Icon
             className="shrink-0 text-app-muted"
             icon={redact ? ViewOffIcon : EyeIcon}
-            size={15}
+            size={14}
           />
           <span>{t(m.timelapsePrivacyCheckbox)}</span>
         </label>
@@ -621,18 +621,18 @@ export function StudioTimelapsePanel({
       {/* Empty night state */}
       {!isLoading && !effectiveData ? (
         <div
-          className="mt-4 flex flex-col items-start gap-3 rounded-xl border border-dashed border-border bg-app-surface-soft/70 p-5"
+          className="mt-4 flex flex-col justify-between gap-4 rounded-lg bg-app-surface-soft/55 px-4 py-4 sm:flex-row sm:items-center"
           data-testid="timelapse-empty-state"
         >
           <div>
-            <h3 className="text-sm font-semibold text-app-ink">
+            <h3 className="text-sm font-medium text-app-ink">
               {t(m.timelapseEmptyTitle)}
             </h3>
             <p className="mt-1 text-xs leading-5 text-app-muted">
               {unavailable ? t(m.unavailableBody) : t(m.timelapseEmptyBody)}
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             <Button
               className="rounded-lg bg-app-surface"
               data-voice-risk="confirm"

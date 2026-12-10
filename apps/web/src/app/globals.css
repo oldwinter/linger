@@ -286,7 +286,7 @@
   --app-rail-width: 56px;
   --app-sidebar-width: 260px;
   --app-threads-sidebar-width: 400px;
-  --app-header-height: 57px;
+  --app-header-height: 56px;
   --app-settings-width: 832px;
   /* Town motion: 150ms on the standard curve for state changes, ease-out for
      entrances, 200ms for layout (sidebar grid) transitions. */
@@ -1803,17 +1803,17 @@ a[href][aria-disabled="true"],
 @layer components {
   .ui-button-compact {
     height: 1.75rem;
-    border-radius: 999px;
+    border-radius: var(--radius-md);
   }
 
   .ui-button-default {
     height: 2rem;
-    border-radius: 6px;
+    border-radius: var(--radius-lg);
   }
 
   .ui-button-large {
     height: 2.25rem;
-    border-radius: 8px;
+    border-radius: var(--radius-lg);
     padding-inline: 1rem;
   }
 
@@ -4292,20 +4292,22 @@ a[href][aria-disabled="true"],
 .select-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   max-width: 100%;
-  height: 28px;
-  padding: 0 8px 0 10px;
+  height: 32px;
+  padding: 0 10px;
   border: 1px solid hsl(var(--town-border));
-  border-radius: 999px;
+  border-radius: var(--radius-md);
+  background-color: var(--app-surface);
   color: hsl(var(--town-foreground));
   font-size: 0.75rem;
   font-weight: 470;
   line-height: 18px;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.01em;
   transition:
     background-color var(--app-micro-duration) var(--app-emphasized-curve),
-    border-color var(--app-micro-duration) var(--app-emphasized-curve);
+    border-color var(--app-micro-duration) var(--app-emphasized-curve),
+    color var(--app-micro-duration) var(--app-emphasized-curve);
 }
 
 .select-pill:hover:not(:disabled),

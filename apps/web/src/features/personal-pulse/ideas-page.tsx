@@ -12,7 +12,6 @@ import {
   PlusSignIcon,
   RefreshIcon,
   SentIcon,
-  SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import { useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
@@ -323,16 +322,16 @@ export function IdeasPage() {
 
   return (
     <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-surface">
-      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-5 py-6 sm:px-8 sm:py-8">
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-6 py-6 sm:px-8 sm:py-8">
         <PersonalPulseNav active="ideas" tenantId={tenantId} />
 
         {/* Header */}
-        <header className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <header className="flex flex-col gap-4 border-b border-border pb-5 sm:flex-row sm:items-end sm:justify-between">
           <div className="max-w-2xl">
-            <h1 className="text-2xl font-medium tracking-tight text-foreground sm:text-[26px]">
+            <h1 className="text-2xl font-medium tracking-tight text-foreground">
               {t(m.ideasTitle)}
             </h1>
-            <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+            <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
               {t(m.ideasSubtitle)}
             </p>
           </div>
@@ -341,12 +340,12 @@ export function IdeasPage() {
             className="rounded-lg"
             loading={distillIdeas.isPending}
             onClick={() => void handleDistill()}
-            size="compact"
+            size="default"
             tone="primary"
             type="button"
           >
             {distillIdeas.isPending ? null : (
-              <Icon icon={SparklesIcon} size={14} />
+              <Icon icon={RefreshIcon} size={14} />
             )}
             {t(distillIdeas.isPending ? m.distillingButton : m.distillButton)}
           </Button>
@@ -354,14 +353,16 @@ export function IdeasPage() {
 
         {/* Quick Spark Capture Stationery Bar */}
         <form
-          className="rounded-2xl border border-border bg-card p-4 shadow-xs transition-colors focus-within:border-border-hover"
+          className="rounded-xl border border-border bg-card p-3 transition-colors focus-within:border-border-hover"
           onSubmit={(event) => void handleCaptureSubmit(event)}
         >
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-            <div className="flex min-w-0 flex-1 items-center gap-2.5">
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
-                <Icon icon={Idea01Icon} size={15} />
-              </span>
+            <div className="flex min-w-0 flex-1 items-center gap-2.5 pl-1.5">
+              <Icon
+                className="shrink-0 text-muted-foreground"
+                icon={Idea01Icon}
+                size={16}
+              />
               <input
                 className="w-full min-w-0 bg-transparent text-sm text-foreground placeholder:text-app-placeholder focus:outline-none"
                 maxLength={140}
@@ -375,7 +376,7 @@ export function IdeasPage() {
 
             <div className="flex shrink-0 items-center justify-end gap-2">
               <button
-                className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onClick={() => setCaptureExpanded((v) => !v)}
                 type="button"
               >
@@ -481,10 +482,10 @@ export function IdeasPage() {
               return (
                 <button
                   aria-pressed={active}
-                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                     active
                       ? "border-foreground bg-foreground text-background"
-                      : "border-border bg-card text-muted-foreground hover:border-border-hover hover:text-foreground"
+                      : "border-transparent bg-muted/55 text-muted-foreground hover:bg-muted hover:text-foreground"
                   }`}
                   key={origin}
                   onClick={() => setOriginFilter(origin)}
@@ -759,7 +760,7 @@ export function IdeasPage() {
             })}
           </div>
         ) : (
-          <div className="flex flex-col items-start gap-3 rounded-xl border border-dashed border-border bg-card/60 p-7">
+          <div className="flex flex-col items-start gap-3 rounded-xl border border-border bg-muted/25 p-6">
             <p className="text-sm font-medium text-foreground">
               {t(m.ideasEmptyTitle)}
             </p>
@@ -771,11 +772,11 @@ export function IdeasPage() {
               loading={distillIdeas.isPending}
               onClick={() => void handleDistill()}
               size="compact"
-              tone="primary"
+              tone="secondary"
               type="button"
             >
               {distillIdeas.isPending ? null : (
-                <Icon icon={SparklesIcon} size={14} />
+                <Icon icon={RefreshIcon} size={13} />
               )}
               {t(distillIdeas.isPending ? m.distillingButton : m.distillButton)}
             </Button>

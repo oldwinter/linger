@@ -128,6 +128,9 @@ export function GoalsPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [deletingGoal, setDeletingGoal] = useState<PersonalGoal | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [initialTemplateIdx, setInitialTemplateIdx] = useState<number | null>(
+    null,
+  );
   const [banner, setBanner] = useState<{
     text: string;
     isError?: boolean;
@@ -208,24 +211,27 @@ export function GoalsPage() {
 
   return (
     <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-surface">
-      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-5 py-6 sm:px-8 sm:py-8">
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-6 py-6 sm:px-8 sm:py-8">
         <PersonalPulseNav active="goals" tenantId={tenantId} />
 
         {/* Header */}
-        <header className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <header className="flex flex-col gap-4 border-b border-border pb-5 sm:flex-row sm:items-end sm:justify-between">
           <div className="max-w-2xl">
-            <h1 className="text-2xl font-medium tracking-tight text-foreground sm:text-[26px]">
+            <h1 className="text-2xl font-medium tracking-tight text-foreground">
               {t(m.goalsTitle)}
             </h1>
-            <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+            <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
               {t(m.goalsSubtitle)}
             </p>
           </div>
 
           <Button
             className="rounded-lg"
-            onClick={() => setCreateOpen(true)}
-            size="compact"
+            onClick={() => {
+              setInitialTemplateIdx(null);
+              setCreateOpen(true);
+            }}
+            size="default"
             tone="primary"
             type="button"
           >
@@ -235,7 +241,7 @@ export function GoalsPage() {
         </header>
 
         {/* Stationery Summary Ledger */}
-        <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-4">
+        <dl className="grid grid-cols-2 divide-y divide-border/70 border-b border-border pb-2 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
           <SummaryCell
             label={t(m.metricActiveGoals)}
             value={`${summary.active}`}
@@ -390,7 +396,7 @@ export function GoalsPage() {
                       </div>
                       <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                         <div
-                          className="h-full rounded-full bg-foreground transition-all duration-300"
+                          className="h-full rounded-full bg-foreground transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
                           style={{ width: `${goal.progress_percent}%` }}
                         />
                       </div>
@@ -493,29 +499,87 @@ export function GoalsPage() {
             />
           </div>
         ) : (
-          <div className="flex flex-col items-start gap-3 rounded-xl border border-dashed border-border bg-card/60 p-7">
-            <p className="text-sm font-medium text-foreground">
-              {t(m.goalsEmptyTitle)}
-            </p>
-            <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
-              {t(m.goalsEmptyBody)}
-            </p>
-            <Button
-              className="rounded-lg"
-              onClick={() => setCreateOpen(true)}
-              size="compact"
-              tone="primary"
-              type="button"
-            >
-              <Icon icon={PlusSignIcon} size={14} />
-              {t(m.newGoalButton)}
-            </Button>
+          <div className="flex flex-col gap-5">
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-muted/25 px-6 py-5">
+              <div>
+                <p className="text-sm font-medium text-foreground">
+                  {t(m.goalsEmptyTitle)}
+                </p>
+                <p className="mt-1 max-w-xl text-sm leading-relaxed text-muted-foreground">
+                  {t(m.goalsEmptyBody)}
+                </p>
+              </div>
+              <Button
+                onClick={() => {
+                  setInitialTemplateIdx(null);
+                  setCreateOpen(true);
+                }}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                <Icon icon={PlusSignIcon} size={13} />
+                {t(m.newGoalButton)}
+              </Button>
+            </div>
+
+            <section className="flex flex-col gap-3">
+              <h2 className="text-xs font-medium text-muted-foreground">
+                {t(m.goalModalTemplatesLabel)}
+              </h2>
+              <div className="grid gap-3 md:grid-cols-3">
+                {[
+                  {
+                    index: 0,
+                    outcome: t(m.templateResearchOutcome),
+                    title: t(m.templateResearchTitle),
+                  },
+                  {
+                    index: 1,
+                    outcome: t(m.templateFollowupOutcome),
+                    title: t(m.templateFollowupTitle),
+                  },
+                  {
+                    index: 2,
+                    outcome: t(m.templateDeepWorkOutcome),
+                    title: t(m.templateDeepWorkTitle),
+                  },
+                ].map((tpl) => (
+                  <button
+                    className="group flex flex-col items-start justify-between gap-3 rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-border-hover hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    key={tpl.index}
+                    onClick={() => {
+                      setInitialTemplateIdx(tpl.index);
+                      setCreateOpen(true);
+                    }}
+                    type="button"
+                  >
+                    <div>
+                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                        0{tpl.index + 1}
+                      </span>
+                      <p className="mt-1 text-sm font-medium leading-snug text-foreground">
+                        {tpl.title}
+                      </p>
+                      <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                        {tpl.outcome}
+                      </p>
+                    </div>
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors group-hover:text-foreground">
+                      <Icon icon={PlusSignIcon} size={12} />
+                      {t(m.newGoalButton)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </section>
           </div>
         )}
       </div>
 
       {createOpen ? (
         <CreateGoalModal
+          initialTemplateIdx={initialTemplateIdx}
           isSubmitting={createGoal.isPending}
           onClose={() => setCreateOpen(false)}
           onSubmit={async (body) => {
@@ -1118,10 +1182,12 @@ function GoalInspectorPanel({
 }
 
 function CreateGoalModal({
+  initialTemplateIdx,
   isSubmitting,
   onClose,
   onSubmit,
 }: {
+  readonly initialTemplateIdx?: number | null;
   readonly isSubmitting: boolean;
   readonly onClose: () => void;
   readonly onSubmit: (
@@ -1131,18 +1197,6 @@ function CreateGoalModal({
   ) => Promise<void>;
 }) {
   const { t } = useTranslation();
-  const [title, setTitle] = useState("");
-  const [outcome, setOutcome] = useState("");
-  const [cadence, setCadence] = useState<PersonalGoalCadence>("weekly");
-  const [targetDate, setTargetDate] = useState("");
-  const [checkpointsText, setCheckpointsText] = useState("");
-  const [writePolicy, setWritePolicy] = useState(
-    t(m.boundaryWritePolicyDefault),
-  );
-  const [budgetCap, setBudgetCap] = useState("");
-  const [quietHours, setQuietHours] = useState(t(m.boundaryQuietHoursDefault));
-  const [lockContract, setLockContract] = useState(true);
-
   const templates = [
     {
       checkpoints: t(m.templateResearchCheckpoints),
@@ -1160,6 +1214,23 @@ function CreateGoalModal({
       title: t(m.templateDeepWorkTitle),
     },
   ];
+  const initialTemplate =
+    typeof initialTemplateIdx === "number"
+      ? templates[initialTemplateIdx]
+      : undefined;
+  const [title, setTitle] = useState(initialTemplate?.title ?? "");
+  const [outcome, setOutcome] = useState(initialTemplate?.outcome ?? "");
+  const [cadence, setCadence] = useState<PersonalGoalCadence>("weekly");
+  const [targetDate, setTargetDate] = useState("");
+  const [checkpointsText, setCheckpointsText] = useState(
+    initialTemplate?.checkpoints ?? "",
+  );
+  const [writePolicy, setWritePolicy] = useState(
+    t(m.boundaryWritePolicyDefault),
+  );
+  const [budgetCap, setBudgetCap] = useState("");
+  const [quietHours, setQuietHours] = useState(t(m.boundaryQuietHoursDefault));
+  const [lockContract, setLockContract] = useState(true);
 
   async function handleFormSubmit(event: FormEvent) {
     event.preventDefault();
@@ -1379,9 +1450,9 @@ function SummaryCell({
   readonly value: string;
 }) {
   return (
-    <div className="flex flex-col gap-0.5 bg-card px-4 py-3">
-      <dt className="text-[11px] text-muted-foreground">{label}</dt>
-      <dd className="text-lg font-medium tabular-nums text-foreground">
+    <div className="flex flex-col gap-1.5 px-4 py-2 first:pl-0">
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="text-[22px] leading-none font-medium tracking-[-0.02em] tabular-nums text-foreground">
         {value}
       </dd>
     </div>

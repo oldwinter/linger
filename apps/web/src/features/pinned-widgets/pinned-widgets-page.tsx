@@ -210,14 +210,14 @@ export function PinnedWidgetsPage() {
   const headerActions = (
     <div className="flex flex-wrap items-center gap-2">
       <span
-        className="inline-flex min-h-7 items-center rounded-full border border-border bg-muted/40 px-2.5 py-0.5 text-xs font-medium tabular-nums text-foreground"
+        className="inline-flex min-h-7 items-center rounded-md border border-border bg-muted/40 px-2.5 py-0.5 text-xs font-medium tabular-nums text-foreground"
         data-testid="pinned-widgets-cloud-quota"
       >
         {t(m.cloudQuota, { count: items.length, max: maxWidgets })}
       </span>
       {desktopState.available ? (
         <span
-          className="inline-flex min-h-7 items-center rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-xs font-medium tabular-nums text-primary"
+          className="inline-flex min-h-7 items-center rounded-md border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-xs font-medium tabular-nums text-primary"
           data-testid="pinned-widgets-desktop-quota"
         >
           {t(m.desktopQuota, { count: activeFloatingCount, max: maxDesktop })}
@@ -251,7 +251,6 @@ export function PinnedWidgetsPage() {
     <LibrarySubpageShell
       backLabel={t(m.backToLibrary)}
       backTo={`/t/${encodeURIComponent(tenantId)}/library`}
-      eyebrow={t(m.eyebrow)}
       headerActions={headerActions}
       maxWidthClassName="max-w-5xl"
       subtitle={t(m.pageSubtitle)}
@@ -304,11 +303,11 @@ export function PinnedWidgetsPage() {
         </div>
       ) : items.length === 0 ? (
         <section
-          className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border bg-card/40 px-6 py-14 text-center"
+          className="flex flex-col items-center justify-center rounded-2xl bg-card px-6 py-14 text-center shadow-outline"
           data-testid="pinned-widgets-empty"
         >
-          <div className="mb-3 flex size-11 items-center justify-center rounded-full border border-border bg-app-surface text-muted-foreground shadow-xs">
-            <Icon icon={PinIcon} size={20} />
+          <div className="mb-3 flex size-10 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+            <Icon icon={PinIcon} size={18} />
           </div>
           <h2 className="text-base font-semibold text-foreground">
             {t(m.emptyTitle)}
