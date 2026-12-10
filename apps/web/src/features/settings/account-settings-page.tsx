@@ -34,7 +34,6 @@ import {
   teamHubIdentityQueryKey,
   teamHubIdentityQueryOptions,
   teamHubSessionQueryKey,
-  tenantActorsQueryKey,
 } from "@/features/rooms/room-queries";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
@@ -55,11 +54,16 @@ import {
 import { accountSettingsMessages } from "./account-settings.messages";
 import { BrowserPreferencesSettings } from "./browser-preferences-settings";
 import { ChangeAccountDialog } from "./change-account-dialog";
-import { ChangeDisplayNameDialog } from "./change-display-name-dialog";
 import { ChangePasswordDialog } from "./change-password-dialog";
 import { DesktopNotificationsSettings } from "./desktop-notifications-settings";
-import { SettingsPageHeading } from "./settings-page-heading";
 import { settingsMessages } from "./settings.messages";
+import {
+  SettingRow,
+  SettingsCard,
+  SettingsPage,
+  SettingsSection,
+  settingsSurfaceClassName,
+} from "./settings-ui";
 
 const PrimaryNavCustomizerDialog = lazy(async () => ({
   default: (
@@ -92,23 +96,23 @@ function GeneralPreferencesSection() {
   }
 
   return (
-    <section className="flex flex-col gap-3">
-      <h2 className="text-base font-medium text-foreground">
-        {t(settingsMessages.preferences)}
-      </h2>
-      <div className="divide-y divide-border/50 overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs">
-        <div className="px-5 py-3.5">
-          <div className="flex min-h-9 flex-col justify-center gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <p
-              className="min-w-0 text-sm font-medium text-foreground"
-              id="interface-language"
-            >
-              {t(settingsMessages.interfaceLanguage)}
-            </p>
+    <SettingsSection title={t(settingsMessages.preferences)}>
+      <SettingsCard>
+        <SettingRow
+          description={
+            failed ? (
+              <span className="text-app-danger" role="alert">
+                {t(settingsMessages.languageUnavailable)}
+              </span>
+            ) : undefined
+          }
+          label={t(settingsMessages.interfaceLanguage)}
+        >
+          <div className="w-full sm:w-52">
             {/* Each language is named in itself, so it can be found from any other. */}
             <Select
               aria-label={t(settingsMessages.interfaceLanguage)}
-              className="h-9 w-full shrink-0 rounded-lg border border-border bg-card shadow-2xs hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring sm:w-44"
+              className="w-full"
               disabled={switching}
               onValueChange={choose}
               value={language}
@@ -120,21 +124,10 @@ function GeneralPreferencesSection() {
               ))}
             </Select>
           </div>
-          {failed ? (
-            <p
-              className="mt-3 text-xs text-(--app-status-danger-text)"
-              role="alert"
-            >
-              {t(settingsMessages.languageUnavailable)}
-            </p>
-          ) : null}
-        </div>
-        <DesktopPreventSleep
-          hint={null}
-          rowClassName="min-h-[52px] px-5 py-3.5"
-        />
-      </div>
-    </section>
+        </SettingRow>
+        <DesktopPreventSleep hint={null} />
+      </SettingsCard>
+    </SettingsSection>
   );
 }
 
@@ -151,20 +144,17 @@ export function AccountSettingsPage() {
   const accountQuery = useQuery(accountProfileQueryOptions(client, tenantId));
   const workspaceState = useDesktopLocalWorkspaceState();
   const hideCredentials = workspaceState !== "remote";
-  const [editNameOpen, setEditNameOpen] = useState(false);
   const [changeAccountOpen, setChangeAccountOpen] = useState(false);
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   return (
-    <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-8 pb-4">
-      <SettingsPageHeading title={t(settingsMessages.general)} />
-
+    <SettingsPage title={t(settingsMessages.general)}>
       {accountQuery.isPending ? (
         <div
           aria-busy="true"
           aria-label={t(accountSettingsMessages.loadingAccountProfile)}
-          className="rounded-2xl border border-border/60 bg-card p-6 shadow-xs"
+          className={cn(settingsSurfaceClassName, "p-6")}
           role="status"
         >
           <span className="sr-only">
@@ -193,10 +183,6 @@ export function AccountSettingsPage() {
             setStatusMessage(null);
             setChangePasswordOpen(true);
           }}
-          onEditNameClick={() => {
-            setStatusMessage(null);
-            setEditNameOpen(true);
-          }}
           tenantId={tenantId}
         />
       )}
@@ -220,34 +206,6 @@ export function AccountSettingsPage() {
       <DesktopNotificationsSettings accountId={accountId} />
 
       <BrowserPreferencesSettings />
-
-      {editNameOpen && accountQuery.data ? (
-        <ChangeDisplayNameDialog
-          currentName={accountQuery.data.name}
-          onClose={() => setEditNameOpen(false)}
-          onSaved={(next) => {
-            queryClient.setQueryData(accountProfileQueryKey(tenantId), next);
-            setStatusMessage(t(accountSettingsMessages.displayNameUpdated));
-            void Promise.all([
-              queryClient.invalidateQueries({
-                queryKey: teamHubIdentityQueryKey,
-              }),
-              queryClient.invalidateQueries({
-                queryKey: tenantActorsQueryKey(tenantId),
-              }),
-            ]);
-          }}
-          saveDisplayName={(name) =>
-            teamHubData(
-              client.api.PATCH("/v0/tenants/{tenantId}/account-profile", {
-                params: { path: { tenantId } },
-                body: { name },
-              }),
-            )
-          }
-        />
-      ) : null}
-
       {!hideCredentials && changeAccountOpen && accountQuery.data ? (
         <ChangeAccountDialog
           changeEmail={({ currentPassword, newEmail }) =>
@@ -306,7 +264,7 @@ export function AccountSettingsPage() {
           onClose={() => setChangePasswordOpen(false)}
         />
       ) : null}
-    </div>
+    </SettingsPage>
   );
 }
 

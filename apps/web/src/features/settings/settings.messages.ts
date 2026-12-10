@@ -12,11 +12,12 @@ export const settingsMessages = defineMessages("settings", {
   myRules: "My Rules",
   shortcuts: "Shortcuts",
   computers: "Computers",
+  channels: "Channels",
   models: "Models",
   systemModels: "Background models",
   phones: "Phones",
   voice: "Voice",
-  services: "Services",
+  services: "Third party",
   system: "System",
   about: "About",
   localAiLab: "Local AI Lab",
@@ -34,6 +35,6 @@ export const settingsMessages = defineMessages("settings", {
   interfaceLanguage: "Interface language",
   languageUnavailable:
     "That language could not be loaded. Check your connection and try again.",
-  saveDiagnostics: "Save diagnostics…",
+  saveDiagnostics: "Save diagnostics",
   saveDiagnosticsFailed: "Diagnostics could not be saved. Try again.",
 });

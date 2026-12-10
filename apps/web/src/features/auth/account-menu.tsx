@@ -8,13 +8,7 @@ import {
   Settings01Icon,
   Sun02Icon,
 } from "@hugeicons/core-free-icons";
-import {
-  lazy,
-  Suspense,
-  useEffect,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { useState, useSyncExternalStore } from "react";
 
 import {
   desktopDiagnostics,
@@ -123,21 +117,6 @@ function updatePresentation(
   }
 }
 
-const loadSleepRow = () =>
-  import("./account-menu-sleep-row").then((mod) => ({
-    default: mod.AccountMenuSleepRow,
-  }));
-
-const LazyAccountMenuSleepRow = lazy(loadSleepRow);
-
-function hasDesktopSettingsBridge(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof (window as { lingerDesktop?: { settings?: { get?: unknown } } })
-      .lingerDesktop?.settings?.get === "function"
-  );
-}
-
 export function settingsShortcutLabel(): string {
   const platform = desktopPlatform();
   return platform === "darwin" ||
@@ -187,14 +166,9 @@ export function AccountMenu({
     ? t(m.localWorkspace)
     : identity.account.email;
   const desktop = useDesktopUpdate();
-  const [hasSettings] = useState(hasDesktopSettingsBridge);
   const [diagnostics] = useState(desktopDiagnostics);
   const [savingDiagnostics, setSavingDiagnostics] = useState(false);
   const [diagnosticsFailed, setDiagnosticsFailed] = useState(false);
-
-  useEffect(() => {
-    if (hasSettings) void loadSleepRow();
-  }, [hasSettings]);
   const update = updatePresentation(
     desktop?.state,
     desktop?.hasBridge ?? false,
@@ -453,12 +427,6 @@ export function AccountMenu({
                 })}
               </div>
             </div>
-
-            {hasSettings ? (
-              <Suspense fallback={null}>
-                <LazyAccountMenuSleepRow />
-              </Suspense>
-            ) : null}
           </>
         )}
         iconClassName="flex size-4 shrink-0 items-center justify-center text-muted-foreground"

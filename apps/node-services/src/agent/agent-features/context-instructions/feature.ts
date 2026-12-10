@@ -37,6 +37,9 @@ export const createContextInstructionsFeature = (): FeatureDeclaration =>
                     ...(view.forkedFromMessageId !== undefined
                       ? { forkedFromMessageId: view.forkedFromMessageId }
                       : {}),
+                    ...(view.roomChannel !== undefined
+                      ? { roomChannel: view.roomChannel }
+                      : {}),
                   } as const);
           return assembleExecutionContextDeveloperInstructions({
             agentName: view.agent.name,

@@ -56,7 +56,7 @@ export function ComputerAppGrants({
   const items = Array.isArray(grants.data?.items) ? grants.data.items : [];
 
   return (
-    <div className="divide-y divide-border/60" ref={containerRef}>
+    <div className="divide-inset" ref={containerRef}>
       <div className="px-4 py-2.5">
         <h4 className="text-xs font-medium text-muted-foreground">
           {t(computersMessages.allowedDesktopApps)}

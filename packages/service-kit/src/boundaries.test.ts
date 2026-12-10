@@ -11,7 +11,11 @@ interface PackageManifest {
   dependencies?: Record<string, string>;
 }
 
-const NODE_ONLY_ENTRIES = new Set(["node.ts", "windows-private.ts"]);
+const NODE_ONLY_ENTRIES = new Set([
+  "channel-bridge.ts",
+  "node.ts",
+  "windows-private.ts",
+]);
 const NODE_BUILTINS = new Set([
   "assert",
   "buffer",

@@ -84,8 +84,10 @@ const fixture = async (
       openExternal?: (url: string) => Promise<void>;
       restartApp?: () => Promise<void>;
     };
+    withIMessage?: boolean;
   } = {},
 ) => {
+  const withIMessage = options.withIMessage ?? false;
   const permissionCalls: string[] = [];
   const permissions = {
     permissions: {
@@ -285,6 +287,12 @@ const fixture = async (
     webContents: () => webContents,
     show: vi.fn(),
   };
+  const imessage = {
+    ...stubModule("IMessage"),
+    refresh: vi.fn(async () => ({ enabled: false })),
+    set: vi.fn(() => ({ ok: true })),
+    act: vi.fn(async () => ({ enabled: false })),
+  };
   const bus = new EventBus();
   const language = new LanguageModule({
     systemLanguages: options.systemLanguages ?? (() => ["en-US"]),
@@ -313,6 +321,7 @@ const fixture = async (
           ]
         : []),
       local,
+      ...(withIMessage ? [imessage as never] : []),
       new DesktopIpcModule({
         defaultDisplayName: "Desk",
         ...(options.shellVersion ? { shellVersion: options.shellVersion } : {}),
@@ -332,6 +341,7 @@ const fixture = async (
         piPrewarmer,
         ...(options.changelog ? { changelog: options.changelog } : {}),
         ...(options.aboutHost ? { aboutHost: options.aboutHost } : {}),
+        imessage: withIMessage,
       }),
     ],
     { serverUrl: SERVER, ...options.config },
@@ -391,6 +401,7 @@ const fixture = async (
     piPrewarmer,
     permissionCalls,
     permissions,
+    imessage,
     language,
     local,
     power,
@@ -2171,6 +2182,54 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
       f.invoke(IPC.aboutRestartApp, "https://evil.example.com"),
     ).toThrow("Not allowed");
 
+    await f.host.stop("quit");
+  });
+});
+
+describe("DesktopIpcModule iMessage", () => {
+  it("registers no iMessage channels without the module", async () => {
+    const f = await fixture();
+    expect(handlers.has(IPC.imessageStatus)).toBe(false);
+    expect(handlers.has(IPC.imessageSet)).toBe(false);
+    await f.host.stop("quit");
+  });
+
+  it("rejects other origins and bad input", async () => {
+    const f = await fixture({}, { withIMessage: true });
+    const evil = "https://evil.example.com";
+    expect(() => f.invoke(IPC.imessageStatus, evil)).toThrow("Not allowed");
+    expect(() => f.invoke(IPC.imessageSet, evil, { enabled: true })).toThrow(
+      "Not allowed",
+    );
+    expect(() => f.invoke(IPC.imessageAct, evil, "retry_install")).toThrow(
+      "Not allowed",
+    );
+    expect(() =>
+      f.invoke(IPC.imessageSet, SERVER, { enabled: "yes" }),
+    ).toThrow();
+    expect(() => f.invoke(IPC.imessageSet, SERVER, { extra: 1 })).toThrow();
+    expect(() => f.invoke(IPC.imessageSet, SERVER, { handles: [1] })).toThrow();
+    expect(() => f.invoke(IPC.imessageAct, SERVER, "run_shell")).toThrow();
+    expect(f.imessage.set).not.toHaveBeenCalled();
+    expect(f.imessage.act).not.toHaveBeenCalled();
+    await f.host.stop("quit");
+  });
+
+  it("passes valid calls to the module and pushes its changes", async () => {
+    const f = await fixture({}, { withIMessage: true });
+    await f.invoke(IPC.imessageStatus);
+    expect(f.imessage.refresh).toHaveBeenCalledOnce();
+    f.invoke(IPC.imessageSet, SERVER, { enabled: true, handles: ["a@b.co"] });
+    expect(f.imessage.set).toHaveBeenCalledWith({
+      enabled: true,
+      handles: ["a@b.co"],
+    });
+    await f.invoke(IPC.imessageAct, SERVER, "request_automation");
+    expect(f.imessage.act).toHaveBeenCalledWith("request_automation");
+    f.bus.emit("imessage.changed", { enabled: true } as never);
+    expect(f.send).toHaveBeenLastCalledWith(IPC.imessageStatusEvent, {
+      enabled: true,
+    });
     await f.host.stop("quit");
   });
 });

@@ -55,17 +55,27 @@ func (s *Service) DeleteRoomInTx(ctx context.Context, tx pgx.Tx, accountID, room
 	if authority.Role != string(httpapi.Owner) {
 		return ErrRoomOwnerRequired
 	}
-	// Stealth /btw cabins are owner-disposable; active 1:1 Direct Rooms and
-	// standard Side Chats stay immutable until their peer Agent is retired.
+	// Stealth /btw cabins are owner-disposable; active 1:1 Direct Rooms,
+	// Channel Rooms, and standard Side Chats stay immutable until their peer
+	// Agent is retired.
 	if room.SideChatKind != "btw" {
-		if direct, err := queries.IsDirectRoom(ctx, roomID); err != nil {
+		direct, err := queries.IsDirectRoom(ctx, roomID)
+		if err != nil {
 			return err
-		} else if direct {
-			// A Direct Room is immutable because it is the one place a pair
-			// keeps talking. Once its peer Agent is gone the Room can never
-			// carry another message, and its owner is left with a dead entry
-			// no action could clear, so let them retire it. A live peer, and a
-			// Direct Room between two Humans, stay immutable.
+		}
+		channel := false
+		if !direct {
+			channel, err = queries.IsChannelRoom(ctx, roomID)
+			if err != nil {
+				return err
+			}
+		}
+		if direct || channel {
+			// A Direct or Channel Room is immutable while its peer Agent is live.
+			// Once its peer Agent is gone the Room can never carry another
+			// message, and its owner is left with a dead entry no action could
+			// clear, so let them retire it. A live peer, and a Direct Room
+			// between two Humans, stay immutable.
 			peerActive, peerErr := queries.DirectRoomPeerIsActive(ctx, roomID)
 			if peerErr != nil {
 				return peerErr

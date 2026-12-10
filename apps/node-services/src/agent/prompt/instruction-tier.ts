@@ -1,7 +1,7 @@
 /**
  * Prompt sizing tier for the Runtime's placed model context window:
  * - "minimal": up to 64K tokens (covers 16K-64K local models on 24 GB Apple Silicon),
- *   preserving identity, delivery, and strict rules with compact skill/memory budgets
+ *   preserving identity, delivery, core teamhub signatures, and strict rules
  * - "compact": up to 128K tokens, condensing prose while keeping detail
  * - "full": above 128K tokens or unknown context window (cloud frontier models)
  */

@@ -4,10 +4,14 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import {
+  inlineNameButtonClassName,
+  inlineNameInputClassName,
+} from "@/components/ui/inline-name";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { AvatarEditButton } from "@/features/rooms/members/avatar-edit-button";
 import {
@@ -25,11 +29,14 @@ import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
+import { cn } from "@/lib/cn";
+import { isImeComposition } from "@/lib/ime";
 
 import { accountProfileQueryKey } from "./account-profile-queries";
 import { accountSettingsMessages } from "./account-settings.messages";
 import background from "./profile-background.png";
 import { prepareProfileImage } from "./profile-image";
+import { settingsSurfaceClassName } from "./settings-ui";
 
 const DEFAULT_DISPLAY_NAMES = new Set(["owner", "admin"]);
 const DEFAULT_LOGIN_EMAIL = "admin@gmail.com";
@@ -48,21 +55,12 @@ export function isDefaultLoginEmail(email: string | null | undefined): boolean {
   );
 }
 
-function DefaultTag({ label }: { label: string }) {
-  return (
-    <span className="inline-flex h-[19px] shrink-0 items-center rounded border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-1.5 text-[11px] font-[470] leading-none text-[var(--app-status-warning-text)]">
-      {label}
-    </span>
-  );
-}
-
 export function AccountProfileHero({
   account,
   client,
   hideCredentials = false,
   onChangeAccountClick,
   onChangePasswordClick,
-  onEditNameClick,
   tenantId,
 }: {
   account: TeamHubAccountProfile;
@@ -70,7 +68,6 @@ export function AccountProfileHero({
   hideCredentials?: boolean;
   onChangeAccountClick: () => void;
   onChangePasswordClick: () => void;
-  onEditNameClick: () => void;
   tenantId: string;
 }) {
   const t = useT();
@@ -116,7 +113,30 @@ export function AccountProfileHero({
     },
   });
 
+  const accountName = typeof account?.name === "string" ? account.name : "";
+  const accountEmail = typeof account?.email === "string" ? account.email : "";
   const busy = processing || update.isPending;
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState(accountName);
+  const composingRef = useRef(false);
+  const editHintId = useId();
+
+  function startEditing() {
+    if (busy) return;
+    setName(accountName);
+    setEditing(true);
+    update.reset();
+  }
+
+  function saveName() {
+    const next = name.trim();
+    if (!next || next === accountName) {
+      setName(accountName);
+      setEditing(false);
+      return;
+    }
+    update.mutate({ name: next }, { onSuccess: () => setEditing(false) });
+  }
 
   async function upload(file: File | undefined, avatar: boolean) {
     if (!file) return;
@@ -139,9 +159,6 @@ export function AccountProfileHero({
     }
   }
 
-  const accountName = typeof account?.name === "string" ? account.name : "";
-  const accountEmail = typeof account?.email === "string" ? account.email : "";
-
   async function copyEmail() {
     if (!accountEmail) return;
     try {
@@ -158,13 +175,10 @@ export function AccountProfileHero({
     }, 1800);
   }
 
-  const showDefaultNameTag = isDefaultDisplayName(accountName);
-  const showDefaultEmailTag = isDefaultLoginEmail(accountEmail);
-
   return (
     <section
       aria-label={t(accountSettingsMessages.profileAppearance)}
-      className="overflow-hidden rounded-2xl border border-border bg-card shadow-[0_1px_2px_rgba(26,25,23,0.03),0_0_0_1px_rgba(26,25,23,0.015)]"
+      className={cn(settingsSurfaceClassName, "overflow-hidden")}
     >
       {/* Top cover band */}
       <div className="relative h-28 overflow-hidden border-b border-foreground/5 bg-muted">
@@ -214,24 +228,58 @@ export function AccountProfileHero({
           </div>
 
           <div className="min-w-0 flex-1 pt-3 pb-1.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2
-                className="min-w-0 max-w-full truncate text-xl font-[580] leading-[26px] tracking-[-0.02em] text-foreground"
-                title={accountName}
-              >
-                {accountName}
+            {/* Edited in place as an Agent's name is: Enter or leaving the
+                field saves, Escape cancels. */}
+            {editing ? (
+              <input
+                // eslint-disable-next-line jsx-a11y/no-autofocus -- the field replaces the name the person just opened
+                autoFocus
+                aria-label={t(accountSettingsMessages.profileDisplayName)}
+                className={`-ml-2 text-xl text-foreground ${inlineNameInputClassName}`}
+                disabled={busy}
+                maxLength={120}
+                onBlur={saveName}
+                onChange={(event) => setName(event.target.value)}
+                onCompositionEnd={() => {
+                  composingRef.current = false;
+                }}
+                onCompositionStart={() => {
+                  composingRef.current = true;
+                }}
+                onFocus={(event) => event.currentTarget.select()}
+                onKeyDown={(event) => {
+                  if (composingRef.current || isImeComposition(event)) return;
+                  if (event.key === "Enter") event.currentTarget.blur();
+                  if (event.key === "Escape") {
+                    setName(accountName);
+                    setEditing(false);
+                  }
+                }}
+                value={name}
+              />
+            ) : (
+              <h2 className="-ml-2 max-w-full text-xl text-foreground">
+                <button
+                  aria-describedby={editHintId}
+                  className={`text-left ${inlineNameButtonClassName}`}
+                  disabled={busy}
+                  // A mouse opens the field on double-click so a stray click
+                  // never does; keyboard activation reports no click count.
+                  onClick={(event) => {
+                    if (event.detail === 0) startEditing();
+                  }}
+                  onDoubleClick={startEditing}
+                  title={accountName}
+                  type="button"
+                >
+                  {accountName}
+                </button>
+                <span hidden id={editHintId}>
+                  {t(accountSettingsMessages.editName)}
+                </span>
               </h2>
-              {showDefaultNameTag ? (
-                <DefaultTag label={t(accountSettingsMessages.defaultTag)} />
-              ) : null}
-            </div>
+            )}
           </div>
-        </div>
-
-        <div className="flex shrink-0 justify-end sm:pb-1">
-          <Button disabled={busy} onClick={onEditNameClick}>
-            {t(accountSettingsMessages.editName)}
-          </Button>
         </div>
       </div>
 
@@ -271,9 +319,6 @@ export function AccountProfileHero({
                 >
                   {accountEmail}
                 </span>
-                {showDefaultEmailTag ? (
-                  <DefaultTag label={t(accountSettingsMessages.defaultTag)} />
-                ) : null}
               </div>
             </div>
             <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">

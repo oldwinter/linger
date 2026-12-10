@@ -1048,6 +1048,7 @@ SELECT EXISTS(
     AND r.tenant_id=$2::text
     AND (
       r.direct_agent_actor_id IS NOT NULL
+      OR r.channel_agent_actor_id IS NOT NULL
       OR (
         r.side_chat_of_room_id IS NOT NULL
         AND (r.side_chat_kind='standard' OR parent.direct_agent_actor_id IS NOT NULL)

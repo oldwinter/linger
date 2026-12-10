@@ -60,7 +60,8 @@ SELECT id, tenant_id, name, description, created_by_actor_id,
        team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
        side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
        archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override,
-       side_chat_kind, owner_human_actor_id, memory_excluded, mute_notifications
+       side_chat_kind, owner_human_actor_id, memory_excluded, mute_notifications,
+       channel_kind, channel_human_actor_id, channel_agent_actor_id
 FROM rooms
 WHERE id = $1::text AND deleted_at IS NULL
 `
@@ -102,6 +103,9 @@ func (q *Queries) GetRoomByID(ctx context.Context, id string) (Room, error) {
 		&i.OwnerHumanActorID,
 		&i.MemoryExcluded,
 		&i.MuteNotifications,
+		&i.ChannelKind,
+		&i.ChannelHumanActorID,
+		&i.ChannelAgentActorID,
 	)
 	return i, err
 }

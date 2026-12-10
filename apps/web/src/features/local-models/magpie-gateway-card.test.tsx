@@ -1073,7 +1073,7 @@ describe("ModelsPage Magpie placement without adding a 5th top-level tab", () =>
     expect(
       await screen.findByText("Route multiple subscriptions through Magpie"),
     ).toBeInTheDocument();
-    expect(await screen.findByText("gpt-5")).toBeInTheDocument();
+    expect(await screen.findByDisplayValue("gpt-5")).toBeInTheDocument();
     expect(
       screen.queryByRole("button", {
         name: "Or configure a single endpoint manually",

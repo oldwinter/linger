@@ -1368,15 +1368,15 @@ describe("VoiceSettingsPage", () => {
     expect(window.localStorage.getItem(deviceStorageKey(tenantId))).toBeNull();
   });
 
-  it("does not render a nested main landmark inside SettingsLayout", async () => {
+  it("renders a single main landmark via SettingsPage", async () => {
     const fixture = setupFixture();
     renderVoicePage(fixture);
 
     expect(
       await screen.findByRole("heading", { level: 1, name: "Voice" }),
     ).toBeVisible();
-    expect(screen.queryByRole("main")).toBeNull();
-    expect(document.querySelectorAll("main")).toHaveLength(0);
+    expect(screen.getByRole("main")).toBeVisible();
+    expect(document.querySelectorAll("main")).toHaveLength(1);
   });
 
   it("omits the advanced hardware section from Local voice settings", async () => {

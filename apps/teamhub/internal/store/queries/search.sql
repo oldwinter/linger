@@ -72,7 +72,8 @@ SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.se
        (r.parent_room_id IS NOT NULL)::boolean AS is_thread,
        coalesce(r.parent_room_id,'')::text AS parent_room_id,
        coalesce(r.root_message_id,'')::text AS root_message_id,
-       coalesce(r.archived_at, parent_room.archived_at)::timestamptz AS room_archived_at
+       coalesce(r.archived_at, parent_room.archived_at)::timestamptz AS room_archived_at,
+       coalesce(r.channel_kind,'')::text AS channel_kind
 FROM page
 JOIN messages m ON m.id=page.id
 JOIN rooms r ON r.id=m.room_id

@@ -776,6 +776,11 @@ function contextRecord(context: RuntimeContext): ExecutionContextRecord {
       throw new Error("Meta Context is missing trusted Room kind");
   } else if (roomKind !== undefined)
     throw new Error("Room kind is allowed only for a Meta Context");
+  const roomChannel =
+    ref.kind === "meta" &&
+    (context.room_channel === "imessage" || context.room_channel === "wechat")
+      ? context.room_channel
+      : undefined;
   const { task_skills: taskSkills, task_thinking_effort: taskThinkingEffort } =
     context;
   if (
@@ -796,6 +801,7 @@ function contextRecord(context: RuntimeContext): ExecutionContextRecord {
     ...(context.forked_from_message_id !== undefined
       ? { forkedFromMessageId: context.forked_from_message_id }
       : {}),
+    ...(roomChannel === undefined ? {} : { roomChannel }),
     ...(taskSkills === undefined
       ? {}
       : {

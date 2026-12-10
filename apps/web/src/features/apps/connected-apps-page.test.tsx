@@ -2129,7 +2129,7 @@ describe("Connected apps", () => {
     const unconfiguredSection = await screen.findByRole("region", {
       name: "Connector provider",
     });
-    expect(within(unconfiguredSection).getByText("Not set")).toBeVisible();
+    expect(within(unconfiguredSection).queryByText("Not set")).toBeNull();
     expect(
       within(unconfiguredSection).getByRole("button", { name: "Add key" }),
     ).toBeVisible();

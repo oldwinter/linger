@@ -117,11 +117,9 @@ export const localModelsMessages = defineMessages("localModels", {
   featuredSpotlightRegion: "Featured model: Inkling 2 Mini",
   featuredDismiss: "Dismiss featured model spotlight",
   featuredReadAnnouncement: "Read announcement",
-  featuredHuggingFace: "Hugging Face",
   featuredNotInCatalog:
     "Not in this computer's catalog yet. Update LingerX to get it.",
   recommended: "Recommended",
-  selectedModel: "Selected",
   fitsRightNow: "Fits right now",
   bestForThisMac: "Best for this Mac",
   bestForThisComputer: "Best for this computer",
@@ -171,7 +169,6 @@ export const localModelsMessages = defineMessages("localModels", {
   factOnDisk: "On disk",
   factDownload: "Download",
   factContext: "Context",
-  factEndpoint: "API address",
   showApiAddress: "Show API address",
   agentAccessPreparing: "Getting this model ready for Agents…",
   agentAccessUnavailable: "Agents can't use this model right now.",
@@ -398,14 +395,9 @@ export const localModelsMessages = defineMessages("localModels", {
   byokUrlInvalid: "Enter a full http(s) URL without query parameters.",
   byokOriginKeyHint:
     "For security, saved keys are only reused for the original endpoint host. Enter a key for the new host.",
-  byokEdit: "Edit",
-  byokChangeKey: "Change",
-  byokKeepSavedKey: "Keep saved",
-  byokKeyNotSet: "Not set",
-  byokKeySavedBadge: "Saved",
   byokShowSuggestions: "Show {label} suggestions",
   byokSuggestions: "{label} suggestions",
-  keySavedHint: "Saved. Leave blank to keep it.",
+  keySavedHint: "Saved",
   apiKey: "API key",
   byokShowApiKey: "Show API key",
   byokMaskApiKey: "Mask API key",
@@ -420,7 +412,6 @@ export const localModelsMessages = defineMessages("localModels", {
   byokTest: "Test",
   byokConnected: "Connected",
   byokCouldNotConnect: "Couldn't connect",
-  byokDismiss: "Dismiss",
   saveAndSwitch: "Save & Switch to BYOK",
 
   // Why an action on a model or a read of the page failed.

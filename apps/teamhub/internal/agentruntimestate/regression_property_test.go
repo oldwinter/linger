@@ -373,7 +373,7 @@ func TestPropertySharedTaskScopeSameSponsorDelegation(t *testing.T) {
 			if canonicalRef.Kind == "meta" && canonicalRef.RoomID != "" {
 				row.RoomKind = pgtype.Text{String: "collaboration", Valid: true}
 			}
-			converted, err := contextFromRowWithTaskMetadata(row, coordinators)
+			converted, err := contextFromRowWithTaskMetadata(row, coordinators, nil)
 			if err != nil {
 				t.Fatalf("contextFromRowWithTaskMetadata failed: %v", err)
 			}

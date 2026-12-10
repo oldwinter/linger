@@ -13,6 +13,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { accountSettingsMessages } from "./account-settings.messages";
+import { SettingsCard } from "./settings-ui";
 
 /** Composio serves its own mark the same way it serves connector logos. */
 const composioLogoUrl = "https://logos.composio.dev/api/composio";
@@ -31,15 +32,15 @@ export function ApiKeysSettings({
 
   const content = (
     <>
-      <div
-        className={
-          embedded
-            ? "divide-y divide-border/50 overflow-hidden rounded-xl border border-border bg-card"
-            : "divide-y divide-border/50 overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs"
-        }
-      >
-        <ComposioKeyRow embedded={embedded} onOpen={open} />
-      </div>
+      {embedded ? (
+        <div className="divide-y divide-border/50 overflow-hidden rounded-xl border border-border bg-card">
+          <ComposioKeyRow embedded={embedded} onOpen={open} />
+        </div>
+      ) : (
+        <SettingsCard>
+          <ComposioKeyRow embedded={embedded} onOpen={open} />
+        </SettingsCard>
+      )}
 
       {keySaved ? (
         <p
@@ -86,21 +87,17 @@ export function ApiKeysSettings({
   );
 }
 
-/** Where a server key comes from: its environment, a saved key, or nowhere. */
-function KeySourcePill({
-  source,
-}: {
-  source: "environment" | "stored" | "none";
-}) {
+/** Where a server key comes from; a missing key needs no label beside Add key. */
+function KeySourcePill({ source }: { source: "environment" | "stored" }) {
   const t = useT();
-  return source === "environment" ? (
-    <StatusPill>{t(accountSettingsMessages.keySetByServer)}</StatusPill>
-  ) : source === "stored" ? (
-    <StatusPill tone="success">
-      {t(accountSettingsMessages.keyActive)}
+  return (
+    <StatusPill>
+      {t(
+        source === "environment"
+          ? accountSettingsMessages.keySetByServer
+          : accountSettingsMessages.keyActive,
+      )}
     </StatusPill>
-  ) : (
-    <StatusPill>{t(accountSettingsMessages.keyNotSet)}</StatusPill>
   );
 }
 
@@ -129,9 +126,11 @@ function ComposioKeyRow({
         <div className="min-w-0 flex-1">
           <p className="flex flex-wrap items-center gap-2 text-sm text-foreground">
             Composio
-            {key ? <KeySourcePill source={key.source} /> : null}
+            {key && key.source !== "none" ? (
+              <KeySourcePill source={key.source} />
+            ) : null}
           </p>
-          <p className="mt-0.5 text-sm text-muted-foreground [overflow-wrap:anywhere]">
+          <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
             {detail}
           </p>
           {catalog.isError ? (
@@ -159,8 +158,8 @@ function ComposioKeyRow({
         <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
           <Button
             onClick={onOpen}
-            size={embedded ? "compact" : undefined}
-            tone={embedded && key.source === "stored" ? "secondary" : undefined}
+            size="compact"
+            tone={embedded && key.source === "stored" ? "secondary" : "subtle"}
           >
             {key.source === "stored"
               ? t(accountSettingsMessages.replaceKey)

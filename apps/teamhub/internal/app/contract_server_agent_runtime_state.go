@@ -849,6 +849,10 @@ func agentExecutionContextToContract(value agentruntimestate.Context) (teamhubin
 		forkedFrom := value.ForkedFromMessageID
 		result.ForkedFromMessageId = &forkedFrom
 	}
+	if value.RoomChannel != "" {
+		roomChannel := teamhubinternal.RoomChannel(value.RoomChannel)
+		result.RoomChannel = &roomChannel
+	}
 	if len(value.TaskSkills) > 0 {
 		skills := make([]teamhubinternal.AgentRuntimeTaskSkill, 0, len(value.TaskSkills))
 		for _, skill := range value.TaskSkills {

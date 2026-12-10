@@ -1711,6 +1711,21 @@ func TestPiMinimalSkillIndexFor16KContextWindow(t *testing.T) {
 		}
 	}
 
+	// Rollback (micro_prefix=false) restores legacy 16K cutoff so 32K passes --skill.
+	_, outcome = piCollect(t, h.start(t.Context(), "go", RunSpec{
+		AssignSessionID:    "compact-32k-rollback",
+		SystemPrompt:       staticPrefix,
+		ContextWindow:      32 * 1024,
+		DisableMicroPrefix: true,
+	}))
+	if outcome.Status != statusCompleted {
+		t.Fatalf("32K rollback run outcome = %+v", outcome)
+	}
+	argvBytes, _ = os.ReadFile(argv)
+	if !strings.Contains(string(argvBytes), "--skill\n"+filepath.Join(h.dir, ".agents", "skills")) {
+		t.Fatalf("32K rollback launch should pass --skill, got argv %q", argvBytes)
+	}
+
 	// Context window above 64K keeps --skill and omits the inline index.
 	_, outcome = piCollect(t, h.start(t.Context(), "go", RunSpec{
 		AssignSessionID: "compact-128k",
@@ -1768,5 +1783,29 @@ func TestPiDeferExternalMCPHelpers(t *testing.T) {
 	}
 	if !hasExternalMCPTarget(map[string]string{"computer": "http://127.0.0.1:1", "github": "http://127.0.0.1:2"}) {
 		t.Fatal("expected hasExternalMCPTarget == true when external MCP server is present")
+	}
+}
+
+func TestPiMinimalSkillIndexHonorsDisableMicroPrefix(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name               string
+		contextWindow      int
+		disableMicroPrefix bool
+		want               bool
+	}{
+		{name: "16K default", contextWindow: 16 * 1024, disableMicroPrefix: false, want: true},
+		{name: "16K rollback", contextWindow: 16 * 1024, disableMicroPrefix: true, want: true},
+		{name: "32K default", contextWindow: 32 * 1024, disableMicroPrefix: false, want: true},
+		{name: "32K rollback", contextWindow: 32 * 1024, disableMicroPrefix: true, want: false},
+		{name: "64K default", contextWindow: 64 * 1024, disableMicroPrefix: false, want: true},
+		{name: "64K rollback", contextWindow: 64 * 1024, disableMicroPrefix: true, want: false},
+		{name: "128K default", contextWindow: 128 * 1024, disableMicroPrefix: false, want: false},
+	}
+	for _, tc := range cases {
+		spec := RunSpec{ContextWindow: tc.contextWindow, DisableMicroPrefix: tc.disableMicroPrefix}
+		if got := usesMinimalSkillIndex(spec); got != tc.want {
+			t.Errorf("%s: usesMinimalSkillIndex = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

@@ -10,6 +10,7 @@ import type { RuntimeViewMapping } from "../executor/workspace.js";
 import type {
   ContextCompactionState,
   ExecutionContextRef,
+  MetaRoomChannel,
   MetaRoomKind,
   TaskSkill,
 } from "../executor/context-ref.js";
@@ -78,6 +79,7 @@ export interface FeatureContextView {
   readonly roomKind?: MetaRoomKind;
   readonly sideChatOfRoomId?: string;
   readonly forkedFromMessageId?: string;
+  readonly roomChannel?: MetaRoomChannel;
   readonly taskSkills?: readonly TaskSkill[];
   /** Deployment capabilities from the Agent Runtime configuration. */
   readonly capabilities: readonly AgentCapability[];

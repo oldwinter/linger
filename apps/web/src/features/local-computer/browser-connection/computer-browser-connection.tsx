@@ -9,7 +9,7 @@ import { useT } from "@/i18n/use-translation";
 
 import { ChromeBrandIcon } from "../computer-app-brand-icon";
 import { computersMessages } from "../computers.messages";
-import { ComputerRow, ProgressChip, RowMark, StatusDot } from "../computer-row";
+import { ComputerRow, RowMark, StatusDot } from "../computer-row";
 import { browserConnectionQueryOptions } from "./browser-connection-api";
 import {
   browserConnectionErrorMessage,
@@ -23,7 +23,10 @@ const BrowserConnectionDialog = lazy(() =>
   })),
 );
 
-/** One Local Computer's browser, as a summary chip or an Access row. */
+/**
+ * One Local Computer's browser: an Access summary that appears only once
+ * Chrome is connected, or the Access row that connects it.
+ */
 export function ComputerBrowserConnection({
   computerId,
   online,
@@ -33,7 +36,7 @@ export function ComputerBrowserConnection({
   computerId: string;
   online: boolean;
   tenantId: string;
-  variant: "chip" | "row";
+  variant: "row" | "summary";
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
@@ -58,36 +61,9 @@ export function ComputerBrowserConnection({
     </Suspense>
   ) : null;
 
-  if (variant === "chip") {
-    // A Personal Cloud Computer or outdated daemon has no supported Chrome
-    // bridge, so the hero chip stays hidden for unsupported states and waits
-    // for the first status response rather than appearing and then vanishing.
-    // After other errors or while the dialog is open, keep rendering so a
-    // refetch cannot unmount the dialog and trigger a mount/refetch loop.
-    const hideChip =
-      state === "unsupported" ||
-      unsupportedError ||
-      (online && status.isPending && !open && status.errorUpdateCount === 0);
-    if (hideChip && !dialog) return null;
-    return (
-      <>
-        {hideChip ? null : (
-          <ProgressChip
-            hint={
-              connected
-                ? t(computersMessages.agentsCanUseChrome)
-                : t(computersMessages.chromeOptional)
-            }
-            label={connected ? "Chrome" : t(computersMessages.connectChrome)}
-            leading={<ChromeBrandIcon active={online} size={14} />}
-            onClick={!online ? undefined : () => setOpen(true)}
-            state={connected ? "done" : "optional"}
-          />
-        )}
-        {dialog}
-      </>
-    );
-  }
+  // The summary only reports a connection; the Access row owns
+  // connecting, so not connecting never shows up as something to do.
+  if (variant === "summary") return connected ? " \u00b7 Chrome" : null;
 
   const hideRow = state === "unsupported";
   if (hideRow && !dialog) return null;

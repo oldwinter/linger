@@ -1,4 +1,8 @@
-import type { MetaRoomKind, TaskSkill } from "../../executor/context-ref.js";
+import type {
+  MetaRoomChannel,
+  MetaRoomKind,
+  TaskSkill,
+} from "../../executor/context-ref.js";
 import type {
   AgentRepresentedHuman,
   AgentSponsorIdentity,
@@ -60,12 +64,14 @@ export type ExecutionContextDeveloperInstructionsInput =
           readonly roomKind: MetaRoomKind;
           readonly sideChatOfRoomId?: string;
           readonly forkedFromMessageId?: string;
+          readonly roomChannel?: MetaRoomChannel;
           readonly taskId?: never;
         }
       | {
           readonly contextKind: "alter_ego";
           readonly roomId?: never;
           readonly roomKind?: never;
+          readonly roomChannel?: never;
           readonly taskId: string;
           readonly taskSkills?: readonly TaskSkill[];
         }
@@ -73,6 +79,7 @@ export type ExecutionContextDeveloperInstructionsInput =
           readonly contextKind: "document";
           readonly roomId?: never;
           readonly roomKind?: never;
+          readonly roomChannel?: never;
           readonly taskId?: never;
         }
     );
@@ -106,6 +113,9 @@ export function assembleExecutionContextDeveloperInstructions(
         : {}),
       ...(input.forkedFromMessageId !== undefined
         ? { forkedFromMessageId: input.forkedFromMessageId }
+        : {}),
+      ...(input.roomChannel !== undefined
+        ? { roomChannel: input.roomChannel }
         : {}),
       connectedApps: input.connectedApps,
       connectedAppKeys: input.connectedAppKeys,

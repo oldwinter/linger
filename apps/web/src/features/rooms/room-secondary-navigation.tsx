@@ -12,6 +12,7 @@ import {
   DragDropVerticalIcon,
   MessageMultiple01Icon,
   PinIcon,
+  PlusSignIcon,
   Search01Icon,
   TickDouble02Icon,
 } from "@hugeicons/core-free-icons";
@@ -58,7 +59,7 @@ import {
 } from "./relative-activity-time";
 import { latestShadowLine } from "./shadow-line";
 
-import { AgentCreateMenu } from "./agent-create-menu";
+import { AgentCreateMenu, navPlusButtonClass } from "./agent-create-menu";
 import {
   awayRecap,
   awayRecapVisible,
@@ -74,6 +75,7 @@ import type {
   TeamHubTenant,
 } from "@/features/teamhub/teamhub-types";
 
+import { ChannelBrandIcon } from "./channel-icon";
 import { ActorAvatar } from "./members/actor-avatar";
 import { useAgentAvatarRecord } from "./members/actor-avatar-image";
 import {
@@ -667,11 +669,19 @@ export function RoomSecondaryNavigation({
   const anotherMeRoom = rooms.find((room) => room.id === anotherMeRoomId);
   const allChats = rooms.filter(
     (room) =>
-      room.kind === "room" ||
-      (room.kind === "direct" &&
-        room.id !== anotherMeRoomId &&
-        room.direct_peer?.kind === "agent"),
+      !room.channel &&
+      (room.kind === "room" ||
+        (room.kind === "direct" &&
+          room.id !== anotherMeRoomId &&
+          room.direct_peer?.kind === "agent")),
   );
+  const channelRooms = rooms
+    .filter((room) => Boolean(room.channel) && visibleRoomIds.has(room.id))
+    .sort(
+      (left, right) =>
+        Date.parse(right.latest_message?.created_at ?? right.created_at) -
+        Date.parse(left.latest_message?.created_at ?? left.created_at),
+    );
   const chats = pinnedFirst(
     allChats
       .filter((room) => !room.archived_at)
@@ -1464,6 +1474,40 @@ export function RoomSecondaryNavigation({
                   );
                 })()
               : null}
+            <NavSection
+              action={
+                <Link
+                  aria-label={t(roomListMessages.connectChannel)}
+                  className={navPlusButtonClass}
+                  onClick={onCloseMobile}
+                  title={t(roomListMessages.connectChannel)}
+                  to={`/t/${tenant.id}/settings/channels`}
+                >
+                  <Icon icon={PlusSignIcon} size={16} />
+                </Link>
+              }
+              title={t(roomListMessages.channels)}
+            >
+              {channelRooms.map((room) => (
+                <NavRow active={room.id === activeRoomId} key={room.id}>
+                  <ChannelRoomLink
+                    active={room.id === activeRoomId}
+                    displayName={
+                      room.channel === "wechat"
+                        ? t(roomListMessages.channelWeChat)
+                        : room.channel === "imessage"
+                          ? t(roomListMessages.channelIMessage)
+                          : room.name
+                    }
+                    failed={failedRooms.has(room.id)}
+                    onNavigate={(event) => completeNavigation(event, room.id)}
+                    room={room}
+                    tenantId={tenant.id}
+                    working={runningRooms.has(room.id)}
+                  />
+                </NavRow>
+              ))}
+            </NavSection>
             <NavSection
               action={
                 <>
@@ -2927,6 +2971,49 @@ function RoomRowTitle({
         </span>
       ) : null}
     </span>
+  );
+}
+
+function ChannelRoomLink({
+  active,
+  displayName,
+  failed,
+  onNavigate,
+  room,
+  tenantId,
+  working,
+}: {
+  active: boolean;
+  displayName: string;
+  failed?: boolean;
+  onNavigate: (event: MouseEvent<HTMLAnchorElement>) => void;
+  room: TeamHubRoomListItem;
+  tenantId: string;
+  working: boolean;
+}) {
+  return (
+    <Link
+      aria-current={active ? "page" : undefined}
+      aria-label={displayName}
+      className={roomNavClass()}
+      onClick={onNavigate}
+      to={`/t/${tenantId}/rooms/${room.id}/chat`}
+    >
+      <ChannelBrandIcon
+        channel={room.channel ?? ""}
+        className="rounded-[10px]"
+        size={40}
+      />
+      <span className="min-w-0 flex-1 px-1">
+        <RoomRowTitle pinned={false}>{displayName}</RoomRowTitle>
+        {room.latest_message ? (
+          <span className="mt-0.5 block truncate text-xs leading-4 text-muted-foreground">
+            {markdownPlainText(room.latest_message.raw_message)}
+          </span>
+        ) : null}
+      </span>
+      <RoomRowStatus failed={failed} room={room} working={working} />
+    </Link>
   );
 }
 

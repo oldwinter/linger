@@ -1083,6 +1083,28 @@ type HerdrCoreTerminalAlert struct {
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 }
 
+type ImChannelBinding struct {
+	ID                string             `json:"id"`
+	TenantID          string             `json:"tenant_id"`
+	AccountID         string             `json:"account_id"`
+	HumanActorID      string             `json:"human_actor_id"`
+	Provider          string             `json:"provider"`
+	Enabled           bool               `json:"enabled"`
+	SealedCredentials []byte             `json:"sealed_credentials"`
+	ConfigJson        []byte             `json:"config_json"`
+	AdapterStateJson  []byte             `json:"adapter_state_json"`
+	OutboundRoomID    pgtype.Text        `json:"outbound_room_id"`
+	OutboundRoomSeq   int64              `json:"outbound_room_seq"`
+	PendingCardJson   []byte             `json:"pending_card_json"`
+	RuntimeStatus     string             `json:"runtime_status"`
+	RuntimeErrorCode  pgtype.Text        `json:"runtime_error_code"`
+	CooldownUntil     pgtype.Timestamptz `json:"cooldown_until"`
+	LastInboundAt     pgtype.Timestamptz `json:"last_inbound_at"`
+	LastOutboundAt    pgtype.Timestamptz `json:"last_outbound_at"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
 type LifeFlashbackDismissal struct {
 	TenantID      string             `json:"tenant_id"`
 	OwnerActorID  string             `json:"owner_actor_id"`
@@ -2009,6 +2031,9 @@ type Room struct {
 	OwnerHumanActorID        pgtype.Text        `json:"owner_human_actor_id"`
 	MemoryExcluded           bool               `json:"memory_excluded"`
 	MuteNotifications        bool               `json:"mute_notifications"`
+	ChannelKind              pgtype.Text        `json:"channel_kind"`
+	ChannelHumanActorID      pgtype.Text        `json:"channel_human_actor_id"`
+	ChannelAgentActorID      pgtype.Text        `json:"channel_agent_actor_id"`
 }
 
 type RoomAgentMessageCancellation struct {
