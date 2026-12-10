@@ -139,6 +139,7 @@ export function LocalComputerGate({
             <Button
               aria-expanded={cliStepsOpen}
               data-testid="gate-cli-toggle"
+              data-voice-close={cliStepsOpen ? "" : undefined}
               onClick={() => setCliStepsOpen((open) => !open)}
               size="compact"
               tone="secondary"
