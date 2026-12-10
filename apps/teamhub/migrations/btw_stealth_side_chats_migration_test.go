@@ -9,17 +9,17 @@ import (
 func TestBtwStealthSideChatsMigrationUpAndDown(t *testing.T) {
 	t.Parallel()
 
-	raw, err := os.ReadFile("00965_btw_stealth_side_chats.sql")
+	raw, err := os.ReadFile("00966_btw_stealth_side_chats.sql")
 	if err != nil {
-		t.Fatalf("read 00965_btw_stealth_side_chats.sql: %v", err)
+		t.Fatalf("read 00966_btw_stealth_side_chats.sql: %v", err)
 	}
 	content := string(raw)
 	upPart, downPart, ok := strings.Cut(content, "-- +goose Down")
 	if !ok {
-		t.Fatal("00965_btw_stealth_side_chats.sql missing -- +goose Down section")
+		t.Fatal("00966_btw_stealth_side_chats.sql missing -- +goose Down section")
 	}
 	if !strings.Contains(upPart, "-- +goose Up") {
-		t.Fatal("00965_btw_stealth_side_chats.sql missing -- +goose Up header")
+		t.Fatal("00966_btw_stealth_side_chats.sql missing -- +goose Up header")
 	}
 
 	for _, col := range []string{
