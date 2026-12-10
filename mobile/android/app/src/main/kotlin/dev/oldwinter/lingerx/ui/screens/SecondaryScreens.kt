@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -76,6 +77,7 @@ import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownTabItem
 import dev.oldwinter.lingerx.ui.components.TownTextField
@@ -157,7 +159,8 @@ fun WorkScreen(
         modifier = modifier
             .fillMaxSize()
             .background(colors.canvasFlush)
-            .statusBarsPadding(),
+            .statusBarsPadding()
+            .then(if (TownTheme.adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier),
     ) {
         Row(
             modifier = Modifier
@@ -202,31 +205,38 @@ fun WorkScreen(
             },
         )
 
-        when (activeSegment) {
-            "routines" -> WorkRoutinesSegment(
-                ui = ui,
-                controller = controller,
-                availableRooms = availableRooms,
-                modifier = Modifier.weight(1f),
-            )
+        TownReadableContainer(
+            maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            when (activeSegment) {
+                "routines" -> WorkRoutinesSegment(
+                    ui = ui,
+                    controller = controller,
+                    availableRooms = availableRooms,
+                    modifier = Modifier.fillMaxSize(),
+                )
 
-            "pocket" -> WorkPocketSegment(
-                ui = ui,
-                controller = controller,
-                onOpenRoom = onOpenRoom,
-                modifier = Modifier.weight(1f),
-            )
+                "pocket" -> WorkPocketSegment(
+                    ui = ui,
+                    controller = controller,
+                    onOpenRoom = onOpenRoom,
+                    modifier = Modifier.fillMaxSize(),
+                )
 
-            else -> WorkIssuesSegment(
-                ui = ui,
-                controller = controller,
-                availableActors = availableActors,
-                availableRooms = availableRooms,
-                actorAvatars = actorAvatars,
-                currentActorId = currentActorId,
-                onOpenRoom = onOpenRoom,
-                modifier = Modifier.weight(1f),
-            )
+                else -> WorkIssuesSegment(
+                    ui = ui,
+                    controller = controller,
+                    availableActors = availableActors,
+                    availableRooms = availableRooms,
+                    actorAvatars = actorAvatars,
+                    currentActorId = currentActorId,
+                    onOpenRoom = onOpenRoom,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
     }
 }
@@ -285,7 +295,8 @@ fun LibraryScreen(
         modifier = modifier
             .fillMaxSize()
             .background(colors.canvasFlush)
-            .statusBarsPadding(),
+            .statusBarsPadding()
+            .then(if (TownTheme.adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier),
     ) {
         Row(
             modifier = Modifier
@@ -326,20 +337,27 @@ fun LibraryScreen(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
         } else if (activeTab == "memory") {
-            LibraryMemoryTab(
-                controller = effectiveWikiMemory,
+            TownReadableContainer(
+                maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
-            )
+            ) {
+                LibraryMemoryTab(
+                    controller = effectiveWikiMemory,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         } else if (activeTab == "agents") {
             if (scope.agents.isEmpty()) {
                 LibraryEmptyState(modifier = Modifier.weight(1f).fillMaxWidth())
             } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentPadding = PaddingValues(vertical = 6.dp),
+                TownReadableContainer(
+                    maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 6.dp),
+                    ) {
                     itemsIndexed(
                         items = scope.agents,
                         key = { _, ag -> ag.actor.id },
@@ -393,17 +411,23 @@ fun LibraryScreen(
                         }
                     }
                 }
+                }
             }
         } else if (docsController != null) {
-            LibraryDocsTab(
-                controller = docsController,
-                rooms = rooms,
-                fallbackDocs = docs,
-                onOpenDocument = onOpenDocument,
+            TownReadableContainer(
+                maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-            )
+            ) {
+                LibraryDocsTab(
+                    controller = docsController,
+                    rooms = rooms,
+                    fallbackDocs = docs,
+                    onOpenDocument = onOpenDocument,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         } else {
             if (docs.isEmpty()) {
                 LibraryEmptyState(modifier = Modifier.weight(1f).fillMaxWidth())

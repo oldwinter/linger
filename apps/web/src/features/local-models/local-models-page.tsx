@@ -31,6 +31,7 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { ComputeMeshSection } from "@/features/local-computer/compute-mesh-section";
 import { relativeTime } from "@/features/local-computer/computer-relative-time";
 import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
@@ -106,17 +107,21 @@ import {
 import { localModelsMessages as m } from "./local-models.messages";
 import {
   actOnLocalComputerModel,
+  actOnLocalComputerMultimodal,
   invalidateOfflineComputer,
   localModelActionMutationKey,
   localModelsQueryKey,
   localModelsQueryOptions,
   localModelsRefreshMutationKey,
+  localMultimodalActionMutationKey,
+  localMultimodalStatusQueryKey,
   localMultimodalStatusQueryOptions,
   refreshLocalComputerModels,
   type LocalModelAction,
   type LocalModelActionInput,
   type LocalModelsRefreshAccepted,
   type LocalModelsView,
+  type LocalMultimodalActionRequest,
 } from "./local-models-queries";
 import {
   blockedReason,
@@ -149,6 +154,8 @@ import {
   SubscriptionPanel,
 } from "./subscription-panel";
 import {
+  getTakenOverRuntimes,
+  isMagpieActive,
   localGatewayQueryKey,
   localGatewayQueryOptions,
   shouldPromoteMagpieBanner,
@@ -623,10 +630,33 @@ function ComputerModels({
   }, [piIntentReason, triggerPiPrewarm]);
   const computerName =
     displayName ?? view?.computer?.display_name ?? t(m.thisComputer);
+  const gatewayView = localGateway.data;
+  const gatewaySupported = Boolean(
+    hasOwnedSource &&
+    gatewayView &&
+    gatewayView.supported !== false &&
+    (gatewayView.status || !gatewayView.online),
+  );
+  const magpieActive = Boolean(hasOwnedSource && isMagpieActive(gatewayView));
+  const magpieTakenOverRuntimes = useMemo(
+    () =>
+      magpieActive
+        ? getTakenOverRuntimes(gatewayView?.status)
+        : new Set<string>(),
+    [gatewayView?.status, magpieActive],
+  );
+  const magpieReadyNotActive = Boolean(
+    hasOwnedSource &&
+    !magpieActive &&
+    gatewayView?.supported !== false &&
+    gatewayView?.status?.probe?.ready,
+  );
   const { feedback, switcher } = useModelSourceSwitch({
     computerId,
     computerName,
     currentStatus: status,
+    magpieActive,
+    magpieTakenOverRuntimes,
     offline,
     tenantId,
   });
@@ -823,19 +853,29 @@ function ComputerModels({
   const showHeaderUtilities = Boolean(view?.available) && shownTab === "local";
   const showTabsSkeleton =
     !status && hasOwnedSource && !offline && source.isPending;
-  const gatewayView = localGateway.data;
-  const gatewaySupported = Boolean(
-    hasOwnedSource &&
-    gatewayView &&
-    gatewayView.supported !== false &&
-    (gatewayView.status || !gatewayView.online),
-  );
   const promoteGatewayBanner = Boolean(
     hasOwnedSource && shouldPromoteMagpieBanner(gatewayView),
   );
   const showByokGatewayOnboarding = Boolean(
     gatewaySupported && !promoteGatewayBanner,
   );
+  const showByokTab = Boolean(
+    !magpieActive ||
+    shownTab === "byok" ||
+    requestedTab === "byok" ||
+    status?.mode === "byok" ||
+    status?.byok?.configured ||
+    hasUnsavedByokChanges,
+  );
+  const magpieTakenOverRuntimeLabels = Array.from(magpieTakenOverRuntimes)
+    .map((runtime) =>
+      Object.hasOwn(modelSourceRuntimeLabels, runtime)
+        ? modelSourceRuntimeLabels[
+            runtime as keyof typeof modelSourceRuntimeLabels
+          ]
+        : runtime,
+    )
+    .filter(Boolean);
 
   const unsavedDialogOpen =
     byokNavigationBlocker.state === "blocked" || pendingComputerAction !== null;
@@ -937,10 +977,15 @@ function ComputerModels({
                 active={status.mode}
                 activeSummary={
                   resolvedSubscription?.activeRuntimeReady
-                    ? activeSourceLabel(status, t)
+                    ? activeSourceLabel(status, t, {
+                        magpieActive,
+                        magpieTakenOverRuntimes,
+                      })
                     : undefined
                 }
+                magpieActive={magpieActive}
                 onChange={changeTab}
+                showByokTab={showByokTab}
                 value={shownTab}
               />
             ) : (
@@ -1051,8 +1096,22 @@ function ComputerModels({
                   disabled={switching || offline}
                   onOpenGuide={() => changeTab("byok")}
                 />
+              ) : magpieActive && !showByokTab ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-muted-foreground">
+                  <span>{t(m.magpieDirectByokEntry)}</span>
+                  <button
+                    className="font-medium text-app-link underline-offset-2 hover:underline disabled:pointer-events-none disabled:opacity-50"
+                    disabled={switching || offline}
+                    onClick={() => changeTab("byok")}
+                    type="button"
+                  >
+                    {t(m.magpieDirectByokAction)}
+                  </button>
+                </div>
               ) : null
             }
+            magpieActive={magpieActive}
+            magpieTakenOverRuntimes={magpieTakenOverRuntimes}
             offline={offline}
             status={status}
             switcher={switcher}
@@ -1072,7 +1131,23 @@ function ComputerModels({
               />
             </Notice>
           ) : null}
-          {shownTab === "byok" && status.mode === "subscription" ? (
+          {shownTab === "byok" && magpieActive ? (
+            <div className="mt-5">
+              <FormFeedback tone="info">
+                {magpieTakenOverRuntimeLabels.length > 0
+                  ? t(m.byokMagpieActiveNotice, {
+                      runtimes: joinList(magpieTakenOverRuntimeLabels, t),
+                    })
+                  : t(m.byokMagpieActiveNoticeGeneric)}
+              </FormFeedback>
+            </div>
+          ) : shownTab === "byok" && magpieReadyNotActive ? (
+            <div className="mt-5">
+              <FormFeedback tone="info">
+                {t(m.byokMagpieReadyNotice)}
+              </FormFeedback>
+            </div>
+          ) : shownTab === "byok" && status.mode === "subscription" ? (
             <div className="mt-6">
               <FormFeedback tone="info">
                 {t(m.subscriptionNotice, {
@@ -1097,7 +1172,7 @@ function ComputerModels({
             />
           ) : null}
           <ByokPanel
-            collapsibleManual={showByokGatewayOnboarding}
+            collapsibleManual={gatewaySupported}
             computerId={computerId}
             disabled={switching || offline}
             draft={activeByokDraft}
@@ -1122,7 +1197,7 @@ function ComputerModels({
             offline={offline}
             tenantId={tenantId}
           />
-          {status?.mode === "subscription" ? (
+          {status?.mode === "subscription" && !magpieActive ? (
             <div className="mt-5">
               <FormFeedback tone="info">
                 {t(m.subscriptionNotice, {
@@ -1383,6 +1458,42 @@ function Library({
   const multimodalStatusQuery = useQuery({
     ...localMultimodalStatusQueryOptions(client, tenantId, computerId),
     enabled: Boolean(view.available && hasUnifiedMultimodalHost(view)),
+  });
+  const [multimodalError, setMultimodalError] = useState<string | null>(null);
+  const [multimodalPendingKey, setMultimodalPendingKey] = useState<
+    string | null
+  >(null);
+  const multimodalAction = useMutation({
+    mutationFn: (request: LocalMultimodalActionRequest) =>
+      actOnLocalComputerMultimodal(client, tenantId, computerId, request),
+    mutationKey: localMultimodalActionMutationKey(tenantId, computerId),
+    onError: (error) => {
+      const reason =
+        error instanceof TeamHubError && error.message.trim()
+          ? error.message.trim()
+          : null;
+      setMultimodalError(
+        reason
+          ? t(m.multimodalManageActionFailed, { reason })
+          : t(m.multimodalManageFallbackError),
+      );
+    },
+    onMutate: (request) => {
+      setMultimodalError(null);
+      setMultimodalPendingKey(`${request.target_type}:${request.target_id}`);
+    },
+    onSettled: () => {
+      setMultimodalPendingKey(null);
+      void queryClient.invalidateQueries({
+        queryKey: localMultimodalStatusQueryKey(tenantId, computerId),
+      });
+    },
+    onSuccess: (response) => {
+      queryClient.setQueryData(
+        localMultimodalStatusQueryKey(tenantId, computerId),
+        response.status,
+      );
+    },
   });
   const find = (modelId: string) =>
     entries.find((entry) => entry.model.id === modelId);
@@ -2130,9 +2241,21 @@ function Library({
             </section>
           ) : null}
           <MultimodalBudgetSection
+            actionError={multimodalError}
             liveStatus={multimodalStatusQuery.data}
+            offline={offline}
+            onManageAction={(request) => multimodalAction.mutate(request)}
+            pendingTargetKey={multimodalPendingKey}
+            readOnly={readOnly}
             view={view}
           />
+          <div className="mt-6">
+            <ComputeMeshSection
+              computerId={computerId}
+              online={!offline}
+              teamHubApi={client.api}
+            />
+          </div>
           {failure ? (
             <div className="mt-6">
               <FormFeedback tone="danger">

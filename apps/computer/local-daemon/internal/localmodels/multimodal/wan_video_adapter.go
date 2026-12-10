@@ -194,9 +194,13 @@ type WanVideoConfig struct {
 	BinaryPath string
 	// ModelDir optionally names the local converted Wan2.1-T2V-1.3B MLX weights
 	// directory passed to `--model-dir` (for example via
-	// LINGER_LOCAL_MEDIA_WAN_MODEL_DIR). When empty, conventional local model
-	// directories are probed before falling back to preset.UpstreamModel.
+	// LINGER_LOCAL_MEDIA_WAN_MODEL_DIR). When empty, managed multimodal weights
+	// and conventional local model directories are probed before falling back to
+	// preset.UpstreamModel.
 	ModelDir string
+	// ModelBaseDir optionally names the root directory where managed mlx-video
+	// weights live (<ModelBaseDir>/multimodal/mlx-video/Wan2.1-T2V-1.3B).
+	ModelBaseDir string
 	// BaseURL optionally attaches to an already-running loopback HTTP worker
 	// (strictly 127.0.0.1 / localhost / ::1 with explicit port). Leave empty
 	// for one-shot managed CLI execution that exits immediately after rendering.
@@ -567,6 +571,12 @@ func (a *WanVideoAdapter) ResolveBinary() (string, error) {
 func (a *WanVideoAdapter) resolveModelDir(preset VideoPreset) string {
 	if configured := strings.TrimSpace(a.cfg.ModelDir); configured != "" {
 		return configured
+	}
+	if baseDir := strings.TrimSpace(a.cfg.ModelBaseDir); baseDir != "" {
+		managed := filepath.Join(filepath.Clean(baseDir), "multimodal", "mlx-video", "Wan2.1-T2V-1.3B")
+		if info, statErr := os.Lstat(managed); statErr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+			return managed
+		}
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		for _, candidate := range []string{

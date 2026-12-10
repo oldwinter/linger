@@ -77,15 +77,33 @@ LIMIT 1;
 
 -- name: SetDelegatedTaskStatus :execrows
 -- A Meta input or stop changes a Task outside the Worker lease, so it
--- releases any lease and makes the Task due at once.
+-- releases any lease and makes the Task due at once. Stopping a waiting Task
+-- also leaves waiting and clears its stale wait metadata so it cannot remain
+-- wedged in a waiting+canceled state.
 UPDATE work_items
 SET task_execution_status=sqlc.arg(next_status)::text,
     task_execution_reason_code=sqlc.narg(reason_code)::text,
-    state=CASE WHEN sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved') THEN 'in_progress' ELSE state END,
+    state=CASE
+        WHEN sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved') THEN 'in_progress'
+        WHEN sqlc.arg(next_status)::text='canceled' AND state='waiting' THEN 'in_progress'
+        ELSE state
+    END,
     resolution=CASE WHEN sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE resolution END,
-    wait_reason=CASE WHEN sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE wait_reason END,
-    wake_source=CASE WHEN sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE wake_source END,
-    snoozed_until=CASE WHEN sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE snoozed_until END,
+    wait_reason=CASE
+        WHEN (sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved'))
+          OR (sqlc.arg(next_status)::text='canceled' AND state='waiting') THEN NULL
+        ELSE wait_reason
+    END,
+    wake_source=CASE
+        WHEN (sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved'))
+          OR (sqlc.arg(next_status)::text='canceled' AND state='waiting') THEN NULL
+        ELSE wake_source
+    END,
+    snoozed_until=CASE
+        WHEN (sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved'))
+          OR (sqlc.arg(next_status)::text='canceled' AND state='waiting') THEN NULL
+        ELSE snoozed_until
+    END,
     task_execution_revision=task_execution_revision+1,
     task_execution_updated_at=clock_timestamp(),
     task_next_reconcile_at=clock_timestamp(),

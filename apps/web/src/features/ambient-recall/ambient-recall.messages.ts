@@ -32,12 +32,11 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
   sentinelMasterLabel: "Enable Ambient Sentinel",
   sentinelMasterDescription:
     "Stays off by default. Turn on only the local sources you want watched.",
-  sentinelPreviewNotice:
-    "Experimental preview: background desktop watchers are still being connected. Rules you add here are compiled and saved locally for when watchers go live.",
   sentinelPause: "Pause",
   sentinelResume: "Resume",
   sentinelSourcesHeading: "Signal Sources",
-  sentinelSourcesMeta: "{active} of 4 enabled",
+  sentinelSourcesMeta: "{active} of {total} enabled",
+  sourceUnavailableBadge: "Not yet available",
   sourceClipboardTitle: "Clipboard Watcher",
   sourceClipboardDescription:
     "Debounced text diffing. Automatically skips empty, oversized, secret, and password-manager copies.",

@@ -399,9 +399,17 @@ func BuildSnapshot(input SnapshotInput) httpapi.LiveStudioSnapshotResponse {
 		lookAroundByAgent[id] = sig
 	}
 
-	// Group WorkItems per associated visible agent.
+	// Group WorkItems per associated visible agent and track resolved IDs so
+	// historical failed runs from already-closed Tasks do not stick an agent
+	// in error state.
 	workItemsByAgent := make(map[string][]WorkItemSignal)
+	resolvedWorkItemIDs := make(map[string]struct{})
 	for _, wi := range input.WorkItems {
+		if wi.State == "resolved" {
+			if id := strings.TrimSpace(wi.ID); id != "" {
+				resolvedWorkItemIDs[id] = struct{}{}
+			}
+		}
 		targets := workItemVisibleAgents(wi, visibleAgents)
 		for _, actorID := range targets {
 			workItemsByAgent[actorID] = append(workItemsByAgent[actorID], wi)
@@ -470,6 +478,11 @@ func BuildSnapshot(input SnapshotInput) httpapi.LiveStudioSnapshotResponse {
 			case "canceled":
 				streakTerminated = true
 			case "failed":
+				if wiID := strings.TrimSpace(run.WorkItemID); wiID != "" {
+					if _, resolved := resolvedWorkItemIDs[wiID]; resolved {
+						continue
+					}
+				}
 				if run.QuotaRateLimited {
 					if !streakTerminated && quotaRunSignal == nil && runTS.After(now.Add(-taskexecution.DefaultQuotaResumeBackoff)) {
 						resetAt := ParseQuotaResetTime(run.ErrorMessage)
@@ -535,7 +548,7 @@ func BuildSnapshot(input SnapshotInput) httpapi.LiveStudioSnapshotResponse {
 				}
 				continue
 			}
-			if wi.State == "in_progress" || wi.TaskExecutionStatus == "running" {
+			if wi.TaskExecutionStatus == "running" || (wi.State == "in_progress" && strings.TrimSpace(wi.TaskExecutionStatus) == "") {
 				if activeWorkItem == nil {
 					copyWI := wi
 					activeWorkItem = &copyWI
@@ -585,6 +598,14 @@ func BuildSnapshot(input SnapshotInput) httpapi.LiveStudioSnapshotResponse {
 		}
 
 		// Combine quota signals (explicit pool/workitem/run).
+		// Drop stale WorkItem-derived quota waits when the agent is already
+		// running a live turn or has completed a newer successful run after
+		// the quota pause, matching failedWorkItem's recency semantics.
+		if quotaWorkItemSignal != nil {
+			if activeRun != nil || (!latestSucceededRunAt.IsZero() && latestSucceededRunAt.After(quotaWorkItemSignal.OccurredAt)) {
+				quotaWorkItemSignal = nil
+			}
+		}
 		var quotaSig *QuotaWaitSignal
 		if explicit, ok := quotaByAgent[actorID]; ok {
 			copyExplicit := explicit
@@ -1421,6 +1442,9 @@ func isWithinTTL(now, occurredAt time.Time, ttl time.Duration) bool {
 }
 
 func isWorkItemQuotaWaiting(wi WorkItemSignal) bool {
+	if wi.TaskExecutionStatus == "canceled" {
+		return false
+	}
 	if wi.TaskExecutionReasonCode == taskexecution.QuotaStopReasonCode {
 		return true
 	}

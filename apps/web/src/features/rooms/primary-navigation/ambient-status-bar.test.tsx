@@ -330,4 +330,90 @@ describe("AmbientStatusBar", () => {
     expect(badge).toHaveAttribute("data-urgency", "ambient");
     expect(badge).not.toHaveClass("bg-(--app-unread)");
   });
+
+  it("surfaces away recap and catch-up reminders on the right side and lets users dismiss the recap", async () => {
+    window.localStorage.clear();
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
+      failed_room_ids: [],
+      running_room_ids: [],
+      running_tasks: [],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      counts: {
+        approval_requests: 0,
+        blocked_work_items: 0,
+        failed_tasks: 0,
+        total: 0,
+        unread_mentions: 0,
+      },
+      items: [],
+    }));
+
+    const roomsWithUnread = runtime.seed.rooms.map((room, index) =>
+      index === 0
+        ? {
+            ...room,
+            latest_message: {
+              ...(room.latest_message ?? {
+                author: {
+                  display_name: "Alice",
+                  id: "actor-alice",
+                  kind: "human" as const,
+                  tenant_id: "tenant-northstar",
+                },
+                id: "msg-away-1",
+                raw_message: "Checking in",
+                room_seq: 9,
+              }),
+              created_at: "2026-12-10T01:00:00Z",
+            },
+            unread_mention_count: 0,
+            unread_message_count: 12,
+          }
+        : {
+            ...room,
+            unread_mention_count: 0,
+            unread_message_count: 0,
+          },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <AmbientStatusBar
+              accountId="acct-test"
+              onOpenActionCenter={vi.fn()}
+              rooms={roomsWithUnread}
+              tenantId="tenant-northstar"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const awayRecap = await screen.findByTestId("status-bar-away-recap");
+    expect(awayRecap).toHaveTextContent("12 new messages");
+    const recapLink = awayRecap.querySelector("a");
+    expect(recapLink).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/rooms/catch-up",
+    );
+
+    fireEvent.click(screen.getByTestId("status-bar-dismiss-recap"));
+    expect(screen.queryByTestId("status-bar-away-recap")).toBeNull();
+    const catchUp = screen.getByTestId("status-bar-catch-up");
+    expect(catchUp).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/rooms/catch-up",
+    );
+  });
 });

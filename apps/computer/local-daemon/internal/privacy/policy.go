@@ -26,8 +26,8 @@ const (
 	// PolicyModeStrict blocks both high-risk and critical findings and pseudonymizes
 	// lower-risk personal/network identifiers.
 	PolicyModeStrict PolicyMode = "strict"
-	// PolicyModePermissive pseudonymizes all detected findings unless explicitly listed
-	// in BlockCategories.
+	// PolicyModePermissive pseudonymizes all detected findings instead of blocking
+	// high-risk categories such as PRIVATE_KEY, CONTRACT, or SOURCE_CODE.
 	PolicyModePermissive PolicyMode = "permissive"
 )
 
@@ -193,7 +193,7 @@ func (e *PolicyEngine) Evaluate(findings []Finding) PolicyDecision {
 		}
 	}
 
-	if cfg.MaxHighRiskBeforeBlock > 0 && highRiskCount >= cfg.MaxHighRiskBeforeBlock {
+	if cfg.Mode != PolicyModePermissive && cfg.MaxHighRiskBeforeBlock > 0 && highRiskCount >= cfg.MaxHighRiskBeforeBlock {
 		return PolicyDecision{
 			Action:           ActionBlock,
 			Findings:         activeFindings,
@@ -258,6 +258,9 @@ func (e *PolicyEngine) ApplyDecision(decision PolicyDecision, choice DecisionCho
 }
 
 func shouldBlockFinding(mode PolicyMode, f Finding, blockSet map[EntityCategory]struct{}) bool {
+	if mode == PolicyModePermissive {
+		return false
+	}
 	if _, explicitlyBlocked := blockSet[f.Category]; explicitlyBlocked {
 		return true
 	}
@@ -266,8 +269,6 @@ func shouldBlockFinding(mode PolicyMode, f Finding, blockSet map[EntityCategory]
 		return riskRank(f.Risk) >= riskRank(RiskHigh)
 	case PolicyModeStandard:
 		return riskRank(f.Risk) >= riskRank(RiskCritical)
-	case PolicyModePermissive:
-		return false
 	default:
 		return riskRank(f.Risk) >= riskRank(RiskCritical)
 	}

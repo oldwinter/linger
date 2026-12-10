@@ -2,6 +2,7 @@ import {
   Alert02Icon,
   Analytics01Icon,
   BookOpen01Icon,
+  Delete02Icon,
   Notification01Icon,
   NotificationOff01Icon,
   PinIcon,
@@ -49,6 +50,8 @@ export interface MeetingCoachSidebarProps {
   readonly state: MeetingCoachStateSnapshot;
   readonly isUpdating?: boolean;
   readonly errorMessage?: string | null;
+  readonly compact?: boolean;
+  readonly onReset?: () => Promise<void> | void;
   readonly onToggleQuietMode: (quietMode: boolean) => Promise<void> | void;
   readonly onTogglePinCard: (
     cardId: string,
@@ -101,8 +104,10 @@ function categoryMeta(
  * Questions), and one-click pin-to-notes actions.
  */
 export function MeetingCoachSidebar({
+  compact = false,
   errorMessage,
   isUpdating = false,
+  onReset,
   onTogglePinCard,
   onToggleQuietMode,
   state,
@@ -130,33 +135,56 @@ export function MeetingCoachSidebar({
   return (
     <aside
       aria-label={t(m.coachHeading)}
-      className="flex flex-col gap-3.5 rounded-xl border border-app-border bg-app-surface p-4 shadow-sm"
+      className={cn(
+        "flex flex-col gap-3.5",
+        compact
+          ? "min-w-0"
+          : "rounded-xl border border-app-border bg-app-surface p-4 shadow-sm",
+      )}
       data-voice-companion-section="meeting-coach-sidebar"
     >
-      {/* Header + Quiet / Active toggle */}
+      {/* Header + Clear + Quiet / Active toggle */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
+        <div className="min-w-0">
           <h2 className="text-sm font-semibold text-app-ink">
             {t(m.coachHeading)}
           </h2>
           <p className="text-xs text-app-muted">{t(m.coachSubtitle)}</p>
         </div>
 
-        <Button
-          aria-pressed={state.quietMode}
-          disabled={isUpdating}
-          onClick={() => {
-            void onToggleQuietMode(!state.quietMode);
-          }}
-          size="compact"
-          tone={state.quietMode ? "secondary" : "subtle"}
-        >
-          <Icon
-            icon={state.quietMode ? NotificationOff01Icon : Notification01Icon}
-            size={14}
-          />
-          {state.quietMode ? t(m.coachModeQuiet) : t(m.coachModeActive)}
-        </Button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {onReset ? (
+            <Button
+              aria-label={t(m.coachResetAriaLabel)}
+              disabled={isUpdating}
+              onClick={() => {
+                void onReset();
+              }}
+              size="compact"
+              tone="ghost"
+            >
+              <Icon icon={Delete02Icon} size={14} />
+              {t(m.coachResetButton)}
+            </Button>
+          ) : null}
+          <Button
+            aria-pressed={state.quietMode}
+            disabled={isUpdating}
+            onClick={() => {
+              void onToggleQuietMode(!state.quietMode);
+            }}
+            size="compact"
+            tone={state.quietMode ? "secondary" : "subtle"}
+          >
+            <Icon
+              icon={
+                state.quietMode ? NotificationOff01Icon : Notification01Icon
+              }
+              size={14}
+            />
+            {state.quietMode ? t(m.coachModeQuiet) : t(m.coachModeActive)}
+          </Button>
+        </div>
       </div>
 
       {state.quietMode ? (

@@ -83,6 +83,7 @@ export const BUNDLE_INPUT_SPECS = Object.freeze({
       "packages/document-files",
       "packages/document-model",
       "packages/knowledge-format",
+      "packages/localmodels-multimodal",
       "packages/secguard-go",
       "packages/service-kit",
       "contracts/generated/go",

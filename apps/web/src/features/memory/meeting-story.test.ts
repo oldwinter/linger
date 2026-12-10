@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
+
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { meetingStoryBeats, storySentence } from "./meeting-story";
 
@@ -25,6 +28,18 @@ describe("meetingStoryBeats", () => {
       "You finished: The design review.",
       "You talked about Release plan.",
       "Still open: Send the notes.",
+    ]);
+  });
+
+  it("localizes meeting story sentences in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    onTestFinished(() => resetLanguageForTest());
+    const words = zhCN.memorySubpages;
+    expect(meetingStoryBeats(markdown).map(storySentence)).toEqual([
+      words.storyBeatDecision.replace("{text}", "Ship the Friday release."),
+      words.storyBeatFinished.replace("{text}", "The design review."),
+      words.storyBeatScene.replace("{text}", "Release plan"),
+      words.storyBeatOpen.replace("{text}", "Send the notes."),
     ]);
   });
 });

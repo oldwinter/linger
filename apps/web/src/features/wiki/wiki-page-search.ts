@@ -137,6 +137,9 @@ export function mergeWikiSearchResults(options: MergeWikiSearchOptions): {
   const defaultOrder = options.collectionOrder ?? [
     "projects",
     "topics",
+    "adrs",
+    "runbooks",
+    "ideas",
     "contacts",
     "clients",
   ];

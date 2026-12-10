@@ -57,6 +57,7 @@ import {
   deriveMagpieCardState,
   fetchLocalGatewayStatus,
   formatMagpieAttributionId,
+  getTakenOverRuntimes,
   handshakeDelayForAttempt,
   isExternalGatewayPiModel,
   isLocalLibraryPiModel,
@@ -305,20 +306,10 @@ export function MagpieGatewayCard({
     );
   }, [agentsQuery.data?.items, computerId]);
 
-  const takenOverRuntimeSet = useMemo(() => {
-    const runtimes = new Set<string>(
-      Array.isArray(status?.taken_over_runtimes)
-        ? status.taken_over_runtimes
-        : [],
-    );
-    const caps = Array.isArray(status?.capabilities) ? status.capabilities : [];
-    for (const capability of caps) {
-      if (capability?.taken_over && capability.runtime) {
-        runtimes.add(capability.runtime);
-      }
-    }
-    return runtimes;
-  }, [status?.capabilities, status?.taken_over_runtimes]);
+  const takenOverRuntimeSet = useMemo(
+    () => getTakenOverRuntimes(status),
+    [status],
+  );
 
   const eligibleRuntimeSet = useMemo(() => {
     const runtimes = new Set<string>();

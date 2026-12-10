@@ -50,6 +50,7 @@ JOIN active_room_members membership
  AND membership.actor_id=caller.id
 LEFT JOIN room_events event ON event.room_id=r.id
 WHERE r.id=$1 AND room_actor_participating(r.id,caller.id)
+  AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
 GROUP BY r.id;
 
 -- name: ListRoomEventsForAccount :many
@@ -76,6 +77,7 @@ WHERE e.room_id=$1
       ON membership.actor_id=caller.id
      AND membership.room_id=collaboration_membership_room_id(r.id)
     WHERE caller.tenant_id=r.tenant_id AND caller.account_id=$2 AND caller.kind='human'
+      AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
       AND room_actor_participating(r.id,caller.id)
   )
   AND e.room_seq > $3 AND e.room_seq <= $4
@@ -106,9 +108,26 @@ WHERE r.id = ANY(sqlc.arg(room_ids)::text[])
       ON membership.actor_id=caller.id
      AND membership.room_id=collaboration_membership_room_id(r.id)
     WHERE caller.tenant_id=r.tenant_id AND caller.account_id=sqlc.arg(account_id)::text AND caller.kind='human'
+      AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
       AND room_actor_participating(r.id,caller.id)
   )
 ORDER BY r.id;
 
 -- name: ListRoomTenants :many
 SELECT id, tenant_id FROM rooms WHERE id = ANY(sqlc.arg(room_ids)::text[]);
+
+-- name: ListRoomRealtimeVisibilities :many
+-- Resolves each Room's Tenant and whether realtime invalidation hints must stay
+-- private to a single /btw cabin owner Account.
+SELECT r.id,
+       r.tenant_id,
+       (r.side_chat_kind = 'btw')::boolean AS is_btw,
+       CASE
+         WHEN r.side_chat_kind = 'btw' THEN coalesce(owner_actor.account_id, '')
+         ELSE ''
+       END::text AS btw_owner_account_id
+FROM rooms r
+LEFT JOIN actors owner_actor
+  ON owner_actor.id = r.owner_human_actor_id
+ AND owner_actor.tenant_id = r.tenant_id
+WHERE r.id = ANY(sqlc.arg(room_ids)::text[]);

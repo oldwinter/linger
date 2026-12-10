@@ -9,7 +9,7 @@ import type {
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
 import { wikiCollections } from "@/features/wiki/wiki-display-state";
-import { type Translate, translate } from "@/i18n/language";
+import { type Translate, formatLocale, translate } from "@/i18n/language";
 
 import { jumpMessages as m } from "./jump.messages";
 
@@ -41,6 +41,8 @@ function roomTitle(room: TeamHubRoomListItem, anotherMeRoomId?: string) {
 export function buildMeetingJumpPlaces(
   meetings: readonly TeamHubMemoryEntry[],
   tenantId: string,
+  t: Translate = translate,
+  locale: string = formatLocale(),
 ): JumpPlace[] {
   return meetings
     .flatMap((entry) => {
@@ -53,7 +55,7 @@ export function buildMeetingJumpPlaces(
             detail: entry.meeting.recording_filename,
             id: `meeting-${entry.id}`,
             path: meetingPath(tenantId, entry.id),
-            title: formatMeetingWhen(when.date, when.time),
+            title: formatMeetingWhen(when.date, when.time, t, locale),
           },
         },
       ];
@@ -170,10 +172,10 @@ export function buildCoreProductPlaces(
         "\u8bb0\u5fc6",
       ],
       path: tenantPath(tenantId, "/library/wiki"),
-      title: "Wiki",
+      title: t(m.placeWikiTitle),
     },
     ...Object.entries(wikiCollections).map(([id, words]) => ({
-      detail: "Wiki",
+      detail: t(m.placeWikiTitle),
       id: `wiki-${id}`,
       keywords: WIKI_COLLECTION_KEYWORDS[id] ?? [id],
       path: tenantPath(tenantId, `/library/wiki/${id}`),
@@ -307,12 +309,14 @@ export function buildCoreProductPlaces(
  */
 export function buildJumpPlaces({
   anotherMeRoomId,
+  locale = formatLocale(),
   meetings,
   rooms,
   t = translate,
   tenantId,
 }: {
   anotherMeRoomId?: string;
+  locale?: string;
   meetings: readonly TeamHubMemoryEntry[];
   rooms: readonly TeamHubRoomListItem[];
   t?: Translate;
@@ -336,7 +340,7 @@ export function buildJumpPlaces({
     });
   return [
     ...roomPlaces,
-    ...buildMeetingJumpPlaces(meetings, tenantId),
+    ...buildMeetingJumpPlaces(meetings, tenantId, t, locale),
     ...buildCoreProductPlaces(tenantId, t),
   ];
 }

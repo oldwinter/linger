@@ -231,6 +231,15 @@ func (s *Service) TransitionForHuman(ctx context.Context, accountID, workItemID,
 	if err != nil {
 		return Result[Item]{}, err
 	}
+	if command.item.State == "waiting" && normalized.State != "waiting" {
+		if _, err := command.queries.FinishActiveQuotaResetRemindersForTask(ctx, store.FinishActiveQuotaResetRemindersForTaskParams{
+			Detail:   "task transitioned out of waiting state",
+			TenantID: command.item.TenantID,
+			TaskID:   workItemID,
+		}); err != nil {
+			return Result[Item]{}, err
+		}
+	}
 	if err := document.RecomputeTaskAllActorAccess(
 		ctx, command.tx, command.item.TenantID, workItemID, command.actor.ID,
 	); err != nil {
@@ -294,6 +303,15 @@ func (s *Service) SetArchivedForHuman(ctx context.Context, accountID, workItemID
 	if command.item.Kind == "task" {
 		if err := agentruntimestate.ReconcileAlterEgoContextsForTaskArchive(ctx, command.queries, workItemID, archived); err != nil {
 			return Result[Item]{}, err
+		}
+		if archived && command.item.State == "waiting" {
+			if _, err := command.queries.FinishActiveQuotaResetRemindersForTask(ctx, store.FinishActiveQuotaResetRemindersForTaskParams{
+				Detail:   "task archived while waiting for quota reset",
+				TenantID: command.item.TenantID,
+				TaskID:   workItemID,
+			}); err != nil {
+				return Result[Item]{}, err
+			}
 		}
 	}
 	if err := document.RecomputeTaskAllActorAccess(

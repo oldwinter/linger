@@ -39,6 +39,7 @@ JOIN rooms room
  AND room.deleted_at IS NULL
  AND room.deletion_started_at IS NULL
  AND room.archived_at IS NULL
+ AND NOT room.mute_notifications
 LEFT JOIN rooms parent_room
   ON parent_room.id = room.parent_room_id
  AND parent_room.deleted_at IS NULL
@@ -54,7 +55,7 @@ LEFT JOIN needs_you_inbox_snoozes snooze
  AND snooze.item_kind = 'decision'
  AND snooze.item_id = decision.id
 WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
-  AND (parent_room.id IS NULL OR parent_room.archived_at IS NULL)
+  AND (parent_room.id IS NULL OR (parent_room.archived_at IS NULL AND NOT parent_room.mute_notifications))
   AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
   AND (decision.expires_at IS NULL OR decision.expires_at > sqlc.arg(now)::timestamptz)
   AND decision.kind = ANY (ARRAY[
@@ -110,6 +111,16 @@ WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
   AND wi.archived_at IS NULL
   AND wi.state <> 'resolved'
   AND (wi.state = 'waiting' OR wi.task_execution_status = 'waiting_for_approval')
+  AND NOT EXISTS (
+      SELECT 1
+      FROM work_item_room_links muted_link
+      JOIN rooms muted_room
+        ON muted_room.id = muted_link.room_id
+       AND muted_room.tenant_id = muted_link.tenant_id
+      WHERE muted_link.work_item_id = wi.id
+        AND muted_link.link_type = 'origin'
+        AND muted_room.mute_notifications
+  )
   AND (
       wi.created_by_actor_id = sqlc.arg(caller_actor_id)::text
       OR EXISTS (
@@ -173,6 +184,7 @@ JOIN rooms room
  AND room.deleted_at IS NULL
  AND room.deletion_started_at IS NULL
  AND room.archived_at IS NULL
+ AND NOT room.mute_notifications
 LEFT JOIN rooms parent_room
   ON parent_room.id = room.parent_room_id
  AND parent_room.deleted_at IS NULL
@@ -183,7 +195,7 @@ LEFT JOIN agent_registrations registration
   ON registration.actor_id = decision.requested_by_actor_id
  AND registration.tenant_id = decision.tenant_id
 WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
-  AND (parent_room.id IS NULL OR parent_room.archived_at IS NULL)
+  AND (parent_room.id IS NULL OR (parent_room.archived_at IS NULL AND NOT parent_room.mute_notifications))
   AND decision.alter_ego_task_id = ANY(sqlc.arg(task_ids)::text[])
   AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
   AND (decision.expires_at IS NULL OR decision.expires_at > sqlc.arg(now)::timestamptz)
@@ -326,6 +338,7 @@ WITH decision_counts AS (
      AND room.deleted_at IS NULL
      AND room.deletion_started_at IS NULL
      AND room.archived_at IS NULL
+     AND NOT room.mute_notifications
     LEFT JOIN rooms parent_room
       ON parent_room.id = room.parent_room_id
      AND parent_room.deleted_at IS NULL
@@ -341,7 +354,7 @@ WITH decision_counts AS (
      AND snooze.item_kind = 'decision'
      AND snooze.item_id = decision.id
     WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
-      AND (parent_room.id IS NULL OR parent_room.archived_at IS NULL)
+      AND (parent_room.id IS NULL OR (parent_room.archived_at IS NULL AND NOT parent_room.mute_notifications))
       AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
       AND (decision.expires_at IS NULL OR decision.expires_at > sqlc.arg(now)::timestamptz)
       AND decision.kind = ANY (ARRAY[
@@ -379,6 +392,16 @@ work_item_counts AS (
       AND wi.archived_at IS NULL
       AND wi.state <> 'resolved'
       AND (wi.state = 'waiting' OR wi.task_execution_status = 'waiting_for_approval')
+      AND NOT EXISTS (
+          SELECT 1
+          FROM work_item_room_links muted_link
+          JOIN rooms muted_room
+            ON muted_room.id = muted_link.room_id
+           AND muted_room.tenant_id = muted_link.tenant_id
+          WHERE muted_link.work_item_id = wi.id
+            AND muted_link.link_type = 'origin'
+            AND muted_room.mute_notifications
+      )
       AND (
           wi.created_by_actor_id = sqlc.arg(caller_actor_id)::text
           OR EXISTS (

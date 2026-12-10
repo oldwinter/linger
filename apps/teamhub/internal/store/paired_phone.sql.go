@@ -205,7 +205,8 @@ WHERE e.event_id = $1 AND e.event_type = 'message.created'
   AND r.deleted_at IS NULL
   AND r.archived_at IS NULL
   AND NOT r.quick_ask_ephemeral
-  AND (parent_room.id IS NULL OR parent_room.archived_at IS NULL)
+  AND NOT r.mute_notifications
+  AND (parent_room.id IS NULL OR (parent_room.archived_at IS NULL AND NOT parent_room.mute_notifications))
 `
 
 type GetMobilePushMessageRow struct {
@@ -374,6 +375,16 @@ JOIN actors human ON human.account_id = p.account_id AND human.kind = 'human'
 LEFT JOIN room_member_states state ON state.room_id = $1::text AND state.actor_id = human.id
 WHERE human.tenant_id = $2::text AND p.removed_at IS NULL AND p.approved_at IS NOT NULL
   AND p.push_grant IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1
+    FROM rooms muted_room
+    LEFT JOIN rooms muted_parent
+      ON muted_parent.id = muted_room.parent_room_id
+     AND muted_parent.tenant_id = muted_room.tenant_id
+    WHERE muted_room.id = $1::text
+      AND muted_room.tenant_id = $2::text
+      AND (muted_room.mute_notifications OR COALESCE(muted_parent.mute_notifications, false))
+  )
 `
 
 type ListPushTargetsForRoomParams struct {

@@ -347,7 +347,7 @@ export function AgentPackageTrialModal({
       }
     >
       <div
-        className="flex flex-col gap-3"
+        className="flex flex-col gap-3 px-5 pt-1 pb-2"
         data-testid="agent-package-trial-modal"
       >
         {/* Blind-box identity header + zero-permission guarantee strip */}

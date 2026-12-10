@@ -169,6 +169,9 @@ dependencies {
     implementation(libs.androidx.biometric)
     implementation(libs.androidx.fragment.ktx)
 
+    // Foldable hinge & posture detection (book / tabletop / cover transitions, zero GMS).
+    implementation(libs.androidx.window)
+
     // Native LiveKit WebRTC SDK for Live Voice microphone streaming (16 KB ELF aligned).
     implementation(libs.livekit.android)
 

@@ -8902,6 +8902,19 @@ export async function signInWithLocalIdentity(
   return { email };
 }
 
+// Mints a dedicated owner session cookie via POST /v0/local/session after
+// proving TeamHub holds this installation's identity key for server.origin.
+export async function mintLocalIdentitySessionCookie(
+  server: LocalServerIdentity,
+  fetcher: typeof fetch = fetch,
+): Promise<string | undefined> {
+  const { cookies } = await requestLocalSession(server, fetcher);
+  const sessionCookie = cookies.find(
+    (cookie) => cookie.name === "teamhub_session" && cookie.value.length > 0,
+  );
+  return sessionCookie?.value;
+}
+
 // Queries the verified local TeamHub server for its current owner email using
 // a short-lived local-identity session and immediately revokes that session.
 export async function fetchLocalOwnerEmail(

@@ -89,4 +89,44 @@ func TestPolicyEngineThreeTiersAndDecisionCard(t *testing.T) {
 			t.Fatalf("expected threshold block, got %+v", decision)
 		}
 	})
+
+	t.Run("permissive mode pseudonymizes instead of blocking even when block_categories includes high-risk categories", func(t *testing.T) {
+		cfg := DefaultPolicyConfig()
+		cfg.Mode = PolicyModePermissive
+		cfg.MaxHighRiskBeforeBlock = 1
+		permissive := NewPolicyEngine(cfg)
+
+		findings := []Finding{
+			{Start: 0, End: 40, Category: CategoryPrivateKey, Risk: RiskCritical, Value: "-----BEGIN PRIVATE KEY-----"},
+			{Start: 42, End: 70, Category: CategoryContract, Risk: RiskHigh, Value: "Master Services Agreement"},
+			{Start: 72, End: 100, Category: CategorySourceCode, Risk: RiskHigh, Value: "func secret() {}"},
+			{Start: 102, End: 124, Category: CategoryAPIKey, Risk: RiskHigh, Value: "sk-1234567890123456789"},
+		}
+		decision := permissive.Evaluate(findings)
+		if decision.Action != ActionPseudonymize {
+			t.Fatalf("permissive mode got action=%s reason=%s, want pseudonymize", decision.Action, decision.Reason)
+		}
+		if len(decision.BlockedFindings) != 0 {
+			t.Fatalf("permissive mode expected 0 blocked findings, got %d", len(decision.BlockedFindings))
+		}
+		if len(decision.MaskedCandidates) != len(findings) {
+			t.Fatalf("permissive mode masked candidates=%d, want %d", len(decision.MaskedCandidates), len(findings))
+		}
+	})
+
+	t.Run("standard and strict modes continue honoring explicit block_categories", func(t *testing.T) {
+		for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModeStrict} {
+			cfg := DefaultPolicyConfig()
+			cfg.Mode = mode
+			cfg.BlockCategories = []EntityCategory{CategoryPrivateKey, CategoryContract, CategorySourceCode, CategoryEmail}
+			eng := NewPolicyEngine(cfg)
+
+			decision := eng.Evaluate([]Finding{
+				{Start: 0, End: 14, Category: CategoryEmail, Risk: RiskMedium, Value: "ceo@acme.local"},
+			})
+			if decision.Action != ActionBlock {
+				t.Fatalf("%s mode expected explicit block_category EMAIL to block, got %s", mode, decision.Action)
+			}
+		}
+	})
 }

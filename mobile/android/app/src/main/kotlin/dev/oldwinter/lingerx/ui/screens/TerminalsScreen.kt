@@ -72,6 +72,7 @@ import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
 import dev.oldwinter.lingerx.ui.components.TownTabItem
@@ -88,6 +89,8 @@ fun TerminalsScreen(
     onOpenDetail: (address: String, computerId: String) -> Unit,
     onOpenConnect: () -> Unit,
     modifier: Modifier = Modifier,
+    selectedAddress: String? = null,
+    showBackButton: Boolean = true,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -140,18 +143,25 @@ fun TerminalsScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 6.dp, end = 12.dp, top = 6.dp, bottom = 4.dp),
+                .padding(
+                    start = if (showBackButton) 6.dp else 16.dp,
+                    end = 12.dp,
+                    top = 6.dp,
+                    bottom = 4.dp,
+                ),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            TownCompactIconButton(
-                iconRes = R.drawable.ic_town_back,
-                contentDescription = stringResource(R.string.common_close),
-                onClick = {
-                    haptics?.tick()
-                    onBack()
-                },
-            )
+            if (showBackButton) {
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_back,
+                    contentDescription = stringResource(R.string.common_close),
+                    onClick = {
+                        haptics?.tick()
+                        onBack()
+                    },
+                )
+            }
             Text(
                 text = stringResource(R.string.terminals_title),
                 style = TownTheme.typography.subScreenTitle.copy(fontSize = 19.sp),
@@ -324,10 +334,11 @@ fun TerminalsScreen(
                 }
 
                 else -> {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
-                    ) {
+                    TownReadableContainer(modifier = Modifier.fillMaxSize()) {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
+                        ) {
                         if (!listState.syncError.isNullOrBlank()) {
                             item(key = "terminals_sync_error") {
                                 Row(
@@ -375,6 +386,7 @@ fun TerminalsScreen(
                         ) { index, term ->
                             TerminalCardRow(
                                 terminal = term,
+                                selected = selectedAddress == term.address,
                                 onClick = {
                                     haptics?.tick()
                                     onOpenDetail(term.address, listState.selectedComputerId)
@@ -384,6 +396,7 @@ fun TerminalsScreen(
                                 TownHairline(startInset = 16.dp, endInset = 16.dp)
                             }
                         }
+                    }
                     }
                 }
             }
@@ -661,6 +674,7 @@ private fun CoreSummaryStrip(
 @Composable
 private fun TerminalCardRow(
     terminal: TerminalItemDto,
+    selected: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = TownTheme.colors
@@ -668,13 +682,29 @@ private fun TerminalCardRow(
     val machineText = terminal.resolvedMachine.ifBlank { localLabel }
     val (statusLabel, statusDot) = terminalStatusPresentation(terminal)
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+            .background(if (selected) colors.selectedRow else colors.canvasFlush),
     ) {
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(vertical = 8.dp)
+                    .width(2.5.dp)
+                    .height(36.dp)
+                    .clip(RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp))
+                    .background(colors.ink),
+            )
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(role = Role.Button, onClick = onClick)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
         // Title + Status pill + Disclosure chevron
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -830,6 +860,7 @@ private fun TerminalCardRow(
                 )
             }
         }
+    }
     }
 }
 

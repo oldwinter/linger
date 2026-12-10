@@ -709,3 +709,47 @@ it("supports WAI-ARIA roving tabIndex and Arrow/Home/End navigation on Wiki/Prof
   expect(wikiTab).toHaveFocus();
   expect(wikiTab).toHaveAttribute("aria-selected", "true");
 });
+
+it("displays and searches ADRs, Runbooks, and Ideas collections on Wiki home", async () => {
+  const runtime = createTestTeamHubRuntime();
+  const adr = wikiDocument("adr-river", "River Queue Choice.md", "wiki_page");
+  adr.from[0]!.page_key = "adrs/river-queue-choice.md";
+  const runbook = wikiDocument(
+    "runbook-mig",
+    "Migration Recovery.md",
+    "wiki_page",
+  );
+  runbook.from[0]!.page_key = "runbooks/migration-recovery.md";
+  const idea = wikiDocument(
+    "idea-proposal",
+    "Cross-Bot Proposals.md",
+    "wiki_page",
+  );
+  idea.from[0]!.page_key = "ideas/cross-bot-proposals.md";
+  serveWikiDocuments(runtime).mockResolvedValue({
+    items: [adr, runbook, idea],
+    page: { has_more: false },
+  });
+  renderWikiHome(runtime);
+
+  expect(
+    await screen.findByRole("link", { name: /River Queue Choice/ }),
+  ).toHaveAttribute("href", "/t/tenant-northstar/documents/adr-river");
+  expect(
+    screen.getByRole("link", { name: /Migration Recovery/ }),
+  ).toHaveAttribute("href", "/t/tenant-northstar/documents/runbook-mig");
+  expect(
+    screen.getByRole("link", { name: /Cross-Bot Proposals/ }),
+  ).toHaveAttribute("href", "/t/tenant-northstar/documents/idea-proposal");
+
+  const search = screen.getByRole("searchbox", {
+    name: translate(m.searchWikiPages),
+  });
+  fireEvent.change(search, { target: { value: "Migration" } });
+  const results = screen.getByRole("region", {
+    name: translate(m.searchResults),
+  });
+  expect(
+    within(results).getByRole("link", { name: /Migration Recovery/ }),
+  ).toBeVisible();
+});

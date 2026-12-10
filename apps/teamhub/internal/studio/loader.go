@@ -1010,6 +1010,17 @@ ranked_runs AS (
             )
         )
     )
+      AND (
+        c.status <> 'failed'
+        OR c.task_id = ''
+        OR NOT EXISTS (
+            SELECT 1
+            FROM work_items wi_closed
+            WHERE wi_closed.id = c.task_id
+              AND wi_closed.tenant_id = $1
+              AND (wi_closed.state = 'resolved' OR wi_closed.archived_at IS NOT NULL)
+        )
+    )
 )
 SELECT run_id, agent_actor_id, effective_room_id, task_id, status,
        CASE WHEN status = 'running' THEN agent_local_run_replied(run_id)::boolean ELSE false END AS replied,

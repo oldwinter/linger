@@ -100,4 +100,51 @@ describe("AgentAvatarEditor", () => {
     );
     expect(avatarKey()).toMatch(/^image:/);
   });
+
+  it("shows upload failure alert inside the open Choose avatar modal without duplicate alerts and clears on selection or close", async () => {
+    const { container } = render(<Harness />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Choose avatar" }));
+    const galleryDialog = (
+      await screen.findByRole("radiogroup", { name: "Avatars" })
+    ).closest("dialog") as HTMLElement;
+    expect(galleryDialog).not.toBeNull();
+
+    const fileInput = container.querySelector(
+      'input[type="file"]',
+    ) as HTMLInputElement;
+    const unsupportedFile = new File(["not-an-image"], "notes.txt", {
+      type: "text/plain",
+    });
+    fireEvent.change(fileInput, { target: { files: [unsupportedFile] } });
+
+    const alert = await within(galleryDialog).findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "This image could not be used. Try a JPEG, PNG, or WebP.",
+    );
+    // Only one alert exists in the DOM (inside the modal, not hidden behind it).
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+
+    // Selecting a valid preset clears the alert and closes the modal.
+    fireEvent.click(
+      within(galleryDialog).getByRole("radio", { name: "Avatar 2" }),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("radiogroup", { name: "Avatars" }),
+    ).not.toBeInTheDocument();
+
+    // Closing the modal after an upload error also clears the stale alert.
+    fireEvent.click(screen.getByRole("button", { name: "Choose avatar" }));
+    const reopenedDialog = (
+      await screen.findByRole("radiogroup", { name: "Avatars" })
+    ).closest("dialog") as HTMLElement;
+    fireEvent.change(fileInput, { target: { files: [unsupportedFile] } });
+    expect(await within(reopenedDialog).findByRole("alert")).toBeVisible();
+
+    fireEvent.click(
+      within(reopenedDialog).getByRole("button", { name: "Close" }),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
 });

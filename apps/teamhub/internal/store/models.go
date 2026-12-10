@@ -2005,6 +2005,10 @@ type Room struct {
 	ArchivedByActorID        pgtype.Text        `json:"archived_by_actor_id"`
 	QuickAskEphemeral        bool               `json:"quick_ask_ephemeral"`
 	ReasoningEffortOverride  pgtype.Text        `json:"reasoning_effort_override"`
+	SideChatKind             string             `json:"side_chat_kind"`
+	OwnerHumanActorID        pgtype.Text        `json:"owner_human_actor_id"`
+	MemoryExcluded           bool               `json:"memory_excluded"`
+	MuteNotifications        bool               `json:"mute_notifications"`
 }
 
 type RoomAgentMessageCancellation struct {
@@ -2731,6 +2735,19 @@ type WikiCurrentSource struct {
 	SourceID   string      `json:"source_id"`
 	VersionID  string      `json:"version_id"`
 	SizeBytes  int64       `json:"size_bytes"`
+}
+
+type WikiDevSourcePolicy struct {
+	TenantID                string             `json:"tenant_id"`
+	OwnerActorID            string             `json:"owner_actor_id"`
+	EnabledKinds            []string           `json:"enabled_kinds"`
+	AllowedGithubRepos      []string           `json:"allowed_github_repos"`
+	AllowedWebDomains       []string           `json:"allowed_web_domains"`
+	BlockedExtensions       []string           `json:"blocked_extensions"`
+	MaxContentBytes         int32              `json:"max_content_bytes"`
+	MinProseBytes           int32              `json:"min_prose_bytes"`
+	RequireFinalizedReports bool               `json:"require_finalized_reports"`
+	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
 }
 
 type WikiDocumentVerdict struct {

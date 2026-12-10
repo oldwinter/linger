@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -69,6 +70,7 @@ import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownTabItem
 import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
@@ -213,7 +215,8 @@ fun LiveApprovalsScreen(
         modifier = modifier
             .fillMaxSize()
             .background(colors.canvasFlush)
-            .statusBarsPadding(),
+            .statusBarsPadding()
+            .then(if (TownTheme.adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier),
     ) {
         Row(
             modifier = Modifier
@@ -284,6 +287,10 @@ fun LiveApprovalsScreen(
                 .weight(1f)
                 .fillMaxWidth(),
         ) {
+            TownReadableContainer(
+                maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
+                modifier = Modifier.fillMaxSize(),
+            ) {
             if (activeFilter == "runs") {
                 LiveRunsList(
                     runs = LiveRunsOrdering.sorted(scope.activeRuns),
@@ -544,6 +551,7 @@ fun LiveApprovalsScreen(
                         },
                     )
                 }
+            }
             }
         }
     }

@@ -1204,6 +1204,50 @@ describe("LocalMcpRelay", () => {
     await stalledPromise;
     await relay.close();
   });
+
+  it("issues per-connection Tailscale and tailscale serve relay_url origins when registered with publicOrigin", async () => {
+    const relay = new LocalMcpRelay({
+      publicOrigin: "http://127.0.0.1:58802/",
+      authorizer: { authorizeLocalMcpRelay: () => undefined },
+    });
+    try {
+      const [localDesc] = relay.register({
+        run: localRun("run-local"),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        servers: [
+          { name: "teamhub", url: "http://127.0.0.1:58799/mcp", toolNames: [] },
+        ],
+      });
+      const [tailscaleDesc] = relay.register({
+        run: localRun("run-ts"),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        publicOrigin: "http://100.69.249.28:48220",
+        servers: [
+          { name: "teamhub", url: "http://127.0.0.1:58799/mcp", toolNames: [] },
+        ],
+      });
+      const [serveDesc] = relay.register({
+        run: localRun("run-serve"),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        publicOrigin: "https://mac-mini.tail1234.ts.net",
+        servers: [
+          { name: "teamhub", url: "http://127.0.0.1:58799/mcp", toolNames: [] },
+        ],
+      });
+
+      expect(localDesc?.relay_url).toMatch(
+        /^http:\/\/127\.0\.0\.1:58802\/v1\/local-mcp-relay\//u,
+      );
+      expect(tailscaleDesc?.relay_url).toMatch(
+        /^http:\/\/100\.69\.249\.28:48220\/v1\/local-mcp-relay\//u,
+      );
+      expect(serveDesc?.relay_url).toMatch(
+        /^https:\/\/mac-mini\.tail1234\.ts\.net\/v1\/local-mcp-relay\//u,
+      );
+    } finally {
+      await relay.close();
+    }
+  });
 });
 
 const relayRequest = (

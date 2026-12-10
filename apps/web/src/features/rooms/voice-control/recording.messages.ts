@@ -33,6 +33,7 @@ export const recordingMessages = defineMessages("recording", {
   views: "Recording views",
   transcriptTab: "Transcript",
   askTab: "Ask",
+  coachTab: "Coach",
   transcript: "Voice focus transcript",
   transcriptScrollArea: "Transcript scroll area",
   followLatest: "Follow latest transcript",

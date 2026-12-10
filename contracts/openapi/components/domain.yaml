@@ -923,7 +923,16 @@ components:
           description: Parent-timeline Message this Thread is rooted at. Present only when kind is thread.
         side_chat_of_room_id:
           $ref: "./common.yaml#/components/schemas/Id"
-          description: Parent Direct Room ID when this Room is a parallel Side Chat. Omitted otherwise.
+          description: Parent Room ID when this Room is a parallel Side Chat or stealth /btw Side Cabin. Omitted otherwise.
+        side_chat_kind:
+          $ref: "./room-side-chats.yaml#/components/schemas/SideChatKind"
+          description: Side Chat variant when side_chat_of_room_id is set. Omitted otherwise.
+        memory_excluded:
+          type: boolean
+          description: True when messages in this Room are excluded from memory and profile pipelines.
+        mute_notifications:
+          type: boolean
+          description: True when this Room suppresses push notifications, inbox badges, and unread counts.
         forked_from_message_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: Message ID in the parent Direct Room that this Side Chat forked from. Omitted otherwise.

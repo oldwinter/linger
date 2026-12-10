@@ -1,14 +1,28 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import {
+  localIdentityProof,
+  localSessionProof,
+} from "@linger/local-installation/account";
+import {
+  composeProject,
+  localIdentityKeyFile,
+} from "@linger/local-installation/instance";
+
 import { ConfigStore } from "../config.js";
-import { EventBus, type ModuleContext } from "../modules.js";
+import { EventBus, LOCAL_INSTANCE, type ModuleContext } from "../modules.js";
 import {
   TailscaleMeshGateway,
   incomingScheme,
   isAllowedMeshPeerIp,
+  rewriteDocumentPreviewUrl,
   rewriteEnrollmentGatewayUrl,
   rewriteInstallScriptOrigin,
 } from "./gateway.js";
@@ -588,8 +602,8 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
         switchToLocalServer: switchToLocalMock,
       },
       resolveLocalEndpoints: async () => ({
+        origin: "http://localhost:3000",
         webOrigin: "http://127.0.0.1:3000",
-        teamhubUrl: "http://127.0.0.1:8080",
         root: tmpDir,
       }),
       discoverAddresses: () => ({
@@ -678,8 +692,8 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
     const confirmJoin = vi.fn(async () => false);
     const mesh = new TailscaleMeshModule({
       resolveLocalEndpoints: async () => ({
+        origin: "http://localhost:3000",
         webOrigin: "http://127.0.0.1:3000",
-        teamhubUrl: "http://127.0.0.1:8080",
         root: tmpDir,
       }),
       discoverAddresses: () => ({
@@ -756,8 +770,8 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
       bindHost: "127.0.0.1",
       defaultHostName: "Studio Mac",
       resolveLocalEndpoints: async () => ({
+        origin: "http://localhost:3000",
         webOrigin: "http://127.0.0.1:3000",
-        teamhubUrl: "http://127.0.0.1:8080",
         root: tmpDir,
       }),
       discoverAddresses: () => ({
@@ -1093,8 +1107,8 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
     const mesh = new TailscaleMeshModule({
       bindHost: "127.0.0.1",
       resolveLocalEndpoints: async () => ({
+        origin: "http://localhost:3000",
         webOrigin: "http://127.0.0.1:3000",
-        teamhubUrl: "http://127.0.0.1:8080",
         root: tmpDir,
       }),
       discoverAddresses: () => ({
@@ -1210,5 +1224,911 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
     ]);
     expect(config.get().serverUrl).toBe("http://100.64.2.2:48220");
     expect(joinOrder).toEqual(["http://100.64.2.2:48220"]);
+  });
+
+  it("mints a dedicated Hub session via instance.origin (localhost) during real Hub-to-Spoke invite join", async () => {
+    const tmpRoot = await mkdtemp(
+      path.join(os.tmpdir(), "linger-mesh-redeem-"),
+    );
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    const localHome = path.join(tmpRoot, "custom-home");
+    const instanceRoot = path.join(localHome, "instances", LOCAL_INSTANCE);
+    const releaseDir = path.join(tmpRoot, "release");
+    await mkdir(instanceRoot, { recursive: true, mode: 0o700 });
+
+    const identityKey = randomBytes(32);
+    await writeFile(
+      localIdentityKeyFile(instanceRoot),
+      `${identityKey.toString("base64")}\n`,
+      { mode: 0o600 },
+    );
+
+    const webServer = http.createServer((req, res) => {
+      if (req.url === "/healthz") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, service: "linger-web" }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) =>
+      webServer.listen(0, "127.0.0.1", resolve),
+    );
+    const webPort = (webServer.address() as AddressInfo).port;
+    const expectedOrigin = `http://localhost:${webPort}`;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          webServer.closeAllConnections?.();
+          webServer.close(() => resolve());
+        }),
+    );
+
+    const readJson = async (req: http.IncomingMessage): Promise<unknown> => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    };
+
+    let identityCalls = 0;
+    let localSessionCalls = 0;
+    const teamhubServer = http.createServer((req, res) => {
+      void (async () => {
+        if (req.url === "/v0/local/identity" && req.method === "POST") {
+          identityCalls += 1;
+          const body = (await readJson(req)) as { nonce?: string };
+          const proof = localIdentityProof(
+            identityKey,
+            body.nonce ?? "",
+            expectedOrigin,
+          ).toString("base64url");
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ proof }));
+          return;
+        }
+        if (req.url === "/v0/local/session" && req.method === "POST") {
+          localSessionCalls += 1;
+          const body = (await readJson(req)) as {
+            nonce?: string;
+            timestamp?: number;
+            proof?: string;
+          };
+          const expected = localSessionProof(
+            identityKey,
+            body.nonce ?? "",
+            body.timestamp ?? 0,
+            expectedOrigin,
+          );
+          const actual = Buffer.from(body.proof ?? "", "base64url");
+          if (
+            actual.length !== expected.length ||
+            !timingSafeEqual(actual, expected)
+          ) {
+            res.writeHead(401, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "UNAUTHENTICATED" }));
+            return;
+          }
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "set-cookie":
+              "teamhub_session=minted_local_identity_cookie; Path=/; HttpOnly; SameSite=Lax",
+          });
+          res.end(
+            JSON.stringify({
+              identity: { account: { email: "owner@linger.local" } },
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      })();
+    });
+    await new Promise<void>((resolve) =>
+      teamhubServer.listen(0, "127.0.0.1", resolve),
+    );
+    const teamhubPort = (teamhubServer.address() as AddressInfo).port;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          teamhubServer.closeAllConnections?.();
+          teamhubServer.close(() => resolve());
+        }),
+    );
+
+    const pickUnusedPort = (base: number, used: Set<number>): number => {
+      let port = base;
+      while (used.has(port)) port += 1;
+      used.add(port);
+      return port;
+    };
+    const usedPorts = new Set<number>([webPort, teamhubPort]);
+    const instance = {
+      schemaVersion: 1,
+      name: LOCAL_INSTANCE,
+      mode: "source-native",
+      root: instanceRoot,
+      project: composeProject(instanceRoot, LOCAL_INSTANCE),
+      origin: expectedOrigin,
+      port: webPort,
+      releaseDir,
+      computerConfig: path.join(instanceRoot, "computer", "config.json"),
+      computerExecutable: "/usr/local/bin/linger-computer",
+      source: {
+        repo: releaseDir,
+        ports: {
+          web: webPort,
+          teamhub: teamhubPort,
+          nodeServices: pickUnusedPort(59100, usedPorts),
+          document: pickUnusedPort(59200, usedPorts),
+          postgres: pickUnusedPort(59300, usedPorts),
+        },
+      },
+    };
+    await writeFile(
+      path.join(instanceRoot, "instance.json"),
+      JSON.stringify(instance, null, 2),
+      { mode: 0o600 },
+    );
+
+    // Hub uses the real loadInstance() + readLocalIdentity() path (no resolveLocalEndpoints stub).
+    const hubConfig = new ConfigStore(path.join(tmpRoot, "hub-config.json"), {
+      serverUrl: expectedOrigin,
+      localServer: true,
+      displayName: "Mac Mini Hub",
+    });
+    const hubBus = new EventBus();
+    const hubLog = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const hubCtx: ModuleContext = {
+      config: hubConfig,
+      bus: hubBus,
+      log: hubLog,
+      get: () => undefined,
+    } as unknown as ModuleContext;
+
+    const accountMock = vi.fn(async () => ({
+      email: "owner@linger.local",
+      password: "saved-owner-password",
+      file: path.join(instanceRoot, "local-account.json"),
+    }));
+    const hub = new TailscaleMeshModule({
+      bindHost: "127.0.0.1",
+      defaultHostName: "Mac Mini Hub",
+      allowLoopbackPeers: true,
+      localServer: {
+        home: localHome,
+        hasLocalInstance: async () => true,
+        account: accountMock,
+        switchToLocalServer: async () => expectedOrigin,
+      },
+      discoverAddresses: () => ({
+        lan: ["192.168.1.20"],
+        tailscale: ["100.64.0.20"],
+        allIps: ["127.0.0.1", "192.168.1.20", "100.64.0.20"],
+      }),
+      probeTailscale: async () => ({
+        cliAvailable: false,
+        running: true,
+        selfIp: "100.64.0.20",
+        addresses: ["100.64.0.20"],
+        peers: [],
+      }),
+    });
+    cleanups.push(() => hub.stop());
+    await hub.start(hubCtx);
+
+    const enabled = await hub.runCommand({
+      op: "config.update",
+      patch: { enabled: true, port: 48233 },
+    });
+    expect(enabled.hubRunning).toBe(true);
+
+    const invited = await hub.runCommand({ op: "invite.create" });
+    const parsedInvite = parseMeshInvite(invited.invite!.inviteToken);
+    expect(parsedInvite).toBeDefined();
+
+    // Spoke joins the real Hub over loopback using the Hub's minted invite code.
+    const spokeConfig = new ConfigStore(
+      path.join(tmpRoot, "spoke-config.json"),
+      {
+        serverUrl: "http://localhost:3999",
+        localServer: true,
+        displayName: "MacBook Spoke",
+      },
+    );
+    const spokeBus = new EventBus();
+    const setServerMock = vi.fn((url: string) => {
+      spokeConfig.update({ serverUrl: url, localServer: false });
+      spokeBus.emit("server.changed", url);
+      return true;
+    });
+    const setSessionCookieMock = vi.fn(async () => undefined);
+    const triggerEnrollMock = vi.fn();
+    const spokeCtx: ModuleContext = {
+      config: spokeConfig,
+      bus: spokeBus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: (name: string) =>
+        name === "WindowManager" ? { setServer: setServerMock } : undefined,
+    } as unknown as ModuleContext;
+
+    const spoke = new TailscaleMeshModule({
+      allowLoopbackJoin: true,
+      setSessionCookie: setSessionCookieMock,
+      triggerEnroll: triggerEnrollMock,
+      discoverAddresses: () => ({
+        lan: ["192.168.1.21"],
+        tailscale: ["100.64.0.21"],
+        allIps: ["127.0.0.1", "192.168.1.21", "100.64.0.21"],
+      }),
+      probeTailscale: async () => ({
+        cliAvailable: false,
+        running: true,
+        selfIp: "100.64.0.21",
+        addresses: ["100.64.0.21"],
+        peers: [],
+      }),
+    });
+    cleanups.push(() => spoke.stop());
+    await spoke.start(spokeCtx);
+
+    const loopbackHubUrl = `http://127.0.0.1:${enabled.hubListenPort}`;
+    const loopbackInvite = encodeMeshInvite({
+      hubUrl: loopbackHubUrl,
+      code: parsedInvite!.code,
+      hostName: "Mac Mini Hub",
+      expiresAt: parsedInvite!.expiresAt ?? Date.now() + 60_000,
+    });
+
+    await spoke.runCommand({ op: "hub.join", target: loopbackInvite });
+
+    expect(identityCalls).toBe(1);
+    expect(localSessionCalls).toBe(1);
+    expect(accountMock).not.toHaveBeenCalled();
+    expect(setSessionCookieMock).toHaveBeenCalledWith(
+      loopbackHubUrl,
+      "minted_local_identity_cookie",
+    );
+    expect(setServerMock).toHaveBeenCalledWith(loopbackHubUrl);
+    expect(triggerEnrollMock).toHaveBeenCalledOnce();
+    expect(hubLog.warn).not.toHaveBeenCalled();
+  });
+
+  it("falls back to password login on 404 from /v0/local/session and honors localServer.activeHome()", async () => {
+    const tmpRoot = await mkdtemp(
+      path.join(os.tmpdir(), "linger-mesh-legacy-"),
+    );
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    const defaultHome = path.join(tmpRoot, "empty-default-home");
+    const customHome = path.join(tmpRoot, "moved-home");
+    const instanceRoot = path.join(customHome, "instances", LOCAL_INSTANCE);
+    const releaseDir = path.join(tmpRoot, "release");
+    await mkdir(instanceRoot, { recursive: true, mode: 0o700 });
+
+    const identityKey = randomBytes(32);
+    await writeFile(
+      localIdentityKeyFile(instanceRoot),
+      `${identityKey.toString("base64")}\n`,
+      { mode: 0o600 },
+    );
+
+    const webServer = http.createServer((req, res) => {
+      if (req.url === "/healthz") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) =>
+      webServer.listen(0, "127.0.0.1", resolve),
+    );
+    const webPort = (webServer.address() as AddressInfo).port;
+    const expectedOrigin = `http://localhost:${webPort}`;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          webServer.closeAllConnections?.();
+          webServer.close(() => resolve());
+        }),
+    );
+
+    const readJson = async (req: http.IncomingMessage): Promise<unknown> => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    };
+
+    let loginBody: unknown;
+    const teamhubServer = http.createServer((req, res) => {
+      void (async () => {
+        if (req.url === "/v0/local/identity" && req.method === "POST") {
+          const body = (await readJson(req)) as { nonce?: string };
+          const proof = localIdentityProof(
+            identityKey,
+            body.nonce ?? "",
+            expectedOrigin,
+          ).toString("base64url");
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ proof }));
+          return;
+        }
+        if (req.url === "/v0/local/session" && req.method === "POST") {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "NOT_FOUND" }));
+          return;
+        }
+        if (req.url === "/v0/auth/login" && req.method === "POST") {
+          loginBody = await readJson(req);
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "set-cookie":
+              "teamhub_session=legacy_password_session; Path=/; HttpOnly; SameSite=Lax",
+          });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      })();
+    });
+    await new Promise<void>((resolve) =>
+      teamhubServer.listen(0, "127.0.0.1", resolve),
+    );
+    const teamhubPort = (teamhubServer.address() as AddressInfo).port;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          teamhubServer.closeAllConnections?.();
+          teamhubServer.close(() => resolve());
+        }),
+    );
+
+    const usedPorts = new Set<number>([webPort, teamhubPort]);
+    const pickPort = (base: number): number => {
+      let port = base;
+      while (usedPorts.has(port)) port += 1;
+      usedPorts.add(port);
+      return port;
+    };
+    await writeFile(
+      path.join(instanceRoot, "instance.json"),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          name: LOCAL_INSTANCE,
+          mode: "source-native",
+          root: instanceRoot,
+          project: composeProject(instanceRoot, LOCAL_INSTANCE),
+          origin: expectedOrigin,
+          port: webPort,
+          releaseDir,
+          computerConfig: path.join(instanceRoot, "computer", "config.json"),
+          computerExecutable: "/usr/local/bin/linger-computer",
+          source: {
+            repo: releaseDir,
+            ports: {
+              web: webPort,
+              teamhub: teamhubPort,
+              nodeServices: pickPort(59400),
+              document: pickPort(59500),
+              postgres: pickPort(59600),
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
+    );
+
+    const hubConfig = new ConfigStore(path.join(tmpRoot, "hub-config.json"), {
+      serverUrl: expectedOrigin,
+      localServer: true,
+      displayName: "Legacy Hub",
+    });
+    const hub = new TailscaleMeshModule({
+      bindHost: "127.0.0.1",
+      defaultHostName: "Legacy Hub",
+      allowLoopbackPeers: true,
+      localServer: {
+        home: defaultHome,
+        activeHome: async () => customHome,
+        hasLocalInstance: async () => true,
+        account: async () => ({
+          email: "owner@linger.local",
+          password: "legacy-password-123",
+          file: path.join(instanceRoot, "local-account.json"),
+        }),
+        switchToLocalServer: async () => expectedOrigin,
+      },
+      discoverAddresses: () => ({
+        lan: ["192.168.1.30"],
+        tailscale: [],
+        allIps: ["127.0.0.1", "192.168.1.30"],
+      }),
+      probeTailscale: async () => ({
+        cliAvailable: false,
+        running: false,
+        addresses: [],
+        peers: [],
+      }),
+    });
+    cleanups.push(() => hub.stop());
+    await hub.start({
+      config: hubConfig,
+      bus: new EventBus(),
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => undefined,
+    } as unknown as ModuleContext);
+
+    const enabled = await hub.runCommand({
+      op: "config.update",
+      patch: { enabled: true, port: 48234 },
+    });
+    const invited = await hub.runCommand({ op: "invite.create" });
+    const parsedInvite = parseMeshInvite(invited.invite!.inviteToken)!;
+
+    const setSessionCookieMock = vi.fn(async () => undefined);
+    const spokeConfig = new ConfigStore(
+      path.join(tmpRoot, "spoke-config.json"),
+      { serverUrl: "http://localhost:3999", localServer: true },
+    );
+    const spoke = new TailscaleMeshModule({
+      allowLoopbackJoin: true,
+      setSessionCookie: setSessionCookieMock,
+      discoverAddresses: () => ({
+        lan: ["192.168.1.31"],
+        tailscale: [],
+        allIps: ["127.0.0.1", "192.168.1.31"],
+      }),
+      probeTailscale: async () => ({
+        cliAvailable: false,
+        running: false,
+        addresses: [],
+        peers: [],
+      }),
+    });
+    cleanups.push(() => spoke.stop());
+    await spoke.start({
+      config: spokeConfig,
+      bus: new EventBus(),
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: (name: string) =>
+        name === "WindowManager" ? { setServer: () => true } : undefined,
+    } as unknown as ModuleContext);
+
+    const loopbackHubUrl = `http://127.0.0.1:${enabled.hubListenPort}`;
+    await spoke.runCommand({
+      op: "hub.join",
+      target: encodeMeshInvite({
+        hubUrl: loopbackHubUrl,
+        code: parsedInvite.code,
+        hostName: "Legacy Hub",
+        expiresAt: Date.now() + 60_000,
+      }),
+    });
+
+    expect(loginBody).toEqual({
+      identifier: "owner@linger.local",
+      password: "legacy-password-123",
+    });
+    expect(setSessionCookieMock).toHaveBeenCalledWith(
+      loopbackHubUrl,
+      "legacy_password_session",
+    );
+  });
+
+  it("fails closed without sending credentials when TeamHub fails local identity proof", async () => {
+    const tmpRoot = await mkdtemp(
+      path.join(os.tmpdir(), "linger-mesh-unverified-"),
+    );
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    const localHome = path.join(tmpRoot, "home");
+    const instanceRoot = path.join(localHome, "instances", LOCAL_INSTANCE);
+    const releaseDir = path.join(tmpRoot, "release");
+    await mkdir(instanceRoot, { recursive: true, mode: 0o700 });
+
+    const identityKey = randomBytes(32);
+    const wrongKey = randomBytes(32);
+    await writeFile(
+      localIdentityKeyFile(instanceRoot),
+      `${identityKey.toString("base64")}\n`,
+      { mode: 0o600 },
+    );
+
+    const webServer = http.createServer((req, res) => {
+      if (req.url === "/healthz") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) =>
+      webServer.listen(0, "127.0.0.1", resolve),
+    );
+    const webPort = (webServer.address() as AddressInfo).port;
+    const expectedOrigin = `http://localhost:${webPort}`;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          webServer.closeAllConnections?.();
+          webServer.close(() => resolve());
+        }),
+    );
+
+    let loginCalls = 0;
+    const teamhubServer = http.createServer((req, res) => {
+      if (req.url === "/v0/local/identity" && req.method === "POST") {
+        const wrongProof = localIdentityProof(
+          wrongKey,
+          "wrong",
+          expectedOrigin,
+        ).toString("base64url");
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ proof: wrongProof }));
+        return;
+      }
+      if (req.url === "/v0/auth/login" && req.method === "POST") {
+        loginCalls += 1;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) =>
+      teamhubServer.listen(0, "127.0.0.1", resolve),
+    );
+    const teamhubPort = (teamhubServer.address() as AddressInfo).port;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          teamhubServer.closeAllConnections?.();
+          teamhubServer.close(() => resolve());
+        }),
+    );
+
+    const usedPorts = new Set<number>([webPort, teamhubPort]);
+    const pickPort = (base: number): number => {
+      let port = base;
+      while (usedPorts.has(port)) port += 1;
+      usedPorts.add(port);
+      return port;
+    };
+    await writeFile(
+      path.join(instanceRoot, "instance.json"),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          name: LOCAL_INSTANCE,
+          mode: "source-native",
+          root: instanceRoot,
+          project: composeProject(instanceRoot, LOCAL_INSTANCE),
+          origin: expectedOrigin,
+          port: webPort,
+          releaseDir,
+          computerConfig: path.join(instanceRoot, "computer", "config.json"),
+          computerExecutable: "/usr/local/bin/linger-computer",
+          source: {
+            repo: releaseDir,
+            ports: {
+              web: webPort,
+              teamhub: teamhubPort,
+              nodeServices: pickPort(59700),
+              document: pickPort(59800),
+              postgres: pickPort(59900),
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
+    );
+
+    const hubLog = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const accountMock = vi.fn(async () => ({
+      email: "owner@linger.local",
+      password: "should-never-be-sent",
+      file: path.join(instanceRoot, "local-account.json"),
+    }));
+    const hub = new TailscaleMeshModule({
+      bindHost: "127.0.0.1",
+      defaultHostName: "Forged Hub",
+      allowLoopbackPeers: true,
+      localServer: {
+        home: localHome,
+        hasLocalInstance: async () => true,
+        account: accountMock,
+        switchToLocalServer: async () => expectedOrigin,
+      },
+      discoverAddresses: () => ({
+        lan: ["192.168.1.40"],
+        tailscale: [],
+        allIps: ["127.0.0.1", "192.168.1.40"],
+      }),
+      probeTailscale: async () => ({
+        cliAvailable: false,
+        running: false,
+        addresses: [],
+        peers: [],
+      }),
+    });
+    cleanups.push(() => hub.stop());
+    await hub.start({
+      config: new ConfigStore(path.join(tmpRoot, "hub-config.json"), {
+        serverUrl: expectedOrigin,
+        localServer: true,
+      }),
+      bus: new EventBus(),
+      log: hubLog,
+      get: () => undefined,
+    } as unknown as ModuleContext);
+
+    const enabled = await hub.runCommand({
+      op: "config.update",
+      patch: { enabled: true, port: 48235 },
+    });
+    const invited = await hub.runCommand({ op: "invite.create" });
+    const parsedInvite = parseMeshInvite(invited.invite!.inviteToken)!;
+
+    const spoke = new TailscaleMeshModule({
+      allowLoopbackJoin: true,
+      discoverAddresses: () => ({
+        lan: ["192.168.1.41"],
+        tailscale: [],
+        allIps: ["127.0.0.1", "192.168.1.41"],
+      }),
+      probeTailscale: async () => ({
+        cliAvailable: false,
+        running: false,
+        addresses: [],
+        peers: [],
+      }),
+    });
+    cleanups.push(() => spoke.stop());
+    await spoke.start({
+      config: new ConfigStore(path.join(tmpRoot, "spoke-config.json"), {
+        serverUrl: "http://localhost:3999",
+        localServer: true,
+      }),
+      bus: new EventBus(),
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: (name: string) =>
+        name === "WindowManager" ? { setServer: () => true } : undefined,
+    } as unknown as ModuleContext);
+
+    await expect(
+      spoke.runCommand({
+        op: "hub.join",
+        target: encodeMeshInvite({
+          hubUrl: `http://127.0.0.1:${enabled.hubListenPort}`,
+          code: parsedInvite.code,
+          hostName: "Forged Hub",
+          expiresAt: Date.now() + 60_000,
+        }),
+      }),
+    ).rejects.toThrow("The Hub rejected this join invite (HTTP 503).");
+
+    expect(accountMock).not.toHaveBeenCalled();
+    expect(loginCalls).toBe(0);
+    expect(hubLog.warn).toHaveBeenCalledWith(
+      "tailscale_mesh.mint_session_failed",
+      expect.objectContaining({
+        error: "LingerX on this computer is not responding.",
+        reason: "wrong proof",
+      }),
+    );
+  });
+
+  it("supports tailscale serve loopback proxy X-Forwarded-Host, IPv6 Tailscale hosts, and document preview rewriting", async () => {
+    const observedHeaders: http.IncomingHttpHeaders[] = [];
+    const upstream = http.createServer((req, res) => {
+      observedHeaders.push(req.headers);
+      if (
+        req.method === "POST" &&
+        req.url === "/v0/local-computer-enrollments/enr_ts/exchange"
+      ) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            computer_id: "computer_remote",
+            tenant_id: "tenant_1",
+            gateway_url: "ws://127.0.0.1:58802/v1/runner-gateway",
+            gateway_token: "sr1.fake.token",
+          }),
+        );
+        return;
+      }
+      if (
+        req.method === "POST" &&
+        req.url === "/v0/document-versions/ver_1/preview-sessions"
+      ) {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            preview_url:
+              "http://localhost:58798/v0/document-previews/tok123/report.html?v=1",
+            expires_at: "2026-12-10T10:00:00Z",
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ origin: req.headers.origin ?? null }));
+    });
+    upstream.on("upgrade", (req, socket) => {
+      observedHeaders.push(req.headers);
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+      );
+      socket.end();
+    });
+    await new Promise<void>((resolve) =>
+      upstream.listen(0, "127.0.0.1", resolve),
+    );
+    const upstreamPort = (upstream.address() as AddressInfo).port;
+    const upstreamOrigin = `http://127.0.0.1:${upstreamPort}`;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          upstream.closeAllConnections?.();
+          upstream.close(() => resolve());
+        }),
+    );
+
+    const gateway = new TailscaleMeshGateway({
+      bindHost: "127.0.0.1",
+      port: 0,
+      hostName: () => "Mac Mini Hub",
+      hostname: "mac-mini",
+      getUpstreamOrigin: () => upstreamOrigin,
+      getAddresses: () => ({
+        lan: ["192.168.1.10"],
+        tailscale: ["100.69.249.28", "fd7a:115c:a1e0::1"],
+        allIps: [
+          "127.0.0.1",
+          "192.168.1.10",
+          "100.69.249.28",
+          "fd7a:115c:a1e0::1",
+        ],
+      }),
+      getTailscaleDnsName: () => "mac-mini.tail1234.ts.net",
+      invites: new MeshInviteManager(),
+      mintSession: async () => undefined,
+    });
+    const port = await gateway.start();
+    cleanups.push(() => gateway.stop());
+
+    const requestRaw = (
+      method: string,
+      reqPath: string,
+      headers: http.OutgoingHttpHeaders,
+      body?: string,
+    ) =>
+      new Promise<{ status: number; text: string }>((resolve, reject) => {
+        const req = http.request(
+          {
+            agent: false,
+            hostname: "127.0.0.1",
+            port,
+            method,
+            path: reqPath,
+            headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                text: Buffer.concat(chunks).toString("utf8"),
+              }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.end(body);
+      });
+
+    // 1. `tailscale serve` forwarding with Host=127.0.0.1:<port> + X-Forwarded-Host/Proto.
+    const serveExchange = await requestRaw(
+      "POST",
+      "/v0/local-computer-enrollments/enr_ts/exchange",
+      {
+        host: `127.0.0.1:${port}`,
+        "x-forwarded-host": "mac-mini.tail1234.ts.net",
+        "x-forwarded-proto": "https",
+        "content-type": "application/json",
+      },
+      "{}",
+    );
+    expect(serveExchange.status).toBe(200);
+    expect(JSON.parse(serveExchange.text).gateway_url).toBe(
+      "wss://mac-mini.tail1234.ts.net/v1/runner-gateway",
+    );
+    expect(observedHeaders.at(-1)?.["x-forwarded-host"]).toBe(
+      "mac-mini.tail1234.ts.net",
+    );
+    expect(observedHeaders.at(-1)?.["x-forwarded-proto"]).toBe("https");
+
+    // 2. Document preview session rewrites loopback preview_url to the Tailscale Serve origin.
+    const previewRes = await requestRaw(
+      "POST",
+      "/v0/document-versions/ver_1/preview-sessions",
+      {
+        host: `127.0.0.1:${port}`,
+        "x-forwarded-host": "mac-mini.tail1234.ts.net",
+        "x-forwarded-proto": "https",
+        origin: "https://mac-mini.tail1234.ts.net",
+        "content-type": "application/json",
+      },
+      "{}",
+    );
+    expect(previewRes.status).toBe(201);
+    expect(JSON.parse(previewRes.text).preview_url).toBe(
+      "https://mac-mini.tail1234.ts.net/v0/document-previews/tok123/report.html?v=1",
+    );
+    expect(observedHeaders.at(-1)?.origin).toBe(upstreamOrigin);
+
+    // 3. WebSocket upgrade through `tailscale serve` forwards MagicDNS host and https proto.
+    await new Promise<void>((resolve, reject) => {
+      const socket = net.connect(port, "127.0.0.1", () => {
+        socket.write(
+          `GET /v1/runner-gateway HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nX-Forwarded-Host: mac-mini.tail1234.ts.net\r\nX-Forwarded-Proto: https\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`,
+        );
+      });
+      socket.once("data", (chunk) => {
+        expect(chunk.toString("utf8")).toContain("101 Switching Protocols");
+        socket.destroy();
+        resolve();
+      });
+      socket.once("error", reject);
+    });
+    expect(observedHeaders.at(-1)?.["x-forwarded-host"]).toBe(
+      "mac-mini.tail1234.ts.net",
+    );
+    expect(observedHeaders.at(-1)?.["x-forwarded-proto"]).toBe("https");
+
+    // 4. Tailscale IPv6 Host is allowed and rewrites enrollment gateway_url cleanly.
+    const ipv6Exchange = await requestRaw(
+      "POST",
+      "/v0/local-computer-enrollments/enr_ts/exchange",
+      {
+        host: `[fd7a:115c:a1e0::1]:${port}`,
+        "content-type": "application/json",
+      },
+      "{}",
+    );
+    expect(ipv6Exchange.status).toBe(200);
+    expect(JSON.parse(ipv6Exchange.text).gateway_url).toBe(
+      `ws://[fd7a:115c:a1e0::1]:${port}/v1/runner-gateway`,
+    );
+
+    // 5. Untrusted X-Forwarded-Host from loopback is rejected fail-closed (403).
+    const badForwarded = await requestRaw("GET", "/v0/test", {
+      host: `127.0.0.1:${port}`,
+      "x-forwarded-host": "evil.example.com",
+      "x-forwarded-proto": "https",
+    });
+    expect(badForwarded.status).toBe(403);
+
+    // 6. Direct unit check: rewriteDocumentPreviewUrl keeps non-loopback preview URLs untouched.
+    const externalPreview = JSON.stringify({
+      preview_url: "https://cdn.example.com/v0/document-previews/tok/file.html",
+    });
+    expect(
+      rewriteDocumentPreviewUrl(externalPreview, "100.69.249.28:48220", "http"),
+    ).toBe(externalPreview);
   });
 });

@@ -30,8 +30,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,6 +43,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -67,7 +71,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -85,6 +91,8 @@ import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
+import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
+import dev.oldwinter.lingerx.ui.components.TownVerticalHairline
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import java.util.Locale
@@ -116,6 +124,7 @@ fun VoiceScreen(
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val adaptive = TownTheme.adaptive
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val liveState by mediaController.state.collectAsState()
@@ -270,18 +279,12 @@ fun VoiceScreen(
         !liveState.muted &&
         (liveState.agentSpeaking || liveState.localSpeaking || animatedEnergy > 0.04f)
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(colors.canvasFlush)
-            .statusBarsPadding()
-            .navigationBarsPadding(),
-    ) {
+    val topChrome: @Composable () -> Unit = {
         // Minimal top chrome: minimize chevron, room + tabular timer pill, switch-to-chat button
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = if (adaptive.isMediumOrExpanded) 14.dp else 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -337,17 +340,17 @@ fun VoiceScreen(
                 containerColor = colors.muted,
             )
         }
+    }
 
-        // Centered Agent portrait + 3 whisper-thin warm concentric rings + hairline waveform
+    val medallionStage: @Composable (Dp) -> Unit = { ringDiameter ->
+        val avatarSize = (ringDiameter * 0.44f).coerceIn(60.dp, 108.dp)
+        val avatarCorner = avatarSize * 0.25f
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 24.dp, bottom = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(if (ringDiameter < 170.dp) 10.dp else 16.dp),
         ) {
             Box(
-                modifier = Modifier.size(220.dp),
+                modifier = Modifier.size(ringDiameter),
                 contentAlignment = Alignment.Center,
             ) {
                 val outerRingColor = when {
@@ -370,7 +373,8 @@ fun VoiceScreen(
                         0f
                     }
                     val scale = 1f + energyBoost
-                    val radii = listOf(66.dp.toPx(), 86.dp.toPx(), 106.dp.toPx())
+                    val maxRadius = size.minDimension * 0.48f
+                    val radii = listOf(maxRadius * 0.62f, maxRadius * 0.81f, maxRadius)
                     radii.forEachIndexed { idx, r ->
                         val strokeAlpha = when (idx) {
                             0 -> 0.90f
@@ -390,14 +394,14 @@ fun VoiceScreen(
                     resolved = agentAvatar,
                     fallbackSeed = agentId.ifBlank { "act_scout" },
                     contentDescription = agentName,
-                    size = 96.dp,
-                    cornerRadius = 24.dp,
+                    size = avatarSize,
+                    cornerRadius = avatarCorner,
                 )
             }
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -431,14 +435,17 @@ fun VoiceScreen(
                 )
             }
         }
+    }
 
-        // State recovery surface (permission / policy / error) or large editorial live captions
+    val captionsOrRecovery: @Composable (Modifier, Boolean) -> Unit = { contentMod, enlarged ->
+        val liveCaptionStyle = if (enlarged) {
+            TownTheme.typography.voiceCaptionLive.copy(fontSize = 23.sp, lineHeight = 32.sp)
+        } else {
+            TownTheme.typography.voiceCaptionLive
+        }
         Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .padding(horizontal = 24.dp, vertical = 12.dp),
-            contentAlignment = Alignment.BottomStart,
+            modifier = contentMod,
+            contentAlignment = if (enlarged) Alignment.CenterStart else Alignment.BottomStart,
         ) {
             when (liveState.phase) {
                 VoiceSessionPhase.PERMISSION_REQUIRED, VoiceSessionPhase.PERMISSION_DENIED -> {
@@ -542,7 +549,10 @@ fun VoiceScreen(
                                     color = colors.inkMuted,
                                 )
                             } else {
-                                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                                Column(
+                                    modifier = Modifier.widthIn(max = 520.dp),
+                                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                                ) {
                                     if (prevUser.isNotBlank()) {
                                         Text(
                                             text = prevUser,
@@ -554,7 +564,7 @@ fun VoiceScreen(
                                     if (activeAgent.isNotBlank()) {
                                         Text(
                                             text = activeAgent,
-                                            style = TownTheme.typography.voiceCaptionLive,
+                                            style = liveCaptionStyle,
                                             color = colors.ink,
                                         )
                                     }
@@ -565,33 +575,235 @@ fun VoiceScreen(
                 }
             }
         }
+    }
 
-        // Android 15 floating call dock (Mute / Speaker / Captions + wide #D42734 End pill)
-        VoiceCallDock(
-            muted = liveState.muted,
-            speakerOn = liveState.speakerOn,
-            captionsVisible = liveState.captionsVisible,
-            onToggleMute = {
-                haptics?.tick()
-                mediaController.setMuted(!liveState.muted)
-            },
-            onToggleSpeaker = {
-                haptics?.tick()
-                mediaController.setSpeakerOn(!liveState.speakerOn)
-            },
-            onToggleCaptions = {
-                haptics?.tick()
-                mediaController.setCaptionsVisible(!liveState.captionsVisible)
-            },
-            onEndCall = {
-                haptics?.confirm()
-                mediaController.disconnect()
-                onEndCall()
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-        )
+    val callDock: @Composable (Modifier) -> Unit = { dockMod ->
+        Box(
+            modifier = dockMod.fillMaxWidth(),
+            contentAlignment = Alignment.Center,
+        ) {
+            VoiceCallDock(
+                muted = liveState.muted,
+                speakerOn = liveState.speakerOn,
+                captionsVisible = liveState.captionsVisible,
+                onToggleMute = {
+                    haptics?.tick()
+                    mediaController.setMuted(!liveState.muted)
+                },
+                onToggleSpeaker = {
+                    haptics?.tick()
+                    mediaController.setSpeakerOn(!liveState.speakerOn)
+                },
+                onToggleCaptions = {
+                    haptics?.tick()
+                    mediaController.setCaptionsVisible(!liveState.captionsVisible)
+                },
+                onEndCall = {
+                    haptics?.confirm()
+                    mediaController.disconnect()
+                    onEndCall()
+                },
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth(),
+            )
+        }
+    }
+
+    val tabletopTop = adaptive.tabletopTopHeight
+    when {
+        // Tabletop (horizontal half-opened): angled top screen shows portrait + live captions; flat lower deck holds the call dock
+        adaptive.isTabletop && tabletopTop != null -> {
+            TownTabletopLayout(
+                topHalfHeight = tabletopTop,
+                hingeGap = adaptive.tabletopHingeGap,
+                seamColor = colors.canvas,
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(colors.canvasFlush),
+                topPane = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .statusBarsPadding(),
+                    ) {
+                        topChrome()
+                        BoxWithConstraints(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            val sideBySide = maxWidth >= 520.dp
+                            val ringSide = (maxHeight * 0.62f).coerceIn(124.dp, 184.dp)
+                            val compactRingSide = (maxHeight * 0.44f).coerceIn(112.dp, 152.dp)
+                            if (sideBySide) {
+                                Row(
+                                    modifier = Modifier.fillMaxSize(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(24.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier.weight(0.44f),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        medallionStage(ringSide)
+                                    }
+                                    captionsOrRecovery(
+                                        Modifier
+                                            .weight(0.56f)
+                                            .fillMaxHeight()
+                                            .padding(end = 8.dp),
+                                        true,
+                                    )
+                                }
+                            } else {
+                                Column(
+                                    modifier = Modifier.fillMaxSize(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.SpaceEvenly,
+                                ) {
+                                    medallionStage(compactRingSide)
+                                    captionsOrRecovery(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 8.dp),
+                                        false,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                bottomPane = {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(colors.canvas)
+                            .navigationBarsPadding()
+                            .padding(horizontal = 24.dp, vertical = 16.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        callDock(Modifier)
+                    }
+                },
+            )
+        }
+
+        // Unfolded book / medium / expanded: 2-column Voice Atelier (aligned across vertical hinge if book posture)
+        adaptive.isMediumOrExpanded || adaptive.isBookPosture -> {
+            val splitStart = adaptive.fullWindowSplitStart
+            Column(
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(colors.canvasFlush)
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+            ) {
+                topChrome()
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = if (splitStart != null) {
+                            Modifier
+                                .width(splitStart)
+                                .fillMaxHeight()
+                        } else {
+                            Modifier
+                                .weight(0.46f)
+                                .fillMaxHeight()
+                        },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        BoxWithConstraints(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 20.dp, vertical = 16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            val ringSide = minOf(maxWidth * 0.72f, maxHeight * 0.56f)
+                                .coerceIn(168.dp, 240.dp)
+                            medallionStage(ringSide)
+                        }
+                    }
+
+                    if (splitStart != null && adaptive.fullWindowHingeGap > 1.dp) {
+                        Spacer(Modifier.width(adaptive.fullWindowHingeGap))
+                    } else {
+                        TownVerticalHairline(
+                            color = colors.dividerInset,
+                            modifier = Modifier.padding(vertical = 28.dp),
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .weight(if (splitStart != null) 1f else 0.54f)
+                            .fillMaxHeight()
+                            .padding(horizontal = 28.dp, vertical = 16.dp),
+                        verticalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        captionsOrRecovery(
+                            Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            true,
+                        )
+                        callDock(Modifier.padding(top = 12.dp, bottom = 6.dp))
+                    }
+                }
+            }
+        }
+
+        // Compact phone / cover screen: locked Hybrid v2 layout with height-aware rings and bounded dock
+        else -> {
+            Column(
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(colors.canvasFlush)
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+            ) {
+                topChrome()
+
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                ) {
+                    val ringDiameter = when {
+                        maxHeight < 460.dp -> 144.dp
+                        maxHeight < 560.dp -> 182.dp
+                        else -> 220.dp
+                    }
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = if (ringDiameter < 180.dp) 8.dp else 20.dp, bottom = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            medallionStage(ringDiameter)
+                        }
+
+                        captionsOrRecovery(
+                            Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .padding(horizontal = 24.dp, vertical = 10.dp),
+                            false,
+                        )
+                    }
+                }
+
+                callDock(Modifier.padding(horizontal = 16.dp, vertical = 14.dp))
+            }
+        }
     }
 }
 

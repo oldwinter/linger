@@ -23,7 +23,7 @@ import { wikiMessages as m } from "./wiki.messages";
 type WikiDocument = Pick<TeamHubDocument, "id" | "tenant_id" | "from">;
 
 const WIKI_ROOT_COLLECTION_PREFIX =
-  /^(?:projects|topics|contacts|clients|people|sessions)\//iu;
+  /^(?:projects|topics|contacts|clients|people|sessions|adrs|runbooks|ideas)\//iu;
 
 export function resolveWikiPageReference(reference: string, pageKey: string) {
   const value = reference.trim();

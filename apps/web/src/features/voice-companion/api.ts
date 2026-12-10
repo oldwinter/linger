@@ -90,6 +90,7 @@ export interface VoiceCompanionClient {
     cardId: string,
     pinned: boolean,
   ): Promise<{ readonly card: CoachCard }>;
+  resetMeetingCoach(): Promise<MeetingCoachStateSnapshot>;
 }
 
 function defaultBaseOrigin(): string {
@@ -260,6 +261,10 @@ export function createVoiceCompanionClient(
       requestJson(`/meeting-coach/cards/${encodeURIComponent(cardId)}/pin`, {
         method: "POST",
         body: { pinned },
+      }),
+    resetMeetingCoach: () =>
+      requestJson<MeetingCoachStateSnapshot>("/meeting-coach/reset", {
+        method: "POST",
       }),
   };
 }

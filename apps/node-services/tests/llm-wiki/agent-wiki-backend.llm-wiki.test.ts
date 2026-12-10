@@ -715,9 +715,10 @@ describe("AgentWikiBackend long meetings", () => {
   });
 
   it("halves the parts when one is still too large for the model", async () => {
-    // Room for the full assembled meeting instructions (~23K), reserves (38K),
-    // and more than the minimum evidence so a part can shrink when halved.
-    const loopTokens = 68_000;
+    // Room for the full assembled meeting instructions (~26K across all
+    // registered entity types), reserves (38K), and more than the minimum
+    // evidence so a part can shrink when halved.
+    const loopTokens = 74_000;
     const whole = (await generateLong(fakeModel(), loopTokens)).length;
     const model = fakeModel();
     const answer = model.modelCall;

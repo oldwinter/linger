@@ -115,3 +115,10 @@ export {
 } from "./sandbox.js";
 
 export { createLoraForgeApp, type LoraForgeRouteServices } from "./routes.js";
+export {
+  discoverLocalOmlxBaseModelPath,
+  validateTrainingBaseModelPath,
+  type DiscoveredBaseModelPath,
+  type OmlxModelDescriptorInfo,
+  type ResolveBaseModelPathOptions,
+} from "./omlx-model-discovery.js";

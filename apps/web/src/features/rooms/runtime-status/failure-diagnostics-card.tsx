@@ -76,7 +76,7 @@ export function CopyDiagnosticsButton({
       className={cn(
         "inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-card text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         compact
-          ? "h-6 px-2 text-2xs font-medium"
+          ? "h-6.5 px-2.5 text-2xs font-medium"
           : "h-7 px-2.5 text-xs font-medium",
         status === "failed" && "text-app-danger",
         className,
@@ -183,111 +183,151 @@ export function RuntimeFailureDiagnosticsDetails({
     visibilityTitle,
   });
 
+  const showAgentRow = Boolean(
+    agentDisplayName &&
+    (!roomName ||
+      agentDisplayName.trim().toLowerCase() !== roomName.trim().toLowerCase()),
+  );
+  const hasMetadataRows = Boolean(
+    showAgentRow ||
+    threadLabel ||
+    triggerLabel ||
+    formattedFailedAt ||
+    (attemptCount !== undefined && attemptCount > 1) ||
+    formattedQuotaReset ||
+    trimmedProfile ||
+    trimmedActivity ||
+    runId,
+  );
+
   return (
     <div
-      className={cn("space-y-1.5", compact ? "text-2xs" : "text-xs")}
+      className={cn("space-y-2", compact ? "text-2xs" : "text-xs")}
       data-testid="runtime-failure-diagnostics"
     >
-      {showHeadline ? (
-        <p className="leading-4 font-medium text-foreground">{reason}</p>
-      ) : null}
-
-      {diagnostic ? (
-        <p
-          className="font-mono text-[11px] leading-4 text-app-subtle select-text"
-          data-runtime-failure-diagnostic=""
-        >
-          {diagnostic}
-        </p>
+      {showHeadline || diagnostic ? (
+        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+          {showHeadline ? (
+            <p className="leading-5 font-medium text-foreground">{reason}</p>
+          ) : null}
+          {diagnostic ? (
+            <span
+              className="inline-flex max-w-full items-center truncate rounded bg-app-surface-soft px-1.5 py-0.5 font-mono text-[10px] leading-4 text-app-subtle select-text"
+              data-runtime-failure-diagnostic=""
+              title={diagnostic}
+            >
+              {diagnostic}
+            </span>
+          ) : null}
+        </div>
       ) : null}
 
       {detail ? (
         <p
-          className="max-h-28 overflow-y-auto break-words rounded-md border border-app-border bg-app-surface-soft px-2 py-1.5 font-mono text-[11px] leading-4 text-app-muted select-text"
+          className="max-h-28 overflow-y-auto break-words rounded-lg border border-app-border bg-app-surface-soft px-2.5 py-2 font-mono text-[11px] leading-4 text-app-muted select-text"
           data-runtime-failure-detail=""
         >
           {detail}
         </p>
       ) : null}
 
-      <dl className="space-y-1 text-[11px] leading-4 text-app-muted">
-        {agentDisplayName ? (
-          <div className="flex items-baseline justify-between gap-2">
-            <dt className="shrink-0 text-app-subtle">
-              {t(m.failureAgentLabel)}
-            </dt>
-            <dd className="min-w-0 truncate text-right text-foreground">
-              {agentDisplayName}
-            </dd>
-          </div>
-        ) : null}
-        {threadLabel ? (
-          <div className="truncate text-app-muted">{threadLabel}</div>
-        ) : null}
-        {triggerLabel ? (
-          <div className="flex items-baseline justify-between gap-2">
-            <dt className="shrink-0 text-app-subtle">
-              {t(m.failureTriggerLabel)}
-            </dt>
-            <dd className="min-w-0 truncate text-right">{triggerLabel}</dd>
-          </div>
-        ) : null}
-        {formattedFailedAt ? (
-          <div className="flex items-baseline justify-between gap-2">
-            <dt className="shrink-0 text-app-subtle">{t(m.failureFailedAt)}</dt>
-            <dd className="min-w-0 truncate text-right tabular-nums">
-              {formattedFailedAt}
-              {attemptCount !== undefined && attemptCount > 1
-                ? ` · ${t(m.failureAttempts, { count: attemptCount })}`
-                : null}
-            </dd>
-          </div>
-        ) : attemptCount !== undefined && attemptCount > 1 ? (
-          <div className="tabular-nums">
-            {t(m.failureAttempts, { count: attemptCount })}
-          </div>
-        ) : null}
-        {formattedQuotaReset ? (
-          <div className="text-(--app-status-warning-text)">
-            {t(m.failureQuotaResetsAt, { time: formattedQuotaReset })}
-          </div>
-        ) : null}
-        {trimmedProfile ? (
-          <div className="flex items-baseline justify-between gap-2">
-            <dt className="shrink-0 text-app-subtle">
-              {t(m.failureProfileId)}
-            </dt>
-            <dd className="min-w-0 truncate text-right font-mono select-text">
-              {trimmedProfile}
-            </dd>
-          </div>
-        ) : null}
-        {trimmedActivity ? (
-          <div className="flex items-baseline justify-between gap-2">
-            <dt className="shrink-0 text-app-subtle">{t(m.failureLastStep)}</dt>
-            <dd className="min-w-0 line-clamp-2 text-right">
-              {trimmedActivity}
-            </dd>
-          </div>
-        ) : null}
-        {runId ? (
-          <div className="flex items-baseline justify-between gap-2">
-            <dt className="shrink-0 text-app-subtle">{t(m.failureRunId)}</dt>
-            <dd className="min-w-0 truncate text-right font-mono text-[10px] text-app-subtle select-text">
-              {runId}
-            </dd>
-          </div>
-        ) : null}
-      </dl>
+      {hasMetadataRows ? (
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1.5 rounded-lg border border-border/60 bg-app-surface-soft/55 px-3 py-2 text-[11px] leading-4 text-app-muted">
+          {showAgentRow ? (
+            <>
+              <dt className="shrink-0 text-app-subtle">
+                {t(m.failureAgentLabel)}
+              </dt>
+              <dd className="min-w-0 truncate text-foreground">
+                {agentDisplayName}
+              </dd>
+            </>
+          ) : null}
+          {threadLabel ? (
+            <div className="col-span-2 truncate text-app-muted">
+              {threadLabel}
+            </div>
+          ) : null}
+          {triggerLabel ? (
+            <>
+              <dt className="shrink-0 text-app-subtle">
+                {t(m.failureTriggerLabel)}
+              </dt>
+              <dd
+                className="min-w-0 truncate text-foreground"
+                title={triggerLabel}
+              >
+                {triggerLabel}
+              </dd>
+            </>
+          ) : null}
+          {formattedFailedAt ? (
+            <>
+              <dt className="shrink-0 text-app-subtle">
+                {t(m.failureFailedAt)}
+              </dt>
+              <dd className="min-w-0 truncate tabular-nums text-foreground">
+                {formattedFailedAt}
+                {attemptCount !== undefined && attemptCount > 1
+                  ? ` · ${t(m.failureAttempts, { count: attemptCount })}`
+                  : null}
+              </dd>
+            </>
+          ) : attemptCount !== undefined && attemptCount > 1 ? (
+            <div className="col-span-2 tabular-nums text-foreground">
+              {t(m.failureAttempts, { count: attemptCount })}
+            </div>
+          ) : null}
+          {formattedQuotaReset ? (
+            <div className="col-span-2 text-(--app-status-warning-text)">
+              {t(m.failureQuotaResetsAt, { time: formattedQuotaReset })}
+            </div>
+          ) : null}
+          {trimmedProfile ? (
+            <>
+              <dt className="shrink-0 text-app-subtle">
+                {t(m.failureProfileId)}
+              </dt>
+              <dd
+                className="min-w-0 truncate font-mono text-foreground select-text"
+                title={trimmedProfile}
+              >
+                {trimmedProfile}
+              </dd>
+            </>
+          ) : null}
+          {trimmedActivity ? (
+            <>
+              <dt className="shrink-0 text-app-subtle">
+                {t(m.failureLastStep)}
+              </dt>
+              <dd className="min-w-0 line-clamp-2 text-foreground">
+                {trimmedActivity}
+              </dd>
+            </>
+          ) : null}
+          {runId ? (
+            <>
+              <dt className="shrink-0 text-app-subtle">{t(m.failureRunId)}</dt>
+              <dd
+                className="min-w-0 truncate font-mono text-[10px] text-app-subtle select-text"
+                title={runId}
+              >
+                {runId}
+              </dd>
+            </>
+          ) : null}
+        </dl>
+      ) : null}
 
       {onViewLogs || diagnosticsText ? (
-        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+        <div className="flex flex-wrap items-center gap-2 pt-0.5">
           {onViewLogs ? (
             <button
               className={cn(
                 "inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-app-surface-soft text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 compact
-                  ? "h-6 px-2 text-2xs font-medium"
+                  ? "h-6.5 px-2.5 text-2xs font-medium"
                   : "h-7 px-2.5 text-xs font-medium",
               )}
               data-testid="view-failure-logs"

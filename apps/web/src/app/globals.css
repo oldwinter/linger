@@ -1738,8 +1738,9 @@ a[href][aria-disabled="true"],
 }
 
 .app-dialog-description {
-  margin-top: 12px;
+  margin-top: 6px;
   font-size: 0.875rem;
+  line-height: 1.45;
   color: hsl(var(--town-muted-foreground));
 }
 
@@ -2035,10 +2036,10 @@ a[href][aria-disabled="true"],
   }
   .chat-list-persistent-toggle {
     position: absolute;
-    top: calc((var(--app-header-height) - 32px) / 2);
+    top: calc((var(--app-header-height) - 28px) / 2);
     left: calc(
       var(--effective-rail-width, var(--app-rail-width)) +
-        var(--chat-list-toggle-inset-x, 10px)
+        var(--chat-list-toggle-inset-x, 12px)
     );
     z-index: 45;
     pointer-events: auto;
@@ -2055,7 +2056,7 @@ a[href][aria-disabled="true"],
     top: calc((var(--app-header-height) - 28px) / 2);
     left: calc(
       var(--effective-rail-width, var(--app-rail-width)) +
-        var(--chat-list-toggle-inset-x, 10px)
+        var(--chat-list-toggle-inset-x, 12px)
     );
     z-index: 45;
     pointer-events: auto;
@@ -2066,7 +2067,7 @@ a[href][aria-disabled="true"],
   .desktop-history-controls[data-has-sidebar-toggle="true"] {
     left: calc(
       var(--effective-rail-width, var(--app-rail-width)) +
-        var(--chat-list-toggle-inset-x, 10px) + 38px
+        var(--chat-list-toggle-inset-x, 12px) + 32px
     );
   }
   .app-shell:has(.app-navigation[data-expanded="true"])
@@ -2081,14 +2082,14 @@ a[href][aria-disabled="true"],
   }
   :root[data-desktop-shell][data-desktop-chrome="inset"]
     .chat-list-persistent-toggle {
-    --chat-list-toggle-inset-x: 16px;
+    --chat-list-toggle-inset-x: 20px;
   }
   :root[data-desktop-shell][data-desktop-chrome="inset"]
     .desktop-history-controls {
-    --chat-list-toggle-inset-x: 16px;
+    --chat-list-toggle-inset-x: 20px;
   }
   :root[data-desktop-shell] [data-chat-list-toggle-slot] {
-    width: 98px;
+    width: 122px;
   }
   .app-shell:has(.app-navigation:not([data-secondary-navigation]))
     .room-header-list-toggle-slot {
@@ -2148,6 +2149,36 @@ a[href][aria-disabled="true"],
     .app-web-topbar {
     display: none;
   }
+  /* Floating shell-aware sheets (Action Center, Work Item inspector): clear
+     the left icon rail and top window chrome / traffic lights instead of
+     colliding with native controls. */
+  .action-center-backdrop {
+    padding: 10px 12px 12px calc(var(--app-rail-width) + 10px);
+  }
+  :root[data-desktop-shell] .action-center-backdrop {
+    padding-top: var(--app-header-height, 44px);
+  }
+  :root:not([data-desktop-shell]) .action-center-backdrop {
+    padding-top: calc(var(--app-web-topbar-height, 40px) + 8px);
+  }
+  .action-center-panel {
+    border: 1px solid hsl(var(--town-border));
+    border-radius: 16px;
+  }
+  .work-item-inspector-backdrop {
+    padding: 10px 10px 12px 12px;
+  }
+  :root[data-desktop-shell] .work-item-inspector-backdrop {
+    padding-top: var(--app-header-height, 44px);
+  }
+  :root:not([data-desktop-shell]) .work-item-inspector-backdrop {
+    padding-top: calc(var(--app-web-topbar-height, 40px) + 8px);
+  }
+  .work-item-inspector-panel {
+    overflow: hidden;
+    border: 1px solid hsl(var(--town-border));
+    border-radius: 16px;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .secondary-navigation-viewport > .app-secondary-navigation,
@@ -2179,6 +2210,10 @@ a[href][aria-disabled="true"],
   :root[data-desktop-shell] .room-secondary-navigation-header {
     height: 44px;
     padding-inline: 10px 8px;
+  }
+  :root[data-desktop-shell] .room-secondary-navigation-header .xs-nav-btn {
+    width: 28px;
+    height: 28px;
   }
   :root[data-desktop-shell] .room-secondary-navigation-search {
     height: 32px;
@@ -2414,7 +2449,7 @@ a[href][aria-disabled="true"],
     flex-shrink: 0;
     align-items: center;
     height: var(--desktop-drag-height, 44px);
-    padding-inline: 112px 6px;
+    padding-inline: 146px 6px;
   }
   :root[data-desktop-shell]
     .app-work-surface:has(.app-room-surface, .library-layout)
@@ -2468,9 +2503,9 @@ a[href][aria-disabled="true"],
     box-shadow: var(--app-card-shadow);
   }
 }
-/* Titles and controls on the frame move clear of the traffic lights and history buttons. */
+/* Titles and controls on the frame move clear of the traffic lights, history, and search controls. */
 :root[data-desktop-chrome="inset"] .desktop-frame-bar {
-  padding-left: 120px;
+  padding-left: 156px;
 }
 .library-desktop-bar {
   flex-shrink: 0;
@@ -3193,7 +3228,12 @@ a[href][aria-disabled="true"],
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-markdown
-  :is(:not(pre) > code, pre) {
+  :not(pre)
+  > code,
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-markdown
+  > pre {
   background: hsl(0 0% 100% / 0.14);
   color: inherit;
 }
@@ -3201,7 +3241,12 @@ a[href][aria-disabled="true"],
 .room-message-card[data-current-actor="true"]
   .room-message-bubble[data-bot-bubble="true"]
   .message-markdown
-  :is(:not(pre) > code, pre) {
+  :not(pre)
+  > code,
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bot-bubble="true"]
+  .message-markdown
+  > pre {
   background: var(--bot-bubble-code-bg, hsl(0 0% 100% / 0.14));
   color: inherit;
 }

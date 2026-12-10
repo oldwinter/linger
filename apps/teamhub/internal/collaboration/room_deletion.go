@@ -37,7 +37,8 @@ func (s *Service) DeleteRoomInTx(ctx context.Context, tx pgx.Tx, accountID, room
 	if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+roomID); err != nil {
 		return err
 	}
-	if _, err := queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{ID: roomID, AccountID: textValue(accountID)}); err != nil {
+	room, err := queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{ID: roomID, AccountID: textValue(accountID)})
+	if err != nil {
 		return err
 	}
 	if thread, err := queries.IsThreadRoom(ctx, roomID); err != nil {
@@ -54,20 +55,24 @@ func (s *Service) DeleteRoomInTx(ctx context.Context, tx pgx.Tx, accountID, room
 	if authority.Role != string(httpapi.Owner) {
 		return ErrRoomOwnerRequired
 	}
-	if direct, err := queries.IsDirectRoom(ctx, roomID); err != nil {
-		return err
-	} else if direct {
-		// A Direct Room is immutable because it is the one place a pair
-		// keeps talking. Once its peer Agent is gone the Room can never
-		// carry another message, and its owner is left with a dead entry
-		// no action could clear, so let them retire it. A live peer, and a
-		// Direct Room between two Humans, stay immutable.
-		peerActive, peerErr := queries.DirectRoomPeerIsActive(ctx, roomID)
-		if peerErr != nil {
-			return peerErr
-		}
-		if peerActive {
-			return ErrDirectRoomImmutable
+	// Stealth /btw cabins are owner-disposable; active 1:1 Direct Rooms and
+	// standard Side Chats stay immutable until their peer Agent is retired.
+	if room.SideChatKind != "btw" {
+		if direct, err := queries.IsDirectRoom(ctx, roomID); err != nil {
+			return err
+		} else if direct {
+			// A Direct Room is immutable because it is the one place a pair
+			// keeps talking. Once its peer Agent is gone the Room can never
+			// carry another message, and its owner is left with a dead entry
+			// no action could clear, so let them retire it. A live peer, and a
+			// Direct Room between two Humans, stay immutable.
+			peerActive, peerErr := queries.DirectRoomPeerIsActive(ctx, roomID)
+			if peerErr != nil {
+				return peerErr
+			}
+			if peerActive {
+				return ErrDirectRoomImmutable
+			}
 		}
 	}
 	if managed, err := queries.HasWorkRoomLink(ctx, roomID); err != nil {

@@ -136,15 +136,71 @@ function mixRgb(
 }
 
 const LIGHT_DARK_INK = "#1A1A16";
+const LIGHT_DARK_INK_RGB: readonly [number, number, number] = [26, 26, 22];
 const LIGHT_WHITE_INK = "#FFFFFF";
+const LIGHT_WHITE_INK_RGB: readonly [number, number, number] = [255, 255, 255];
 const DARK_WHITE_INK = "#F7F7F3";
+const DARK_WHITE_INK_RGB: readonly [number, number, number] = [247, 247, 243];
 const DARK_DARK_INK = "#161614";
+const DARK_DARK_INK_RGB: readonly [number, number, number] = [22, 22, 20];
 const MIN_AA_CONTRAST = 4.5;
 
 function contrastRatio(bgLum: number, fgLum: number): number {
   const lighter = Math.max(bgLum, fgLum);
   const darker = Math.min(bgLum, fgLum);
   return (lighter + 0.05) / (darker + 0.05);
+}
+
+function compositeOver(
+  bg: readonly [number, number, number],
+  fg: readonly [number, number, number],
+  alpha: number,
+): [number, number, number] {
+  return [
+    bg[0] * (1 - alpha) + fg[0] * alpha,
+    bg[1] * (1 - alpha) + fg[1] * alpha,
+    bg[2] * (1 - alpha) + fg[2] * alpha,
+  ];
+}
+
+function computeAccessibleCodeBg(
+  bgRgb: readonly [number, number, number],
+  inkRgb: readonly [number, number, number],
+  tone: BotBubbleTone,
+): string {
+  const bgLum = relativeLuminance(bgRgb[0], bgRgb[1], bgRgb[2]);
+  const inkLum = relativeLuminance(inkRgb[0], inkRgb[1], inkRgb[2]);
+
+  if (tone === "dark") {
+    // On near-black bubbles a light scrim keeps the chip boundary visible while
+    // staying AAA-readable; on mid and saturated dark hues a dark scrim deepens
+    // the bubble hue and strictly increases ink contrast above WCAG AA.
+    if (bgLum < 0.03) {
+      const lifted = compositeOver(bgRgb, [255, 255, 255], 0.16);
+      if (
+        contrastRatio(
+          relativeLuminance(lifted[0], lifted[1], lifted[2]),
+          inkLum,
+        ) >= MIN_AA_CONTRAST
+      ) {
+        return "rgba(255, 255, 255, 0.16)";
+      }
+    }
+    return "rgba(0, 0, 0, 0.22)";
+  }
+
+  // On light bubbles prefer a subtle dark tint when it maintains WCAG AA; near
+  // the mid-luminance boundary use a light scrim so ink contrast increases.
+  const darkened = compositeOver(bgRgb, LIGHT_DARK_INK_RGB, 0.1);
+  if (
+    contrastRatio(
+      relativeLuminance(darkened[0], darkened[1], darkened[2]),
+      inkLum,
+    ) >= MIN_AA_CONTRAST
+  ) {
+    return "rgba(26, 26, 22, 0.10)";
+  }
+  return "rgba(255, 255, 255, 0.28)";
 }
 
 /**
@@ -184,14 +240,13 @@ export function computeBotBubblePalette(
       finalLum = relativeLuminance(finalRgb[0], finalRgb[1], finalRgb[2]);
     }
     const finalHex = formatHexRgb(finalRgb[0], finalRgb[1], finalRgb[2]);
+    const finalInkRgb =
+      tone === "light" ? LIGHT_DARK_INK_RGB : LIGHT_WHITE_INK_RGB;
     return {
       background: finalHex,
       border:
         finalLum > 0.78 ? "inset 0 0 0 1px rgba(26, 26, 22, 0.12)" : "none",
-      codeBg:
-        tone === "light"
-          ? "rgba(26, 26, 22, 0.10)"
-          : "rgba(255, 255, 255, 0.16)",
+      codeBg: computeAccessibleCodeBg(finalRgb, finalInkRgb, tone),
       color: normalizedHex,
       text: tone === "light" ? LIGHT_DARK_INK : LIGHT_WHITE_INK,
       tone,
@@ -228,11 +283,12 @@ export function computeBotBubblePalette(
       ? "dark"
       : "light";
 
+  const darkInkRgb = tone === "light" ? DARK_DARK_INK_RGB : DARK_WHITE_INK_RGB;
+
   return {
     background: darkHex,
     border: "inset 0 0 0 1px rgba(255, 255, 255, 0.10)",
-    codeBg:
-      tone === "light" ? "rgba(22, 22, 20, 0.12)" : "rgba(255, 255, 255, 0.14)",
+    codeBg: computeAccessibleCodeBg(calibrated, darkInkRgb, tone),
     color: normalizedHex,
     text: tone === "light" ? DARK_DARK_INK : DARK_WHITE_INK,
     tone,

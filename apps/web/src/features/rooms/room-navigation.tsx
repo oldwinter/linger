@@ -142,6 +142,7 @@ export function RoomNavigation({
   actionCenterTabRequest,
   autoListCollapsed = false,
   chatListToggleHost,
+  inert = false,
   username,
   anotherMeRoomId,
   navigationStatus,
@@ -170,6 +171,8 @@ export function RoomNavigation({
    * every desktop draggable header bar.
    */
   chatListToggleHost?: HTMLElement | null;
+  /** True while the shell sits inert underneath a blocking gate dialog. */
+  inert?: boolean;
   username: string;
   anotherMeRoomId?: string;
   navigationStatus?: ReactNode;
@@ -1110,9 +1113,9 @@ export function RoomNavigation({
                   ? "bg-muted/70 text-foreground hover:bg-app-hover"
                   : "text-app-muted hover:bg-app-hover hover:text-app-ink"
               }`
-            : `chat-list-persistent-toggle hidden size-8 shrink-0 items-center justify-center rounded-lg md:flex ${
+            : `chat-list-persistent-toggle hidden size-7 shrink-0 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:flex ${
                 activeSidebarOpen
-                  ? "bg-card text-foreground shadow-outline hover:bg-muted"
+                  ? "bg-muted/70 text-foreground hover:bg-app-hover"
                   : "bg-transparent text-app-muted hover:bg-app-hover hover:text-app-ink"
               }`
         }
@@ -1134,6 +1137,54 @@ export function RoomNavigation({
       </button>
     ) : null;
 
+  const topBarSearchShortcut = searchShortcutLabel();
+  const topBarSearchButton = renderInWebTopBar ? (
+    <button
+      aria-keyshortcuts="Control+k Meta+k"
+      aria-label={t(navigationMessages.search)}
+      className="ml-auto inline-flex h-7 shrink-0 items-center gap-2 rounded-md border border-border/75 bg-card/80 px-2.5 text-xs text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      data-testid="topbar-search-button"
+      onClick={() => {
+        onOpenSearch?.();
+        onCloseMobile();
+      }}
+      title={t(navigationMessages.searchShortcut, {
+        shortcut: topBarSearchShortcut,
+      })}
+      type="button"
+    >
+      <Icon className="shrink-0 opacity-80" icon={Search01Icon} size={13} />
+      <span>{t(navigationMessages.search)}</span>
+      <kbd className="hidden font-sans text-[10px] text-app-subtle sm:inline">
+        {topBarSearchShortcut}
+      </kbd>
+    </button>
+  ) : (
+    <>
+      <span
+        aria-hidden="true"
+        className="mx-0.5 h-3.5 w-px shrink-0 bg-border/70"
+      />
+      <button
+        aria-keyshortcuts="Control+k Meta+k"
+        aria-label={t(navigationMessages.search)}
+        className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        data-testid="topbar-search-button"
+        onClick={() => {
+          onOpenSearch?.();
+          onCloseMobile();
+        }}
+        tabIndex={usesDesktopOverlayHost ? -1 : undefined}
+        title={t(navigationMessages.searchShortcut, {
+          shortcut: topBarSearchShortcut,
+        })}
+        type="button"
+      >
+        <Icon icon={Search01Icon} size={15} />
+      </button>
+    </>
+  );
+
   const historyButtons = (
     <div
       className={
@@ -1147,7 +1198,11 @@ export function RoomNavigation({
       <button
         aria-keyshortcuts="Meta+[ Control+["
         aria-label={t(navigationMessages.historyBack)}
-        className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-35"
+        className={
+          renderInWebTopBar
+            ? "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-35"
+            : "inline-flex h-7 w-6 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-35"
+        }
         data-testid="nav-history-back"
         disabled={!navHistory.canGoBack}
         onClick={navHistory.goBack}
@@ -1163,7 +1218,11 @@ export function RoomNavigation({
       <button
         aria-keyshortcuts="Meta+] Control+]"
         aria-label={t(navigationMessages.historyForward)}
-        className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-35"
+        className={
+          renderInWebTopBar
+            ? "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-35"
+            : "inline-flex h-7 w-6 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-35"
+        }
         data-testid="nav-history-forward"
         disabled={!navHistory.canGoForward}
         onClick={navHistory.goForward}
@@ -1176,6 +1235,7 @@ export function RoomNavigation({
       >
         <Icon icon={ArrowRight02Icon} size={15} />
       </button>
+      {!renderInWebTopBar ? topBarSearchButton : null}
     </div>
   );
 
@@ -1277,16 +1337,23 @@ export function RoomNavigation({
             )}
           </div>
           <div className="primary-navigation-items flex min-h-0 flex-1 flex-col">
-            <div className="primary-navigation-search-slot shrink-0">
-              <RailSearchButton
-                expanded={railExpanded}
-                onClick={() => {
-                  onOpenSearch?.();
-                  onCloseMobile();
-                }}
-              />
-            </div>
-            <div aria-hidden="true" className="primary-navigation-divider" />
+            {mobilePrimaryOnly ? (
+              <>
+                <div className="primary-navigation-search-slot shrink-0 md:hidden">
+                  <RailSearchButton
+                    expanded={railExpanded}
+                    onClick={() => {
+                      onOpenSearch?.();
+                      onCloseMobile();
+                    }}
+                  />
+                </div>
+                <div
+                  aria-hidden="true"
+                  className="primary-navigation-divider md:hidden"
+                />
+              </>
+            ) : null}
             <div
               className="primary-navigation-main-zone flex min-h-0 flex-1 flex-col"
               data-rail-zone="primary"
@@ -1516,6 +1583,7 @@ export function RoomNavigation({
                 activeRoomId={effectiveRoomId}
                 activityHealthy={activityHealthy}
                 actorId={actorId}
+                inert={inert}
                 needsYouCount={sidebarNeedsYouCount}
                 onCloseMobile={onCloseMobile}
                 onCreateRoom={onCreateRoom}
@@ -1548,33 +1616,41 @@ export function RoomNavigation({
         {/* Keep the toggle last in DOM order (or portaled into the shell's
             trailing overlay / web topbar) so no subsequent drag region can
             swallow hits on Desktop and Web stays aligned to one topbar. */}
-        {renderInWebTopBar && webTopBarHost
-          ? createPortal(
-              <>
-                {unifiedSidebarToggle}
-                {unifiedSidebarToggle ? (
-                  <span
-                    aria-hidden="true"
-                    className="h-3.5 w-px shrink-0 bg-border/80"
-                  />
-                ) : null}
-                {historyButtons}
-              </>,
-              webTopBarHost,
-            )
-          : desktopShell && chatListToggleHost
-            ? createPortal(
-                <>
-                  {unifiedSidebarToggle}
-                  {historyButtons}
-                </>,
-                chatListToggleHost,
-              )
-            : unifiedSidebarToggle
-              ? chatListToggleHost
-                ? createPortal(unifiedSidebarToggle, chatListToggleHost)
-                : unifiedSidebarToggle
-              : null}
+        {renderInWebTopBar && webTopBarHost ? (
+          createPortal(
+            <>
+              {unifiedSidebarToggle}
+              {unifiedSidebarToggle ? (
+                <span
+                  aria-hidden="true"
+                  className="h-3.5 w-px shrink-0 bg-border/80"
+                />
+              ) : null}
+              {historyButtons}
+              {topBarSearchButton}
+            </>,
+            webTopBarHost,
+          )
+        ) : desktopShell && chatListToggleHost ? (
+          createPortal(
+            <>
+              {unifiedSidebarToggle}
+              {historyButtons}
+            </>,
+            chatListToggleHost,
+          )
+        ) : desktopShell ? (
+          <>
+            {unifiedSidebarToggle}
+            {historyButtons}
+          </>
+        ) : unifiedSidebarToggle ? (
+          chatListToggleHost ? (
+            createPortal(unifiedSidebarToggle, chatListToggleHost)
+          ) : (
+            unifiedSidebarToggle
+          )
+        ) : null}
       </aside>
     </NavigationDrawer>
   );

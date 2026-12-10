@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import {
   createMemoryRouter,
   MemoryRouter,
@@ -7,6 +7,9 @@ import {
   RouterProvider,
   Routes,
 } from "react-router";
+
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
   VoiceControlContext,
@@ -156,5 +159,28 @@ describe("Who is speaking", () => {
     expect(await screen.findByRole("status")).toHaveTextContent(
       "No voices yet.",
     );
+  });
+
+  it("localizes numbered fallback speaker labels in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    onTestFinished(() => resetLanguageForTest());
+    const items = [line("a", "spk_2", "Hello from room")];
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <VoiceControlContext.Provider value={voiceValue(items)}>
+              <WhoIsSpeakingPage />
+            </VoiceControlContext.Provider>
+          ),
+          path: "/t/:tenantId/voices",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/voices"] },
+    );
+    render(<RouterProvider router={router} />);
+    const localized = zhCN.recording.speaker.replace("{number}", "2");
+    expect(await screen.findByLabelText(localized)).toBeVisible();
+    expect(screen.getByRole("heading", { name: localized })).toBeVisible();
   });
 });

@@ -9,6 +9,8 @@ import type {
   TeamHubSystemModelRouteList,
   TeamHubUpdateSystemModelRouteRequest,
 } from "@/features/teamhub/teamhub-types";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { SystemModelsPage } from "./system-models-page";
@@ -302,5 +304,216 @@ describe("SystemModelsPage", () => {
     expect(
       await within(wikiCard).findByText("Following Another Me"),
     ).toBeVisible();
+  });
+
+  it("rolls back to server state without wedging when resetting a custom route to Follow Another Me fails, and allows immediate retry", async () => {
+    let attempts = 0;
+    const putSpy = vi.fn(
+      (workloadKind: string, body: TeamHubUpdateSystemModelRouteRequest) => {
+        attempts += 1;
+        if (attempts === 1) {
+          return new Response(
+            JSON.stringify({
+              error: { code: "INTERNAL", message: "boom" },
+            }),
+            {
+              headers: { "content-type": "application/json" },
+              status: 500,
+            },
+          );
+        }
+        return {
+          effective: {
+            computer_id: "comp_studio",
+            computer_name: "Mac Studio",
+            local_runtime_type: "antigravity" as const,
+            runtime_model: "gemini-4-neon",
+            source: "another_me" as const,
+          },
+          mode: body.mode,
+          updated_at: "2026-12-10T02:20:00Z",
+          workload_kind: workloadKind,
+        };
+      },
+    );
+
+    renderSystemModelsPage(putSpy);
+
+    const profileCard = (await screen.findByText("Profile & insights")).closest(
+      "article",
+    ) as HTMLElement;
+    const modeSelect = within(profileCard).getByRole("combobox", {
+      name: "Routing mode for Profile & insights",
+    });
+    expect(modeSelect).toHaveValue("custom");
+
+    // Attempt reset via the mode dropdown -> server fails with HTTP 500.
+    await selectOption(
+      "Routing mode for Profile & insights",
+      "Follow Another Me",
+    );
+
+    expect(await within(profileCard).findByRole("alert")).toHaveTextContent(
+      "Couldn't save route. Check the selected Computer and try again.",
+    );
+    // Card must roll back to confirmed server state instead of wedging.
+    expect(modeSelect).toHaveValue("custom");
+    expect(
+      within(profileCard).getByRole("button", { name: "Follow Another Me" }),
+    ).toBeEnabled();
+    expect(
+      within(profileCard).getByRole("combobox", {
+        name: "Computer for Profile & insights",
+      }),
+    ).toBeVisible();
+
+    // Retry immediately via the mode dropdown and confirm recovery.
+    await selectOption(
+      "Routing mode for Profile & insights",
+      "Follow Another Me",
+    );
+
+    expect(
+      await within(profileCard).findByText("Following Another Me"),
+    ).toBeVisible();
+    expect(putSpy).toHaveBeenCalledTimes(2);
+    expect(modeSelect).toHaveValue("follow_another_me");
+  });
+
+  it("renders associated visible field labels in a 2-column grid and uses localized punctuation in EN and zh-CN", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          ...computersFixture.items[0]!,
+          display_name: "E2E Computer",
+          runtimes: [
+            {
+              models: [],
+              status: "not_installed" as const,
+              type: "codex" as const,
+            },
+          ],
+          status: "offline" as const,
+        },
+      ],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/system-model-routes", () =>
+      routesFixture(),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const router = createMemoryRouter(
+      [
+        {
+          element: <SystemModelsPage />,
+          path: "/t/:tenantId/settings/system-models",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/settings/system-models"] },
+    );
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const profileCard = (await screen.findByText("Profile & insights")).closest(
+      "article",
+    ) as HTMLElement;
+    expect(within(profileCard).getByText("Active target:")).toBeVisible();
+
+    for (const labelText of [
+      "Computer",
+      "Runtime",
+      "Model",
+      "Thinking effort",
+    ]) {
+      const label = within(profileCard).getByText(labelText, {
+        selector: "label",
+      });
+      const htmlFor = label.getAttribute("for");
+      expect(htmlFor).toBeTruthy();
+      expect(profileCard.querySelector(`#${CSS.escape(htmlFor!)}`)).toHaveRole(
+        "combobox",
+      );
+    }
+
+    const customGrid = profileCard.querySelector(".sm\\:grid-cols-2");
+    expect(customGrid).not.toBeNull();
+    expect(customGrid).not.toHaveClass("lg:grid-cols-4");
+
+    expect(
+      within(profileCard).getByRole("combobox", {
+        name: "Computer for Profile & insights",
+      }),
+    ).toHaveTextContent("E2E Computer (offline)");
+    expect(
+      within(profileCard).getByRole("combobox", {
+        name: "Runtime for Profile & insights",
+      }),
+    ).toHaveTextContent("Codex (not ready)");
+
+    unmount();
+
+    await setLanguage("zh-CN");
+    try {
+      const zhQueryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const zhRouter = createMemoryRouter(
+        [
+          {
+            element: <SystemModelsPage />,
+            path: "/t/:tenantId/settings/system-models",
+          },
+        ],
+        { initialEntries: ["/t/tenant-northstar/settings/system-models"] },
+      );
+      render(
+        <QueryClientProvider client={zhQueryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={zhRouter} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const zhCard = (
+        await screen.findByText(zhCN.systemModels.workloadProfileInsightTitle)
+      ).closest("article") as HTMLElement;
+      expect(
+        within(zhCard).getByText(zhCN.systemModels.effectiveTargetLabel),
+      ).toBeVisible();
+      expect(zhCN.systemModels.effectiveTargetLabel).toContain("\uff1a");
+      expect(zhCN.systemModels.effectiveTargetLabel).not.toContain(":");
+      expect(
+        within(zhCard).getByText(zhCN.systemModels.computerFieldLabel, {
+          selector: "label",
+        }),
+      ).toBeVisible();
+      expect(
+        within(zhCard).getByText(zhCN.systemModels.effortFieldLabel, {
+          selector: "label",
+        }),
+      ).toBeVisible();
+
+      const computerSelect = within(zhCard).getByRole("combobox", {
+        name: zhCN.systemModels.computerLabel.replace(
+          "{workload}",
+          zhCN.systemModels.workloadProfileInsightTitle,
+        ),
+      });
+      expect(computerSelect).toHaveTextContent(
+        "E2E Computer\uff08\u79bb\u7ebf\uff09",
+      );
+      expect(computerSelect.textContent).not.toContain(" \uff08");
+    } finally {
+      resetLanguageForTest();
+    }
   });
 });

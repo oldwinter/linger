@@ -195,6 +195,8 @@ export const localJuryMessages = defineMessages("localJury", {
     "24 GB memory guard blocks co-loading multiple local models. Keep all local jurors on the same model or use Hybrid mode.",
   juryErrorCloudUnavailable:
     "No cloud model caller is configured for hybrid jury right now. Switch to single local multi-persona mode.",
+  juryErrorServiceUnavailable:
+    "Local AI service is unavailable right now. Start Local AI services and try again.",
   juryErrorSensitiveBlocked:
     "Verdict card contained a potential secret and was blocked from posting. Redact credentials and rerun.",
   juryErrorMissingCard:

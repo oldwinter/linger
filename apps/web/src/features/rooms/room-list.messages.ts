@@ -235,4 +235,22 @@ export const roomListMessages = defineMessages("roomList", {
   sideChatsCollapse: "Collapse Side Chats for {name}",
   sideChatsExpand: "Expand Side Chats for {name} ({count})",
   sideChatsListAria: "Side Chats for {name}",
+  computerOfflineTag: "{name} · Offline",
+  computerTooltipLocalOnline: "Runs on {name} (This computer · Online)",
+  computerTooltipLocalOnlineRuntime:
+    "Runs on {name} (This computer · Online · {runtime})",
+  computerTooltipLocalOffline: "Runs on {name} (This computer · Offline)",
+  computerTooltipLocalOfflineRuntime:
+    "Runs on {name} (This computer · Offline · {runtime})",
+  computerTooltipRemoteOnline: "Runs on {name} (Remote · Online)",
+  computerTooltipRemoteOnlineRuntime:
+    "Runs on {name} (Remote · Online · {runtime})",
+  computerTooltipRemoteOffline: "Runs on {name} (Remote · Offline)",
+  computerTooltipRemoteOfflineRuntime:
+    "Runs on {name} (Remote · Offline · {runtime})",
+  computerLensLabel: "Filter Specialist Agents by computer",
+  computerLensFilterShow: "Filter by {name} (hover to highlight)",
+  computerLensFilterClear: "Showing {name} only; click to show all",
+  computerLensEmpty: "No Specialist Agents on {name}",
+  computerLensShowAll: "Show all computers",
 });

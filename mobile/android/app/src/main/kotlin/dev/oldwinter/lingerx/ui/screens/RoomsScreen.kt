@@ -18,9 +18,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
@@ -139,9 +142,11 @@ fun RoomsScreen(
     currentActorId: String? = null,
     roomAdmin: RoomAdminController? = null,
     onOpenQuickTalk: (() -> Unit)? = null,
+    selectedRoomId: String? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val adaptive = TownTheme.adaptive
     val focusManager = LocalFocusManager.current
     var filter by remember { mutableStateOf(RoomsFilter.ALL) }
     var searchOpen by remember { mutableStateOf(false) }
@@ -311,68 +316,80 @@ fun RoomsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 2.dp),
+                    .padding(
+                        start = if (adaptive.isNarrowCover) 12.dp else 16.dp,
+                        end = if (adaptive.isNarrowCover) 2.dp else 6.dp,
+                        top = 6.dp,
+                        bottom = 2.dp,
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
                     modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (adaptive.isNarrowCover) 6.dp else 10.dp),
                 ) {
                     Text(
                         text = stringResource(R.string.rooms_title),
-                        style = TownTheme.typography.rootHeader,
+                        style = TownTheme.typography.rootHeader.copy(
+                            fontSize = if (adaptive.isNarrowCover) 21.sp else TownTheme.typography.rootHeader.fontSize,
+                        ),
                         color = colors.ink,
                         maxLines = 1,
                     )
 
                     // Quiet tappable host status chip inside a 44dp touch box
-                    Box(
-                        modifier = Modifier
-                            .weight(1f, fill = false)
-                            .heightIn(min = TownTheme.spacing.touchTarget)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(role = Role.Button) {
-                                haptics?.tick()
-                                onOpenHostConnect()
-                            },
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        Row(
+                    // (hidden when TownNavigationRail already displays the brand tile + host status dot)
+                    if (!adaptive.useNavRail) {
+                        Box(
                             modifier = Modifier
-                                .defaultMinSize(minHeight = 32.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.muted)
-                                .border(0.5.dp, colors.borderHairline, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 9.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                .weight(1f, fill = false)
+                                .heightIn(min = TownTheme.spacing.touchTarget)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(role = Role.Button) {
+                                    haptics?.tick()
+                                    onOpenHostConnect()
+                                },
+                            contentAlignment = Alignment.CenterStart,
                         ) {
-                            Box(
+                            Row(
                                 modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(hostDotColor),
-                            )
-                            Text(
-                                text = hostChipLabel,
-                                style = TownTheme.typography.badge.tabular(),
-                                color = colors.inkSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                            TownIcon(
-                                resId = R.drawable.ic_town_chevron_right,
-                                contentDescription = null,
-                                size = 11.dp,
-                                tint = colors.inkSubtle,
-                            )
+                                    .defaultMinSize(minHeight = 32.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.muted)
+                                    .border(0.5.dp, colors.borderHairline, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = if (adaptive.isNarrowCover) 7.dp else 9.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(hostDotColor),
+                                )
+                                Text(
+                                    text = hostChipLabel,
+                                    style = TownTheme.typography.badge.tabular(),
+                                    color = colors.inkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (!adaptive.isNarrowCover) {
+                                    TownIcon(
+                                        resId = R.drawable.ic_town_chevron_right,
+                                        contentDescription = null,
+                                        size = 11.dp,
+                                        tint = colors.inkSubtle,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
 
-                if (onOpenQuickTalk != null) {
+                if (onOpenQuickTalk != null && !adaptive.useNavRail) {
                     TownCompactIconButton(
                         iconRes = R.drawable.ic_town_mic,
                         contentDescription = stringResource(R.string.companion_quicktalk_open_a11y),
@@ -487,6 +504,7 @@ fun RoomsScreen(
             TownUnderlineTabs(
                 tabs = filterTabs,
                 selectedKey = filter.name,
+                itemSpacing = if (adaptive.supportsTwoPane || adaptive.isNarrowCover) 14.dp else 20.dp,
                 onSelect = { key ->
                     filter = RoomsFilter.entries.firstOrNull { it.name == key } ?: RoomsFilter.ALL
                 },
@@ -672,6 +690,7 @@ fun RoomsScreen(
                                                     actorAvatars = scope.actorAvatars,
                                                     presence = presence,
                                                     isWorking = isWorking,
+                                                    selected = selectedRoomId == room.id,
                                                     justNowLabel = justNowLabel,
                                                     onClick = { onOpenRoom(room.id) },
                                                     onLongClick = { latestRoom ->
@@ -751,6 +770,7 @@ fun RoomsScreen(
                 },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .then(if (adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier)
                     .padding(horizontal = 14.dp, vertical = 10.dp),
             )
         }
@@ -964,6 +984,7 @@ private fun SwipeableRoomRow(
     actorAvatars: Map<String, ResolvedAvatarDto>,
     presence: AvatarPresence,
     isWorking: Boolean,
+    selected: Boolean,
     justNowLabel: String,
     onClick: () -> Unit,
     onLongClick: (RoomListItemDto) -> Unit,
@@ -1071,6 +1092,7 @@ private fun SwipeableRoomRow(
             actorAvatars = actorAvatars,
             presence = presence,
             isWorking = isWorking,
+            selected = selected,
             justNowLabel = justNowLabel,
             onClick = onClick,
             onLongClick = { onLongClick(currentRoom) },
@@ -1085,11 +1107,13 @@ private fun FlushRoomRow(
     actorAvatars: Map<String, ResolvedAvatarDto>,
     presence: AvatarPresence,
     isWorking: Boolean,
+    selected: Boolean,
     justNowLabel: String,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
     val colors = TownTheme.colors
+    val rowBg = if (selected) colors.selectedRow else colors.canvasFlush
     val hasUnread = room.unreadMessageCount > 0L
     val previewText = when {
         isWorking && room.latestMessage == null -> stringResource(R.string.rooms_status_working)
@@ -1101,27 +1125,42 @@ private fun FlushRoomRow(
         else -> ""
     }
 
-    Row(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .background(colors.canvasFlush)
-            .combinedClickable(
-                role = Role.Button,
-                onClick = onClick,
-                onLongClickLabel = stringResource(R.string.participation_actions_title),
-                onLongClick = onLongClick,
-            )
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+            .background(rowBg),
     ) {
-        TownRoomAvatar(
-            room = room,
-            actorAvatars = actorAvatars,
-            size = 42.dp,
-            presence = presence,
-            cutoutColor = colors.canvasFlush,
-        )
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(vertical = 8.dp)
+                    .width(2.5.dp)
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp))
+                    .background(colors.ink),
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    role = Role.Button,
+                    onClick = onClick,
+                    onLongClickLabel = stringResource(R.string.participation_actions_title),
+                    onLongClick = onLongClick,
+                )
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            TownRoomAvatar(
+                room = room,
+                actorAvatars = actorAvatars,
+                size = 42.dp,
+                presence = presence,
+                cutoutColor = rowBg,
+            )
 
         Column(
             modifier = Modifier.weight(1f),
@@ -1212,6 +1251,7 @@ private fun FlushRoomRow(
             }
         }
     }
+    }
 }
 
 internal data class WhisperBarPresentation(
@@ -1267,6 +1307,7 @@ private fun AmbientApprovalWhisperBar(
 
     Row(
         modifier = modifier
+            .widthIn(max = 520.dp)
             .fillMaxWidth()
             .heightIn(min = TownTheme.spacing.touchTarget)
             .shadow(

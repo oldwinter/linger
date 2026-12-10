@@ -4490,6 +4490,258 @@ func (e LocalModelsViewUnavailableReasonCode) Valid() bool {
 	}
 }
 
+// Defines values for LocalMultimodalActionRequestAction.
+const (
+	LocalMultimodalActionRequestActionCancel    LocalMultimodalActionRequestAction = "cancel"
+	LocalMultimodalActionRequestActionDownload  LocalMultimodalActionRequestAction = "download"
+	LocalMultimodalActionRequestActionInstall   LocalMultimodalActionRequestAction = "install"
+	LocalMultimodalActionRequestActionRemove    LocalMultimodalActionRequestAction = "remove"
+	LocalMultimodalActionRequestActionStart     LocalMultimodalActionRequestAction = "start"
+	LocalMultimodalActionRequestActionStop      LocalMultimodalActionRequestAction = "stop"
+	LocalMultimodalActionRequestActionUninstall LocalMultimodalActionRequestAction = "uninstall"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalActionRequestAction enum.
+func (e LocalMultimodalActionRequestAction) Valid() bool {
+	switch e {
+	case LocalMultimodalActionRequestActionCancel:
+		return true
+	case LocalMultimodalActionRequestActionDownload:
+		return true
+	case LocalMultimodalActionRequestActionInstall:
+		return true
+	case LocalMultimodalActionRequestActionRemove:
+		return true
+	case LocalMultimodalActionRequestActionStart:
+		return true
+	case LocalMultimodalActionRequestActionStop:
+		return true
+	case LocalMultimodalActionRequestActionUninstall:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalActionRequestTargetType.
+const (
+	LocalMultimodalActionRequestTargetTypeEngine LocalMultimodalActionRequestTargetType = "engine"
+	LocalMultimodalActionRequestTargetTypeModel  LocalMultimodalActionRequestTargetType = "model"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalActionRequestTargetType enum.
+func (e LocalMultimodalActionRequestTargetType) Valid() bool {
+	switch e {
+	case LocalMultimodalActionRequestTargetTypeEngine:
+		return true
+	case LocalMultimodalActionRequestTargetTypeModel:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalEngineViewId.
+const (
+	LocalMultimodalEngineViewIdMflux    LocalMultimodalEngineViewId = "mflux"
+	LocalMultimodalEngineViewIdMlxVideo LocalMultimodalEngineViewId = "mlx-video"
+	LocalMultimodalEngineViewIdOmlx     LocalMultimodalEngineViewId = "omlx"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalEngineViewId enum.
+func (e LocalMultimodalEngineViewId) Valid() bool {
+	switch e {
+	case LocalMultimodalEngineViewIdMflux:
+		return true
+	case LocalMultimodalEngineViewIdMlxVideo:
+		return true
+	case LocalMultimodalEngineViewIdOmlx:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalEngineViewModality.
+const (
+	LocalMultimodalEngineViewModalityImage     LocalMultimodalEngineViewModality = "image"
+	LocalMultimodalEngineViewModalityRetrieval LocalMultimodalEngineViewModality = "retrieval"
+	LocalMultimodalEngineViewModalityVideo     LocalMultimodalEngineViewModality = "video"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalEngineViewModality enum.
+func (e LocalMultimodalEngineViewModality) Valid() bool {
+	switch e {
+	case LocalMultimodalEngineViewModalityImage:
+		return true
+	case LocalMultimodalEngineViewModalityRetrieval:
+		return true
+	case LocalMultimodalEngineViewModalityVideo:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalEngineViewOrigin.
+const (
+	LocalMultimodalEngineViewOriginExternal LocalMultimodalEngineViewOrigin = "external"
+	LocalMultimodalEngineViewOriginManaged  LocalMultimodalEngineViewOrigin = "managed"
+	LocalMultimodalEngineViewOriginNone     LocalMultimodalEngineViewOrigin = "none"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalEngineViewOrigin enum.
+func (e LocalMultimodalEngineViewOrigin) Valid() bool {
+	switch e {
+	case LocalMultimodalEngineViewOriginExternal:
+		return true
+	case LocalMultimodalEngineViewOriginManaged:
+		return true
+	case LocalMultimodalEngineViewOriginNone:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalEngineViewState.
+const (
+	LocalMultimodalEngineViewStateAbsent       LocalMultimodalEngineViewState = "absent"
+	LocalMultimodalEngineViewStateFailed       LocalMultimodalEngineViewState = "failed"
+	LocalMultimodalEngineViewStateInstalled    LocalMultimodalEngineViewState = "installed"
+	LocalMultimodalEngineViewStateInstalling   LocalMultimodalEngineViewState = "installing"
+	LocalMultimodalEngineViewStateUninstalling LocalMultimodalEngineViewState = "uninstalling"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalEngineViewState enum.
+func (e LocalMultimodalEngineViewState) Valid() bool {
+	switch e {
+	case LocalMultimodalEngineViewStateAbsent:
+		return true
+	case LocalMultimodalEngineViewStateFailed:
+		return true
+	case LocalMultimodalEngineViewStateInstalled:
+		return true
+	case LocalMultimodalEngineViewStateInstalling:
+		return true
+	case LocalMultimodalEngineViewStateUninstalling:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalJobStatusStatus.
+const (
+	LocalMultimodalJobStatusStatusCompleted LocalMultimodalJobStatusStatus = "completed"
+	LocalMultimodalJobStatusStatusFailed    LocalMultimodalJobStatusStatus = "failed"
+	LocalMultimodalJobStatusStatusRunning   LocalMultimodalJobStatusStatus = "running"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalJobStatusStatus enum.
+func (e LocalMultimodalJobStatusStatus) Valid() bool {
+	switch e {
+	case LocalMultimodalJobStatusStatusCompleted:
+		return true
+	case LocalMultimodalJobStatusStatusFailed:
+		return true
+	case LocalMultimodalJobStatusStatusRunning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalModelViewEngine.
+const (
+	LocalMultimodalModelViewEngineMflux    LocalMultimodalModelViewEngine = "mflux"
+	LocalMultimodalModelViewEngineMlxVideo LocalMultimodalModelViewEngine = "mlx-video"
+	LocalMultimodalModelViewEngineOmlx     LocalMultimodalModelViewEngine = "omlx"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalModelViewEngine enum.
+func (e LocalMultimodalModelViewEngine) Valid() bool {
+	switch e {
+	case LocalMultimodalModelViewEngineMflux:
+		return true
+	case LocalMultimodalModelViewEngineMlxVideo:
+		return true
+	case LocalMultimodalModelViewEngineOmlx:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalModelViewModality.
+const (
+	LocalMultimodalModelViewModalityImage     LocalMultimodalModelViewModality = "image"
+	LocalMultimodalModelViewModalityRetrieval LocalMultimodalModelViewModality = "retrieval"
+	LocalMultimodalModelViewModalityVideo     LocalMultimodalModelViewModality = "video"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalModelViewModality enum.
+func (e LocalMultimodalModelViewModality) Valid() bool {
+	switch e {
+	case LocalMultimodalModelViewModalityImage:
+		return true
+	case LocalMultimodalModelViewModalityRetrieval:
+		return true
+	case LocalMultimodalModelViewModalityVideo:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalModelViewOrigin.
+const (
+	LocalMultimodalModelViewOriginExternal LocalMultimodalModelViewOrigin = "external"
+	LocalMultimodalModelViewOriginManaged  LocalMultimodalModelViewOrigin = "managed"
+	LocalMultimodalModelViewOriginNone     LocalMultimodalModelViewOrigin = "none"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalModelViewOrigin enum.
+func (e LocalMultimodalModelViewOrigin) Valid() bool {
+	switch e {
+	case LocalMultimodalModelViewOriginExternal:
+		return true
+	case LocalMultimodalModelViewOriginManaged:
+		return true
+	case LocalMultimodalModelViewOriginNone:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalModelViewState.
+const (
+	LocalMultimodalModelViewStateAbsent      LocalMultimodalModelViewState = "absent"
+	LocalMultimodalModelViewStateDownloading LocalMultimodalModelViewState = "downloading"
+	LocalMultimodalModelViewStateFailed      LocalMultimodalModelViewState = "failed"
+	LocalMultimodalModelViewStateInstalled   LocalMultimodalModelViewState = "installed"
+	LocalMultimodalModelViewStateRemoving    LocalMultimodalModelViewState = "removing"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalModelViewState enum.
+func (e LocalMultimodalModelViewState) Valid() bool {
+	switch e {
+	case LocalMultimodalModelViewStateAbsent:
+		return true
+	case LocalMultimodalModelViewStateDownloading:
+		return true
+	case LocalMultimodalModelViewStateFailed:
+		return true
+	case LocalMultimodalModelViewStateInstalled:
+		return true
+	case LocalMultimodalModelViewStateRemoving:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalRuntimeDiagnosticErrorCode.
 const (
 	LocalRuntimeDiagnosticErrorCodeLOCALCOMPUTEROFFLINE          LocalRuntimeDiagnosticErrorCode = "LOCAL_COMPUTER_OFFLINE"
@@ -7688,6 +7940,24 @@ func (e SideChatEphemeralFilter) Valid() bool {
 	}
 }
 
+// Defines values for SideChatKind.
+const (
+	Btw      SideChatKind = "btw"
+	Standard SideChatKind = "standard"
+)
+
+// Valid indicates whether the value is a known member of the SideChatKind enum.
+func (e SideChatKind) Valid() bool {
+	switch e {
+	case Btw:
+		return true
+	case Standard:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SideChatRunState.
 const (
 	SideChatRunStateIdle    SideChatRunState = "idle"
@@ -9527,6 +9797,87 @@ func (e WebhookWhereOp) Valid() bool {
 	}
 }
 
+// Defines values for WikiDevSourceIngestOutcome.
+const (
+	WikiDevSourceIngestOutcomeIngested  WikiDevSourceIngestOutcome = "ingested"
+	WikiDevSourceIngestOutcomeRejected  WikiDevSourceIngestOutcome = "rejected"
+	WikiDevSourceIngestOutcomeUnchanged WikiDevSourceIngestOutcome = "unchanged"
+)
+
+// Valid indicates whether the value is a known member of the WikiDevSourceIngestOutcome enum.
+func (e WikiDevSourceIngestOutcome) Valid() bool {
+	switch e {
+	case WikiDevSourceIngestOutcomeIngested:
+		return true
+	case WikiDevSourceIngestOutcomeRejected:
+		return true
+	case WikiDevSourceIngestOutcomeUnchanged:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WikiDevSourceKind.
+const (
+	AgentReport WikiDevSourceKind = "agent_report"
+	GithubIssue WikiDevSourceKind = "github_issue"
+	GithubPr    WikiDevSourceKind = "github_pr"
+	WebClip     WikiDevSourceKind = "web_clip"
+)
+
+// Valid indicates whether the value is a known member of the WikiDevSourceKind enum.
+func (e WikiDevSourceKind) Valid() bool {
+	switch e {
+	case AgentReport:
+		return true
+	case GithubIssue:
+		return true
+	case GithubPr:
+		return true
+	case WebClip:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WikiDevSourceRejectionReason.
+const (
+	BlockedExtension   WikiDevSourceRejectionReason = "blocked_extension"
+	ContentTooLarge    WikiDevSourceRejectionReason = "content_too_large"
+	DomainNotAllowed   WikiDevSourceRejectionReason = "domain_not_allowed"
+	InsufficientProse  WikiDevSourceRejectionReason = "insufficient_prose"
+	KindDisabled       WikiDevSourceRejectionReason = "kind_disabled"
+	NoisePatchOrBinary WikiDevSourceRejectionReason = "noise_patch_or_binary"
+	NotFinalized       WikiDevSourceRejectionReason = "not_finalized"
+	RepoNotAllowed     WikiDevSourceRejectionReason = "repo_not_allowed"
+)
+
+// Valid indicates whether the value is a known member of the WikiDevSourceRejectionReason enum.
+func (e WikiDevSourceRejectionReason) Valid() bool {
+	switch e {
+	case BlockedExtension:
+		return true
+	case ContentTooLarge:
+		return true
+	case DomainNotAllowed:
+		return true
+	case InsufficientProse:
+		return true
+	case KindDisabled:
+		return true
+	case NoisePatchOrBinary:
+		return true
+	case NotFinalized:
+		return true
+	case RepoNotAllowed:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WikiGardenPublishBlockedReason.
 const (
 	PrivateCollection WikiGardenPublishBlockedReason = "private_collection"
@@ -9778,19 +10129,19 @@ func (e WorkItemState) Valid() bool {
 
 // Defines values for WorkItemTaskExecutionSummaryControlOutcome.
 const (
-	Applied    WorkItemTaskExecutionSummaryControlOutcome = "applied"
-	Rejected   WorkItemTaskExecutionSummaryControlOutcome = "rejected"
-	Superseded WorkItemTaskExecutionSummaryControlOutcome = "superseded"
+	WorkItemTaskExecutionSummaryControlOutcomeApplied    WorkItemTaskExecutionSummaryControlOutcome = "applied"
+	WorkItemTaskExecutionSummaryControlOutcomeRejected   WorkItemTaskExecutionSummaryControlOutcome = "rejected"
+	WorkItemTaskExecutionSummaryControlOutcomeSuperseded WorkItemTaskExecutionSummaryControlOutcome = "superseded"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemTaskExecutionSummaryControlOutcome enum.
 func (e WorkItemTaskExecutionSummaryControlOutcome) Valid() bool {
 	switch e {
-	case Applied:
+	case WorkItemTaskExecutionSummaryControlOutcomeApplied:
 		return true
-	case Rejected:
+	case WorkItemTaskExecutionSummaryControlOutcomeRejected:
 		return true
-	case Superseded:
+	case WorkItemTaskExecutionSummaryControlOutcomeSuperseded:
 		return true
 	default:
 		return false
@@ -13931,6 +14282,52 @@ type Id = string
 // IdempotencyKey Client-generated key scoped to the authenticated principal and operation.
 type IdempotencyKey = string
 
+// IngestWikiDevSourceRequest defines model for IngestWikiDevSourceRequest.
+type IngestWikiDevSourceRequest struct {
+	Author   *string `json:"author,omitempty"`
+	Content  string  `json:"content"`
+	Filename *string `json:"filename,omitempty"`
+
+	// Finalized Whether an agent_report is finalized (defaults to true unless filename or frontmatter marks a draft).
+	Finalized *bool `json:"finalized,omitempty"`
+
+	// GithubNumber Pull request or issue number for github_pr and github_issue sources.
+	GithubNumber *int `json:"github_number,omitempty"`
+
+	// GithubRepo Repository in owner/repo format for github_pr and github_issue sources.
+	GithubRepo  *string `json:"github_repo,omitempty"`
+	GithubState *string `json:"github_state,omitempty"`
+
+	// Kind Developer and creator source adapter kind admitted into Personal Wiki ingestion.
+	Kind        WikiDevSourceKind `json:"kind"`
+	Labels      *[]string         `json:"labels,omitempty"`
+	ProjectSlug *string           `json:"project_slug,omitempty"`
+
+	// SourceId Optional stable external key for agent_report or web_clip sources.
+	SourceId  *string `json:"source_id,omitempty"`
+	SourceUrl *string `json:"source_url,omitempty"`
+	Title     string  `json:"title"`
+}
+
+// IngestWikiDevSourceResponse defines model for IngestWikiDevSourceResponse.
+type IngestWikiDevSourceResponse struct {
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId *Id `json:"document_id,omitempty"`
+
+	// Outcome ingested when the source passed the whitelist and updated the Wiki source item; unchanged when the normalized content hash matched the stored version; rejected when blocked by whitelist policy or noise filters.
+	Outcome WikiDevSourceIngestOutcome `json:"outcome"`
+
+	// RejectionReason Machine-readable reason why a developer source was kept out of Personal Wiki ingestion.
+	RejectionReason *WikiDevSourceRejectionReason `json:"rejection_reason,omitempty"`
+	SourceKey       string                        `json:"source_key"`
+
+	// VersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	VersionId *Id `json:"version_id,omitempty"`
+
+	// WikiId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WikiId *Id `json:"wiki_id,omitempty"`
+}
+
 // JsonObjectPayload defines model for JsonObjectPayload.
 type JsonObjectPayload map[string]interface{}
 
@@ -15456,6 +15853,27 @@ type LocalModelsViewUnavailableReason struct {
 // LocalModelsViewUnavailableReasonCode NOT_REPORTED: the Computer never sent a snapshot. Otherwise the reason from its last snapshot.
 type LocalModelsViewUnavailableReasonCode string
 
+// LocalMultimodalActionRequest Owner-initiated install, uninstall, download, remove, cancel, start, or stop command for a non-LLM multimodal engine or model.
+type LocalMultimodalActionRequest struct {
+	Action     LocalMultimodalActionRequestAction     `json:"action"`
+	TargetId   string                                 `json:"target_id"`
+	TargetType LocalMultimodalActionRequestTargetType `json:"target_type"`
+}
+
+// LocalMultimodalActionRequestAction defines model for LocalMultimodalActionRequest.Action.
+type LocalMultimodalActionRequestAction string
+
+// LocalMultimodalActionRequestTargetType defines model for LocalMultimodalActionRequest.TargetType.
+type LocalMultimodalActionRequestTargetType string
+
+// LocalMultimodalActionResponse Result of a local multimodal engine or model management command along with the latest status snapshot.
+type LocalMultimodalActionResponse struct {
+	Accepted bool `json:"accepted"`
+
+	// Status Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer.
+	Status LocalMultimodalStatusView `json:"status"`
+}
+
 // LocalMultimodalArbiterStatus Live unified-memory MemoryArbiter status reported by an online Local Computer.
 type LocalMultimodalArbiterStatus struct {
 	ActiveLeases          int       `json:"active_leases"`
@@ -15470,6 +15888,46 @@ type LocalMultimodalArbiterStatus struct {
 	YieldedToModality     *string   `json:"yielded_to_modality,omitempty"`
 }
 
+// LocalMultimodalEngineView Managed or externally detected non-LLM local inference engine (oMLX, mflux, mlx-video).
+type LocalMultimodalEngineView struct {
+	CanInstall   bool `json:"can_install"`
+	CanUninstall bool `json:"can_uninstall"`
+
+	// Error Structured terminal error recorded on one multimodal engine or model.
+	Error       *LocalMultimodalError       `json:"error,omitempty"`
+	Id          LocalMultimodalEngineViewId `json:"id"`
+	InstallHint *string                     `json:"install_hint,omitempty"`
+	Installed   bool                        `json:"installed"`
+
+	// Job Live progress of one active multimodal engine install or model download job.
+	Job                    *LocalMultimodalJobStatus         `json:"job,omitempty"`
+	Modality               LocalMultimodalEngineViewModality `json:"modality"`
+	Name                   string                            `json:"name"`
+	Origin                 LocalMultimodalEngineViewOrigin   `json:"origin"`
+	Running                bool                              `json:"running"`
+	State                  LocalMultimodalEngineViewState    `json:"state"`
+	SupportsServiceControl bool                              `json:"supports_service_control"`
+	Version                *string                           `json:"version,omitempty"`
+}
+
+// LocalMultimodalEngineViewId defines model for LocalMultimodalEngineView.Id.
+type LocalMultimodalEngineViewId string
+
+// LocalMultimodalEngineViewModality defines model for LocalMultimodalEngineView.Modality.
+type LocalMultimodalEngineViewModality string
+
+// LocalMultimodalEngineViewOrigin defines model for LocalMultimodalEngineView.Origin.
+type LocalMultimodalEngineViewOrigin string
+
+// LocalMultimodalEngineViewState defines model for LocalMultimodalEngineView.State.
+type LocalMultimodalEngineViewState string
+
+// LocalMultimodalError Structured terminal error recorded on one multimodal engine or model.
+type LocalMultimodalError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
 // LocalMultimodalImageStatus Live local mflux image generation engine status.
 type LocalMultimodalImageStatus struct {
 	ActiveModel        *string          `json:"active_model,omitempty"`
@@ -15480,6 +15938,64 @@ type LocalMultimodalImageStatus struct {
 	Running            bool             `json:"running"`
 }
 
+// LocalMultimodalJobStatus Live progress of one active multimodal engine install or model download job.
+type LocalMultimodalJobStatus struct {
+	Action         string                         `json:"action"`
+	BytesPerSecond *int64                         `json:"bytes_per_second,omitempty"`
+	DoneBytes      *int64                         `json:"done_bytes,omitempty"`
+	Id             string                         `json:"id"`
+	Message        *string                        `json:"message,omitempty"`
+	Phase          string                         `json:"phase"`
+	Source         *string                        `json:"source,omitempty"`
+	StartedAt      *string                        `json:"started_at,omitempty"`
+	Status         LocalMultimodalJobStatusStatus `json:"status"`
+	TotalBytes     *int64                         `json:"total_bytes,omitempty"`
+}
+
+// LocalMultimodalJobStatusStatus defines model for LocalMultimodalJobStatus.Status.
+type LocalMultimodalJobStatusStatus string
+
+// LocalMultimodalModelView Curated non-LLM local multimodal model managed by the companion package.
+type LocalMultimodalModelView struct {
+	CanDownload bool                           `json:"can_download"`
+	CanRemove   bool                           `json:"can_remove"`
+	DiskBytes   int64                          `json:"disk_bytes"`
+	Engine      LocalMultimodalModelViewEngine `json:"engine"`
+
+	// Error Structured terminal error recorded on one multimodal engine or model.
+	Error              *LocalMultimodalError `json:"error,omitempty"`
+	EstimatedDiskBytes int64                 `json:"estimated_disk_bytes"`
+	EstimatedPeakBytes int64                 `json:"estimated_peak_bytes"`
+	Id                 string                `json:"id"`
+	Installed          bool                  `json:"installed"`
+
+	// Job Live progress of one active multimodal engine install or model download job.
+	Job                    *LocalMultimodalJobStatus        `json:"job,omitempty"`
+	License                string                           `json:"license"`
+	Modality               LocalMultimodalModelViewModality `json:"modality"`
+	Name                   string                           `json:"name"`
+	Origin                 LocalMultimodalModelViewOrigin   `json:"origin"`
+	Quantization           string                           `json:"quantization"`
+	RepoId                 string                           `json:"repo_id"`
+	RequiresExclusiveLease bool                             `json:"requires_exclusive_lease"`
+	Resident               bool                             `json:"resident"`
+	Role                   string                           `json:"role"`
+	State                  LocalMultimodalModelViewState    `json:"state"`
+	SupportsEdit           bool                             `json:"supports_edit"`
+}
+
+// LocalMultimodalModelViewEngine defines model for LocalMultimodalModelView.Engine.
+type LocalMultimodalModelViewEngine string
+
+// LocalMultimodalModelViewModality defines model for LocalMultimodalModelView.Modality.
+type LocalMultimodalModelViewModality string
+
+// LocalMultimodalModelViewOrigin defines model for LocalMultimodalModelView.Origin.
+type LocalMultimodalModelViewOrigin string
+
+// LocalMultimodalModelViewState defines model for LocalMultimodalModelView.State.
+type LocalMultimodalModelViewState string
+
 // LocalMultimodalStatusView Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer.
 type LocalMultimodalStatusView struct {
 	// Arbiter Live unified-memory MemoryArbiter status reported by an online Local Computer.
@@ -15487,11 +16003,15 @@ type LocalMultimodalStatusView struct {
 	Available bool                          `json:"available"`
 
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ComputerId Id `json:"computer_id"`
+	ComputerId Id                           `json:"computer_id"`
+	Engines    *[]LocalMultimodalEngineView `json:"engines,omitempty"`
 
 	// Image Live local mflux image generation engine status.
-	Image  *LocalMultimodalImageStatus `json:"image,omitempty"`
-	Online bool                        `json:"online"`
+	Image               *LocalMultimodalImageStatus `json:"image,omitempty"`
+	ManagementAvailable *bool                       `json:"management_available,omitempty"`
+	Models              *[]LocalMultimodalModelView `json:"models,omitempty"`
+	Online              bool                        `json:"online"`
+	PlatformSupported   *bool                       `json:"platform_supported,omitempty"`
 
 	// Video Live local Wan2.1 exclusive video generation engine status.
 	Video *LocalMultimodalVideoStatus `json:"video,omitempty"`
@@ -17375,12 +17895,15 @@ type PersonalWiki struct {
 
 // PersonalWikiCollectionCounts defines model for PersonalWikiCollectionCounts.
 type PersonalWikiCollectionCounts struct {
-	Clients  int `json:"clients"`
-	Contacts int `json:"contacts"`
-	Projects int `json:"projects"`
-	Sessions int `json:"sessions"`
-	Topics   int `json:"topics"`
-	Total    int `json:"total"`
+	Adrs     *int `json:"adrs,omitempty"`
+	Clients  int  `json:"clients"`
+	Contacts int  `json:"contacts"`
+	Ideas    *int `json:"ideas,omitempty"`
+	Projects int  `json:"projects"`
+	Runbooks *int `json:"runbooks,omitempty"`
+	Sessions int  `json:"sessions"`
+	Topics   int  `json:"topics"`
+	Total    int  `json:"total"`
 }
 
 // PersonalWikiDeferredSourceSample defines model for PersonalWikiDeferredSourceSample.
@@ -18207,7 +18730,13 @@ type Room struct {
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id   Id       `json:"id"`
 	Kind RoomKind `json:"kind"`
-	Name string   `json:"name"`
+
+	// MemoryExcluded True when messages in this Room are excluded from memory and profile pipelines.
+	MemoryExcluded *bool `json:"memory_excluded,omitempty"`
+
+	// MuteNotifications True when this Room suppresses push notifications, inbox badges, and unread counts.
+	MuteNotifications *bool  `json:"mute_notifications,omitempty"`
+	Name              string `json:"name"`
 
 	// ParentRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ParentRoomId *Id `json:"parent_room_id,omitempty"`
@@ -18217,6 +18746,9 @@ type Room struct {
 
 	// RootMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RootMessageId *Id `json:"root_message_id,omitempty"`
+
+	// SideChatKind Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+	SideChatKind *SideChatKind `json:"side_chat_kind,omitempty"`
 
 	// SideChatOfRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	SideChatOfRoomId *Id `json:"side_chat_of_room_id,omitempty"`
@@ -19229,8 +19761,14 @@ type SideChatCreateRequest struct {
 	ForkedFromMessageId *Id `json:"forked_from_message_id,omitempty"`
 
 	// InitialPrompt Optional opening Human message posted immediately into the new Side Chat to wake its Agent.
-	InitialPrompt           *string               `json:"initial_prompt,omitempty"`
+	InitialPrompt *string `json:"initial_prompt,omitempty"`
+
+	// Kind Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+	Kind                    *SideChatKind         `json:"kind,omitempty"`
 	ReasoningEffortOverride *AgentReasoningEffort `json:"reasoning_effort_override,omitempty"`
+
+	// TargetAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentActorId *Id `json:"target_agent_actor_id,omitempty"`
 
 	// Title Optional custom title. When omitted, a title is derived or auto-filled from the first prompt.
 	Title *string `json:"title,omitempty"`
@@ -19239,6 +19777,9 @@ type SideChatCreateRequest struct {
 // SideChatEphemeralFilter Controls whether unpromoted Quick Ask ephemeral Side Chats are excluded (default), returned exclusively, or included alongside regular Side Chats.
 type SideChatEphemeralFilter string
 
+// SideChatKind Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+type SideChatKind string
+
 // SideChatList defines model for SideChatList.
 type SideChatList struct {
 	Items []SideChatSummary `json:"items"`
@@ -19246,8 +19787,11 @@ type SideChatList struct {
 
 // SideChatRecapRequest defines model for SideChatRecapRequest.
 type SideChatRecapRequest struct {
-	// Archive When true, archives the Side Chat in the same operation after posting the recap to the main Direct Room.
+	// Archive When true, archives the Side Chat in the same operation after posting the recap to the parent Room.
 	Archive *bool `json:"archive,omitempty"`
+
+	// Steer When true, submits the reviewed recap as a Human mid-flight steer message into the parent Room subject to steer security boundaries.
+	Steer *bool `json:"steer,omitempty"`
 
 	// Summary Optional edited summary text. When omitted, TeamHub extracts a concise recap from recent Side Chat messages.
 	Summary *string `json:"summary,omitempty"`
@@ -19255,16 +19799,24 @@ type SideChatRecapRequest struct {
 
 // SideChatRecapResult defines model for SideChatRecapResult.
 type SideChatRecapResult struct {
-	Message Message `json:"message"`
+	// DowngradedToQueue True when steer was requested but safely downgraded to queue mode because no steerable run was active or steer boundaries prohibited interruption.
+	DowngradedToQueue *bool `json:"downgraded_to_queue,omitempty"`
 
-	// SideChat Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat owns an independent Meta Execution Context so it runs concurrently with the main Direct Room.
+	// LocalRunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	LocalRunId *Id     `json:"local_run_id,omitempty"`
+	Message    Message `json:"message"`
+
+	// SideChat Summary of a parallel Side Chat or stealth /btw Side Cabin attached to a Room. Each owns an independent Meta Execution Context so it runs concurrently with the parent Room.
 	SideChat SideChatSummary `json:"side_chat"`
+
+	// Steered True when steer was requested and bound to an active running Run in the parent Room.
+	Steered *bool `json:"steered,omitempty"`
 }
 
 // SideChatRunState Current Meta Agent execution state for this Side Chat.
 type SideChatRunState string
 
-// SideChatSummary Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat owns an independent Meta Execution Context so it runs concurrently with the main Direct Room.
+// SideChatSummary Summary of a parallel Side Chat or stealth /btw Side Cabin attached to a Room. Each owns an independent Meta Execution Context so it runs concurrently with the parent Room.
 type SideChatSummary struct {
 	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	ArchivedAt *Timestamp `json:"archived_at,omitempty"`
@@ -19279,12 +19831,21 @@ type SideChatSummary struct {
 	ForkedFromMessageId *Id `json:"forked_from_message_id,omitempty"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	Id                      Id                    `json:"id"`
-	LatestMessage           *LatestMessageSummary `json:"latest_message,omitempty"`
+	Id            Id                    `json:"id"`
+	LatestMessage *LatestMessageSummary `json:"latest_message,omitempty"`
+
+	// MemoryExcluded True when messages in this Side Chat are excluded from memory and profile pipelines.
+	MemoryExcluded *bool `json:"memory_excluded,omitempty"`
+
+	// MuteNotifications True when this Side Chat never emits push notifications, inbox items, or unread badges.
+	MuteNotifications       *bool                 `json:"mute_notifications,omitempty"`
 	ReasoningEffortOverride *AgentReasoningEffort `json:"reasoning_effort_override,omitempty"`
 
 	// RunState Current Meta Agent execution state for this Side Chat.
 	RunState SideChatRunState `json:"run_state"`
+
+	// SideChatKind Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+	SideChatKind *SideChatKind `json:"side_chat_kind,omitempty"`
 
 	// SideChatOfRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	SideChatOfRoomId Id `json:"side_chat_of_room_id"`
@@ -20553,6 +21114,17 @@ type UpdateVoiceSettingsRequest struct {
 	UseGpu            *bool            `json:"use_gpu,omitempty"`
 }
 
+// UpdateWikiDevSourcePolicyRequest defines model for UpdateWikiDevSourcePolicyRequest.
+type UpdateWikiDevSourcePolicyRequest struct {
+	AllowedGithubRepos      []string            `json:"allowed_github_repos"`
+	AllowedWebDomains       []string            `json:"allowed_web_domains"`
+	BlockedExtensions       []string            `json:"blocked_extensions"`
+	EnabledKinds            []WikiDevSourceKind `json:"enabled_kinds"`
+	MaxContentBytes         int                 `json:"max_content_bytes"`
+	MinProseBytes           int                 `json:"min_prose_bytes"`
+	RequireFinalizedReports bool                `json:"require_finalized_reports"`
+}
+
 // UpdateWikiPageAnnotationRequest defines model for UpdateWikiPageAnnotationRequest.
 type UpdateWikiPageAnnotationRequest struct {
 	Content *string `json:"content,omitempty"`
@@ -21410,6 +21982,40 @@ type WebhookWhereRule struct {
 	// Values Candidate values for the in operator.
 	Values *[]interface{} `json:"values,omitempty"`
 }
+
+// WikiDevSourceIngestOutcome ingested when the source passed the whitelist and updated the Wiki source item; unchanged when the normalized content hash matched the stored version; rejected when blocked by whitelist policy or noise filters.
+type WikiDevSourceIngestOutcome string
+
+// WikiDevSourceKind Developer and creator source adapter kind admitted into Personal Wiki ingestion.
+type WikiDevSourceKind string
+
+// WikiDevSourcePolicy defines model for WikiDevSourcePolicy.
+type WikiDevSourcePolicy struct {
+	// AllowedGithubRepos Optional owner/repo allowlist for GitHub PR and issue summaries. Empty allows all repos.
+	AllowedGithubRepos []string `json:"allowed_github_repos"`
+
+	// AllowedWebDomains Optional hostname allowlist for web clippings. Empty allows all domains.
+	AllowedWebDomains []string `json:"allowed_web_domains"`
+
+	// BlockedExtensions Extra lowercase file extensions rejected beyond the built-in noise denylist.
+	BlockedExtensions []string            `json:"blocked_extensions"`
+	EnabledKinds      []WikiDevSourceKind `json:"enabled_kinds"`
+	MaxContentBytes   int                 `json:"max_content_bytes"`
+	MinProseBytes     int                 `json:"min_prose_bytes"`
+
+	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OwnerActorId            Id   `json:"owner_actor_id"`
+	RequireFinalizedReports bool `json:"require_finalized_reports"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// WikiDevSourceRejectionReason Machine-readable reason why a developer source was kept out of Personal Wiki ingestion.
+type WikiDevSourceRejectionReason string
 
 // WikiGardenBlockedResponse defines model for WikiGardenBlockedResponse.
 type WikiGardenBlockedResponse struct {
@@ -22401,6 +23007,7 @@ type ListRoomRuntimePresentationRunsParams struct {
 type ListRoomSideChatsParams struct {
 	IncludeArchived *bool                    `form:"include_archived,omitempty" json:"include_archived,omitempty"`
 	Ephemeral       *SideChatEphemeralFilter `form:"ephemeral,omitempty" json:"ephemeral,omitempty"`
+	Kind            *SideChatKind            `form:"kind,omitempty" json:"kind,omitempty"`
 }
 
 // ListRoomWorkItemsParams defines parameters for ListRoomWorkItems.
@@ -23221,6 +23828,9 @@ type SetLocalComputerDownloadSourceJSONRequestBody = DownloadSourcePreferenceReq
 // ActOnLocalComputerModelsKitUpdateJSONRequestBody defines body for ActOnLocalComputerModelsKitUpdate for application/json ContentType.
 type ActOnLocalComputerModelsKitUpdateJSONRequestBody = LocalModelsKitUpdateActionRequest
 
+// ActOnLocalComputerMultimodalJSONRequestBody defines body for ActOnLocalComputerMultimodal for application/json ContentType.
+type ActOnLocalComputerMultimodalJSONRequestBody = LocalMultimodalActionRequest
+
 // ActOnLocalComputerModelJSONRequestBody defines body for ActOnLocalComputerModel for application/json ContentType.
 type ActOnLocalComputerModelJSONRequestBody = LocalModelActionRequest
 
@@ -23340,6 +23950,12 @@ type CreatePersonalWikiAnnotationJSONRequestBody = CreateWikiPageAnnotationReque
 
 // UpdatePersonalWikiAnnotationJSONRequestBody defines body for UpdatePersonalWikiAnnotation for application/json ContentType.
 type UpdatePersonalWikiAnnotationJSONRequestBody = UpdateWikiPageAnnotationRequest
+
+// IngestPersonalWikiDevSourceJSONRequestBody defines body for IngestPersonalWikiDevSource for application/json ContentType.
+type IngestPersonalWikiDevSourceJSONRequestBody = IngestWikiDevSourceRequest
+
+// PutPersonalWikiDevSourcePolicyJSONRequestBody defines body for PutPersonalWikiDevSourcePolicy for application/json ContentType.
+type PutPersonalWikiDevSourcePolicyJSONRequestBody = UpdateWikiDevSourcePolicyRequest
 
 // PutPersonalWikiDisplayStatesJSONRequestBody defines body for PutPersonalWikiDisplayStates for application/json ContentType.
 type PutPersonalWikiDisplayStatesJSONRequestBody = PutWikiPageDisplayStatesRequest

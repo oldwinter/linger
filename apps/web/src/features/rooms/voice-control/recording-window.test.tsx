@@ -12,6 +12,8 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 
+import { createVoiceCompanionClient } from "@/features/voice-companion/api";
+import type { MeetingCoachStateSnapshot } from "@/features/voice-companion/types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubVoiceCaptureQuestion } from "@/features/teamhub/teamhub-types";
@@ -179,9 +181,14 @@ function WindowState() {
 function renderWindow(
   voice: VoiceControlContextValue,
   {
+    coachClient,
     tenantId,
     showEntry = false,
-  }: { tenantId?: string; showEntry?: boolean } = {},
+  }: {
+    coachClient?: ReturnType<typeof createVoiceCompanionClient>;
+    tenantId?: string;
+    showEntry?: boolean;
+  } = {},
 ) {
   const { runtime, routes } = api();
   const queryClient = new QueryClient();
@@ -189,7 +196,7 @@ function renderWindow(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
         <VoiceControlContext value={value}>
-          <RecordingWindow />
+          <RecordingWindow coachClient={coachClient} />
           <WindowState />
           {showEntry ? (
             <RecordingEntry anotherMeRoomId="room-1" tenantId="tenant-1" />
@@ -381,10 +388,11 @@ describe("Recording window", () => {
 
   it("opens on the full transcript with the question box below", () => {
     renderWindow(voiceValue());
-    // Notes are gone: only the transcript and Ask remain, and no full screen.
+    // Transcript, Ask, and live Meeting Coach tabs are available during recording.
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       "Transcript",
       "Ask",
+      "Coach",
     ]);
     expect(screen.queryByRole("button", { name: /full screen/i })).toBeNull();
     expect(screen.getByRole("tab", { name: "Transcript" })).toHaveAttribute(
@@ -1321,6 +1329,93 @@ function stubDesktopVoiceWindow() {
   });
   return { frame, pipWindow, requestWindow, open };
 }
+
+describe("Recording window live Meeting Coach", () => {
+  it("shows live Meeting Coach cards during recording, clears them on request, and resets when a new capture starts", async () => {
+    let resetCalls = 0;
+    let state: MeetingCoachStateSnapshot = {
+      privacy: {
+        localOnly: true,
+        cloudUploadBlocked: true,
+        asrEndpointHost: "127.0.0.1:8765",
+        llmEndpointHost: null,
+      },
+      quietMode: false,
+      pinnedCardIds: [],
+      windowChunkCount: 1,
+      cards: [
+        {
+          id: "coach-1",
+          category: "key_figure",
+          title: "Q4 Target",
+          summary: "Revenue target set at $2.4M.",
+          speaker: "Maya",
+          sourceExcerpt: "Our Q4 target is 2.4 million dollars.",
+          dedupeKey: "figure:2.4m",
+          confidence: 0.9,
+          createdAtMs: 12_000,
+          pinned: false,
+          origin: "deterministic",
+        },
+      ],
+    };
+
+    const coachClient = createVoiceCompanionClient({
+      baseOrigin: "http://127.0.0.1:4100",
+      fetchImpl: vi.fn<typeof fetch>(async (input, init) => {
+        const url = new URL(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url,
+        );
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method === "GET" && url.pathname.endsWith("/meeting-coach/state")) {
+          return new Response(JSON.stringify(state), { status: 200 });
+        }
+        if (
+          method === "POST" &&
+          url.pathname.endsWith("/meeting-coach/reset")
+        ) {
+          resetCalls += 1;
+          state = {
+            ...state,
+            cards: [],
+            pinnedCardIds: [],
+            windowChunkCount: 0,
+          };
+          return new Response(JSON.stringify(state), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 404 });
+      }),
+    });
+
+    const { rerender } = renderWindow(voiceValue(), { coachClient });
+    fireEvent.click(screen.getByRole("tab", { name: "Coach" }));
+    expect(await screen.findByText("Q4 Target")).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Clear meeting coach cards" }),
+    );
+    await waitFor(() => {
+      expect(resetCalls).toBe(1);
+      expect(screen.queryByText("Q4 Target")).toBeNull();
+    });
+
+    rerender(
+      voiceValue({
+        captureState: {
+          status: "recording",
+          capture: { ...capture, id: "capture-2" },
+        },
+      }),
+    );
+    await waitFor(() => {
+      expect(resetCalls).toBe(2);
+    });
+  });
+});
 
 describe("Recording window placement", () => {
   it("stays at the top right of a pinch-zoomed view at its usual size", () => {

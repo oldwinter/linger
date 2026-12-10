@@ -201,6 +201,16 @@ export type TeamHubWikiPageAnnotation =
   components["schemas"]["WikiPageAnnotation"];
 export type TeamHubWikiPageAnnotationListResponse =
   components["schemas"]["WikiPageAnnotationListResponse"];
+export type TeamHubWikiDevSourceKind =
+  components["schemas"]["WikiDevSourceKind"];
+export type TeamHubWikiDevSourcePolicy =
+  components["schemas"]["WikiDevSourcePolicy"];
+export type TeamHubUpdateWikiDevSourcePolicyRequest =
+  components["schemas"]["UpdateWikiDevSourcePolicyRequest"];
+export type TeamHubIngestWikiDevSourceRequest =
+  components["schemas"]["IngestWikiDevSourceRequest"];
+export type TeamHubIngestWikiDevSourceResponse =
+  components["schemas"]["IngestWikiDevSourceResponse"];
 export type TeamHubMemoryEntry = components["schemas"]["MemoryEntry"];
 export type TeamHubExternalConnection =
   components["schemas"]["ExternalConnection"];

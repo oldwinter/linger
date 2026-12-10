@@ -1,8 +1,10 @@
+import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
 import { type ReactNode, useId, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
+import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import {
@@ -50,6 +52,7 @@ const SUBSCRIPTION_RUNTIMES: readonly SubscriptionRuntime[] = [
 ];
 
 const DEFAULT_MODEL_VALUE = "__default__";
+const EMPTY_TAKEN_OVER_RUNTIMES: ReadonlySet<string> = new Set();
 
 const effortMessages: Readonly<Record<string, Message>> = {
   high: m.subscriptionEffortHigh,
@@ -155,6 +158,8 @@ export function SubscriptionPanel({
   computerName,
   disabled,
   footerSlot,
+  magpieActive = false,
+  magpieTakenOverRuntimes,
   offline,
   status,
   switcher,
@@ -165,6 +170,8 @@ export function SubscriptionPanel({
   computerName: string;
   disabled: boolean;
   footerSlot?: ReactNode;
+  magpieActive?: boolean;
+  magpieTakenOverRuntimes?: ReadonlySet<string>;
   offline: boolean;
   status: ModelSourceStatus;
   switcher: ModelSourceSwitcher;
@@ -173,7 +180,11 @@ export function SubscriptionPanel({
   const t = useT();
   const modelSelectId = useId();
   const busyGroupName = useId();
+  const batchOptionsId = useId();
   const computersHref = `/t/${encodeURIComponent(tenantId)}/settings/computers`;
+  const takenOverSet = magpieActive
+    ? (magpieTakenOverRuntimes ?? EMPTY_TAKEN_OVER_RUNTIMES)
+    : EMPTY_TAKEN_OVER_RUNTIMES;
   const runtimes = Array.isArray(computer?.runtimes) ? computer.runtimes : [];
   const safeComputer = computer
     ? computer.runtimes === runtimes
@@ -194,6 +205,22 @@ export function SubscriptionPanel({
     const entry = runtimes.find((item) => item.type === runtimeType);
     return Boolean(entry && entry.status !== "not_installed");
   });
+
+  const magpieVisibleRuntimes = magpieActive
+    ? visibleRuntimes.filter((runtimeType) => takenOverSet.has(runtimeType))
+    : [];
+  const directVisibleRuntimes = magpieActive
+    ? visibleRuntimes.filter((runtimeType) => !takenOverSet.has(runtimeType))
+    : visibleRuntimes;
+  const installedDirectRuntimes = SUBSCRIPTION_RUNTIMES.filter(
+    (runtimeType) => {
+      if (takenOverSet.has(runtimeType)) return false;
+      if (resolved.activeRuntime === runtimeType) return true;
+      if (!safeComputer) return false;
+      const entry = runtimes.find((item) => item.type === runtimeType);
+      return Boolean(entry && entry.status !== "not_installed");
+    },
+  );
 
   const readyRuntimes = visibleRuntimes.filter((runtimeType) =>
     safeComputer ? appStatus(safeComputer, runtimeType) === "ready" : true,
@@ -222,6 +249,7 @@ export function SubscriptionPanel({
     null,
   );
   const [onBusy, setOnBusy] = useState<ModelSourceOnBusy>("defer");
+  const [batchOptionsOpen, setBatchOptionsOpen] = useState(false);
   const [confirmTerminateOpen, setConfirmTerminateOpen] = useState(false);
 
   const currentComputerId = computer?.computer_id ?? "";
@@ -233,6 +261,7 @@ export function SubscriptionPanel({
     setAgentScope("all");
     setSelectedActorIds(null);
     setOnBusy("defer");
+    setBatchOptionsOpen(false);
     setConfirmTerminateOpen(false);
   }
 
@@ -341,8 +370,19 @@ export function SubscriptionPanel({
   );
 
   const activeRuntimeLabel = runtimeDisplayLabel(effectiveStatus.runtime);
-  const defaultPoolRuntime: SubscriptionAccountRuntime =
-    resolved.activeRuntime && resolved.activeRuntime !== "pi"
+  const activeRuntimeIsMagpie = Boolean(
+    magpieActive &&
+    effectiveStatus.runtime &&
+    takenOverSet.has(effectiveStatus.runtime),
+  );
+  const selectedRuntimeIsMagpie = Boolean(
+    magpieActive && selectedRuntime && takenOverSet.has(selectedRuntime),
+  );
+  const defaultPoolRuntime: SubscriptionAccountRuntime = magpieActive
+    ? (installedDirectRuntimes[0] ??
+      SUBSCRIPTION_RUNTIMES.find((rt) => !takenOverSet.has(rt)) ??
+      "antigravity")
+    : resolved.activeRuntime && resolved.activeRuntime !== "pi"
       ? resolved.activeRuntime
       : (readyRuntimes[0] ?? "claude");
   const antigravityAvailable = Boolean(
@@ -411,9 +451,141 @@ export function SubscriptionPanel({
     });
   }
 
+  const scopeSummaryLabel =
+    hasAgentsList && computerAgents.length > 0
+      ? agentScope === "follow_default"
+        ? t(m.subscriptionScopeFollowDefault, {
+            count: followDefaultAgents.length,
+          })
+        : agentScope === "selected"
+          ? t(m.subscriptionScopeSelected, {
+              selected: validSelectedActorIds.length,
+              total: computerAgents.length,
+            })
+          : t(m.subscriptionScopeAll, { count: computerAgents.length })
+      : null;
+
+  const busySummaryLabel =
+    onBusy === "skip"
+      ? t(m.subscriptionOnBusySkipShort)
+      : onBusy === "terminate"
+        ? t(m.subscriptionOnBusyTerminateShort)
+        : t(m.subscriptionOnBusyDeferShort);
+
+  function renderRuntimeRow(runtimeType: SubscriptionRuntime) {
+    const entry = runtimes.find((item) => item.type === runtimeType);
+    const runtimeStatus = safeComputer
+      ? appStatus(safeComputer, runtimeType)
+      : "ready";
+    const isReady = runtimeStatus === "ready";
+    const isCurrent = isReady && resolved.activeRuntime === runtimeType;
+    const isSelected = isReady && selectedRuntime === runtimeType;
+    const isMagpieRouted = magpieActive && takenOverSet.has(runtimeType);
+
+    return (
+      <div
+        key={runtimeType}
+        className={cn(
+          "flex flex-col gap-2.5 px-4 py-3 transition-colors",
+          isSelected ? "bg-muted/45" : "bg-transparent",
+        )}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted/65">
+              <RuntimeLogo size={18} type={runtimeType} />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-medium text-foreground">
+                  {appNames[runtimeType]}
+                </span>
+                {entry?.version ? (
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    {entry.version}
+                  </span>
+                ) : null}
+                {magpieActive ? (
+                  <span
+                    className={cn(
+                      "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                      isMagpieRouted
+                        ? "border border-[var(--app-card-info-border)] bg-[var(--app-card-info-surface)] text-[var(--app-card-info-text)]"
+                        : "bg-muted text-muted-foreground",
+                    )}
+                  >
+                    {t(
+                      isMagpieRouted
+                        ? m.subscriptionRuntimeMagpieBadge
+                        : m.subscriptionRuntimeDirectBadge,
+                    )}
+                  </span>
+                ) : null}
+                <span
+                  className={cn(
+                    "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                    statusBadgeTone(runtimeStatus),
+                  )}
+                >
+                  {Object.hasOwn(runtimeStatusLabels, runtimeStatus)
+                    ? t(runtimeStatusLabels[runtimeStatus])
+                    : String(runtimeStatus ?? "")}
+                </span>
+                {isCurrent ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
+                    <span className="size-1.5 rounded-full bg-app-success" />
+                    {t(m.inUse)}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {isReady ? (
+              <Button
+                aria-label={t(m.subscriptionSelectRuntime, {
+                  runtime: appNames[runtimeType],
+                })}
+                aria-pressed={isSelected}
+                disabled={disabled || offline}
+                onClick={() => setChosenRuntime(runtimeType)}
+                size="compact"
+                tone={isSelected ? "primary" : "secondary"}
+              >
+                {isSelected
+                  ? t(m.subscriptionSelected)
+                  : t(m.subscriptionSelectRuntime, {
+                      runtime: appNames[runtimeType],
+                    })}
+              </Button>
+            ) : (
+              <Link
+                className="text-xs font-medium text-app-link underline-offset-2 hover:underline"
+                to={computersHref}
+              >
+                {t(m.subscriptionOpenComputers)}
+              </Link>
+            )}
+          </div>
+        </div>
+
+        {runtimeStatus === "authentication_required" ? (
+          <div className="rounded-lg bg-muted/45 px-3 py-2.5 text-xs">
+            <LocalRuntimeAuthenticationGuidance
+              computer={computer}
+              computerName={computerName}
+              runtimeType={runtimeType}
+            />
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <section
-      aria-label={t(m.modeSubscription)}
+      aria-label={t(magpieActive ? m.modeAgentRuntimes : m.modeSubscription)}
       className="mt-5 flex flex-col gap-6"
     >
       {/* Section 1: Batch Agent Runtime & Model */}
@@ -423,21 +595,44 @@ export function SubscriptionPanel({
       >
         <div className="flex flex-col items-start justify-between gap-2.5 sm:flex-row sm:items-start">
           <div className="min-w-0 flex-1">
-            <span className="inline-flex items-center rounded-full bg-muted/75 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-              {t(m.subscriptionSectionBatchEyebrow)}
-            </span>
-            <h2 className="mt-2 text-base font-medium text-foreground">
-              {t(m.subscriptionBatchHeading)}
+            {!magpieActive ? (
+              <span className="inline-flex items-center rounded-full bg-muted/75 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                {t(m.subscriptionSectionBatchEyebrow)}
+              </span>
+            ) : null}
+            <h2
+              className={cn(
+                "text-base font-medium text-foreground",
+                !magpieActive && "mt-2",
+              )}
+            >
+              {t(
+                magpieActive
+                  ? m.subscriptionBatchHeadingMagpie
+                  : m.subscriptionBatchHeading,
+              )}
             </h2>
             <p className="mt-1 text-sm text-muted-foreground">
-              {t(m.subscriptionBatchDescription, { computer: computerName })}
+              {t(
+                magpieActive
+                  ? m.subscriptionBatchDescriptionMagpie
+                  : m.subscriptionBatchDescription,
+                { computer: computerName },
+              )}
             </p>
           </div>
           {effectiveStatus.mode === "subscription" &&
           resolved.activeRuntimeReady ? (
             <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--app-status-success-surface)] px-2.5 py-1 text-xs font-medium text-app-success">
               <span className="size-1.5 rounded-full bg-app-success" />
-              {t(m.sourceSubscription, { runtime: activeRuntimeLabel })}
+              {t(
+                magpieActive
+                  ? activeRuntimeIsMagpie
+                    ? m.sourceMagpie
+                    : m.sourceDirect
+                  : m.sourceSubscription,
+                { runtime: activeRuntimeLabel },
+              )}
             </span>
           ) : null}
         </div>
@@ -507,110 +702,42 @@ export function SubscriptionPanel({
           </div>
         ) : null}
 
-        {/* Target Subscription Runtime Selector */}
-        <div className="mt-4">
-          <p className="mb-2 text-xs font-medium text-muted-foreground">
-            {t(m.subscriptionRuntimeSectionLabel)}
-          </p>
-          <div className="divide-y divide-border/55 overflow-hidden rounded-xl border border-border/60">
-            {visibleRuntimes.map((runtimeType) => {
-              const entry = runtimes.find((item) => item.type === runtimeType);
-              const runtimeStatus = safeComputer
-                ? appStatus(safeComputer, runtimeType)
-                : "ready";
-              const isReady = runtimeStatus === "ready";
-              const isCurrent =
-                isReady && resolved.activeRuntime === runtimeType;
-              const isSelected = isReady && selectedRuntime === runtimeType;
-
-              return (
-                <div
-                  key={runtimeType}
-                  className={cn(
-                    "flex flex-col gap-2.5 px-4 py-3 transition-colors",
-                    isSelected ? "bg-muted/45" : "bg-transparent",
-                  )}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex min-w-0 items-center gap-3">
-                      <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted/65">
-                        <RuntimeLogo size={18} type={runtimeType} />
-                      </span>
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-medium text-foreground">
-                            {appNames[runtimeType]}
-                          </span>
-                          {entry?.version ? (
-                            <span className="font-mono text-[11px] text-muted-foreground">
-                              {entry.version}
-                            </span>
-                          ) : null}
-                          <span
-                            className={cn(
-                              "rounded-full px-2 py-0.5 text-[11px] font-medium",
-                              statusBadgeTone(runtimeStatus),
-                            )}
-                          >
-                            {Object.hasOwn(runtimeStatusLabels, runtimeStatus)
-                              ? t(runtimeStatusLabels[runtimeStatus])
-                              : String(runtimeStatus ?? "")}
-                          </span>
-                          {isCurrent ? (
-                            <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
-                              <span className="size-1.5 rounded-full bg-app-success" />
-                              {t(m.inUse)}
-                            </span>
-                          ) : null}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-2">
-                      {isReady ? (
-                        <Button
-                          aria-label={t(m.subscriptionSelectRuntime, {
-                            runtime: appNames[runtimeType],
-                          })}
-                          aria-pressed={isSelected}
-                          disabled={disabled || offline}
-                          onClick={() => setChosenRuntime(runtimeType)}
-                          size="compact"
-                          tone={isSelected ? "primary" : "secondary"}
-                        >
-                          {isSelected
-                            ? t(m.subscriptionSelected)
-                            : t(m.subscriptionSelectRuntime, {
-                                runtime: appNames[runtimeType],
-                              })}
-                        </Button>
-                      ) : (
-                        <Link
-                          className="text-xs font-medium text-app-link underline-offset-2 hover:underline"
-                          to={computersHref}
-                        >
-                          {t(m.subscriptionOpenComputers)}
-                        </Link>
-                      )}
-                    </div>
-                  </div>
-
-                  {runtimeStatus === "authentication_required" ? (
-                    <div className="rounded-lg bg-muted/45 px-3 py-2.5 text-xs">
-                      <LocalRuntimeAuthenticationGuidance
-                        computer={computer}
-                        computerName={computerName}
-                        runtimeType={runtimeType}
-                      />
-                    </div>
-                  ) : null}
+        {/* Target Runtime Selector (split into Magpie vs Direct when Magpie is active) */}
+        {magpieActive ? (
+          <div className="mt-4 space-y-3.5">
+            {magpieVisibleRuntimes.length > 0 ? (
+              <div data-runtime-group="magpie">
+                <p className="mb-2 text-xs font-medium text-muted-foreground">
+                  {t(m.subscriptionRuntimeGroupMagpie)}
+                </p>
+                <div className="divide-y divide-border/55 overflow-hidden rounded-xl border border-border/60">
+                  {magpieVisibleRuntimes.map(renderRuntimeRow)}
                 </div>
-              );
-            })}
+              </div>
+            ) : null}
+            {directVisibleRuntimes.length > 0 ? (
+              <div data-runtime-group="direct">
+                <p className="mb-2 text-xs font-medium text-muted-foreground">
+                  {t(m.subscriptionRuntimeGroupDirect)}
+                </p>
+                <div className="divide-y divide-border/55 overflow-hidden rounded-xl border border-border/60">
+                  {directVisibleRuntimes.map(renderRuntimeRow)}
+                </div>
+              </div>
+            ) : null}
           </div>
-        </div>
+        ) : (
+          <div className="mt-4">
+            <p className="mb-2 text-xs font-medium text-muted-foreground">
+              {t(m.subscriptionRuntimeSectionLabel)}
+            </p>
+            <div className="divide-y divide-border/55 overflow-hidden rounded-xl border border-border/60">
+              {visibleRuntimes.map(renderRuntimeRow)}
+            </div>
+          </div>
+        )}
 
-        {/* Model + Thinking Depth + Scope + Busy Policy Controls */}
+        {/* Model + Thinking Depth + Collapsible Batch Scope & Busy Policy Controls */}
         {selectedRuntime ? (
           <div className="mt-4 space-y-4 rounded-xl border border-border/60 bg-muted/20 p-4">
             {/* Model & Thinking Depth */}
@@ -701,206 +828,255 @@ export function SubscriptionPanel({
               ) : null}
             </div>
 
-            {/* Agent Scope Selector */}
-            {hasAgentsList && computerAgents.length > 0 ? (
-              <div>
-                <span className="mb-1.5 block text-xs font-medium text-foreground">
-                  {t(m.subscriptionScopeLabel)}
-                </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {(
-                    [
-                      {
-                        id: "all",
-                        label: t(m.subscriptionScopeAll, {
-                          count: computerAgents.length,
-                        }),
-                      },
-                      {
-                        id: "follow_default",
-                        label: t(m.subscriptionScopeFollowDefault, {
-                          count: followDefaultAgents.length,
-                        }),
-                      },
-                      {
-                        id: "selected",
-                        label: t(m.subscriptionScopeSelected, {
-                          selected: validSelectedActorIds.length,
-                          total: computerAgents.length,
-                        }),
-                      },
-                    ] as const
-                  ).map((option) => {
-                    const active = agentScope === option.id;
-                    return (
-                      <button
-                        key={option.id}
-                        aria-pressed={active}
-                        className={cn(
-                          "h-8 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-                          active
-                            ? "border-foreground/30 bg-foreground text-background"
-                            : "border-border/70 bg-card text-foreground hover:bg-muted/70",
-                        )}
-                        disabled={disabled || offline || isSwitching}
-                        onClick={() => setAgentScope(option.id)}
-                        type="button"
-                      >
-                        {option.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {agentScope === "selected" ? (
-                  <div className="mt-2.5 rounded-xl border border-border/60 bg-card p-3">
-                    <div className="mb-2 flex items-center justify-end gap-3 text-xs">
-                      <button
-                        className="font-medium text-app-link underline-offset-2 hover:underline"
-                        onClick={() =>
-                          setSelectedActorIds(
-                            computerAgents.map((agent) => agent.actor_id),
-                          )
-                        }
-                        type="button"
-                      >
-                        {t(m.subscriptionScopeSelectAll)}
-                      </button>
-                      <button
-                        className="font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-                        onClick={() => setSelectedActorIds([])}
-                        type="button"
-                      >
-                        {t(m.subscriptionScopeClearAll)}
-                      </button>
-                    </div>
-                    <ul className="max-h-44 space-y-1.5 overflow-y-auto pr-1">
-                      {computerAgents.map((agent) => {
-                        const checked = validSelectedActorIds.includes(
-                          agent.actor_id,
-                        );
-                        return (
-                          <li key={agent.actor_id}>
-                            <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-muted/50">
-                              <span className="flex min-w-0 items-center gap-2">
-                                <input
-                                  checked={checked}
-                                  className="size-3.5 accent-foreground"
-                                  disabled={disabled || offline || isSwitching}
-                                  onChange={() =>
-                                    toggleAgentSelection(agent.actor_id)
-                                  }
-                                  type="checkbox"
-                                />
-                                <span className="truncate font-medium text-foreground">
-                                  {agent.name}
-                                </span>
-                                {agent.agent_type === "anotherme" ? (
-                                  <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                                    {t(m.subscriptionAgentAnotherMeTag)}
-                                  </span>
-                                ) : null}
-                              </span>
-                              <span className="flex shrink-0 items-center gap-1.5">
-                                <span className="font-mono text-[11px] text-muted-foreground">
-                                  {runtimeDisplayLabel(agent.runtime)} ·{" "}
-                                  {agent.model}
-                                </span>
-                                <span
-                                  className={cn(
-                                    "rounded-full px-1.5 py-0.5 text-[10px] font-medium",
-                                    agent.busy
-                                      ? "bg-[var(--app-status-warning-surface)] text-app-warning"
-                                      : "bg-[var(--app-status-success-surface)] text-app-success",
-                                  )}
-                                >
-                                  {agent.busy
-                                    ? t(m.subscriptionAgentBusyBadge)
-                                    : t(m.subscriptionAgentIdleBadge)}
-                                </span>
-                              </span>
-                            </label>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-                ) : null}
-              </div>
+            {magpieActive ? (
+              <p className="text-xs text-muted-foreground">
+                {t(
+                  selectedRuntimeIsMagpie
+                    ? m.subscriptionModelMagpieHint
+                    : m.subscriptionModelDirectHint,
+                  { runtime: appNames[selectedRuntime] },
+                )}
+              </p>
             ) : null}
 
-            {/* Busy Agent Handling Policy */}
-            <fieldset className="space-y-2">
-              <legend className="text-xs font-medium text-foreground">
-                {t(m.subscriptionOnBusyLabel)}
-              </legend>
-              <div className="space-y-2">
-                {(
-                  [
-                    {
-                      hint: t(m.subscriptionOnBusyDeferHint),
-                      recommended: true,
-                      title: t(m.subscriptionOnBusyDeferTitle),
-                      tone: "default",
-                      value: "defer",
-                    },
-                    {
-                      hint: t(m.subscriptionOnBusySkipHint),
-                      recommended: false,
-                      title: t(m.subscriptionOnBusySkipTitle),
-                      tone: "default",
-                      value: "skip",
-                    },
-                    {
-                      hint: t(m.subscriptionOnBusyTerminateHint),
-                      recommended: false,
-                      title: t(m.subscriptionOnBusyTerminateTitle),
-                      tone: "danger",
-                      value: "terminate",
-                    },
-                  ] as const
-                ).map((policy) => {
-                  const selected = onBusy === policy.value;
-                  const radioId = `${busyGroupName}-${policy.value}`;
-                  return (
-                    <label
-                      key={policy.value}
-                      className={cn(
-                        "flex cursor-pointer items-start gap-2.5 rounded-xl border px-3 py-2.5 text-xs transition-colors",
-                        selected
-                          ? policy.tone === "danger"
-                            ? "border-[var(--app-status-danger-text)]/40 bg-[var(--app-status-danger-surface)]/45"
-                            : "border-foreground/25 bg-card"
-                          : "border-border/60 bg-card/60 hover:bg-card",
-                      )}
-                      htmlFor={radioId}
-                    >
-                      <input
-                        checked={selected}
-                        className="mt-0.5 size-3.5 shrink-0 accent-foreground"
-                        disabled={disabled || offline || isSwitching}
-                        id={radioId}
-                        name={busyGroupName}
-                        onChange={() => setOnBusy(policy.value)}
-                        type="radio"
-                        value={policy.value}
-                      />
-                      <span className="min-w-0 flex-1 font-medium text-foreground">
-                        {policy.title}
-                        {policy.recommended ? (
-                          <span className="ml-1.5 inline-flex rounded-full bg-[var(--app-status-success-surface)] px-1.5 py-0.5 text-[10px] font-medium text-app-success">
-                            {t(m.subscriptionRecommendedBadge)}
-                          </span>
-                        ) : null}
-                        <span className="mt-0.5 block font-normal text-[11px] text-muted-foreground">
-                          {policy.hint}
-                        </span>
-                      </span>
-                    </label>
-                  );
-                })}
+            {/* Collapsible Batch Scope & Busy Agent Handling Policy */}
+            <div className="border-t border-border/50 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs text-muted-foreground">
+                  {scopeSummaryLabel
+                    ? t(m.subscriptionBatchOptionsSummary, {
+                        policy: busySummaryLabel,
+                        scope: scopeSummaryLabel,
+                      })
+                    : busySummaryLabel}
+                </span>
+                <button
+                  aria-controls={batchOptionsId}
+                  aria-expanded={batchOptionsOpen}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+                  disabled={disabled || offline || isSwitching}
+                  onClick={() => setBatchOptionsOpen((open) => !open)}
+                  type="button"
+                >
+                  <span>{t(m.subscriptionBatchOptionsToggle)}</span>
+                  <Icon
+                    className={cn(
+                      "transition-transform duration-150 motion-reduce:transition-none",
+                      batchOptionsOpen && "rotate-180",
+                    )}
+                    icon={ArrowDown01Icon}
+                    size={13}
+                  />
+                </button>
               </div>
-            </fieldset>
+
+              {batchOptionsOpen ? (
+                <div className="mt-3 space-y-4" id={batchOptionsId}>
+                  {/* Agent Scope Selector */}
+                  {hasAgentsList && computerAgents.length > 0 ? (
+                    <div>
+                      <span className="mb-1.5 block text-xs font-medium text-foreground">
+                        {t(m.subscriptionScopeLabel)}
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(
+                          [
+                            {
+                              id: "all",
+                              label: t(m.subscriptionScopeAll, {
+                                count: computerAgents.length,
+                              }),
+                            },
+                            {
+                              id: "follow_default",
+                              label: t(m.subscriptionScopeFollowDefault, {
+                                count: followDefaultAgents.length,
+                              }),
+                            },
+                            {
+                              id: "selected",
+                              label: t(m.subscriptionScopeSelected, {
+                                selected: validSelectedActorIds.length,
+                                total: computerAgents.length,
+                              }),
+                            },
+                          ] as const
+                        ).map((option) => {
+                          const active = agentScope === option.id;
+                          return (
+                            <button
+                              key={option.id}
+                              aria-pressed={active}
+                              className={cn(
+                                "h-8 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                                active
+                                  ? "border-foreground/30 bg-foreground text-background"
+                                  : "border-border/70 bg-card text-foreground hover:bg-muted/70",
+                              )}
+                              disabled={disabled || offline || isSwitching}
+                              onClick={() => setAgentScope(option.id)}
+                              type="button"
+                            >
+                              {option.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {agentScope === "selected" ? (
+                        <div className="mt-2.5 rounded-xl border border-border/60 bg-card p-3">
+                          <div className="mb-2 flex items-center justify-end gap-3 text-xs">
+                            <button
+                              className="font-medium text-app-link underline-offset-2 hover:underline"
+                              onClick={() =>
+                                setSelectedActorIds(
+                                  computerAgents.map((agent) => agent.actor_id),
+                                )
+                              }
+                              type="button"
+                            >
+                              {t(m.subscriptionScopeSelectAll)}
+                            </button>
+                            <button
+                              className="font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                              onClick={() => setSelectedActorIds([])}
+                              type="button"
+                            >
+                              {t(m.subscriptionScopeClearAll)}
+                            </button>
+                          </div>
+                          <ul className="max-h-44 space-y-1.5 overflow-y-auto pr-1">
+                            {computerAgents.map((agent) => {
+                              const checked = validSelectedActorIds.includes(
+                                agent.actor_id,
+                              );
+                              return (
+                                <li key={agent.actor_id}>
+                                  <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-muted/50">
+                                    <span className="flex min-w-0 items-center gap-2">
+                                      <input
+                                        checked={checked}
+                                        className="size-3.5 accent-foreground"
+                                        disabled={
+                                          disabled || offline || isSwitching
+                                        }
+                                        onChange={() =>
+                                          toggleAgentSelection(agent.actor_id)
+                                        }
+                                        type="checkbox"
+                                      />
+                                      <span className="truncate font-medium text-foreground">
+                                        {agent.name}
+                                      </span>
+                                      {agent.agent_type === "anotherme" ? (
+                                        <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                          {t(m.subscriptionAgentAnotherMeTag)}
+                                        </span>
+                                      ) : null}
+                                    </span>
+                                    <span className="flex shrink-0 items-center gap-1.5">
+                                      <span className="font-mono text-[11px] text-muted-foreground">
+                                        {runtimeDisplayLabel(agent.runtime)} ·{" "}
+                                        {agent.model}
+                                      </span>
+                                      <span
+                                        className={cn(
+                                          "rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+                                          agent.busy
+                                            ? "bg-[var(--app-status-warning-surface)] text-app-warning"
+                                            : "bg-[var(--app-status-success-surface)] text-app-success",
+                                        )}
+                                      >
+                                        {agent.busy
+                                          ? t(m.subscriptionAgentBusyBadge)
+                                          : t(m.subscriptionAgentIdleBadge)}
+                                      </span>
+                                    </span>
+                                  </label>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {/* Busy Agent Handling Policy */}
+                  <fieldset className="space-y-2">
+                    <legend className="text-xs font-medium text-foreground">
+                      {t(m.subscriptionOnBusyLabel)}
+                    </legend>
+                    <div className="space-y-2">
+                      {(
+                        [
+                          {
+                            hint: t(m.subscriptionOnBusyDeferHint),
+                            recommended: true,
+                            title: t(m.subscriptionOnBusyDeferTitle),
+                            tone: "default",
+                            value: "defer",
+                          },
+                          {
+                            hint: t(m.subscriptionOnBusySkipHint),
+                            recommended: false,
+                            title: t(m.subscriptionOnBusySkipTitle),
+                            tone: "default",
+                            value: "skip",
+                          },
+                          {
+                            hint: t(m.subscriptionOnBusyTerminateHint),
+                            recommended: false,
+                            title: t(m.subscriptionOnBusyTerminateTitle),
+                            tone: "danger",
+                            value: "terminate",
+                          },
+                        ] as const
+                      ).map((policy) => {
+                        const selected = onBusy === policy.value;
+                        const radioId = `${busyGroupName}-${policy.value}`;
+                        return (
+                          <label
+                            key={policy.value}
+                            className={cn(
+                              "flex cursor-pointer items-start gap-2.5 rounded-xl border px-3 py-2.5 text-xs transition-colors",
+                              selected
+                                ? policy.tone === "danger"
+                                  ? "border-[var(--app-status-danger-text)]/40 bg-[var(--app-status-danger-surface)]/45"
+                                  : "border-foreground/25 bg-card"
+                                : "border-border/60 bg-card/60 hover:bg-card",
+                            )}
+                            htmlFor={radioId}
+                          >
+                            <input
+                              checked={selected}
+                              className="mt-0.5 size-3.5 shrink-0 accent-foreground"
+                              disabled={disabled || offline || isSwitching}
+                              id={radioId}
+                              name={busyGroupName}
+                              onChange={() => setOnBusy(policy.value)}
+                              type="radio"
+                              value={policy.value}
+                            />
+                            <span className="min-w-0 flex-1 font-medium text-foreground">
+                              {policy.title}
+                              {policy.recommended ? (
+                                <span className="ml-1.5 inline-flex rounded-full bg-[var(--app-status-success-surface)] px-1.5 py-0.5 text-[10px] font-medium text-app-success">
+                                  {t(m.subscriptionRecommendedBadge)}
+                                </span>
+                              ) : null}
+                              <span className="mt-0.5 block font-normal text-[11px] text-muted-foreground">
+                                {policy.hint}
+                              </span>
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </fieldset>
+                </div>
+              ) : null}
+            </div>
 
             {/* Primary Submit Action */}
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
@@ -938,11 +1114,13 @@ export function SubscriptionPanel({
           </div>
         )}
 
-        <div className="mt-4">
-          <FormFeedback tone="info">
-            {t(m.subscriptionStandbyHint)}
-          </FormFeedback>
-        </div>
+        {effectiveStatus.mode === "local" ? (
+          <div className="mt-4">
+            <FormFeedback tone="info">
+              {t(m.subscriptionStandbyHint)}
+            </FormFeedback>
+          </div>
+        ) : null}
 
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
           <span>{t(m.subscriptionManageHint)}</span>
@@ -955,18 +1133,30 @@ export function SubscriptionPanel({
         </div>
       </div>
 
-      {/* Section 2: Multi-subscription Account Pool (with #683 Antigravity Vault) */}
+      {/* Section 2: Direct-only accounts when Magpie is active, or full Multi-subscription pool */}
       <div className="flex flex-col gap-2" data-subscription-section="pool">
-        <div className="px-1">
-          <span className="inline-flex items-center rounded-full bg-muted/75 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-            {t(m.subscriptionSectionPoolEyebrow)}
-          </span>
-        </div>
+        {!magpieActive ||
+        installedDirectRuntimes.length > 0 ||
+        antigravityAvailable ? (
+          <div className="px-1">
+            <span className="inline-flex items-center rounded-full bg-muted/75 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+              {t(
+                magpieActive
+                  ? m.subscriptionSectionDirectPoolEyebrow
+                  : m.subscriptionSectionPoolEyebrow,
+              )}
+            </span>
+          </div>
+        ) : null}
         <SubscriptionAccountsPanel
           antigravityAvailable={antigravityAvailable}
           computerId={computer?.computer_id}
+          computerName={computerName}
           defaultRuntime={defaultPoolRuntime}
           disabled={disabled}
+          installedDirectRuntimes={installedDirectRuntimes}
+          magpieActive={magpieActive}
+          magpieTakenOverRuntimes={takenOverSet}
           offline={offline}
           tenantId={tenantId}
         />

@@ -69,7 +69,9 @@ import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
+import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
@@ -90,9 +92,11 @@ fun TerminalDetailScreen(
     onBack: () -> Unit,
     onShowToast: (String) -> Unit,
     modifier: Modifier = Modifier,
+    showBackButton: Boolean = true,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val adaptive = TownTheme.adaptive
     val context = LocalContext.current
     val detail by controller.detail.collectAsState()
     var confirmDialog by remember { mutableStateOf<TerminalConfirmDialog?>(null) }
@@ -123,32 +127,35 @@ fun TerminalDetailScreen(
         }
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(colors.canvasFlush)
-            .statusBarsPadding(),
-    ) {
-        // Header: identity + transport controls + contextual OSC banner
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 6.dp, end = 12.dp, top = 6.dp, bottom = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+    val headerAndPlate: @Composable (Modifier) -> Unit = { topMod ->
+        Column(modifier = topMod.fillMaxWidth()) {
+            // Header: identity + transport controls + contextual OSC banner
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = if (showBackButton) 6.dp else 16.dp,
+                        end = 12.dp,
+                        top = 6.dp,
+                        bottom = 8.dp,
+                    ),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                TownCompactIconButton(
-                    iconRes = R.drawable.ic_town_back,
-                    contentDescription = stringResource(R.string.common_close),
-                    onClick = {
-                        haptics?.tick()
-                        onBack()
-                    },
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (showBackButton) {
+                        TownCompactIconButton(
+                            iconRes = R.drawable.ic_town_back,
+                            contentDescription = stringResource(R.string.common_close),
+                            onClick = {
+                                haptics?.tick()
+                                onBack()
+                            },
+                        )
+                    }
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -565,7 +572,10 @@ fun TerminalDetailScreen(
                 }
             }
         }
+        }
+    }
 
+    val controlDeck: @Composable () -> Unit = {
         // Bottom live control dock: quick keycaps + prompt composer + Interrupt/Kill/Remove
         Column(
             modifier = Modifier
@@ -575,12 +585,13 @@ fun TerminalDetailScreen(
                 .imePadding(),
         ) {
             TownHairline(color = colors.borderHairline)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            TownReadableContainer(maxWidth = adaptive.wideReadableMaxWidth) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                 val keysDisabled = detail.actionBusy || isFinished
 
                 // Primary tactile keycap row (44dp outer hit targets)
@@ -732,6 +743,42 @@ fun TerminalDetailScreen(
                     }
                 }
             }
+            }
+        }
+    }
+
+    val tabletopTop = adaptive.tabletopTopHeight
+    if (adaptive.isTabletop && tabletopTop != null && !adaptive.supportsTwoPane) {
+        TownTabletopLayout(
+            topHalfHeight = tabletopTop,
+            hingeGap = adaptive.tabletopHingeGap,
+            seamColor = colors.canvas,
+            modifier = modifier
+                .fillMaxSize()
+                .background(colors.canvasFlush),
+            topPane = {
+                headerAndPlate(Modifier.fillMaxSize().statusBarsPadding())
+            },
+            bottomPane = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(colors.surface),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    controlDeck()
+                }
+            },
+        )
+    } else {
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .background(colors.canvasFlush)
+                .statusBarsPadding(),
+        ) {
+            headerAndPlate(Modifier.weight(1f))
+            controlDeck()
         }
     }
 

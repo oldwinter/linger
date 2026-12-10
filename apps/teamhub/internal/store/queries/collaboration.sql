@@ -7,7 +7,8 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        r.team_md_raw_markdown, r.team_md_collaborate_pattern, r.team_md_document,
        r.team_md_revision, r.team_md_updated_at, r.team_md_updated_by_actor_id,
        r.side_chat_of_room_id, r.forked_from_message_id, r.archived_at, r.auto_title,
-       r.archived_by_actor_id, r.quick_ask_ephemeral, r.reasoning_effort_override
+       r.archived_by_actor_id, r.quick_ask_ephemeral, r.reasoning_effort_override,
+       r.side_chat_kind, r.owner_human_actor_id, r.memory_excluded, r.mute_notifications
 FROM rooms r
 JOIN actors caller ON caller.tenant_id=r.tenant_id AND caller.account_id=$2 AND caller.kind='human'
 JOIN rooms access_room
@@ -16,6 +17,7 @@ JOIN rooms access_room
 JOIN room_members membership
   ON membership.room_id=access_room.id AND membership.actor_id=caller.id
 WHERE r.id=$1 AND r.deleted_at IS NULL
+  AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
 FOR KEY SHARE OF membership;
 
 -- name: GetRoomTenantID :one
@@ -44,7 +46,8 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        (participation.left_at IS NOT NULL)::boolean AS has_left,
        coalesce(state.read_through_room_seq,0)::bigint AS read_through_room_seq,
        CASE
-         WHEN r.archived_at IS NOT NULL OR access_room.archived_at IS NOT NULL THEN 0::bigint
+         WHEN r.archived_at IS NOT NULL OR access_room.archived_at IS NOT NULL
+           OR r.mute_notifications OR access_room.mute_notifications THEN 0::bigint
          ELSE (SELECT count(*) FROM room_events message_event
                JOIN messages unread_message
                  ON unread_message.id=message_event.resource_id
@@ -55,7 +58,8 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
                  AND message_event.actor_id<>caller.id)::bigint
        END AS unread_message_count,
        CASE
-         WHEN r.archived_at IS NOT NULL OR access_room.archived_at IS NOT NULL THEN 0::bigint
+         WHEN r.archived_at IS NOT NULL OR access_room.archived_at IS NOT NULL
+           OR r.mute_notifications OR access_room.mute_notifications THEN 0::bigint
          ELSE ((SELECT count(*) FROM messages mentioning
                 WHERE mentioning.room_id=r.id AND mentioning.mentioned_actor_ids<>'{}'
                   AND caller.id=ANY(mentioning.mentioned_actor_ids) AND participation.left_at IS NULL
@@ -160,7 +164,8 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
           side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
-          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override;
+          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override,
+          side_chat_kind, owner_human_actor_id, memory_excluded, mute_notifications;
 
 -- name: UpdateRoom :one
 UPDATE rooms
@@ -173,7 +178,8 @@ RETURNING id,tenant_id,name,description,created_by_actor_id,next_room_seq,create
           team_md_raw_markdown,team_md_collaborate_pattern,team_md_document,
           team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
           side_chat_of_room_id,forked_from_message_id,archived_at,auto_title,
-          archived_by_actor_id,quick_ask_ephemeral,reasoning_effort_override;
+          archived_by_actor_id,quick_ask_ephemeral,reasoning_effort_override,
+          side_chat_kind,owner_human_actor_id,memory_excluded,mute_notifications;
 
 -- name: SetRoomArchive :one
 UPDATE rooms
@@ -190,7 +196,8 @@ RETURNING id,tenant_id,name,description,created_by_actor_id,next_room_seq,create
           team_md_raw_markdown,team_md_collaborate_pattern,team_md_document,
           team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
           side_chat_of_room_id,forked_from_message_id,archived_at,auto_title,
-          archived_by_actor_id,quick_ask_ephemeral,reasoning_effort_override;
+          archived_by_actor_id,quick_ask_ephemeral,reasoning_effort_override,
+          side_chat_kind,owner_human_actor_id,memory_excluded,mute_notifications;
 
 -- name: GetEffectiveRoomArchivedAt :one
 SELECT coalesce(r.archived_at, parent.archived_at)::timestamptz AS archived_at
@@ -341,6 +348,7 @@ WITH authorized_room AS MATERIALIZED (
       ON caller_membership.room_id=room.id AND caller_membership.actor_id=caller.id
     WHERE room.id=collaboration_membership_room_id(sqlc.arg(room_id)::text)
       AND room.deleted_at IS NULL
+      AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
 )
 SELECT membership.room_id,membership.tenant_id,membership.actor_id,membership.role,
        membership.added_by_actor_id,membership.joined_at,membership.updated_at,
@@ -492,6 +500,7 @@ WHERE m.id=$1 AND m.room_id=$2
         ON membership.actor_id=caller.id
        AND membership.room_id=collaboration_membership_room_id(r.id)
       WHERE caller.tenant_id=r.tenant_id AND caller.account_id=$3 AND caller.kind='human'
+        AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
         -- After leaving, only Messages up to the Room's frozen position, as in the Message list.
         AND (room_actor_participating(r.id,caller.id) OR EXISTS (
           SELECT 1 FROM room_member_states frozen JOIN room_events saved ON saved.room_id=frozen.room_id
@@ -515,6 +524,7 @@ WITH message_page AS (
           ON membership.actor_id=caller.id
          AND membership.room_id=collaboration_membership_room_id(r.id)
         WHERE caller.tenant_id=r.tenant_id AND caller.account_id=sqlc.arg(account_id)::text AND caller.kind='human'
+          AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
           AND (room_actor_participating(r.id,caller.id) OR EXISTS (
             SELECT 1 FROM room_member_states frozen JOIN room_events saved ON saved.room_id=frozen.room_id
             WHERE frozen.room_id=r.id AND frozen.actor_id=caller.id

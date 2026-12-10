@@ -1446,17 +1446,17 @@ export function ComposerPrivacyShield({
               <span className="text-xs font-medium text-app-ink">
                 {t(pr.glossaryHeading)}
               </span>
-              <span className="text-[11px] leading-relaxed text-app-muted">
+              <span className="text-[11px] leading-snug text-app-muted">
                 {t(pr.glossaryHint)}
               </span>
             </div>
             <div
-              className="flex items-center gap-2"
-              data-privacy-glossary-row="true"
+              className="flex flex-col gap-1.5"
+              data-privacy-glossary-form="true"
             >
               <input
                 aria-label={t(pr.glossaryTermLabel)}
-                className="h-8 min-w-0 flex-1 rounded-lg border border-border bg-background px-2.5 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="h-8 w-full min-w-0 rounded-lg border border-border bg-background px-2.5 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onChange={(event) => setNewTerm(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.nativeEvent.isComposing || event.keyCode === 229) {
@@ -1471,38 +1471,46 @@ export function ComposerPrivacyShield({
                 type="text"
                 value={newTerm}
               />
-              <div className="w-30 shrink-0">
-                <Select
-                  aria-label={t(pr.glossaryCategoryAria)}
-                  className="h-8 min-h-8 w-full shrink-0 rounded-lg border border-border bg-background px-2.5! text-xs! hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring"
-                  onValueChange={(value) => {
-                    if (isEntityCategory(value)) {
-                      setNewCategory(value);
-                    }
-                  }}
-                  value={newCategory}
-                  variant="field"
-                >
-                  {GLOSSARY_CATEGORIES.map((cat) => (
-                    <SelectItem key={cat} value={cat}>
-                      {t(categoryMessage(cat))}
-                    </SelectItem>
-                  ))}
-                </Select>
-              </div>
-              <Button
-                aria-label={t(pr.glossaryAddAction)}
-                className="shrink-0"
-                disabled={newTerm.trim().length < 2 || updateGlossary.isPending}
-                loading={updateGlossary.isPending}
-                onClick={handleAddGlossaryTerm}
-                size="icon"
-                tone="primary"
+              <div
+                className="flex items-center gap-2"
+                data-privacy-glossary-row="true"
               >
-                {updateGlossary.isPending ? null : (
-                  <Icon icon={PlusSignIcon} size={14} />
-                )}
-              </Button>
+                <div className="min-w-0 flex-1">
+                  <Select
+                    aria-label={t(pr.glossaryCategoryAria)}
+                    className="h-8 min-h-8 w-full shrink-0 rounded-lg border border-border bg-background px-2.5! text-xs! hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring"
+                    onValueChange={(value) => {
+                      if (isEntityCategory(value)) {
+                        setNewCategory(value);
+                      }
+                    }}
+                    value={newCategory}
+                    variant="field"
+                  >
+                    {GLOSSARY_CATEGORIES.map((cat) => (
+                      <SelectItem key={cat} value={cat}>
+                        {t(categoryMessage(cat))}
+                      </SelectItem>
+                    ))}
+                  </Select>
+                </div>
+                <Button
+                  aria-label={t(pr.glossaryAddAction)}
+                  className="h-8 shrink-0 rounded-lg border border-transparent px-2.5 disabled:border-border-hover disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100"
+                  disabled={
+                    newTerm.trim().length < 2 || updateGlossary.isPending
+                  }
+                  loading={updateGlossary.isPending}
+                  onClick={handleAddGlossaryTerm}
+                  size="compact"
+                  tone="primary"
+                >
+                  {updateGlossary.isPending ? null : (
+                    <Icon icon={PlusSignIcon} size={14} />
+                  )}
+                  <span>{t(pr.glossaryAddAction)}</span>
+                </Button>
+              </div>
             </div>
             {glossary.length > 0 ? (
               <ul

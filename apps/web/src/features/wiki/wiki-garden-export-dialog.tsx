@@ -953,7 +953,7 @@ export function WikiGardenExportDialog({
       size="xl"
       title={t(m.gardenExportTitle)}
     >
-      <div className="flex max-h-[76vh] min-h-[20rem] flex-col gap-3 overflow-y-auto sm:max-h-[72vh] sm:overflow-hidden">
+      <div className="flex max-h-[76vh] min-h-[20rem] flex-col gap-3 overflow-y-auto px-5 pt-1 pb-2 sm:max-h-[72vh] sm:overflow-hidden">
         <div
           aria-label={t(m.gardenExportTitle)}
           className="inline-flex w-fit max-w-full flex-wrap rounded-lg border border-app-border bg-app-surface-soft p-0.5 text-xs"

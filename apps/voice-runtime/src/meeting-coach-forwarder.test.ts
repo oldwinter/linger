@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createMeetingCoachChunkForwarder,
   MEETING_COACH_CHUNKS_PATH,
+  MEETING_COACH_RESET_PATH,
   type MeetingCoachForwardDropReason,
 } from "./meeting-coach-forwarder.js";
 
@@ -23,7 +24,7 @@ describe("createMeetingCoachChunkForwarder", () => {
     ).toThrow(/token is invalid/iu);
   });
 
-  it("forwards normalized final chunks serially with bearer auth and redirect:error", async () => {
+  it("resets on start before forwarding normalized chunks serially and resets on close", async () => {
     const requests: Array<{
       url: string;
       authorization: string | null;
@@ -78,10 +79,16 @@ describe("createMeetingCoachChunkForwarder", () => {
     });
 
     await vi.waitFor(() => {
-      expect(requests).toHaveLength(2);
+      expect(requests).toHaveLength(3);
     });
 
     expect(requests[0]).toEqual({
+      url: `http://127.0.0.1:4319${MEETING_COACH_RESET_PATH}`,
+      authorization: "Bearer internal-token",
+      redirect: "error",
+      body: {},
+    });
+    expect(requests[1]).toEqual({
       url: `http://127.0.0.1:4319${MEETING_COACH_CHUNKS_PATH}`,
       authorization: "Bearer internal-token",
       redirect: "error",
@@ -93,7 +100,7 @@ describe("createMeetingCoachChunkForwarder", () => {
         isFinal: true,
       },
     });
-    expect(requests[1]?.body).toMatchObject({
+    expect(requests[2]?.body).toMatchObject({
       id: "evt_2",
       speaker: "Alice",
       timestampMs: 4_000,
@@ -101,6 +108,15 @@ describe("createMeetingCoachChunkForwarder", () => {
     });
 
     forwarder.close();
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(4);
+    });
+    expect(requests[3]).toEqual({
+      url: `http://127.0.0.1:4319${MEETING_COACH_RESET_PATH}`,
+      authorization: "Bearer internal-token",
+      redirect: "error",
+      body: {},
+    });
   });
 
   it("drops the oldest queued chunk when the queue is full and survives HTTP or network failures", async () => {
@@ -120,6 +136,8 @@ describe("createMeetingCoachChunkForwarder", () => {
       baseUrl: "http://127.0.0.1:4319",
       token: "internal-token",
       maxQueued: 2,
+      resetOnStart: false,
+      resetOnClose: false,
       onDrop: (reason, status) => {
         drops.push({ reason, ...(status !== undefined ? { status } : {}) });
       },
@@ -163,11 +181,91 @@ describe("createMeetingCoachChunkForwarder", () => {
     expect(drops).toContainEqual({ reason: "closed" });
   });
 
-  it("aborts an in-flight request when closed", async () => {
+  it("aborts an in-flight chunk request when closed and clears stale queued chunks on explicit reset()", async () => {
+    let inFlightChunkAborted = false;
+    const seenUrls: string[] = [];
+    const seenChunkTexts: string[] = [];
+
+    const forwarder = createMeetingCoachChunkForwarder({
+      baseUrl: "http://127.0.0.1:4319",
+      token: "internal-token",
+      resetOnStart: false,
+      resetOnClose: false,
+      fetchImpl: (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        seenUrls.push(url);
+        if (url.endsWith(MEETING_COACH_RESET_PATH)) {
+          return Promise.resolve(new Response("{}", { status: 200 }));
+        }
+        const parsed = JSON.parse(
+          typeof init?.body === "string" ? init.body : "{}",
+        ) as { text: string };
+        seenChunkTexts.push(parsed.text);
+        if (parsed.text === "stale-in-flight") {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                inFlightChunkAborted = true;
+                reject(new DOMException("Aborted", "AbortError"));
+              },
+              { once: true },
+            );
+          });
+        }
+        return Promise.resolve(new Response("{}", { status: 200 }));
+      },
+    });
+
+    forwarder.enqueue({
+      speaker: "Alice",
+      text: "stale-in-flight",
+      timestampMs: 1_000,
+    });
+    forwarder.enqueue({
+      speaker: "Alice",
+      text: "stale-queued",
+      timestampMs: 2_000,
+    });
+    await Promise.resolve();
+
+    // Explicit reset cancels the in-flight chunk, drops stale-queued, sends /reset,
+    // and then cleanly forwards chunks from the new meeting session.
+    forwarder.reset();
+    forwarder.enqueue({
+      speaker: "Bob",
+      text: "fresh-meeting-chunk",
+      timestampMs: 3_000,
+    });
+
+    await vi.waitFor(() => {
+      expect(inFlightChunkAborted).toBe(true);
+      expect(seenChunkTexts).toEqual([
+        "stale-in-flight",
+        "fresh-meeting-chunk",
+      ]);
+    });
+    expect(seenUrls).toEqual([
+      `http://127.0.0.1:4319${MEETING_COACH_CHUNKS_PATH}`,
+      `http://127.0.0.1:4319${MEETING_COACH_RESET_PATH}`,
+      `http://127.0.0.1:4319${MEETING_COACH_CHUNKS_PATH}`,
+    ]);
+
+    forwarder.close();
+  });
+
+  it("aborts an in-flight chunk request immediately when closed", async () => {
     let aborted = false;
     const forwarder = createMeetingCoachChunkForwarder({
       baseUrl: "http://127.0.0.1:4319",
       token: "internal-token",
+      resetOnStart: false,
+      resetOnClose: false,
       fetchImpl: (_input, init) =>
         new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener(

@@ -80,7 +80,9 @@ const RAW_DANGEROUS_SELF_CLOSING_RE =
 const RAW_DANGEROUS_OPEN_TAG_RE =
   /<(script|iframe|svg|math|object|embed|style|form|template|noscript|textarea|title)\b[^>]*>/iu;
 const RAW_EVENT_ATTR_RE = /\bon[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/giu;
-const RAW_HTML_TAG_RE = /<\/?[a-z][a-z0-9-]*(?:\s[^>\r\n]*)?\/?>/giu;
+const RAW_HTML_TAG_RE = /<\/?[a-z][a-z0-9-]*(?:[\s/][^>\r\n]*)?\/?>/giu;
+const MD_AUTOLINK_RE = /<((?:https?|mailto):[^<>\s]+)>/giu;
+const RAW_HTML_TAG_OPENER_RE = /<(?=[a-z/!?])/giu;
 
 const MD_LINK_INLINE_RE =
   /(!?)\[([^\]]*)\]\([ \t]*(?:<([^>\r\n]+)>|((?:[^()\s]+|\([^()\s]*\))+))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)/gu;
@@ -1068,9 +1070,17 @@ function sanitizeQuartzInlineOutsideCode(
       return `[${safeLabel}](${safeUrl})`;
     },
   );
-  // Escape any remaining raw HTML tags (e.g. <img onerror=...>, <a href=javascript:...>,
-  // <div onmouseover=...>) so Quartz v4 never passes stored HTML/XSS through.
+  // Preserve safe Markdown autolinks (<https://...>, <mailto:...>) as standard
+  // Markdown links so zero raw HTML tag openers survive outside code spans.
+  work = work.replace(MD_AUTOLINK_RE, (_m, rawUrl: string) => {
+    const safeUrl = sanitizeSafeExternalUrl(rawUrl);
+    return safeUrl ? `[${safeUrl}](${safeUrl})` : "";
+  });
+  // Fail-closed: escape any remaining raw HTML tags, comments, declarations,
+  // slash-attribute tags (<a/href=...>), and newline-split tag openers
+  // (<img ...\n=...>, <iframe\nsrcdoc=...>) without breaking `a < b` or `1 < 2`.
   work = work.replace(RAW_HTML_TAG_RE, (tag) => escapeHtml(tag));
+  work = work.replace(RAW_HTML_TAG_OPENER_RE, "&lt;");
   work = work.replace(RAW_EVENT_ATTR_RE, "");
   return work;
 }
@@ -1134,7 +1144,7 @@ function sanitizeQuartzMarkdown(
     // Check reference-style link definitions for private/unpublished or unsafe URI targets.
     const refMatch = MD_REF_LINK_DEF_RE.exec(rawLine);
     if (refMatch) {
-      const refLabel = refMatch[1]!;
+      const refLabel = refMatch[1]!.replace(RAW_HTML_TAG_OPENER_RE, "&lt;");
       const refHref = (refMatch[2] ?? refMatch[3] ?? "").trim();
       if (/\.md(?:#.*)?$/iu.test(refHref)) {
         const resolved = resolveApprovedHrefSlug(refHref, approvedSlugs);

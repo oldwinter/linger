@@ -548,7 +548,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	// Publish contentURL only after welcome service_features and post-welcome
 	// diagnostics have been recorded and sent, so background prefix warm-up
 	// never observes a new contentURL with stale feature flags.
-	contentURL := command.ContextContentURL
+	contentURL := d.resolveGatewayLoopbackURL(command.ContextContentURL)
 	d.contentURL.Store(&contentURL)
 	d.setLocalModelsKitStream(stream, localModelsKit)
 	d.setLocalSpeechStream(stream, localVoiceAsr)

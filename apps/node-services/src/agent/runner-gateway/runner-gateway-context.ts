@@ -158,6 +158,11 @@ export interface RunnerGatewayPeer {
   close(code: number, reason: string): void;
 }
 
+export interface RunnerGatewayConnectionOptions {
+  /** Per-connection Hub HTTP(S) origin resolved from a Mesh/Tailscale proxy upgrade. */
+  readonly publicOrigin?: string;
+}
+
 export interface RunnerGatewayConnection {
   recordActivity(envelope: DaemonToAgentEnvelope): void;
   receive(envelope: DaemonToAgentEnvelope): Promise<void>;
@@ -292,6 +297,8 @@ export interface ConnectedRunner {
   readonly runnerId: string;
   readonly tenantOwners: ReadonlyMap<string, string>;
   readonly peer: RunnerGatewayPeer;
+  /** Per-connection Hub HTTP(S) origin when overriding a loopback default origin. */
+  readonly publicOrigin?: string;
   readonly hello: RunnerHello;
   readonly capabilities: ReadonlySet<RunnerCapability>;
   readonly connectionEpoch: number;

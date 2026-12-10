@@ -183,7 +183,14 @@ function buildVaultView(
 function renderPanel(
   runtime: ReturnType<typeof createTestTeamHubRuntime>,
   defaultRuntime?: SubscriptionAccount["runtime"],
-  options?: { antigravityAvailable?: boolean; offline?: boolean },
+  options?: {
+    antigravityAvailable?: boolean;
+    computerName?: string;
+    installedDirectRuntimes?: readonly SubscriptionAccount["runtime"][];
+    magpieActive?: boolean;
+    magpieTakenOverRuntimes?: ReadonlySet<string>;
+    offline?: boolean;
+  },
 ) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -194,8 +201,12 @@ function renderPanel(
         <SubscriptionAccountsPanel
           antigravityAvailable={options?.antigravityAvailable}
           computerId={computerId}
+          computerName={options?.computerName}
           defaultRuntime={defaultRuntime}
           disabled={false}
+          installedDirectRuntimes={options?.installedDirectRuntimes}
+          magpieActive={options?.magpieActive}
+          magpieTakenOverRuntimes={options?.magpieTakenOverRuntimes}
           offline={options?.offline}
           tenantId={tenantId}
         />
@@ -1068,5 +1079,93 @@ describe("SubscriptionAccountsPanel", () => {
     await waitFor(() => {
       expect(screen.getByText(/Saved/i)).toBeVisible();
     });
+  });
+
+  it("excludes Magpie-managed runtimes from direct failover pool and quarantines superseded profiles when Magpie is active", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const accounts: SubscriptionAccount[] = [
+      sampleAccount({
+        id: "acct_claude_old",
+        label: "Claude Max Legacy",
+        runtime: "claude",
+      }),
+      sampleAccount({
+        id: "acct_cursor_1",
+        label: "Cursor Pro",
+        runtime: "cursor",
+      }),
+    ];
+
+    runtime.server
+      .on("GET", collectionPath, () => Response.json(buildPoolView(accounts)))
+      .on("GET", antigravityCollectionPath, () =>
+        Response.json(buildVaultView([])),
+      );
+
+    renderPanel(runtime, "antigravity", {
+      antigravityAvailable: true,
+      computerName: "Studio Mac",
+      installedDirectRuntimes: ["antigravity", "cursor", "hermes"],
+      magpieActive: true,
+      magpieTakenOverRuntimes: new Set(["claude", "codex", "opencode", "pi"]),
+    });
+
+    // Active direct account renders normally while legacy Claude profile is quarantined.
+    expect(await screen.findByText("Cursor Pro")).toBeVisible();
+    expect(screen.queryByText("Claude Max Legacy")).toBeNull();
+    expect(
+      screen.getByText(
+        /Claude Code, Codex, OpenCode are managed by Magpie\. Only direct runtimes \(Antigravity, Cursor CLI, Hermes\) need local accounts here\./u,
+      ),
+    ).toBeVisible();
+
+    // Expanding superseded section exposes the paused profile with Remove action.
+    const pausedToggle = screen.getByRole("button", {
+      name: "Paused while Magpie is active (1)",
+    });
+    fireEvent.click(pausedToggle);
+    expect(screen.getByText("Claude Max Legacy")).toBeVisible();
+    expect(screen.getByText("Managed by Magpie")).toBeVisible();
+
+    // Add direct account form strictly omits Magpie-managed runtimes.
+    fireEvent.click(screen.getByRole("button", { name: "Add direct account" }));
+    const runtimeSelect = screen.getByRole("combobox", { name: "Runtime" });
+    fireEvent.click(runtimeSelect);
+    const optionLabels = (await screen.findAllByRole("option")).map((option) =>
+      option.textContent?.trim(),
+    );
+    expect(optionLabels).toEqual([
+      "Antigravity",
+      "Gemini CLI",
+      "Cursor CLI",
+      "Hermes",
+    ]);
+    expect(optionLabels).not.toContain("Claude Code");
+    expect(optionLabels).not.toContain("Codex");
+    expect(optionLabels).not.toContain("OpenCode");
+  });
+
+  it("shows a compact single-line notice when all installed runtimes are managed by Magpie and no local accounts exist", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", collectionPath, () =>
+      Response.json(buildPoolView([])),
+    );
+
+    renderPanel(runtime, "claude", {
+      antigravityAvailable: false,
+      computerName: "Studio Mac",
+      installedDirectRuntimes: [],
+      magpieActive: true,
+      magpieTakenOverRuntimes: new Set(["claude", "codex", "opencode", "pi"]),
+    });
+
+    expect(
+      await screen.findByText(
+        "All installed runtimes on Studio Mac are managed by Magpie. Multi-account failover and quotas are handled in Magpie.",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Add direct account" }),
+    ).toBeNull();
   });
 });

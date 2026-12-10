@@ -1,4 +1,7 @@
 import type { TeamHubPersonalProfileDocument } from "@/features/teamhub/teamhub-types";
+import { type Translate, translate } from "@/i18n/language";
+
+import { wikiSubpagesMessages as m } from "./wiki-subpages.messages";
 
 export type IntroductionLead = "person" | "talk" | "work";
 
@@ -8,8 +11,6 @@ export interface IntroductionLines {
   talk: string;
   work: string;
 }
-
-const noteHeading = "How Another Me would introduce you:";
 
 export function introductionPath(tenantId: string) {
   return `/t/${encodeURIComponent(tenantId)}/library/introduction`;
@@ -43,15 +44,18 @@ export function introductionLines(
 export function introductionParagraphs(
   lines: IntroductionLines,
   lead: IntroductionLead,
+  t: Translate = translate,
 ): string[] {
-  const person = lines.name ? `This is ${lines.name}.` : "";
+  const person = lines.name ? t(m.introLinePerson, { name: lines.name }) : "";
   const talk = lines.talk
-    ? `Talk to ${lines.name || "them"} like this: ${lines.talk}`
+    ? lines.name
+      ? t(m.introLineTalkNamed, { name: lines.name, talk: lines.talk })
+      : t(m.introLineTalkAnon, { talk: lines.talk })
     : "";
   const work = lines.work
     ? lines.name
-      ? `${lines.name} works like this: ${lines.work}`
-      : `They work like this: ${lines.work}`
+      ? t(m.introLineWorkNamed, { name: lines.name, work: lines.work })
+      : t(m.introLineWorkAnon, { work: lines.work })
     : "";
   const ordered =
     lead === "talk"
@@ -64,8 +68,11 @@ export function introductionParagraphs(
   return paragraphs;
 }
 
-export function introductionNote(paragraphs: readonly string[]) {
-  return [noteHeading, "", ...paragraphs].join("\n");
+export function introductionNote(
+  paragraphs: readonly string[],
+  t: Translate = translate,
+) {
+  return [t(m.introNoteHeading), "", ...paragraphs].join("\n");
 }
 
 /** Today's note with the introduction added once. Empty when it does not fit. */

@@ -82,6 +82,7 @@ import dev.oldwinter.lingerx.ui.components.TownMarkdown
 import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownTextField
@@ -386,18 +387,20 @@ fun DocumentReaderScreen(
                 }
 
                 else -> {
-                    DocumentContentBody(
-                        ui = ui,
-                        content = content,
-                        latestVersionId = versions.firstOrNull()?.id.orEmpty(),
-                        onLoadSignedHtmlPreview = { verId ->
-                            controller.loadHtmlPreviewSession(docId, verId)
-                        },
-                        onCopyCode = {
-                            onShowToast(copiedMsg, false)
-                        },
-                        onShareCopy = { triggerShare() },
-                    )
+                    TownReadableContainer(modifier = Modifier.fillMaxSize()) {
+                        DocumentContentBody(
+                            ui = ui,
+                            content = content,
+                            latestVersionId = versions.firstOrNull()?.id.orEmpty(),
+                            onLoadSignedHtmlPreview = { verId ->
+                                controller.loadHtmlPreviewSession(docId, verId)
+                            },
+                            onCopyCode = {
+                                onShowToast(copiedMsg, false)
+                            },
+                            onShareCopy = { triggerShare() },
+                        )
+                    }
                 }
             }
         }

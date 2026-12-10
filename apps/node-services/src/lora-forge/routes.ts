@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
 import path from "node:path";
 
-import { isRecord } from "@linger/service-kit";
+import { isNodeError, isRecord } from "@linger/service-kit";
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
@@ -9,16 +11,22 @@ import {
   buildPersonalDataset,
   type DatasetManifest,
   type PersonalDatasetSources,
+  type ScrubCounts,
 } from "./dataset-builder.js";
 import type { IdleGateMonitor } from "./idle-gate.js";
+import {
+  discoverLocalOmlxBaseModelPath,
+  validateTrainingBaseModelPath,
+} from "./omlx-model-discovery.js";
 import type { BaseVsLoraSandbox, SandboxComparisonVote } from "./sandbox.js";
 import {
-  LoraTrainerBusyError,
+  buildTrainingCommandSpec,
   type LoraTrainer,
   type LoraTrainingJobConfig,
   type TrainingJobStatus,
 } from "./trainer.js";
 import {
+  assertSafeLocalForgePath,
   MAX_FORGE_HTTP_BODY_BYTES,
   PayloadTooLargeError,
   readBoundedJsonRequest,
@@ -30,6 +38,10 @@ import {
   type LoraBackendKind,
 } from "./types.js";
 
+const LATEST_DATASET_FILENAME = "latest-dataset.json";
+const MAX_LATEST_DATASET_FILE_BYTES = 1024 * 1024;
+const DEFAULT_JOB_TOTAL_STEPS = 200;
+
 export interface LoraForgeRouteServices {
   readonly idleGateMonitor: IdleGateMonitor;
   readonly adapterRegistry: LoraAdapterRegistry;
@@ -38,6 +50,17 @@ export interface LoraForgeRouteServices {
   readonly forgeRootDir: string;
   readonly loadPersonalSources?: () => Promise<PersonalDatasetSources>;
   readonly shutdownSignal?: AbortSignal;
+  /** Optional environment override for oMLX model path discovery. */
+  readonly environment?: NodeJS.ProcessEnv;
+  /** Optional home directory override for deterministic `~/.omlx/models` discovery tests. */
+  readonly homeDir?: string;
+  /** Optional explicit `omlx-runtime.json` descriptor file override. */
+  readonly descriptorFile?: string;
+}
+
+interface PersistedLatestDatasetDocument {
+  readonly version: 1;
+  readonly manifest: DatasetManifest;
 }
 
 function jsonError(
@@ -61,6 +84,27 @@ function isBackendKind(value: unknown): value is LoraBackendKind {
 
 function isSandboxVote(value: unknown): value is SandboxComparisonVote {
   return value === "lora_better" || value === "base_better" || value === "tie";
+}
+
+function isNonNegativeFiniteInt(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    Number.isInteger(value) &&
+    value >= 0
+  );
+}
+
+function isConfinedWithin(rootPath: string, candidatePath: string): boolean {
+  const rel = path.relative(rootPath, candidatePath);
+  return (
+    rel.length > 0 &&
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !rel.startsWith("../") &&
+    !rel.startsWith("..\\") &&
+    !path.isAbsolute(rel)
+  );
 }
 
 async function parseJsonBody(
@@ -104,6 +148,199 @@ function readOptionalNonNegativeInt(
   return Math.trunc(value);
 }
 
+function parseScrubCounts(raw: unknown): ScrubCounts | null {
+  if (!isRecord(raw)) return null;
+  if (
+    !isNonNegativeFiniteInt(raw.private_key) ||
+    !isNonNegativeFiniteInt(raw.jwt) ||
+    !isNonNegativeFiniteInt(raw.api_key) ||
+    !isNonNegativeFiniteInt(raw.credential) ||
+    !isNonNegativeFiniteInt(raw.email) ||
+    !isNonNegativeFiniteInt(raw.phone)
+  ) {
+    return null;
+  }
+  return {
+    private_key: raw.private_key,
+    jwt: raw.jwt,
+    api_key: raw.api_key,
+    credential: raw.credential,
+    email: raw.email,
+    phone: raw.phone,
+  };
+}
+
+async function validatePersistedDatasetManifest(
+  raw: unknown,
+  resolvedForgeRoot: string,
+  realForgeRoot: string,
+): Promise<DatasetManifest | null> {
+  if (!isRecord(raw) || raw.version !== 1) return null;
+  if (
+    typeof raw.datasetId !== "string" ||
+    !isDatasetFormat(raw.format) ||
+    typeof raw.createdAt !== "string" ||
+    typeof raw.trainPath !== "string" ||
+    typeof raw.validPath !== "string" ||
+    typeof raw.manifestPath !== "string" ||
+    !isNonNegativeFiniteInt(raw.totalInputRecords) ||
+    !isNonNegativeFiniteInt(raw.duplicatesRemoved) ||
+    !isNonNegativeFiniteInt(raw.trainCount) ||
+    !isNonNegativeFiniteInt(raw.evalCount) ||
+    !isRecord(raw.sourceCounts) ||
+    !isNonNegativeFiniteInt(raw.sourceCounts.wiki) ||
+    !isNonNegativeFiniteInt(raw.sourceCounts.pocket_note) ||
+    !isNonNegativeFiniteInt(raw.sourceCounts.my_rules) ||
+    !isNonNegativeFiniteInt(raw.sourceCounts.blind_battle) ||
+    !isRecord(raw.scrubSummary) ||
+    !isNonNegativeFiniteInt(raw.scrubSummary.totalRedactions) ||
+    !isNonNegativeFiniteInt(raw.scrubSummary.redactedRecords) ||
+    typeof raw.trainSha256 !== "string" ||
+    typeof raw.validSha256 !== "string" ||
+    typeof raw.manifestSha256 !== "string"
+  ) {
+    return null;
+  }
+  const byCategory = parseScrubCounts(raw.scrubSummary.byCategory);
+  if (!byCategory) return null;
+
+  try {
+    const datasetId = validateForgeIdentifier(raw.datasetId, "datasetId", {
+      maxLength: 128,
+    });
+    const trainPath = await assertSafeLocalForgePath(
+      raw.trainPath,
+      "trainPath",
+      resolvedForgeRoot,
+    );
+    const validPath = await assertSafeLocalForgePath(
+      raw.validPath,
+      "validPath",
+      resolvedForgeRoot,
+    );
+    const manifestPath = await assertSafeLocalForgePath(
+      raw.manifestPath,
+      "manifestPath",
+      resolvedForgeRoot,
+    );
+
+    // Ensure the persisted train JSONL file still exists and stays realpath-confined.
+    const trainStat = await fs.lstat(trainPath);
+    if (trainStat.isSymbolicLink() || !trainStat.isFile()) {
+      return null;
+    }
+    const realTrainPath = await fs.realpath(trainPath);
+    if (!isConfinedWithin(realForgeRoot, realTrainPath)) {
+      return null;
+    }
+
+    return {
+      version: 1,
+      datasetId,
+      format: raw.format,
+      createdAt: raw.createdAt,
+      trainPath,
+      validPath,
+      manifestPath,
+      totalInputRecords: raw.totalInputRecords,
+      duplicatesRemoved: raw.duplicatesRemoved,
+      trainCount: raw.trainCount,
+      evalCount: raw.evalCount,
+      sourceCounts: {
+        wiki: raw.sourceCounts.wiki,
+        pocket_note: raw.sourceCounts.pocket_note,
+        my_rules: raw.sourceCounts.my_rules,
+        blind_battle: raw.sourceCounts.blind_battle,
+      },
+      scrubSummary: {
+        totalRedactions: raw.scrubSummary.totalRedactions,
+        redactedRecords: raw.scrubSummary.redactedRecords,
+        byCategory,
+      },
+      trainSha256: raw.trainSha256.slice(0, 128),
+      validSha256: raw.validSha256.slice(0, 128),
+      manifestSha256: raw.manifestSha256.slice(0, 128),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function loadPersistedLatestDataset(
+  resolvedForgeRoot: string,
+  latestDatasetFile: string,
+): Promise<DatasetManifest | null> {
+  try {
+    await assertSafeLocalForgePath(
+      latestDatasetFile,
+      "latestDatasetPath",
+      resolvedForgeRoot,
+    );
+    const stat = await fs.lstat(latestDatasetFile);
+    if (
+      stat.isSymbolicLink() ||
+      !stat.isFile() ||
+      stat.size <= 0 ||
+      stat.size > MAX_LATEST_DATASET_FILE_BYTES
+    ) {
+      return null;
+    }
+    const [realForgeRoot, realMetadataPath] = await Promise.all([
+      fs.realpath(resolvedForgeRoot),
+      fs.realpath(latestDatasetFile),
+    ]);
+    if (!isConfinedWithin(realForgeRoot, realMetadataPath)) {
+      return null;
+    }
+    const rawText = await fs.readFile(realMetadataPath, "utf8");
+    const parsed: unknown = JSON.parse(rawText);
+    if (!isRecord(parsed) || parsed.version !== 1) return null;
+    return await validatePersistedDatasetManifest(
+      parsed.manifest,
+      resolvedForgeRoot,
+      realForgeRoot,
+    );
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) return null;
+    return null;
+  }
+}
+
+async function writePersistedLatestDatasetAtomic(
+  resolvedForgeRoot: string,
+  latestDatasetFile: string,
+  manifest: DatasetManifest,
+): Promise<void> {
+  await assertSafeLocalForgePath(
+    latestDatasetFile,
+    "latestDatasetPath",
+    resolvedForgeRoot,
+  );
+  await fs.mkdir(path.dirname(latestDatasetFile), {
+    recursive: true,
+    mode: 0o700,
+  });
+  const payload: PersistedLatestDatasetDocument = {
+    version: 1,
+    manifest,
+  };
+  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+  if (Buffer.byteLength(serialized, "utf8") > MAX_LATEST_DATASET_FILE_BYTES) {
+    throw new Error("Persisted dataset metadata exceeds size limit");
+  }
+  const tempPath = `${latestDatasetFile}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(tempPath, serialized, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    await fs.rename(tempPath, latestDatasetFile);
+  } catch (error) {
+    await fs.unlink(tempPath).catch(() => undefined);
+    throw error;
+  }
+}
+
 /**
  * Creates a standalone Hono HTTP app exposing Feature #10 endpoints under a
  * caller-chosen prefix (default `/internal/v1/lora-forge`) for Wave-2 wiring.
@@ -117,12 +354,14 @@ export function createLoraForgeApp(
     readonly status: "running" | TrainingJobStatus;
     readonly backend: LoraBackendKind;
     readonly baseModelId: string;
+    readonly baseModelPath?: string;
     readonly step: number;
     readonly totalSteps: number;
     readonly progressPercent: number;
     readonly loss: number;
     readonly valLoss?: number;
     readonly etaSeconds?: number;
+    readonly adapterId?: string;
     readonly errorMessage?: string;
   }
 
@@ -131,17 +370,64 @@ export function createLoraForgeApp(
     services.forgeRootDir,
     "forgeRootDir",
   );
+  const latestDatasetFile = path.join(
+    resolvedForgeRoot,
+    LATEST_DATASET_FILENAME,
+  );
   const app = new Hono();
   let latestDataset: DatasetManifest | null = null;
+  let latestDatasetLoaded = false;
+  let latestDatasetLoadPromise: Promise<void> | undefined;
+  let latestDatasetPersistQueue: Promise<void> = Promise.resolve();
   let activeJob: ActiveJobOverview | null = null;
   let activeJobController: AbortController | null = null;
 
+  const ensureLatestDatasetLoaded = async (): Promise<void> => {
+    if (latestDatasetLoaded) return;
+    if (!latestDatasetLoadPromise) {
+      latestDatasetLoadPromise = loadPersistedLatestDataset(
+        resolvedForgeRoot,
+        latestDatasetFile,
+      )
+        .then((loaded) => {
+          if (!latestDatasetLoaded) {
+            latestDataset = loaded;
+            latestDatasetLoaded = true;
+          }
+        })
+        .catch(() => {
+          if (!latestDatasetLoaded) {
+            latestDataset = null;
+            latestDatasetLoaded = true;
+          }
+        })
+        .finally(() => {
+          latestDatasetLoadPromise = undefined;
+        });
+    }
+    await latestDatasetLoadPromise;
+  };
+
+  const persistLatestDataset = (manifest: DatasetManifest): Promise<void> => {
+    const next = latestDatasetPersistQueue.then(() =>
+      writePersistedLatestDatasetAtomic(
+        resolvedForgeRoot,
+        latestDatasetFile,
+        manifest,
+      ),
+    );
+    latestDatasetPersistQueue = next.catch(() => undefined);
+    return next;
+  };
+
   app.get(`${prefix}/overview`, async (context) => {
     try {
+      await ensureLatestDatasetLoaded();
       const [idleGate, adapters] = await Promise.all([
         services.idleGateMonitor.checkNow(),
         services.adapterRegistry.listAdapters({ includeArchived: false }),
       ]);
+      const activeAdapters = adapters.filter((adapter) => adapter.active);
       return context.json({
         idleGate,
         latestDataset: latestDataset
@@ -158,6 +444,7 @@ export function createLoraForgeApp(
           : null,
         activeJob,
         adapters,
+        activeAdapters,
       });
     } catch (error) {
       return jsonError(
@@ -256,6 +543,8 @@ export function createLoraForgeApp(
           typeof body.evalRatio === "number" ? body.evalRatio : undefined,
       });
       latestDataset = built.manifest;
+      latestDatasetLoaded = true;
+      await persistLatestDataset(built.manifest);
       return context.json(
         {
           ...built.manifest,
@@ -271,6 +560,29 @@ export function createLoraForgeApp(
         sanitizeForgeErrorMessage(error),
       );
     }
+  });
+
+  app.get(`${prefix}/jobs/:jobId`, (context) => {
+    let jobId: string;
+    try {
+      jobId = validateForgeIdentifier(context.req.param("jobId"), "jobId", {
+        maxLength: 128,
+      });
+    } catch (error) {
+      return jsonError(
+        400,
+        "invalid_request",
+        sanitizeForgeErrorMessage(error),
+      );
+    }
+    if (!activeJob || activeJob.jobId !== jobId) {
+      return jsonError(
+        404,
+        "job_not_found",
+        "No training job matches the requested jobId",
+      );
+    }
+    return context.json(activeJob, 200);
   });
 
   app.post(`${prefix}/jobs`, async (context) => {
@@ -297,7 +609,10 @@ export function createLoraForgeApp(
       );
     }
 
-    if (activeJobController !== null) {
+    if (
+      activeJobController !== null ||
+      services.trainer.getActiveJobCount() > 0
+    ) {
       return jsonError(
         409,
         "training_job_already_running",
@@ -305,9 +620,12 @@ export function createLoraForgeApp(
       );
     }
 
+    await ensureLatestDatasetLoaded();
+
     let baseModelId: string;
     let adapterName: string;
     let baseModelPath: string;
+    let baseModelAllowedRootDir: string;
     let datasetDir: string;
     let outputAdapterDir: string;
     try {
@@ -350,18 +668,42 @@ export function createLoraForgeApp(
         throw new Error("outputAdapterDir must be a string");
       }
 
-      baseModelPath = validateLocalForgePath(
-        typeof body.baseModelPath === "string" && body.baseModelPath.trim()
-          ? body.baseModelPath
-          : path.join(
+      if (typeof body.baseModelPath === "string" && body.baseModelPath.trim()) {
+        const validatedBase = await validateTrainingBaseModelPath({
+          rawBaseModelPath: body.baseModelPath,
+          forgeRootDir: resolvedForgeRoot,
+          environment: services.environment,
+          homeDir: services.homeDir,
+          descriptorFile: services.descriptorFile,
+        });
+        baseModelPath = validatedBase.baseModelPath;
+        baseModelAllowedRootDir = validatedBase.allowedRootDir;
+      } else {
+        const discovered = await discoverLocalOmlxBaseModelPath({
+          baseModelId,
+          forgeRootDir: resolvedForgeRoot,
+          environment: services.environment,
+          homeDir: services.homeDir,
+          descriptorFile: services.descriptorFile,
+        });
+        if (discovered) {
+          baseModelPath = discovered.baseModelPath;
+          baseModelAllowedRootDir = discovered.matchedRootDir;
+        } else {
+          baseModelPath = validateLocalForgePath(
+            path.join(
               resolvedForgeRoot,
               "models",
               toSafeForgeDirSlug(baseModelId, "model"),
             ),
-        "baseModelPath",
-        resolvedForgeRoot,
-      );
-      datasetDir = validateLocalForgePath(
+            "baseModelPath",
+            resolvedForgeRoot,
+          );
+          baseModelAllowedRootDir = resolvedForgeRoot;
+        }
+      }
+
+      datasetDir = await assertSafeLocalForgePath(
         typeof body.datasetDir === "string" && body.datasetDir.trim()
           ? body.datasetDir
           : latestDataset
@@ -370,7 +712,7 @@ export function createLoraForgeApp(
         "datasetDir",
         resolvedForgeRoot,
       );
-      outputAdapterDir = validateLocalForgePath(
+      outputAdapterDir = await assertSafeLocalForgePath(
         typeof body.outputAdapterDir === "string" &&
           body.outputAdapterDir.trim()
           ? body.outputAdapterDir
@@ -417,13 +759,14 @@ export function createLoraForgeApp(
     }
 
     const backendKind = body.backend;
-    const jobId = `job-${String(Date.now())}`;
+    const jobId = `job-${String(Date.now())}-${randomUUID().slice(0, 6)}`;
     const config: LoraTrainingJobConfig = {
       jobId,
       adapterName,
       backend: backendKind,
       baseModelId,
       baseModelPath,
+      baseModelAllowedRootDir,
       datasetDir,
       outputAdapterDir,
       allowedRootDir: resolvedForgeRoot,
@@ -444,18 +787,50 @@ export function createLoraForgeApp(
       },
     };
 
+    try {
+      buildTrainingCommandSpec(config);
+    } catch (error) {
+      return jsonError(
+        400,
+        "invalid_request",
+        sanitizeForgeErrorMessage(error),
+      );
+    }
+
+    // Re-check shutdown and busy state after async filesystem checks to avoid TOCTOU races.
+    if (services.shutdownSignal?.aborted) {
+      return jsonError(
+        503,
+        "service_shutting_down",
+        "Local LoRA Forge is shutting down",
+      );
+    }
+    if (
+      activeJobController !== null ||
+      services.trainer.getActiveJobCount() > 0
+    ) {
+      return jsonError(
+        409,
+        "training_job_already_running",
+        "A local LoRA training job is already in progress",
+      );
+    }
+
     const jobController = new AbortController();
     activeJobController = jobController;
-    activeJob = {
+    const initialJob: ActiveJobOverview = {
       jobId,
       status: "running",
       backend: backendKind,
       baseModelId,
+      baseModelPath,
       step: 0,
-      totalSteps: 200,
+      totalSteps: DEFAULT_JOB_TOTAL_STEPS,
       progressPercent: 0,
       loss: 0,
     };
+    activeJob = initialJob;
+
     const onShutdownAbort = (): void => {
       if (!jobController.signal.aborted) {
         jobController.abort(
@@ -473,71 +848,110 @@ export function createLoraForgeApp(
         });
       }
     }
-    const signal = services.shutdownSignal
-      ? AbortSignal.any([
-          context.req.raw.signal,
-          jobController.signal,
-          services.shutdownSignal,
-        ])
-      : AbortSignal.any([context.req.raw.signal, jobController.signal]);
-    try {
-      const result = await services.trainer.runTrainingJob(config, {
-        signal,
-        onProgress: (snapshot) => {
-          if (activeJobController !== jobController) return;
-          activeJob = {
-            jobId,
-            status: "running",
-            backend: backendKind,
-            baseModelId,
-            step: snapshot.step,
-            totalSteps: snapshot.totalSteps,
-            progressPercent: snapshot.progressPercent,
-            loss: snapshot.loss,
-            ...(snapshot.valLoss !== undefined
-              ? { valLoss: snapshot.valLoss }
+
+    // Deliberately detach training from context.req.raw.signal so proxy timeouts
+    // never abort long-running MLX LoRA jobs; only explicit cancel or shutdown stops them.
+    const backgroundSignal = services.shutdownSignal
+      ? AbortSignal.any([jobController.signal, services.shutdownSignal])
+      : jobController.signal;
+
+    const runBackground = async (): Promise<void> => {
+      try {
+        const result = await services.trainer.runTrainingJob(config, {
+          signal: backgroundSignal,
+          onProgress: (snapshot) => {
+            if (
+              activeJobController !== jobController ||
+              jobController.signal.aborted
+            ) {
+              return;
+            }
+            activeJob = {
+              jobId,
+              status: "running",
+              backend: backendKind,
+              baseModelId,
+              baseModelPath,
+              step: snapshot.step,
+              totalSteps: snapshot.totalSteps,
+              progressPercent: snapshot.progressPercent,
+              loss: snapshot.loss,
+              ...(snapshot.valLoss !== undefined
+                ? { valLoss: snapshot.valLoss }
+                : {}),
+              ...(snapshot.etaSeconds !== undefined
+                ? { etaSeconds: snapshot.etaSeconds }
+                : {}),
+            };
+          },
+        });
+        const prev = activeJob?.jobId === jobId ? activeJob : undefined;
+        const statusMessage =
+          result.errorMessage ??
+          (result.status === "blocked_by_idle_gate" &&
+          result.preflightGate.blockingReasons.length > 0
+            ? result.preflightGate.blockingReasons.join("; ")
+            : result.status === "paused_by_idle_gate" &&
+                result.tripGate &&
+                result.tripGate.blockingReasons.length > 0
+              ? result.tripGate.blockingReasons.join("; ")
+              : undefined);
+        activeJob = {
+          jobId: result.jobId,
+          status: result.status,
+          backend: result.backend,
+          baseModelId,
+          baseModelPath,
+          step: result.lastProgress?.step ?? prev?.step ?? 0,
+          totalSteps:
+            result.lastProgress?.totalSteps ??
+            prev?.totalSteps ??
+            DEFAULT_JOB_TOTAL_STEPS,
+          progressPercent:
+            result.status === "completed"
+              ? (result.lastProgress?.progressPercent ?? 100)
+              : (result.lastProgress?.progressPercent ??
+                prev?.progressPercent ??
+                0),
+          loss: result.lastProgress?.loss ?? prev?.loss ?? 0,
+          ...(result.lastProgress?.valLoss !== undefined
+            ? { valLoss: result.lastProgress.valLoss }
+            : prev?.valLoss !== undefined
+              ? { valLoss: prev.valLoss }
               : {}),
-            ...(snapshot.etaSeconds !== undefined
-              ? { etaSeconds: snapshot.etaSeconds }
-              : {}),
-          };
-        },
-      });
-      activeJob = {
-        jobId: result.jobId,
-        status: result.status,
-        backend: result.backend,
-        baseModelId,
-        step: result.lastProgress?.step ?? 0,
-        totalSteps: result.lastProgress?.totalSteps ?? 0,
-        progressPercent: result.lastProgress?.progressPercent ?? 100,
-        loss: result.lastProgress?.loss ?? 0,
-        ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-      };
-      return context.json(result, 200);
-    } catch (error) {
-      const safeMsg = sanitizeForgeErrorMessage(error);
-      if (error instanceof LoraTrainerBusyError) {
-        return jsonError(409, "training_job_already_running", safeMsg);
+          ...(result.lastProgress?.etaSeconds !== undefined
+            ? { etaSeconds: result.lastProgress.etaSeconds }
+            : {}),
+          ...(result.registeredAdapter
+            ? { adapterId: result.registeredAdapter.id }
+            : {}),
+          ...(statusMessage ? { errorMessage: statusMessage } : {}),
+        };
+      } catch (error) {
+        const safeMsg = sanitizeForgeErrorMessage(error);
+        const prev = activeJob?.jobId === jobId ? activeJob : undefined;
+        activeJob = {
+          jobId,
+          status: "failed",
+          backend: backendKind,
+          baseModelId,
+          baseModelPath,
+          step: prev?.step ?? 0,
+          totalSteps: prev?.totalSteps ?? DEFAULT_JOB_TOTAL_STEPS,
+          progressPercent: prev?.progressPercent ?? 0,
+          loss: prev?.loss ?? 0,
+          errorMessage: safeMsg,
+        };
+      } finally {
+        services.shutdownSignal?.removeEventListener("abort", onShutdownAbort);
+        if (activeJobController === jobController) {
+          activeJobController = null;
+        }
       }
-      activeJob = {
-        jobId,
-        status: "failed",
-        backend: backendKind,
-        baseModelId,
-        step: activeJob?.step ?? 0,
-        totalSteps: activeJob?.totalSteps ?? 0,
-        progressPercent: activeJob?.progressPercent ?? 0,
-        loss: activeJob?.loss ?? 0,
-        errorMessage: safeMsg,
-      };
-      return jsonError(400, "training_job_failed", safeMsg);
-    } finally {
-      services.shutdownSignal?.removeEventListener("abort", onShutdownAbort);
-      if (activeJobController === jobController) {
-        activeJobController = null;
-      }
-    }
+    };
+
+    void runBackground();
+    return context.json(initialJob, 202);
   });
 
   app.post(`${prefix}/jobs/:jobId/cancel`, (context) => {
@@ -611,6 +1025,19 @@ export function createLoraForgeApp(
         "adapterId",
         { maxLength: 128 },
       );
+      const existing = await services.adapterRegistry.getAdapter(adapterId);
+      if (existing) {
+        const verifiedPath = await assertSafeLocalForgePath(
+          existing.adapterPath ?? existing.weightsPath,
+          "adapterPath",
+          resolvedForgeRoot,
+        );
+        if (verifiedPath === resolvedForgeRoot) {
+          throw new Error(
+            "Adapter artifact path must stay strictly inside forgeRootDir",
+          );
+        }
+      }
       const adapter = await services.adapterRegistry.activateAdapter(adapterId);
       return context.json(adapter);
     } catch (error) {

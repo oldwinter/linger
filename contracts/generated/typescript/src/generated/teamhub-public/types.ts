@@ -977,6 +977,29 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-actions": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Install, uninstall, download, remove, cancel, start, or stop a local non-LLM multimodal engine or model.
+     * @description Only the Computer owner may manage non-LLM multimodal engines (oMLX, mflux, mlx-video) and weights (Qwen3-Embedding-0.6B, Qwen3-Reranker-0.6B, FLUX.2 Klein 4B, Z-Image-Turbo, Wan2.1-T2V-1.3B) on an online Local Computer.
+     */
+    post: operations["actOnLocalComputerMultimodal"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models": {
     parameters: {
       query?: never;
@@ -3307,6 +3330,45 @@ export interface paths {
     patch: operations["updatePersonalWikiAnnotation"];
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/personal-wiki/dev-sources/policy": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** Read the authenticated Human's developer source whitelist policy for Personal Wiki ingestion. */
+    get: operations["getPersonalWikiDevSourcePolicy"];
+    /** Save the authenticated Human's developer source whitelist policy for Personal Wiki ingestion. */
+    put: operations["putPersonalWikiDevSourcePolicy"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-wiki/dev-sources": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Evaluate a developer source against the whitelist policy and ingest it into the Personal Wiki. */
+    post: operations["ingestPersonalWikiDevSource"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/memory": {
     parameters: {
       query?: never;
@@ -4356,10 +4418,10 @@ export interface paths {
       };
       cookie?: never;
     };
-    /** List parallel Side Chats of a Direct Room. */
+    /** List parallel Side Chats or caller-owned /btw Side Cabins of a Room. */
     get: operations["listRoomSideChats"];
     put?: never;
-    /** Create a parallel Side Chat for a Direct Room without approval. */
+    /** Create a parallel Side Chat or stealth /btw Side Cabin without approval. */
     post: operations["createRoomSideChat"];
     delete?: never;
     options?: never;
@@ -4380,7 +4442,8 @@ export interface paths {
     get?: never;
     put?: never;
     post?: never;
-    delete?: never;
+    /** Delete a caller-owned /btw Side Cabin cleanly. */
+    delete: operations["deleteRoomSideChat"];
     options?: never;
     head?: never;
     /** Rename, archive, or restore a Side Chat. */
@@ -4399,7 +4462,7 @@ export interface paths {
     };
     get?: never;
     put?: never;
-    /** Post a concise Side Chat recap card back to the parent Direct Room. */
+    /** Post a reviewed Side Chat recap or mid-flight steer back to the parent Room. */
     post: operations["recapRoomSideChat"];
     delete?: never;
     options?: never;
@@ -9090,14 +9153,112 @@ export interface components {
       exclusive_active: boolean;
       queued_waiters: number;
     };
+    /** @description Live progress of one active multimodal engine install or model download job. */
+    LocalMultimodalJobStatus: {
+      id: string;
+      action: string;
+      /** @enum {string} */
+      status: "running" | "completed" | "failed";
+      phase: string;
+      message?: string;
+      /** Format: int64 */
+      done_bytes?: number;
+      /** Format: int64 */
+      total_bytes?: number;
+      /** Format: int64 */
+      bytes_per_second?: number;
+      source?: string;
+      started_at?: string;
+    };
+    /** @description Structured terminal error recorded on one multimodal engine or model. */
+    LocalMultimodalError: {
+      code: string;
+      message: string;
+    };
+    /** @description Managed or externally detected non-LLM local inference engine (oMLX, mflux, mlx-video). */
+    LocalMultimodalEngineView: {
+      /** @enum {string} */
+      id: "omlx" | "mflux" | "mlx-video";
+      name: string;
+      /** @enum {string} */
+      modality: "retrieval" | "image" | "video";
+      /** @enum {string} */
+      state: "absent" | "installing" | "installed" | "uninstalling" | "failed";
+      /** @enum {string} */
+      origin: "none" | "managed" | "external";
+      installed: boolean;
+      running: boolean;
+      can_install: boolean;
+      can_uninstall: boolean;
+      supports_service_control: boolean;
+      version?: string;
+      install_hint?: string;
+      job?: components["schemas"]["LocalMultimodalJobStatus"];
+      error?: components["schemas"]["LocalMultimodalError"];
+    };
+    /** @description Curated non-LLM local multimodal model managed by the companion package. */
+    LocalMultimodalModelView: {
+      id: string;
+      name: string;
+      /** @enum {string} */
+      engine: "omlx" | "mflux" | "mlx-video";
+      /** @enum {string} */
+      modality: "retrieval" | "image" | "video";
+      role: string;
+      license: string;
+      quantization: string;
+      repo_id: string;
+      /** Format: int64 */
+      estimated_disk_bytes: number;
+      /** Format: int64 */
+      estimated_peak_bytes: number;
+      /** Format: int64 */
+      disk_bytes: number;
+      /** @enum {string} */
+      state: "absent" | "downloading" | "installed" | "removing" | "failed";
+      /** @enum {string} */
+      origin: "none" | "managed" | "external";
+      installed: boolean;
+      can_download: boolean;
+      can_remove: boolean;
+      resident: boolean;
+      supports_edit: boolean;
+      requires_exclusive_lease: boolean;
+      job?: components["schemas"]["LocalMultimodalJobStatus"];
+      error?: components["schemas"]["LocalMultimodalError"];
+    };
     /** @description Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer. */
     LocalMultimodalStatusView: {
       computer_id: components["schemas"]["Id"];
       online: boolean;
       available: boolean;
+      management_available?: boolean;
+      platform_supported?: boolean;
       image?: components["schemas"]["LocalMultimodalImageStatus"];
       video?: components["schemas"]["LocalMultimodalVideoStatus"];
       arbiter?: components["schemas"]["LocalMultimodalArbiterStatus"];
+      engines?: components["schemas"]["LocalMultimodalEngineView"][];
+      models?: components["schemas"]["LocalMultimodalModelView"][];
+    };
+    /** @description Owner-initiated install, uninstall, download, remove, cancel, start, or stop command for a non-LLM multimodal engine or model. */
+    LocalMultimodalActionRequest: {
+      /** @enum {string} */
+      target_type: "engine" | "model";
+      target_id: string;
+      /** @enum {string} */
+      action:
+        | "install"
+        | "uninstall"
+        | "download"
+        | "remove"
+        | "cancel"
+        | "start"
+        | "stop";
+    };
+    /** @description Result of a local multimodal engine or model management command along with the latest status snapshot. */
+    LocalMultimodalActionResponse: {
+      accepted: boolean;
+      status: components["schemas"]["LocalMultimodalStatusView"];
     };
     LocalModelGpu: {
       index: number;
@@ -11170,6 +11331,11 @@ export interface components {
       name: string;
       description?: string;
     };
+    /**
+     * @description Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+     * @enum {string}
+     */
+    SideChatKind: "standard" | "btw";
     /** @description A member-scoped collaboration space. Current Room members can read the complete Room history, including data committed before they joined. Non-members and callers from another Tenant receive the same not-found response even if they know the Room ID. */
     Room: {
       /**
@@ -11194,8 +11360,14 @@ export interface components {
       parent_room_id?: components["schemas"]["Id"];
       /** @description Parent-timeline Message this Thread is rooted at. Present only when kind is thread. */
       root_message_id?: components["schemas"]["Id"];
-      /** @description Parent Direct Room ID when this Room is a parallel Side Chat. Omitted otherwise. */
+      /** @description Parent Room ID when this Room is a parallel Side Chat or stealth /btw Side Cabin. Omitted otherwise. */
       side_chat_of_room_id?: components["schemas"]["Id"];
+      /** @description Side Chat variant when side_chat_of_room_id is set. Omitted otherwise. */
+      side_chat_kind?: components["schemas"]["SideChatKind"];
+      /** @description True when messages in this Room are excluded from memory and profile pipelines. */
+      memory_excluded?: boolean;
+      /** @description True when this Room suppresses push notifications, inbox badges, and unread counts. */
+      mute_notifications?: boolean;
       /** @description Message ID in the parent Direct Room that this Side Chat forked from. Omitted otherwise. */
       forked_from_message_id?: components["schemas"]["Id"];
     };
@@ -11210,11 +11382,16 @@ export interface components {
      * @enum {string}
      */
     SideChatRunState: "running" | "idle";
-    /** @description Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat owns an independent Meta Execution Context so it runs concurrently with the main Direct Room. */
+    /** @description Summary of a parallel Side Chat or stealth /btw Side Cabin attached to a Room. Each owns an independent Meta Execution Context so it runs concurrently with the parent Room. */
     SideChatSummary: {
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
       side_chat_of_room_id: components["schemas"]["Id"];
+      side_chat_kind?: components["schemas"]["SideChatKind"];
+      /** @description True when messages in this Side Chat are excluded from memory and profile pipelines. */
+      memory_excluded?: boolean;
+      /** @description True when this Side Chat never emits push notifications, inbox items, or unread badges. */
+      mute_notifications?: boolean;
       title: string;
       run_state: components["schemas"]["SideChatRunState"];
       /** Format: int64 */
@@ -13569,6 +13746,9 @@ export interface components {
       contacts: number;
       clients: number;
       sessions: number;
+      adrs?: number;
+      runbooks?: number;
+      ideas?: number;
       total: number;
     };
     PersonalWikiDiagnostics: {
@@ -13853,6 +14033,84 @@ export interface components {
       kind?: components["schemas"]["WikiPageAnnotationKind"];
       target_section?: string;
       content?: string;
+    };
+    /**
+     * @description Developer and creator source adapter kind admitted into Personal Wiki ingestion.
+     * @enum {string}
+     */
+    WikiDevSourceKind:
+      | "agent_report"
+      | "github_pr"
+      | "github_issue"
+      | "web_clip";
+    WikiDevSourcePolicy: {
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      enabled_kinds: components["schemas"]["WikiDevSourceKind"][];
+      /** @description Optional owner/repo allowlist for GitHub PR and issue summaries. Empty allows all repos. */
+      allowed_github_repos: string[];
+      /** @description Optional hostname allowlist for web clippings. Empty allows all domains. */
+      allowed_web_domains: string[];
+      /** @description Extra lowercase file extensions rejected beyond the built-in noise denylist. */
+      blocked_extensions: string[];
+      max_content_bytes: number;
+      min_prose_bytes: number;
+      require_finalized_reports: boolean;
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    UpdateWikiDevSourcePolicyRequest: {
+      enabled_kinds: components["schemas"]["WikiDevSourceKind"][];
+      allowed_github_repos: string[];
+      allowed_web_domains: string[];
+      blocked_extensions: string[];
+      max_content_bytes: number;
+      min_prose_bytes: number;
+      require_finalized_reports: boolean;
+    };
+    IngestWikiDevSourceRequest: {
+      kind: components["schemas"]["WikiDevSourceKind"];
+      /** @description Optional stable external key for agent_report or web_clip sources. */
+      source_id?: string;
+      title: string;
+      filename?: string;
+      content: string;
+      source_url?: string;
+      author?: string;
+      project_slug?: string;
+      /** @description Repository in owner/repo format for github_pr and github_issue sources. */
+      github_repo?: string;
+      /** @description Pull request or issue number for github_pr and github_issue sources. */
+      github_number?: number;
+      github_state?: string;
+      labels?: string[];
+      /** @description Whether an agent_report is finalized (defaults to true unless filename or frontmatter marks a draft). */
+      finalized?: boolean;
+    };
+    /**
+     * @description ingested when the source passed the whitelist and updated the Wiki source item; unchanged when the normalized content hash matched the stored version; rejected when blocked by whitelist policy or noise filters.
+     * @enum {string}
+     */
+    WikiDevSourceIngestOutcome: "ingested" | "unchanged" | "rejected";
+    /**
+     * @description Machine-readable reason why a developer source was kept out of Personal Wiki ingestion.
+     * @enum {string}
+     */
+    WikiDevSourceRejectionReason:
+      | "kind_disabled"
+      | "blocked_extension"
+      | "not_finalized"
+      | "noise_patch_or_binary"
+      | "content_too_large"
+      | "insufficient_prose"
+      | "repo_not_allowed"
+      | "domain_not_allowed";
+    IngestWikiDevSourceResponse: {
+      outcome: components["schemas"]["WikiDevSourceIngestOutcome"];
+      source_key: string;
+      rejection_reason?: components["schemas"]["WikiDevSourceRejectionReason"];
+      document_id?: components["schemas"]["Id"];
+      version_id?: components["schemas"]["Id"];
+      wiki_id?: components["schemas"]["Id"];
     };
     /** @enum {string} */
     MemoryEntryKind: "daily" | "weekly" | "meeting";
@@ -14628,9 +14886,13 @@ export interface components {
       web_version?: string;
     };
     SideChatCreateRequest: {
+      /** @description Side Chat variant (defaults to standard). Use btw for a stealth Side Cabin on a Direct or Group Room. */
+      kind?: components["schemas"]["SideChatKind"];
+      /** @description Optional active Agent actor ID for a btw Side Cabin. Defaults to the Direct peer, sole parent Room Agent, or caller's Another Me. */
+      target_agent_actor_id?: components["schemas"]["Id"];
       /** @description Optional custom title. When omitted, a title is derived or auto-filled from the first prompt. */
       title?: string;
-      /** @description Optional message ID in the parent Direct Room to seed the Side Chat with quoted origin context. */
+      /** @description Optional message ID in the parent Room to seed the Side Chat with quoted origin context. */
       forked_from_message_id?: components["schemas"]["Id"];
       /** @description Optional opening Human message posted immediately into the new Side Chat to wake its Agent. */
       initial_prompt?: string;
@@ -14652,12 +14914,20 @@ export interface components {
     SideChatRecapRequest: {
       /** @description Optional edited summary text. When omitted, TeamHub extracts a concise recap from recent Side Chat messages. */
       summary?: string;
-      /** @description When true, archives the Side Chat in the same operation after posting the recap to the main Direct Room. */
+      /** @description When true, archives the Side Chat in the same operation after posting the recap to the parent Room. */
       archive?: boolean;
+      /** @description When true, submits the reviewed recap as a Human mid-flight steer message into the parent Room subject to steer security boundaries. */
+      steer?: boolean;
     };
     SideChatRecapResult: {
       side_chat: components["schemas"]["SideChatSummary"];
       message: components["schemas"]["Message"];
+      /** @description True when steer was requested and bound to an active running Run in the parent Room. */
+      steered?: boolean;
+      /** @description True when steer was requested but safely downgraded to queue mode because no steerable run was active or steer boundaries prohibited interruption. */
+      downgraded_to_queue?: boolean;
+      /** @description Target running or queued Local Run ID associated with the steer recap delivery, when available. */
+      local_run_id?: components["schemas"]["Id"];
     };
     ReadRoomHistoryShare: {
       token: string;
@@ -19800,6 +20070,40 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
+  actOnLocalComputerMultimodal: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalMultimodalActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Action accepted or completed with refreshed multimodal status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalMultimodalActionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   getLocalComputerModels: {
     parameters: {
       query?: never;
@@ -23819,6 +24123,90 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
+  getPersonalWikiDevSourcePolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current persisted or default developer source whitelist policy. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiDevSourcePolicy"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  putPersonalWikiDevSourcePolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateWikiDevSourcePolicyRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated developer source whitelist policy. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiDevSourcePolicy"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  ingestPersonalWikiDevSource: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["IngestWikiDevSourceRequest"];
+      };
+    };
+    responses: {
+      /** @description Evaluation and ingestion outcome for the submitted developer source. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["IngestWikiDevSourceResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   listPersonalMemoryEntries: {
     parameters: {
       query?: {
@@ -25626,6 +26014,7 @@ export interface operations {
       query?: {
         include_archived?: boolean;
         ephemeral?: components["schemas"]["SideChatEphemeralFilter"];
+        kind?: components["schemas"]["SideChatKind"];
       };
       header?: never;
       path: {
@@ -25635,7 +26024,7 @@ export interface operations {
     };
     requestBody?: never;
     responses: {
-      /** @description Side Chats attached to the Direct Room. */
+      /** @description Side Chats attached to the Room and visible to the caller. */
       200: {
         headers: {
           [name: string]: unknown;
@@ -25675,6 +26064,30 @@ export interface operations {
         };
       };
       400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  deleteRoomSideChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+        sideChatId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Side Cabin deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
@@ -25727,7 +26140,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Recap posted to the parent Direct Room. */
+      /** @description Recap posted to the parent Room. */
       201: {
         headers: {
           [name: string]: unknown;

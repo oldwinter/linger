@@ -310,6 +310,50 @@ export function deriveMagpieCardState({
 }
 
 /**
+ * True when Magpie takeover is actively enabled on this Computer.
+ */
+export function isMagpieActive(view: LocalGatewayView | undefined): boolean {
+  if (!view || view.supported === false || !view.status) {
+    return false;
+  }
+  return Boolean(view.status.enabled);
+}
+
+/**
+ * Returns the set of runtime IDs currently routed through Magpie on this
+ * Computer. Empty whenever Magpie takeover is disabled.
+ */
+export function getTakenOverRuntimes(
+  status: LocalGatewayStatus | undefined,
+): ReadonlySet<string> {
+  if (!status?.enabled) {
+    return new Set();
+  }
+  const runtimes = new Set<string>(
+    Array.isArray(status.taken_over_runtimes) ? status.taken_over_runtimes : [],
+  );
+  const capabilities = Array.isArray(status.capabilities)
+    ? status.capabilities
+    : [];
+  for (const capability of capabilities) {
+    if (capability?.taken_over && capability.runtime) {
+      runtimes.add(capability.runtime);
+    }
+  }
+  return runtimes;
+}
+
+/**
+ * True when `runtime` is currently routed through Magpie on this Computer.
+ */
+export function isRuntimeManagedByMagpie(
+  status: LocalGatewayStatus | undefined,
+  runtime: string | null | undefined,
+): boolean {
+  return Boolean(runtime && getTakenOverRuntimes(status).has(runtime));
+}
+
+/**
  * True when Magpie should be promoted into the top banner below ModelSourceTabs
  * (3-second visibility): detected ready, actively taken over, or taken over on
  * an unreachable/offline gateway. Uninstalled or stopped Magpie stays quiet on

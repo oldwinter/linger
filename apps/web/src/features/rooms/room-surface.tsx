@@ -84,6 +84,8 @@ import { RoomAvatar } from "./members/room-avatar";
 import { ActorAvatar } from "./members/actor-avatar";
 import {
   RoomChromeProvider,
+  type MainRunSteerableInfo,
+  type OpenBtwCabinInput,
   type OpenPanelTabInput,
   type RoomOutletContext,
 } from "./room-connectivity";
@@ -125,6 +127,7 @@ import {
   invalidateRoomSideChats,
   roomSideChatsQueryOptions,
 } from "./side-chat/side-chat-queries";
+import { useBtwCabinShortcut } from "./side-chat/btw-side-cabin-shortcut";
 import { useSideChatShortcut } from "./side-chat/side-chat-shortcut";
 import { steerRunPath } from "./steer-run";
 import { useRoomActivity } from "./use-room-activity";
@@ -156,6 +159,10 @@ const LazyRoomTaskSidebar = lazy(async () => ({
 
 const LazyRoomDeleteDialog = lazy(async () => ({
   default: (await import("./room-delete-dialog")).RoomDeleteDialog,
+}));
+
+const LazyBtwSideCabin = lazy(async () => ({
+  default: (await import("./side-chat/btw-side-cabin")).BtwSideCabin,
 }));
 
 // Keep chat message catalogs and computer-readiness helpers out of the initial
@@ -459,6 +466,79 @@ function RoomSurfaceContent({
   useSideChatShortcut(handleCreateSideChat, {
     enabled: canCreateSideChat,
   });
+  const canOpenBtwCabin =
+    room.participation !== "left" &&
+    !room.archived_at &&
+    room.kind !== "thread" &&
+    !room.side_chat_of_room_id;
+  const [btwCabinState, setBtwCabinState] = useState<{
+    readonly initialPrompt?: string;
+    readonly open: boolean;
+    readonly targetAgentActorId?: string;
+  }>({ open: false });
+  const [mainRunSteerable, setMainRunSteerable] =
+    useState<MainRunSteerableInfo | null>(null);
+  const openBtwCabin = useCallback(
+    (input?: OpenBtwCabinInput) => {
+      if (!canOpenBtwCabin) return;
+      setBtwCabinState((current) => ({
+        open: true,
+        initialPrompt: input?.initialPrompt,
+        targetAgentActorId:
+          input?.targetAgentActorId ?? current.targetAgentActorId,
+      }));
+    },
+    [canOpenBtwCabin],
+  );
+  const toggleBtwCabin = useCallback(() => {
+    if (!canOpenBtwCabin) return;
+    setBtwCabinState((current) => ({
+      open: !current.open,
+    }));
+  }, [canOpenBtwCabin]);
+  const closeBtwCabin = useCallback(() => {
+    setBtwCabinState({ open: false });
+  }, []);
+  const reportMainRunSteerable = useCallback(
+    (info: MainRunSteerableInfo | null) => {
+      setMainRunSteerable((current) => {
+        if (current === null && info === null) return current;
+        if (
+          current &&
+          info &&
+          current.agentId === info.agentId &&
+          current.agentName === info.agentName
+        ) {
+          return current;
+        }
+        return info;
+      });
+    },
+    [],
+  );
+  useBtwCabinShortcut(toggleBtwCabin, {
+    enabled: canOpenBtwCabin,
+  });
+  const btwAgentMembers = useMemo(
+    () =>
+      members.items
+        .filter((member) => member.actor.kind === "agent")
+        .map((member) => ({
+          displayName: member.actor.display_name,
+          id: member.actor.id,
+        })),
+    [members.items],
+  );
+  const btwDirectPeer = useMemo(
+    () =>
+      room.kind === "direct" && room.direct_peer?.kind === "agent"
+        ? {
+            displayName: peerName ?? room.direct_peer.display_name,
+            id: room.direct_peer.id,
+          }
+        : undefined,
+    [peerName, room.direct_peer, room.kind],
+  );
   // Cmd/Ctrl+F finds inside the open Room, at the same scope the header's
   // Search control opens. Outside a Room this component is not mounted.
   useRoomSearchShortcut(
@@ -616,25 +696,36 @@ function RoomSurfaceContent({
       ...(isMainDirectRoom && canCreateSideChat
         ? { onForkToSideChat: handleForkToSideChat }
         : {}),
+      ...(canOpenBtwCabin
+        ? {
+            btwCabinOpen: btwCabinState.open,
+            openBtwCabin,
+            reportMainRunSteerable,
+          }
+        : {}),
       recordMessagePresentation,
       registerComposerDraftInserter,
       insertComposerDraft,
       status: realtimeStatus,
     }),
     [
+      btwCabinState.open,
       canCreateSideChat,
+      canOpenBtwCabin,
       focusMessageId,
       handleForkToSideChat,
       insertComposerDraft,
       isMainDirectRoom,
       lastAppliedRoomSeq,
       messagePresentations,
+      openBtwCabin,
       openPanelTabFromRoom,
       openProfile,
       openRoomSearch,
       realtimeStatus,
       recordMessagePresentation,
       registerComposerDraftInserter,
+      reportMainRunSteerable,
     ],
   );
 
@@ -741,6 +832,23 @@ function RoomSurfaceContent({
                 </RouteContentBoundary>
               </div>
             </main>
+            {canOpenBtwCabin && btwCabinState.open ? (
+              <Suspense fallback={null}>
+                <LazyBtwSideCabin
+                  accountId={identity.account.id}
+                  agentMembers={btwAgentMembers}
+                  client={client}
+                  directPeer={btwDirectPeer}
+                  initialPrompt={btwCabinState.initialPrompt}
+                  initialTargetAgentActorId={btwCabinState.targetAgentActorId}
+                  insertComposerDraft={insertComposerDraft}
+                  mainRunSteerable={mainRunSteerable}
+                  onClose={closeBtwCabin}
+                  parentRoomId={roomId}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
             {legacyProfileActor ? (
               <Suspense fallback={null}>
                 <ActorProfilePanel
@@ -1054,9 +1162,11 @@ function RoomHeader({
     ...roomSideChatsQueryOptions(client, tenantId, room.id, true),
     enabled: canCreateSideChat && !isSideChat,
   });
-  const allSideChats = sideChatsQuery.data?.items ?? [];
-  const activeSideChats = allSideChats.filter((item) => !item.archived_at);
-  const archivedSideChats = allSideChats.filter((item) =>
+  const standardSideChats = (
+    Array.isArray(sideChatsQuery.data?.items) ? sideChatsQuery.data.items : []
+  ).filter((item) => item.side_chat_kind !== "btw");
+  const activeSideChats = standardSideChats.filter((item) => !item.archived_at);
+  const archivedSideChats = standardSideChats.filter((item) =>
     Boolean(item.archived_at),
   );
   const showHeaderSideChatButton =

@@ -1478,6 +1478,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: DELETE
+    path: /v0/rooms/{roomId}/side-chats/{sideChatId}
+    operation_id: deleteRoomSideChat
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Room management, side-chat, history-share, or queued-message UI control.
   - method: POST
     path: /v0/rooms/{roomId}/side-chats/{sideChatId}/recap
     operation_id: recapRoomSideChat
@@ -2379,6 +2386,19 @@ operations:
       Folded into models status summary; local image/video generation reuses image-gen/video-gen
       --provider local.
   - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-actions
+    operation_id: actOnLocalComputerMultimodal
+    domain: models
+    status: mapped
+    tier: C
+    mapped_cli:
+      - models
+      - download
+    server_action: models_download
+    notes:
+      Manages non-LLM local multimodal engines (oMLX, mflux, mlx-video) and weights from the
+      Models management surface.
+  - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/{modelId}/actions
     operation_id: actOnLocalComputerModel
     domain: models
@@ -3136,6 +3156,27 @@ operations:
     wave: wave-2
     tier: B
     planned_cli: wiki annotations update
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-wiki/dev-sources
+    operation_id: ingestPersonalWikiDevSource
+    domain: wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Owner developer source ingestion endpoint evaluated against the persisted owner whitelist policy.
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-wiki/dev-sources/policy
+    operation_id: getPersonalWikiDevSourcePolicy
+    domain: wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Owner developer source whitelist policy UI query.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/personal-wiki/dev-sources/policy
+    operation_id: putPersonalWikiDevSourcePolicy
+    domain: wiki
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Explicit Human Owner developer source whitelist policy configuration; autonomous Agents cannot expand their own Wiki ingestion allowlist.
   - method: GET
     path: /v0/tenants/{tenantId}/personal-wiki/display-states
     operation_id: listPersonalWikiDisplayStates

@@ -5,6 +5,7 @@ import path from "node:path";
 import { isNodeError, isRecord } from "@linger/service-kit";
 import { createJsonLogger, type JsonLogger } from "@linger/service-kit/node";
 
+import { normalizeOmlxWireModelId } from "../local-arena/omlx-runtime.js";
 import {
   assertSafeLocalForgePath,
   isDangerousKey,
@@ -31,7 +32,11 @@ export interface LoraAdapterVersion {
   readonly name: string;
   readonly backend: LoraBackendKind;
   readonly baseModelId: string;
+  /** Optional validated local filesystem path to the base model weights directory. */
+  readonly baseModelPath?: string;
   readonly weightsPath: string;
+  /** Resolved local adapter artifact path confined inside forgeRootDir. */
+  readonly adapterPath?: string;
   readonly datasetProvenance: AdapterDatasetProvenance;
   readonly finalTrainLoss: number;
   readonly finalEvalLoss?: number;
@@ -46,7 +51,9 @@ export interface RegisterAdapterInput {
   readonly name: string;
   readonly backend: LoraBackendKind;
   readonly baseModelId: string;
+  readonly baseModelPath?: string;
   readonly weightsPath: string;
+  readonly adapterPath?: string;
   readonly datasetProvenance: AdapterDatasetProvenance;
   readonly finalTrainLoss: number;
   readonly finalEvalLoss?: number;
@@ -145,6 +152,21 @@ function parseAdapterVersion(
       "weightsPath",
       allowedRootDir,
     );
+    if (allowedRootDir !== undefined && weightsPath === allowedRootDir) {
+      return null;
+    }
+    const adapterPath =
+      typeof raw.adapterPath === "string" && raw.adapterPath.trim().length > 0
+        ? validateLocalForgePath(raw.adapterPath, "adapterPath", allowedRootDir)
+        : weightsPath;
+    if (allowedRootDir !== undefined && adapterPath === allowedRootDir) {
+      return null;
+    }
+    const baseModelPath =
+      typeof raw.baseModelPath === "string" &&
+      raw.baseModelPath.trim().length > 0
+        ? validateLocalForgePath(raw.baseModelPath, "baseModelPath")
+        : undefined;
     const finalEvalLoss =
       typeof raw.finalEvalLoss === "number" &&
       Number.isFinite(raw.finalEvalLoss)
@@ -157,7 +179,9 @@ function parseAdapterVersion(
       name,
       backend: raw.backend,
       baseModelId,
+      ...(baseModelPath ? { baseModelPath } : {}),
       weightsPath,
+      adapterPath,
       datasetProvenance: {
         datasetId: prov.datasetId.slice(0, 128),
         format: prov.format,
@@ -372,6 +396,32 @@ export class LoraAdapterRegistry {
       "weightsPath",
       this.#allowedRootDir,
     );
+    if (
+      this.#allowedRootDir !== undefined &&
+      weightsPath === this.#allowedRootDir
+    ) {
+      throw new Error(
+        "weightsPath must be a subdirectory inside allowedRootDir",
+      );
+    }
+    const adapterPath = input.adapterPath
+      ? await assertSafeLocalForgePath(
+          input.adapterPath,
+          "adapterPath",
+          this.#allowedRootDir,
+        )
+      : weightsPath;
+    if (
+      this.#allowedRootDir !== undefined &&
+      adapterPath === this.#allowedRootDir
+    ) {
+      throw new Error(
+        "adapterPath must be a subdirectory inside allowedRootDir",
+      );
+    }
+    const baseModelPath = input.baseModelPath
+      ? await assertSafeLocalForgePath(input.baseModelPath, "baseModelPath")
+      : undefined;
     if (!Number.isFinite(input.finalTrainLoss)) {
       throw new Error("Adapter registration requires a finite finalTrainLoss");
     }
@@ -408,7 +458,9 @@ export class LoraAdapterRegistry {
       name,
       backend: input.backend,
       baseModelId,
+      ...(baseModelPath ? { baseModelPath } : {}),
       weightsPath,
+      adapterPath,
       datasetProvenance: { ...input.datasetProvenance },
       finalTrainLoss: input.finalTrainLoss,
       ...(input.finalEvalLoss !== undefined
@@ -473,11 +525,37 @@ export class LoraAdapterRegistry {
     if (typeof baseModelId !== "string" || isDangerousKey(baseModelId)) {
       return null;
     }
+    const trimmed = baseModelId.trim();
+    if (!trimmed) return null;
+    const exact = this.#adapters.find(
+      (item) =>
+        item.baseModelId === trimmed &&
+        item.active &&
+        item.status !== "archived",
+    );
+    if (exact) return exact;
+    const normalizedWire = normalizeOmlxWireModelId(trimmed).toLowerCase();
+    if (!normalizedWire) return null;
     return (
       this.#adapters.find(
-        (item) => item.baseModelId === baseModelId && item.active,
+        (item) =>
+          item.active &&
+          item.status !== "archived" &&
+          normalizeOmlxWireModelId(item.baseModelId).toLowerCase() ===
+            normalizedWire,
       ) ?? null
     );
+  }
+
+  /** Lists all currently active non-archived adapters newest first. */
+  async listActiveAdapters(): Promise<readonly LoraAdapterVersion[]> {
+    await this.load();
+    return this.#adapters
+      .filter((item) => item.active && item.status !== "archived")
+      .sort((left, right) => {
+        if (right.version !== left.version) return right.version - left.version;
+        return right.createdAt.localeCompare(left.createdAt);
+      });
   }
 
   /**
@@ -501,8 +579,36 @@ export class LoraAdapterRegistry {
         `Cannot activate archived LoRA adapter "${safeAdapterId}"`,
       );
     }
+
+    // Re-verify live filesystem confinement before activating the adapter artifact.
+    const verifiedWeightsPath = await assertSafeLocalForgePath(
+      target.adapterPath ?? target.weightsPath,
+      "adapterPath",
+      this.#allowedRootDir,
+    );
+    if (
+      this.#allowedRootDir !== undefined &&
+      verifiedWeightsPath === this.#allowedRootDir
+    ) {
+      throw new Error(
+        "Adapter artifact path must stay strictly inside forgeRootDir",
+      );
+    }
+    const verifiedBaseModelPath = target.baseModelPath
+      ? await assertSafeLocalForgePath(target.baseModelPath, "baseModelPath")
+      : undefined;
+
     if (target.active) {
-      return target;
+      const refreshed: LoraAdapterVersion = {
+        ...target,
+        weightsPath: verifiedWeightsPath,
+        adapterPath: verifiedWeightsPath,
+        ...(verifiedBaseModelPath
+          ? { baseModelPath: verifiedBaseModelPath }
+          : {}),
+      };
+      this.#adapters[targetIndex] = refreshed;
+      return refreshed;
     }
 
     const previousActive = this.#adapters.find(
@@ -516,10 +622,22 @@ export class LoraAdapterRegistry {
     for (let index = 0; index < this.#adapters.length; index += 1) {
       const current = this.#adapters[index];
       if (!current || current.baseModelId !== target.baseModelId) continue;
-      this.#adapters[index] = {
-        ...current,
-        active: current.id === safeAdapterId,
-      };
+      if (current.id === safeAdapterId) {
+        this.#adapters[index] = {
+          ...current,
+          weightsPath: verifiedWeightsPath,
+          adapterPath: verifiedWeightsPath,
+          ...(verifiedBaseModelPath
+            ? { baseModelPath: verifiedBaseModelPath }
+            : {}),
+          active: true,
+        };
+      } else {
+        this.#adapters[index] = {
+          ...current,
+          active: false,
+        };
+      }
     }
 
     await this.#persist();

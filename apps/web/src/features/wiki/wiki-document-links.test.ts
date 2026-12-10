@@ -33,6 +33,9 @@ describe("Wiki page references", () => {
     ["contacts/alice.md", "contacts/alice.md", ""],
     ["people/bob.md#L12", "people/bob.md", "#L12"],
     ["sessions/2026-12-09/cap.md#L2", "sessions/2026-12-09/cap.md", "#L2"],
+    ["adrs/river-queue.md#decision", "adrs/river-queue.md", "#decision"],
+    ["runbooks/migration-fix.md#L10", "runbooks/migration-fix.md", "#L10"],
+    ["ideas/wiki-proposals.md", "ideas/wiki-proposals.md", ""],
   ])(
     "resolves %s relative to the Wiki page, not the browser route",
     (href, pageKey, hash) => {

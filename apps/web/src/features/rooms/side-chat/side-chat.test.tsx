@@ -1199,6 +1199,30 @@ describe("Side Chat UI", () => {
         router.dispose();
       }
     });
+
+    it("excludes stealth /btw cabins from SideChatStrip and keeps the header Side Chat button visible", async () => {
+      const router = await renderDirectRoomSurface({
+        sideChats: [
+          makeSideChat({
+            id: "room_btw_hidden",
+            side_chat_of_room_id: "room-dm-codex",
+            side_chat_kind: "btw",
+            memory_excluded: true,
+            mute_notifications: true,
+            tenant_id: "tenant-northstar",
+            title: "/btw Side Cabin",
+          }),
+        ],
+      });
+      try {
+        expect(
+          await screen.findByTestId("side-chat-create-button"),
+        ).toBeVisible();
+        expect(screen.queryByTestId("side-chat-strip")).not.toBeInTheDocument();
+      } finally {
+        router.dispose();
+      }
+    });
   });
 
   it("does not yank the user away when they navigate to another Room while a single or batch close is in flight (#723)", async () => {

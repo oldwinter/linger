@@ -194,6 +194,96 @@ func (a *App) getLocalComputerMultimodalStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, view)
 }
 
+func (a *App) actOnLocalComputerMultimodal(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	if !online {
+		a.writeError(c, http.StatusServiceUnavailable, "local_computer_offline", "This computer is offline.")
+		return
+	}
+
+	var req httpapi.LocalMultimodalActionRequest
+	if !a.decodeLocalAiLabJSON(c, &req, "Invalid multimodal management payload.") {
+		return
+	}
+	targetType := strings.ToLower(strings.TrimSpace(string(req.TargetType)))
+	targetID := strings.TrimSpace(req.TargetId)
+	action := strings.ToLower(strings.TrimSpace(string(req.Action)))
+	if !validMultimodalActionRequest(targetType, targetID, action) {
+		a.writeError(c, http.StatusBadRequest, "invalid_request", "Unsupported multimodal target or action.")
+		return
+	}
+
+	raw, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "local_media_manage", map[string]any{
+		"target_type": targetType,
+		"target_id":   targetID,
+		"action":      action,
+	})
+	if err != nil {
+		var upErr *localGatewayUpstreamError
+		if errors.As(err, &upErr) && isUnsupportedLocalGatewayDaemonError(upErr) {
+			a.writeError(c, http.StatusConflict, "local_multimodal_manage_unsupported", "Update LingerX on this computer to manage local multimodal engines and models.")
+			return
+		}
+		a.writeLocalGatewayError(c, err)
+		return
+	}
+
+	accepted := true
+	if val, ok := raw["accepted"].(bool); ok {
+		accepted = val
+	}
+	statusRaw := raw
+	if nested, ok := raw["status"].(map[string]any); ok {
+		statusRaw = nested
+	}
+	resp := httpapi.LocalMultimodalActionResponse{
+		Accepted: accepted,
+		Status:   projectLocalMultimodalStatusView(computer.ComputerID, true, statusRaw),
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, resp)
+}
+
+func validMultimodalActionRequest(targetType, targetID, action string) bool {
+	switch targetType {
+	case "engine":
+		switch targetID {
+		case "omlx", "mflux", "mlx-video":
+		default:
+			return false
+		}
+		switch action {
+		case "install", "uninstall", "cancel":
+			return true
+		case "start", "stop":
+			return targetID == "omlx"
+		default:
+			return false
+		}
+	case "model":
+		switch targetID {
+		case "qwen3-embedding-0.6b", "qwen3-reranker-0.6b", "flux2-klein-4b", "z-image-turbo", "wan2.1-t2v-1.3b":
+		default:
+			return false
+		}
+		switch action {
+		case "download", "remove", "cancel":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
 func projectLocalMultimodalStatusView(
 	computerID string,
 	online bool,
@@ -206,6 +296,12 @@ func projectLocalMultimodalStatusView(
 	}
 	if !view.Available {
 		return view
+	}
+	if v, ok := raw["management_available"].(bool); ok {
+		view.ManagementAvailable = &v
+	}
+	if v, ok := raw["platform_supported"].(bool); ok {
+		view.PlatformSupported = &v
 	}
 
 	img := &httpapi.LocalMultimodalImageStatus{
@@ -247,7 +343,231 @@ func projectLocalMultimodalStatusView(
 		view.Arbiter = arb
 	}
 
+	if engines := projectLocalMultimodalEngines(raw["managed_engines"]); len(engines) > 0 {
+		view.Engines = &engines
+	}
+	if models := projectLocalMultimodalModels(raw["managed_models"]); len(models) > 0 {
+		view.Models = &models
+	}
+
 	return view
+}
+
+func projectLocalMultimodalJob(raw any) *httpapi.LocalMultimodalJobStatus {
+	m, ok := raw.(map[string]any)
+	if !ok || m == nil {
+		return nil
+	}
+	id := strings.TrimSpace(localAiTrimmedString(m, "id", 64))
+	action := strings.TrimSpace(localAiTrimmedString(m, "action", 32))
+	statusRaw := strings.TrimSpace(localAiTrimmedString(m, "status", 32))
+	phase := strings.TrimSpace(localAiTrimmedString(m, "phase", 64))
+	if id == "" || action == "" || phase == "" {
+		return nil
+	}
+	var status httpapi.LocalMultimodalJobStatusStatus
+	switch httpapi.LocalMultimodalJobStatusStatus(statusRaw) {
+	case httpapi.LocalMultimodalJobStatusStatusRunning,
+		httpapi.LocalMultimodalJobStatusStatusCompleted,
+		httpapi.LocalMultimodalJobStatusStatusFailed:
+		status = httpapi.LocalMultimodalJobStatusStatus(statusRaw)
+	default:
+		status = httpapi.LocalMultimodalJobStatusStatusRunning
+	}
+	job := &httpapi.LocalMultimodalJobStatus{
+		Id:        id,
+		Action:    action,
+		Status:    status,
+		Phase:     phase,
+		Message:   localAiOptString(m, "message", 256),
+		Source:    localAiOptString(m, "source", 64),
+		StartedAt: localAiOptString(m, "started_at", 64),
+	}
+	if _, exists := m["done_bytes"]; exists && m["done_bytes"] != nil {
+		v := localAiNonNegInt64(m, "done_bytes")
+		job.DoneBytes = &v
+	}
+	if _, exists := m["total_bytes"]; exists && m["total_bytes"] != nil {
+		v := localAiNonNegInt64(m, "total_bytes")
+		job.TotalBytes = &v
+	}
+	if _, exists := m["bytes_per_second"]; exists && m["bytes_per_second"] != nil {
+		v := localAiNonNegInt64(m, "bytes_per_second")
+		job.BytesPerSecond = &v
+	}
+	return job
+}
+
+func projectLocalMultimodalError(raw any) *httpapi.LocalMultimodalError {
+	m, ok := raw.(map[string]any)
+	if !ok || m == nil {
+		return nil
+	}
+	code := strings.TrimSpace(localAiTrimmedString(m, "code", 64))
+	msg := strings.TrimSpace(localAiTrimmedString(m, "message", 512))
+	if code == "" && msg == "" {
+		return nil
+	}
+	if code == "" {
+		code = "ACTION_FAILED"
+	}
+	return &httpapi.LocalMultimodalError{Code: code, Message: msg}
+}
+
+func projectLocalMultimodalEngines(raw any) []httpapi.LocalMultimodalEngineView {
+	items, ok := raw.([]any)
+	if !ok || len(items) == 0 {
+		return nil
+	}
+	out := make([]httpapi.LocalMultimodalEngineView, 0, min(len(items), 16))
+	for _, entry := range items {
+		if len(out) >= 16 {
+			break
+		}
+		m, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := httpapi.LocalMultimodalEngineViewId(strings.TrimSpace(localAiTrimmedString(m, "id", 32)))
+		switch id {
+		case httpapi.LocalMultimodalEngineViewIdOmlx,
+			httpapi.LocalMultimodalEngineViewIdMflux,
+			httpapi.LocalMultimodalEngineViewIdMlxVideo:
+		default:
+			continue
+		}
+		modality := httpapi.LocalMultimodalEngineViewModality(strings.TrimSpace(localAiTrimmedString(m, "modality", 32)))
+		switch modality {
+		case httpapi.LocalMultimodalEngineViewModalityRetrieval,
+			httpapi.LocalMultimodalEngineViewModalityImage,
+			httpapi.LocalMultimodalEngineViewModalityVideo:
+		default:
+			continue
+		}
+		state := httpapi.LocalMultimodalEngineViewState(strings.TrimSpace(localAiTrimmedString(m, "state", 32)))
+		switch state {
+		case httpapi.LocalMultimodalEngineViewStateAbsent,
+			httpapi.LocalMultimodalEngineViewStateInstalling,
+			httpapi.LocalMultimodalEngineViewStateInstalled,
+			httpapi.LocalMultimodalEngineViewStateUninstalling,
+			httpapi.LocalMultimodalEngineViewStateFailed:
+		default:
+			state = httpapi.LocalMultimodalEngineViewStateAbsent
+		}
+		origin := httpapi.LocalMultimodalEngineViewOrigin(strings.TrimSpace(localAiTrimmedString(m, "origin", 32)))
+		switch origin {
+		case httpapi.LocalMultimodalEngineViewOriginNone,
+			httpapi.LocalMultimodalEngineViewOriginManaged,
+			httpapi.LocalMultimodalEngineViewOriginExternal:
+		default:
+			origin = httpapi.LocalMultimodalEngineViewOriginNone
+		}
+		out = append(out, httpapi.LocalMultimodalEngineView{
+			Id:                     id,
+			Name:                   localAiTrimmedString(m, "name", 64),
+			Modality:               modality,
+			State:                  state,
+			Origin:                 origin,
+			Installed:              localAiBool(m, "installed"),
+			Running:                localAiBool(m, "running"),
+			CanInstall:             localAiBool(m, "can_install"),
+			CanUninstall:           localAiBool(m, "can_uninstall"),
+			SupportsServiceControl: localAiBool(m, "supports_service_control"),
+			Version:                localAiOptString(m, "version", 64),
+			InstallHint:            localAiOptString(m, "install_hint", 512),
+			Job:                    projectLocalMultimodalJob(m["job"]),
+			Error:                  projectLocalMultimodalError(m["error"]),
+		})
+	}
+	return out
+}
+
+func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
+	items, ok := raw.([]any)
+	if !ok || len(items) == 0 {
+		return nil
+	}
+	out := make([]httpapi.LocalMultimodalModelView, 0, min(len(items), 32))
+	for _, entry := range items {
+		if len(out) >= 32 {
+			break
+		}
+		m, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := strings.TrimSpace(localAiTrimmedString(m, "id", 64))
+		if id == "" {
+			continue
+		}
+		engine := httpapi.LocalMultimodalModelViewEngine(strings.TrimSpace(localAiTrimmedString(m, "engine", 32)))
+		switch engine {
+		case httpapi.LocalMultimodalModelViewEngineOmlx,
+			httpapi.LocalMultimodalModelViewEngineMflux,
+			httpapi.LocalMultimodalModelViewEngineMlxVideo:
+		default:
+			continue
+		}
+		modality := httpapi.LocalMultimodalModelViewModality(strings.TrimSpace(localAiTrimmedString(m, "modality", 32)))
+		switch modality {
+		case httpapi.LocalMultimodalModelViewModalityRetrieval,
+			httpapi.LocalMultimodalModelViewModalityImage,
+			httpapi.LocalMultimodalModelViewModalityVideo:
+		default:
+			continue
+		}
+		state := httpapi.LocalMultimodalModelViewState(strings.TrimSpace(localAiTrimmedString(m, "state", 32)))
+		switch state {
+		case httpapi.LocalMultimodalModelViewStateAbsent,
+			httpapi.LocalMultimodalModelViewStateDownloading,
+			httpapi.LocalMultimodalModelViewStateInstalled,
+			httpapi.LocalMultimodalModelViewStateRemoving,
+			httpapi.LocalMultimodalModelViewStateFailed:
+		default:
+			state = httpapi.LocalMultimodalModelViewStateAbsent
+		}
+		origin := httpapi.LocalMultimodalModelViewOrigin(strings.TrimSpace(localAiTrimmedString(m, "origin", 32)))
+		switch origin {
+		case httpapi.LocalMultimodalModelViewOriginNone,
+			httpapi.LocalMultimodalModelViewOriginManaged,
+			httpapi.LocalMultimodalModelViewOriginExternal:
+		default:
+			origin = httpapi.LocalMultimodalModelViewOriginNone
+		}
+		out = append(out, httpapi.LocalMultimodalModelView{
+			Id:                     id,
+			Name:                   localAiTrimmedString(m, "name", 128),
+			Engine:                 engine,
+			Modality:               modality,
+			Role:                   localAiTrimmedString(m, "role", 64),
+			License:                localAiTrimmedString(m, "license", 64),
+			Quantization:           localAiTrimmedString(m, "quantization", 64),
+			RepoId:                 localAiTrimmedString(m, "repo_id", 256),
+			EstimatedDiskBytes:     localAiNonNegInt64(m, "estimated_disk_bytes"),
+			EstimatedPeakBytes:     localAiNonNegInt64(m, "estimated_peak_bytes"),
+			DiskBytes:              localAiNonNegInt64(m, "disk_bytes"),
+			State:                  state,
+			Origin:                 origin,
+			Installed:              localAiBool(m, "installed"),
+			CanDownload:            localAiBool(m, "can_download"),
+			CanRemove:              localAiBool(m, "can_remove"),
+			Resident:               localAiBool(m, "resident"),
+			SupportsEdit:           localAiBool(m, "supports_edit"),
+			RequiresExclusiveLease: localAiBool(m, "requires_exclusive_lease"),
+			Job:                    projectLocalMultimodalJob(m["job"]),
+			Error:                  projectLocalMultimodalError(m["error"]),
+		})
+	}
+	return out
+}
+
+func localAiTrimmedString(m map[string]any, key string, maxLen int) string {
+	s, _ := m[key].(string)
+	s = strings.TrimSpace(s)
+	if maxLen > 0 && len(s) > maxLen {
+		return s[:maxLen]
+	}
+	return s
 }
 
 func localAiBool(m map[string]any, key string) bool {
@@ -733,10 +1053,18 @@ func (a *App) purgePrivacyRouterSessionVault(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "sessionId is invalid")
 		return
 	}
-	if online {
-		_, _ = a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "purge_vault", map[string]any{
-			"session_id": sessionID,
-		})
+	if !online {
+		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "Local Computer is offline; connect it to purge the Privacy Airlock session vault.")
+		return
+	}
+	if _, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "purge_vault", map[string]any{
+		"session_id": sessionID,
+	}); err != nil {
+		if a.logger != nil {
+			a.logger.Warn("privacy_airlock.purge_vault_failed", "computer_id", computer.ComputerID, "error", err)
+		}
+		a.writeError(c, http.StatusServiceUnavailable, "PRIVACY_VAULT_PURGE_FAILED", "Unable to purge the Privacy Airlock session vault on the Local Computer right now.")
+		return
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -760,15 +1088,24 @@ func (a *App) submitPrivacyRouterDecision(c *gin.Context) {
 	if !a.decodeLocalAiLabJSON(c, &req, "choice is required") {
 		return
 	}
-	if strings.TrimSpace(req.Choice) == "" {
+	choice := strings.TrimSpace(req.Choice)
+	if choice == "" {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "choice is required")
 		return
 	}
-	if online {
-		_, _ = a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "submit_decision", map[string]any{
-			"decision_id": decisionID,
-			"choice":      req.Choice,
-		})
+	if !online {
+		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "Local Computer is offline; connect it to submit a Privacy Airlock decision.")
+		return
+	}
+	if _, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "submit_decision", map[string]any{
+		"decision_id": decisionID,
+		"choice":      choice,
+	}); err != nil {
+		if a.logger != nil {
+			a.logger.Warn("privacy_airlock.submit_decision_failed", "computer_id", computer.ComputerID, "error", err)
+		}
+		a.writeError(c, http.StatusServiceUnavailable, "PRIVACY_DECISION_SUBMIT_FAILED", "Unable to submit the Privacy Airlock decision on the Local Computer; it may have expired or been resolved.")
+		return
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -918,6 +1255,17 @@ func (a *App) proxyVoiceCompanionRoute(c *gin.Context) {
 		return
 	}
 	a.proxyNodeServicesPath(c, "/v1/voice-companion", "/v1/voice-companion", localAiProxyTimeout)
+}
+
+// registerLocalAiLabAuxiliaryRoutes mounts authenticated Local AI Lab routes
+// proxied to Node Services / Voice Companion outside the generated OpenAPI
+// public table.
+func (a *App) registerLocalAiLabAuxiliaryRoutes(engine *gin.Engine) {
+	engine.POST(
+		"/v1/voice-companion/meeting-coach/reset",
+		a.requireSession(),
+		a.proxyVoiceCompanionRoute,
+	)
 }
 
 func (a *App) proxyNodeServicesPath(c *gin.Context, publicPrefix, upstreamPrefix string, timeout time.Duration) {

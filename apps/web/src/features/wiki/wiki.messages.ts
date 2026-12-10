@@ -20,6 +20,9 @@ export const wikiMessages = defineMessages("wiki", {
   noTopics: "No topics yet.",
   noPeople: "No people yet.",
   noCompanies: "No companies yet.",
+  noAdrs: "No architecture decisions yet.",
+  noRunbooks: "No runbooks yet.",
+  noIdeas: "No ideas yet.",
 
   // Collections and the directory beside an opened page.
   timeline: "Timeline",
@@ -27,6 +30,9 @@ export const wikiMessages = defineMessages("wiki", {
   topics: "Topics",
   people: "People",
   companies: "Companies",
+  adrs: "ADRs",
+  runbooks: "Runbooks",
+  ideas: "Ideas",
   companyCount: {
     one: "{count} company",
     other: "{count} companies",
@@ -42,6 +48,18 @@ export const wikiMessages = defineMessages("wiki", {
   topicCount: {
     one: "{count} topic",
     other: "{count} topics",
+  },
+  adrCount: {
+    one: "{count} ADR",
+    other: "{count} ADRs",
+  },
+  runbookCount: {
+    one: "{count} runbook",
+    other: "{count} runbooks",
+  },
+  ideaCount: {
+    one: "{count} idea",
+    other: "{count} ideas",
   },
   filteredCompanyCount: {
     one: "{shown} of {count} company",
@@ -59,24 +77,48 @@ export const wikiMessages = defineMessages("wiki", {
     one: "{shown} of {count} topic",
     other: "{shown} of {count} topics",
   },
+  filteredAdrCount: {
+    one: "{shown} of {count} ADR",
+    other: "{shown} of {count} ADRs",
+  },
+  filteredRunbookCount: {
+    one: "{shown} of {count} runbook",
+    other: "{shown} of {count} runbooks",
+  },
+  filteredIdeaCount: {
+    one: "{shown} of {count} idea",
+    other: "{shown} of {count} ideas",
+  },
   loadingTimeline: "Loading timeline…",
   collectionUnavailable: "Wiki collection unavailable.",
   searchProjects: "Search projects",
   searchTopics: "Search topics",
   searchPeople: "Search people",
   searchCompanies: "Search companies",
+  searchAdrs: "Search ADRs",
+  searchRunbooks: "Search runbooks",
+  searchIdeas: "Search ideas",
   noProjectsMatch: "No projects match “{query}”.",
   noTopicsMatch: "No topics match “{query}”.",
   noPeopleMatch: "No people match “{query}”.",
   noCompaniesMatch: "No companies match “{query}”.",
+  noAdrsMatch: "No ADRs match “{query}”.",
+  noRunbooksMatch: "No runbooks match “{query}”.",
+  noIdeasMatch: "No ideas match “{query}”.",
   noGeneratedProjects: "No generated projects yet.",
   noGeneratedTopics: "No generated topics yet.",
   noGeneratedPeople: "No generated people yet.",
   noGeneratedCompanies: "No generated companies yet.",
+  noGeneratedAdrs: "No generated ADRs yet.",
+  noGeneratedRunbooks: "No generated runbooks yet.",
+  noGeneratedIdeas: "No generated ideas yet.",
   projectFiles: "Projects files",
   topicFiles: "Topics files",
   peopleFiles: "People files",
   companyFiles: "Companies files",
+  adrFiles: "ADRs files",
+  runbookFiles: "Runbooks files",
+  ideaFiles: "Ideas files",
   directory: "Wiki directory",
   loadingDocuments: "Loading Wiki Documents…",
   documentsUnavailable: "Wiki Documents are unavailable.",
@@ -387,4 +429,41 @@ export const wikiMessages = defineMessages("wiki", {
   listSeparator: ", ",
   listConjunction: " and ",
   listOxfordConjunction: ", and ",
+
+  // Developer source whitelist policy dialog.
+  devSourcesAction: "Dev sources",
+  devSourcesActionHint:
+    "Configure developer and creator source whitelist filters for Personal Wiki ingestion",
+  devSourcesTitle: "Developer source whitelist",
+  devSourcesDescription:
+    "Choose which high-signal engineering and research inputs can enter your Wiki while filtering patches, temporary artifacts, and low-prose noise.",
+  devSourcesEnabledKinds: "Allowed source adapters",
+  devSourcesKindAgentReport: "Finalized agent Markdown reports",
+  devSourcesKindGithubPr: "GitHub pull request summaries",
+  devSourcesKindGithubIssue: "GitHub issue summaries",
+  devSourcesKindWebClip: "Curated web clippings",
+  devSourcesRequireFinalized: "Require finalized agent reports",
+  devSourcesRequireFinalizedHint:
+    "Skip draft, WIP, and scratch files unless marked finalized.",
+  devSourcesAllowedRepos: "Allowed GitHub repositories",
+  devSourcesAllowedReposHint:
+    "Optional owner/repo allowlist (one per line). Leave blank to allow all repositories.",
+  devSourcesAllowedReposPlaceholder: "oldwinter/linger",
+  devSourcesAllowedDomains: "Allowed web clip domains",
+  devSourcesAllowedDomainsHint:
+    "Optional hostname allowlist (one per line). Leave blank to allow all domains.",
+  devSourcesAllowedDomainsPlaceholder: "postgresql.org",
+  devSourcesBlockedExtensions: "Extra blocked file extensions",
+  devSourcesBlockedExtensionsHint:
+    "Comma-separated extensions rejected beyond built-in patch, log, and binary filters.",
+  devSourcesBlockedExtensionsPlaceholder: "snap, har",
+  devSourcesMaxContentKb: "Max source size (KiB)",
+  devSourcesMinProseBytes: "Minimum prose threshold (bytes)",
+  devSourcesSave: "Save whitelist",
+  devSourcesSaving: "Saving…",
+  devSourcesSaved: "Developer source whitelist saved.",
+  devSourcesLoadFailed: "Could not load developer source whitelist.",
+  devSourcesSaveFailed: "Could not save developer source whitelist.",
+  devSourcesInvalidBounds:
+    "Max source size must be between 1 and 4096 KiB, and minimum prose between 0 and 10000 bytes.",
 });

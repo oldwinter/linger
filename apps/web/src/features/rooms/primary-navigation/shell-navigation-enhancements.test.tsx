@@ -168,8 +168,9 @@ describe("Shell navigation enhancements (P0, P1, P2)", () => {
     expect(within(topbar).queryByTestId("secondary-sidebar-toggle")).toBeNull();
     expect(within(topbar).getByTestId("nav-history-back")).toBeEnabled();
 
-    // Ambient 24px status bar is mounted at the bottom of the shell.
-    expect(await screen.findByTestId("ambient-status-bar")).toBeVisible();
+    // Bottom ambient status bar stays hidden while its controls live in the
+    // primary rail, settings, and overflow menus.
+    expect(screen.queryByTestId("ambient-status-bar")).toBeNull();
   });
 
   it("expands a collapsed Room section and highlights the active Room on Reveal Current", async () => {

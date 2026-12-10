@@ -21,8 +21,46 @@ export const ENTITY_SECTIONS = {
   projectSummary: "Project Summary",
   projectDirections: "Project Directions",
   interactionHistory: "Interaction History",
+  adrContext: "Context",
+  adrDecision: "Decision",
+  adrAlternatives: "Alternatives Considered",
+  adrConsequences: "Consequences",
+  runbookTrigger: "Trigger And Symptoms",
+  runbookRootCause: "Root Cause And Pitfalls",
+  runbookProcedure: "Procedure",
+  runbookVerification: "Verification And Rollback",
+  ideaProblem: "Problem And Opportunity",
+  ideaConcept: "Core Concept",
+  ideaOpenQuestions: "Open Questions And Experiments",
   changeLog: "Change Log",
 } as const;
+
+/** Allowed lifecycle states for Architectural Decision Record (ADR) pages. */
+export const ADR_STATUS_VALUES = [
+  "proposed",
+  "accepted",
+  "superseded",
+  "deprecated",
+] as const;
+
+/** Allowed maturity stages for Idea pages. */
+export const IDEA_MATURITY_VALUES = [
+  "seed",
+  "exploring",
+  "validated",
+  "parked",
+] as const;
+
+/** Canonical Personal Wiki entity collection directories in display order. */
+export const PERSONAL_WIKI_ENTITY_DIRECTORIES = [
+  "projects",
+  "topics",
+  "contacts",
+  "clients",
+  "adrs",
+  "runbooks",
+  "ideas",
+] as const;
 
 /**
  * Labels that lead the rendered list items of Decisions And Outcomes and

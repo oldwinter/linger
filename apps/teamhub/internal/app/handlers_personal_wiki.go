@@ -312,6 +312,9 @@ func personalWikiDiagnosticsModel(diag *document.WikiRefreshDiagnostics) *httpap
 			Contacts: diag.Collections.Contacts,
 			Clients:  diag.Collections.Clients,
 			Sessions: diag.Collections.Sessions,
+			Adrs:     &diag.Collections.Adrs,
+			Runbooks: &diag.Collections.Runbooks,
+			Ideas:    &diag.Collections.Ideas,
 			Total:    diag.Collections.Total,
 		},
 	}

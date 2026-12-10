@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Link, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -173,7 +173,7 @@ export function SystemModelsPage() {
   async function saveWorkload(
     workloadKind: TeamHubSystemWorkloadKind,
     input: TeamHubUpdateSystemModelRouteRequest,
-  ) {
+  ): Promise<boolean> {
     const workloadTitle = t(WORKLOAD_COPY[workloadKind].title);
     setFeedbackByWorkload((previous) => ({
       ...previous,
@@ -187,6 +187,7 @@ export function SystemModelsPage() {
           text: t(m.savedNotice, { workload: workloadTitle }),
         },
       }));
+      return true;
     } catch {
       setFeedbackByWorkload((previous) => ({
         ...previous,
@@ -195,6 +196,7 @@ export function SystemModelsPage() {
           text: t(m.saveFailed),
         },
       }));
+      return false;
     }
   }
 
@@ -310,10 +312,19 @@ function WorkloadRouteCard({
   computers: readonly LocalComputer[];
   feedback?: { error?: boolean; text: string };
   item: TeamHubSystemModelRouteItem;
-  onSave: (input: TeamHubUpdateSystemModelRouteRequest) => Promise<void>;
+  onSave: (input: TeamHubUpdateSystemModelRouteRequest) => Promise<boolean>;
   saving: boolean;
 }) {
   const t = useT();
+  const fieldIdPrefix = useId();
+  const computerSelectId = `${fieldIdPrefix}-computer`;
+  const runtimeSelectId = `${fieldIdPrefix}-runtime`;
+  const modelSelectId = `${fieldIdPrefix}-model`;
+  const effortSelectId = `${fieldIdPrefix}-effort`;
+  const [pendingAction, setPendingAction] = useState<"reset" | "save" | null>(
+    null,
+  );
+  const busy = saving || pendingAction !== null;
   const serverSignature = routeServerSignature(item);
   const [draftState, setDraftState] = useState<{
     readonly draft: DraftRoute;
@@ -353,10 +364,16 @@ function WorkloadRouteCard({
     readonly type: TeamHubLocalRuntimeType;
   }[] =
     computerRuntimes.length > 0
-      ? computerRuntimes.map((runtime) => ({
-          label: `${runtimeLabels[runtime.type] ?? runtime.type}${runtime.status === "ready" ? "" : ` ${t(m.runtimeNotReadySuffix)}`}`,
-          type: runtime.type,
-        }))
+      ? computerRuntimes.map((runtime) => {
+          const baseName = runtimeLabels[runtime.type] ?? runtime.type;
+          return {
+            label:
+              runtime.status === "ready"
+                ? baseName
+                : t(m.runtimeNotReadyLabel, { name: baseName }),
+            type: runtime.type,
+          };
+        })
       : ALL_RUNTIMES.map((type) => ({
           label: runtimeLabels[type],
           type,
@@ -439,34 +456,57 @@ function WorkloadRouteCard({
     }));
   }
 
-  function handleModeChange(nextMode: string) {
-    const mode = nextMode as TeamHubSystemModelRouteMode;
-    setDraft((previous) => ({ ...previous, mode }));
-    if (mode === "follow_another_me" && item.mode === "custom") {
-      void onSave({ mode: "follow_another_me" });
+  async function handleResetToAnotherMe() {
+    if (busy) return;
+    setPendingAction("reset");
+    try {
+      const ok = await onSave({ mode: "follow_another_me" });
+      if (!ok) {
+        setDraftState({
+          draft: initialDraft(item, computers),
+          signature: serverSignature,
+        });
+      }
+    } finally {
+      setPendingAction(null);
     }
   }
 
-  function handleSave() {
+  function handleModeChange(nextMode: string) {
+    const mode = nextMode as TeamHubSystemModelRouteMode;
+    if (mode === "follow_another_me" && item.mode === "custom") {
+      void handleResetToAnotherMe();
+      return;
+    }
+    setDraft((previous) => ({ ...previous, mode }));
+  }
+
+  async function handleSave() {
+    if (busy) return;
     if (draft.mode === "follow_another_me") {
-      void onSave({ mode: "follow_another_me" });
+      await handleResetToAnotherMe();
       return;
     }
     if (!canSaveCustom) return;
-    void onSave({
-      computer_id: effectiveComputerId,
-      local_runtime_type: draft.runtimeType,
-      mode: "custom",
-      ...(draft.model !== RUNTIME_DEFAULT_SENTINEL
-        ? { runtime_model: draft.model }
-        : {}),
-      ...(draft.effort !== TASK_DEFAULT_EFFORT_SENTINEL
-        ? {
-            runtime_reasoning_effort:
-              draft.effort as TeamHubSystemModelReasoningEffort,
-          }
-        : {}),
-    });
+    setPendingAction("save");
+    try {
+      await onSave({
+        computer_id: effectiveComputerId,
+        local_runtime_type: draft.runtimeType,
+        mode: "custom",
+        ...(draft.model !== RUNTIME_DEFAULT_SENTINEL
+          ? { runtime_model: draft.model }
+          : {}),
+        ...(draft.effort !== TASK_DEFAULT_EFFORT_SENTINEL
+          ? {
+              runtime_reasoning_effort:
+                draft.effort as TeamHubSystemModelReasoningEffort,
+            }
+          : {}),
+      });
+    } finally {
+      setPendingAction(null);
+    }
   }
 
   return (
@@ -485,10 +525,11 @@ function WorkloadRouteCard({
           <p className="text-xs text-muted-foreground">{t(copy.description)}</p>
         </div>
 
-        <div className="w-full sm:w-52">
+        <div className="w-full sm:w-56">
           <Select
             aria-label={t(m.modeLabel, { workload: workloadTitle })}
-            disabled={saving}
+            className="w-full"
+            disabled={busy}
             onValueChange={handleModeChange}
             value={draft.mode}
           >
@@ -502,9 +543,9 @@ function WorkloadRouteCard({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
         <span className="font-medium text-foreground">
-          {t(m.effectiveTargetLabel)}:
+          {t(m.effectiveTargetLabel)}
         </span>
         <span>{effectiveTarget ?? t(m.effectiveTargetUnresolved)}</span>
         {item.effective?.source === "another_me_fallback" ? (
@@ -515,83 +556,126 @@ function WorkloadRouteCard({
       </div>
 
       {draft.mode === "custom" ? (
-        <div className="grid grid-cols-1 gap-3 border-t border-border/70 pt-3 sm:grid-cols-2 lg:grid-cols-4">
-          <Select
-            aria-label={t(m.computerLabel, { workload: workloadTitle })}
-            disabled={saving || computers.length === 0}
-            onValueChange={handleComputerChange}
-            value={effectiveComputerId}
-          >
-            {computers.map((computer) => (
-              <SelectItem
-                key={computer.computer_id}
-                value={computer.computer_id}
-              >
-                {computer.display_name}
-                {computer.status === "online"
-                  ? ""
-                  : ` ${t(m.computerOfflineSuffix)}`}
-              </SelectItem>
-            ))}
-          </Select>
+        <div className="grid grid-cols-1 gap-3 border-t border-border/70 pt-3 sm:grid-cols-2">
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <label
+              className="text-xs font-medium text-muted-foreground"
+              htmlFor={computerSelectId}
+            >
+              {t(m.computerFieldLabel)}
+            </label>
+            <Select
+              aria-label={t(m.computerLabel, { workload: workloadTitle })}
+              className="w-full"
+              disabled={busy || computers.length === 0}
+              id={computerSelectId}
+              onValueChange={handleComputerChange}
+              value={effectiveComputerId}
+            >
+              {computers.map((computer) => (
+                <SelectItem
+                  key={computer.computer_id}
+                  value={computer.computer_id}
+                >
+                  {computer.status === "online"
+                    ? computer.display_name
+                    : t(m.computerOfflineLabel, {
+                        name: computer.display_name,
+                      })}
+                </SelectItem>
+              ))}
+            </Select>
+          </div>
 
-          <Select
-            aria-label={t(m.runtimeLabel, { workload: workloadTitle })}
-            disabled={saving}
-            onValueChange={handleRuntimeChange}
-            value={draft.runtimeType}
-          >
-            {effectiveRuntimeOptions.map((option) => (
-              <SelectItem key={option.type} value={option.type}>
-                {option.label}
-              </SelectItem>
-            ))}
-          </Select>
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <label
+              className="text-xs font-medium text-muted-foreground"
+              htmlFor={runtimeSelectId}
+            >
+              {t(m.runtimeFieldLabel)}
+            </label>
+            <Select
+              aria-label={t(m.runtimeLabel, { workload: workloadTitle })}
+              className="w-full"
+              disabled={busy}
+              id={runtimeSelectId}
+              onValueChange={handleRuntimeChange}
+              value={draft.runtimeType}
+            >
+              {effectiveRuntimeOptions.map((option) => (
+                <SelectItem key={option.type} value={option.type}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </Select>
+          </div>
 
-          <Select
-            aria-label={t(m.modelLabel, { workload: workloadTitle })}
-            disabled={saving}
-            onValueChange={(value) =>
-              setDraft((previous) => ({ ...previous, model: value }))
-            }
-            value={draft.model}
-          >
-            <SelectItem value={RUNTIME_DEFAULT_SENTINEL}>
-              {t(m.runtimeDefaultModel)}
-            </SelectItem>
-            {discoveredModels.map((model) => (
-              <SelectItem key={model.id} value={model.id}>
-                {model.label || model.id}
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <label
+              className="text-xs font-medium text-muted-foreground"
+              htmlFor={modelSelectId}
+            >
+              {t(m.modelFieldLabel)}
+            </label>
+            <Select
+              aria-label={t(m.modelLabel, { workload: workloadTitle })}
+              className="w-full"
+              disabled={busy}
+              id={modelSelectId}
+              onValueChange={(value) =>
+                setDraft((previous) => ({ ...previous, model: value }))
+              }
+              value={draft.model}
+            >
+              <SelectItem value={RUNTIME_DEFAULT_SENTINEL}>
+                {t(m.runtimeDefaultModel)}
               </SelectItem>
-            ))}
-            {!hasSelectedModel ? (
-              <SelectItem value={draft.model}>{draft.model}</SelectItem>
-            ) : null}
-          </Select>
+              {discoveredModels.map((model) => (
+                <SelectItem key={model.id} value={model.id}>
+                  {model.label || model.id}
+                </SelectItem>
+              ))}
+              {!hasSelectedModel ? (
+                <SelectItem value={draft.model}>{draft.model}</SelectItem>
+              ) : null}
+            </Select>
+          </div>
 
-          <Select
-            aria-label={t(m.effortLabel, { workload: workloadTitle })}
-            disabled={saving}
-            onValueChange={(value) =>
-              setDraft((previous) => ({ ...previous, effort: value }))
-            }
-            value={draft.effort}
-          >
-            <SelectItem value={TASK_DEFAULT_EFFORT_SENTINEL}>
-              {t(m.taskDefaultEffort)}
-            </SelectItem>
-            {EFFORT_OPTIONS.map((option) => (
-              <SelectItem key={option.value} value={option.value}>
-                {t(option.label)}
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <label
+              className="text-xs font-medium text-muted-foreground"
+              htmlFor={effortSelectId}
+            >
+              {t(m.effortFieldLabel)}
+            </label>
+            <Select
+              aria-label={t(m.effortLabel, { workload: workloadTitle })}
+              className="w-full"
+              disabled={busy}
+              id={effortSelectId}
+              onValueChange={(value) =>
+                setDraft((previous) => ({ ...previous, effort: value }))
+              }
+              value={draft.effort}
+            >
+              <SelectItem value={TASK_DEFAULT_EFFORT_SENTINEL}>
+                {t(m.taskDefaultEffort)}
               </SelectItem>
-            ))}
-          </Select>
+              {EFFORT_OPTIONS.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {t(option.label)}
+                </SelectItem>
+              ))}
+            </Select>
+          </div>
 
-          <div className="flex flex-wrap items-center gap-2 sm:col-span-2 lg:col-span-4">
+          <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
             <Button
-              disabled={!dirty || !canSaveCustom}
-              loading={saving}
-              onClick={handleSave}
+              disabled={busy || !dirty || !canSaveCustom}
+              loading={
+                pendingAction === "save" || (saving && pendingAction === null)
+              }
+              onClick={() => void handleSave()}
               size="compact"
               tone="primary"
             >
@@ -599,8 +683,9 @@ function WorkloadRouteCard({
             </Button>
             {item.mode === "custom" ? (
               <Button
-                disabled={saving}
-                onClick={() => void onSave({ mode: "follow_another_me" })}
+                disabled={busy}
+                loading={pendingAction === "reset"}
+                onClick={() => void handleResetToAnotherMe()}
                 size="compact"
                 tone="secondary"
               >

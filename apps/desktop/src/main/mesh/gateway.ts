@@ -84,7 +84,20 @@ export function isAllowedMeshPeerIp(
 }
 
 function isLoopbackHostname(hostname: string): boolean {
-  return LOOPBACK_HOSTS.has(hostname.trim().toLowerCase());
+  const normalized = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/gu, "");
+  return LOOPBACK_HOSTS.has(normalized) || normalized.startsWith("127.");
+}
+
+function firstHeaderValue(
+  header: string | readonly string[] | undefined,
+): string | undefined {
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (typeof raw !== "string") return undefined;
+  const first = raw.split(",", 1)[0]?.trim();
+  return first || undefined;
 }
 
 export function incomingScheme(
@@ -96,11 +109,10 @@ export function incomingScheme(
   if (peerIp !== "127.0.0.1" && peerIp !== "::1") {
     return "http";
   }
-  const forwardedProto = req.headers["x-forwarded-proto"];
-  const raw = Array.isArray(forwardedProto)
-    ? forwardedProto[0]
-    : forwardedProto;
-  if (raw && raw.split(",", 1)[0]?.trim().toLowerCase() === "https") {
+  if (
+    firstHeaderValue(req.headers["x-forwarded-proto"])?.toLowerCase() ===
+    "https"
+  ) {
     return "https";
   }
   return "http";
@@ -150,6 +162,36 @@ export function rewriteEnrollmentGatewayUrl(
   return JSON.stringify(record);
 }
 
+/**
+ * Rewrites a loopback `preview_url` returned by TeamHub's document preview
+ * session endpoint so remote Tailscale/LAN clients load previews through the
+ * Hub origin instead of their own loopback address.
+ */
+export function rewriteDocumentPreviewUrl(
+  bodyText: string,
+  requestHost: string,
+  scheme: "http" | "https",
+): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return bodyText;
+  }
+  if (!parsed || typeof parsed !== "object") return bodyText;
+  const record = parsed as Record<string, unknown>;
+  if (typeof record.preview_url !== "string") return bodyText;
+  let preview: URL;
+  try {
+    preview = new URL(record.preview_url);
+  } catch {
+    return bodyText;
+  }
+  if (!isLoopbackHostname(preview.hostname)) return bodyText;
+  record.preview_url = `${scheme}://${requestHost}${preview.pathname}${preview.search}${preview.hash}`;
+  return JSON.stringify(record);
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
@@ -192,6 +234,8 @@ export function rewriteInstallScriptOrigin(
 
 const ENROLLMENT_EXCHANGE_RE =
   /^\/v0\/local-computer-enrollments\/[^/]+\/exchange$/u;
+const DOCUMENT_PREVIEW_SESSION_RE =
+  /^\/v0\/document-versions\/[^/]+\/preview-sessions$/u;
 const INSTALL_SCRIPT_RE = /^\/install\/linger-computer\.(?:sh|ps1)$/u;
 
 function sendJson(
@@ -404,7 +448,8 @@ export class TailscaleMeshGateway {
     const probedDns = this.#options
       .getTailscaleDnsName?.()
       ?.trim()
-      .toLowerCase();
+      .toLowerCase()
+      .replace(/\.$/u, "");
     if (probedDns && bareHost === probedDns) {
       return true;
     }
@@ -420,7 +465,10 @@ export class TailscaleMeshGateway {
       return true;
     }
     // Permit any Tailscale IP belonging to this machine.
-    return isTailscaleIpv4(bareHost) && this.#localIps().has(bareHost);
+    return (
+      (isTailscaleIpv4(bareHost) || isTailscaleIpv6(bareHost)) &&
+      this.#localIps().has(bareHost)
+    );
   }
 
   #checkPeerAndHost(req: IncomingMessage): {
@@ -455,12 +503,37 @@ export class TailscaleMeshGateway {
         requestHost: "",
       };
     }
+    let requestHost = rawHost.trim();
+    // Trust X-Forwarded-Host only from a local loopback reverse proxy (e.g.
+    // `tailscale serve` or local Caddy/nginx forwarding to 127.0.0.1:<port>).
+    if (peerIp === "127.0.0.1" || peerIp === "::1") {
+      const forwardedHost = firstHeaderValue(req.headers["x-forwarded-host"]);
+      if (forwardedHost) {
+        if (!this.#isValidHost(forwardedHost)) {
+          return {
+            ok: false,
+            status: 403,
+            code: "MESH_HOST_FORBIDDEN",
+            peerIp,
+            requestHost: "",
+          };
+        }
+        const rawHostName = extractHostName(rawHost) ?? "";
+        const forwardedHostName = extractHostName(forwardedHost) ?? "";
+        if (
+          isLoopbackHostname(rawHostName) ||
+          !isLoopbackHostname(forwardedHostName)
+        ) {
+          requestHost = forwardedHost;
+        }
+      }
+    }
     return {
       ok: true,
       status: 200,
       code: "OK",
       peerIp,
-      requestHost: rawHost.trim(),
+      requestHost,
     };
   }
 
@@ -556,6 +629,8 @@ export class TailscaleMeshGateway {
     const publicOrigin = `${scheme}://${gate.requestHost}`;
     const shouldRewriteEnrollment =
       req.method === "POST" && ENROLLMENT_EXCHANGE_RE.test(pathname);
+    const shouldRewriteDocumentPreview =
+      req.method === "POST" && DOCUMENT_PREVIEW_SESSION_RE.test(pathname);
     const shouldRewriteInstallScript =
       req.method === "GET" && INSTALL_SCRIPT_RE.test(pathname);
 
@@ -566,7 +641,11 @@ export class TailscaleMeshGateway {
       scheme,
       gate.peerIp,
     );
-    if (shouldRewriteEnrollment || shouldRewriteInstallScript) {
+    if (
+      shouldRewriteEnrollment ||
+      shouldRewriteDocumentPreview ||
+      shouldRewriteInstallScript
+    ) {
       // Request uncompressed text so JSON/script rewriting stays exact.
       headers["accept-encoding"] = "identity";
     }
@@ -604,6 +683,36 @@ export class TailscaleMeshGateway {
               Buffer.byteLength(rewritten, "utf8"),
             );
             res.writeHead(reply.statusCode ?? 200, outHeaders);
+            res.end(rewritten);
+          },
+        );
+        return;
+      }
+
+      if (shouldRewriteDocumentPreview && reply.statusCode === 201) {
+        void readUpstreamBody(reply, MAX_ENROLLMENT_EXCHANGE_BYTES).then(
+          (buffer) => {
+            if (!buffer) {
+              if (!res.headersSent) {
+                sendJson(res, 502, {
+                  ok: false,
+                  error: "UPSTREAM_RESPONSE_TOO_LARGE",
+                });
+              }
+              return;
+            }
+            const rewritten = rewriteDocumentPreviewUrl(
+              buffer.toString("utf8"),
+              gate.requestHost,
+              scheme,
+            );
+            const outHeaders: http.OutgoingHttpHeaders = { ...reply.headers };
+            delete outHeaders["content-encoding"];
+            delete outHeaders["transfer-encoding"];
+            outHeaders["content-length"] = String(
+              Buffer.byteLength(rewritten, "utf8"),
+            );
+            res.writeHead(reply.statusCode ?? 201, outHeaders);
             res.end(rewritten);
           },
         );

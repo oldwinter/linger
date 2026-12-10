@@ -34,7 +34,8 @@ SELECT id,tenant_id,name,description,created_by_actor_id,
        team_md_raw_markdown,team_md_collaborate_pattern,team_md_document,
        team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
        side_chat_of_room_id,forked_from_message_id,archived_at,auto_title,
-       archived_by_actor_id,quick_ask_ephemeral,reasoning_effort_override
+       archived_by_actor_id,quick_ask_ephemeral,reasoning_effort_override,
+       side_chat_kind,owner_human_actor_id,memory_excluded,mute_notifications
 FROM rooms
 WHERE tenant_id=sqlc.arg(tenant_id)::text
   AND direct_human_actor_id=sqlc.arg(human_actor_id)::text
@@ -98,17 +99,25 @@ WHERE direct.id=sqlc.arg(room_id)::text;
 
 -- name: DirectRoomPeerIsActive :one
 -- An Agent syncing its configuration is still a live peer: its direct Room
--- takes messages and cannot be deleted.
+-- takes messages and cannot be deleted. For /btw cabins (whose parent may be a
+-- group Room), check the active Agent member of the cabin directly.
 SELECT coalesce((
   SELECT registration.status='active'
   FROM rooms room
-  JOIN rooms direct
+  LEFT JOIN rooms direct
     ON direct.id=coalesce(room.side_chat_of_room_id,room.id)
    AND direct.tenant_id=room.tenant_id
+   AND room.side_chat_kind<>'btw'
+  LEFT JOIN active_room_members btw_agent_member
+    ON btw_agent_member.room_id=room.id
+   AND btw_agent_member.tenant_id=room.tenant_id
+   AND btw_agent_member.actor_id<>room.owner_human_actor_id
+   AND room.side_chat_kind='btw'
   JOIN agent_registrations registration
-    ON registration.actor_id=direct.direct_agent_actor_id
-   AND registration.tenant_id=direct.tenant_id
+    ON registration.actor_id=coalesce(direct.direct_agent_actor_id, btw_agent_member.actor_id)
+   AND registration.tenant_id=room.tenant_id
   WHERE room.id=sqlc.arg(room_id)::text
+  LIMIT 1
 ),true)::boolean;
 
 -- name: IsDirectRoom :one

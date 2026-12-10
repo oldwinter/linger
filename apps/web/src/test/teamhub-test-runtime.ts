@@ -1408,6 +1408,26 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
       },
     )
     .on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-actions",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        return {
+          accepted: true,
+          status: {
+            available: true,
+            computer_id: computer.computer_id,
+            management_available: true,
+            online: computer.status === "online",
+            platform_supported: true,
+          },
+        };
+      },
+    )
+    .on(
       "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech",
       ({ params }) => {
@@ -1832,6 +1852,34 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on("GET", "/v0/rooms/{roomId}/work-items", () => page([]))
     .on("GET", "/v0/rooms/{roomId}/routines", () => page([]))
+    .on(
+      "GET",
+      "/v0/local-computers/{computerId}/compute-mesh",
+      ({ params }) => ({
+        computer_id: params.computerId,
+        peers: [],
+        game_mode: {
+          enabled: true,
+          state: "normal",
+          active_action: "none",
+        },
+        is_local_fallback: true,
+        online: true,
+        supported: true,
+      }),
+    )
+    .on(
+      "PUT",
+      "/v0/local-computers/{computerId}/compute-mesh/game-mode",
+      ({ body }) => {
+        const enabled = Boolean((body as { enabled?: unknown })?.enabled);
+        return {
+          enabled,
+          state: enabled ? "normal" : "disabled",
+          active_action: "none",
+        };
+      },
+    )
     .on("GET", "/v0/tenants/{tenantId}/voice-companion/briefing-context", () =>
       teamHubErrorResponse(
         501,

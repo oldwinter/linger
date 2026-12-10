@@ -559,3 +559,79 @@ func TestResolveDefaultLocalMediaDiscoversHomeLocalBinWithoutPath(t *testing.T) 
 		t.Fatalf("expected Wan2.1 video installed=true via ~/.local/bin fallback, got %+v", videoMap)
 	}
 }
+
+func TestLocalMediaManageActionViaLocalAiController(t *testing.T) {
+	stateDir := t.TempDir()
+	homeDir := t.TempDir()
+	var omlxRunning bool
+	var omlxActions []string
+
+	mgr, err := multimodal.NewManager(multimodal.ManagerConfig{
+		StateDirectory:           stateDir,
+		HomeDirectory:            homeDir,
+		AllowUnsupportedPlatform: true,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	svc, err := NewLocalMediaService(LocalMediaOptions{
+		StateDirectory: stateDir,
+		Manager:        mgr,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(ctx)
+	}()
+
+	svc.SetOMLXController(
+		func() bool { return omlxRunning },
+		func(_ context.Context, action string) error {
+			omlxActions = append(omlxActions, action)
+			switch action {
+			case "start":
+				omlxRunning = true
+			case "stop":
+				omlxRunning = false
+			}
+			return nil
+		},
+	)
+
+	ctrl := NewLocalAiController("comp-test")
+	ctrl.SetLocalMedia(svc)
+
+	statusMap, err := ctrl.Execute("local_media_status", nil)
+	if err != nil {
+		t.Fatalf("local_media_status: %v", err)
+	}
+	if managed, _ := statusMap["management_available"].(bool); !managed {
+		t.Fatalf("expected management_available=true, got %+v", statusMap)
+	}
+	engines, ok := statusMap["managed_engines"].([]multimodal.ManagedEngineStatus)
+	if !ok || len(engines) != 3 {
+		t.Fatalf("expected 3 managed engines, got %T %+v", statusMap["managed_engines"], statusMap["managed_engines"])
+	}
+	models, ok := statusMap["managed_models"].([]multimodal.ManagedModelStatus)
+	if !ok || len(models) != 5 {
+		t.Fatalf("expected 5 managed models, got %T %+v", statusMap["managed_models"], statusMap["managed_models"])
+	}
+
+	startRes, err := ctrl.Execute("local_media_manage", json.RawMessage(`{"target_type":"engine","target_id":"omlx","action":"start"}`))
+	if err != nil {
+		t.Fatalf("local_media_manage start: %v", err)
+	}
+	if accepted, _ := startRes["accepted"].(bool); !accepted || !omlxRunning {
+		t.Fatalf("expected start accepted and omlxRunning=true, got res=%+v running=%v", startRes, omlxRunning)
+	}
+
+	if _, err := ctrl.Execute("local_media_manage", json.RawMessage(`{"target_type":"model","target_id":"wan2.1-14b","action":"download"}`)); err == nil {
+		t.Fatal("expected unsupported 14B model action to be rejected")
+	}
+	if len(omlxActions) != 1 || omlxActions[0] != "start" {
+		t.Fatalf("unexpected omlx actions: %+v", omlxActions)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -36,16 +37,18 @@ const roomTenantFetchTimeout = 5 * time.Second
 
 type roomTenantFlight struct {
 	done   chan struct{}
-	result map[string]string
+	result map[string]collaboration.RoomRealtimeVisibility
 	err    error
 }
 
-// roomTenantCache shares immutable Room-to-Tenant mappings across all
-// /v0/events streams and the realtime Broker, coalescing concurrent misses.
+// roomTenantCache shares immutable Room-to-Tenant and /btw owner visibility
+// mappings across all /v0/events streams and the realtime Broker, coalescing
+// concurrent misses.
 type roomTenantCache struct {
-	mu       sync.RWMutex
-	tenants  map[string]string
-	inflight map[string]*roomTenantFlight
+	mu           sync.RWMutex
+	tenants      map[string]string
+	visibilities map[string]collaboration.RoomRealtimeVisibility
+	inflight     map[string]*roomTenantFlight
 }
 
 func (c *roomTenantCache) Lookup(roomID string) (string, bool) {
@@ -65,6 +68,7 @@ func (c *roomTenantCache) Put(roomID, tenantID string) {
 	} else if len(c.tenants) >= maxCachedRoomTenants {
 		if _, exists := c.tenants[roomID]; !exists {
 			clear(c.tenants)
+			clear(c.visibilities)
 		}
 	}
 	c.tenants[roomID] = tenantID
@@ -76,12 +80,40 @@ func (c *roomTenantCache) Resolve(
 	roomIDs []string,
 	fetch func(context.Context, []string) (map[string]string, error),
 ) (map[string]string, error) {
-	result := make(map[string]string, len(roomIDs))
+	visibilities, err := c.ResolveVisibilities(ctx, roomIDs, func(fetchCtx context.Context, missing []string) (map[string]collaboration.RoomRealtimeVisibility, error) {
+		tenants, fetchErr := fetch(fetchCtx, missing)
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+		out := make(map[string]collaboration.RoomRealtimeVisibility, len(tenants))
+		for roomID, tenantID := range tenants {
+			out[roomID] = collaboration.RoomRealtimeVisibility{TenantID: tenantID}
+		}
+		return out, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(visibilities))
+	for roomID, vis := range visibilities {
+		if roomID != "" && vis.TenantID != "" {
+			out[roomID] = vis.TenantID
+		}
+	}
+	return out, nil
+}
+
+func (c *roomTenantCache) ResolveVisibilities(
+	ctx context.Context,
+	roomIDs []string,
+	fetch func(context.Context, []string) (map[string]collaboration.RoomRealtimeVisibility, error),
+) (map[string]collaboration.RoomRealtimeVisibility, error) {
+	result := make(map[string]collaboration.RoomRealtimeVisibility, len(roomIDs))
 	var missing []string
 	c.mu.RLock()
 	for _, roomID := range roomIDs {
-		if tenantID, ok := c.tenants[roomID]; ok {
-			result[roomID] = tenantID
+		if vis, ok := c.visibilities[roomID]; ok {
+			result[roomID] = vis
 		} else {
 			missing = append(missing, roomID)
 		}
@@ -103,6 +135,9 @@ func (c *roomTenantCache) Resolve(
 	if c.tenants == nil {
 		c.tenants = make(map[string]string)
 	}
+	if c.visibilities == nil {
+		c.visibilities = make(map[string]collaboration.RoomRealtimeVisibility)
+	}
 	if c.inflight == nil {
 		c.inflight = make(map[string]*roomTenantFlight)
 	}
@@ -112,8 +147,8 @@ func (c *roomTenantCache) Resolve(
 			continue
 		}
 		seenMissing[roomID] = struct{}{}
-		if tenantID, ok := c.tenants[roomID]; ok {
-			result[roomID] = tenantID
+		if vis, ok := c.visibilities[roomID]; ok {
+			result[roomID] = vis
 			continue
 		}
 		if flight, ok := c.inflight[roomID]; ok {
@@ -129,21 +164,26 @@ func (c *roomTenantCache) Resolve(
 	c.mu.Unlock()
 
 	if len(toFetch) > 0 {
-		fetched, err := func() (fetched map[string]string, err error) {
+		fetched, err := func() (fetched map[string]collaboration.RoomRealtimeVisibility, err error) {
 			defer func() {
 				c.mu.Lock()
 				if err == nil && len(fetched) > 0 {
-					if len(c.tenants)+len(fetched) > maxCachedRoomTenants {
+					if len(c.tenants)+len(fetched) > maxCachedRoomTenants || len(c.visibilities)+len(fetched) > maxCachedRoomTenants {
 						clear(c.tenants)
+						clear(c.visibilities)
 					}
-					for roomID, tenantID := range fetched {
-						if roomID == "" || tenantID == "" {
+					for roomID, vis := range fetched {
+						if roomID == "" || vis.TenantID == "" {
 							continue
 						}
 						if _, exists := c.tenants[roomID]; !exists && len(c.tenants) >= maxCachedRoomTenants {
 							break
 						}
-						c.tenants[roomID] = tenantID
+						if _, exists := c.visibilities[roomID]; !exists && len(c.visibilities) >= maxCachedRoomTenants {
+							break
+						}
+						c.tenants[roomID] = vis.TenantID
+						c.visibilities[roomID] = vis
 					}
 				}
 				batchFlight.result = fetched
@@ -162,8 +202,8 @@ func (c *roomTenantCache) Resolve(
 			return nil, err
 		}
 		for _, roomID := range toFetch {
-			if tenantID := fetched[roomID]; tenantID != "" {
-				result[roomID] = tenantID
+			if vis, ok := fetched[roomID]; ok && vis.TenantID != "" {
+				result[roomID] = vis
 			}
 		}
 	}
@@ -177,8 +217,8 @@ func (c *roomTenantCache) Resolve(
 		if w.flight.err != nil {
 			return nil, w.flight.err
 		}
-		if tenantID := w.flight.result[w.roomID]; tenantID != "" {
-			result[w.roomID] = tenantID
+		if vis, ok := w.flight.result[w.roomID]; ok && vis.TenantID != "" {
+			result[w.roomID] = vis
 		}
 	}
 	return result, nil
@@ -418,23 +458,47 @@ func (s *humanEventStream) filterBurst(burst humanWakeBurst) (filteredHumanWakeB
 		reconcile:   burst.reconcile,
 		cursorRooms: burst.cursorRooms,
 	}
+	roomIDSet := make(map[string]struct{}, len(burst.otherRooms)+len(burst.hints))
+	for roomID := range burst.otherRooms {
+		roomIDSet[roomID] = struct{}{}
+	}
+	for _, hint := range burst.hints {
+		if hint.TenantID == "" || hint.TenantID != s.tenantID {
+			continue
+		}
+		if (hint.Resource == realtime.InvalidateRoom || hint.Resource == realtime.InvalidateRoomRunStatus) && hint.ID != "" {
+			roomIDSet[hint.ID] = struct{}{}
+		}
+	}
+	var visibilities map[string]collaboration.RoomRealtimeVisibility
+	if len(roomIDSet) > 0 {
+		roomIDs := make([]string, 0, len(roomIDSet))
+		for roomID := range roomIDSet {
+			roomIDs = append(roomIDs, roomID)
+		}
+		slices.Sort(roomIDs)
+		var ok bool
+		visibilities, ok = s.resolveRoomVisibilities(roomIDs)
+		if !ok {
+			return filteredHumanWakeBurst{}, false
+		}
+	}
 	if len(burst.otherRooms) > 0 {
 		roomIDs := make([]string, 0, len(burst.otherRooms))
 		for roomID := range burst.otherRooms {
 			roomIDs = append(roomIDs, roomID)
 		}
 		slices.Sort(roomIDs)
-		tenants, ok := s.resolveRoomTenants(roomIDs)
-		if !ok {
-			return filteredHumanWakeBurst{}, false
-		}
 		for _, roomID := range roomIDs {
-			tenantID := tenants[roomID]
-			if tenantID == "" || tenantID != s.tenantID {
+			vis := visibilities[roomID]
+			if vis.TenantID == "" || vis.TenantID != s.tenantID {
+				continue
+			}
+			if vis.IsBtw && vis.BtwOwnerAccountID != s.accountID {
 				continue
 			}
 			filtered.otherRooms = append(filtered.otherRooms, realtime.Invalidation{
-				TenantID: tenantID, Resource: realtime.InvalidateRoom,
+				TenantID: vis.TenantID, Resource: realtime.InvalidateRoom,
 				ID: roomID, RoomSeq: burst.otherRooms[roomID],
 			})
 		}
@@ -442,6 +506,11 @@ func (s *humanEventStream) filterBurst(burst humanWakeBurst) (filteredHumanWakeB
 	for _, hint := range burst.hints {
 		if hint.TenantID == "" || hint.TenantID != s.tenantID {
 			continue
+		}
+		if (hint.Resource == realtime.InvalidateRoom || hint.Resource == realtime.InvalidateRoomRunStatus) && hint.ID != "" {
+			if vis, found := visibilities[hint.ID]; found && vis.IsBtw && vis.BtwOwnerAccountID != s.accountID {
+				continue
+			}
 		}
 		filtered.hints = append(filtered.hints, hint)
 	}
@@ -505,12 +574,16 @@ func (s *humanEventStream) syncCursorRooms(roomIDs []string) bool {
 	if len(lost) == 0 {
 		return true
 	}
-	tenants, ok := s.resolveRoomTenants(lost)
+	visibilities, ok := s.resolveRoomVisibilities(lost)
 	if !ok {
 		return false
 	}
 	for _, roomID := range lost {
-		if !s.writeInvalidation(realtime.Invalidation{TenantID: tenants[roomID], Resource: realtime.InvalidateRoom, ID: roomID}) {
+		vis := visibilities[roomID]
+		if vis.IsBtw && vis.BtwOwnerAccountID != s.accountID {
+			continue
+		}
+		if !s.writeInvalidation(realtime.Invalidation{TenantID: vis.TenantID, Resource: realtime.InvalidateRoom, ID: roomID}) {
 			return false
 		}
 	}
@@ -546,21 +619,29 @@ func (s *humanEventStream) sendRoomEvents(roomID string, through int64) bool {
 	return true
 }
 
-func (a *App) lookupRoomTenants(ctx context.Context, roomIDs []string) (map[string]string, error) {
+func (a *App) lookupRoomVisibilities(ctx context.Context, roomIDs []string) (map[string]collaboration.RoomRealtimeVisibility, error) {
 	if a.roomTenantsLookup != nil {
-		return a.roomTenantsLookup(ctx, roomIDs)
+		tenants, err := a.roomTenantsLookup(ctx, roomIDs)
+		if err != nil {
+			return nil, err
+		}
+		visibilities := make(map[string]collaboration.RoomRealtimeVisibility, len(tenants))
+		for roomID, tenantID := range tenants {
+			visibilities[roomID] = collaboration.RoomRealtimeVisibility{TenantID: tenantID}
+		}
+		return visibilities, nil
 	}
-	return a.collaboration.RoomTenants(ctx, roomIDs)
+	return a.collaboration.RoomRealtimeVisibilities(ctx, roomIDs)
 }
 
-// resolveRoomTenants fills the Tenant of each uncached Room through the
-// process-wide coalesced cache.
-func (s *humanEventStream) resolveRoomTenants(roomIDs []string) (map[string]string, bool) {
-	tenants, err := s.app.roomTenants.Resolve(s.ctx, roomIDs, s.app.lookupRoomTenants)
+// resolveRoomVisibilities fills the Tenant and /btw owner visibility of each
+// uncached Room through the process-wide coalesced cache.
+func (s *humanEventStream) resolveRoomVisibilities(roomIDs []string) (map[string]collaboration.RoomRealtimeVisibility, bool) {
+	visibilities, err := s.app.roomTenants.ResolveVisibilities(s.ctx, roomIDs, s.app.lookupRoomVisibilities)
 	if err != nil {
 		return nil, false
 	}
-	return tenants, true
+	return visibilities, true
 }
 
 // writeInvalidation forwards a hint of the Human's Space; a Room that no

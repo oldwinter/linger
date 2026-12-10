@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
@@ -79,8 +80,14 @@ func TestCurrentProcessIdentityUsesStableGenerationToken(t *testing.T) {
 		t.Fatalf("process identity=%+v", identity)
 	}
 	if runtime.GOOS == "darwin" {
-		output, err := exec.Command("/bin/ps", "-p", strconv.Itoa(os.Getpid()), "-o", "lstart=").Output()
+		command := exec.Command("/bin/ps", "-p", strconv.Itoa(os.Getpid()), "-o", "lstart=")
+		command.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C"}
+		output, err := command.Output()
 		if err != nil {
+			if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EPERM) {
+				t.Logf("skipping /bin/ps cross-check in restricted sandbox: %v", err)
+				return
+			}
 			t.Fatal(err)
 		}
 		if want := strings.TrimSpace(string(output)); identity.StartTime != want {

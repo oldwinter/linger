@@ -1,6 +1,10 @@
 -- name: MarkSideChatRoom :one
 UPDATE rooms
 SET side_chat_of_room_id = sqlc.arg(side_chat_of_room_id)::text,
+    side_chat_kind = sqlc.arg(side_chat_kind)::text,
+    owner_human_actor_id = sqlc.arg(owner_human_actor_id)::text,
+    memory_excluded = sqlc.arg(memory_excluded)::boolean,
+    mute_notifications = sqlc.arg(mute_notifications)::boolean,
     forked_from_message_id = sqlc.narg(forked_from_message_id)::text,
     auto_title = sqlc.arg(auto_title)::boolean,
     quick_ask_ephemeral = sqlc.arg(quick_ask_ephemeral)::boolean,
@@ -18,25 +22,38 @@ SELECT peer.id, peer.tenant_id, peer.kind, peer.display_name,
        peer.account_id, peer.handle, peer.created_at,
        (registration.status = 'active')::boolean AS active
 FROM rooms side_chat
-JOIN rooms direct
-  ON direct.id = side_chat.side_chat_of_room_id
- AND direct.tenant_id = side_chat.tenant_id
+JOIN rooms parent
+  ON parent.id = side_chat.side_chat_of_room_id
+ AND parent.tenant_id = side_chat.tenant_id
 JOIN actors caller
-  ON caller.id = direct.direct_human_actor_id
- AND caller.tenant_id = direct.tenant_id
+  ON caller.tenant_id = side_chat.tenant_id
  AND caller.account_id = sqlc.arg(account_id)::text
  AND caller.kind = 'human'
+ AND (
+   (side_chat.side_chat_kind = 'btw' AND side_chat.owner_human_actor_id = caller.id)
+   OR (side_chat.side_chat_kind <> 'btw' AND caller.id = parent.direct_human_actor_id)
+ )
 JOIN active_room_members caller_membership
   ON caller_membership.room_id = side_chat.id
  AND caller_membership.actor_id = caller.id
+LEFT JOIN active_room_members btw_peer_membership
+  ON btw_peer_membership.room_id = side_chat.id
+ AND btw_peer_membership.tenant_id = side_chat.tenant_id
+ AND btw_peer_membership.actor_id <> caller.id
+ AND side_chat.side_chat_kind = 'btw'
 JOIN actors peer
-  ON peer.id = direct.direct_agent_actor_id
- AND peer.tenant_id = direct.tenant_id
+  ON peer.tenant_id = side_chat.tenant_id
+ AND peer.id = CASE
+       WHEN side_chat.side_chat_kind = 'btw' THEN btw_peer_membership.actor_id
+       ELSE parent.direct_agent_actor_id
+     END
+ AND peer.kind = 'agent'
 JOIN agent_registrations registration
   ON registration.actor_id = peer.id
  AND registration.tenant_id = peer.tenant_id
 WHERE side_chat.id = sqlc.arg(room_id)::text
-  AND side_chat.deleted_at IS NULL;
+  AND side_chat.deleted_at IS NULL
+LIMIT 1;
 
 -- name: IsActiveSideChatOfDirectRoom :one
 SELECT EXISTS(
@@ -45,18 +62,23 @@ SELECT EXISTS(
   WHERE id = sqlc.arg(room_id)::text
     AND tenant_id = sqlc.arg(tenant_id)::text
     AND side_chat_of_room_id = sqlc.arg(parent_room_id)::text
+    AND side_chat_kind = 'standard'
     AND deletion_started_at IS NULL
     AND deleted_at IS NULL
 )::boolean;
 
 -- name: ListSideChatOriginsByRoomIDs :many
+-- Only standard Direct Room Side Chats advertise direct-chat Side Chat origin
+-- semantics to Agent meta-instructions; /btw cabins never inherit direct-chat
+-- prompt permissions in group Rooms.
 SELECT id AS room_id,
        side_chat_of_room_id::text AS side_chat_of_room_id,
        coalesce(forked_from_message_id, '')::text AS forked_from_message_id,
        coalesce(reasoning_effort_override, '')::text AS reasoning_effort_override
 FROM rooms
 WHERE id = ANY(sqlc.arg(room_ids)::text[])
-  AND side_chat_of_room_id IS NOT NULL;
+  AND side_chat_of_room_id IS NOT NULL
+  AND side_chat_kind = 'standard';
 
 -- name: GetRoomReasoningEffortOverride :one
 SELECT coalesce(reasoning_effort_override, '')::text AS reasoning_effort_override
@@ -66,6 +88,7 @@ WHERE id = sqlc.arg(room_id)::text
 
 -- name: ListSideChatsForDirectRoom :many
 SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_id,
+       sc.side_chat_kind, sc.memory_excluded, sc.mute_notifications,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
        sc.quick_ask_ephemeral,
@@ -103,18 +126,21 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
              )
          )
        )::boolean AS is_running,
-       (
-         SELECT count(*)
-         FROM room_events message_event
-         JOIN messages unread_message
-           ON unread_message.id = message_event.resource_id
-          AND unread_message.room_id = message_event.room_id
-         WHERE message_event.room_id = sc.id
-           AND message_event.event_type = 'message.created'
-           AND unread_message.message_kind = 'conversation'
-           AND message_event.room_seq > coalesce(state.read_through_room_seq, 0)
-           AND message_event.actor_id <> caller.id
-       )::bigint AS unread_message_count,
+       CASE
+         WHEN sc.mute_notifications THEN 0::bigint
+         ELSE (
+           SELECT count(*)
+           FROM room_events message_event
+           JOIN messages unread_message
+             ON unread_message.id = message_event.resource_id
+            AND unread_message.room_id = message_event.room_id
+           WHERE message_event.room_id = sc.id
+             AND message_event.event_type = 'message.created'
+             AND unread_message.message_kind = 'conversation'
+             AND message_event.room_seq > coalesce(state.read_through_room_seq, 0)
+             AND message_event.actor_id <> caller.id
+         )::bigint
+       END AS unread_message_count,
        (latest.message_id IS NOT NULL)::boolean AS latest_message_present,
        coalesce(latest.message_id, '')::text AS latest_message_id,
        coalesce(latest.message_room_seq, 0)::bigint AS latest_message_room_seq,
@@ -129,10 +155,12 @@ JOIN rooms parent
  AND parent.tenant_id = sc.tenant_id
  AND parent.deleted_at IS NULL
 JOIN actors caller
-  ON caller.id = parent.direct_human_actor_id
- AND caller.tenant_id = parent.tenant_id
+  ON caller.tenant_id = parent.tenant_id
  AND caller.account_id = sqlc.arg(account_id)::text
  AND caller.kind = 'human'
+JOIN active_room_members parent_membership
+  ON parent_membership.room_id = parent.id
+ AND parent_membership.actor_id = caller.id
 JOIN active_room_members membership
   ON membership.room_id = sc.id
  AND membership.actor_id = caller.id
@@ -156,6 +184,11 @@ LEFT JOIN LATERAL (
 WHERE sc.side_chat_of_room_id = sqlc.arg(parent_room_id)::text
   AND sc.deleted_at IS NULL
   AND sc.deletion_started_at IS NULL
+  AND (
+    (sc.side_chat_kind = 'btw' AND sc.owner_human_actor_id = caller.id)
+    OR (sc.side_chat_kind <> 'btw' AND parent.direct_human_actor_id = caller.id)
+  )
+  AND (sqlc.arg(side_chat_kind)::text = '' OR sc.side_chat_kind = sqlc.arg(side_chat_kind)::text)
   AND (sqlc.arg(include_archived)::boolean OR sc.archived_at IS NULL)
   AND (
     (sqlc.arg(ephemeral_filter)::text = 'exclude' AND NOT sc.quick_ask_ephemeral)
@@ -168,6 +201,7 @@ ORDER BY (sc.archived_at IS NULL) DESC,
 
 -- name: ListSideChatsForTenantAccount :many
 SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_id,
+       sc.side_chat_kind, sc.memory_excluded, sc.mute_notifications,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
        sc.quick_ask_ephemeral,
@@ -258,6 +292,7 @@ LEFT JOIN LATERAL (
 ) latest ON true
 WHERE sc.tenant_id = sqlc.arg(tenant_id)::text
   AND sc.side_chat_of_room_id IS NOT NULL
+  AND sc.side_chat_kind = 'standard'
   AND sc.deleted_at IS NULL
   AND sc.deletion_started_at IS NULL
   AND (sqlc.arg(include_archived)::boolean OR (sc.archived_at IS NULL AND parent.archived_at IS NULL))
@@ -272,6 +307,7 @@ ORDER BY (sc.archived_at IS NULL) DESC,
 
 -- name: GetSideChatSummaryForAccount :one
 SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_id,
+       sc.side_chat_kind, sc.memory_excluded, sc.mute_notifications,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
        sc.quick_ask_ephemeral,
@@ -309,18 +345,21 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
              )
          )
        )::boolean AS is_running,
-       (
-         SELECT count(*)
-         FROM room_events message_event
-         JOIN messages unread_message
-           ON unread_message.id = message_event.resource_id
-          AND unread_message.room_id = message_event.room_id
-         WHERE message_event.room_id = sc.id
-           AND message_event.event_type = 'message.created'
-           AND unread_message.message_kind = 'conversation'
-           AND message_event.room_seq > coalesce(state.read_through_room_seq, 0)
-           AND message_event.actor_id <> caller.id
-       )::bigint AS unread_message_count,
+       CASE
+         WHEN sc.mute_notifications THEN 0::bigint
+         ELSE (
+           SELECT count(*)
+           FROM room_events message_event
+           JOIN messages unread_message
+             ON unread_message.id = message_event.resource_id
+            AND unread_message.room_id = message_event.room_id
+           WHERE message_event.room_id = sc.id
+             AND message_event.event_type = 'message.created'
+             AND unread_message.message_kind = 'conversation'
+             AND message_event.room_seq > coalesce(state.read_through_room_seq, 0)
+             AND message_event.actor_id <> caller.id
+         )::bigint
+       END AS unread_message_count,
        (latest.message_id IS NOT NULL)::boolean AS latest_message_present,
        coalesce(latest.message_id, '')::text AS latest_message_id,
        coalesce(latest.message_room_seq, 0)::bigint AS latest_message_room_seq,
@@ -335,8 +374,7 @@ JOIN rooms parent
  AND parent.tenant_id = sc.tenant_id
  AND parent.deleted_at IS NULL
 JOIN actors caller
-  ON caller.id = parent.direct_human_actor_id
- AND caller.tenant_id = parent.tenant_id
+  ON caller.tenant_id = parent.tenant_id
  AND caller.account_id = sqlc.arg(account_id)::text
  AND caller.kind = 'human'
 JOIN active_room_members membership
@@ -362,7 +400,11 @@ LEFT JOIN LATERAL (
 WHERE sc.id = sqlc.arg(side_chat_id)::text
   AND sc.side_chat_of_room_id = sqlc.arg(parent_room_id)::text
   AND sc.deleted_at IS NULL
-  AND sc.deletion_started_at IS NULL;
+  AND sc.deletion_started_at IS NULL
+  AND (
+    (sc.side_chat_kind = 'btw' AND sc.owner_human_actor_id = caller.id)
+    OR (sc.side_chat_kind <> 'btw' AND parent.direct_human_actor_id = caller.id)
+  );
 
 -- name: UpdateSideChatRoom :one
 UPDATE rooms
@@ -394,6 +436,7 @@ WHERE id = sqlc.arg(side_chat_id)::text
   AND side_chat_of_room_id = sqlc.arg(parent_room_id)::text
   AND deleted_at IS NULL
   AND deletion_started_at IS NULL
+  AND (side_chat_kind <> 'btw' OR owner_human_actor_id = sqlc.arg(caller_actor_id)::text)
 RETURNING id, tenant_id, name, description, created_by_actor_id,
           next_room_seq, created_at, updated_at,
           deletion_started_at, deletion_started_by_actor_id,
@@ -402,7 +445,8 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
           side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
-          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override;
+          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override,
+          side_chat_kind, owner_human_actor_id, memory_excluded, mute_notifications;
 
 -- name: AutoTitleSideChatRoom :one
 UPDATE rooms
@@ -422,7 +466,8 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
           side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
-          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override;
+          archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override,
+          side_chat_kind, owner_human_actor_id, memory_excluded, mute_notifications;
 
 -- name: ListRecentSideChatMessagesForRecap :many
 SELECT m.id, m.body, m.card_title, m.created_at,
@@ -435,3 +480,74 @@ WHERE m.room_id = sqlc.arg(side_chat_id)::text
   AND m.room_seq IS NOT NULL
 ORDER BY m.room_seq DESC
 LIMIT sqlc.arg(message_limit)::int;
+
+-- name: ListActiveRoomAgentsForSideChat :many
+SELECT actor.id, actor.tenant_id, actor.kind, actor.display_name,
+       actor.account_id, actor.handle, actor.created_at,
+       registration.agent_type,
+       (registration.status = 'active')::boolean AS active
+FROM active_room_members membership
+JOIN actors actor
+  ON actor.id = membership.actor_id
+ AND actor.tenant_id = membership.tenant_id
+ AND actor.kind = 'agent'
+JOIN agent_registrations registration
+  ON registration.actor_id = actor.id
+ AND registration.tenant_id = actor.tenant_id
+WHERE membership.room_id = sqlc.arg(room_id)::text
+  AND membership.tenant_id = sqlc.arg(tenant_id)::text
+  AND registration.status = 'active'
+ORDER BY membership.joined_at ASC, actor.id ASC;
+
+-- name: GetCallerActiveAnotherMeForSideChat :one
+SELECT actor.id, actor.tenant_id, actor.kind, actor.display_name,
+       actor.account_id, actor.handle, actor.created_at,
+       (registration.status = 'active')::boolean AS active
+FROM agent_registrations registration
+JOIN actors actor
+  ON actor.id = registration.actor_id
+ AND actor.tenant_id = registration.tenant_id
+ AND actor.kind = 'agent'
+WHERE registration.tenant_id = sqlc.arg(tenant_id)::text
+  AND registration.agent_type = 'anotherme'
+  AND registration.represented_human_actor_id = sqlc.arg(human_actor_id)::text
+  AND registration.status = 'active'
+ORDER BY actor.created_at ASC, actor.id ASC
+LIMIT 1;
+
+-- name: GetParentRoomAgentMetaContextKey :one
+SELECT ctx.context_key
+FROM agent_execution_contexts ctx
+JOIN active_room_members member
+  ON member.room_id = ctx.room_id
+ AND member.tenant_id = ctx.tenant_id
+ AND member.actor_id = ctx.agent_actor_id
+ AND member.membership_epoch_id = ctx.membership_epoch_id
+WHERE ctx.tenant_id = sqlc.arg(tenant_id)::text
+  AND ctx.context_kind = 'meta'
+  AND ctx.room_id = sqlc.arg(room_id)::text
+  AND ctx.agent_actor_id = sqlc.arg(agent_actor_id)::text
+  AND ctx.terminal_reason IS NULL
+LIMIT 1;
+
+-- name: GetMessageSteerDeliveryOutcome :one
+SELECT
+  EXISTS (
+    SELECT 1
+    FROM agent_runtime_inputs input
+    JOIN agent_execution_contexts ctx ON ctx.context_key = input.context_key
+    WHERE ctx.tenant_id = sqlc.arg(tenant_id)::text
+      AND input.source_message_id = sqlc.arg(message_id)::text
+      AND input.source_kind = 'inbox'
+      AND input.status = 'steering'
+  )::boolean AS steered,
+  coalesce((
+    SELECT coalesce(nullif(input.selection_result->>'target_run_id', ''), input.local_run_id, '')
+    FROM agent_runtime_inputs input
+    JOIN agent_execution_contexts ctx ON ctx.context_key = input.context_key
+    WHERE ctx.tenant_id = sqlc.arg(tenant_id)::text
+      AND input.source_message_id = sqlc.arg(message_id)::text
+      AND input.source_kind = 'inbox'
+    ORDER BY (input.status = 'steering') DESC, input.input_sequence ASC
+    LIMIT 1
+  ), '')::text AS local_run_id;

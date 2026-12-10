@@ -23,6 +23,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 func newLocalAiLabTestApp(nodeServicesURL, token string) *App {
@@ -1056,6 +1057,192 @@ func TestGetLocalComputerMultimodalStatusLiveOfflineAndAuth(t *testing.T) {
 	}
 }
 
+func TestActOnLocalComputerMultimodalAndManagedProjection(t *testing.T) {
+	var lastAction string
+	var lastPayload map[string]any
+	var returnConflict atomic.Bool
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		lastAction, _ = req["action"].(string)
+		lastPayload, _ = req["payload"].(map[string]any)
+
+		if returnConflict.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "EXTERNAL_ENGINE_UNMANAGED",
+					"message": "oMLX is installed externally.",
+				},
+			})
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"result": map[string]any{
+				"accepted": true,
+				"status": map[string]any{
+					"available":            true,
+					"installed":            false,
+					"running":              false,
+					"attached":             false,
+					"management_available": true,
+					"platform_supported":   true,
+					"managed_engines": []map[string]any{
+						{
+							"id":                       "mflux",
+							"name":                     "mflux",
+							"modality":                 "image",
+							"state":                    "installing",
+							"origin":                   "none",
+							"installed":                false,
+							"running":                  false,
+							"can_install":              false,
+							"can_uninstall":            false,
+							"supports_service_control": false,
+							"job": map[string]any{
+								"id":      "eng-1",
+								"action":  "install",
+								"status":  "running",
+								"phase":   "install",
+								"message": "Installing mflux via uv",
+							},
+						},
+					},
+					"managed_models": []map[string]any{
+						{
+							"id":                       "flux2-klein-4b",
+							"name":                     "FLUX.2 Klein 4B",
+							"engine":                   "mflux",
+							"modality":                 "image",
+							"role":                     "image_generation",
+							"license":                  "Apache-2.0",
+							"quantization":             "4-bit MLX",
+							"repo_id":                  "mflux-community/flux2-klein-4b-mflux-q4",
+							"estimated_disk_bytes":     4617089843,
+							"estimated_peak_bytes":     11274289152,
+							"disk_bytes":               0,
+							"state":                    "absent",
+							"origin":                   "none",
+							"installed":                false,
+							"can_download":             true,
+							"can_remove":               false,
+							"resident":                 false,
+							"supports_edit":            true,
+							"requires_exclusive_lease": false,
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "secret-token")
+	now := time.Now().UTC()
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_online": {
+			ComputerID: "comp_online",
+			Status:     "online",
+			LastSeenAt: &now,
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+		"comp_offline": {
+			ComputerID: "comp_offline",
+			Status:     "offline",
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+	}, "account_alice")
+
+	params := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_online"}}
+
+	// 1. Valid engine install dispatches local_media_manage and projects managed engines/models.
+	c, rec := localAiTestContext(
+		http.MethodPost,
+		"/v0/tenants/tenant_space/local-computers/comp_online/local-models/multimodal-actions",
+		map[string]any{"target_type": "engine", "target_id": "mflux", "action": "install"},
+		params,
+	)
+	application.actOnLocalComputerMultimodal(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("install status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if lastAction != "local_media_manage" || lastPayload["target_id"] != "mflux" {
+		t.Fatalf("unexpected upstream dispatch action=%q payload=%+v", lastAction, lastPayload)
+	}
+	var resp httpapi.LocalMultimodalActionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if !resp.Accepted || resp.Status.ManagementAvailable == nil || !*resp.Status.ManagementAvailable {
+		t.Fatalf("expected accepted=true management_available=true, got %+v", resp)
+	}
+	if resp.Status.Engines == nil || len(*resp.Status.Engines) != 1 || (*resp.Status.Engines)[0].State != httpapi.LocalMultimodalEngineViewStateInstalling {
+		t.Fatalf("unexpected projected engines: %+v", resp.Status.Engines)
+	}
+	if resp.Status.Models == nil || len(*resp.Status.Models) != 1 || (*resp.Status.Models)[0].Id != "flux2-klein-4b" {
+		t.Fatalf("unexpected projected models: %+v", resp.Status.Models)
+	}
+
+	// 2. Invalid target or action returns 400 without calling upstream.
+	c, rec = localAiTestContext(
+		http.MethodPost,
+		"/v0/tenants/tenant_space/local-computers/comp_online/local-models/multimodal-actions",
+		map[string]any{"target_type": "model", "target_id": "wan2.1-14b", "action": "download"},
+		params,
+	)
+	application.actOnLocalComputerMultimodal(c)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid target status=%d want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 3. Upstream conflict maps cleanly to 409.
+	returnConflict.Store(true)
+	c, rec = localAiTestContext(
+		http.MethodPost,
+		"/v0/tenants/tenant_space/local-computers/comp_online/local-models/multimodal-actions",
+		map[string]any{"target_type": "engine", "target_id": "omlx", "action": "uninstall"},
+		params,
+	)
+	application.actOnLocalComputerMultimodal(c)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("conflict status=%d want 409 (body=%s)", rec.Code, rec.Body.String())
+	}
+	returnConflict.Store(false)
+
+	// 4. Offline computer returns 503.
+	offlineParams := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_offline"}}
+	c, rec = localAiTestContext(
+		http.MethodPost,
+		"/v0/tenants/tenant_space/local-computers/comp_offline/local-models/multimodal-actions",
+		map[string]any{"target_type": "engine", "target_id": "mflux", "action": "install"},
+		offlineParams,
+	)
+	application.actOnLocalComputerMultimodal(c)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("offline status=%d want 503 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 5. Non-owner is forbidden (403).
+	bobSession := localAiTestSessionFor("account_bob", "actor_bob", "tenant_space")
+	c, rec = localAiTestContextWithSession(
+		http.MethodPost,
+		"/v0/tenants/tenant_space/local-computers/comp_online/local-models/multimodal-actions",
+		map[string]any{"target_type": "engine", "target_id": "mflux", "action": "install"},
+		params,
+		bobSession,
+	)
+	application.actOnLocalComputerMultimodal(c)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-owner status=%d want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
 func TestGetPrivacyRouterOverviewForwardsRecentEventsAndReconcilesDrift(t *testing.T) {
 	var (
 		mu             sync.Mutex
@@ -1369,5 +1556,201 @@ func TestPrivacyRouterClassifierEngineAndCompareHandler(t *testing.T) {
 	application.rehydratePrivacyCloudEscalation(c)
 	if rec.Code != http.StatusOK || seenAction != "escalation_rehydrate" || rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("rehydrate status=%d action=%q cc=%q body=%s", rec.Code, seenAction, rec.Header().Get("Cache-Control"), rec.Body.String())
+	}
+}
+
+func TestPrivacyRouterPurgeVaultAndSubmitDecisionErrorPropagation(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		lastAction  string
+		lastPayload map[string]any
+		upstreamHit atomic.Int32
+		failNext    atomic.Bool
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHit.Add(1)
+		var body struct {
+			Action  string         `json:"action"`
+			Payload map[string]any `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		lastAction = body.Action
+		lastPayload = body.Payload
+		mu.Unlock()
+		if failNext.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":"daemon_control_failed"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"result": map[string]any{"ok": true},
+		})
+	}))
+	defer upstream.Close()
+
+	now := time.Now().UTC()
+	application := newLocalAiLabTestApp(upstream.URL, "secret-token")
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_online": {
+			ComputerID: "comp_online",
+			Status:     "online",
+			LastSeenAt: &now,
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+		"comp_offline": {
+			ComputerID: "comp_offline",
+			Status:     "offline",
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+	}, "account_alice")
+
+	onlinePurgeParams := gin.Params{
+		{Key: "tenantId", Value: "tenant_space"},
+		{Key: "computerId", Value: "comp_online"},
+		{Key: "sessionId", Value: "sess-1"},
+	}
+	offlinePurgeParams := gin.Params{
+		{Key: "tenantId", Value: "tenant_space"},
+		{Key: "computerId", Value: "comp_offline"},
+		{Key: "sessionId", Value: "sess-1"},
+	}
+	onlineDecisionParams := gin.Params{
+		{Key: "tenantId", Value: "tenant_space"},
+		{Key: "computerId", Value: "comp_online"},
+		{Key: "decisionId", Value: "dec-1"},
+	}
+	offlineDecisionParams := gin.Params{
+		{Key: "tenantId", Value: "tenant_space"},
+		{Key: "computerId", Value: "comp_offline"},
+		{Key: "decisionId", Value: "dec-1"},
+	}
+
+	// 1. Offline computers must fail with 503 LOCAL_COMPUTER_OFFLINE and never return fake 204.
+	c, rec := localAiTestContext(http.MethodDelete, "/v0/tenants/tenant_space/local-computers/comp_offline/privacy-router/sessions/sess-1/vault", nil, offlinePurgeParams)
+	application.purgePrivacyRouterSessionVault(c)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "LOCAL_COMPUTER_OFFLINE") {
+		t.Fatalf("offline purge status=%d body=%s want 503 LOCAL_COMPUTER_OFFLINE", rec.Code, rec.Body.String())
+	}
+
+	c, rec = localAiTestContext(http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_offline/privacy-router/decisions/dec-1", map[string]any{"choice": "pseudonymize_and_send"}, offlineDecisionParams)
+	application.submitPrivacyRouterDecision(c)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "LOCAL_COMPUTER_OFFLINE") {
+		t.Fatalf("offline decision status=%d body=%s want 503 LOCAL_COMPUTER_OFFLINE", rec.Code, rec.Body.String())
+	}
+	if hits := upstreamHit.Load(); hits != 0 {
+		t.Fatalf("offline requests reached upstream %d times, want 0", hits)
+	}
+
+	// 2. Online computer with successful daemon dispatch returns 204.
+	c, rec = localAiTestContext(http.MethodDelete, "/v0/tenants/tenant_space/local-computers/comp_online/privacy-router/sessions/sess-1/vault", nil, onlinePurgeParams)
+	application.purgePrivacyRouterSessionVault(c)
+	c.Writer.WriteHeaderNow()
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("online purge status=%d body=%s want 204", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if lastAction != "purge_vault" || lastPayload["session_id"] != "sess-1" {
+		mu.Unlock()
+		t.Fatalf("unexpected purge dispatch action=%q payload=%+v", lastAction, lastPayload)
+	}
+	mu.Unlock()
+
+	c, rec = localAiTestContext(http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_online/privacy-router/decisions/dec-1", map[string]any{"choice": "  fallback_local  "}, onlineDecisionParams)
+	application.submitPrivacyRouterDecision(c)
+	c.Writer.WriteHeaderNow()
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("online decision status=%d body=%s want 204", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if lastAction != "submit_decision" || lastPayload["decision_id"] != "dec-1" || lastPayload["choice"] != "fallback_local" {
+		mu.Unlock()
+		t.Fatalf("unexpected decision dispatch action=%q payload=%+v", lastAction, lastPayload)
+	}
+	mu.Unlock()
+
+	// 3. Online computer with daemon dispatch failure must propagate 503 error instead of fake 204.
+	failNext.Store(true)
+	c, rec = localAiTestContext(http.MethodDelete, "/v0/tenants/tenant_space/local-computers/comp_online/privacy-router/sessions/sess-1/vault", nil, onlinePurgeParams)
+	application.purgePrivacyRouterSessionVault(c)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "PRIVACY_VAULT_PURGE_FAILED") {
+		t.Fatalf("failed purge status=%d body=%s want 503 PRIVACY_VAULT_PURGE_FAILED", rec.Code, rec.Body.String())
+	}
+
+	c, rec = localAiTestContext(http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_online/privacy-router/decisions/dec-1", map[string]any{"choice": "abort"}, onlineDecisionParams)
+	application.submitPrivacyRouterDecision(c)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "PRIVACY_DECISION_SUBMIT_FAILED") {
+		t.Fatalf("failed decision status=%d body=%s want 503 PRIVACY_DECISION_SUBMIT_FAILED", rec.Code, rec.Body.String())
+	}
+}
+
+func TestVoiceCompanionMeetingCoachResetRouteAuthAndProxy(t *testing.T) {
+	var (
+		upstreamHits atomic.Int32
+		lastMethod   string
+		lastURI      string
+		lastAuth     string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		lastMethod = r.Method
+		lastURI = r.URL.RequestURI()
+		lastAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"cards":[],"windowChunkCount":0,"quietMode":false}`))
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "internal-secret")
+	stubLocalAiLabAccess(t, nil, "account_alice")
+
+	// 1. Verify full routes() engine mounts POST /v1/voice-companion/meeting-coach/reset.
+	fullEngine := application.routes()
+	var mounted bool
+	for _, info := range fullEngine.Routes() {
+		if info.Method == http.MethodPost && info.Path == "/v1/voice-companion/meeting-coach/reset" {
+			mounted = true
+			break
+		}
+	}
+	if !mounted {
+		t.Fatal("POST /v1/voice-companion/meeting-coach/reset is not mounted on app.routes()")
+	}
+
+	// 2. Unauthenticated request on mounted route must be rejected with 401.
+	unauthRec := httptest.NewRecorder()
+	unauthReq := httptest.NewRequest(http.MethodPost, "/v1/voice-companion/meeting-coach/reset", nil)
+	fullEngine.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated reset status=%d want 401 (body=%s)", unauthRec.Code, unauthRec.Body.String())
+	}
+
+	// 3. Authenticated non-host-owner is forbidden (403) and never reaches upstream.
+	bobSession := localAiTestSessionFor("account_bob", "actor_bob", "tenant_space")
+	c, rec := localAiTestContextWithSession(http.MethodPost, "/v1/voice-companion/meeting-coach/reset", nil, nil, bobSession)
+	application.proxyVoiceCompanionRoute(c)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-host reset status=%d want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("non-host reset reached upstream %d times, want 0", hits)
+	}
+
+	// 4. Authenticated host-owner forwards POST /v1/voice-companion/meeting-coach/reset cleanly.
+	c, rec = localAiTestContext(http.MethodPost, "/v1/voice-companion/meeting-coach/reset", nil, nil)
+	application.proxyVoiceCompanionRoute(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("host reset status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if lastMethod != http.MethodPost || lastURI != "/v1/voice-companion/meeting-coach/reset" {
+		t.Fatalf("upstream got %s %s want POST /v1/voice-companion/meeting-coach/reset", lastMethod, lastURI)
+	}
+	if lastAuth != "Bearer internal-secret" {
+		t.Fatalf("upstream auth=%q want Bearer internal-secret", lastAuth)
+	}
+	if !strings.Contains(rec.Body.String(), `"windowChunkCount":0`) {
+		t.Fatalf("unexpected reset response body: %s", rec.Body.String())
 	}
 }

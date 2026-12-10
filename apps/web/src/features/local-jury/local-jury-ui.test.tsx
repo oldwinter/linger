@@ -352,6 +352,100 @@ describe("JuryComposerDialog", () => {
     });
   });
 
+  it("maps 503 NODE_SERVICES_UNAVAILABLE in single-local MAGI mode to service-unavailable copy with a single alert icon", async () => {
+    const runDebate = vi.fn().mockRejectedValue(
+      new LocalJuryApiError({
+        status: 503,
+        code: "NODE_SERVICES_UNAVAILABLE",
+        message: "Local AI service is unavailable",
+      }),
+    );
+    const client: LocalJuryClient = {
+      getGuardStatus: vi.fn().mockRejectedValue(
+        new LocalJuryApiError({
+          status: 503,
+          code: "NODE_SERVICES_UNAVAILABLE",
+          message: "Local AI service is unavailable",
+        }),
+      ),
+      runDebate,
+      postRoomVerdict: vi.fn(),
+    };
+
+    render(
+      <JuryComposerDialog
+        client={client}
+        initialTopic="Compare SQLite vs Postgres"
+        onClose={vi.fn()}
+        roomId="room_1"
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Nightly MAGI Reading" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Run jury/i }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Local AI service is unavailable right now. Start Local AI services and try again.",
+    );
+    expect(alert).not.toHaveTextContent(/hybrid jury/i);
+    expect(alert.querySelectorAll("svg")).toHaveLength(1);
+  });
+
+  it("maps generic 503 without code to service-unavailable in single-local mode and cloud-unavailable only in hybrid mode or explicit cloud_caller_unavailable", async () => {
+    const runDebate = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new LocalJuryApiError({
+          status: 503,
+          message: "Service Unavailable",
+        }),
+      )
+      .mockRejectedValueOnce(
+        new LocalJuryApiError({
+          status: 503,
+          code: "cloud_caller_unavailable",
+          message: "No cloud caller",
+        }),
+      );
+    const client: LocalJuryClient = {
+      getGuardStatus: vi.fn().mockResolvedValue(sampleGuard),
+      runDebate,
+      postRoomVerdict: vi.fn(),
+    };
+
+    render(
+      <JuryComposerDialog
+        client={client}
+        initialTopic="Test 503 mapping"
+        onClose={vi.fn()}
+        roomId="room_1"
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/24 GB guard/)).toBeInTheDocument();
+    });
+
+    // Single-local generic 503 must not blame hybrid cloud caller.
+    fireEvent.click(screen.getByRole("button", { name: /Run jury/i }));
+    const firstAlert = await screen.findByRole("alert");
+    expect(firstAlert).toHaveTextContent(
+      "Local AI service is unavailable right now. Start Local AI services and try again.",
+    );
+    expect(firstAlert.querySelectorAll("svg")).toHaveLength(1);
+
+    // Explicit cloud_caller_unavailable shows hybrid cloud caller guidance.
+    fireEvent.click(screen.getByRole("button", { name: /Run jury/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "No cloud model caller is configured for hybrid jury right now. Switch to single local multi-persona mode.",
+      );
+    });
+    expect(screen.getByRole("alert").querySelectorAll("svg")).toHaveLength(1);
+  });
+
   it("renders GiB memory and max_concurrency cleanly on unconstrained hosts (>24 GiB)", async () => {
     const client: LocalJuryClient = {
       getGuardStatus: vi.fn().mockResolvedValue({
@@ -801,7 +895,7 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
       "border-border",
     );
     const addButton = screen.getByRole("button", { name: /Add term/i });
-    expect(addButton).toHaveClass("ui-button-icon", "shrink-0");
+    expect(addButton).toHaveClass("ui-button-compact", "shrink-0");
   });
 
   it("survives overview responses omitting policy across ComposerPrivacyShield, ComposerLiveAirlockBar, and recordSentAirlockPreview (#631)", async () => {
@@ -842,6 +936,62 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
         overview: overviewWithoutPolicy,
       }),
     ).not.toThrow();
+  });
+
+  it("lays out custom protected glossary controls without a cramped w-24 select wrapper and adds terms cleanly", async () => {
+    const overview = makeOverview();
+    const client = makePrivacyClient(overview);
+
+    const { container } = render(
+      wrap(
+        <ComposerPrivacyShield
+          channelOverride={{ kind: "direct", runtimeLabel: "Codex" }}
+          client={client}
+          computerId="comp_1"
+          draftBody=""
+          roomId="room_glossary"
+          tenantId="tenant_1"
+        />,
+      ),
+    );
+
+    const trigger = await screen.findByRole("button", {
+      name: /Privacy protection status and controls/i,
+    });
+    fireEvent.click(trigger);
+
+    const form = container.querySelector<HTMLElement>(
+      '[data-privacy-glossary-form="true"]',
+    )!;
+    expect(form).not.toBeNull();
+    expect(form.querySelector(".w-24")).toBeNull();
+
+    const termInput = within(form).getByLabelText("Protected term");
+    const categorySelect = within(form).getByRole("combobox", {
+      name: "Select glossary category",
+    });
+    const addButton = within(form).getByRole("button", { name: "Add term" });
+
+    expect(categorySelect).toHaveClass("w-full");
+    expect(addButton).toBeDisabled();
+    expect(addButton).not.toHaveClass("ui-button-icon-compact");
+    expect(addButton).toHaveClass("disabled:bg-muted");
+
+    fireEvent.change(termInput, { target: { value: "Project Nightingale" } });
+    expect(addButton).toBeEnabled();
+    fireEvent.click(addButton);
+
+    await waitFor(() => {
+      expect(client.updateGlossary).toHaveBeenCalledWith([
+        { term: "Northstar", category: "COMPANY", whole_word: true },
+        {
+          term: "Project Nightingale",
+          category: "COMPANY",
+          whole_word: true,
+        },
+      ]);
+    });
+    expect(termInput).toHaveValue("");
   });
 });
 

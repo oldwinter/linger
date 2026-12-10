@@ -1238,7 +1238,7 @@ describe("Global search dialog", () => {
     ["library", /^Library/, `/t/${TENANT}/library`],
     ["moments", /^Moments/, `/t/${TENANT}/moments`],
     ["pulse", /^Moments/, `/t/${TENANT}/moments`],
-    ["ideas", /^Ideas/, `/t/${TENANT}/ideas`],
+    ["ideas", /^Ideas.*Sparks/, `/t/${TENANT}/ideas`],
     ["goals", /^Goals/, `/t/${TENANT}/goals`],
     ["meetings", /^Meetings/, `/t/${TENANT}/library?tab=meetings`],
     ["wiki", /^Wiki/, `/t/${TENANT}/library/wiki`],

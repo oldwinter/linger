@@ -164,7 +164,7 @@ export function PrimaryNavCustomizerDialog({
       size="md"
       title={t(m.customizeNavigationTitle)}
     >
-      <div className="space-y-4">
+      <div className="space-y-4 px-5 pt-1 pb-2">
         {ZONE_META.map(({ placement, heading }) => {
           const zoneItems = itemsByZone[placement];
           return (

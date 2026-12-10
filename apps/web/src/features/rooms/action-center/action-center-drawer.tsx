@@ -732,7 +732,7 @@ export function ActionCenterDrawer({
             const stopping = stoppingRoomIds.has(room.id);
             return (
               <li
-                className="rounded-xl border border-border bg-app-surface-soft/50 p-2.5 transition-colors hover:border-border-hover"
+                className="rounded-xl border border-border bg-app-surface-soft/50 p-3.5 transition-colors hover:border-border-hover"
                 key={room.id}
               >
                 <div className="flex items-start gap-2.5">
@@ -911,7 +911,7 @@ export function ActionCenterDrawer({
               const ago = workingDuration(task.completedAt, workingClock.now);
               return (
                 <li
-                  className="rounded-xl border border-(--app-status-success-border)/70 bg-(--app-status-success-surface)/40 p-2.5"
+                  className="rounded-xl border border-(--app-status-success-border)/70 bg-(--app-status-success-surface)/40 p-3.5"
                   key={task.taskId}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -966,7 +966,7 @@ export function ActionCenterDrawer({
 
   const drawer = (
     <div
-      className="fixed inset-0 z-50 flex justify-start md:pl-(--app-rail-width)"
+      className="action-center-backdrop fixed inset-0 z-50 flex justify-start"
       data-side="left"
       data-testid="action-center-backdrop"
     >
@@ -978,14 +978,14 @@ export function ActionCenterDrawer({
       <section
         aria-labelledby={titleId}
         aria-modal="true"
-        className="relative z-10 flex h-full w-full max-w-lg flex-col border-r border-border bg-card shadow-xl outline-none"
+        className="action-center-panel relative z-10 flex h-full w-full max-w-lg flex-col overflow-hidden border-r border-border bg-card shadow-2xl outline-none"
         data-side="left"
         data-testid="action-center-drawer"
         ref={dialogRef}
         role="dialog"
         tabIndex={-1}
       >
-        <header className="flex items-start justify-between gap-3 border-b border-border px-4 py-3.5">
+        <header className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
               <Icon
@@ -1000,7 +1000,7 @@ export function ActionCenterDrawer({
                 {t(m.title)}
               </h2>
             </div>
-            <p className="mt-0.5 text-xs text-app-muted">
+            <p className="mt-1 text-xs text-app-muted">
               {inbox.isLoading && isCompletelyEmpty
                 ? t(m.loadingInbox)
                 : isCompletelyEmpty
@@ -1019,7 +1019,7 @@ export function ActionCenterDrawer({
           </div>
           <button
             aria-label={t(m.closeDrawer)}
-            className="flex size-8 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+            className="flex size-7 shrink-0 items-center justify-center rounded-lg text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
             data-voice-close
             onClick={onClose}
             ref={closeButtonRef}
@@ -1032,7 +1032,7 @@ export function ActionCenterDrawer({
 
         <div
           aria-label={t(m.tabsLabel)}
-          className="flex items-center gap-1 overflow-x-auto border-b border-border bg-app-surface-soft/40 px-3 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          className="flex items-center gap-1 overflow-x-auto border-b border-border bg-app-surface-soft/40 px-5 py-2.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           role="tablist"
         >
           {tabs.map((tab, index) => {
@@ -1040,7 +1040,7 @@ export function ActionCenterDrawer({
             return (
               <button
                 aria-selected={selected}
-                className={`inline-flex min-h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 [@media(pointer:coarse)]:min-h-10 ${
+                className={`inline-flex min-h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10 ${
                   selected
                     ? "bg-card text-foreground shadow-xs ring-1 ring-border"
                     : "text-app-muted hover:bg-app-hover hover:text-foreground"
@@ -1072,7 +1072,7 @@ export function ActionCenterDrawer({
           })}
         </div>
 
-        <div className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto px-4 py-4">
+        <div className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto px-5 py-4">
           {actionStatus ? (
             <div
               aria-live="polite"
@@ -1262,13 +1262,13 @@ export function ActionCenterDrawer({
                           const markingRead = markingReadRoomIds.has(room.id);
                           return (
                             <li
-                              className="rounded-xl border border-border bg-card p-2.5 transition-colors hover:border-border-hover"
+                              className="rounded-xl border border-border bg-card p-3.5 transition-colors hover:border-border-hover"
                               key={room.id}
                             >
-                              <div className="flex items-start gap-2.5">
-                                <DrawerRoomAvatar room={room} />
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex flex-wrap items-center gap-1.5">
+                              <div className="flex items-center justify-between gap-3">
+                                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                  <DrawerRoomAvatar room={room} />
+                                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                                     <span className="truncate text-sm font-medium text-foreground">
                                       {name}
                                     </span>
@@ -1290,45 +1290,6 @@ export function ActionCenterDrawer({
                                       </StatusPill>
                                     ) : null}
                                   </div>
-                                  {failed && failedRun ? (
-                                    <div className="mt-1.5">
-                                      <RuntimeFailureDiagnosticsDetails
-                                        agentDisplayName={
-                                          failedRun.agent_display_name
-                                        }
-                                        attemptCount={failedRun.attempt_count}
-                                        compact
-                                        failedAt={failedRun.failed_at}
-                                        failure={failedRun.failure}
-                                        latestActivity={
-                                          failedRun.latest_activity
-                                        }
-                                        onViewLogs={() =>
-                                          handleOpenFailedRunLogs(
-                                            failedRun,
-                                            roomChatHref(tenantId, room),
-                                          )
-                                        }
-                                        roomId={failedRun.room_id}
-                                        roomName={name}
-                                        runId={failedRun.run_id}
-                                        statusRoomId={failedRun.status_room_id}
-                                        statusRoomName={
-                                          failedRun.status_room_name
-                                        }
-                                        visibilityKind={
-                                          failedRun.visibility_kind
-                                        }
-                                        visibilityTitle={
-                                          failedRun.visibility_title
-                                        }
-                                      />
-                                    </div>
-                                  ) : (
-                                    <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                                      {preview}
-                                    </p>
-                                  )}
                                 </div>
                                 <div className="flex shrink-0 items-center gap-1.5">
                                   {canMarkRead ? (
@@ -1363,8 +1324,39 @@ export function ActionCenterDrawer({
                                   </Link>
                                 </div>
                               </div>
+                              {failed && failedRun ? (
+                                <div className="mt-3">
+                                  <RuntimeFailureDiagnosticsDetails
+                                    agentDisplayName={
+                                      failedRun.agent_display_name
+                                    }
+                                    attemptCount={failedRun.attempt_count}
+                                    compact
+                                    failedAt={failedRun.failed_at}
+                                    failure={failedRun.failure}
+                                    latestActivity={failedRun.latest_activity}
+                                    onViewLogs={() =>
+                                      handleOpenFailedRunLogs(
+                                        failedRun,
+                                        roomChatHref(tenantId, room),
+                                      )
+                                    }
+                                    roomId={failedRun.room_id}
+                                    roomName={name}
+                                    runId={failedRun.run_id}
+                                    statusRoomId={failedRun.status_room_id}
+                                    statusRoomName={failedRun.status_room_name}
+                                    visibilityKind={failedRun.visibility_kind}
+                                    visibilityTitle={failedRun.visibility_title}
+                                  />
+                                </div>
+                              ) : (
+                                <p className="mt-1.5 truncate text-xs text-muted-foreground">
+                                  {preview}
+                                </p>
+                              )}
                               {threads.length > 0 ? (
-                                <ul className="mt-2 space-y-1.5 border-t border-border/60 pt-2 pl-4">
+                                <ul className="mt-3 space-y-2 border-t border-border/60 pt-2.5 pl-3">
                                   {threads.map((child) => {
                                     const childName = roomDisplayName(
                                       child.room,
@@ -1379,11 +1371,11 @@ export function ActionCenterDrawer({
                                     );
                                     return (
                                       <li
-                                        className="flex items-start justify-between gap-2 rounded-lg bg-app-surface-soft/50 px-2.5 py-1.5"
+                                        className="rounded-lg bg-app-surface-soft/50 px-3 py-2"
                                         key={child.room.id}
                                       >
-                                        <div className="min-w-0 flex-1">
-                                          <div className="flex flex-wrap items-center gap-1.5">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                                             <StatusPill tone="neutral">
                                               {t(m.threadBadge)}
                                             </StatusPill>
@@ -1403,107 +1395,104 @@ export function ActionCenterDrawer({
                                               </StatusPill>
                                             ) : null}
                                           </div>
-                                          {child.failed && child.failedRun ? (
-                                            <div className="mt-1.5">
-                                              <RuntimeFailureDiagnosticsDetails
-                                                agentDisplayName={
-                                                  child.failedRun
-                                                    .agent_display_name
-                                                }
-                                                attemptCount={
-                                                  child.failedRun.attempt_count
-                                                }
-                                                compact
-                                                failedAt={
-                                                  child.failedRun.failed_at
-                                                }
-                                                failure={
-                                                  child.failedRun.failure
-                                                }
-                                                latestActivity={
-                                                  child.failedRun
-                                                    .latest_activity
-                                                }
-                                                onViewLogs={() =>
-                                                  handleOpenFailedRunLogs(
-                                                    child.failedRun!,
-                                                    roomChatHref(
-                                                      tenantId,
-                                                      child.room,
-                                                    ),
+                                          <div className="flex shrink-0 items-center gap-1.5">
+                                            {childCanMarkRead ? (
+                                              <button
+                                                aria-label={t(
+                                                  m.markAsReadAria,
+                                                  {
+                                                    name: childName,
+                                                  },
+                                                )}
+                                                className="inline-flex min-h-8 shrink-0 items-center rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 [@media(pointer:coarse)]:min-h-10"
+                                                disabled={childMarking}
+                                                onClick={() =>
+                                                  void handleMarkRoomRead(
+                                                    child.room,
                                                   )
                                                 }
-                                                roomId={child.failedRun.room_id}
-                                                roomName={childName}
-                                                runId={child.failedRun.run_id}
-                                                statusRoomId={
-                                                  child.failedRun.status_room_id
-                                                }
-                                                statusRoomName={
-                                                  child.failedRun
-                                                    .status_room_name
-                                                }
-                                                visibilityKind={
-                                                  child.failedRun
-                                                    .visibility_kind
-                                                }
-                                                visibilityTitle={
-                                                  child.failedRun
-                                                    .visibility_title
-                                                }
-                                              />
-                                            </div>
-                                          ) : null}
-                                        </div>
-                                        <div className="flex shrink-0 items-center gap-1.5">
-                                          {childCanMarkRead ? (
-                                            <button
-                                              aria-label={t(m.markAsReadAria, {
+                                                type="button"
+                                              >
+                                                {childMarking
+                                                  ? t(m.markingAsRead)
+                                                  : t(m.markAsRead)}
+                                              </button>
+                                            ) : null}
+                                            <Link
+                                              aria-label={t(m.openRoomAria, {
                                                 name: childName,
                                               })}
-                                              className="inline-flex min-h-8 shrink-0 items-center rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 [@media(pointer:coarse)]:min-h-10"
-                                              disabled={childMarking}
-                                              onClick={() =>
-                                                void handleMarkRoomRead(
-                                                  child.room,
+                                              className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10"
+                                              onClick={() => {
+                                                if (
+                                                  child.failed &&
+                                                  child.failedRun
+                                                ) {
+                                                  handleOpenFailedRunLogs(
+                                                    child.failedRun,
+                                                  );
+                                                } else {
+                                                  handleRoomJump();
+                                                }
+                                              }}
+                                              to={roomChatHref(
+                                                tenantId,
+                                                child.room,
+                                              )}
+                                            >
+                                              <span>{t(m.openRoom)}</span>
+                                              <Icon
+                                                icon={ArrowRight01Icon}
+                                                size={12}
+                                              />
+                                            </Link>
+                                          </div>
+                                        </div>
+                                        {child.failed && child.failedRun ? (
+                                          <div className="mt-2">
+                                            <RuntimeFailureDiagnosticsDetails
+                                              agentDisplayName={
+                                                child.failedRun
+                                                  .agent_display_name
+                                              }
+                                              attemptCount={
+                                                child.failedRun.attempt_count
+                                              }
+                                              compact
+                                              failedAt={
+                                                child.failedRun.failed_at
+                                              }
+                                              failure={child.failedRun.failure}
+                                              latestActivity={
+                                                child.failedRun.latest_activity
+                                              }
+                                              onViewLogs={() =>
+                                                handleOpenFailedRunLogs(
+                                                  child.failedRun!,
+                                                  roomChatHref(
+                                                    tenantId,
+                                                    child.room,
+                                                  ),
                                                 )
                                               }
-                                              type="button"
-                                            >
-                                              {childMarking
-                                                ? t(m.markingAsRead)
-                                                : t(m.markAsRead)}
-                                            </button>
-                                          ) : null}
-                                          <Link
-                                            aria-label={t(m.openRoomAria, {
-                                              name: childName,
-                                            })}
-                                            className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10"
-                                            onClick={() => {
-                                              if (
-                                                child.failed &&
-                                                child.failedRun
-                                              ) {
-                                                handleOpenFailedRunLogs(
-                                                  child.failedRun,
-                                                );
-                                              } else {
-                                                handleRoomJump();
+                                              roomId={child.failedRun.room_id}
+                                              roomName={childName}
+                                              runId={child.failedRun.run_id}
+                                              statusRoomId={
+                                                child.failedRun.status_room_id
                                               }
-                                            }}
-                                            to={roomChatHref(
-                                              tenantId,
-                                              child.room,
-                                            )}
-                                          >
-                                            <span>{t(m.openRoom)}</span>
-                                            <Icon
-                                              icon={ArrowRight01Icon}
-                                              size={12}
+                                              statusRoomName={
+                                                child.failedRun.status_room_name
+                                              }
+                                              visibilityKind={
+                                                child.failedRun.visibility_kind
+                                              }
+                                              visibilityTitle={
+                                                child.failedRun.visibility_title
+                                              }
                                             />
-                                          </Link>
-                                        </div>
+                                          </div>
+                                        ) : null}
                                       </li>
                                     );
                                   })}

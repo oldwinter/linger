@@ -1,0 +1,177 @@
+package dev.oldwinter.lingerx.ui.theme
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import dev.oldwinter.lingerx.FoldableShellKind
+import dev.oldwinter.lingerx.core.AppRoute
+import dev.oldwinter.lingerx.core.RootTab
+import dev.oldwinter.lingerx.core.SettingsDetailSection
+import dev.oldwinter.lingerx.resolveFoldableShellKind
+import dev.oldwinter.lingerx.resolveNavigationRailTab
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TownAdaptiveTest {
+
+    @Test
+    fun narrowCoverScreen_usesCompactChromeWithTighterMargins() {
+        val layout = computeTownAdaptiveLayout(windowWidthDp = 340f, windowHeightDp = 830f)
+        assertEquals(TownWidthClass.NARROW, layout.widthClass)
+        assertTrue(layout.isNarrowCover)
+        assertFalse(layout.useNavRail)
+        assertEquals(0.dp, layout.navRailWidth)
+        assertFalse(layout.supportsTwoPane)
+        assertEquals(12.dp, layout.pageHorizontalPadding)
+        assertEquals(1, layout.gridColumns)
+        assertEquals(TownFoldPosture.FLAT, layout.posture)
+    }
+
+    @Test
+    fun standardPhone_keepsBottomBarAndSinglePane() {
+        val layout = computeTownAdaptiveLayout(windowWidthDp = 390f, windowHeightDp = 844f)
+        assertEquals(TownWidthClass.COMPACT, layout.widthClass)
+        assertFalse(layout.isNarrowCover)
+        assertFalse(layout.useNavRail)
+        assertFalse(layout.supportsTwoPane)
+        assertEquals(16.dp, layout.pageHorizontalPadding)
+        assertEquals(1, layout.gridColumns)
+    }
+
+    @Test
+    fun mediumNarrowSplit_enablesNavRailWithoutCrampedTwoPane() {
+        val layout = computeTownAdaptiveLayout(windowWidthDp = 620f, windowHeightDp = 800f)
+        assertEquals(TownWidthClass.MEDIUM, layout.widthClass)
+        assertTrue(layout.useNavRail)
+        assertEquals(68.dp, layout.navRailWidth)
+        assertFalse(layout.supportsTwoPane)
+        assertEquals(20.dp, layout.pageHorizontalPadding)
+        assertEquals(2, layout.gridColumns)
+    }
+
+    @Test
+    fun unfoldedBookFoldableFlat_enablesNavRailAndProportionalTwoPane() {
+        val zFold = computeTownAdaptiveLayout(windowWidthDp = 690f, windowHeightDp = 828f)
+        assertEquals(TownWidthClass.MEDIUM, zFold.widthClass)
+        assertTrue(zFold.useNavRail)
+        assertTrue(zFold.supportsTwoPane)
+        assertFalse(zFold.hingeAlignedSplit)
+        assertTrue(zFold.masterPaneWidth in 264.dp..344.dp)
+
+        val pixelFold = computeTownAdaptiveLayout(windowWidthDp = 800f, windowHeightDp = 820f)
+        assertEquals(TownWidthClass.MEDIUM, pixelFold.widthClass)
+        assertTrue(pixelFold.supportsTwoPane)
+        assertTrue(pixelFold.masterPaneWidth in 264.dp..344.dp)
+    }
+
+    @Test
+    fun bookPostureWithVerticalHinge_snapsSplitExactlyToHingeBounds() {
+        val hinge = TownHingeSnapshot(
+            orientation = TownHingeOrientation.VERTICAL,
+            state = TownHingeState.HALF_OPENED,
+            isSeparating = true,
+            startDp = 404f,
+            sizeDp = 12f,
+        )
+        val layout = computeTownAdaptiveLayout(windowWidthDp = 820f, windowHeightDp = 740f, hinge = hinge)
+        assertEquals(TownFoldPosture.BOOK, layout.posture)
+        assertTrue(layout.isBookPosture)
+        assertTrue(layout.supportsTwoPane)
+        assertTrue(layout.hingeAlignedSplit)
+        assertEquals((404f - 68f).dp, layout.masterPaneWidth)
+        assertEquals(12.dp, layout.paneDividerWidth)
+        assertEquals(404.dp, layout.fullWindowSplitStart)
+        assertEquals(12.dp, layout.fullWindowHingeGap)
+        assertNull(layout.tabletopTopHeight)
+    }
+
+    @Test
+    fun tabletopPostureWithHorizontalHalfOpenedHinge_computesTopHalfAndGap() {
+        val hinge = TownHingeSnapshot(
+            orientation = TownHingeOrientation.HORIZONTAL,
+            state = TownHingeState.HALF_OPENED,
+            isSeparating = true,
+            startDp = 410f,
+            sizeDp = 14f,
+        )
+        val layout = computeTownAdaptiveLayout(windowWidthDp = 760f, windowHeightDp = 834f, hinge = hinge)
+        assertEquals(TownFoldPosture.TABLETOP, layout.posture)
+        assertTrue(layout.isTabletop)
+        assertEquals(410.dp, layout.tabletopTopHeight)
+        assertEquals(14.dp, layout.tabletopHingeGap)
+        assertNull(layout.fullWindowSplitStart)
+    }
+
+    @Test
+    fun horizontalFlatFold_doesNotEnterTabletopMode() {
+        val hinge = TownHingeSnapshot(
+            orientation = TownHingeOrientation.HORIZONTAL,
+            state = TownHingeState.FLAT,
+            isSeparating = false,
+            startDp = 410f,
+            sizeDp = 0f,
+        )
+        val layout = computeTownAdaptiveLayout(windowWidthDp = 390f, windowHeightDp = 844f, hinge = hinge)
+        assertEquals(TownFoldPosture.FLAT, layout.posture)
+        assertFalse(layout.isTabletop)
+        assertNull(layout.tabletopTopHeight)
+    }
+
+    @Test
+    fun expandedTriFoldAndTablet_usesWiderRailAndMargins() {
+        val layout = computeTownAdaptiveLayout(windowWidthDp = 1024f, windowHeightDp = 768f)
+        assertEquals(TownWidthClass.EXPANDED, layout.widthClass)
+        assertTrue(layout.useNavRail)
+        assertEquals(76.dp, layout.navRailWidth)
+        assertTrue(layout.supportsTwoPane)
+        assertEquals(24.dp, layout.pageHorizontalPadding)
+        assertEquals(2, layout.gridColumns)
+    }
+
+    @Test
+    fun chatBubbleMaxWidth_scalesProportionallyAndClampsSafely() {
+        assertEquals(260f, TownAdaptiveLayout.chatBubbleMaxWidth(320.dp).value, 0.05f)
+        assertEquals(280.8f, TownAdaptiveLayout.chatBubbleMaxWidth(390.dp).value, 0.05f)
+        assertEquals(360f, TownAdaptiveLayout.chatBubbleMaxWidth(500.dp).value, 0.05f)
+        assertEquals(520f, TownAdaptiveLayout.chatBubbleMaxWidth(840.dp).value, 0.05f)
+    }
+
+    @Test
+    fun themeSidebarTokens_matchDesignMdSpec() {
+        assertEquals(Color(0xFFF3F3EE), TownLightColors.sidebar)
+        assertEquals(Color(0xFF191917), TownDarkColors.sidebar)
+    }
+
+    @Test
+    fun foldableShellKindAndRailTab_routeAllDestinationsConsistently() {
+        assertEquals(FoldableShellKind.IMMERSIVE, resolveFoldableShellKind(AppRoute.Connect, true))
+        assertEquals(FoldableShellKind.IMMERSIVE, resolveFoldableShellKind(AppRoute.Voice("r1", "Room", "a1"), true))
+        assertEquals(FoldableShellKind.ROOMS_TWO_PANE, resolveFoldableShellKind(AppRoute.Main(RootTab.ROOMS), true))
+        assertEquals(FoldableShellKind.ROOMS_TWO_PANE, resolveFoldableShellKind(AppRoute.RoomChat("r1"), true))
+        assertEquals(FoldableShellKind.ROOMS_TWO_PANE, resolveFoldableShellKind(AppRoute.RoomInspector("r1"), true))
+        assertEquals(FoldableShellKind.ROOMS_TWO_PANE, resolveFoldableShellKind(AppRoute.RunWatch("r1", "run1", fromChat = true), true))
+        assertEquals(FoldableShellKind.LIVE_RUN_TWO_PANE, resolveFoldableShellKind(AppRoute.RunWatch("r1", "run1", fromChat = false), true))
+        assertEquals(FoldableShellKind.MORE_TWO_PANE, resolveFoldableShellKind(AppRoute.Main(RootTab.MORE), true))
+        assertEquals(FoldableShellKind.MORE_TWO_PANE, resolveFoldableShellKind(AppRoute.SettingsDetail(SettingsDetailSection.RULES), true))
+        assertEquals(FoldableShellKind.TERMINALS_TWO_PANE, resolveFoldableShellKind(AppRoute.Terminals, true))
+        assertEquals(FoldableShellKind.TERMINALS_TWO_PANE, resolveFoldableShellKind(AppRoute.TerminalDetail("term1"), true))
+        assertEquals(
+            FoldableShellKind.LIBRARY_DOC_TWO_PANE,
+            resolveFoldableShellKind(AppRoute.DocumentReader("d1", "Doc", AppRoute.Main(RootTab.LIBRARY)), true),
+        )
+        assertEquals(
+            FoldableShellKind.SINGLE_PANE,
+            resolveFoldableShellKind(AppRoute.DocumentReader("d1", "Doc", AppRoute.RoomInspector("r1")), true),
+        )
+        assertEquals(FoldableShellKind.SINGLE_PANE, resolveFoldableShellKind(AppRoute.RoomChat("r1"), false))
+
+        assertEquals(RootTab.ROOMS, resolveNavigationRailTab(AppRoute.RoomChat("r1"), RootTab.LIVE))
+        assertEquals(RootTab.ROOMS, resolveNavigationRailTab(AppRoute.RunWatch("r1", "run1", fromChat = true), RootTab.LIVE))
+        assertEquals(RootTab.LIVE, resolveNavigationRailTab(AppRoute.RunWatch("r1", "run1", fromChat = false), RootTab.ROOMS))
+        assertEquals(RootTab.MORE, resolveNavigationRailTab(AppRoute.SettingsDetail(SettingsDetailSection.EDGE_AI), RootTab.ROOMS))
+        assertEquals(RootTab.LIBRARY, resolveNavigationRailTab(AppRoute.Search(RootTab.LIBRARY, "foo"), RootTab.ROOMS))
+        assertEquals(RootTab.ROOMS, resolveNavigationRailTab(AppRoute.DocumentReader("d1", "", AppRoute.RoomInspector("r1")), RootTab.LIBRARY))
+    }
+}

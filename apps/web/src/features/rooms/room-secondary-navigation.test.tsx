@@ -786,7 +786,7 @@ describe("sidebar room face", () => {
     );
     const lead = screen
       .getByRole("link", { name: "room-faces" })
-      .querySelector("[data-position='lead'] [aria-label]");
+      .querySelector(".room-avatar-tile [aria-label]");
     expect(lead).toHaveAttribute("aria-label", "Codex avatar");
   });
 });
@@ -1663,6 +1663,9 @@ describe("Room navigation pins", () => {
     }));
     const server = new TeamHubTestServer()
       .on("GET", "/v0/me", () => ({ actors: [jenny] }))
+      .on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+        items: [],
+      }))
       .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({ items: [] }))
       .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
         items: [
@@ -1709,6 +1712,9 @@ describe("Room navigation pins", () => {
     };
     const server = new TeamHubTestServer()
       .on("GET", "/v0/me", () => ({ actors: [jenny] }))
+      .on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+        items: [],
+      }))
       .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({ items: [] }))
       .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
         items: [
@@ -1884,6 +1890,9 @@ describe("Room navigation pins", () => {
     };
     const server = new TeamHubTestServer()
       .on("GET", "/v0/me", () => ({ actors: [jenny] }))
+      .on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+        items: [],
+      }))
       .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({ items: [] }))
       .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
         items: [

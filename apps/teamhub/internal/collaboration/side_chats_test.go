@@ -93,6 +93,68 @@ func TestBuildSideChatRecapBody(t *testing.T) {
 			t.Fatalf("err = %v, want ErrSideChatEmpty", err)
 		}
 	})
+
+	t.Run("btw side cabin never leaks private title or deep link", func(t *testing.T) {
+		btwCabin := store.Room{
+			ID:           "room_btw_secret",
+			TenantID:     "tenant_1",
+			Name:         "Secret salary question",
+			SideChatKind: "btw",
+		}
+		body, err := buildSideChatRecapBody(btwCabin, "  Focus on the executive summary first.  ", nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if body != "Focus on the executive summary first." {
+			t.Fatalf("btw recap body = %q, want exact summary without link", body)
+		}
+		for _, forbidden := range []string{"room_btw_secret", "Secret salary question", "/rooms/", "](", "Recap from"} {
+			if strings.Contains(body, forbidden) {
+				t.Fatalf("btw recap body leaked %q: %q", forbidden, body)
+			}
+		}
+
+		recentDesc := []store.ListRecentSideChatMessagesForRecapRow{
+			{Body: "Lead with the top three risks.", AuthorKind: "agent", AuthorDisplayName: "Linger"},
+			{Body: "Private draft prompt", AuthorKind: "human", AuthorDisplayName: "Alice"},
+		}
+		autoBody, err := buildSideChatRecapBody(btwCabin, "", recentDesc)
+		if err != nil {
+			t.Fatalf("unexpected auto btw recap error: %v", err)
+		}
+		if autoBody != "Lead with the top three risks." {
+			t.Fatalf("auto btw recap body = %q, want plain agent reply", autoBody)
+		}
+		if strings.Contains(autoBody, "room_btw_secret") || strings.Contains(autoBody, "Secret salary question") || strings.Contains(autoBody, "/rooms/") {
+			t.Fatalf("auto btw recap body leaked private cabin link: %q", autoBody)
+		}
+	})
+}
+
+func TestSideChatSummaryModelZeroesUnreadWhenMuted(t *testing.T) {
+	t.Parallel()
+	summary := sideChatSummaryModel(sideChatSummaryRow{
+		ID:                 "room_btw_1",
+		TenantID:           "tenant_1",
+		SideChatOfRoomID:   "room_group_1",
+		SideChatKind:       "btw",
+		MemoryExcluded:     true,
+		MuteNotifications:  true,
+		Title:              defaultBtwSideCabinTitle,
+		UnreadMessageCount: 7,
+	})
+	if summary.UnreadMessageCount != 0 {
+		t.Fatalf("muted /btw summary unread_message_count = %d, want 0", summary.UnreadMessageCount)
+	}
+	if summary.SideChatKind == nil || string(*summary.SideChatKind) != "btw" {
+		t.Fatalf("unexpected side_chat_kind: %+v", summary.SideChatKind)
+	}
+	if summary.MemoryExcluded == nil || !*summary.MemoryExcluded {
+		t.Fatalf("expected memory_excluded=true")
+	}
+	if summary.MuteNotifications == nil || !*summary.MuteNotifications {
+		t.Fatalf("expected mute_notifications=true")
+	}
 }
 
 func TestIsValidReasoningEffortOverride(t *testing.T) {

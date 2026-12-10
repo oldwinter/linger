@@ -102,84 +102,108 @@ describe("Room navigation", () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
-  it("opens global search from both the primary rail and Room navigation", async () => {
+  it("keeps the primary rail free of Search on Room routes and opens search from the top bar and Room navigation", async () => {
     const fixture = await navigationFixture();
     const onOpenSearch = vi.fn();
-    renderNavigation(
-      fixture,
-      new QueryClient(),
-      undefined,
-      undefined,
-      onOpenSearch,
-    );
-    const primary = screen.getByRole("navigation", {
-      name: "Primary navigation",
-    });
-    const navigation = screen.getByRole("navigation", {
-      name: "Room navigation",
-    });
-    const railSearch = within(primary).getByRole("button", { name: "Search" });
-    expect(railSearch).toHaveAttribute("aria-keyshortcuts", "Control+k Meta+k");
-    expect(railSearch).toHaveAttribute(
-      "title",
-      expect.stringMatching(/Search \((⌘K|Ctrl K)\)/),
-    );
-    expect(
-      railSearch.querySelector(".primary-navigation-label"),
-    ).toHaveTextContent("Search");
-    expect(railSearch.querySelector("kbd")).toBeNull();
-    expect(railSearch.querySelector("svg.room-rail-glyph")).not.toBeNull();
-    fireEvent.click(railSearch);
-    expect(onOpenSearch).toHaveBeenCalledTimes(1);
+    const topBarHost = document.createElement("div");
+    document.body.appendChild(topBarHost);
+    try {
+      renderNavigation(
+        fixture,
+        new QueryClient(),
+        undefined,
+        undefined,
+        onOpenSearch,
+        undefined,
+        topBarHost,
+      );
+      const primary = screen.getByRole("navigation", {
+        name: "Primary navigation",
+      });
+      const navigation = screen.getByRole("navigation", {
+        name: "Room navigation",
+      });
+      expect(
+        within(primary).queryByRole("button", { name: "Search" }),
+      ).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
-    expect(railSearch.querySelector("kbd")).toHaveTextContent(/⌘K|Ctrl K/);
-    fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
-    expect(railSearch.querySelector("kbd")).toBeNull();
+      const topBarSearch = within(topBarHost).getByTestId(
+        "topbar-search-button",
+      );
+      expect(topBarSearch).toHaveAttribute(
+        "aria-keyshortcuts",
+        "Control+k Meta+k",
+      );
+      expect(topBarSearch).toHaveAttribute(
+        "title",
+        expect.stringMatching(/Search \((⌘K|Ctrl K)\)/),
+      );
+      expect(topBarSearch.querySelector("kbd")).toHaveTextContent(/⌘K|Ctrl K/);
+      fireEvent.click(topBarSearch);
+      expect(onOpenSearch).toHaveBeenCalledTimes(1);
 
-    const search = within(navigation).getByRole("button", { name: "Search" });
-    expect(search).toHaveAttribute("aria-keyshortcuts", "Control+k Meta+k");
-    expect(search).toHaveAttribute(
-      "title",
-      expect.stringMatching(/Search \((⌘K|Ctrl K)\)/),
-    );
-    fireEvent.click(search);
-    expect(onOpenSearch).toHaveBeenCalledTimes(2);
-    expect(
-      within(primary)
-        .getAllByRole("link")
-        .map((link) => link.getAttribute("aria-label")),
-    ).toEqual([
-      "Messages",
-      "Library",
-      "Pulse",
-      "Wiki",
-      "Dashboard",
-      "Connectors",
-    ]);
-    expect(
-      within(navigation).getByRole("button", { name: "Pocket Notes" }),
-    ).toBeVisible();
+      const search = within(navigation).getByRole("button", { name: "Search" });
+      expect(search).toHaveAttribute("aria-keyshortcuts", "Control+k Meta+k");
+      expect(search).toHaveAttribute(
+        "title",
+        expect.stringMatching(/Search \((⌘K|Ctrl K)\)/),
+      );
+      fireEvent.click(search);
+      expect(onOpenSearch).toHaveBeenCalledTimes(2);
+      expect(
+        within(primary)
+          .getAllByRole("link")
+          .map((link) => link.getAttribute("aria-label")),
+      ).toEqual([
+        "Messages",
+        "Library",
+        "Pulse",
+        "Wiki",
+        "Dashboard",
+        "Connectors",
+      ]);
+      expect(
+        within(navigation).getByRole("button", { name: "Pocket Notes" }),
+      ).toBeVisible();
+    } finally {
+      topBarHost.remove();
+    }
   });
 
-  it("keeps the Search trigger in the primary rail on non-Room routes and shows its shortcut when expanded", async () => {
+  it("keeps the mobile drawer Search trigger on non-Room routes and exposes Search in the web top bar", async () => {
     const fixture = await navigationFixture();
     const onOpenSearch = vi.fn();
-    renderNavigation(
-      fixture,
-      new QueryClient(),
-      `/t/${fixture.tenant.id}/apps`,
-      undefined,
-      onOpenSearch,
-    );
-    const primary = screen.getByRole("navigation", {
-      name: "Primary navigation",
-    });
-    const railSearch = within(primary).getByRole("button", { name: "Search" });
-    expect(railSearch).toBeVisible();
-    expect(railSearch.querySelector("kbd")).toHaveTextContent(/⌘K|Ctrl K/);
-    fireEvent.click(railSearch);
-    expect(onOpenSearch).toHaveBeenCalledTimes(1);
+    const topBarHost = document.createElement("div");
+    document.body.appendChild(topBarHost);
+    try {
+      renderNavigation(
+        fixture,
+        new QueryClient(),
+        `/t/${fixture.tenant.id}/apps`,
+        undefined,
+        onOpenSearch,
+        undefined,
+        topBarHost,
+      );
+      const primary = screen.getByRole("navigation", {
+        name: "Primary navigation",
+      });
+      const railSearch = within(primary).getByRole("button", {
+        name: "Search",
+      });
+      expect(railSearch).toBeVisible();
+      expect(railSearch.querySelector("kbd")).toHaveTextContent(/⌘K|Ctrl K/);
+      fireEvent.click(railSearch);
+      expect(onOpenSearch).toHaveBeenCalledTimes(1);
+
+      const topBarSearch = within(topBarHost).getByTestId(
+        "topbar-search-button",
+      );
+      fireEvent.click(topBarSearch);
+      expect(onOpenSearch).toHaveBeenCalledTimes(2);
+    } finally {
+      topBarHost.remove();
+    }
   });
 
   it("toggles the primary sidebar without changing the current Room", async () => {
@@ -261,7 +285,8 @@ describe("Room navigation", () => {
       );
       expect(headerToggleSlot).not.toBeNull();
       expect(headerToggleSlot).toHaveAttribute("data-desktop-no-drag");
-      // Desktop keeps Search in the primary rail and removes the duplicate full-width row above Linger.
+      // Desktop moves Search into the unified top controls beside Back/Forward
+      // and removes it from both the primary rail and the Room list row.
       expect(
         within(
           screen.getByRole("navigation", { name: "Room navigation" }),
@@ -270,8 +295,9 @@ describe("Room navigation", () => {
       expect(
         within(
           screen.getByRole("navigation", { name: "Primary navigation" }),
-        ).getByRole("button", { name: "Search" }),
-      ).toBeVisible();
+        ).queryByRole("button", { name: "Search" }),
+      ).toBeNull();
+      expect(screen.getByTestId("topbar-search-button")).toBeVisible();
       const toggle = screen.getByTestId("chat-list-toggle");
       // Even without a shell portal host, the toggle renders after both
       // sidebar drag regions so Chromium's DOM-order draggable region pass
@@ -1516,6 +1542,7 @@ function renderNavigation(
   anotherMeRoomId?: string,
   onOpenSearch?: () => void,
   onCloseMobile: () => void = vi.fn(),
+  webTopBarHost?: HTMLElement | null,
 ) {
   const navigation = (
     <>
@@ -1529,6 +1556,7 @@ function renderNavigation(
         onCreateRoom={vi.fn()}
         rooms={fixture.rooms}
         tenant={fixture.tenant}
+        webTopBarHost={webTopBarHost}
       />
       <LocationProbe />
     </>

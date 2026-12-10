@@ -11,7 +11,8 @@ import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 
 import {
   defaultReminderLocalValue,
@@ -35,7 +36,8 @@ interface TodoRow {
  */
 export function MeetingRemindersPage() {
   const { client } = useTeamHubRuntime();
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const entryId = useSearchParams()[0].get("entry") ?? "";
   const meetings = useMeetings(tenantId);
@@ -51,7 +53,9 @@ export function MeetingRemindersPage() {
     queryKey: ["teamhub", tenantId, "personal-memory", listed?.id],
   });
   const anotherMe = useQuery(anotherMeQueryOptions(client, tenantId));
-  const label = listed ? meetingReminderLabel(listed) : t(m.meetingFallback);
+  const label = listed
+    ? meetingReminderLabel(listed, t, locale)
+    : t(m.meetingFallback);
   const todos = useMemo(
     () => (selected.data ? meetingTodoTexts(selected.data.content) : []),
     [selected.data],
@@ -96,7 +100,7 @@ export function MeetingRemindersPage() {
             params: { path: { roomId } },
             body: {
               name: reminderName(row.text),
-              instruction: reminderInstruction(label, row.text),
+              instruction: reminderInstruction(label, row.text, t),
               mention_actor_id: actorId,
               cadence: { kind: "once", timezone, run_at: runAt },
             },
@@ -177,7 +181,7 @@ export function MeetingRemindersPage() {
                   ) : saved ? (
                     <p className="text-sm text-muted-foreground">
                       {t(m.reminderSetFor, {
-                        when: formatReminderWhen(row.when),
+                        when: formatReminderWhen(row.when, locale),
                       })}
                     </p>
                   ) : (

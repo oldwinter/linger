@@ -130,4 +130,56 @@ describe("Up next", () => {
       screen.getByRole("link", { name: "Back to Library" }),
     ).toHaveAttribute("href", "/t/tenant-northstar/library");
   });
+
+  it("reads upcoming calendar events from briefing-context even when there are no recorded meetings", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/memory", () => ({ items: [] }))
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/voice-companion/briefing-context",
+        () => ({
+          away_recap: [],
+          calendar_events: [
+            {
+              title: "Architecture Sync",
+              start_time: new Date(2026, 9, 1, 16, 30, 0).toISOString(),
+              location: "Room 4B",
+              notes: "Review local mesh failover",
+            },
+            {
+              title: "Release Retrospective",
+              start_time: new Date(2026, 9, 2, 10, 0, 0).toISOString(),
+            },
+          ],
+          generated_at: new Date(2026, 9, 1, 16, 0, 0).toISOString(),
+          look_around_highlights: [],
+          meeting_follow_ups: [],
+          pocket_notes: [],
+        }),
+      );
+    const router = createMemoryRouter(
+      [{ element: <UpNextPage />, path: "/t/:tenantId/library/up-next" }],
+      { initialEntries: ["/t/tenant-northstar/library/up-next"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("30:00")).toBeVisible();
+    expect(screen.getByText("Architecture Sync is next.")).toBeVisible();
+    expect(screen.getAllByText("Location: Room 4B").length).toBeGreaterThan(0);
+    expect(screen.getByText("Release Retrospective")).toBeVisible();
+    expect(
+      screen.queryByRole("link", { name: "Open this meeting" }),
+    ).toBeNull();
+  });
 });

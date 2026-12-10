@@ -1,5 +1,7 @@
 import type {
   LocalModelsView,
+  LocalMultimodalEngineView,
+  LocalMultimodalModelView,
   LocalMultimodalStatusView,
 } from "./local-models-queries";
 
@@ -58,6 +60,10 @@ export interface UnifiedMultimodalBudget {
   readonly multimodalPercent: number;
   readonly hostReservePercent: number;
   readonly liveConnected: boolean;
+  readonly managementAvailable: boolean;
+  readonly platformSupported: boolean;
+  readonly retrievalActive: boolean;
+  readonly retrievalEstimatedBytes: number;
   readonly activeLeases: number;
   readonly exclusiveActive: boolean;
   readonly queuedWaiters: number;
@@ -65,6 +71,11 @@ export interface UnifiedMultimodalBudget {
   readonly yieldedModels: readonly string[];
   readonly imageRuntime: MultimodalRuntimeLiveState | null;
   readonly videoRuntime: MultimodalRuntimeLiveState | null;
+  readonly enginesById: Readonly<
+    Partial<Record<LocalMultimodalEngineView["id"], LocalMultimodalEngineView>>
+  >;
+  readonly modelsById: Readonly<Record<string, LocalMultimodalModelView>>;
+  readonly retrievalModels: readonly LocalMultimodalModelView[];
   readonly imagePresets: readonly [
     MultimodalPresetBudget,
     MultimodalPresetBudget,
@@ -158,6 +169,31 @@ export function computeUnifiedMultimodalBudget(
   const liveArbiter = liveConnected ? liveStatus?.arbiter : undefined;
   const liveImage = liveConnected ? liveStatus?.image : undefined;
   const liveVideo = liveConnected ? liveStatus?.video : undefined;
+  const managementAvailable = Boolean(
+    liveConnected && liveStatus?.management_available,
+  );
+  const platformSupported = liveConnected
+    ? (liveStatus?.platform_supported ?? true)
+    : true;
+
+  const enginesById: Partial<
+    Record<LocalMultimodalEngineView["id"], LocalMultimodalEngineView>
+  > = {};
+  if (liveConnected && Array.isArray(liveStatus?.engines)) {
+    for (const eng of liveStatus.engines) {
+      enginesById[eng.id] = eng;
+    }
+  }
+  const modelsById: Record<string, LocalMultimodalModelView> = {};
+  const retrievalModels: LocalMultimodalModelView[] = [];
+  if (liveConnected && Array.isArray(liveStatus?.models)) {
+    for (const mdl of liveStatus.models) {
+      modelsById[mdl.id] = mdl;
+      if (mdl.modality === "retrieval") {
+        retrievalModels.push(mdl);
+      }
+    }
+  }
 
   const hostRamBytes = view.computer?.host?.ram_total_bytes ?? 0;
   const poolTotalBytes = unifiedPool?.total_bytes ?? 0;
@@ -180,10 +216,35 @@ export function computeUnifiedMultimodalBudget(
     .filter((holder) => holder.kind === "component")
     .reduce((sum, holder) => sum + Math.max(0, holder.bytes), 0);
   const livePinnedBytes = liveArbiter?.pinned_bytes ?? 0;
-  const pinnedBytes =
+  const plannedPinnedBytes =
     livePinnedBytes > 0
       ? livePinnedBytes
       : Math.max(PINNED_RETRIEVAL_BYTES, componentBytes);
+
+  // When the companion multimodal manager reports live engine/model inventory,
+  // only count resident retrieval memory as actively used when oMLX is running
+  // and at least one retrieval model is actually installed on disk.
+  const hasManagedRetrievalProbe =
+    managementAvailable &&
+    enginesById.omlx !== undefined &&
+    retrievalModels.length > 0;
+  const installedRetrievalModels = retrievalModels.filter(
+    (mdl) => mdl.installed,
+  );
+  const retrievalActive = hasManagedRetrievalProbe
+    ? Boolean(enginesById.omlx?.running && installedRetrievalModels.length > 0)
+    : true;
+  const pinnedBytes = hasManagedRetrievalProbe
+    ? retrievalActive
+      ? Math.min(
+          plannedPinnedBytes,
+          installedRetrievalModels.reduce(
+            (sum, mdl) => sum + Math.max(0, mdl.estimated_peak_bytes),
+            0,
+          ) || plannedPinnedBytes,
+        )
+      : 0
+    : plannedPinnedBytes;
 
   const loadedModels = models.filter(
     (entry) => entry?.model?.state === "loaded",
@@ -319,6 +380,10 @@ export function computeUnifiedMultimodalBudget(
     multimodalPercent,
     hostReservePercent,
     liveConnected,
+    managementAvailable,
+    platformSupported,
+    retrievalActive,
+    retrievalEstimatedBytes: plannedPinnedBytes,
     activeLeases: liveArbiter?.active_leases ?? 0,
     exclusiveActive: Boolean(liveArbiter?.exclusive_active),
     queuedWaiters: liveArbiter?.queued_waiters ?? 0,
@@ -338,6 +403,9 @@ export function computeUnifiedMultimodalBudget(
           activeModel: liveVideo.active_model?.trim() || null,
         }
       : null,
+    enginesById,
+    modelsById,
+    retrievalModels,
     imagePresets,
     videoPreset,
   };

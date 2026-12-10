@@ -84,7 +84,6 @@ import {
   VoiceModeSessionProvider,
 } from "./chat/voice-mode/voice-mode-session";
 import { registerVoiceShell } from "./chat/voice-mode/voice-shell-registry";
-import { usePrimaryNavPreferences } from "./primary-navigation/primary-nav-storage";
 import { RoomNavigation } from "./room-navigation";
 import { navigationMessages } from "./room-navigation.messages";
 import { UnifiedSidebarToggleContext } from "./primary-navigation/shell-navigation-bridge";
@@ -140,10 +139,6 @@ const MeetingCarryBar = lazy(async () => ({
 }));
 const AnotherMeArrivedBanner = lazy(async () => ({
   default: (await import("./another-me-arrived-banner")).AnotherMeArrivedBanner,
-}));
-const AmbientStatusBar = lazy(async () => ({
-  default: (await import("./primary-navigation/ambient-status-bar"))
-    .AmbientStatusBar,
 }));
 
 const EMPTY_ROOMS: TeamHubRoomListItem[] = [];
@@ -371,7 +366,6 @@ function RoomShellReady({
           }
           anotherMeActorId={anotherMe?.agent_actor_id}
           anotherMeRoomId={anotherMe?.room_id}
-          showStatusBar={!gateBlocking && !navigationPending}
           tenantId={tenantId}
         />
         {arrived.arrival && anotherMeRoomId ? (
@@ -456,7 +450,6 @@ function RoomShellContent({
   anotherMeRoomId,
   navigationStatus,
   rooms,
-  showStatusBar,
   tenantId,
 }: {
   actionCenterOpen: boolean;
@@ -471,7 +464,6 @@ function RoomShellContent({
   anotherMeRoomId?: string;
   rooms: TeamHubRoomListItem[];
   navigationStatus?: ReactNode;
-  showStatusBar: boolean;
   tenantId: string;
 }) {
   const { client } = useTeamHubRuntime();
@@ -772,16 +764,6 @@ function RoomShellContent({
   const currentActorId = safeIdentity.actors.find(
     (actor) => actor?.tenant_id === tenantId,
   )?.id;
-  const { roomId: currentRoomParam } = useParams();
-  const { preferences: primaryNavPrefs } = usePrimaryNavPreferences(
-    safeIdentity.account.id,
-  );
-  const statusBarActiveRoomId =
-    currentRoomParam && location.pathname.startsWith(`/t/${tenantId}/rooms/`)
-      ? currentRoomParam
-      : undefined;
-  const actionCenterHiddenInMore =
-    primaryNavPrefs.hiddenIds.includes("action-center");
 
   return (
     <ActorAvatarImageProvider identity={safeIdentity} tenantId={tenantId}>
@@ -807,6 +789,7 @@ function RoomShellContent({
                 actionCenterTabRequest={actionCenterTabRequest}
                 autoListCollapsed={autoListCollapsed}
                 chatListToggleHost={chatListToggleHost}
+                inert={inert}
                 username={spaceOwnerNameFor(safeIdentity, tenantId)}
                 accountMenu={({ expanded }) => (
                   <>
@@ -941,17 +924,6 @@ function RoomShellContent({
                 />
               </div>
             </div>
-            {showStatusBar ? (
-              <Suspense fallback={null}>
-                <AmbientStatusBar
-                  actionCenterHidden={actionCenterHiddenInMore}
-                  activeRoomId={statusBarActiveRoomId}
-                  onOpenActionCenter={onOpenActionCenter}
-                  rooms={rooms}
-                  tenantId={tenantId}
-                />
-              </Suspense>
-            ) : null}
             {/* Mount persistent inset top-bar controls after the work surface so
                 Electron/Chromium draggable regions (evaluated strictly in DOM
                 order, ignoring z-index) never cover them with a later drag bar,

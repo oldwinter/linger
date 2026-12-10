@@ -430,3 +430,21 @@ WHERE reminder.tenant_id = sqlc.arg(tenant_id)::text
   AND (sqlc.arg(wait_event_key)::text = '' OR reminder.wait_event_key = sqlc.arg(wait_event_key)::text)
 ORDER BY reminder.next_run_at ASC NULLS LAST, reminder.id ASC
 LIMIT 100;
+
+-- name: FinishActiveQuotaResetRemindersForTask :execrows
+-- Closes any active automated quota_reset once_wait Routines belonging to a
+-- Task when that Task leaves waiting (resumed, stopped, resolved, or archived)
+-- so orphaned quota reminders cannot linger until their original deadline.
+UPDATE room_reminders
+SET enabled = false,
+    next_run_at = NULL,
+    last_fire_status = 'skipped_closed',
+    last_fire_at = clock_timestamp(),
+    last_fire_detail = sqlc.arg(detail)::text,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND cadence_kind = 'once_wait'
+  AND enabled
+  AND wait_event_source = 'quota_reset'
+  AND wait_event_key = lower(btrim(sqlc.arg(task_id)::text));

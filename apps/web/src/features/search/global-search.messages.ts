@@ -76,4 +76,5 @@ export const searchMessages = defineMessages("search", {
   actionToggleAppearanceDetail: "Switch between Dark and Light mode",
   actionJumpCatchUp: "Jump to Catch up",
   actionJumpCatchUpDetail: "Walk through unread chats & mentions",
+  openJumpPage: "Full Jump page",
 });

@@ -352,4 +352,80 @@ describe("LoraAdapterRegistry and BaseVsLoraSandbox", () => {
     expect(okSandbox.getRun(r2.runId)).not.toBeNull();
     expect(okSandbox.getRun(r3.runId)).not.toBeNull();
   });
+
+  it("persists adapterPath and baseModelPath, matches wireID/servedID on active lookup, and blocks symlink escape on activation", async () => {
+    const rootDir = await makeTempDir();
+    const outsideDir = await makeTempDir();
+    const baseModelDir = path.join(outsideDir, "Qwen3-8B-4bit");
+    await fs.mkdir(baseModelDir, { recursive: true });
+    const adapterDir = path.join(rootDir, "adapters", "personal-v1");
+    await fs.mkdir(adapterDir, { recursive: true });
+
+    const registryPath = path.join(rootDir, "registry.json");
+    const registry = new LoraAdapterRegistry({
+      registryPath,
+      allowedRootDir: rootDir,
+      logger: silentLogger(),
+    });
+    const registered = await registry.registerAdapter({
+      name: "Served ID Adapter",
+      backend: "mlx",
+      baseModelId: "mlx-community/Qwen3-8B-4bit",
+      baseModelPath: baseModelDir,
+      weightsPath: adapterDir,
+      datasetProvenance: {
+        datasetId: "ds-wire",
+        format: "sft",
+        trainCount: 10,
+        evalCount: 2,
+        totalRedactions: 0,
+        manifestSha256: "hash-wire",
+      },
+      finalTrainLoss: 0.65,
+      totalSteps: 40,
+    });
+
+    const activated = await registry.activateAdapter(registered.id);
+    expect(activated.adapterPath).toBe(adapterDir);
+    expect(activated.baseModelPath).toBe(baseModelDir);
+
+    // Reload from disk and verify wireID lookup finds servedID active adapter.
+    const reloaded = new LoraAdapterRegistry({
+      registryPath,
+      allowedRootDir: rootDir,
+      logger: silentLogger(),
+    });
+    const activeByWire = await reloaded.getActiveAdapter(
+      "mlx-community--Qwen3-8B-4bit",
+    );
+    expect(activeByWire?.id).toBe(registered.id);
+    expect(activeByWire?.adapterPath).toBe(adapterDir);
+    expect(activeByWire?.baseModelPath).toBe(baseModelDir);
+    expect(await reloaded.listActiveAdapters()).toHaveLength(1);
+
+    // Swap another adapter's directory to an escaping symlink and verify activateAdapter rejects it.
+    const secondDir = path.join(rootDir, "adapters", "personal-v2");
+    await fs.mkdir(secondDir, { recursive: true });
+    const second = await reloaded.registerAdapter({
+      name: "Tampered Adapter",
+      backend: "mlx",
+      baseModelId: "mlx-community/Qwen3-8B-4bit",
+      weightsPath: secondDir,
+      datasetProvenance: {
+        datasetId: "ds-wire-2",
+        format: "sft",
+        trainCount: 10,
+        evalCount: 2,
+        totalRedactions: 0,
+        manifestSha256: "hash-wire-2",
+      },
+      finalTrainLoss: 0.6,
+      totalSteps: 40,
+    });
+    await fs.rm(secondDir, { recursive: true, force: true });
+    await fs.symlink(outsideDir, secondDir);
+    await expect(reloaded.activateAdapter(second.id)).rejects.toThrow(
+      /symbolic link/i,
+    );
+  });
 });

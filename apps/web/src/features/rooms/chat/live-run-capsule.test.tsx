@@ -175,4 +175,31 @@ describe("LiveRunDetailsPanel and unified AgentStreamingStatusDock", () => {
       mentions: [],
     });
   });
+
+  it("blocks Enter submit while Chinese IME keyCode === 229 is active", () => {
+    const runtime = createTestTeamHubRuntime();
+    const onSendSteer = vi.fn().mockResolvedValue(undefined);
+    renderWithQuery(
+      <LiveRunDetailsPanel
+        client={runtime.client}
+        onSendSteer={onSendSteer}
+        roomId="room-dm"
+        roomKind="direct"
+        run={makeRun()}
+        tenantId="tenant-northstar"
+      />,
+    );
+
+    const input = screen.getByRole("textbox", {
+      name: "Steer or follow up with Codex",
+    });
+    fireEvent.change(input, { target: { value: "\u5148\u7ed9\u7ed3\u8bba" } });
+    const prevented = !fireEvent.keyDown(input, {
+      key: "Enter",
+      keyCode: 229,
+      which: 229,
+    });
+    expect(prevented).toBe(true);
+    expect(onSendSteer).not.toHaveBeenCalled();
+  });
 });

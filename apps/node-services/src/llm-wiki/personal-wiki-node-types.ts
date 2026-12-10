@@ -3,17 +3,24 @@ import path from "node:path";
 
 import { promptsRoot } from "../paths.js";
 import {
+  ADR_STATUS_VALUES,
   ENTITY_SECTIONS,
+  IDEA_MATURITY_VALUES,
   SESSION_ACTION_PRIORITIES,
   SESSION_SECTIONS,
 } from "@linger/knowledge-format/sections";
+
+export { ADR_STATUS_VALUES, IDEA_MATURITY_VALUES };
 
 export type PersonalWikiNodeTypeId =
   | "client"
   | "contact"
   | "project"
   | "session"
-  | "topic";
+  | "topic"
+  | "adr"
+  | "runbook"
+  | "idea";
 
 interface PersonalWikiNodeTypeBase {
   id: PersonalWikiNodeTypeId;
@@ -143,7 +150,15 @@ const nodeTypes: readonly PersonalWikiNodeType[] = [
       [SESSION_SECTIONS.pattern]: "list",
     },
     listLimits: { [SESSION_SECTIONS.keywords]: 5 },
-    relations: ["clients", "contacts", "projects", "topics"],
+    relations: [
+      "clients",
+      "contacts",
+      "projects",
+      "topics",
+      "adrs",
+      "runbooks",
+      "ideas",
+    ],
     promptFile: "session.md",
   },
   entity("client", "client_name", "Basic Info", {
@@ -203,11 +218,11 @@ const nodeTypes: readonly PersonalWikiNodeType[] = [
       "Closed Items": tracked,
       [ENTITY_SECTIONS.changeLog]: changeLog,
     },
-    relations: ["clients", "contacts", "topics"],
+    relations: ["clients", "contacts", "topics", "adrs", "runbooks", "ideas"],
   }),
   entity("topic", "topic_name", "Current Understanding", {
     directory: "topics",
-    identitySections: ["Field Meanings", "Continuity"],
+    identitySections: ["Field Meanings", "Extraction Threshold", "Continuity"],
     fields: ["topic_name", "aliases", "sources"],
     sections: {
       Overview: summary,
@@ -215,7 +230,56 @@ const nodeTypes: readonly PersonalWikiNodeType[] = [
       Related: tracked,
       [ENTITY_SECTIONS.changeLog]: changeLog,
     },
-    relations: ["clients", "contacts", "projects", "topics"],
+    relations: [
+      "clients",
+      "contacts",
+      "projects",
+      "topics",
+      "adrs",
+      "runbooks",
+      "ideas",
+    ],
+  }),
+  entity("adr", "adr_title", ENTITY_SECTIONS.adrDecision, {
+    directory: "adrs",
+    identitySections: ["Field Meanings", "Continuity"],
+    fields: ["adr_title", "adr_status", "aliases", "sources"],
+    sections: {
+      [ENTITY_SECTIONS.adrContext]: summary,
+      [ENTITY_SECTIONS.adrDecision]: summary,
+      [ENTITY_SECTIONS.adrAlternatives]: tracked,
+      [ENTITY_SECTIONS.adrConsequences]: summary,
+      Related: tracked,
+      [ENTITY_SECTIONS.changeLog]: changeLog,
+    },
+    relations: ["projects", "topics", "adrs", "runbooks", "contacts"],
+  }),
+  entity("runbook", "runbook_name", ENTITY_SECTIONS.runbookProcedure, {
+    directory: "runbooks",
+    identitySections: ["Field Meanings", "Continuity"],
+    fields: ["runbook_name", "scope", "aliases", "sources"],
+    sections: {
+      [ENTITY_SECTIONS.runbookTrigger]: summary,
+      [ENTITY_SECTIONS.runbookRootCause]: summary,
+      [ENTITY_SECTIONS.runbookProcedure]: tracked,
+      [ENTITY_SECTIONS.runbookVerification]: summary,
+      Related: tracked,
+      [ENTITY_SECTIONS.changeLog]: changeLog,
+    },
+    relations: ["projects", "topics", "adrs", "runbooks", "contacts"],
+  }),
+  entity("idea", "idea_name", ENTITY_SECTIONS.ideaConcept, {
+    directory: "ideas",
+    identitySections: ["Field Meanings", "Continuity"],
+    fields: ["idea_name", "maturity", "aliases", "sources"],
+    sections: {
+      [ENTITY_SECTIONS.ideaProblem]: summary,
+      [ENTITY_SECTIONS.ideaConcept]: summary,
+      [ENTITY_SECTIONS.ideaOpenQuestions]: tracked,
+      Related: tracked,
+      [ENTITY_SECTIONS.changeLog]: changeLog,
+    },
+    relations: ["projects", "topics", "adrs", "ideas", "contacts", "clients"],
   }),
 ];
 

@@ -101,6 +101,53 @@ describe("previewAirlockRedaction", () => {
     expect(strict.blockedCount).toBe(1);
   });
 
+  it("redacts instead of blocking in permissive mode even when blockCategories includes PRIVATE_KEY, CONTRACT, or SOURCE_CODE", () => {
+    const pem =
+      "-----BEGIN " +
+      "RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtest\n-----END " +
+      "RSA PRIVATE KEY-----";
+    const input = `${pem}\nMasterAgreement and KernelSource`;
+    const glossary = [
+      { term: "MasterAgreement", category: "CONTRACT" as const },
+      { term: "KernelSource", category: "SOURCE_CODE" as const },
+    ];
+    const blockCategories = ["PRIVATE_KEY", "CONTRACT", "SOURCE_CODE"] as const;
+
+    const permissive = previewAirlockRedaction(input, {
+      policyMode: "permissive",
+      glossary,
+      blockCategories,
+    });
+    expect(permissive.totalMasked).toBe(3);
+    expect(permissive.blockedCount).toBe(0);
+    expect(permissive.entityCounts.PRIVATE_KEY).toBe(1);
+    expect(permissive.entityCounts.CONTRACT).toBe(1);
+    expect(permissive.entityCounts.SOURCE_CODE).toBe(1);
+    expect(permissive.redactedText).toContain("{{PRIVATE_KEY_1}}");
+    expect(permissive.redactedText).toContain("{{CONTRACT_1}}");
+    expect(permissive.redactedText).toContain("{{SOURCE_CODE_1}}");
+    expect(
+      permissive.segments.every(
+        (segment) => segment.kind === "text" || !segment.blocked,
+      ),
+    ).toBe(true);
+
+    // Standard and strict modes continue honoring explicit blockCategories.
+    const standard = previewAirlockRedaction(input, {
+      policyMode: "standard",
+      glossary,
+      blockCategories,
+    });
+    expect(standard.blockedCount).toBe(3);
+
+    const strict = previewAirlockRedaction(input, {
+      policyMode: "strict",
+      glossary,
+      blockCategories,
+    });
+    expect(strict.blockedCount).toBe(3);
+  });
+
   it("enforces whole-word matching for ASCII glossary entries and truncates scans over 32k chars", () => {
     const res = previewAirlockRedaction("AcmeCorp vs Acme", {
       policyMode: "standard",

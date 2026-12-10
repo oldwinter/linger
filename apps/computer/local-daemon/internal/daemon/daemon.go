@@ -206,7 +206,10 @@ type Daemon struct {
 	herdrPanes            HerdrPanes
 	herdrCore             HerdrCoreClient
 	herdrCoreStreamTarget HerdrCoreStreamTarget
-	worktrees             *worktree.Manager
+	// gatewayOrigin is the Hub's HTTP(S) origin derived from a non-loopback
+	// Runner Gateway URL, used to rescue loopback URLs from older Hubs.
+	gatewayOrigin string
+	worktrees     *worktree.Manager
 	// feishuMail runs TeamHub's Feishu Mail calls through the owner's lark-cli.
 	feishuMail          *localtools.FeishuMail
 	browserConnections  BrowserConnections
@@ -637,9 +640,13 @@ func New(options Options) (*Daemon, error) {
 		herdrPanes:            options.HerdrPanes,
 		herdrCore:             options.HerdrCore,
 		herdrCoreStreamTarget: resolveHerdrCoreStreamTarget(options.HerdrCoreStream, options.ControlPlane),
+		gatewayOrigin:         gatewayHTTPOrigin(options.ControlPlane),
 		worktrees:             resolveWorktreeManager(options.Worktrees, options.StateDirectory),
 		herdrCoreStreams:      make(map[string]*herdrCoreAttachBridge),
 		modelInvokeUnready:    options.ModelInvokeUnready,
+	}
+	if d.cliCredentials != nil && d.gatewayOrigin != "" {
+		d.cliCredentials.SetURLRewriter(d.resolveGatewayLoopbackURL)
 	}
 	if subPool != nil {
 		subPool.SetOnChange(func(snapshot []provider.SubscriptionProfile) {
@@ -647,6 +654,10 @@ func New(options Options) (*Daemon, error) {
 		})
 	}
 	if d.localAiControl != nil {
+		d.localAiControl.SetDisplayName(d.displayName)
+		if d.systemTelemetry != nil {
+			d.localAiControl.SetSystemTelemetry(d.systemTelemetry)
+		}
 		d.localAiControl.SetDecisionWaitTimeout(defaultLocalAiDecisionWaitTimeout)
 		d.localAiControl.SetHasActiveOperation(func() bool {
 			d.activeMu.Lock()
@@ -781,7 +792,19 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.reconcileAirlockGateway()
 		}
 	}
+	meshCtx, meshCancel := context.WithCancel(ctx)
+	meshDone := make(chan struct{})
+	if d.localAiControl != nil {
+		go func() {
+			defer close(meshDone)
+			d.localAiControl.RunComputeMeshLoop(meshCtx)
+		}()
+	} else {
+		close(meshDone)
+	}
 	defer func() {
+		meshCancel()
+		<-meshDone
 		if d.externalGateway != nil {
 			d.externalGateway.Close()
 		}

@@ -66,12 +66,13 @@ import {
 } from "./words-still-being-said";
 import { describeVoiceAsrFailure } from "./voice-asr-failure";
 
-export type RecordingView = "transcript" | "ask";
+export type RecordingView = "transcript" | "ask" | "coach";
 
 /** What a running recording adds beyond its transcript. */
 export interface RecordingPanels {
   ask: ReactNode;
   askComposer: ReactNode;
+  coach?: ReactNode;
 }
 
 /**
@@ -401,6 +402,7 @@ export function VoiceFocusSurface({
   const tabs: { id: RecordingView; label: string }[] = [
     { id: "transcript", label: t(m.transcriptTab) },
     { id: "ask", label: t(m.askTab) },
+    ...(panels?.coach ? [{ id: "coach" as const, label: t(m.coachTab) }] : []),
   ];
   const togglePause = () =>
     run(async () => {
@@ -760,6 +762,17 @@ export function VoiceFocusSurface({
           role="tabpanel"
         >
           {panels.ask}
+        </div>
+      ) : null}
+      {panels?.coach ? (
+        <div
+          aria-labelledby={`${tabIdPrefix}-tab-coach`}
+          className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-3"
+          hidden={bodyView !== "coach"}
+          id={`${tabIdPrefix}-panel-coach`}
+          role="tabpanel"
+        >
+          {panels.coach}
         </div>
       ) : null}
       {panels?.askComposer}

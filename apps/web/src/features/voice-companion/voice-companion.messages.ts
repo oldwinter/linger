@@ -92,6 +92,8 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
     "Private earbud hints extracted on this device from local speech recognition.",
   coachModeActive: "Active",
   coachModeQuiet: "Quiet",
+  coachResetButton: "Clear",
+  coachResetAriaLabel: "Clear meeting coach cards",
   coachToggleToQuiet: "Switch to Quiet mode",
   coachToggleToActive: "Resume Active hints",
   coachQuietBanner:

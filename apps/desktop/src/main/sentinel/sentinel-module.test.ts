@@ -68,6 +68,7 @@ describe("AmbientSentinelModule", () => {
     expect(initial.config.enabled).toBe(false);
     expect(initial.running).toBe(false);
     expect(initial.activeSources).toEqual([]);
+    expect(initial.supportedSources).toEqual(["clipboard", "browser"]);
     expect(clipboardSpy.isActive()).toBe(false);
     expect(browserSpy.isActive()).toBe(false);
 

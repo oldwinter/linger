@@ -32,6 +32,12 @@ import {
   VOICE_COMPANION_PREFIX,
 } from "./companion-proxy.js";
 import {
+  COMPANION_LOCAL_ASR_PREFIX,
+  handleCompanionLocalAsrRequest,
+  resolveCompanionLocalAsrEnv,
+  type CompanionLocalAsrTranscriber,
+} from "./companion-asr-relay.js";
+import {
   COMPANION_LOCAL_TTS_PATH,
   handleCompanionLocalTtsRequest,
 } from "./companion-tts-relay.js";
@@ -65,6 +71,8 @@ export interface VoiceWorkerActivation {
   readonly env: Readonly<Record<string, string>>;
   readonly digest: string;
 }
+
+export { resolveCompanionLocalAsrEnv } from "./companion-asr-relay.js";
 
 /**
  * Resolves loopback-only local LLM environment variables for the offline Voice
@@ -321,6 +329,9 @@ export async function startVoiceService(options: {
   probeWorker?: (port: number) => Promise<boolean>;
   allocatePort?: () => Promise<number>;
   synthesizeLocalTts?: () => CompanionLocalTtsSynthesizer | undefined;
+  transcribeLocalAsr?: () => CompanionLocalAsrTranscriber | undefined;
+  /** Override eager companion worker supervision (defaults to true in production and false when a provider-only spawnWorker spy is passed). */
+  superviseCompanion?: boolean;
 }) {
   const env = options.environment ?? process.env;
   const config = readVoiceConfig(env);
@@ -349,6 +360,7 @@ export async function startVoiceService(options: {
       }
     : {};
   let stopping = false;
+  let reconciledLocalAsrUrl: string | undefined;
   const stopped = new AbortController();
   const bridgeSockets = new Set<{ terminate(): void }>();
   const entries = new Map<
@@ -533,6 +545,7 @@ export async function startVoiceService(options: {
     }
   };
   const apply = (keys: ProviderKeys) => {
+    reconciledLocalAsrUrl = keys.local_asr_url?.trim() || undefined;
     const wanted = workerKeys(keys);
     for (const worker of PROVIDER_WORKERS) {
       const entry = entries.get(worker)!;
@@ -652,6 +665,7 @@ export async function startVoiceService(options: {
   // spawnWorker spy without opting into companion supervision.
   const companionToken = randomBytes(32).toString("base64url");
   const companionTtsToken = randomBytes(32).toString("base64url");
+  const companionAsrToken = randomBytes(32).toString("base64url");
   const companion = entries.get("companion")!;
   const explicitLocalTtsUrl = env.VOICE_LOCAL_TTS_URL?.trim();
   const companionRelayTtsEnv: Record<string, string> =
@@ -661,8 +675,15 @@ export async function startVoiceService(options: {
           VOICE_LOCAL_TTS_TOKEN: companionTtsToken,
         }
       : {};
+  const companionRelayAsrEnv = resolveCompanionLocalAsrEnv({
+    httpUrl: options.http.url,
+    token: companionAsrToken,
+    environment: env,
+  });
   const companionLocalLlmEnv = resolveCompanionLocalLlmEnv(env);
-  if (!options.spawnWorker) {
+  const shouldSuperviseCompanion =
+    options.superviseCompanion ?? !options.spawnWorker;
+  if (shouldSuperviseCompanion) {
     companion.activation = {
       env: {
         VOICE_COMPANION_TOKEN: companionToken,
@@ -671,6 +692,7 @@ export async function startVoiceService(options: {
           "voice-companion",
         ),
         ...companionRelayTtsEnv,
+        ...companionRelayAsrEnv,
         ...companionLocalLlmEnv,
       },
       digest: "companion",
@@ -749,6 +771,7 @@ export async function startVoiceService(options: {
       RECONCILE_PATH,
       VOICE_COMPANION_PREFIX,
       COMPANION_LOCAL_TTS_PATH,
+      COMPANION_LOCAL_ASR_PREFIX,
     ],
     fetch: (request) => {
       const pathname = new URL(request.url).pathname;
@@ -757,6 +780,20 @@ export async function startVoiceService(options: {
           request,
           token: companionTtsToken,
           synthesize: options.synthesizeLocalTts,
+          logger: options.logger,
+        });
+      }
+      if (
+        pathname === COMPANION_LOCAL_ASR_PREFIX ||
+        pathname.startsWith(`${COMPANION_LOCAL_ASR_PREFIX}/`)
+      ) {
+        return handleCompanionLocalAsrRequest({
+          request,
+          token: companionAsrToken,
+          transcribe: options.transcribeLocalAsr,
+          getReconciledLocalAsrUrl: () => reconciledLocalAsrUrl,
+          environment: env,
+          fetchImpl,
           logger: options.logger,
         });
       }

@@ -10,6 +10,7 @@ serializationJson = "1.9.0"
 camerax = "1.4.2"
 biometric = "1.1.0"
 fragment = "1.8.6"
+window = "1.4.0"
 livekit = "2.31.0"
 junit = "4.13.2"
 
@@ -41,6 +42,9 @@ androidx-camera-view = { group = "androidx.camera", name = "camera-view", versio
 androidx-biometric = { group = "androidx.biometric", name = "biometric", version.ref = "biometric" }
 # Pin Fragment >= 1.3.0 so FragmentActivity + ActivityResult APIs work reliably (biometric:1.1.0 pulls 1.2.5).
 androidx-fragment-ktx = { group = "androidx.fragment", name = "fragment-ktx", version.ref = "fragment" }
+
+# Jetpack WindowManager for foldable hinge geometry and book/tabletop posture detection (no GMS dependency).
+androidx-window = { group = "androidx.window", name = "window", version.ref = "window" }
 
 # Native 16 KB page-aligned LiveKit WebRTC SDK for Live Voice microphone streaming.
 livekit-android = { group = "io.livekit", name = "livekit-android", version.ref = "livekit" }

@@ -1,11 +1,12 @@
-import { render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import type {
   LocalModelsView,
+  LocalMultimodalActionRequest,
   LocalMultimodalStatusView,
 } from "./local-models-queries";
 import {
@@ -281,5 +282,230 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
     expect(budget?.activeMultimodalBytes).toBe(0);
     expect(budget?.imageRuntime).toBeNull();
     expect(budget?.videoRuntime).toBeNull();
+  });
+
+  it("reports 0 GB pinned retrieval when oMLX/retrieval models are absent and triggers engine/model actions cleanly", () => {
+    const view = mac24GbView();
+    const onManageAction = vi.fn<(req: LocalMultimodalActionRequest) => void>();
+    const liveStatus: LocalMultimodalStatusView = {
+      available: true,
+      computer_id: "computer-m6-24gb",
+      management_available: true,
+      online: true,
+      platform_supported: true,
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        pinned_bytes: gb(1.3),
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      engines: [
+        {
+          can_install: false,
+          can_uninstall: false,
+          id: "omlx",
+          installed: true,
+          modality: "retrieval",
+          name: "oMLX",
+          origin: "external",
+          running: false,
+          state: "installed",
+          supports_service_control: true,
+        },
+        {
+          can_install: true,
+          can_uninstall: false,
+          id: "mflux",
+          installed: false,
+          modality: "image",
+          name: "mflux",
+          origin: "none",
+          running: false,
+          state: "absent",
+          supports_service_control: false,
+        },
+        {
+          can_install: false,
+          can_uninstall: true,
+          id: "mlx-video",
+          installed: true,
+          modality: "video",
+          name: "mlx-video",
+          origin: "managed",
+          running: false,
+          state: "installed",
+          supports_service_control: false,
+          version: "0.1.0",
+        },
+      ],
+      models: [
+        {
+          can_download: true,
+          can_remove: false,
+          disk_bytes: 0,
+          engine: "omlx",
+          estimated_disk_bytes: 680_000_000,
+          estimated_peak_bytes: 750_000_000,
+          id: "qwen3-embedding-0.6b",
+          installed: false,
+          license: "Apache-2.0",
+          modality: "retrieval",
+          name: "Qwen3-Embedding-0.6B",
+          origin: "none",
+          quantization: "8-bit MLX",
+          repo_id: "mlx-community/Qwen3-Embedding-0.6B-8bit",
+          requires_exclusive_lease: false,
+          resident: true,
+          role: "embedding",
+          state: "absent",
+          supports_edit: false,
+        },
+        {
+          can_download: false,
+          can_remove: false,
+          disk_bytes: 0,
+          engine: "mflux",
+          estimated_disk_bytes: 4_617_089_843,
+          estimated_peak_bytes: gb(10.5),
+          id: "flux2-klein-4b",
+          installed: false,
+          job: {
+            action: "download",
+            bytes_per_second: 12 * 1024 * 1024,
+            done_bytes: 2_308_544_921,
+            id: "mdl-1",
+            phase: "download",
+            status: "running",
+            total_bytes: 4_617_089_843,
+          },
+          license: "Apache-2.0",
+          modality: "image",
+          name: "FLUX.2 Klein 4B",
+          origin: "none",
+          quantization: "4-bit MLX",
+          repo_id: "mflux-community/flux2-klein-4b-mflux-q4",
+          requires_exclusive_lease: false,
+          resident: false,
+          role: "image_generation",
+          state: "downloading",
+          supports_edit: true,
+        },
+        {
+          can_download: false,
+          can_remove: true,
+          disk_bytes: gb(4.8),
+          engine: "mlx-video",
+          estimated_disk_bytes: gb(4.8),
+          estimated_peak_bytes: gb(6.5),
+          id: "wan2.1-t2v-1.3b",
+          installed: true,
+          license: "Apache-2.0",
+          modality: "video",
+          name: "Wan2.1-T2V-1.3B",
+          origin: "managed",
+          quantization: "4-bit/8-bit staged",
+          repo_id: "Wan-AI/Wan2.1-T2V-1.3B",
+          requires_exclusive_lease: true,
+          resident: false,
+          role: "video_generation",
+          state: "installed",
+          supports_edit: false,
+        },
+      ],
+    };
+
+    const budget = computeUnifiedMultimodalBudget(view, liveStatus);
+    expect(budget?.retrievalActive).toBe(false);
+    expect(budget?.pinnedBytes).toBe(0);
+    expect(budget?.activeModelBytes).toBe(0);
+
+    const { container } = render(
+      <MultimodalBudgetSection
+        liveStatus={liveStatus}
+        onManageAction={onManageAction}
+        view={view}
+      />,
+    );
+
+    expect(screen.getByText("0 GB / 15.5 GB active")).toBeVisible();
+    expect(screen.getByText("Downloading 50%")).toBeVisible();
+    expect(screen.getByText("12.0 MB/s")).toBeVisible();
+
+    // External oMLX shows Start, never Uninstall engine.
+    const omlxBox = container.querySelector<HTMLElement>(
+      '[data-multimodal-engine="omlx"]',
+    )!;
+    expect(within(omlxBox).getByText("Detected on host")).toBeVisible();
+    expect(
+      within(omlxBox).queryByRole("button", { name: "Uninstall engine" }),
+    ).toBeNull();
+    fireEvent.click(within(omlxBox).getByRole("button", { name: "Start" }));
+    expect(onManageAction).toHaveBeenCalledWith({
+      action: "start",
+      target_id: "omlx",
+      target_type: "engine",
+    });
+
+    // Absent mflux engine offers Install engine.
+    const mfluxBox = container.querySelector<HTMLElement>(
+      '[data-multimodal-engine="mflux"]',
+    )!;
+    fireEvent.click(
+      within(mfluxBox).getByRole("button", { name: "Install engine" }),
+    );
+    expect(onManageAction).toHaveBeenCalledWith({
+      action: "install",
+      target_id: "mflux",
+      target_type: "engine",
+    });
+
+    // Downloading FLUX.2 Klein 4B offers Cancel.
+    const fluxRow = container.querySelector<HTMLElement>(
+      '[data-multimodal-model="flux2-klein-4b"]',
+    )!;
+    fireEvent.click(within(fluxRow).getByRole("button", { name: "Cancel" }));
+    expect(onManageAction).toHaveBeenCalledWith({
+      action: "cancel",
+      target_id: "flux2-klein-4b",
+      target_type: "model",
+    });
+
+    // Absent Qwen3-Embedding-0.6B offers Download.
+    const embedRow = container.querySelector<HTMLElement>(
+      '[data-multimodal-model="qwen3-embedding-0.6b"]',
+    )!;
+    fireEvent.click(within(embedRow).getByRole("button", { name: "Download" }));
+    expect(onManageAction).toHaveBeenCalledWith({
+      action: "download",
+      target_id: "qwen3-embedding-0.6b",
+      target_type: "model",
+    });
+
+    // Managed Wan2.1-T2V-1.3B offers Uninstall, and managed mlx-video offers Uninstall engine.
+    const wanRow = container.querySelector<HTMLElement>(
+      '[data-multimodal-model="wan2.1-t2v-1.3b"]',
+    )!;
+    fireEvent.click(within(wanRow).getByRole("button", { name: "Uninstall" }));
+    expect(onManageAction).toHaveBeenCalledWith({
+      action: "remove",
+      target_id: "wan2.1-t2v-1.3b",
+      target_type: "model",
+    });
+
+    const videoEngineBox = container.querySelector<HTMLElement>(
+      '[data-multimodal-engine="mlx-video"]',
+    )!;
+    fireEvent.click(
+      within(videoEngineBox).getByRole("button", { name: "Uninstall engine" }),
+    );
+    expect(onManageAction).toHaveBeenCalledWith({
+      action: "uninstall",
+      target_id: "mlx-video",
+      target_type: "engine",
+    });
   });
 });

@@ -1,3 +1,7 @@
+import { type Translate, translate } from "@/i18n/language";
+
+import { sharedConversationMessages } from "./shared-conversation.messages";
+
 /** The shortest beat, also the wait after the last message. */
 export const CONVERSATION_BEAT_MIN_MS = 700;
 /** A long real pause never makes the watcher wait longer than this. */
@@ -32,9 +36,10 @@ export function conversationSpeaker(
   name: string,
   previousAt: string | undefined,
   at: string,
+  t: Translate = translate,
 ) {
   if (previousAt && conversationWasQuiet(previousAt, at)) {
-    return `${name}, after a quiet stretch`;
+    return t(sharedConversationMessages.speakerAfterQuiet, { name });
   }
   return name;
 }

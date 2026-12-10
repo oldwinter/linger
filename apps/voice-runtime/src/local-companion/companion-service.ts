@@ -1663,6 +1663,7 @@ export async function startCompanionHttpServer(
     baseUrl: `http://127.0.0.1:${address.port}`,
     server,
     async close() {
+      service.meetingCoach.dispose();
       const closed = new Promise<void>((resolve) => {
         server.close(() => resolve());
       });

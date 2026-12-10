@@ -53,6 +53,7 @@ import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTabItem
 import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
@@ -321,7 +322,10 @@ fun WorkspaceScreen(
             },
         )
 
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        TownReadableContainer(
+            maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        ) {
             when (ui.segment) {
                 WorkspaceSegment.FILES -> WorkspaceFilesBrowser(
                     workspace = activeWorkspace,

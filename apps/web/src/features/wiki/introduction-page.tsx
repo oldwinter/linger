@@ -65,8 +65,8 @@ export function IntroductionPage() {
   const [kept, setKept] = useState(false);
   const current = profile.data?.current?.profile;
   const lines = current ? introductionLines(current) : undefined;
-  const paragraphs = lines ? introductionParagraphs(lines, lead) : [];
-  const note = paragraphs.length ? introductionNote(paragraphs) : "";
+  const paragraphs = lines ? introductionParagraphs(lines, lead, t) : [];
+  const note = paragraphs.length ? introductionNote(paragraphs, t) : "";
   const firstPage = notes.data?.pages[0];
   const today = firstPage?.today;
   const todayNote = firstPage?.items.find((item) => item.date === today);

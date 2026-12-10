@@ -1,9 +1,11 @@
+import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FormFeedback } from "@/components/ui/form-feedback";
+import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { appNames } from "@/features/local-computer/computer-readiness";
 import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
@@ -21,6 +23,7 @@ import {
   storageModeLabel,
 } from "./antigravity-vault-section";
 import { localModelsMessages as m } from "./local-models.messages";
+import { joinList } from "./local-models-rules";
 import {
   createSubscriptionAccount,
   deleteSubscriptionAccount,
@@ -42,6 +45,8 @@ const POOL_RUNTIMES: readonly SubscriptionAccountRuntime[] = [
   "opencode",
   "hermes",
 ];
+
+const EMPTY_TAKEN_OVER_RUNTIMES: ReadonlySet<string> = new Set();
 
 const inputClassName =
   "h-9 w-full rounded-xl border border-transparent bg-muted/50 px-3 text-sm text-foreground transition-[background-color,border-color,box-shadow] duration-150 placeholder:text-app-placeholder hover:bg-muted/75 focus:border-foreground/15 focus:bg-card focus:shadow-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none";
@@ -107,15 +112,23 @@ function errorMessage(error: unknown, fallback: string): string {
 export function SubscriptionAccountsPanel({
   antigravityAvailable = false,
   computerId,
+  computerName,
   defaultRuntime = "claude",
   disabled,
+  installedDirectRuntimes,
+  magpieActive = false,
+  magpieTakenOverRuntimes,
   offline = false,
   tenantId,
 }: {
   antigravityAvailable?: boolean;
   computerId?: string;
+  computerName?: string;
   defaultRuntime?: SubscriptionAccountRuntime;
   disabled: boolean;
+  installedDirectRuntimes?: readonly SubscriptionAccountRuntime[];
+  magpieActive?: boolean;
+  magpieTakenOverRuntimes?: ReadonlySet<string>;
   offline?: boolean;
   tenantId: string;
 }) {
@@ -125,11 +138,24 @@ export function SubscriptionAccountsPanel({
   const runtimeFieldId = useId();
   const labelFieldId = useId();
   const homeDirFieldId = useId();
+  const supersededPanelId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
 
+  const takenOverSet = magpieActive
+    ? (magpieTakenOverRuntimes ?? EMPTY_TAKEN_OVER_RUNTIMES)
+    : EMPTY_TAKEN_OVER_RUNTIMES;
+  const availablePoolRuntimes = magpieActive
+    ? POOL_RUNTIMES.filter((item) => !takenOverSet.has(item))
+    : POOL_RUNTIMES;
+  const fallbackPoolRuntime: SubscriptionAccountRuntime =
+    availablePoolRuntimes.includes(defaultRuntime)
+      ? defaultRuntime
+      : (availablePoolRuntimes[0] ?? defaultRuntime);
+
   const [adding, setAdding] = useState(false);
+  const [supersededOpen, setSupersededOpen] = useState(false);
   const [runtime, setRuntime] =
-    useState<SubscriptionAccountRuntime>(defaultRuntime);
+    useState<SubscriptionAccountRuntime>(fallbackPoolRuntime);
   const [label, setLabel] = useState("");
   const [homeDir, setHomeDir] = useState("");
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
@@ -138,6 +164,9 @@ export function SubscriptionAccountsPanel({
     useState<SubscriptionAccount | null>(null);
   const [removeError, setRemoveError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const effectiveRuntime: SubscriptionAccountRuntime =
+    availablePoolRuntimes.includes(runtime) ? runtime : fallbackPoolRuntime;
 
   const query = useQuery({
     ...subscriptionAccountsQueryOptions(client, tenantId, computerId ?? ""),
@@ -208,7 +237,7 @@ export function SubscriptionAccountsPanel({
     mutationFn: () =>
       createSubscriptionAccount(client, tenantId, computerId!, {
         label: label.trim(),
-        runtime,
+        runtime: effectiveRuntime,
         ...(homeDir.trim() ? { home_dir: homeDir.trim() } : {}),
       }),
     onError: (error) => {
@@ -328,6 +357,12 @@ export function SubscriptionAccountsPanel({
     });
   };
 
+  const activePoolAccounts = magpieActive
+    ? accounts.filter((item) => !takenOverSet.has(item.runtime))
+    : accounts;
+  const supersededAccounts = magpieActive
+    ? accounts.filter((item) => takenOverSet.has(item.runtime))
+    : [];
   const showAntigravityVault = Boolean(
     computerId &&
     viewerIsOwner &&
@@ -335,9 +370,84 @@ export function SubscriptionAccountsPanel({
       defaultRuntime === "antigravity" ||
       accounts.some((item) => item.runtime === "antigravity")),
   );
+  const magpieRuntimeLabels = POOL_RUNTIMES.filter((item) =>
+    takenOverSet.has(item),
+  ).map((item) => appNames[item]);
+  const directRuntimeLabels = (
+    installedDirectRuntimes && installedDirectRuntimes.length > 0
+      ? installedDirectRuntimes
+      : availablePoolRuntimes
+  ).map((item) => appNames[item]);
+  const allInstalledManagedByMagpie = Boolean(
+    magpieActive &&
+    !showAntigravityVault &&
+    installedDirectRuntimes !== undefined &&
+    installedDirectRuntimes.length === 0 &&
+    !query.isLoading &&
+    !query.isError &&
+    activePoolAccounts.length === 0 &&
+    supersededAccounts.length === 0 &&
+    !adding,
+  );
+  const showPoolSummaryStats = Boolean(
+    summary &&
+    summary.total_profiles > 0 &&
+    (!magpieActive || activePoolAccounts.length > 0),
+  );
+  const effectiveSummary =
+    magpieActive && supersededAccounts.length > 0
+      ? {
+          rate_limited_profiles: activePoolAccounts.filter(
+            (item) => item.status === "rate_limited",
+          ).length,
+          ready_profiles: activePoolAccounts.filter(
+            (item) => item.status === "ready",
+          ).length,
+          total_input_tokens: activePoolAccounts.reduce(
+            (sum, item) => sum + (item.usage?.input_tokens ?? 0),
+            0,
+          ),
+          total_output_tokens: activePoolAccounts.reduce(
+            (sum, item) => sum + (item.usage?.output_tokens ?? 0),
+            0,
+          ),
+          total_profiles: activePoolAccounts.length,
+          total_requests: activePoolAccounts.reduce(
+            (sum, item) => sum + (item.usage?.requests ?? 0),
+            0,
+          ),
+        }
+      : summary;
+
+  if (allInstalledManagedByMagpie) {
+    return (
+      <div
+        className="rounded-2xl bg-card px-5 py-4 text-sm text-muted-foreground shadow-outline"
+        data-direct-pool-all-managed=""
+      >
+        {t(m.subscriptionMagpieAllManagedNotice, {
+          computer: computerName || t(m.thisComputer),
+        })}
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-4">
+      {magpieActive ? (
+        <div
+          className="rounded-xl border border-border/60 bg-muted/35 px-4 py-2.5 text-xs text-muted-foreground"
+          data-direct-pool-magpie-notice=""
+        >
+          {magpieRuntimeLabels.length > 0 && directRuntimeLabels.length > 0
+            ? t(m.subscriptionDirectPoolMagpieNotice, {
+                directRuntimes: joinList(directRuntimeLabels, t),
+                magpieRuntimes: joinList(magpieRuntimeLabels, t),
+              })
+            : t(m.subscriptionDirectPoolMagpieNoticeGeneric)}
+        </div>
+      ) : null}
+
       {showAntigravityVault ? (
         <AntigravityNativeVaultCard
           computerId={computerId}
@@ -355,42 +465,65 @@ export function SubscriptionAccountsPanel({
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
             <h3 className="text-base font-medium text-foreground">
-              {t(m.subscriptionPoolHeading)}
+              {t(
+                magpieActive
+                  ? m.subscriptionDirectPoolHeading
+                  : m.subscriptionPoolHeading,
+              )}
             </h3>
             <p className="mt-1 text-sm text-muted-foreground">
-              {t(m.subscriptionPoolDescription)}
+              {magpieActive
+                ? directRuntimeLabels.length > 0
+                  ? t(m.subscriptionDirectPoolDescription, {
+                      runtimes: joinList(directRuntimeLabels, t),
+                    })
+                  : t(m.subscriptionDirectPoolDescriptionGeneric)
+                : t(m.subscriptionPoolDescription)}
             </p>
           </div>
-          {canMutate ? (
+          {canMutate && availablePoolRuntimes.length > 0 ? (
             <Button
               aria-expanded={adding}
               disabled={isMutating}
               onClick={() => {
                 setFeedbackError(null);
                 if (!adding) {
-                  setRuntime(defaultRuntime);
+                  setRuntime(fallbackPoolRuntime);
                 }
                 setAdding((open) => !open);
               }}
               size="compact"
-              tone={adding ? "secondary" : "primary"}
+              tone={
+                adding
+                  ? "secondary"
+                  : magpieActive &&
+                      showAntigravityVault &&
+                      activePoolAccounts.length === 0
+                    ? "subtle"
+                    : "primary"
+              }
               type="button"
             >
               {adding
                 ? t(m.subscriptionPoolCancelAdd)
-                : t(m.subscriptionPoolAddButton)}
+                : t(
+                    magpieActive
+                      ? m.subscriptionDirectPoolAddButton
+                      : m.subscriptionPoolAddButton,
+                  )}
             </Button>
           ) : null}
         </div>
 
-        {summary && summary.total_profiles > 0 ? (
+        {showPoolSummaryStats && effectiveSummary ? (
           <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
             <div className="rounded-xl bg-muted/45 px-3 py-2">
               <div className="text-[11px] text-muted-foreground">
                 {t(m.subscriptionPoolStatReady)}
               </div>
               <div className="mt-0.5 text-sm font-medium text-foreground">
-                {summary.ready_profiles} / {summary.total_profiles}
+                {effectiveSummary.ready_profiles} /{" "}
+                {effectiveSummary.total_profiles}
               </div>
             </div>
             <div className="rounded-xl bg-muted/45 px-3 py-2">
@@ -398,7 +531,7 @@ export function SubscriptionAccountsPanel({
                 {t(m.subscriptionPoolStatCooling)}
               </div>
               <div className="mt-0.5 text-sm font-medium text-foreground">
-                {summary.rate_limited_profiles}
+                {effectiveSummary.rate_limited_profiles}
               </div>
             </div>
             <div className="rounded-xl bg-muted/45 px-3 py-2">
@@ -406,7 +539,7 @@ export function SubscriptionAccountsPanel({
                 {t(m.subscriptionPoolStatRequests)}
               </div>
               <div className="mt-0.5 text-sm font-medium text-foreground">
-                {summary.total_requests}
+                {effectiveSummary.total_requests}
               </div>
             </div>
             <div className="rounded-xl bg-muted/45 px-3 py-2">
@@ -414,8 +547,8 @@ export function SubscriptionAccountsPanel({
                 {t(m.subscriptionPoolStatTokens)}
               </div>
               <div className="mt-0.5 font-mono text-xs font-medium text-foreground">
-                {formatCompactTokens(summary.total_input_tokens)} /{" "}
-                {formatCompactTokens(summary.total_output_tokens)}
+                {formatCompactTokens(effectiveSummary.total_input_tokens)} /{" "}
+                {formatCompactTokens(effectiveSummary.total_output_tokens)}
               </div>
             </div>
           </div>
@@ -441,10 +574,10 @@ export function SubscriptionAccountsPanel({
                   onValueChange={(next) =>
                     setRuntime(next as SubscriptionAccountRuntime)
                   }
-                  value={runtime}
+                  value={effectiveRuntime}
                   variant="field"
                 >
-                  {POOL_RUNTIMES.map((item) => (
+                  {availablePoolRuntimes.map((item) => (
                     <SelectItem key={item} value={item}>
                       {appNames[item]}
                     </SelectItem>
@@ -535,14 +668,16 @@ export function SubscriptionAccountsPanel({
               {t(commonMessages.retry)}
             </Button>
           </div>
-        ) : accounts.length === 0 ? (
-          <p className="mt-4 rounded-xl border border-dashed border-border/70 px-4 py-4 text-sm text-muted-foreground">
-            {t(m.subscriptionPoolEmpty)}
-          </p>
+        ) : activePoolAccounts.length === 0 ? (
+          magpieActive && showAntigravityVault ? null : (
+            <p className="mt-4 rounded-xl border border-dashed border-border/70 px-4 py-4 text-sm text-muted-foreground">
+              {t(m.subscriptionPoolEmpty)}
+            </p>
+          )
         ) : (
           <div className="mt-4 divide-y divide-border/55 overflow-hidden rounded-xl border border-border/60">
-            {accounts.map((account) => {
-              const siblings = accounts.filter(
+            {activePoolAccounts.map((account) => {
+              const siblings = activePoolAccounts.filter(
                 (item) => item.runtime === account.runtime,
               );
               const siblingIndex = siblings.findIndex(
@@ -754,6 +889,93 @@ export function SubscriptionAccountsPanel({
             })}
           </div>
         )}
+
+        {supersededAccounts.length > 0 ? (
+          <div
+            className="mt-4 border-t border-border/50 pt-3"
+            data-superseded-pool-accounts=""
+          >
+            <button
+              aria-controls={supersededPanelId}
+              aria-expanded={supersededOpen}
+              className="flex w-full items-center justify-between gap-2 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => setSupersededOpen((open) => !open)}
+              type="button"
+            >
+              <span>
+                {t(m.subscriptionPoolSupersededToggle, {
+                  count: supersededAccounts.length,
+                })}
+              </span>
+              <Icon
+                className={cn(
+                  "shrink-0 transition-transform duration-150 motion-reduce:transition-none",
+                  supersededOpen && "rotate-180",
+                )}
+                icon={ArrowDown01Icon}
+                size={13}
+              />
+            </button>
+            {supersededOpen ? (
+              <div className="mt-2.5 space-y-2.5" id={supersededPanelId}>
+                <p className="text-xs text-muted-foreground">
+                  {t(m.subscriptionPoolSupersededHint)}
+                </p>
+                <div className="divide-y divide-border/55 overflow-hidden rounded-xl border border-border/60 bg-muted/20">
+                  {supersededAccounts.map((account) => (
+                    <div
+                      key={account.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-muted/65 opacity-75">
+                          <RuntimeLogo size={16} type={account.runtime} />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="truncate text-xs font-medium text-foreground">
+                              {account.label}
+                            </span>
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              {runtimeDisplayName(account.runtime)}
+                            </span>
+                            <span className="rounded-full border border-[var(--app-card-info-border)] bg-[var(--app-card-info-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--app-card-info-text)]">
+                              {t(m.subscriptionPoolSupersededBadge)}
+                            </span>
+                          </div>
+                          {account.home_dir ? (
+                            <span className="block truncate font-mono text-[11px] text-muted-foreground">
+                              {account.home_dir}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                      {canMutate ? (
+                        <Button
+                          aria-label={t(m.subscriptionPoolRemoveAria, {
+                            label: account.label,
+                          })}
+                          data-voice-risk="never"
+                          disabled={isMutating}
+                          onClick={() => {
+                            setRemoveError(null);
+                            setStatusNotice(null);
+                            setPendingRemoveAccount(account);
+                          }}
+                          size="compact"
+                          tone="ghost"
+                          type="button"
+                        >
+                          {t(m.subscriptionPoolRemove)}
+                        </Button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {pendingRemoveAccount ? (
           <ConfirmDialog

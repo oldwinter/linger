@@ -126,7 +126,7 @@ func (tx *hardeningFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 	case strings.Contains(sql, "-- name: HasWorkRoomLink "):
 		return fakeRow{values: []any{false}}
 	case strings.Contains(sql, "-- name: GetRoomForAccount "):
-		row := make([]any, 29)
+		row := make([]any, 33)
 		row[0] = "room_1"
 		row[1] = tx.roomTenantID
 		row[2] = "Room"
@@ -134,6 +134,9 @@ func (tx *hardeningFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 		row[5] = int64(1)
 		row[25] = false
 		row[27] = false
+		row[29] = "standard"
+		row[31] = false
+		row[32] = false
 		return fakeRow{values: row}
 	case strings.Contains(sql, "-- name: GetRoomOwnerAuthority "):
 		if tx.authorityErr != nil {

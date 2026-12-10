@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 
@@ -14,7 +14,9 @@ import {
   createHybridRouterRuntimeBridge,
   createHybridTaskRouter,
   createSavingsLedger,
+  startOmlxAvailabilitySync,
   type HybridRouterRuntimeBridge,
+  type LocalRuntimeAvailabilitySnapshot,
 } from "./hybrid-router/index.js";
 import {
   BlindBattleManager,
@@ -27,6 +29,14 @@ import {
   type LocalLlmCaller,
 } from "./local-arena/index.js";
 import {
+  applyLocalWikiSelfRefineRewrite,
+  loadLocalMyRulesCorrectionsForLoraForge,
+  loadLocalPocketNotesForLoraForge,
+  loadLocalWikiDocumentsForSelfRefine,
+  loadLocalWikiExcerptsForLoraForge,
+} from "./local-ai-lab-sources.js";
+import {
+  assertSafeLocalForgePath,
   BaseVsLoraSandbox,
   createHostMemoryProbe,
   createHostTelemetryProbe,
@@ -36,13 +46,11 @@ import {
   LoraAdapterRegistry,
   LoraTrainer,
   type LocalProcessRunner,
+  type LoraAdapterVersion,
   type TelemetryProvider,
 } from "./lora-forge/index.js";
-import {
-  loadLocalWikiDocumentsForSelfRefine,
-  loadLocalWikiExcerptsForLoraForge,
-} from "./local-ai-lab-sources.js";
 import { contextHostRoot, mirrorHome } from "./paths.js";
+import type { ModelCall } from "./runtime-model-call.js";
 
 export const LOCAL_ARENA_PREFIX = "/internal/v1/local-arena";
 export const LORA_FORGE_PREFIX = "/internal/v1/lora-forge";
@@ -77,6 +85,8 @@ export interface MountLocalAiLabOptions {
   /** Optional read-only Memory context host root for Self-Refine and LoRA Wiki sources. */
   readonly memoryContextRoot?: string;
   readonly loopbackLlmUrl?: string;
+  /** Optional home directory override for deterministic `~/.omlx/models` discovery tests. */
+  readonly homeDir?: string;
   /** Optional parent shutdown signal (e.g. ProcessControl.signal). */
   readonly signal?: AbortSignal;
   /** Optional process runner override for deterministic testing. */
@@ -87,12 +97,24 @@ export interface MountLocalAiLabOptions {
   readonly hostTotalMemoryBytes?: number;
   /** Optional Airlock-protected cloud LLM caller for hybrid `/jury` debates. */
   readonly cloudLlmCaller?: LocalLlmCaller;
+  /** Optional lazy Agent Runtime model call seam backing hybrid `/jury` cloud jurors. */
+  readonly modelCall?: () => ModelCall | undefined;
+  /** Optional override controlling periodic loopback oMLX availability syncing. */
+  readonly omlxAvailabilitySync?: boolean;
+  /** Optional periodic poll interval in ms for oMLX availability syncing (default 15s). */
+  readonly omlxAvailabilityPollIntervalMs?: number;
+  /** Optional custom fetch implementation for oMLX availability sync probes. */
+  readonly omlxFetchImpl?: typeof fetch;
   /** Bounded wait for active LoRA jobs and requests to drain on stop(). */
   readonly stopTimeoutMs?: number;
 }
 
 export interface LocalAiLabHandle {
   readonly runtimeBridge: HybridRouterRuntimeBridge;
+  /** Returns the currently active LoRA adapter for `baseModelId`, if any. */
+  getActiveAdapter(baseModelId: string): Promise<LoraAdapterVersion | null>;
+  /** Triggers an immediate loopback oMLX availability probe and bridge sync. */
+  syncOmlxAvailability(): Promise<LocalRuntimeAvailabilitySnapshot>;
   stop(): Promise<void>;
 }
 
@@ -107,6 +129,50 @@ function unauthenticatedResponse(): Response {
     },
     { status: 401 },
   );
+}
+
+function createModelCallCloudLlmCaller(
+  getModelCall: () => ModelCall | undefined,
+): LocalLlmCaller {
+  return async (request, signal) => {
+    const modelCall = getModelCall();
+    if (!modelCall) {
+      throw new Error(
+        "Cloud model runtime is not ready; connect the Local Computer or start the agent role.",
+      );
+    }
+    const systemParts: string[] = [];
+    const dialogueParts: string[] = [];
+    for (const msg of request.messages) {
+      if (msg.role === "system") {
+        systemParts.push(msg.content);
+      } else if (msg.role === "assistant") {
+        dialogueParts.push(`Assistant:\n${msg.content}`);
+      } else {
+        dialogueParts.push(msg.content);
+      }
+    }
+    if (request.responseFormat === "json_object") {
+      systemParts.push(
+        "Return a single valid JSON object with no surrounding markdown fences or extra text.",
+      );
+    }
+    const instructions = systemParts.join("\n\n").trim() || undefined;
+    const input = dialogueParts.join("\n\n").trim() || "Respond concisely.";
+    const started = performance.now();
+    const result = await modelCall.text({
+      kind: "insight",
+      key: `local-arena:jury:${randomUUID()}`,
+      ...(instructions ? { instructions } : {}),
+      input,
+      ...(signal ? { signal } : {}),
+    });
+    return {
+      content: result.output,
+      modelId: result.model || request.modelId,
+      latencyMs: Math.max(0, Math.round(performance.now() - started)),
+    };
+  };
 }
 
 /**
@@ -135,6 +201,7 @@ export async function mountLocalAiLabRoutes(
       loopbackLlmUrl: options.loopbackLlmUrl,
       environment: env,
     }),
+    environment: env,
   });
   let activeLocalInferenceSlots = 0;
   const llmCaller: LocalLlmCaller = async (request, signal) => {
@@ -146,10 +213,16 @@ export async function mountLocalAiLabRoutes(
     }
   };
 
+  const resolvedCloudLlmCaller =
+    options.cloudLlmCaller ??
+    (options.modelCall
+      ? createModelCallCloudLlmCaller(options.modelCall)
+      : undefined);
+
   const debateOrchestrator = new CyberDebateOrchestrator({
     llmCaller,
-    ...(options.cloudLlmCaller
-      ? { cloudLlmCaller: options.cloudLlmCaller }
+    ...(resolvedCloudLlmCaller
+      ? { cloudLlmCaller: resolvedCloudLlmCaller }
       : {}),
     hostTotalMemoryBytes: options.hostTotalMemoryBytes ?? os.totalmem(),
     logger: options.logger.child({ role: "local-arena" }),
@@ -178,6 +251,7 @@ export async function mountLocalAiLabRoutes(
   });
   const adapterRegistry = new LoraAdapterRegistry({
     registryPath: path.join(forgeDir, "adapters-registry.json"),
+    allowedRootDir: forgeDir,
     logger: options.logger.child({ role: "lora-forge" }),
   });
   const shutdownController = new AbortController();
@@ -206,11 +280,18 @@ export async function mountLocalAiLabRoutes(
     adapterRegistry,
     modelCaller: async (req, signal) => {
       const started = performance.now();
+      let modelId = req.modelId;
+      if (req.adapterWeightsPath) {
+        const safeAdapterPath = await assertSafeLocalForgePath(
+          req.adapterWeightsPath,
+          "adapterWeightsPath",
+          forgeDir,
+        );
+        modelId = `${req.modelId}::${path.basename(safeAdapterPath)}`;
+      }
       const response = await llmCaller(
         {
-          modelId: req.adapterWeightsPath
-            ? `${req.modelId}::${path.basename(req.adapterWeightsPath)}`
-            : req.modelId,
+          modelId,
           messages: [{ role: "user", content: req.prompt }],
           maxTokens: req.maxTokens,
         },
@@ -243,6 +324,34 @@ export async function mountLocalAiLabRoutes(
     },
   });
 
+  const hasExplicitOmlxEnv = Boolean(
+    env.LINGER_OMLX_DESCRIPTOR_FILE?.trim() ||
+    env.MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE?.trim() ||
+    env.OMLX_RUNTIME_DESCRIPTOR_FILE?.trim() ||
+    env.LINGER_COMPUTER_STATE_DIR?.trim() ||
+    env.OMLX_BASE_URL?.trim() ||
+    env.LINGER_LOCAL_INFERENCE_URL?.trim() ||
+    env.LOCAL_AI_LAB_LLM_URL?.trim(),
+  );
+  const shouldSyncOmlx =
+    options.omlxAvailabilitySync ??
+    (options.loopbackLlmUrl === undefined || hasExplicitOmlxEnv);
+  const omlxSync = shouldSyncOmlx
+    ? startOmlxAvailabilitySync({
+        runtimeBridge,
+        ...(options.loopbackLlmUrl
+          ? { loopbackLlmUrl: options.loopbackLlmUrl }
+          : {}),
+        environment: env,
+        ...(options.omlxAvailabilityPollIntervalMs !== undefined
+          ? { pollIntervalMs: options.omlxAvailabilityPollIntervalMs }
+          : {}),
+        ...(options.omlxFetchImpl ? { fetchImpl: options.omlxFetchImpl } : {}),
+        logger: options.logger.child({ role: "hybrid-router" }),
+        signal: shutdownController.signal,
+      })
+    : undefined;
+
   const arenaApp = createLocalArenaApp(
     {
       debateOrchestrator,
@@ -250,6 +359,8 @@ export async function mountLocalAiLabRoutes(
       selfRefine,
       loadSelfRefineDocuments: () =>
         loadLocalWikiDocumentsForSelfRefine(memoryContextRoot),
+      applySelfRefineRewrite: (params) =>
+        applyLocalWikiSelfRefineRewrite(memoryContextRoot, params),
       shutdownSignal: shutdownController.signal,
     },
     LOCAL_ARENA_PREFIX,
@@ -261,13 +372,23 @@ export async function mountLocalAiLabRoutes(
       trainer,
       sandbox,
       forgeRootDir: forgeDir,
+      environment: env,
+      ...(options.homeDir ? { homeDir: options.homeDir } : {}),
       shutdownSignal: shutdownController.signal,
       loadPersonalSources: async () => {
-        const [pairs, wikiExcerpts] = await Promise.all([
-          blindBattle.exportPreferencePairs(),
-          loadLocalWikiExcerptsForLoraForge(memoryContextRoot),
-        ]);
-        return { battlePairs: pairs, wikiExcerpts };
+        const [battlePairs, wikiExcerpts, pocketNotes, myRulesCorrections] =
+          await Promise.all([
+            blindBattle.exportPreferencePairs(),
+            loadLocalWikiExcerptsForLoraForge(memoryContextRoot),
+            loadLocalPocketNotesForLoraForge(memoryContextRoot),
+            loadLocalMyRulesCorrectionsForLoraForge(memoryContextRoot),
+          ]);
+        return {
+          battlePairs,
+          wikiExcerpts,
+          pocketNotes,
+          myRulesCorrections,
+        };
       },
     },
     LORA_FORGE_PREFIX,
@@ -337,6 +458,12 @@ export async function mountLocalAiLabRoutes(
 
   return {
     runtimeBridge,
+    getActiveAdapter: (baseModelId: string) =>
+      adapterRegistry.getActiveAdapter(baseModelId),
+    syncOmlxAvailability: () =>
+      omlxSync
+        ? omlxSync.syncNow()
+        : Promise.resolve(runtimeBridge.getAvailability()),
     stop() {
       if (stopPromise) return stopPromise;
       stopPromise = (async () => {
@@ -346,6 +473,7 @@ export async function mountLocalAiLabRoutes(
           shutdownController.abort(new Error("Local AI Lab is shutting down"));
         }
         const drain = Promise.allSettled([
+          omlxSync ? omlxSync.stop() : Promise.resolve(),
           trainer.stop(stopTimeoutMs),
           runtimeBridge.flush(),
           ...[...inFlightRequests],

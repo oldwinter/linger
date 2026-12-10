@@ -57,4 +57,5 @@ export const collaborationMessages = defineMessages("collaboration", {
   sourceRevision: "team.md · Revision {revision}",
   viewSource: "View source",
   hideSource: "Hide source",
+  openReadingView: "Reading view",
 });

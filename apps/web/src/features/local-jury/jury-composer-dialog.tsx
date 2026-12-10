@@ -1,5 +1,4 @@
 import {
-  AlertCircleIcon,
   Cancel01Icon,
   CpuIcon,
   JudgeIcon,
@@ -200,7 +199,10 @@ export function JuryComposerDialog({
   const effectiveLocalModel =
     localModelId.trim() || activeLocalModelId?.trim() || "local-default";
 
-  function formatError(error: unknown): string {
+  function formatError(
+    error: unknown,
+    runMode: ComposerJuryMode = effectiveMode,
+  ): string {
     if (error instanceof LocalJuryApiError) {
       const code = error.code?.toLowerCase();
       if (code === "jury_busy" || error.status === 429) {
@@ -209,8 +211,16 @@ export function JuryComposerDialog({
       if (code === "multi_local_model_blocked" || error.status === 409) {
         return t(m.juryErrorMultiLocalBlocked);
       }
-      if (code === "cloud_caller_unavailable" || error.status === 503) {
+      if (code === "cloud_caller_unavailable") {
         return t(m.juryErrorCloudUnavailable);
+      }
+      if (code === "node_services_unavailable") {
+        return t(m.juryErrorServiceUnavailable);
+      }
+      if (error.status === 503) {
+        return runMode === "hybrid" && !code
+          ? t(m.juryErrorCloudUnavailable)
+          : t(m.juryErrorServiceUnavailable);
       }
       if (code === "sensitive_verdict_blocked" || error.status === 422) {
         return t(m.juryErrorSensitiveBlocked);
@@ -341,7 +351,7 @@ export function JuryComposerDialog({
     } catch (error: unknown) {
       if (controller.signal.aborted) return;
       if (error instanceof DOMException && error.name === "AbortError") return;
-      setErrorText(formatError(error));
+      setErrorText(formatError(error, resolvedMode));
     } finally {
       if (runAbortRef.current === controller) {
         runAbortRef.current = null;
@@ -375,7 +385,7 @@ export function JuryComposerDialog({
       onPosted?.(posted.message.id);
       onClose();
     } catch (error: unknown) {
-      setErrorText(formatError(error));
+      setErrorText(formatError(error, "single_local"));
     } finally {
       setIsPosting(false);
     }
@@ -485,7 +495,10 @@ export function JuryComposerDialog({
       size="lg"
       title={t(m.juryDialogTitle)}
     >
-      <div className="flex flex-col gap-4" data-jury-composer-dialog="true">
+      <div
+        className="flex flex-col gap-4 px-5 pt-1 pb-2"
+        data-jury-composer-dialog="true"
+      >
         {/* 24 GB unified memory guard strip */}
         <div
           className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-muted/45 px-3 py-2 text-xs text-app-muted"
@@ -533,16 +546,7 @@ export function JuryComposerDialog({
         </div>
 
         {errorText ? (
-          <FormFeedback tone="danger">
-            <span className="inline-flex items-start gap-1.5">
-              <Icon
-                className="mt-0.5 shrink-0"
-                icon={AlertCircleIcon}
-                size={14}
-              />
-              <span>{errorText}</span>
-            </span>
-          </FormFeedback>
+          <FormFeedback tone="danger">{errorText}</FormFeedback>
         ) : null}
 
         {verdictCard ? (

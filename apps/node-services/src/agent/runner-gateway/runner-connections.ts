@@ -58,6 +58,7 @@ import { isDebugInspectionOutcome } from "./runner-debug-inspection.js";
 import type {
   ConnectedRunner,
   RunnerGatewayConnection,
+  RunnerGatewayConnectionOptions,
   RunnerGatewayContext,
   RunnerGatewayControllers,
   RunnerGatewayPeer,
@@ -259,9 +260,10 @@ export class RunnerConnections {
     principal: RunnerGatewayPrincipal,
     value: RunnerHello,
     peer: RunnerGatewayPeer,
+    options?: RunnerGatewayConnectionOptions,
   ): Promise<RunnerGatewayConnection> {
     return this.runLocalComputerMutation(principal.runnerId, () =>
-      this.#acceptConnectionInternal(principal, value, peer),
+      this.#acceptConnectionInternal(principal, value, peer, options),
     );
   }
 
@@ -327,6 +329,7 @@ export class RunnerConnections {
     principal: RunnerGatewayPrincipal,
     value: RunnerHello,
     peer: RunnerGatewayPeer,
+    options?: RunnerGatewayConnectionOptions,
   ): Promise<RunnerGatewayConnection> {
     this.#requireOpen();
     const claims = validateRunnerGatewayPrincipal(principal);
@@ -381,7 +384,13 @@ export class RunnerConnections {
     const pending = this.owners
       .operations()
       .retainedOperations(hello.runner_id);
-    const connection = this.#replaceConnection(claims, hello, pending, peer);
+    const connection = this.#replaceConnection(
+      claims,
+      hello,
+      pending,
+      peer,
+      options,
+    );
     try {
       await this.send(connection, this.#welcome(connection, pending));
       const commandId = `registration-snapshot-${this.context.createId()}`;
@@ -462,6 +471,7 @@ export class RunnerConnections {
     hello: RunnerHello,
     pendingOperations: readonly RunnerOperationState[],
     peer: RunnerGatewayPeer,
+    options?: RunnerGatewayConnectionOptions,
   ): ConnectedRunner {
     const previous = this.#connections.get(hello.runner_id);
     const nowMs = this.context.now();
@@ -496,6 +506,7 @@ export class RunnerConnections {
         ]),
       ),
       peer,
+      ...(options?.publicOrigin ? { publicOrigin: options.publicOrigin } : {}),
       hello,
       capabilities: new Set(hello.capabilities),
       connectionEpoch,
@@ -543,7 +554,11 @@ export class RunnerConnections {
         ? {
             context_content_url: this.owners
               .contextViewContent()!
-              .contentUrl(connection.runnerId, connection.connectionEpoch),
+              .contentUrl(
+                connection.runnerId,
+                connection.connectionEpoch,
+                connection.publicOrigin,
+              ),
           }
         : {}),
       ...(this.context.options.computerRelease
@@ -1520,6 +1535,11 @@ export class RunnerConnections {
 
   localComputerHasWindowsGitBash(computerId: string): boolean {
     return this.#connections.get(computerId)?.windowsGitBash === true;
+  }
+
+  localComputerPublicOrigin(computerId: string): string | undefined {
+    const connection = this.#connections.get(computerId);
+    return connection?.connected ? connection.publicOrigin : undefined;
   }
 
   hasConnection(computerId: string): boolean {

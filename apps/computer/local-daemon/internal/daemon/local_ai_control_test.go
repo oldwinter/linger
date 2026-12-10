@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computemesh"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
@@ -1485,5 +1486,293 @@ func TestLocalAiControllerModeAEscalationLifecycle(t *testing.T) {
 		"choice":        "mask_and_escalate",
 	})); err == nil {
 		t.Fatal("expected replayed escalation_resolve to fail")
+	}
+}
+
+type fakeMeshTelemetryProvider struct {
+	mu    sync.RWMutex
+	snap  wire.SystemTelemetrySnapshot
+	calls atomic.Int32
+}
+
+func (f *fakeMeshTelemetryProvider) Set(snap wire.SystemTelemetrySnapshot) {
+	f.mu.Lock()
+	f.snap = snap
+	f.mu.Unlock()
+}
+
+func (f *fakeMeshTelemetryProvider) Sample(context.Context) (wire.SystemTelemetrySnapshot, error) {
+	f.calls.Add(1)
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.snap, nil
+}
+
+func TestComputeMeshLocalPeerSelfRegistrationAndGameModeLoop(t *testing.T) {
+	t.Parallel()
+
+	ctrl := NewLocalAiController("comp-mac-24gb")
+	ctrl.SetDisplayName("MacBook-24GB")
+	ctrl.gameMode = computemesh.NewGameModeYieldController(computemesh.GameModeConfig{
+		Enabled:           true,
+		EnterHoldDuration: 25 * time.Millisecond,
+		CooldownDuration:  40 * time.Millisecond,
+	})
+	ctrl.SetComputeMeshLoopInterval(10 * time.Millisecond)
+
+	ws16GiB := uint64(16) << 30
+	gpuIdle := 8.0
+	gpuSurge := 82.0
+
+	telemetryProv := &fakeMeshTelemetryProvider{}
+	telemetryProv.Set(wire.SystemTelemetrySnapshot{
+		ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "uma",
+			Hostname:     "macbook-24gb.local",
+			Gpu:          wire.SystemTelemetryGpu{UtilPct: &gpuIdle},
+			Thermal:      wire.SystemTelemetryThermal{State: "nominal", Throttling: false},
+			Memory: wire.SystemTelemetryMemory{
+				SystemRamTotalBytes:        uint64(24) << 30,
+				RecommendedWorkingSetBytes: &ws16GiB,
+				ModelWeightsBytes:          uint64(5) << 30,
+				FreeHeadroomBytes:          uint64(10) << 30,
+			},
+		},
+		Inference: wire.SystemTelemetryInference{
+			ActiveSlots: 0,
+			TotalSlots:  2,
+		},
+	})
+	ctrl.SetSystemTelemetry(telemetryProv)
+	ctrl.SetLocalModelsSnapshotter(func() *wire.LocalModelsSnapshot {
+		return &wire.LocalModelsSnapshot{
+			Available: true,
+			Models: []wire.LocalModel{
+				{
+					ID:       "mlx-community--Qwen3-8B-4bit",
+					Name:     "mlx-community/Qwen3-8B-4bit",
+					Engine:   localmodels.EngineOMLX,
+					State:    "loaded",
+					Endpoint: &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:18100/v1"},
+				},
+				{
+					ID:     "mlx-community--Qwen3-4B-4bit",
+					Name:   "mlx-community/Qwen3-4B-4bit",
+					Engine: localmodels.EngineOMLX,
+					State:  "downloaded",
+				},
+			},
+		}
+	})
+
+	var fgMu sync.RWMutex
+	fgCtx := computemesh.ForegroundContext{ProcessName: "Terminal", IsFullscreen: false}
+	ctrl.SetForegroundProbe(func(context.Context) computemesh.ForegroundContext {
+		fgMu.RLock()
+		defer fgMu.RUnlock()
+		return fgCtx
+	})
+
+	var (
+		actionsMu sync.Mutex
+		actions   []computemesh.YieldAction
+	)
+	ctrl.SetOnYieldAction(func(act computemesh.YieldAction) {
+		actionsMu.Lock()
+		actions = append(actions, act)
+		actionsMu.Unlock()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		ctrl.RunComputeMeshLoop(ctx)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-loopDone:
+		case <-time.After(time.Second):
+			t.Errorf("RunComputeMeshLoop did not stop cleanly on context cancellation")
+		}
+	}()
+
+	waitForCondition := func(desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+
+	// 1. Local peer is self-registered with healthy status, memory, and loaded oMLX model.
+	waitForCondition("local peer registration", func() bool {
+		return len(ctrl.MeshRouter().SnapshotPeers()) == 1
+	})
+	status, err := ctrl.Execute("mesh_status", nil)
+	if err != nil {
+		t.Fatalf("mesh_status: %v", err)
+	}
+	peers := status["peers"].([]map[string]any)
+	if len(peers) != 1 {
+		t.Fatalf("expected 1 local peer, got %d", len(peers))
+	}
+	peer := peers[0]
+	if peer["id"] != "comp-mac-24gb" || peer["display_name"] != "MacBook-24GB" || peer["is_local"] != true || peer["healthy"] != true {
+		t.Fatalf("unexpected local peer metadata: %+v", peer)
+	}
+	if peer["endpoint_url"] != "http://127.0.0.1:18100/v1" {
+		t.Fatalf("endpoint_url=%v want http://127.0.0.1:18100/v1", peer["endpoint_url"])
+	}
+	loadedModels := peer["loaded_models"].([]string)
+	if len(loadedModels) != 1 || loadedModels[0] != "mlx-community/Qwen3-8B-4bit" {
+		t.Fatalf("loaded_models=%v want [mlx-community/Qwen3-8B-4bit]", loadedModels)
+	}
+
+	// 2. Sustained heavy foreground GPU workload drives Game Mode to yielding.
+	fgMu.Lock()
+	fgCtx = computemesh.ForegroundContext{ProcessName: "Blender", IsFullscreen: true}
+	fgMu.Unlock()
+	telemetryProv.Set(wire.SystemTelemetrySnapshot{
+		ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "uma",
+			Hostname:     "macbook-24gb.local",
+			Gpu:          wire.SystemTelemetryGpu{UtilPct: &gpuSurge},
+			Thermal:      wire.SystemTelemetryThermal{State: "nominal", Throttling: false},
+			Memory: wire.SystemTelemetryMemory{
+				SystemRamTotalBytes:        uint64(24) << 30,
+				RecommendedWorkingSetBytes: &ws16GiB,
+				FreeHeadroomBytes:          uint64(8) << 30,
+			},
+		},
+	})
+
+	waitForCondition("game mode entering yielding", func() bool {
+		st := ctrl.GameModeController().Status()
+		return st.State == computemesh.YieldStateYielding && st.ActiveAction == computemesh.YieldActionPauseBackgroundModels
+	})
+	if got := ctrl.GameModeController().Status().TriggerProcess; got != "Blender" {
+		t.Fatalf("TriggerProcess=%q want Blender", got)
+	}
+
+	// 3. Clearing GPU pressure transitions cleanly through cooldown back to normal.
+	fgMu.Lock()
+	fgCtx = computemesh.ForegroundContext{ProcessName: "Notes", IsFullscreen: false}
+	fgMu.Unlock()
+	telemetryProv.Set(wire.SystemTelemetrySnapshot{
+		ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "uma",
+			Hostname:     "macbook-24gb.local",
+			Gpu:          wire.SystemTelemetryGpu{UtilPct: &gpuIdle},
+			Thermal:      wire.SystemTelemetryThermal{State: "nominal", Throttling: false},
+			Memory: wire.SystemTelemetryMemory{
+				SystemRamTotalBytes:        uint64(24) << 30,
+				RecommendedWorkingSetBytes: &ws16GiB,
+				FreeHeadroomBytes:          uint64(11) << 30,
+			},
+		},
+	})
+
+	waitForCondition("game mode resuming after cooldown", func() bool {
+		return ctrl.GameModeController().Status().State == computemesh.YieldStateNormal
+	})
+
+	actionsMu.Lock()
+	seenPause := false
+	seenResume := false
+	for _, act := range actions {
+		if act.Kind == computemesh.YieldActionPauseBackgroundModels {
+			seenPause = true
+		}
+		if act.Kind == computemesh.YieldActionResumeAfterCooldown {
+			seenResume = true
+		}
+	}
+	actionsMu.Unlock()
+	if !seenPause || !seenResume {
+		t.Fatalf("expected both pause and resume actions, got %+v", actions)
+	}
+
+	// 4. Context cancellation stops the background loop promptly.
+	cancel()
+	select {
+	case <-loopDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("RunComputeMeshLoop did not exit after cancel()")
+	}
+	callsAfterStop := telemetryProv.calls.Load()
+	time.Sleep(40 * time.Millisecond)
+	if after := telemetryProv.calls.Load(); after != callsAfterStop {
+		t.Fatalf("telemetry calls continued after stop: %d -> %d", callsAfterStop, after)
+	}
+}
+
+func TestComputeMeshRefreshMigratesToHealthyRemotePeer(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	ctrl := NewLocalAiController("comp-laptop")
+	ctrl.now = clock
+	ctrl.gameMode = computemesh.NewGameModeYieldController(computemesh.GameModeConfig{
+		Enabled:           true,
+		EnterHoldDuration: 5 * time.Second,
+		Now:               clock,
+	})
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-studio",
+		DisplayName:     "Mac Studio",
+		IsLocal:         false,
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.1.50:18100",
+		RTTMs:           3.5,
+		LastSeenAt:      now,
+		Telemetry: wire.SystemTelemetrySnapshot{
+			Hardware: wire.SystemTelemetryHardware{
+				Thermal: wire.SystemTelemetryThermal{State: "nominal", Throttling: false},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("UpsertPeer remote: %v", err)
+	}
+
+	telemetryProv := &fakeMeshTelemetryProvider{}
+	telemetryProv.Set(wire.SystemTelemetrySnapshot{
+		Hardware: wire.SystemTelemetryHardware{
+			Thermal: wire.SystemTelemetryThermal{State: "serious", Throttling: true},
+		},
+	})
+	ctrl.SetSystemTelemetry(telemetryProv)
+	ctrl.SetForegroundProbe(func(context.Context) computemesh.ForegroundContext {
+		return computemesh.ForegroundContext{ProcessName: "Cyberpunk2077", IsFullscreen: true}
+	})
+
+	_, firstAction := ctrl.RefreshComputeMeshOnce(context.Background())
+	if firstAction.Kind != computemesh.YieldActionNone {
+		t.Fatalf("first tick should hold hysteresis, got %+v", firstAction)
+	}
+
+	clockMu.Lock()
+	now = now.Add(6 * time.Second)
+	clockMu.Unlock()
+
+	_, secondAction := ctrl.RefreshComputeMeshOnce(context.Background())
+	if secondAction.Kind != computemesh.YieldActionMigrateToPeer || secondAction.TargetPeerID != "peer-studio" {
+		t.Fatalf("expected migrate_to_peer -> peer-studio, got %+v", secondAction)
 	}
 }

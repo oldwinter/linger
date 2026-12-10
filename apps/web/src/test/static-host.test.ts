@@ -577,6 +577,10 @@ describe("Web service proxy", () => {
     expect(routes["/v0"]).toBe("http://teamhub:8080");
     // The teamhub CLI on a Computer calls TeamHub on the Web origin.
     expect(routes["/api/agent"]).toBe("http://teamhub:8080");
+    // Remote Computers exchange bootstrap th_agent_* tokens for th_run_* tokens here.
+    expect(routes["/internal/v1/agent-run-tokens/exchange"]).toBe(
+      "http://teamhub:8080",
+    );
     // Product v1 APIs (including herdr-core HTTP and PTY attach WebSockets).
     expect(routes["/api/v1"]).toBe("http://teamhub:8080");
     expect(routes["/v1/voice-companion"]).toBe("http://teamhub:8080");
@@ -585,6 +589,103 @@ describe("Web service proxy", () => {
         (target) => target === undefined,
       ),
     ).toBe(true);
+  });
+
+  it("preserves upstream x-forwarded-host and populates it from Host when absent", async () => {
+    const seenHeaders: Array<{
+      readonly kind: "http" | "upgrade";
+      readonly host: string | undefined;
+      readonly forwardedHost: string | string[] | undefined;
+      readonly forwardedProto: string | string[] | undefined;
+    }> = [];
+    const upstream = createServer((request, response) => {
+      seenHeaders.push({
+        kind: "http",
+        host: request.headers.host,
+        forwardedHost: request.headers["x-forwarded-host"],
+        forwardedProto: request.headers["x-forwarded-proto"],
+      });
+      response.end("ok");
+    });
+    upstream.on("upgrade", (request, socket) => {
+      seenHeaders.push({
+        kind: "upgrade",
+        host: request.headers.host,
+        forwardedHost: request.headers["x-forwarded-host"],
+        forwardedProto: request.headers["x-forwarded-proto"],
+      });
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n",
+      );
+      socket.end();
+    });
+    const upstreamPort = await listen(upstream);
+    const proxy = createServiceProxy({
+      "/v1/runner-gateway": `http://127.0.0.1:${upstreamPort}`,
+      "/internal/v1/agent-run-tokens/exchange": `http://127.0.0.1:${upstreamPort}`,
+    });
+    const host = createServer((request, response) => {
+      if (!proxy.request(request, response)) {
+        response.statusCode = 404;
+        response.end();
+      }
+    });
+    host.on("upgrade", proxy.upgrade);
+    const port = await listen(host);
+    try {
+      // 1. Proxied run-token exchange forwards explicit x-forwarded-host/proto (Tailscale Mesh / tailscale serve).
+      const exchangeRes = await fetch(
+        `http://127.0.0.1:${port}/internal/v1/agent-run-tokens/exchange`,
+        {
+          method: "POST",
+          headers: {
+            connection: "close",
+            "x-forwarded-host": "mac-mini.tail1234.ts.net",
+            "x-forwarded-proto": "https",
+          },
+        },
+      );
+      expect(exchangeRes.status).toBe(200);
+      await exchangeRes.text();
+
+      // 2. Other /internal paths remain unproxied (404).
+      const otherInternal = await fetch(
+        `http://127.0.0.1:${port}/internal/agents/agent-1/run-tokens`,
+        { method: "POST", headers: { connection: "close" } },
+      );
+      expect(otherInternal.status).toBe(404);
+
+      // 3. Upgrade without x-forwarded-host falls back to incoming Host header.
+      const socket = connect(port, "127.0.0.1");
+      await new Promise<void>((resolve) => {
+        socket.once("data", () => {
+          socket.destroy();
+          resolve();
+        });
+        socket.write(
+          "GET /v1/runner-gateway HTTP/1.1\r\nhost: 100.69.249.28:48220\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n",
+        );
+      });
+
+      expect(seenHeaders).toEqual([
+        {
+          kind: "http",
+          host: `127.0.0.1:${upstreamPort}`,
+          forwardedHost: "mac-mini.tail1234.ts.net",
+          forwardedProto: "https",
+        },
+        {
+          kind: "upgrade",
+          host: `127.0.0.1:${upstreamPort}`,
+          forwardedHost: "100.69.249.28:48220",
+          forwardedProto: undefined,
+        },
+      ]);
+    } finally {
+      host.closeAllConnections();
+      upstream.closeAllConnections();
+      await Promise.all([close(host), close(upstream)]);
+    }
   });
 
   it("forwards HTTP requests and WebSocket upgrades to the configured upstream", async () => {
