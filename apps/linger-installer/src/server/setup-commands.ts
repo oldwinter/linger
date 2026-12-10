@@ -3,6 +3,7 @@
 // in, installing one, its sign-in, pricing a local model picked in setup, and
 // downloading the planned local model in the background. Each writes JSON lines on stdout; sign-in codes arrive
 // on stdin and are never written back.
+import type { spawnDaemonRuntimeLogin } from "@linger/local-installation/daemon-runtime-setup";
 import {
   inspectRuntime,
   inspectRuntimeDescriptors,
@@ -33,6 +34,7 @@ export const SETUP_RUNTIMES: readonly NativeRuntime[] = [
   "codex",
   "claude",
   "pi",
+  "antigravity",
 ];
 export function setupRuntime(value: string): NativeRuntime {
   if (!(SETUP_RUNTIMES as readonly string[]).includes(value))
@@ -149,6 +151,7 @@ export async function setupRuntimeLogin(
     manager?: RuntimeLoginManager;
     inspect?: typeof inspectRuntime;
     inspectDescriptors?: typeof inspectRuntimeDescriptors;
+    spawnDaemonLogin?: typeof spawnDaemonRuntimeLogin;
   },
 ): Promise<void> {
   // Resolve the runtime's environment once per login invocation rather than
@@ -176,6 +179,7 @@ export async function setupRuntimeLogin(
       process.platform,
       15 * 60_000,
       environment,
+      options.spawnDaemonLogin,
     );
   const input: RuntimeLoginInput = {
     instance: "setup",

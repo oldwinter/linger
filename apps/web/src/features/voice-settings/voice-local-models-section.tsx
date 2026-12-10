@@ -50,6 +50,7 @@ import {
   localSpeechQueryOptions,
   refreshLocalComputerSpeech,
   refreshVoiceMediaPolicy,
+  visibleLocalSpeechModels,
   updateVoiceSettings,
   voiceSettingsQueryKey,
   voiceSettingsQueryOptions,
@@ -633,7 +634,7 @@ export function VoiceLocalModelsSection({
     );
   }
 
-  const models = viewModels;
+  const models = visibleLocalSpeechModels(viewModels);
   const capabilityLabels = voiceModelCapabilityLabels(models, t);
   const labelOf = (model: TeamHubLocalSpeechModel) =>
     capabilityLabels.get(model.id) ?? model.name;

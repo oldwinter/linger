@@ -200,6 +200,7 @@ var agentShapes = map[string]func() wire.Shape{
 	"CapabilityLocalAiControl":            func() wire.Shape { return &wire.CapabilityLocalAiControl{} },
 	"CapabilityAntigravityVault":          func() wire.Shape { return &wire.CapabilityAntigravityVault{} },
 	"CapabilityGoogleDirect":              func() wire.Shape { return &wire.CapabilityGoogleDirect{} },
+	"CapabilityRuntimeSetup":              func() wire.Shape { return &wire.CapabilityRuntimeSetup{} },
 	"OperationPrepare":                    func() wire.Shape { return &wire.OperationPrepare{} },
 	"ProviderPrepare":                     func() wire.Shape { return &wire.ProviderPrepare{} },
 	"SessionCompact":                      func() wire.Shape { return &wire.SessionCompact{} },
@@ -342,7 +343,8 @@ func decodeGatewayCommand(encoded []byte) (protocol.Command, error) {
 		protocol.CommandCapabilityLocalTtsStream,
 		protocol.CommandCapabilityModelSource, protocol.CommandCapabilityDownloadSource,
 		protocol.CommandCapabilitySystemTelemetry, protocol.CommandCapabilityLocalAiControl,
-		protocol.CommandCapabilityAntigravityVault, protocol.CommandCapabilityGoogleDirect:
+		protocol.CommandCapabilityAntigravityVault, protocol.CommandCapabilityGoogleDirect,
+		protocol.CommandCapabilityRuntimeSetup:
 		// Their handlers decode the generated shape from the frame itself.
 		command.Payload = append(json.RawMessage(nil), encoded...)
 	}
@@ -534,6 +536,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		event.Type == protocol.EventCapabilityLocalAiControlSucceeded || event.Type == protocol.EventCapabilityLocalAiControlFailed ||
 		event.Type == protocol.EventCapabilityAntigravityVaultSucceeded || event.Type == protocol.EventCapabilityAntigravityVaultFailed ||
 		event.Type == protocol.EventCapabilityGoogleDirectSucceeded || event.Type == protocol.EventCapabilityGoogleDirectFailed ||
+		event.Type == protocol.EventCapabilityRuntimeSetupSucceeded || event.Type == protocol.EventCapabilityRuntimeSetupFailed ||
 		event.Type == protocol.EventLocalModels || event.Type == protocol.EventLocalModelsKit || event.Type == protocol.EventLocalSpeech || event.Type == protocol.EventLocalTts ||
 		event.Type == protocol.EventProviderPrepared || event.Type == protocol.EventSessionCompacted ||
 		event.Type == protocol.EventModelInvokeDelta || event.Type == protocol.EventModelInvoked || event.Type == protocol.EventComputerToolResult ||

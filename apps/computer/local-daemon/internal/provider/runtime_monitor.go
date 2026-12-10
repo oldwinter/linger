@@ -100,6 +100,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 	prevPaths := maps.Clone(activeDiscovery.ConfiguredPaths)
 	prevManaged := maps.Clone(activeDiscovery.ManagedPaths)
 	prevBundled := maps.Clone(activeDiscovery.BundledPaths)
+	prevPinned := maps.Clone(activeDiscovery.PinnedVersions)
 	antigravityCredFn := options.AntigravityCredentialFingerprint
 	if antigravityCredFn == nil {
 		antigravityCredFn = localworkspace.AntigravityAccountIdentityFingerprint
@@ -189,7 +190,8 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		envChanged := !maps.Equal(prevEnv, activeDiscovery.Environment) ||
 			!maps.Equal(prevPaths, activeDiscovery.ConfiguredPaths) ||
 			!maps.Equal(prevManaged, activeDiscovery.ManagedPaths) ||
-			!maps.Equal(prevBundled, activeDiscovery.BundledPaths)
+			!maps.Equal(prevBundled, activeDiscovery.BundledPaths) ||
+			!maps.Equal(prevPinned, activeDiscovery.PinnedVersions)
 		nextAntigravityCred, hasNextAntigravityCred := observeAntigravityCred(current.Diagnostics, activeDiscovery)
 		antigravityCredChanged := hasPrevAntigravityCred && hasNextAntigravityCred && nextAntigravityCred != prevAntigravityCred
 		if antigravityCredChanged {
@@ -242,6 +244,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				prevPaths = maps.Clone(activeDiscovery.ConfiguredPaths)
 				prevManaged = maps.Clone(activeDiscovery.ManagedPaths)
 				prevBundled = maps.Clone(activeDiscovery.BundledPaths)
+				prevPinned = maps.Clone(activeDiscovery.PinnedVersions)
 				next = retainReadyRuntimesDuringTransientFailures(current, published, next, transientFailures, envChanged)
 			}
 		} else {
@@ -785,6 +788,7 @@ func sameRuntimeDiagnostics(left, right []RuntimeDiagnostic) bool {
 		if left[index].Type != right[index].Type || left[index].Status != right[index].Status ||
 			left[index].ModelCatalogError != right[index].ModelCatalogError || !reflect.DeepEqual(left[index].Models, right[index].Models) ||
 			left[index].Protocol != right[index].Protocol || left[index].Version != right[index].Version ||
+			left[index].AvailableVersion != right[index].AvailableVersion ||
 			left[index].EntryPath != right[index].EntryPath || left[index].ExecutionPath != right[index].ExecutionPath ||
 			left[index].ExecutablePath != right[index].ExecutablePath || !sameDiagnosticError(left[index].Error, right[index].Error) {
 			return false

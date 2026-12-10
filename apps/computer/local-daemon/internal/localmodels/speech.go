@@ -162,6 +162,7 @@ type SpeechLibrary struct {
 	environment      map[string]string
 	jobDirectory     string
 	publish          func(wire.LocalSpeechSnapshot)
+	hasPublisher     bool
 	progressInterval time.Duration
 	statusTimeout    time.Duration
 	actionTimeout    time.Duration
@@ -257,6 +258,7 @@ func NewSpeech(options SpeechOptions) *SpeechLibrary {
 		environment:      options.Environment,
 		jobDirectory:     options.JobDirectory,
 		publish:          options.Publish,
+		hasPublisher:     options.Publish != nil,
 		progressInterval: options.ProgressInterval,
 		statusTimeout:    options.StatusTimeout,
 		actionTimeout:    options.ActionTimeout,

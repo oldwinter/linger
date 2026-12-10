@@ -153,8 +153,9 @@ func (t *piTurn) review(payload string) piVerdict {
 		return piVerdict{Allow: true}
 	}
 	var call struct {
-		ToolName string         `json:"toolName"`
-		Input    map[string]any `json:"input"`
+		ToolCallID string         `json:"toolCallId"`
+		ToolName   string         `json:"toolName"`
+		Input      map[string]any `json:"input"`
 	}
 	if json.Unmarshal([]byte(payload), &call) != nil || call.ToolName == "" {
 		return piVerdict{Message: "The tool call could not be read for permission review"}
@@ -170,13 +171,32 @@ func (t *piTurn) review(payload string) piVerdict {
 		}
 		prepared := prepareToolReview("pi", acpUpdate{}, reviewToolName, false, call.Input, t.dir, t.reviewer, nil)
 		verdict := t.reviewer.Review(t.runCtx, prepared.request)
+		if verdict.Decision != permission.Allow {
+			reason := verdict.Message
+			if reason == "" {
+				reason = call.ToolName + " was not approved"
+			}
+			t.recordDeniedCall(call.ToolCallID, call.ToolName, reason)
+		}
 		return piVerdict{Allow: verdict.Decision == permission.Allow, Message: verdict.Message}
 	}
 	isCommand := call.ToolName == "bash" || call.ToolName == "powershell"
 	prepared := prepareToolReview("pi", acpUpdate{}, call.ToolName, isCommand, call.Input, t.dir, t.reviewer, nil)
 	if prepared.localDeny {
+		reason := prepared.denyMsg
+		if reason == "" {
+			reason = call.ToolName + " was not approved"
+		}
+		t.recordDeniedCall(call.ToolCallID, call.ToolName, reason)
 		return piVerdict{Allow: false, Message: prepared.denyMsg}
 	}
 	verdict := t.reviewer.Review(t.runCtx, prepared.request)
+	if verdict.Decision != permission.Allow {
+		reason := verdict.Message
+		if reason == "" {
+			reason = call.ToolName + " was not approved"
+		}
+		t.recordDeniedCall(call.ToolCallID, call.ToolName, reason)
+	}
 	return piVerdict{Allow: verdict.Decision == permission.Allow, Message: verdict.Message}
 }

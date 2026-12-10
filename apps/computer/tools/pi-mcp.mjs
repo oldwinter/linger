@@ -5,7 +5,6 @@ import { isAbsolute, win32 } from "node:path";
 import {
   buildUiObservationMaskStub,
   extractUiExecObservationMeta,
-  fallbackCompactionReserveTokens,
   isPlainRecord,
   positiveInt,
 } from "./pi-ui-obs-meta.mjs";
@@ -119,6 +118,7 @@ export function getActiveUiFeatures() {
 // An installed Pi may alias bare package imports to its own version. Resolve
 // the pinned public entry by URL so this adapter keeps its shipped API.
 const {
+  DEFAULT_COMPACTION_SETTINGS,
   SettingsManager,
   buildSessionProjection,
   calculateContextTokens,
@@ -1059,7 +1059,11 @@ export async function reviewToolCall(event, ui, signal) {
   if (!reviewedTool(event.toolName)) return undefined;
   const answer = await ui.input(
     PERMISSION_REVIEW,
-    JSON.stringify({ toolName: event.toolName, input: event.input ?? {} }),
+    JSON.stringify({
+      toolCallId: event.toolCallId,
+      toolName: event.toolName,
+      input: event.input ?? {},
+    }),
     signal ? { signal } : undefined,
   );
   let verdict;
@@ -3980,7 +3984,6 @@ export {
   THINKING_GEAR_REACTION_TOKENS,
   buildUiObservationMaskStub,
   extractUiExecObservationMeta,
-  fallbackCompactionReserveTokens,
 };
 
 export function buildZeroLlmUiCompaction(event, ctx, opts = {}) {
@@ -3992,6 +3995,7 @@ export function buildZeroLlmUiCompaction(event, ctx, opts = {}) {
 
 export function registerUiObservationMasking(pi, opts = {}) {
   return registerUiObservationMaskingImpl(pi, opts, {
+    DEFAULT_COMPACTION_SETTINGS,
     SettingsManager,
     activeUiFeatures,
     buildSessionProjection,

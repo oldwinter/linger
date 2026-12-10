@@ -15,7 +15,7 @@ export type DaemonProbeRuntimeKind =
   | "cursor"
   | "opencode"
   | "hermes";
-export type SetupRuntimeKind = "codex" | "claude" | "pi";
+export type SetupRuntimeKind = "codex" | "claude" | "pi" | "antigravity";
 export type DaemonRuntimeStatus =
   | "ready"
   | "authentication_required"
@@ -34,6 +34,7 @@ export const DAEMON_RUNTIME_PROBE_SCHEMA = "linger.daemon.runtime-probe/v1";
 export const RUNTIME_PREFERENCE_ORDER: readonly SetupRuntimeKind[] = [
   "claude",
   "codex",
+  "antigravity",
 ];
 
 export interface DaemonRuntimeObservation {
@@ -50,6 +51,7 @@ export interface DaemonRuntimeObservation {
 export interface DaemonRuntimeProbeOptions {
   readonly runtimes?: readonly DaemonProbeRuntimeKind[];
   readonly configuredPaths?: Partial<Record<DaemonProbeRuntimeKind, string>>;
+  readonly harnessRoot?: string;
   readonly includeBundled?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly daemonExecutable?: string;
@@ -186,6 +188,10 @@ export async function probeRuntimesWithDaemon(
     if (configured && isAbsoluteForPlatform(configured, platform)) {
       args.push(flag, configured);
     }
+  }
+  const harnessRoot = options.harnessRoot?.trim();
+  if (harnessRoot && isAbsoluteForPlatform(harnessRoot, platform)) {
+    args.push("--harness-root", harnessRoot);
   }
   const run = options.run ?? runProcess;
   try {

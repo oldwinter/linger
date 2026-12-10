@@ -98,20 +98,31 @@ export function validateInput(value: unknown): Input {
   if (
     input.setupChoice !== undefined &&
     (typeof input.setupChoice !== "string" ||
-      !["local-models", "codex", "claude", "pi"].includes(input.setupChoice))
+      !["local-models", "codex", "claude", "pi", "antigravity"].includes(
+        input.setupChoice,
+      ))
   )
     throw new Error("Invalid setup choice");
   if (input.linkedRuntimes !== undefined) {
     const linked = input.linkedRuntimes;
     if (
       !Array.isArray(linked) ||
-      linked.length > 2 ||
+      linked.length > 3 ||
       new Set(linked).size !== linked.length ||
-      linked.some((entry) => entry !== "codex" && entry !== "claude")
+      linked.some(
+        (entry) =>
+          entry !== "codex" && entry !== "claude" && entry !== "antigravity",
+      )
     )
       throw new Error("Invalid linked runtimes");
-    if (input.setupChoice !== "codex" && input.setupChoice !== "claude")
-      throw new Error("Linked runtimes need a codex or claude setup choice");
+    if (
+      input.setupChoice !== "codex" &&
+      input.setupChoice !== "claude" &&
+      input.setupChoice !== "antigravity"
+    )
+      throw new Error(
+        "Linked runtimes need a codex, claude, or antigravity setup choice",
+      );
   }
   if (input.localModel !== undefined) {
     if (!isLibraryModel(input.localModel))
@@ -141,7 +152,7 @@ export function validateInput(value: unknown): Input {
   if (
     input.preparation !== undefined &&
     (typeof input.preparation !== "string" ||
-      !["codex", "claude", "pi"].includes(input.preparation))
+      !["codex", "claude", "pi", "antigravity"].includes(input.preparation))
   )
     throw new Error("Invalid dependency");
   if (

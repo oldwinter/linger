@@ -453,7 +453,7 @@ export function HintCard({
   return (
     // eslint-disable-next-line jsx-a11y/no-static-element-interactions -- Escape dismisses an open hint card and keeps focus on its trigger
     <span
-      className="group/card relative inline-flex"
+      className="group/hint-card relative inline-flex"
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
           focusedRef.current = false;
@@ -507,7 +507,7 @@ export function HintCard({
           "pointer-events-none invisible z-30 w-[min(20rem,calc(100vw-1.5rem))] pt-1.5 opacity-0 transition-opacity motion-reduce:transition-none",
           dismissed ? "delay-0 duration-0" : "delay-150 duration-150",
           !dismissed &&
-            "group-focus-within/card:pointer-events-auto group-focus-within/card:visible group-focus-within/card:opacity-100 group-hover/card:pointer-events-auto group-hover/card:visible group-hover/card:opacity-100",
+            "group-focus-within/hint-card:pointer-events-auto group-focus-within/hint-card:visible group-focus-within/hint-card:opacity-100 group-hover/hint-card:pointer-events-auto group-hover/hint-card:visible group-hover/hint-card:opacity-100",
           floating
             ? "fixed"
             : cn("absolute top-full", align === "end" ? "right-0" : "left-0"),

@@ -64,12 +64,19 @@ afterEach(() => {
 
 function Panel() {
   const { tenantId } = useParams();
-  return <MeetingsPanel tenantId={tenantId!} />;
+  return (
+    <MeetingsPanel empty={<p>First meeting intro</p>} tenantId={tenantId!} />
+  );
 }
 
 let items: TeamHubMemoryEntry[] = [];
 
-function renderPanel(search = "", extra: TeamHubMemoryEntry[] = []) {
+function renderPanel(
+  search = "",
+  extraOrEmpty: TeamHubMemoryEntry[] | boolean = [],
+) {
+  const empty = extraOrEmpty === true;
+  const extra = Array.isArray(extraOrEmpty) ? extraOrEmpty : [];
   const runtime = createTestTeamHubRuntime();
   items = [
     meeting(
@@ -95,6 +102,7 @@ function renderPanel(search = "", extra: TeamHubMemoryEntry[] = []) {
     ),
     ...extra,
   ];
+  if (empty) items = [];
   runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", ({ query }) => ({
     items: query.get("kind") === "meeting" ? items : [],
   }));
@@ -140,6 +148,15 @@ function dayRegions(list: HTMLElement) {
 }
 
 describe("Meetings panel", () => {
+  it("shows its first-meeting intro instead of empty ranges", async () => {
+    renderPanel("", true);
+
+    expect(await screen.findByText("First meeting intro")).toBeVisible();
+    expect(
+      screen.queryByRole("radiogroup", { name: "Meeting range" }),
+    ).toBeNull();
+  });
+
   it("collapses a date and reopens it when selected in the calendar", async () => {
     renderPanel();
     const toggle = await screen.findByRole("button", { name: /Thu, Oct 1/ });

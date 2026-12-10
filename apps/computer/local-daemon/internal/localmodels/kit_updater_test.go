@@ -259,13 +259,13 @@ func setupKitUpdaterTestEnv(t *testing.T, bundledVersion string) *kitUpdaterTest
 		t.Fatal(err)
 	}
 	target := CurrentKitTarget()
-	unpacked, err := unpackAndVerifyKitArchive(archivePath, toolsRoot, target, KitManifestTarget{
+	unpacked, err := unpackAndVerifyKitArchive(context.Background(), archivePath, toolsRoot, target, KitManifestTarget{
 		URL:            "https://releases.heylinger.com/cli/localmodels/" + bundledVersion + "/" + target + ".tgz",
 		SHA256:         bundledArch.sha256,
 		Bytes:          bundledArch.bytes,
 		SourceCommit:   commit,
 		ManifestSHA256: bundledArch.manifestSHA256,
-	})
+	}, "")
 	if err != nil {
 		t.Fatalf("stage bundled kit: %v", err)
 	}
@@ -382,9 +382,9 @@ func TestKitUpdaterIncompatibleManifestSurfacesReasonAndMinLinger(t *testing.T) 
 		wantMinLinger string
 	}{
 		{
-			name: "unsupported cliContract major 4",
+			name: "unsupported cliContract major 5",
 			customize: func(doc map[string]any) {
-				doc["compatibility"].(map[string]any)["cliContract"] = "4.0"
+				doc["compatibility"].(map[string]any)["cliContract"] = "5.0"
 			},
 			wantReason:    string(ErrCodeIncompatibleCLIContract),
 			wantMinLinger: "0.2.2",
@@ -2168,13 +2168,13 @@ func TestKitUpdaterRollbackRefreshCancelsImmediatelyOnClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := CurrentKitTarget()
-	unpackedBundled, err := unpackAndVerifyKitArchive(bundledPath, toolsRoot, target, KitManifestTarget{
+	unpackedBundled, err := unpackAndVerifyKitArchive(context.Background(), bundledPath, toolsRoot, target, KitManifestTarget{
 		URL:            "https://releases.heylinger.com/cli/localmodels/0.1.0.dev111/" + target + ".tgz",
 		SHA256:         bundledArch.sha256,
 		Bytes:          bundledArch.bytes,
 		SourceCommit:   bundledCommit,
 		ManifestSHA256: bundledArch.manifestSHA256,
-	})
+	}, "")
 	if err != nil {
 		t.Fatalf("stage bundled kit: %v", err)
 	}

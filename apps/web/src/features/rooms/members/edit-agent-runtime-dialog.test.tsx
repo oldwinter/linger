@@ -51,7 +51,7 @@ describe("EditAgentRuntimeDialog", () => {
     expect(screen.getByRole("button", { name: "Save Runtime" })).toBeDisabled();
     expect(onSave).not.toHaveBeenCalled();
   });
-  it("keeps the saved Thinking depth disabled beside an unavailable model", async () => {
+  it("keeps the saved Thinking depth beside an unavailable model", async () => {
     const registration = localCodexAgent();
     registration.runtime.model = "removed-model";
     registration.runtime.reasoning_effort = "medium";
@@ -59,13 +59,11 @@ describe("EditAgentRuntimeDialog", () => {
     await screen.findByText(
       "The current model is unavailable. Choose another model.",
     );
-    const thinking = thinkingGroup();
-    expect(thinking).toHaveAttribute("aria-disabled", "true");
-    const unavailableRadio = within(thinking).getByRole("radio", {
-      name: "Medium · Unavailable",
-    });
-    expect(unavailableRadio).toBeDisabled();
-    expect(unavailableRadio).toHaveAttribute("aria-checked", "true");
+    const thinking = setting("Thinking");
+    expect(thinking).toHaveTextContent("Medium · Unavailable");
+    expect(thinking).toBeDisabled();
+    fireEvent.click(thinking);
+    expect(thinking).toHaveAttribute("aria-expanded", "false");
   });
   it("shows a known empty catalog without restoring defaults", async () => {
     const computer = localComputer("computer-old", "Old Mac", "online");
@@ -104,7 +102,7 @@ describe("EditAgentRuntimeDialog", () => {
     // selectable there; leaving it alone keeps the bound placement.
     expect(computer).toBeEnabled();
     await chooseModel("Codex fast");
-    chooseThinking("High");
+    await choose("Thinking", "High");
     fireEvent.click(screen.getByRole("button", { name: "Save Runtime" }));
     expect(onSave).toHaveBeenCalledWith({
       runtime: {
@@ -466,19 +464,9 @@ describe("EditAgentRuntimeDialog", () => {
     };
     renderDialog({ onSave, computersOverride: { items: [computer] } });
     await waitFor(() =>
-      expect(
-        within(thinkingGroup()).getByRole("radio", { name: "Minimal" }),
-      ).toHaveAttribute("aria-checked", "true"),
+      expect(setting("Thinking")).toHaveTextContent("Minimal"),
     );
-    // Arrow keys step through the macOS segmented control.
-    const minimalRadio = within(thinkingGroup()).getByRole("radio", {
-      name: "Minimal",
-    });
-    fireEvent.keyDown(minimalRadio, { key: "ArrowRight" });
-    expect(
-      within(thinkingGroup()).getByRole("radio", { name: "Low" }),
-    ).toHaveAttribute("aria-checked", "true");
-    chooseThinking("Custom tier");
+    await choose("Thinking", "Custom tier");
     fireEvent.click(screen.getByRole("button", { name: "Save Runtime" }));
     expect(onSave).toHaveBeenCalledWith({
       runtime: {
@@ -759,9 +747,7 @@ describe("EditAgentRuntimeDialog", () => {
     await choose("Computer", "New Mac", "Online");
     expect(setting("Runtime")).toHaveTextContent("Codex");
     expect(setting("Model")).toHaveTextContent("Codex fast");
-    expect(
-      within(thinkingGroup()).getByRole("radio", { name: "High" }),
-    ).toHaveAttribute("aria-checked", "true");
+    expect(setting("Thinking")).toHaveTextContent("High");
     expect(
       screen.getByText(agentRuntimeMessages.moveHint.source),
     ).toBeVisible();
@@ -813,9 +799,7 @@ describe("EditAgentRuntimeDialog", () => {
     );
     await choose("Computer", "New Mac", "Online");
     expect(setting("Model")).toHaveTextContent("Codex next");
-    expect(
-      within(thinkingGroup()).getByRole("radio", { name: "Medium" }),
-    ).toHaveAttribute("aria-checked", "true");
+    expect(setting("Thinking")).toHaveTextContent("Medium");
     fireEvent.click(screen.getByRole("button", { name: "Move Agent" }));
     expect(onSave).toHaveBeenCalledWith({
       runtime: expect.objectContaining({
@@ -1849,12 +1833,7 @@ describe("EditAgentRuntimeDialog", () => {
     );
     expect(setting("Model")).toHaveTextContent("Default");
     expect(setting("Model")).not.toHaveTextContent("Default (recommended)");
-    expect(
-      within(thinkingGroup()).getByRole("radio", { name: "High" }),
-    ).toHaveAttribute("aria-checked", "true");
-    expect(
-      within(thinkingGroup()).getByRole("radio", { name: "High" }),
-    ).toHaveAttribute("title", "High");
+    expect(setting("Thinking")).toHaveTextContent("High");
 
     const list = await openSetting("Model");
     expect(
@@ -1876,7 +1855,7 @@ describe("EditAgentRuntimeDialog", () => {
     fireEvent.click(qwenOption);
     await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
     expect(
-      screen.queryByRole("radiogroup", { name: "Agent thinking depth" }),
+      screen.queryByRole("combobox", { name: "Agent thinking depth" }),
     ).toBeNull();
   });
 });
@@ -1885,6 +1864,7 @@ const settingNames = {
   Computer: "Agent computer",
   Model: "Agent model",
   Runtime: "Agent runtime",
+  Thinking: "Agent thinking depth",
 } as const;
 
 type Setting = keyof typeof settingNames;
@@ -1892,14 +1872,6 @@ type Setting = keyof typeof settingNames;
 /** A setting's Select trigger. */
 function setting(label: Setting) {
   return screen.getByRole("combobox", { name: settingNames[label] });
-}
-
-function thinkingGroup() {
-  return screen.getByRole("radiogroup", { name: "Agent thinking depth" });
-}
-
-function chooseThinking(label: string) {
-  fireEvent.click(within(thinkingGroup()).getByRole("radio", { name: label }));
 }
 
 async function chooseModel(name: string) {

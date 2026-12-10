@@ -138,6 +138,7 @@ const (
 	CommandCapabilityLocalAiControl     = wire.TypeExecute + ":" + wire.KindLocalAiControl
 	CommandCapabilityAntigravityVault   = wire.TypeExecute + ":" + wire.KindAntigravityVault
 	CommandCapabilityGoogleDirect       = wire.TypeExecute + ":" + wire.KindGoogleDirect
+	CommandCapabilityRuntimeSetup       = wire.TypeExecute + ":" + wire.KindRuntimeSetup
 	CommandSessionCompact               = wire.TypeExecute + ":" + wire.KindSessionCompact
 	CommandModelInvoke                  = wire.TypeExecute + ":" + wire.KindModelInvoke
 	CommandComputerToolCall             = wire.TypeExecute + ":" + wire.KindComputerTool
@@ -202,6 +203,8 @@ const (
 	EventCapabilityAntigravityVaultFailed      = wire.TypeExecuted + ":" + wire.KindAntigravityVault + ":" + wire.OutcomeFailed
 	EventCapabilityGoogleDirectSucceeded       = wire.TypeExecuted + ":" + wire.KindGoogleDirect + ":" + wire.OutcomeSucceeded
 	EventCapabilityGoogleDirectFailed          = wire.TypeExecuted + ":" + wire.KindGoogleDirect + ":" + wire.OutcomeFailed
+	EventCapabilityRuntimeSetupSucceeded       = wire.TypeExecuted + ":" + wire.KindRuntimeSetup + ":" + wire.OutcomeSucceeded
+	EventCapabilityRuntimeSetupFailed          = wire.TypeExecuted + ":" + wire.KindRuntimeSetup + ":" + wire.OutcomeFailed
 	EventSessionCompacted                      = wire.TypeExecuted + ":" + wire.KindSessionCompact
 	EventModelInvokeDelta                      = wire.TypeModelInvokeDelta
 	EventModelInvoked                          = wire.TypeExecuted + ":" + wire.KindModelInvoke

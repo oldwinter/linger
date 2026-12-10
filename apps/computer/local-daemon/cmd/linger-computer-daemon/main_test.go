@@ -72,7 +72,11 @@ fi
 			if err := os.WriteFile(stateFile, []byte("ready\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			environment := map[string]string{"PATH": root, "HOME": root, "CODEX_HOME": root, "PROBE_STATE": stateFile}
+			emptyPath := filepath.Join(root, "empty-path")
+			if err := os.MkdirAll(emptyPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			environment := map[string]string{"PATH": emptyPath, "HOME": root, "CODEX_HOME": root, "PROBE_STATE": stateFile}
 			// The first shell fixture launch can include serialized process
 			// startup under the full multi-package Computer gate. Warm both
 			// candidate executables outside the one-second discovery budget;

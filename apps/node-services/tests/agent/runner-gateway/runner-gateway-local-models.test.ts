@@ -226,6 +226,7 @@ describe("Runner Gateway local models", () => {
         "dynamic_reasoning_efforts",
         "herdr_core_v1",
         "herdr_core_stream",
+        "runtime_available_version",
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
@@ -249,6 +250,7 @@ describe("Runner Gateway local models", () => {
         "byok_concurrency",
         "local_gateway_v1",
         "model_invoke_delta",
+        "antigravity_model_source",
       ],
     ],
     [
@@ -271,6 +273,7 @@ describe("Runner Gateway local models", () => {
         "dynamic_reasoning_efforts",
         "herdr_core_v1",
         "herdr_core_stream",
+        "runtime_available_version",
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
@@ -294,6 +297,7 @@ describe("Runner Gateway local models", () => {
         "byok_concurrency",
         "local_gateway_v1",
         "model_invoke_delta",
+        "antigravity_model_source",
       ],
     ],
     [
@@ -315,6 +319,7 @@ describe("Runner Gateway local models", () => {
         "dynamic_reasoning_efforts",
         "herdr_core_v1",
         "herdr_core_stream",
+        "runtime_available_version",
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
@@ -338,6 +343,7 @@ describe("Runner Gateway local models", () => {
         "byok_concurrency",
         "local_gateway_v1",
         "model_invoke_delta",
+        "antigravity_model_source",
       ],
     ],
     [
@@ -359,6 +365,7 @@ describe("Runner Gateway local models", () => {
         "dynamic_reasoning_efforts",
         "herdr_core_v1",
         "herdr_core_stream",
+        "runtime_available_version",
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
@@ -382,6 +389,7 @@ describe("Runner Gateway local models", () => {
         "byok_concurrency",
         "local_gateway_v1",
         "model_invoke_delta",
+        "antigravity_model_source",
       ],
     ],
     [
@@ -402,6 +410,7 @@ describe("Runner Gateway local models", () => {
         "dynamic_reasoning_efforts",
         "herdr_core_v1",
         "herdr_core_stream",
+        "runtime_available_version",
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
@@ -425,6 +434,7 @@ describe("Runner Gateway local models", () => {
         "byok_concurrency",
         "local_gateway_v1",
         "model_invoke_delta",
+        "antigravity_model_source",
       ],
     ],
     [
@@ -445,6 +455,7 @@ describe("Runner Gateway local models", () => {
         "dynamic_reasoning_efforts",
         "herdr_core_v1",
         "herdr_core_stream",
+        "runtime_available_version",
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
@@ -468,6 +479,7 @@ describe("Runner Gateway local models", () => {
         "byok_concurrency",
         "local_gateway_v1",
         "model_invoke_delta",
+        "antigravity_model_source",
       ],
     ],
     [
@@ -488,6 +500,7 @@ describe("Runner Gateway local models", () => {
         "dynamic_reasoning_efforts",
         "herdr_core_v1",
         "herdr_core_stream",
+        "runtime_available_version",
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
@@ -511,6 +524,7 @@ describe("Runner Gateway local models", () => {
         "byok_concurrency",
         "local_gateway_v1",
         "model_invoke_delta",
+        "antigravity_model_source",
       ],
     ],
     [
@@ -530,6 +544,7 @@ describe("Runner Gateway local models", () => {
         "dynamic_reasoning_efforts",
         "herdr_core_v1",
         "herdr_core_stream",
+        "runtime_available_version",
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
@@ -553,6 +568,7 @@ describe("Runner Gateway local models", () => {
         "byok_concurrency",
         "local_gateway_v1",
         "model_invoke_delta",
+        "antigravity_model_source",
       ],
     ],
     [
@@ -571,6 +587,7 @@ describe("Runner Gateway local models", () => {
         "dynamic_reasoning_efforts",
         "herdr_core_v1",
         "herdr_core_stream",
+        "runtime_available_version",
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
@@ -594,6 +611,7 @@ describe("Runner Gateway local models", () => {
         "byok_concurrency",
         "local_gateway_v1",
         "model_invoke_delta",
+        "antigravity_model_source",
       ],
     ],
     [
@@ -612,6 +630,7 @@ describe("Runner Gateway local models", () => {
         "dynamic_reasoning_efforts",
         "herdr_core_v1",
         "herdr_core_stream",
+        "runtime_available_version",
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
@@ -635,6 +654,7 @@ describe("Runner Gateway local models", () => {
         "byok_concurrency",
         "local_gateway_v1",
         "model_invoke_delta",
+        "antigravity_model_source",
       ],
     ],
     [
@@ -652,6 +672,7 @@ describe("Runner Gateway local models", () => {
         "dynamic_reasoning_efforts",
         "herdr_core_v1",
         "herdr_core_stream",
+        "runtime_available_version",
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
@@ -675,6 +696,7 @@ describe("Runner Gateway local models", () => {
         "byok_concurrency",
         "local_gateway_v1",
         "model_invoke_delta",
+        "antigravity_model_source",
       ],
     ],
     [
@@ -692,6 +714,7 @@ describe("Runner Gateway local models", () => {
         "dynamic_reasoning_efforts",
         "herdr_core_v1",
         "herdr_core_stream",
+        "runtime_available_version",
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
@@ -715,6 +738,7 @@ describe("Runner Gateway local models", () => {
         "byok_concurrency",
         "local_gateway_v1",
         "model_invoke_delta",
+        "antigravity_model_source",
       ],
     ],
     [
@@ -731,6 +755,7 @@ describe("Runner Gateway local models", () => {
         "dynamic_reasoning_efforts",
         "herdr_core_v1",
         "herdr_core_stream",
+        "runtime_available_version",
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
@@ -754,6 +779,7 @@ describe("Runner Gateway local models", () => {
         "byok_concurrency",
         "local_gateway_v1",
         "model_invoke_delta",
+        "antigravity_model_source",
       ],
     ],
     [
@@ -770,6 +796,7 @@ describe("Runner Gateway local models", () => {
         "dynamic_reasoning_efforts",
         "herdr_core_v1",
         "herdr_core_stream",
+        "runtime_available_version",
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
@@ -793,6 +820,7 @@ describe("Runner Gateway local models", () => {
         "byok_concurrency",
         "local_gateway_v1",
         "model_invoke_delta",
+        "antigravity_model_source",
       ],
     ],
     ["0.51.0", undefined],
@@ -1367,8 +1395,11 @@ describe("runner.local_models concurrency probing and ModelQueue wiring", () => 
 
     second.release({ outcome: "completed" });
     if (gib === 16) {
+      // Slot 1 became warm at t=0 (expires at CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS);
+      // 10ms elapsed before `second` released Slot 2, so Slot 1 stays warm for
+      // CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS - 10 ms before opening for `wiki`.
       await vi.advanceTimersByTimeAsync(
-        CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS - 1,
+        CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS - 11,
       );
       expect(wikiAdmitted).toBe(false);
       await vi.advanceTimersByTimeAsync(1);

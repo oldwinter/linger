@@ -39,6 +39,7 @@ import type {
   LocalModel,
   LocalModelsSnapshot,
   ModelSourceStatus,
+  RuntimeSetupStatus,
   SystemTelemetrySnapshot,
 } from "@linger/wire-contracts/runner-gateway/types";
 import {
@@ -222,6 +223,12 @@ export const FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION = "0.78.0";
 // Computer rejects unknown fields and closes the connection, so they are gated
 // on this floor.
 export const FIRST_MODEL_INVOKE_DELTA_COMPUTER_VERSION = "0.78.0";
+
+// The first release that runs `runtime_setup` commands for zero-terminal
+// installation, update, and web OAuth sign-in, and accepts `antigravity` in
+// `model_source` commands (reporting `status.runtime: "antigravity"` once
+// welcomed with `antigravity_model_source`).
+export const FIRST_RUNTIME_SETUP_COMPUTER_VERSION = "0.79.0";
 
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
@@ -417,6 +424,10 @@ export interface LocalComputerManagement {
   runLookAroundSweep?(
     command: LocalLookAroundSweepCommand,
   ): Promise<LocalLookAroundSweepResult>;
+
+  runtimeSetup?(
+    command: LocalRuntimeSetupCommand,
+  ): Promise<LocalRuntimeSetupStatus>;
 
   /** Returns the placed model as the connected Computer reports it. */
   requireLocalPlacement(
@@ -800,6 +811,46 @@ export class LocalAiControlError extends Error {
   ) {
     super(message);
     this.name = "LocalAiControlError";
+  }
+}
+
+export type ManagedSetupRuntime = "codex" | "claude" | "antigravity";
+
+export function isManagedSetupRuntime(
+  value: unknown,
+): value is ManagedSetupRuntime {
+  return value === "codex" || value === "claude" || value === "antigravity";
+}
+
+export type LocalRuntimeSetupStatus = RuntimeSetupStatus;
+
+/** Installs, updates, signs in to, submits a code for, or cancels a managed runtime setup. */
+export interface LocalRuntimeSetupCommand {
+  readonly tenantId: string;
+  readonly ownerActorId: string;
+  readonly computerId: string;
+  readonly runtime: ManagedSetupRuntime;
+  readonly action:
+    | "status"
+    | "install"
+    | "update"
+    | "login"
+    | "submit_code"
+    | "cancel";
+  readonly method?: "browser" | "device";
+  readonly code?: string;
+  readonly signal?: AbortSignal;
+}
+
+/** The Computer rejected a runtime setup command or did not answer. */
+export class LocalRuntimeSetupError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly retryable: boolean,
+  ) {
+    super(message);
+    this.name = "LocalRuntimeSetupError";
   }
 }
 

@@ -7,9 +7,16 @@ import { useT } from "@/i18n/use-translation";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
+import { usePendingDecisionSince } from "../../cards/use-pending-decision-since";
 import { roomMessagesInfiniteQueryOptions } from "../../room-queries";
 import { RuntimeFailureDiagnosticsDetails } from "../../runtime-status/failure-diagnostics-card";
 import { RuntimeActivityPath } from "../../runtime-status/runtime-activity-path-view";
+import type { RuntimeActivityLifecycle } from "../../runtime-status/runtime-activity-path";
+import {
+  isRunWaitingOnDecision,
+  runtimeBackgroundLabel,
+  runtimeQueueLabel,
+} from "../../runtime-status/runtime-live-status";
 import { runtimeStatusMessages } from "../../runtime-status/runtime-status.messages";
 import { useRuntimePresentationEventRecords } from "../../runtime-status/use-runtime-presentation-event-records";
 import { PanelLoading } from "../panel-loading";
@@ -23,12 +30,14 @@ export function AgentLiveActivityPanelTab({
   activationKey,
   actorId,
   actorName,
+  currentActorId,
   runStatusId,
   runId,
   hidden,
   messages = EMPTY_MESSAGES,
   messagesRoomId,
   onBack,
+  onSelectMessage,
   backLabel,
   roomId,
   tenantId,
@@ -36,12 +45,14 @@ export function AgentLiveActivityPanelTab({
   activationKey?: number;
   actorId: string;
   actorName: string;
+  currentActorId?: string;
   runStatusId?: string;
   runId?: string;
   hidden: boolean;
   messages?: readonly TeamHubMessage[];
   messagesRoomId: string;
   onBack?: () => void;
+  onSelectMessage?: (messageId: string, roomId?: string) => void;
   backLabel?: string;
   roomId: string;
   tenantId: string;
@@ -60,6 +71,10 @@ export function AgentLiveActivityPanelTab({
       ? messages
       : (targetMessages.data?.pages.flatMap((page) => page.items) ??
         EMPTY_MESSAGES);
+  const waitingDecisionSince = usePendingDecisionSince(
+    activityMessages,
+    currentActorId,
+  );
   const events = useRuntimePresentationEventRecords({
     runStatusId: runStatusId ?? "",
     runId,
@@ -90,10 +105,36 @@ export function AgentLiveActivityPanelTab({
           runId,
         }
       : undefined;
-  const hasTerminalFallback = !hasEvents && runStatus?.status === "aborted";
+  const waitingForDecision =
+    runStatus !== undefined &&
+    isRunWaitingOnDecision(runStatus, events.items, waitingDecisionSince);
+  const emptyLiveStatus =
+    runStatus?.status === "active"
+      ? runStatus.visibility_kind?.startsWith("background_")
+        ? runtimeBackgroundLabel(t, runStatus)
+        : runStatus.queued ||
+            runStatus.visibility_kind === "starting" ||
+            (runStatus.queue_ahead ?? 0) > 0 ||
+            !hasEvents
+          ? runtimeQueueLabel(t, runStatus.queue_ahead)
+          : t(runtimeStatusMessages.stateWorking)
+      : undefined;
+  const emptyStopped = !hasEvents && runStatus?.status === "aborted";
+  const hasTerminalFallback = emptyStopped && Boolean(runStatus?.failure);
+  const lifecycle: RuntimeActivityLifecycle =
+    !runStatus || runStatus.status === "active"
+      ? "active"
+      : runStatus.status === "aborted" &&
+          runStatus.stop_reason !== "task_terminal"
+        ? "interrupted"
+        : "ended";
 
   return (
-    <TaskConversationProvider roomId={roomId} tenantId={tenantId}>
+    <TaskConversationProvider
+      onSelectMessage={onSelectMessage}
+      roomId={roomId}
+      tenantId={tenantId}
+    >
       <div
         className={hidden ? "hidden" : "flex h-full min-h-0 flex-col bg-card"}
         data-testid="agent-live-activity-panel"
@@ -124,23 +165,39 @@ export function AgentLiveActivityPanelTab({
               {t(m.agentActivity, { name: actorName })}
             </h2>
             <p className="truncate text-xs font-normal leading-4 text-app-muted">
-              {t(pending || hasEvents ? m.activity : m.waitingForActivity)}
+              {t(
+                pending ||
+                  hasEvents ||
+                  emptyLiveStatus ||
+                  emptyStopped ||
+                  waitingForDecision
+                  ? m.activity
+                  : m.waitingForActivity,
+              )}
             </p>
           </div>
         </header>
-        {events.error ? (
+        {events.error && !hasEvents && !waitingForDecision ? (
           <LiveActivityState
             detail={t(m.activityLoadFailedDetail)}
             title={t(m.activityLoadFailedTitle)}
           />
-        ) : pending ? (
+        ) : pending && !waitingForDecision ? (
           <PanelLoading label={t(sidePanelMessages.loadingActivity)} />
-        ) : hasEvents ? (
+        ) : hasEvents || emptyLiveStatus || waitingForDecision ? (
           <RuntimeActivityPath
             key={`${activationKey}:${hidden}:${runId ?? runStatusId}`}
+            emptyLiveStatus={emptyLiveStatus}
+            lifecycle={lifecycle}
+            queueAhead={runStatus?.queue_ahead}
             messages={activityMessages}
+            onSelectMessage={onSelectMessage}
             records={events.items}
+            roomId={roomId}
             runMetadata={runMetadata}
+            startedAt={runStatus?.created_at}
+            updatedAt={runStatus?.updated_at}
+            waitingForDecision={waitingForDecision}
           />
         ) : hasTerminalFallback && runStatus ? (
           <div
@@ -164,6 +221,8 @@ export function AgentLiveActivityPanelTab({
               />
             </div>
           </div>
+        ) : emptyStopped ? (
+          <LiveActivityState title={t(runtimeStatusMessages.runStopped)} />
         ) : (
           <LiveActivityState
             detail={t(m.noActivityDetail)}

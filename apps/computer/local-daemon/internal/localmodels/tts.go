@@ -188,6 +188,7 @@ type TtsLibrary struct {
 	environment      map[string]string
 	jobDirectory     string
 	publish          func(wire.LocalTtsSnapshot)
+	hasPublisher     bool
 	progressInterval time.Duration
 	statusTimeout    time.Duration
 	actionTimeout    time.Duration
@@ -257,6 +258,7 @@ func NewTts(options TtsOptions) *TtsLibrary {
 		environment:      options.Environment,
 		jobDirectory:     options.JobDirectory,
 		publish:          options.Publish,
+		hasPublisher:     options.Publish != nil,
 		progressInterval: options.ProgressInterval,
 		statusTimeout:    options.StatusTimeout,
 		actionTimeout:    options.ActionTimeout,

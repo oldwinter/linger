@@ -1,10 +1,12 @@
 import {
   ArrowLeft02Icon,
   ArrowRight02Icon,
-  Building03Icon,
+  BookOpen01Icon,
+  BulbIcon,
   Cancel01Icon,
   ChartRelationshipIcon,
   CodeSquareIcon,
+  Compass01Icon,
   RefreshIcon,
   Search01Icon,
   Shield01Icon,
@@ -43,6 +45,11 @@ import { formatReportDay, parseDailyReport } from "./wiki-daily-card";
 import { OnThisDayRecall, recallForToday } from "./on-this-day-recall";
 import { useWikiLiveFocus } from "./wiki-live-focus";
 import { WikiLiveWriting } from "./wiki-live-writing";
+import {
+  WikiCardHeader,
+  WikiOverviewIntro,
+  wikiSectionIcons,
+} from "./wiki-get-started";
 import {
   wikiEntries,
   type WikiEntry,
@@ -626,16 +633,14 @@ function WikiOverview({
       : hybridSearch.mode === "lexical"
         ? { isHybrid: false, label: t(m.searchModeLexical) }
         : { isHybrid: false, label: t(m.searchModeLocal) };
-  const card = { documentPath, tenantId };
+  const card = { description, documentPath, tenantId };
   const status = (empty: Message<string>) =>
-    collections.pending ? (
-      <p className="landing-empty">{t(commonMessages.loading)}</p>
-    ) : collections.error ? (
-      <p role="alert" className="landing-empty">
+    collections.error ? (
+      <p role="alert" className="wiki-card-note">
         {t(m.pagesUnavailable)}
       </p>
     ) : refreshing ? null : (
-      <p className="landing-empty">{t(empty)}</p>
+      <p className="wiki-card-note">{t(empty)}</p>
     );
 
   const requestPageRefresh = (entry: WikiEntry) => {
@@ -658,6 +663,17 @@ function WikiOverview({
             title: refreshingPageTitle,
           })
         : null;
+  // Nothing written and nothing being written: show what will appear here.
+  const nothingYet =
+    !refreshing &&
+    !collections.error &&
+    reports.isSuccess &&
+    daily.length === 0 &&
+    [projects, topics, adrs, runbooks, ideas, people, companies].every(
+      (items) => !items.length,
+    );
+  const overviewPending =
+    collections.pending !== false || reports.isPending || refresh.statusPending;
 
   return (
     <>
@@ -697,70 +713,73 @@ function WikiOverview({
         ) : null}
       </div>
       <RecentWikiPagesStrip tenantId={tenantId} />
-      <label className="mb-5 flex h-9 w-full items-center gap-2 rounded-lg border border-app-border bg-app-surface px-3 text-app-muted transition-colors hover:border-app-border-strong focus-within:border-app-ink focus-within:ring-2 focus-within:ring-app-focus/40">
-        <Icon icon={Search01Icon} size={14} />
-        <input
-          aria-activedescendant={
-            clampedActiveIndex >= 0
-              ? `${searchResultsId}-item-${clampedActiveIndex}`
-              : undefined
-          }
-          aria-label={t(m.searchWikiPages)}
-          className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-app-placeholder"
-          onChange={(event) => {
-            setQuery(event.target.value);
-            setActiveResultIndex(-1);
-          }}
-          onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-            if (event.key === "Escape" && query) {
-              event.preventDefault();
-              setQuery("");
-              setActiveResultIndex(-1);
-              return;
+      {overviewPending || nothingYet ? null : (
+        <label className="mb-5 flex h-9 w-full items-center gap-2 rounded-lg border border-app-border bg-app-surface px-3 text-app-muted transition-colors hover:border-app-border-strong focus-within:border-app-ink focus-within:ring-2 focus-within:ring-app-focus/40">
+          <Icon icon={Search01Icon} size={14} />
+          <input
+            aria-activedescendant={
+              clampedActiveIndex >= 0
+                ? `${searchResultsId}-item-${clampedActiveIndex}`
+                : undefined
             }
-            if (!needle || flatSearchItems.length === 0) return;
-            if (event.key === "ArrowDown") {
-              event.preventDefault();
-              setActiveResultIndex((current) =>
-                current < flatSearchItems.length - 1 ? current + 1 : 0,
-              );
-              return;
-            }
-            if (event.key === "ArrowUp") {
-              event.preventDefault();
-              setActiveResultIndex((current) =>
-                current > 0 ? current - 1 : flatSearchItems.length - 1,
-              );
-              return;
-            }
-            if (event.key === "Enter" && clampedActiveIndex >= 0) {
-              const target = flatSearchItems[clampedActiveIndex];
-              if (target) {
-                event.preventDefault();
-                void navigate(target.href);
-              }
-            }
-          }}
-          placeholder={t(m.searchWikiPlaceholder)}
-          role="searchbox"
-          type="text"
-          value={query}
-        />
-        {query ? (
-          <button
-            aria-label={t(m.clearSearch)}
-            className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-            onClick={() => {
-              setQuery("");
+            aria-label={t(m.searchWikiPages)}
+            className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-app-placeholder"
+            onChange={(event) => {
+              setQuery(event.target.value);
               setActiveResultIndex(-1);
             }}
-            type="button"
-          >
-            <Icon icon={Cancel01Icon} size={12} />
-          </button>
-        ) : null}
-      </label>
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229)
+                return;
+              if (event.key === "Escape" && query) {
+                event.preventDefault();
+                setQuery("");
+                setActiveResultIndex(-1);
+                return;
+              }
+              if (!needle || flatSearchItems.length === 0) return;
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                setActiveResultIndex((current) =>
+                  current < flatSearchItems.length - 1 ? current + 1 : 0,
+                );
+                return;
+              }
+              if (event.key === "ArrowUp") {
+                event.preventDefault();
+                setActiveResultIndex((current) =>
+                  current > 0 ? current - 1 : flatSearchItems.length - 1,
+                );
+                return;
+              }
+              if (event.key === "Enter" && clampedActiveIndex >= 0) {
+                const target = flatSearchItems[clampedActiveIndex];
+                if (target) {
+                  event.preventDefault();
+                  void navigate(target.href);
+                }
+              }
+            }}
+            placeholder={t(m.searchWikiPlaceholder)}
+            role="searchbox"
+            type="text"
+            value={query}
+          />
+          {query ? (
+            <button
+              aria-label={t(m.clearSearch)}
+              className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+              onClick={() => {
+                setQuery("");
+                setActiveResultIndex(-1);
+              }}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={12} />
+            </button>
+          ) : null}
+        </label>
+      )}
       {needle ? (
         <section
           aria-label={t(m.searchResults)}
@@ -879,24 +898,33 @@ function WikiOverview({
             </>
           )}
         </section>
+      ) : overviewPending ? null : nothingYet ? (
+        /* Until the pages, reports and Wiki status load it is unknown whether
+           the intro or the cards belong here; drawing either first would
+           flash. The intro keeps the cards' layout, each led by its section's
+           cover. */
+        <WikiOverviewIntro tenantId={tenantId} />
       ) : (
-        <div className="landing-grid">
-          <div className="landing-col landing-col-left">
-            <section className="landing-section landing-daily">
-              <SectionHeader
-                showViewAll={daily.length > 0}
-                title={t(m.dailyReport)}
-                to={`${base}/graph`}
-              />
-              {reports.isPending ? (
-                <p className="landing-empty">{t(m.loadingReports)}</p>
-              ) : reports.error ? (
-                <p role="alert" className="landing-empty">
-                  {t(m.reportsUnavailable)}
-                </p>
-              ) : daily.length ? (
-                <>
-                  {recall ? (
+        <div className="wiki-overview">
+          <section className="wiki-card">
+            <WikiCardHeader
+              count={daily.length}
+              icon={wikiSectionIcons.daily}
+              more={
+                daily.length
+                  ? { label: t(m.viewAll), to: `${base}/graph` }
+                  : undefined
+              }
+              title={t(m.dailyReport)}
+            />
+            {reports.error ? (
+              <p role="alert" className="wiki-card-note">
+                {t(m.reportsUnavailable)}
+              </p>
+            ) : daily.length ? (
+              <>
+                {recall ? (
+                  <div className="px-4 pb-2">
                     <OnThisDayRecall
                       onOpen={() =>
                         void navigate(
@@ -906,156 +934,120 @@ function WikiOverview({
                       recall={recall}
                       tenantId={tenantId}
                     />
-                  ) : null}
-                  {recent.length ? (
-                    <DailyReportPreview
-                      entries={recent.slice(0, 3)}
-                      locale={locale}
-                      onOpen={(day) =>
-                        void navigate(
-                          `${base}/graph?day=${encodeURIComponent(day)}`,
-                        )
-                      }
-                    />
-                  ) : null}
-                </>
-              ) : (
-                <p className="landing-empty">{t(m.noDailyReports)}</p>
-              )}
-              <Link
-                className="wiki-alchemy-teaser mt-3"
-                to={`/t/${encodeURIComponent(tenantId)}/library/life-alchemy`}
-              >
-                <span className="min-w-0 flex-1">
-                  <span className="wiki-alchemy-teaser-title">
-                    {t(m.ticketStubsTeaserTitle)}
-                  </span>
-                  <span className="wiki-alchemy-teaser-sub">
-                    {t(m.ticketStubsTeaserSubtitle)}
-                  </span>
+                  </div>
+                ) : null}
+                {recent.length ? (
+                  <DailyTimeline
+                    entries={recent.slice(0, 4)}
+                    locale={locale}
+                    onOpen={(day) =>
+                      void navigate(
+                        `${base}/graph?day=${encodeURIComponent(day)}`,
+                      )
+                    }
+                  />
+                ) : null}
+              </>
+            ) : (
+              <p className="wiki-card-note">{t(m.noDailyReports)}</p>
+            )}
+            <Link
+              className="wiki-alchemy-teaser mx-4 mt-auto mb-3"
+              to={`/t/${encodeURIComponent(tenantId)}/library/life-alchemy`}
+            >
+              <span className="min-w-0 flex-1">
+                <span className="wiki-alchemy-teaser-title">
+                  {t(m.ticketStubsTeaserTitle)}
                 </span>
-                <Icon
-                  className="shrink-0 opacity-70"
-                  icon={ArrowRight02Icon}
-                  size={14}
-                />
-              </Link>
-            </section>
-            <EntryCards
+                <span className="wiki-alchemy-teaser-sub">
+                  {t(m.ticketStubsTeaserSubtitle)}
+                </span>
+              </span>
+              <Icon
+                className="shrink-0 opacity-70"
+                icon={ArrowRight02Icon}
+                size={14}
+              />
+            </Link>
+          </section>
+          <div className="wiki-overview-cards">
+            <EntryCard
               {...card}
-              className="landing-projects"
+              empty={status(m.noProjects)}
+              entries={projects}
+              kind="projects"
+              lead={() => <Icon icon={collectionIcon("projects")} size={14} />}
+              onRefreshPage={requestPageRefresh}
+              refreshDisabled={refreshing || pageRefresh.isPending}
               title={t(m.projects)}
               to={`${base}/projects`}
-              entries={projects}
-              empty={status(m.noProjects)}
-              description={description}
+            />
+            <EntryCard
+              {...card}
+              empty={status(m.noTopics)}
+              entries={topics}
+              kind="topics"
+              lead={() => <Icon icon={collectionIcon("topics")} size={14} />}
               onRefreshPage={requestPageRefresh}
               refreshDisabled={refreshing || pageRefresh.isPending}
-            />
-            <EntryCards
-              {...card}
-              className="landing-topics"
               title={t(m.topics)}
               to={`${base}/topics`}
-              entries={topics}
-              empty={status(m.noTopics)}
-              description={description}
+            />
+            <EntryCard
+              {...card}
+              empty={status(m.noPeople)}
+              entries={people}
+              kind="contacts"
+              lead={(entry) => initials(entryName(entry))}
               onRefreshPage={requestPageRefresh}
               refreshDisabled={refreshing || pageRefresh.isPending}
+              title={t(m.people)}
+              to={`${base}/contacts`}
             />
-            <EntryCards
+            <EntryCard
               {...card}
-              className="landing-adrs"
+              empty={status(m.noCompanies)}
+              entries={companies}
+              kind="clients"
+              lead={() => <Icon icon={collectionIcon("clients")} size={14} />}
+              onRefreshPage={requestPageRefresh}
+              refreshDisabled={refreshing || pageRefresh.isPending}
+              title={t(m.companies)}
+              to={`${base}/clients`}
+            />
+            <EntryCard
+              {...card}
+              empty={status(m.noAdrs)}
+              entries={adrs}
+              kind="adrs"
+              lead={() => <Icon icon={collectionIcon("adrs")} size={14} />}
+              onRefreshPage={requestPageRefresh}
+              refreshDisabled={refreshing || pageRefresh.isPending}
               title={t(m.adrs)}
               to={`${base}/adrs`}
-              entries={adrs}
-              empty={status(m.noAdrs)}
-              description={description}
+            />
+            <EntryCard
+              {...card}
+              empty={status(m.noRunbooks)}
+              entries={runbooks}
+              kind="runbooks"
+              lead={() => <Icon icon={collectionIcon("runbooks")} size={14} />}
               onRefreshPage={requestPageRefresh}
               refreshDisabled={refreshing || pageRefresh.isPending}
-            />
-            <EntryCards
-              {...card}
-              className="landing-runbooks"
               title={t(m.runbooks)}
               to={`${base}/runbooks`}
-              entries={runbooks}
-              empty={status(m.noRunbooks)}
-              description={description}
+            />
+            <EntryCard
+              {...card}
+              empty={status(m.noIdeas)}
+              entries={ideas}
+              kind="ideas"
+              lead={() => <Icon icon={collectionIcon("ideas")} size={14} />}
               onRefreshPage={requestPageRefresh}
               refreshDisabled={refreshing || pageRefresh.isPending}
-            />
-            <EntryCards
-              {...card}
-              className="landing-ideas"
               title={t(m.ideas)}
               to={`${base}/ideas`}
-              entries={ideas}
-              empty={status(m.noIdeas)}
-              description={description}
-              onRefreshPage={requestPageRefresh}
-              refreshDisabled={refreshing || pageRefresh.isPending}
             />
-          </div>
-          <div className="landing-col landing-col-right">
-            <section className="landing-section landing-people">
-              <SectionHeader
-                showViewAll={people.length > 0}
-                title={t(m.people)}
-                to={`${base}/contacts`}
-              />
-              {people.length ? (
-                <div className="people-list">
-                  {people.slice(0, 6).map((entry, index) => (
-                    <WikiEntryLink
-                      {...card}
-                      className="person-card"
-                      entry={entry}
-                      key={entry.key}
-                    >
-                      <span
-                        className="person-avatar"
-                        style={personAvatarStyle(index)}
-                      >
-                        {initials(entryName(entry))}
-                      </span>
-                      <span className="person-name">{entryName(entry)}</span>
-                    </WikiEntryLink>
-                  ))}
-                </div>
-              ) : (
-                status(m.noPeople)
-              )}
-            </section>
-            <section className="landing-section landing-companies">
-              <SectionHeader
-                showViewAll={companies.length > 0}
-                title={t(m.companies)}
-                to={`${base}/clients`}
-              />
-              {companies.length ? (
-                <div className="companies-grid">
-                  {companies.slice(0, 6).map((entry, index) => (
-                    <WikiEntryLink
-                      {...card}
-                      className="company-card"
-                      entry={entry}
-                      key={entry.key}
-                    >
-                      <span
-                        className="company-icon"
-                        style={{ color: entityColor(index) }}
-                      >
-                        <Icon icon={Building03Icon} size={16} />
-                      </span>
-                      <span className="company-name">{entryName(entry)}</span>
-                    </WikiEntryLink>
-                  ))}
-                </div>
-              ) : (
-                status(m.noCompanies)
-              )}
-            </section>
           </div>
         </div>
       )}
@@ -1063,8 +1055,8 @@ function WikiOverview({
   );
 }
 
-/** Latest report on one quiet warm surface, followed by compact recent lines. */
-function DailyReportPreview({
+/** The latest reports as a timeline: the newest in full, earlier days short. */
+function DailyTimeline({
   entries,
   locale,
   onOpen,
@@ -1076,66 +1068,36 @@ function DailyReportPreview({
   const t = useT();
   // The buttons are named for what they open; the summaries describe them.
   const summaryId = useId();
-  const [latest, ...recent] = entries;
-  if (!latest) return null;
-  const latestDay = reportDate(latest)!;
-  const latestSummary = parseDailyReport(latest, t).summary;
-
   return (
-    <div className="mt-3 space-y-1">
-      <button
-        aria-describedby={`${summaryId}-latest`}
-        aria-label={t(m.openDaily, { day: latestDay })}
-        className="w-full cursor-pointer rounded-[var(--app-card-radius)] bg-muted/50 px-5 py-4 text-left transition-colors duration-150 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        onClick={() => onOpen(latestDay)}
-        type="button"
-      >
-        <time
-          className="block text-xs font-medium text-muted-foreground tabular-nums"
-          dateTime={latestDay}
-        >
-          {formatReportDay(latestDay, locale)}
-        </time>
-        <span
-          className="mt-1.5 line-clamp-3 min-w-0 text-[15px] leading-relaxed font-medium text-foreground"
-          id={`${summaryId}-latest`}
-        >
-          {latestSummary}
-        </span>
-      </button>
-
-      {recent.length ? (
-        <div className="flex flex-col gap-0.5 pt-1">
-          {recent.map((entry) => {
-            const day = reportDate(entry)!;
-            const summary = parseDailyReport(entry, t).summary;
-            return (
-              <button
-                aria-describedby={`${summaryId}-${day}`}
-                aria-label={t(m.openDaily, { day })}
-                className="-mx-3 flex w-[calc(100%+1.5rem)] cursor-pointer items-baseline gap-4 rounded-[var(--app-card-radius)] px-3 py-2 text-left transition-colors duration-150 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                key={entry.id}
-                onClick={() => onOpen(day)}
-                type="button"
+    <ol className="wiki-timeline">
+      {entries.map((entry, index) => {
+        const day = reportDate(entry)!;
+        const latest = index === 0;
+        return (
+          <li data-latest={latest ? "" : undefined} key={entry.id}>
+            <button
+              aria-describedby={`${summaryId}-${day}`}
+              aria-label={t(m.openDaily, { day })}
+              className="wiki-timeline-open"
+              onClick={() => onOpen(day)}
+              type="button"
+            >
+              <time className="wiki-timeline-date" dateTime={day}>
+                {latest
+                  ? formatReportDay(day, locale)
+                  : formatEntryShortDate(day, "daily", locale)}
+              </time>
+              <span
+                className="wiki-timeline-summary"
+                id={`${summaryId}-${day}`}
               >
-                <time
-                  className="min-w-12 shrink-0 whitespace-nowrap text-xs text-muted-foreground tabular-nums"
-                  dateTime={day}
-                >
-                  {formatEntryShortDate(day, "daily", locale)}
-                </time>
-                <span
-                  className="min-w-0 flex-1 truncate text-sm text-foreground"
-                  id={`${summaryId}-${day}`}
-                >
-                  {summary}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
-    </div>
+                {parseDailyReport(entry, t).summary}
+              </span>
+            </button>
+          </li>
+        );
+      })}
+    </ol>
   );
 }
 
@@ -1172,56 +1134,91 @@ export function WikiEntryLink({
   );
 }
 
-/** Projects and Topics: three flush-aligned frameless cards with a title and short description. */
-function EntryCards({
-  className,
-  title,
-  to,
-  entries,
-  empty,
-  documentPath,
-  tenantId,
+const extraCollectionIcons = {
+  adrs: Compass01Icon,
+  ideas: BulbIcon,
+  runbooks: BookOpen01Icon,
+} as const;
+
+function collectionIcon(kind: WikiCollection) {
+  if (kind === "adrs" || kind === "runbooks" || kind === "ideas") {
+    return extraCollectionIcons[kind];
+  }
+  return wikiSectionIcons[kind];
+}
+
+/** A collection's card: its first three pages, each opening the page. */
+function EntryCard({
   description,
+  documentPath,
+  empty,
+  entries,
+  kind,
+  lead,
   onRefreshPage,
   refreshDisabled,
+  tenantId,
+  title,
+  to,
 }: {
-  className: string;
-  title: string;
-  to: string;
-  entries: WikiEntry[];
-  empty: ReactNode;
-  documentPath: (page: TeamHubDocument) => string;
-  tenantId: string;
   description: (entry: WikiEntry) => string | undefined;
+  documentPath: (page: TeamHubDocument) => string;
+  empty: ReactNode;
+  entries: WikiEntry[];
+  kind: WikiCollection;
+  lead: (entry: WikiEntry) => ReactNode;
   onRefreshPage?: (entry: WikiEntry) => void;
   refreshDisabled?: boolean;
+  tenantId: string;
+  title: string;
+  to: string;
 }) {
   const t = useT();
   return (
-    <section className={`landing-section ${className}`}>
-      <SectionHeader showViewAll={entries.length > 0} title={title} to={to} />
+    <section className="wiki-card">
+      <WikiCardHeader
+        count={entries.length}
+        icon={collectionIcon(kind)}
+        more={entries.length ? { label: t(m.viewAll), to } : undefined}
+        title={title}
+      />
       {entries.length ? (
-        <div className="projects-grid">
+        <div className="wiki-card-rows">
           {entries.slice(0, 3).map((entry) => {
             const desc = description(entry);
             const name = entryName(entry);
+            const canRefresh = Boolean(
+              publishedRefreshPageKey(entry) && onRefreshPage,
+            );
             return (
               <div className="group relative flex min-w-0" key={entry.key}>
                 <WikiEntryLink
-                  className="project-card flex-1 pr-8"
+                  className={
+                    canRefresh
+                      ? "wiki-card-row flex-1 pr-10"
+                      : "wiki-card-row flex-1"
+                  }
                   documentPath={documentPath}
                   entry={entry}
                   tenantId={tenantId}
                 >
-                  <span className="project-card-title">{name}</span>
-                  {desc ? (
-                    <span className="project-card-desc">{desc}</span>
-                  ) : null}
+                  <span
+                    className="wiki-card-lead"
+                    data-round={kind === "contacts" ? "" : undefined}
+                  >
+                    {lead(entry)}
+                  </span>
+                  <span className="wiki-card-text">
+                    <span className="wiki-card-name">{name}</span>
+                    {desc ? (
+                      <span className="wiki-card-desc">{desc}</span>
+                    ) : null}
+                  </span>
                 </WikiEntryLink>
-                {publishedRefreshPageKey(entry) && onRefreshPage ? (
+                {canRefresh && onRefreshPage ? (
                   <button
                     aria-label={t(m.refreshPage, { title: name })}
-                    className="absolute top-2 right-2 flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-background/80 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-40"
+                    className="absolute top-1/2 right-2 flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-background/80 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-40"
                     disabled={refreshDisabled}
                     onClick={() => onRefreshPage(entry)}
                     title={t(m.refreshPage, { title: name })}
@@ -1238,29 +1235,6 @@ function EntryCards({
         empty
       )}
     </section>
-  );
-}
-
-function SectionHeader({
-  title,
-  to,
-  showViewAll = true,
-}: {
-  title: string;
-  to: string;
-  showViewAll?: boolean;
-}) {
-  const t = useT();
-  return (
-    <header className="landing-section-header">
-      <h2 className="landing-section-title">{title}</h2>
-      {showViewAll ? (
-        <Link className="landing-view-all" to={to}>
-          {t(m.viewAll)}
-          <Icon icon={ArrowRight02Icon} size={13} />
-        </Link>
-      ) : null}
-    </header>
   );
 }
 

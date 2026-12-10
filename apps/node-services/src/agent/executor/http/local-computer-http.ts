@@ -3,6 +3,7 @@ import * as AgentManagementRoutes from "@linger/wire-contracts/node-services-int
 import type { ByokConfigInput } from "@linger/wire-contracts/runner-gateway/types";
 import { RuntimeExecutionError } from "../provider.js";
 import {
+  isManagedSetupRuntime,
   isSupportedLocalRuntimeType,
   LocalAiControlError,
   LocalComputerBusyError,
@@ -18,6 +19,7 @@ import {
   LocalGoogleDirectError,
   LocalLookAroundSweepError,
   LocalModelSourceError,
+  LocalRuntimeSetupError,
   LocalSkillOperationError,
   LocalSystemTelemetryError,
   type LocalAiControlActionName,
@@ -27,6 +29,8 @@ import {
   type LocalComputerManagement,
   type LocalGoogleDirectAction,
   type LocalModelSourceCommand,
+  type LocalRuntimeSetupCommand,
+  type ManagedSetupRuntime,
 } from "../../runner-gateway/local-computer-management.js";
 import {
   LocalModelsActionTimeoutError,
@@ -109,6 +113,10 @@ export interface LocalComputerRouteHandlers {
   ): Promise<Response> | Response;
   getLocalComputerPermissions(context: Context): Promise<Response> | Response;
   actOnLocalComputerPermission(context: Context): Promise<Response> | Response;
+  getLocalComputerRuntimeSetup(context: Context): Promise<Response> | Response;
+  actOnLocalComputerRuntimeSetup(
+    context: Context,
+  ): Promise<Response> | Response;
   actOnLocalComputerModels(context: Context): Promise<Response> | Response;
   actOnLocalComputerModelsKit(context: Context): Promise<Response> | Response;
   actOnLocalComputerSpeech(context: Context): Promise<Response> | Response;
@@ -294,6 +302,17 @@ export const createLocalComputerRouteHandlers = (options: {
       options,
       context,
       parseComputerPermissionAction(await options.readJsonBody(context)),
+    ),
+  getLocalComputerRuntimeSetup: (context) =>
+    runtimeSetup(options, context, {
+      runtime: parseManagedSetupRuntime(context.req.param("runtimeType")),
+      action: "status",
+    }),
+  actOnLocalComputerRuntimeSetup: async (context) =>
+    runtimeSetup(
+      options,
+      context,
+      parseRuntimeSetupRequest(await options.readJsonBody(context)),
     ),
   actOnLocalComputerModels: async (context) => {
     const management = requireLocalComputerManagement(
@@ -1922,6 +1941,161 @@ export const registerLocalComputerPermissionRoutes = (
   app.get(path, handlers.getLocalComputerPermissions);
   app.post(path, handlers.actOnLocalComputerPermission);
   app.all(path, (context) => methodNotAllowed(context, "GET, POST"));
+};
+
+const runtimeSetup = async (
+  options: {
+    readonly localComputerManagement: LocalComputerManagement | undefined;
+    readonly pathId: (context: Context, name: string) => string;
+  },
+  context: Context,
+  step: Pick<
+    LocalRuntimeSetupCommand,
+    "runtime" | "action" | "method" | "code"
+  >,
+): Promise<Response> => {
+  const management = requireLocalComputerManagement(
+    options.localComputerManagement,
+  );
+  if (!management.runtimeSetup) {
+    throw new LocalComputerHttpError(
+      503,
+      "runtime_setup_unavailable",
+      "Runtime setup is unavailable",
+    );
+  }
+  try {
+    const status = await management.runtimeSetup({
+      tenantId: options.pathId(context, "tenantId"),
+      ownerActorId: options.pathId(context, "ownerActorId"),
+      computerId: options.pathId(context, "computerId"),
+      ...step,
+      signal: context.req.raw.signal,
+    });
+    return writeJson(context, 200, status);
+  } catch (error) {
+    throw runtimeSetupRequestError(error);
+  }
+};
+
+export function registerLocalComputerRuntimeSetupRoutes(
+  app: Hono,
+  handlers: Pick<
+    LocalComputerRouteHandlers,
+    "getLocalComputerRuntimeSetup" | "actOnLocalComputerRuntimeSetup"
+  >,
+): void {
+  const postPath =
+    "/v1/tenants/:tenantId/owners/:ownerActorId/local-computers/:computerId/runtime-setup";
+  const getPath = `${postPath}/:runtimeType`;
+  app.post(postPath, handlers.actOnLocalComputerRuntimeSetup);
+  app.all(postPath, (context) => methodNotAllowed(context, "POST"));
+  app.get(getPath, handlers.getLocalComputerRuntimeSetup);
+  app.all(getPath, (context) => methodNotAllowed(context, "GET"));
+}
+
+const parseManagedSetupRuntime = (value: unknown): ManagedSetupRuntime => {
+  if (isManagedSetupRuntime(value)) return value;
+  throw new LocalComputerHttpError(
+    400,
+    "invalid_runtime_setup_request",
+    "Runtime setup request specifies an unsupported runtime",
+  );
+};
+
+const RUNTIME_SETUP_REQUEST_KEYS = ["runtime", "action", "method", "code"];
+
+// Never include the request body in the error; submit_code carries an OAuth code.
+const parseRuntimeSetupRequest = (
+  value: unknown,
+): Pick<LocalRuntimeSetupCommand, "runtime" | "action" | "method" | "code"> => {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).some(
+      (key) => !RUNTIME_SETUP_REQUEST_KEYS.includes(key),
+    ) ||
+    !isManagedSetupRuntime(value.runtime) ||
+    (value.action !== "install" &&
+      value.action !== "update" &&
+      value.action !== "login" &&
+      value.action !== "submit_code" &&
+      value.action !== "cancel") ||
+    (value.method !== undefined &&
+      value.method !== "browser" &&
+      value.method !== "device") ||
+    (value.code !== undefined &&
+      (typeof value.code !== "string" || value.code.length > 4096))
+  ) {
+    throw new LocalComputerHttpError(
+      400,
+      "invalid_runtime_setup_request",
+      "Runtime setup request is invalid",
+    );
+  }
+  const code = typeof value.code === "string" ? value.code.trim() : undefined;
+  if (value.action === "submit_code" && !code) {
+    throw new LocalComputerHttpError(
+      400,
+      "invalid_runtime_setup_request",
+      "Authorization code is required",
+    );
+  }
+  if (value.action !== "submit_code" && value.code !== undefined) {
+    throw new LocalComputerHttpError(
+      400,
+      "invalid_runtime_setup_request",
+      "Authorization code is only allowed for submit_code",
+    );
+  }
+  if (value.action !== "login" && value.method !== undefined) {
+    throw new LocalComputerHttpError(
+      400,
+      "invalid_runtime_setup_request",
+      "Runtime login method is only allowed for login",
+    );
+  }
+  const method =
+    value.method === "browser" || value.method === "device"
+      ? value.method
+      : undefined;
+  return {
+    runtime: value.runtime,
+    action: value.action,
+    ...(method ? { method } : {}),
+    ...(code ? { code } : {}),
+  };
+};
+
+const runtimeSetupRequestError = (error: unknown): Error => {
+  if (error instanceof LocalComputerNotFoundError) {
+    return new LocalComputerHttpError(
+      404,
+      "local_computer_not_found",
+      error.message,
+    );
+  }
+  if (error instanceof LocalComputerOfflineError) {
+    return new LocalComputerHttpError(
+      503,
+      "local_computer_offline",
+      error.message,
+    );
+  }
+  if (error instanceof LocalComputerCapabilityError) {
+    return new LocalComputerHttpError(
+      409,
+      "runtime_setup_capability_unavailable",
+      error.message,
+    );
+  }
+  if (error instanceof LocalRuntimeSetupError) {
+    return error.code === "RUNTIME_SETUP_TIMEOUT"
+      ? new LocalComputerHttpError(503, error.code, error.message)
+      : new LocalComputerHttpError(502, error.code, error.message);
+  }
+  return error instanceof Error
+    ? error
+    : new Error("Runtime setup operation failed");
 };
 
 /**

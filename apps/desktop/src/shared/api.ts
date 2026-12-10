@@ -601,6 +601,8 @@ export interface IMessageStatus {
 export interface IMessagePairing {
   readonly code: string;
   readonly expiresAt: string;
+  // The code came back from this Mac's own Apple ID, so it could not pair.
+  readonly sameAppleId?: boolean;
 }
 
 export interface IMessagePatch {
@@ -620,6 +622,7 @@ export type IMessageAction =
   | "request_automation"
   | "open_full_disk_settings"
   | "open_automation_settings"
+  | "open_messages"
   | "retry_install"
   | "start_pairing";
 export interface LingerDesktopApi {

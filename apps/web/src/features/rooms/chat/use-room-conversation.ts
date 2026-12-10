@@ -7,9 +7,7 @@ import {
 import {
   type ComponentProps,
   useCallback,
-  useEffect,
   useMemo,
-  useState,
   useSyncExternalStore,
 } from "react";
 
@@ -20,6 +18,8 @@ import type {
   TeamHubMessage,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
+
+import { usePendingDecisionSince } from "../cards/use-pending-decision-since";
 
 import type { RoomMessageSender } from "./room-message-sender";
 
@@ -303,21 +303,10 @@ export function useRoomConversation({
       ),
     [agentStreaming.runStatuses, directPeerAgentId],
   );
-  // Re-read the clock when the next pending card lapses, so an expired card
-  // stops holding its Agent's line at waiting without a new Message.
-  const [now, setNow] = useState(Date.now);
-  const pending = useMemo(
-    () => pendingDecisionsByRequester(messages, currentActorId, now),
-    [messages, currentActorId, now],
+  const waitingDecisionSince = usePendingDecisionSince(
+    messages,
+    currentActorId,
   );
-  useEffect(() => {
-    if (pending.nextExpiry === undefined) return;
-    const timer = window.setTimeout(
-      () => setNow(Date.now()),
-      Math.max(0, pending.nextExpiry - Date.now()),
-    );
-    return () => window.clearTimeout(timer);
-  }, [pending.nextExpiry]);
   const dock: ComponentProps<typeof AgentStreamingStatusDock> = {
     agentRuntimeUpdatedAtByActorId,
     cancelRoomRun: (runId, requestId) =>
@@ -352,7 +341,7 @@ export function useRoomConversation({
     runtimePresentationEventsByRunStatusId:
       agentStreaming.runtimePresentationEventsByRunStatusId,
     scopeKey: ["teamhub", tenantId, roomId],
-    waitingDecisionSince: pending.since,
+    waitingDecisionSince,
   };
 
   return {
@@ -394,7 +383,6 @@ function compareRoomMessages(
   }
   return left.id < right.id ? -1 : 1;
 }
-
 /**
  * The decision cards in these Messages that still wait on `ownerId`: for each
  * requesting Agent, when its newest one was posted, and when the first of

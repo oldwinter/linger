@@ -136,6 +136,9 @@ type Options struct {
 	// StateDirectory is set, Daemon initializes a default encrypted FileStore
 	// aligned with `linger-computer google connect`.
 	GoogleOAuth *googleoauth.Manager
+	// RuntimeSetup installs or updates managed local runtimes and drives their
+	// browser OAuth and API key flows.
+	RuntimeSetup RuntimeSetupManager
 }
 
 // HerdrPanes types the owner's answer into a herdr agent pane that is still
@@ -230,6 +233,9 @@ type Daemon struct {
 	// localGatewayV1 holds whether the current Agent Service declared
 	// serviceFeatureLocalGatewayV1 in its welcome.
 	localGatewayV1 atomic.Bool
+	// antigravityModelSource holds whether the current Agent Service declared
+	// serviceFeatureAntigravityModelSource in its welcome.
+	antigravityModelSource atomic.Bool
 	// localModelsDiagnostics holds whether the current Agent Service declared
 	// serviceFeatureLocalModelsDiagnostics in its welcome.
 	localModelsDiagnostics atomic.Bool
@@ -331,6 +337,9 @@ type Daemon struct {
 	// windowsGitBashFeature holds whether the current Agent Service declared
 	// serviceFeatureWindowsGitBash in its welcome.
 	windowsGitBashFeature atomic.Bool
+	// runtimeAvailableVersion holds whether the current Agent Service declared
+	// serviceFeatureRuntimeAvailableVersion in its welcome.
+	runtimeAvailableVersion atomic.Bool
 	// antigravityHistory holds whether the current Agent Service declared
 	// serviceFeatureAntigravityHistory in its welcome.
 	antigravityHistory atomic.Bool
@@ -385,7 +394,8 @@ type Daemon struct {
 	telemetryTracker    *telemetry.Tracker
 	// dialNetwork opens and closes one connection for the reachability check
 	// after a failed model call; nil dials for real.
-	dialNetwork func(ctx context.Context, network, address string) error
+	dialNetwork  func(ctx context.Context, network, address string) error
+	runtimeSetup RuntimeSetupManager
 	// localModelsMu orders runner.local_models sends with their revision.
 	localModelsMu             sync.Mutex
 	localModelsRevision       uint64
@@ -556,6 +566,7 @@ func New(options Options) (*Daemon, error) {
 		systemTelemetry:          options.SystemTelemetry,
 		localAiControl:           NewLocalAiController(options.ComputerID),
 		telemetryTracker:         options.TelemetryTracker,
+		runtimeSetup:             options.RuntimeSetup,
 		welcomeRefreshStagger:    defaultWelcomeRefreshStagger,
 		contextDispatchLimit:     defaultContextDispatchLimit,
 		retryDelay:               defaultRetryDelay(options.RetryDelay),
@@ -766,6 +777,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 		if d.modelInvoker != nil {
 			d.modelInvoker.Close()
+		}
+		if d.runtimeSetup != nil {
+			d.runtimeSetup.Close()
 		}
 	}()
 	deviceIdentity, err := d.identityStore.LoadOrCreate(ctx)
