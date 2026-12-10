@@ -24,7 +24,7 @@ export interface KeyboardShortcutGroup {
 
 export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
   {
-    description: "Works anywhere in a Room.",
+    description: "Works anywhere in LingerX.",
     shortcuts: [
       {
         action: "Open search",
@@ -35,16 +35,20 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
         keys: { mac: "⌘J", other: "Ctrl J" },
       },
       {
-        action: "Search in current room",
-        keys: { mac: "⌘F", other: "Ctrl F" },
-      },
-      {
         action: "Toggle Action Center",
         keys: { mac: "⌘.", other: "Ctrl ." },
       },
       {
-        action: "Open a new Side Chat in the current direct chat",
-        keys: { mac: "⌘⌥S", other: "Ctrl Alt S" },
+        action: "Open Settings",
+        keys: { mac: "⌘,", other: "Ctrl ," },
+      },
+      {
+        action: "Toggle sidebar",
+        keys: { mac: "⌘\\", other: "Ctrl \\" },
+      },
+      {
+        action: "Go back or forward",
+        keys: { mac: "⌘[ / ⌘]", other: "Ctrl [ / Ctrl ]" },
       },
       {
         action: "Open Quick Ask Another Me panel from any app",
@@ -55,6 +59,20 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
         action: "Open Quick Note from any app",
         keys: { mac: "⌘⌥⇧N", other: "Ctrl Alt Shift N" },
         note: "Desktop app only — configurable in Desktop global shortcuts.",
+      },
+    ],
+    title: "Global",
+  },
+  {
+    description: "Works anywhere in a Room.",
+    shortcuts: [
+      {
+        action: "Search in current room",
+        keys: { mac: "⌘F", other: "Ctrl F" },
+      },
+      {
+        action: "Open a new Side Chat in the current direct chat",
+        keys: { mac: "⌘⌥S", other: "Ctrl Alt S" },
       },
       {
         action: "Close the active sidebar tab, or collapse the sidebar",
@@ -70,7 +88,7 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
         keys: { mac: "⌘⌥← / ⌘⌥→", other: "Ctrl Alt ← / Ctrl Alt →" },
       },
     ],
-    title: "Global",
+    title: "In a Room",
   },
   {
     description: "Works while the search dialog has focus.",

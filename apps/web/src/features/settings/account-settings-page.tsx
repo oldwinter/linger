@@ -1,6 +1,4 @@
 import {
-  AiChipIcon,
-  ArrowRight01Icon,
   ComputerIcon,
   Moon02Icon,
   SidebarLeftIcon,
@@ -9,12 +7,12 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useId, useState } from "react";
-import { Link, useParams } from "react-router";
+import { useParams } from "react-router";
 
 import { useDesktopLocalWorkspaceState } from "@/app/desktop-shell";
 import { useTheme, type ThemePreference } from "@/app/theme";
 import { themeMessages } from "@/app/theme.messages";
-import { Button, buttonClassName } from "@/components/ui/button";
+import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -150,7 +148,6 @@ export function AccountSettingsPage() {
   const [changeAccountOpen, setChangeAccountOpen] = useState(false);
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const modelsHref = `/t/${encodeURIComponent(tenantId)}/settings/models?tab=byok`;
 
   return (
     <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-8 pb-4">
@@ -208,38 +205,6 @@ export function AccountSettingsPage() {
       ) : null}
 
       <GeneralPreferencesSection />
-
-      <section
-        aria-label={t(accountSettingsMessages.byokKeysTitle)}
-        className="rounded-2xl border border-border bg-background p-6"
-      >
-        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-          <div className="flex min-w-0 items-start gap-3">
-            <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
-              <Icon icon={AiChipIcon} size={18} />
-            </span>
-            <div className="min-w-0">
-              <h2 className="text-sm font-medium text-foreground">
-                {t(accountSettingsMessages.byokKeysTitle)}
-              </h2>
-              <p className="mt-1 text-sm text-muted-foreground">
-                {t(accountSettingsMessages.byokKeysDescription)}
-              </p>
-            </div>
-          </div>
-          <Link
-            className={buttonClassName({
-              className: "self-start sm:self-center",
-              size: "compact",
-              tone: "secondary",
-            })}
-            to={modelsHref}
-          >
-            <span>{t(accountSettingsMessages.openModelsSettings)}</span>
-            <Icon icon={ArrowRight01Icon} size={14} />
-          </Link>
-        </div>
-      </section>
 
       <AppearanceSettings />
 

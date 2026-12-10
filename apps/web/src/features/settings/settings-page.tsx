@@ -7,7 +7,6 @@ import {
   EyeIcon,
   Idea01Icon,
   InformationCircleIcon,
-  Key01Icon,
   KeyboardIcon,
   LaptopIcon,
   Mic01Icon,
@@ -28,7 +27,12 @@ import { NavLink, Outlet, useLocation, useParams } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  useSecondaryNavigationWidth,
+  useSecondarySidebarCollapsed,
+} from "@/components/ui/use-sidebar-width";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { teamHubSessionQueryOptions } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
@@ -69,10 +73,18 @@ export function SettingsLayout() {
   const tenantId = useParams().tenantId;
   const { client } = useTeamHubRuntime();
   const t = useT();
+  const navigationWidth = useSecondaryNavigationWidth(tenantId ?? "");
+  const hasUnifiedToggle = useHasUnifiedSidebarToggle();
+  const [sidebarCollapsed, setSidebarCollapsed] = useSecondarySidebarCollapsed(
+    tenantId ?? "",
+    "settings",
+  );
   const labOptedIn = useLocalAiLabEnabled();
   const onLabRoute = isLocalAiLabPath(pathname);
   const showLocalAiLab = labOptedIn || onLabRoute;
   const navRef = useRef<HTMLElement>(null);
+  const labGroupRef = useRef<HTMLDivElement>(null);
+  const prevShowLocalAiLabRef = useRef(showLocalAiLab);
   const [navScrollFade, setNavScrollFade] = useState<NavScrollFade>("none");
 
   const syncNavScrollFade = useCallback(() => {
@@ -83,14 +95,32 @@ export function SettingsLayout() {
   }, []);
 
   useEffect(() => {
-    const activeLink = navRef.current?.querySelector<HTMLElement>(
-      '[aria-current="page"]',
-    );
-    if (activeLink && typeof activeLink.scrollIntoView === "function") {
-      activeLink.scrollIntoView({ block: "nearest", inline: "nearest" });
-    }
+    const justExpandedLab = !prevShowLocalAiLabRef.current && showLocalAiLab;
+    prevShowLocalAiLabRef.current = showLocalAiLab;
+
+    const scrollTargetIntoView = () => {
+      const activeLink = navRef.current?.querySelector<HTMLElement>(
+        '[aria-current="page"]',
+      );
+      const labLinks = labGroupRef.current?.querySelectorAll<HTMLElement>("a");
+      const lastLabLink = labLinks?.length
+        ? labLinks[labLinks.length - 1]
+        : null;
+      const target =
+        justExpandedLab && !labGroupRef.current?.contains(activeLink ?? null)
+          ? (lastLabLink ?? labGroupRef.current ?? activeLink)
+          : activeLink;
+      if (target && typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    };
+
+    scrollTargetIntoView();
     if (typeof window === "undefined") return;
-    const rafId = window.requestAnimationFrame(syncNavScrollFade);
+    const rafId = window.requestAnimationFrame(() => {
+      scrollTargetIntoView();
+      syncNavScrollFade();
+    });
     return () => {
       window.cancelAnimationFrame(rafId);
     };
@@ -112,6 +142,34 @@ export function SettingsLayout() {
       window.removeEventListener("resize", syncNavScrollFade);
     };
   }, [syncNavScrollFade]);
+
+  useEffect(() => {
+    if (hasUnifiedToggle) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (
+        event.defaultPrevented ||
+        !(event.metaKey || event.ctrlKey) ||
+        event.altKey ||
+        event.shiftKey ||
+        event.isComposing ||
+        (event.key !== "\\" && event.code !== "Backslash")
+      ) {
+        return;
+      }
+      if (pathname.endsWith("/settings/shortcuts")) return;
+      if (
+        document.querySelector(
+          'dialog[open], [role="dialog"][aria-modal="true"]',
+        )
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setSidebarCollapsed(!sidebarCollapsed);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [hasUnifiedToggle, pathname, setSidebarCollapsed, sidebarCollapsed]);
 
   const computers = useQuery({
     ...localComputersQueryOptions(client, tenantId ?? ""),
@@ -135,7 +193,12 @@ export function SettingsLayout() {
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       <aside
         aria-label={t(settingsMessages.navigation)}
-        className="flex shrink-0 flex-row items-center gap-2 border-b border-border px-3 py-2 md:w-[228px] md:flex-col md:items-stretch md:gap-0 md:border-r md:border-b-0 md:py-4"
+        className={cn(
+          "flex shrink-0 flex-row items-center gap-2 border-b border-border bg-app-surface px-3 py-2 md:min-h-0 md:w-(--sidebar-width) md:flex-col md:items-stretch md:gap-0 md:border-r md:border-b-0 md:py-4",
+          sidebarCollapsed && "md:hidden",
+        )}
+        ref={navigationWidth.styleRef}
+        style={navigationWidth.style}
       >
         <div className="flex shrink-0 items-center border-r border-border pr-2 md:border-r-0 md:px-2 md:pt-0.5 md:pb-3.5">
           <p className="whitespace-nowrap text-sm font-medium text-foreground md:text-lg">
@@ -145,7 +208,7 @@ export function SettingsLayout() {
         <nav
           aria-label={t(settingsMessages.sections)}
           className={cn(
-            "workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scroll-px-6 pb-1 [scrollbar-width:thin] md:flex-col md:items-stretch md:gap-3.5 md:overflow-x-visible md:overflow-y-auto md:scroll-px-0 md:pb-0",
+            "workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scroll-px-6 pb-1 [scrollbar-width:thin] md:flex-col md:items-stretch md:gap-3.5 md:overflow-x-visible md:overflow-y-auto md:scroll-px-0 md:scroll-pb-6 md:pb-4",
             NAV_SCROLL_FADE_CLASS[navScrollFade],
           )}
           data-scroll-fade={navScrollFade}
@@ -153,6 +216,9 @@ export function SettingsLayout() {
           ref={navRef}
         >
           <div className="contents md:flex md:flex-col md:gap-0.5">
+            <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
+              {t(settingsMessages.groupAccountWorkspace)}
+            </div>
             <SettingsLink
               icon={<Icon icon={UserIcon} size={14} />}
               label={t(settingsMessages.general)}
@@ -186,6 +252,11 @@ export function SettingsLayout() {
               label={t(settingsMessages.phones)}
               to="phones"
             />
+            <SettingsLink
+              icon={<Icon icon={Activity01Icon} size={14} />}
+              label={t(settingsMessages.system)}
+              to="system"
+            />
           </div>
 
           <div className="contents md:flex md:flex-col md:gap-0.5">
@@ -207,25 +278,16 @@ export function SettingsLayout() {
               label={t(settingsMessages.voice)}
               to="voice"
             />
-            <SettingsLink
-              icon={<Icon icon={Key01Icon} size={14} />}
-              label={t(settingsMessages.services)}
-              to="services"
-            />
-            <SettingsLink
-              icon={<Icon icon={Activity01Icon} size={14} />}
-              label={t(settingsMessages.system)}
-              to="system"
-            />
           </div>
 
           <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-0 md:ml-0 md:block md:border-t md:border-l-0 md:pt-2 md:pl-0">
             <button
               aria-expanded={showLocalAiLab}
               aria-label={t(settingsMessages.localAiLabToggleLabel)}
-              className="flex h-9 shrink-0 items-center justify-between gap-1.5 whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-medium tracking-wide text-app-muted uppercase transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:w-full"
+              className="flex h-9 shrink-0 items-center justify-between gap-1.5 whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-medium tracking-[0.02em] text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:w-full"
               data-local-ai-lab-toggle="true"
               onClick={() => setLocalAiLabEnabled(!labOptedIn)}
+              title={t(settingsMessages.localAiLabHelper)}
               type="button"
             >
               <span className="inline-flex items-center gap-1.5">
@@ -235,7 +297,7 @@ export function SettingsLayout() {
                 />
                 <span>{t(settingsMessages.localAiLab)}</span>
               </span>
-              <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium tracking-normal text-muted-foreground normal-case">
+              <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium tracking-normal text-muted-foreground">
                 {t(settingsMessages.localAiLabExperimental)}
               </span>
             </button>
@@ -244,8 +306,12 @@ export function SettingsLayout() {
             <div
               aria-label={t(settingsMessages.localAiLab)}
               className="flex shrink-0 items-center gap-1 md:flex-col md:items-stretch md:gap-0.5"
+              ref={labGroupRef}
               role="group"
             >
+              <p className="hidden px-2 pb-1 text-[11px] leading-snug text-muted-foreground/80 md:block">
+                {t(settingsMessages.localAiLabHelper)}
+              </p>
               <SettingsLink
                 icon={<Icon icon={Shield01Icon} size={14} />}
                 label={t(settingsMessages.privacyRouter)}
@@ -273,6 +339,18 @@ export function SettingsLayout() {
           </div>
         </nav>
       </aside>
+      {!sidebarCollapsed ? (
+        <div className="relative hidden w-0 shrink-0 md:block">
+          <div
+            {...navigationWidth.handleProps}
+            aria-label={t(settingsMessages.resizeNavigation)}
+            className={cn(
+              navigationWidth.handleProps.className,
+              "hidden md:block",
+            )}
+          />
+        </div>
+      ) : null}
       <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">
         <Suspense
           fallback={

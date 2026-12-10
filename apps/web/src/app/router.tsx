@@ -996,6 +996,17 @@ function createSettingsRoute(): RouteObject {
     );
   }
 
+  function openConnectors({
+    params,
+    request,
+  }: {
+    params: { tenantId?: string };
+    request: Request;
+  }): never {
+    const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
+    throw redirect(`/t/${tenantId}/apps${new URL(request.url).search}`);
+  }
+
   function openServicesForKeysTab({
     params,
     request,
@@ -1005,7 +1016,7 @@ function createSettingsRoute(): RouteObject {
   }): null {
     if (new URL(request.url).searchParams.get("tab") !== "keys") return null;
     const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
-    throw redirect(`/t/${tenantId}/settings/services`);
+    throw redirect(`/t/${tenantId}/apps`);
   }
 
   return {
@@ -1023,14 +1034,15 @@ function createSettingsRoute(): RouteObject {
       { lazy: lazySettingsRoute("computers"), path: "computers" },
       {
         lazy: lazySettingsRoute("models"),
-        // Service API keys live on Services; a `?tab=keys` link lands there.
+        // Connector provider keys live on Connectors; a `?tab=keys` link lands there.
         loader: openServicesForKeysTab,
         path: "models",
       },
       { lazy: lazySettingsRoute("system-models"), path: "system-models" },
       { lazy: lazySettingsRoute("phones"), path: "phones" },
       { lazy: lazySettingsRoute("voice"), path: "voice" },
-      { lazy: lazySettingsRoute("services"), path: "services" },
+      // Services folded into Connectors; old bookmarks land on Connectors.
+      { loader: openConnectors, path: "services" },
       { lazy: lazySettingsRoute("system"), path: "system" },
       // Retired Silicon Arena & Mesh route redirects to Arena & LoRA Forge.
       { loader: openModelArena, path: "local-arena" },

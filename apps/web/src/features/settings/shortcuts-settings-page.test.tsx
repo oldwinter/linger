@@ -168,6 +168,36 @@ describe("Shortcuts settings page", () => {
       fireEvent(document.body, cmdPeriod);
       expect(cmdPeriod.defaultPrevented).toBe(true);
       expect(within(stage).getByText("Toggle Action Center")).toBeVisible();
+
+      const cmdComma = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: ",",
+        metaKey: true,
+      });
+      fireEvent(document.body, cmdComma);
+      expect(cmdComma.defaultPrevented).toBe(true);
+      expect(within(stage).getByText("Open Settings")).toBeVisible();
+
+      const cmdBackslash = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "\\",
+        metaKey: true,
+      });
+      fireEvent(document.body, cmdBackslash);
+      expect(cmdBackslash.defaultPrevented).toBe(true);
+      expect(within(stage).getByText("Toggle sidebar")).toBeVisible();
+
+      const cmdBracket = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "[",
+        metaKey: true,
+      });
+      fireEvent(document.body, cmdBracket);
+      expect(cmdBracket.defaultPrevented).toBe(true);
+      expect(within(stage).getByText("Go back or forward")).toBeVisible();
     } finally {
       document.body.removeEventListener("keydown", bubbleListener);
     }

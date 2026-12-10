@@ -13,6 +13,7 @@ export const connectorMessages = defineMessages("connectors", {
   connectorsUnavailable: "Connectors are unavailable.",
   filterAll: "All",
   connectorCategories: "Connector categories",
+  connectorProviderHeading: "Connector provider",
   connectedOnly: "Connected only",
   applicationConnections: "Application connections",
   noConnectedApps: "No connected apps yet.",

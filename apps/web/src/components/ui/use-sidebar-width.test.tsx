@@ -1,11 +1,23 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { useSecondaryNavigationWidth } from "./use-sidebar-width";
+import {
+  secondarySidebarCollapsedKey,
+  useSecondaryNavigationWidth,
+  useSecondarySidebarCollapsed,
+  writeSecondarySidebarCollapsed,
+} from "./use-sidebar-width";
 
 const KEY = "linger:chat-navigation-width:tenant-a";
+const SETTINGS_COLLAPSED_KEY = secondarySidebarCollapsedKey(
+  "tenant-a",
+  "settings",
+);
 
-afterEach(() => window.localStorage.removeItem(KEY));
+afterEach(() => {
+  window.localStorage.removeItem(KEY);
+  window.localStorage.removeItem(SETTINGS_COLLAPSED_KEY);
+});
 
 function Navigation({ label }: { label: string }) {
   const width = useSecondaryNavigationWidth("tenant-a");
@@ -64,5 +76,51 @@ describe("useSecondaryNavigationWidth", () => {
     expect(handle).not.toHaveFocus();
     expect(composer).toHaveFocus();
     expect(window.localStorage.getItem(KEY)).toBe("280");
+  });
+});
+
+function CollapsedProbe({ label }: { label: string }) {
+  const [collapsed, setCollapsed] = useSecondarySidebarCollapsed(
+    "tenant-a",
+    "settings",
+  );
+  return (
+    <button
+      aria-pressed={collapsed}
+      onClick={() => setCollapsed(!collapsed)}
+      type="button"
+    >
+      {label}
+    </button>
+  );
+}
+
+describe("useSecondarySidebarCollapsed", () => {
+  it("persists and syncs collapsed state for settings across mounted consumers", () => {
+    render(
+      <>
+        <CollapsedProbe label="Shell toggle" />
+        <CollapsedProbe label="Settings layout" />
+      </>,
+    );
+
+    const shellToggle = screen.getByRole("button", { name: "Shell toggle" });
+    const settingsLayout = screen.getByRole("button", {
+      name: "Settings layout",
+    });
+    expect(shellToggle).toHaveAttribute("aria-pressed", "false");
+    expect(settingsLayout).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(shellToggle);
+    expect(window.localStorage.getItem(SETTINGS_COLLAPSED_KEY)).toBe("1");
+    expect(shellToggle).toHaveAttribute("aria-pressed", "true");
+    expect(settingsLayout).toHaveAttribute("aria-pressed", "true");
+
+    act(() => {
+      writeSecondarySidebarCollapsed("tenant-a", "settings", false);
+    });
+    expect(window.localStorage.getItem(SETTINGS_COLLAPSED_KEY)).toBeNull();
+    expect(shellToggle).toHaveAttribute("aria-pressed", "false");
+    expect(settingsLayout).toHaveAttribute("aria-pressed", "false");
   });
 });

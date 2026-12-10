@@ -232,6 +232,7 @@ describe("Connected apps", () => {
       "Productivity",
       "Messaging",
       "Web search",
+      "Connector provider",
     ]);
     const sectionApps = (name: string) =>
       within(screen.getByRole("region", { name }))
@@ -2038,6 +2039,92 @@ describe("Connected apps", () => {
       ).toBeNull();
     });
     expect(setDefaultPolicy).toHaveBeenCalledTimes(1);
+  });
+
+  it("embeds the Composio connector provider section on All, filters it by search and Connected only, and hides it on category tabs", async () => {
+    const runtime = await testRuntime();
+    const baseCatalog = await runtime.client.listExternalApps();
+    vi.spyOn(runtime.client, "listExternalApps").mockResolvedValue({
+      ...baseCatalog,
+      provider_configured: true,
+      provider_key: { can_save: true, source: "stored" },
+    });
+
+    const first = renderPage(runtime);
+    const providerSection = await screen.findByRole("region", {
+      name: "Connector provider",
+    });
+    expect(within(providerSection).getByText("Composio")).toBeVisible();
+    expect(within(providerSection).getByText("Active")).toBeVisible();
+    expect(
+      within(providerSection).getByRole("button", { name: "Replace key" }),
+    ).toBeVisible();
+
+    // Hidden when filtering to a category tab, Web search, or Webhooks.
+    const categories = screen.getByRole("group", {
+      name: "Connector categories",
+    });
+    fireEvent.click(
+      within(categories).getByRole("button", { name: "Messaging" }),
+    );
+    expect(
+      screen.queryByRole("region", { name: "Connector provider" }),
+    ).toBeNull();
+    fireEvent.click(
+      within(categories).getByRole("button", { name: "Web search" }),
+    );
+    expect(
+      screen.queryByRole("region", { name: "Connector provider" }),
+    ).toBeNull();
+    fireEvent.click(within(categories).getByRole("button", { name: "All" }));
+    expect(
+      screen.getByRole("region", { name: "Connector provider" }),
+    ).toBeVisible();
+
+    // Searching by "composio", "api key", "provider", or heading keeps it visible without an empty state.
+    const searchInput = screen.getByRole("searchbox", {
+      name: "Search connectors",
+    });
+    for (const query of [
+      "composio",
+      "api key",
+      "provider",
+      "connector provider",
+    ]) {
+      fireEvent.change(searchInput, { target: { value: query } });
+      expect(
+        screen.getByRole("region", { name: "Connector provider" }),
+      ).toBeVisible();
+      expect(screen.queryByRole("status")).toBeNull();
+    }
+    fireEvent.change(searchInput, { target: { value: "" } });
+
+    // Connected only keeps it visible when Composio source !== "none".
+    fireEvent.click(screen.getByRole("switch", { name: "Connected only" }));
+    expect(
+      screen.getByRole("region", { name: "Connector provider" }),
+    ).toBeVisible();
+    first.unmount();
+
+    // When Composio key source === "none", Connected only hides the Connector provider section.
+    vi.spyOn(runtime.client, "listExternalApps").mockResolvedValue({
+      ...baseCatalog,
+      provider_configured: false,
+      provider_key: { can_save: true, source: "none" },
+    });
+    renderPage(runtime);
+    const unconfiguredSection = await screen.findByRole("region", {
+      name: "Connector provider",
+    });
+    expect(within(unconfiguredSection).getByText("Not set")).toBeVisible();
+    expect(
+      within(unconfiguredSection).getByRole("button", { name: "Add key" }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("switch", { name: "Connected only" }));
+    expect(
+      screen.queryByRole("region", { name: "Connector provider" }),
+    ).toBeNull();
   });
 });
 

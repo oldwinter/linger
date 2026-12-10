@@ -44,7 +44,9 @@ type ShortcutRecordTarget = "quickPanel" | "quickNote";
 
 const shortcutTextMessages: Readonly<Record<string, Message<string>>> = {
   Global: m.groupGlobalTitle,
-  "Works anywhere in a Room.": m.groupGlobalDescription,
+  "Works anywhere in LingerX.": m.groupGlobalDescription,
+  "In a Room": m.groupRoomTitle,
+  "Works anywhere in a Room.": m.groupRoomDescription,
   "Search dialog": m.groupSearchTitle,
   "Works while the search dialog has focus.": m.groupSearchDescription,
   "Chat composer": m.groupComposerTitle,
@@ -63,6 +65,9 @@ const shortcutTextMessages: Readonly<Record<string, Message<string>>> = {
   "Jump to a room, meeting, or library place": m.actionJump,
   "Search in current room": m.actionSearchInRoom,
   "Toggle Action Center": m.actionToggleActionCenter,
+  "Open Settings": m.actionOpenSettings,
+  "Toggle sidebar": m.actionToggleSidebar,
+  "Go back or forward": m.actionNavigateHistory,
   "Open a new Side Chat in the current direct chat": m.actionOpenSideChat,
   [QUICK_PANEL_ACTION]: m.actionOpenQuickPanel,
   [QUICK_NOTE_ACTION]: m.actionOpenQuickNote,
