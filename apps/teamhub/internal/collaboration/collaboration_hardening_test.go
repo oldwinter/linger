@@ -119,6 +119,8 @@ func (tx *hardeningFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 		return fakeRow{values: []any{tx.roomTenantID}}
 	case strings.Contains(sql, "-- name: IsDirectRoom "):
 		return fakeRow{values: []any{false}}
+	case strings.Contains(sql, "-- name: IsChannelRoom "):
+		return fakeRow{values: []any{false}}
 	case strings.Contains(sql, "-- name: IsThreadRoom "):
 		return fakeRow{values: []any{false}}
 	case strings.Contains(sql, "-- name: GetThreadRoomByRoomID "):
@@ -126,7 +128,7 @@ func (tx *hardeningFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 	case strings.Contains(sql, "-- name: HasWorkRoomLink "):
 		return fakeRow{values: []any{false}}
 	case strings.Contains(sql, "-- name: GetRoomForAccount "):
-		row := make([]any, 33)
+		row := make([]any, 36)
 		row[0] = "room_1"
 		row[1] = tx.roomTenantID
 		row[2] = "Room"

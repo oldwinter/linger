@@ -1857,7 +1857,7 @@ func (c *cuaSession) callWindowsClick(ctx context.Context, arguments map[string]
 	if windowsPostDialogOK(pid, windowID) {
 		if _, stillVisible := waitDialogClose(windowsDialogSettleDelay); !stillVisible {
 			c.snapshots.forgetWindow(float64(pid), float64(windowID))
-			return result, nil //nolint:nilerr // keep original click result when post-OK settle is canceled
+			return result, nil // keep original click result when post-OK settle closes the dialog
 		}
 	}
 	idAfter := windowsInspectWindow(pid, windowID)

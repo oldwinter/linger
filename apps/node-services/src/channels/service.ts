@@ -4,7 +4,7 @@ import { isRecord } from "@linger/service-kit";
 import type { JsonLogger } from "@linger/service-kit/node";
 
 import { readBodyWithLimit, type HttpHost } from "../http-host.js";
-import { hasBearerToken } from "../service-bearer-auth.js";
+import { hasBearerToken } from "@linger/service-kit/node";
 import type { ChannelPairingProvider, PairingPollResult } from "./adapter.js";
 import { readChannelsConfig, type ChannelsConfig } from "./config.js";
 import { WeChatPairingManager } from "./providers/wechat-ilink.js";
