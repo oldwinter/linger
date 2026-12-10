@@ -80,7 +80,39 @@ describe("ConnectComputerPage", () => {
         name: "Connection request is invalid",
       }),
     ).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Back to LingerX" }),
+    ).toHaveAttribute("href", "/");
+    expect(
+      await screen.findByRole("link", { name: "Open Computers settings" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/settings/computers");
     expect(createEnrollment).not.toHaveBeenCalled();
+  });
+
+  it("offers Back to LingerX without Computers settings when the request is missing and unauthenticated", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/session", () =>
+      teamHubErrorResponse(401, "UNAUTHENTICATED", "Sign in required"),
+    );
+    runtime.server.on("GET", "/v0/tenants", () =>
+      teamHubErrorResponse(401, "UNAUTHENTICATED", "Sign in required"),
+    );
+
+    renderPage(runtime, vi.fn(), "/connect-computer");
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Connection request is invalid",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Back to LingerX" }),
+    ).toHaveAttribute("href", "/");
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("link", { name: "Open Computers settings" }),
+      ).toBeNull(),
+    );
   });
 
   it("forwards an existing Computer identity for owner-authorized renewal", async () => {

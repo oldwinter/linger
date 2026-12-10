@@ -46,7 +46,7 @@ export const computersMessages = defineMessages("computers", {
   manageLocalModels: "Manage local models",
   manageLocalModelsHint: "Download and load models that run on this computer",
   terminals: "Terminals",
-  openTerminalsWorkbench: "Open live herdr-core terminals",
+  openTerminalsWorkbench: "Open live local terminals",
   power: "Power",
   preventSleep: "Prevent sleep",
   preventSleepHint:
@@ -315,6 +315,8 @@ export const computersMessages = defineMessages("computers", {
   reconnectComputer: "Reconnect computer",
   invalidRequestTitle: "Connection request is invalid",
   invalidRequestBody: "Return to the terminal and run setup again.",
+  backToLingerX: "Back to LingerX",
+  openComputersSettings: "Open Computers settings",
   couldNotConnect: "Could not connect",
 
   // The gate shown until a Computer can run Another Me.

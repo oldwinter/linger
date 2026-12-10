@@ -1,8 +1,9 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Link, useParams } from "react-router";
+import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { SubpageHeader } from "@/components/ui/subpage-header";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { commonMessages } from "@/i18n/common.messages";
@@ -58,12 +59,12 @@ export function RuleNextPage() {
 
   return (
     <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-6 pb-4">
-      <header>
-        <h1 className="text-2xl text-foreground">{t(m.ruleNextTitle)}</h1>
-        <p className="mt-1.5 text-sm text-muted-foreground">
-          {t(m.ruleNextSubtitle)}
-        </p>
-      </header>
+      <SubpageHeader
+        backLabel={t(m.backToMyRules)}
+        backTo={rulesPath}
+        description={t(m.ruleNextSubtitle)}
+        title={t(m.ruleNextTitle)}
+      />
       {rules.isPending ? (
         <p className="text-sm text-muted-foreground" role="status">
           {t(m.ruleNextLoading)}
@@ -138,12 +139,6 @@ export function RuleNextPage() {
           )}
         </>
       )}
-      <Link
-        className="self-start rounded-sm text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        to={rulesPath}
-      >
-        {t(m.backToMyRules)}
-      </Link>
     </div>
   );
 }

@@ -121,11 +121,8 @@ describe("This day", () => {
       }),
     ).toBeTruthy();
     expect(
-      screen.getByRole("link", { name: "Back to meetings" }),
-    ).toHaveAttribute(
-      "href",
-      "/t/tenant-northstar/library?tab=meetings&meetings=7d",
-    );
+      screen.getByRole("link", { name: "Back to Library" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/library");
     expect(
       screen.getByRole("link", { name: "Shape of today" }),
     ).toHaveAttribute(
@@ -383,8 +380,8 @@ describe("This day", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(textarea).toHaveValue("Unsaved draft text");
 
-    // Attempt to navigate back to meetings -> blocked, then confirmed to discard.
-    fireEvent.click(screen.getByRole("link", { name: "Back to meetings" }));
+    // Attempt to navigate back to Library -> blocked, then confirmed to discard.
+    fireEvent.click(screen.getByRole("link", { name: "Back to Library" }));
     const backGuard = await screen.findByRole("dialog", {
       name: "Discard unsaved changes?",
     });

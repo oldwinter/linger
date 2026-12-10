@@ -22,6 +22,7 @@ import {
   seedNativeDocument,
   documentSeeds,
 } from "@/test/document-scenarios";
+import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import {
   useTeamHubRuntime,
@@ -274,6 +275,64 @@ describe("Library Home", () => {
     expect(
       within(recent).queryByRole("link", { name: "What changed this week" }),
     ).toBeNull();
+  });
+
+  it("shows one coherent recent surface by hiding Recent cards while Recently opened has entries, and restores Recent on Clear", async () => {
+    const runtime = createDocumentTestRuntime();
+    window.localStorage.setItem(
+      "library-recent-documents.v1:account-jenny.tenant-northstar",
+      JSON.stringify([
+        {
+          formatLabel: "md",
+          id: "document-product-v0-brief",
+          name: "product-v0-brief",
+          openedAt: "2026-07-24T10:00:00Z",
+        },
+      ]),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryKey,
+      await teamHubData(runtime.client.api.GET("/v0/me")),
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          children: [{ element: <LibraryDocumentsPage />, index: true }],
+          element: <LibraryLayout />,
+          path: "/t/:tenantId/library",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library"] },
+    );
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <Suspense fallback={<p>Loading Home</p>}>
+            <div id="workspace-new-page-slot" />
+            <RouterProvider router={router} />
+          </Suspense>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const strip = await screen.findByRole("region", {
+      name: "Recently opened",
+    });
+    expect(strip).toBeVisible();
+    expect(
+      screen.queryByRole("region", { name: "Recent" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(within(strip).getByRole("button", { name: "Clear" }));
+
+    expect(
+      screen.queryByRole("region", { name: "Recently opened" }),
+    ).not.toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "Recent" })).toBeVisible();
   });
 
   it("filters visible folders and documents with inline search, Escape, Clear, and filtered empty state", async () => {

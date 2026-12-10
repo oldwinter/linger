@@ -101,11 +101,8 @@ describe("DayShapePage", () => {
       "/t/tenant-northstar/library/day?date=2026-10-01",
     );
     expect(
-      screen.getByRole("link", { name: "Back to meetings" }),
-    ).toHaveAttribute(
-      "href",
-      "/t/tenant-northstar/library?tab=meetings&meetings=today",
-    );
+      screen.getByRole("link", { name: "Back to Library" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/library");
     expect(
       screen.getByRole("link", { name: "Meeting Oct 1, 09:05" }),
     ).toHaveAttribute(

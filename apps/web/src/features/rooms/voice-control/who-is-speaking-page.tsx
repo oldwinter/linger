@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { Link, useParams } from "react-router";
+import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { SubpageHeader } from "@/components/ui/subpage-header";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useT } from "@/i18n/use-translation";
 
@@ -32,12 +33,12 @@ export function WhoIsSpeakingPage() {
   return (
     <main className="min-h-0 flex-1 overflow-y-auto bg-app-surface px-5 py-7">
       <div className="mx-auto flex w-full max-w-xl flex-col gap-6">
-        <header>
-          <h1 className="text-xl text-foreground">{t(m.whoIsSpeakingTitle)}</h1>
-          <p className="mt-2 text-sm text-muted-foreground">
-            {t(m.whoIsSpeakingSubtitle)}
-          </p>
-        </header>
+        <SubpageHeader
+          backLabel={t(m.backToMessages)}
+          backTo={`/t/${encodeURIComponent(tenantId)}/rooms`}
+          description={t(m.whoIsSpeakingSubtitle)}
+          title={t(m.whoIsSpeakingTitle)}
+        />
         {voices.length === 0 || !captureId ? (
           <p className="text-sm text-muted-foreground" role="status">
             {t(m.whoIsSpeakingEmpty)}
@@ -50,12 +51,6 @@ export function WhoIsSpeakingPage() {
             voices={voices}
           />
         )}
-        <Link
-          className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          to={`/t/${encodeURIComponent(tenantId)}/rooms`}
-        >
-          {t(m.backToMessages)}
-        </Link>
       </div>
     </main>
   );

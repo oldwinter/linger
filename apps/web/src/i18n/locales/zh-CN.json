@@ -2647,7 +2647,7 @@
     "offline": "离线",
     "offlineSince": "离线 · {time}",
     "onlineCount": "{count} 台在线",
-    "openTerminalsWorkbench": "打开实时 herdr-core 终端",
+    "openTerminalsWorkbench": "打开本地实时终端",
     "orRunLocalModel": "也可以直接在 {computer} 上运行模型：到<link>设置 › 模型</link>中加载一个。",
     "pageTitle": "电脑",
     "pairingCodeLabel": "确认码",
@@ -2790,7 +2790,9 @@
     "whatComputerCanDo": "{name} 可以做什么",
     "whatThisMacCanDo": "这台 Mac 可以做什么",
     "whatThisMacCanDoHint": "屏幕录制、辅助功能、麦克风、文件与应用更新权限",
-    "workspaceHint": "Agent 在这台电脑上存放工作内容的位置"
+    "workspaceHint": "Agent 在这台电脑上存放工作内容的位置",
+    "backToLingerX": "返回 LingerX",
+    "openComputersSettings": "打开电脑设置"
   },
   "connectors": {
     "accessUnavailable": "无法为这个 Agent 设置访问权限",

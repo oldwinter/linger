@@ -3348,6 +3348,9 @@ describe("Recently opened documents", () => {
     expect(
       within(strip).getByRole("link", { name: "Design notes, md" }),
     ).toHaveAttribute("href", "/t/tenant-northstar/documents/document-design");
+    expect(
+      screen.queryByRole("region", { name: "Recent" }),
+    ).not.toBeInTheDocument();
     const filters = await screen.findByRole("combobox", { name: "File type" });
     expect(
       strip.compareDocumentPosition(filters) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -3375,10 +3378,13 @@ describe("Recently opened documents", () => {
     expect(
       within(strip).getByRole("link", { name: `${document.title}, md` }),
     ).toBeVisible();
+    expect(
+      screen.queryByRole("region", { name: "Recent" }),
+    ).not.toBeInTheDocument();
 
-    const recent = await screen.findByRole("region", { name: "Recent" });
+    const list = await screen.findByLabelText("My pages documents");
     fireEvent.click(
-      await within(recent).findByRole("button", {
+      await within(list).findByRole("button", {
         name: `Actions for ${document.title}`,
       }),
     );

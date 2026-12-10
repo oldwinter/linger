@@ -66,7 +66,10 @@ function makeSampleTicket(overrides: Partial<LifeTicket> = {}): LifeTicket {
   };
 }
 
-function renderLifeAlchemy(runtime = createTestTeamHubRuntime()) {
+function renderLifeAlchemy(
+  runtime = createTestTeamHubRuntime(),
+  initialPath = `/t/${TENANT_ID}/library/life-alchemy`,
+) {
   const queryClient = new QueryClient({
     defaultOptions: {
       mutations: { retry: false },
@@ -80,12 +83,20 @@ function renderLifeAlchemy(runtime = createTestTeamHubRuntime()) {
         path: "/t/:tenantId/library/life-alchemy",
       },
       {
+        element: <LifeAlchemyPage />,
+        path: "/t/:tenantId/wiki/life-alchemy",
+      },
+      {
+        element: <div>Library home</div>,
+        path: "/t/:tenantId/library",
+      },
+      {
         element: <div>Wiki home</div>,
-        path: "/t/:tenantId/library/wiki",
+        path: "/t/:tenantId/wiki",
       },
     ],
     {
-      initialEntries: [`/t/${TENANT_ID}/library/life-alchemy`],
+      initialEntries: [initialPath],
     },
   );
   render(
@@ -142,10 +153,9 @@ describe("LifeAlchemyPage (#05 light)", () => {
     expect(screen.getByTestId("life-alchemy-undercurrent")).toHaveTextContent(
       "6 / 14 days",
     );
-    expect(screen.getByRole("link", { name: "Back to Wiki" })).toHaveAttribute(
-      "href",
-      `/t/${TENANT_ID}/library/wiki?tab=wiki`,
-    );
+    expect(
+      screen.getByRole("link", { name: "Back to Library" }),
+    ).toHaveAttribute("href", `/t/${TENANT_ID}/library`);
     // Cross-browser month switcher uses buttons + Select combobox instead of <input type="month">.
     expect(document.querySelector('input[type="month"]')).toBeNull();
     expect(
@@ -155,6 +165,32 @@ describe("LifeAlchemyPage (#05 light)", () => {
       screen.getByRole("button", { name: "Previous month" }),
     ).toBeEnabled();
     expect(screen.getByRole("button", { name: "Next month" })).toBeDisabled();
+  });
+
+  it("links back to Wiki when opened under /wiki/life-alchemy", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/life-alchemy/overview",
+      (): LifeAlchemyOverview => ({
+        max_tickets: 36,
+        redacted: true,
+        reference_day: "2026-12-07",
+        sample_preview: true,
+        tickets: [makeSampleTicket()],
+        undercurrent: {
+          evidence_days: 6,
+          required_days: 14,
+          status: "collecting",
+        },
+      }),
+    );
+
+    renderLifeAlchemy(runtime, `/t/${TENANT_ID}/wiki/life-alchemy`);
+
+    expect(
+      await screen.findByRole("link", { name: "Back to Wiki" }),
+    ).toHaveAttribute("href", `/t/${TENANT_ID}/wiki`);
   });
 
   it("requires inline two-step confirmation before switching to redact=false without window.confirm", async () => {

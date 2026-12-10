@@ -98,6 +98,9 @@ describe("RuleNextPage", () => {
         "On AWS invoice, Another Me chose to tell you now. From the next time this rule decides, it will follow up later.",
       ),
     ).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Back to My Rules" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/settings/my-rules");
     fireEvent.click(
       screen.getByRole("button", { name: "Let this rule decide" }),
     );

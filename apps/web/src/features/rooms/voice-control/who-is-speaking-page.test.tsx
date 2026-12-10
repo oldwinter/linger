@@ -100,6 +100,13 @@ describe("Who is speaking", () => {
     const page = render(<RouterProvider router={router} />);
 
     const field = await screen.findByLabelText("Speaker 2");
+    const backLink = screen.getByRole("link", { name: "Back to messages" });
+    expect(backLink).toHaveAttribute("href", "/t/tenant-northstar/rooms");
+    expect(
+      backLink.compareDocumentPosition(
+        screen.getByRole("heading", { level: 1, name: "Who is speaking" }),
+      ) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     fireEvent.change(field, { target: { value: "Maya Chen" } });
     expect(screen.getByRole("heading", { name: "Maya Chen" })).toBeVisible();
     expect(screen.getByText("The budget is set.")).toBeVisible();

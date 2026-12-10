@@ -1,11 +1,18 @@
+import { SidebarLeftIcon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
-import { Link, useParams } from "react-router";
+import { Link, useLocation, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { SubpageHeader } from "@/components/ui/subpage-header";
 import { dayKey } from "@/lib/date-format";
-import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
+import { librarySubpagesMessages } from "@/features/library/library-subpages.messages";
 import { libraryWeekPath } from "@/features/library/library-week";
+import {
+  WORKSPACE_TREE_ID,
+  useWorkspaceTree,
+} from "@/features/library/workspace-tree";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -27,6 +34,8 @@ export function WeekMemoryPage() {
   const { client } = useTeamHubRuntime();
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
+  const location = useLocation();
+  const workspaceTree = useWorkspaceTree();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const today = dayKey(new Date());
   const days = weekDays(today);
@@ -97,90 +106,119 @@ export function WeekMemoryPage() {
       : []),
   ];
 
+  const isLibraryRoute = location.pathname.includes("/library/");
+  const backTo = isLibraryRoute
+    ? `/t/${encodeURIComponent(tenantId)}/library`
+    : meetingsTabPath(tenantId, "week");
+  const backLabel = isLibraryRoute ? t(m.backToLibrary) : t(m.backToMeetings);
+
   return (
-    <LibrarySubpageShell
-      backLabel={t(m.backToMeetings)}
-      backTo={meetingsTabPath(tenantId, "week")}
-      headerActions={
-        <Link
-          className="text-sm text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          to={libraryWeekPath(tenantId)}
-        >
-          {t(m.whatChangedThisWeek)}
-        </Link>
-      }
-      subtitle={t(m.weekMemorySubtitle, {
-        from: formatMeetingDay(days[0]!, locale),
-        to: formatMeetingDay(days[6]!, locale),
-      })}
-      title={t(m.weekMemoryTitle)}
-      viewTabs={<MemoryTimelineTabs active="week" tenantId={tenantId} />}
-    >
-      {anyPending ? (
-        <p className="text-sm text-muted-foreground" role="status">
-          {t(m.loadingWeek)}
-        </p>
-      ) : allError ? (
-        <div className="flex flex-col items-start gap-3" role="alert">
-          <p className="text-sm text-destructive">{t(m.weekLoadFailed)}</p>
-          <Button
-            onClick={() => {
-              void meetings.refetch();
-              void dailies.refetch();
-              void notes.refetch();
-            }}
-            size="compact"
-            tone="secondary"
-            type="button"
-          >
-            {t(commonMessages.retry)}
-          </Button>
-        </div>
-      ) : (
-        <>
-          {failedSections.length > 0 ? (
-            <div className="flex flex-col gap-2">
-              {failedSections.map((section) => (
-                <div
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3.5 py-2.5 text-sm text-(--app-status-danger-text)"
-                  key={section.id}
-                  role="alert"
+    <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-surface">
+      <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 px-6 py-6 sm:py-8">
+        <div className="flex flex-col gap-3 border-b border-border/60 pb-5">
+          <SubpageHeader
+            actions={
+              <Link
+                className="inline-flex min-h-8 items-center rounded-md px-2 text-sm text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                to={libraryWeekPath(tenantId)}
+              >
+                {t(m.whatChangedThisWeek)}
+              </Link>
+            }
+            backLabel={backLabel}
+            backTo={backTo}
+            description={t(m.weekMemorySubtitle, {
+              from: formatMeetingDay(days[0]!, locale),
+              to: formatMeetingDay(days[6]!, locale),
+            })}
+            leading={
+              workspaceTree.hasList ? (
+                <Button
+                  aria-controls={WORKSPACE_TREE_ID}
+                  aria-expanded={workspaceTree.open}
+                  aria-label={t(librarySubpagesMessages.openLibraryPages)}
+                  className="sm:hidden"
+                  onClick={() => workspaceTree.setOpen(true)}
+                  size="icon"
+                  title={t(librarySubpagesMessages.libraryPagesTitle)}
+                  tone="ghost"
                 >
-                  <span>{t(section.message)}</span>
-                  <Button
-                    onClick={section.retry}
-                    size="compact"
-                    tone="secondary"
-                    type="button"
-                  >
-                    {t(commonMessages.retry)}
-                  </Button>
-                </div>
-              ))}
-            </div>
-          ) : null}
-          <p className="text-sm text-foreground" role="status">
-            {picture.summary}
+                  <Icon icon={SidebarLeftIcon} size={16} />
+                </Button>
+              ) : undefined
+            }
+            title={t(m.weekMemoryTitle)}
+          />
+          <div className="pt-0.5">
+            <MemoryTimelineTabs active="week" tenantId={tenantId} />
+          </div>
+        </div>
+        {anyPending ? (
+          <p className="text-sm text-muted-foreground" role="status">
+            {t(m.loadingWeek)}
           </p>
-          {picture.entries.length ? (
-            <ul
-              aria-label={t(m.daysWithMemory)}
-              className="flex flex-col gap-2"
+        ) : allError ? (
+          <div className="flex flex-col items-start gap-3" role="alert">
+            <p className="text-sm text-destructive">{t(m.weekLoadFailed)}</p>
+            <Button
+              onClick={() => {
+                void meetings.refetch();
+                void dailies.refetch();
+                void notes.refetch();
+              }}
+              size="compact"
+              tone="secondary"
+              type="button"
             >
-              {picture.entries.map((entry) => (
-                <li key={entry.date}>
-                  <Link
-                    className="block rounded-2xl border border-border bg-card px-4 py-3 text-sm text-foreground shadow-xs transition-colors hover:border-border-hover hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    to={dayReviewPath(tenantId, entry.date)}
+              {t(commonMessages.retry)}
+            </Button>
+          </div>
+        ) : (
+          <>
+            {failedSections.length > 0 ? (
+              <div className="flex flex-col gap-2">
+                {failedSections.map((section) => (
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3.5 py-2.5 text-sm text-(--app-status-danger-text)"
+                    key={section.id}
+                    role="alert"
                   >
-                    {entry.text}
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          ) : null}
-        </>
-      )}
-    </LibrarySubpageShell>
+                    <span>{t(section.message)}</span>
+                    <Button
+                      onClick={section.retry}
+                      size="compact"
+                      tone="secondary"
+                      type="button"
+                    >
+                      {t(commonMessages.retry)}
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            <p className="text-sm text-foreground" role="status">
+              {picture.summary}
+            </p>
+            {picture.entries.length ? (
+              <ul
+                aria-label={t(m.daysWithMemory)}
+                className="flex flex-col gap-2"
+              >
+                {picture.entries.map((entry) => (
+                  <li key={entry.date}>
+                    <Link
+                      className="block rounded-2xl border border-border bg-card px-4 py-3 text-sm text-foreground shadow-xs transition-colors hover:border-border-hover hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      to={dayReviewPath(tenantId, entry.date)}
+                    >
+                      {entry.text}
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </>
+        )}
+      </div>
+    </main>
   );
 }
