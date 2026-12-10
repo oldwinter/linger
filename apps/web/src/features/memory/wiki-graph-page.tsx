@@ -33,6 +33,7 @@ import { isCalendarDay } from "./day-review";
 import { wikiMessages } from "@/features/wiki/wiki.messages";
 import { WikiFlashbackCard } from "./wiki-flashback-card";
 import {
+  type NodeMoment,
   nodeMoments,
   parseEmbeddedWikiGraph,
   type TimeGranularity,
@@ -54,6 +55,8 @@ function graphErrorText(error: Error, t: Translate) {
   }
   return error.message || t(m.unavailable);
 }
+
+const noMoments = new Map<string, NodeMoment[]>();
 
 export function WikiGraphPage() {
   const t = useT();
@@ -149,11 +152,11 @@ export function WikiGraphPage() {
     (refresh.initializing && !graph.data) ||
     (graphBusy && !graph.data && !timelineError);
 
+  // Before the first Wiki generation there is no graph, but Memory may already
+  // hold daily reports, and an empty stream shows the Daily report intro.
+  const noWikiYet = !refresh.hasPublishedWiki && !graph.data;
   const showReportStream =
-    !isLoading &&
-    !timelineError &&
-    (refresh.hasPublishedWiki || Boolean(graph.data)) &&
-    Boolean(filteredGraph);
+    !isLoading && !timelineError && (noWikiYet || Boolean(filteredGraph));
 
   const failureNotice = (
     <WikiRefreshFailureNotice {...refresh} tenantId={tenantId} />
@@ -189,24 +192,22 @@ export function WikiGraphPage() {
           </p>
         ) : null}
 
+        {/* A first build is worth saying; an ordinary load draws nothing, since
+            Daily may turn out empty and show its intro instead. */}
         {isLoading ? (
-          <div
-            aria-busy="true"
-            className="flex min-h-[360px] flex-1 items-center justify-center gap-2 text-sm text-app-muted"
-          >
-            <Icon
-              icon={Loading03Icon}
-              className="motion-safe:animate-spin"
-              size={16}
-            />
-            <span
-              className={refresh.initializing ? "town-shimmer-text" : undefined}
+          refresh.initializing ? (
+            <div
+              aria-busy="true"
+              className="flex min-h-[360px] flex-1 items-center justify-center gap-2 text-sm text-app-muted"
             >
-              {refresh.initializing
-                ? t(m.generating)
-                : t(wikiMessages.loadingTimeline)}
-            </span>
-          </div>
+              <Icon
+                icon={Loading03Icon}
+                className="motion-safe:animate-spin"
+                size={16}
+              />
+              <span className="town-shimmer-text">{t(m.generating)}</span>
+            </div>
+          ) : null
         ) : timelineError ? (
           <div
             aria-label={graphErrorText(timelineError, t)}
@@ -240,16 +241,7 @@ export function WikiGraphPage() {
               {t(statusFailed ? commonMessages.retry : m.retryGraph)}
             </Button>
           </div>
-        ) : !refresh.hasPublishedWiki && !graph.data ? (
-          <div className="flex min-h-[360px] flex-1 flex-col items-center justify-center text-center">
-            <Icon
-              icon={HierarchySquare01Icon}
-              className="mb-3 text-app-muted"
-              size={24}
-            />
-            <p className="text-sm text-app-muted">{t(m.emptyTimeline)}</p>
-          </div>
-        ) : filteredGraph ? (
+        ) : showReportStream ? (
           <>
             <WikiFlashbackCard
               reports={reports.data}
@@ -259,13 +251,13 @@ export function WikiGraphPage() {
               granularity={granularity}
               headerNotice={failureNotice}
               key={tenantId}
-              moments={timelineMoments!}
+              moments={timelineMoments ?? noMoments}
               onGranularityChange={(next) => {
                 closeReport();
                 setGranularity(next);
               }}
               onSelectReport={selectReport}
-              pages={filteredGraph.nodes}
+              pages={filteredGraph?.nodes ?? []}
               tenantId={tenantId}
             />
             {selectedReport ? (

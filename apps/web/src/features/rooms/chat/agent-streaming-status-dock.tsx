@@ -3,6 +3,7 @@ import {
   ArrowDown01Icon,
   ArrowUp01Icon,
   Clock01Icon,
+  Loading03Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import { QueryClientContext } from "@tanstack/react-query";
@@ -47,9 +48,16 @@ import { RuntimeFailureDiagnosticsDetails } from "@/features/rooms/runtime-statu
 import {
   activityStatusLine,
   recoveryRetryMessage,
+  toolAppearance,
   toolInputFromEntries,
   toolPresentation,
 } from "../runtime-status/runtime-tool-presentation";
+import {
+  isRunWaitingOnDecision,
+  runtimeBackgroundLabel,
+  runtimeFollowUpWarning,
+  runtimeQueueLabel,
+} from "../runtime-status/runtime-live-status";
 import { runtimeStatusMessages as m } from "../runtime-status/runtime-status.messages";
 import {
   isRunInterruption,
@@ -265,6 +273,7 @@ function resolveAgentRunStatusHistory({
     TeamHubRunStatus,
     | "failure"
     | "queue_ahead"
+    | "queued"
     | "replied"
     | "status"
     | "visibility_kind"
@@ -285,6 +294,7 @@ function resolveAgentRunStatusHistory({
         marks: item.marks,
         outputs: item.outputs,
         plan: item.plan,
+        queueAhead: item.queueAhead,
         runStatus: index === statusItems.length - 1 ? runStatus : undefined,
         stage: item.stage,
         status: item.status,
@@ -312,6 +322,7 @@ function resolveAgentRunStatusHistory({
         first: true,
         key: "snapshot",
         runStatus,
+        queueAhead: presentation.currentQueueAhead,
         stage: presentation.currentStage,
         status: presentation.currentStatus,
         t,
@@ -331,6 +342,7 @@ function fallbackAgentRuntimeStatusSegment(
   runStatus: Pick<
     TeamHubRunStatus,
     | "queue_ahead"
+    | "queued"
     | "replied"
     | "status"
     | "visibility_kind"
@@ -342,7 +354,10 @@ function fallbackAgentRuntimeStatusSegment(
     first: true,
     key: "snapshot",
     runStatus,
-    status: "working",
+    status:
+      runStatus.queued || (runStatus.queue_ahead ?? 0) > 0
+        ? "queued"
+        : "working",
     t,
   });
 }
@@ -399,41 +414,15 @@ function visibilityLineContent(
         : {}),
     };
   }
-  if (kind === "background_callback") {
-    const title = runStatus.visibility_title?.trim();
-    return {
-      tone: "muted",
-      indicator: "dot",
-      text: title
-        ? t(m.backgroundCallbackWithTitle, { title })
-        : t(m.backgroundCallback),
-    };
-  }
-  if (kind === "background_check") {
-    return {
-      tone: "muted",
-      indicator: "dot",
-      text: t(m.backgroundCheck),
-    };
-  }
-  if (kind === "background_proactive") {
-    return {
-      tone: "muted",
-      indicator: "sparkle",
-      text: t(m.backgroundProactive),
-    };
-  }
-  if (kind === "background_routine") {
-    return {
-      tone: "muted",
-      indicator: "clock",
-      text: t(m.backgroundRoutine),
-    };
-  }
   return {
     tone: "muted",
-    indicator: "sparkle",
-    text: t(m.backgroundGeneric),
+    indicator:
+      kind === "background_routine"
+        ? "clock"
+        : kind === "background_callback" || kind === "background_check"
+          ? "dot"
+          : "sparkle",
+    text: runtimeBackgroundLabel(t, runStatus),
   };
 }
 
@@ -444,6 +433,7 @@ function resolveAgentRuntimeStatusSegment({
   marks = [],
   outputs = [],
   plan,
+  queueAhead,
   runStatus,
   stage,
   status,
@@ -461,9 +451,11 @@ function resolveAgentRuntimeStatusSegment({
   marks?: readonly RuntimeStatusMark[];
   outputs?: readonly RuntimeOutputPresentation[];
   plan?: RuntimePlanPresentation;
+  queueAhead?: number;
   runStatus?: Pick<
     TeamHubRunStatus,
     | "queue_ahead"
+    | "queued"
     | "replied"
     | "status"
     | "visibility_kind"
@@ -526,12 +518,11 @@ function resolveAgentRuntimeStatusSegment({
     lineRunning.find((activity) => activity.kind === "interaction");
   const failureReason =
     state === "Failed" ? runtimeFailureLineReason(t, failure) : undefined;
-  // An interrupted Run says why it stopped, and that a follow-up may be lost.
-  const stoppedText = unconfirmed
-    ? t(m.stoppedFollowUpUnconfirmed, {
-        reason: runtimeFailureMessage(t, failure),
-      })
-    : runtimeFailureMessage(t, failure);
+  const failedText = failureReason
+    ? t(m.runFailedWith, { reason: failureReason })
+    : t(m.runFailed);
+  const stoppedText = runtimeFailureMessage(t, failure);
+  const countAhead = queueAhead ?? runStatus?.queue_ahead;
   const stateActivityRetryMessage =
     stateActivity?.kind === "recovery"
       ? recoveryRetryMessage(stateActivity.entries)
@@ -540,34 +531,51 @@ function resolveAgentRuntimeStatusSegment({
     state === "Failed"
       ? {
           tone: "danger",
-          text: failureReason
-            ? t(m.runFailedWith, { reason: failureReason })
-            : t(m.runFailed),
+          text: unconfirmed
+            ? runtimeFollowUpWarning(t, failedText)
+            : failedText,
         }
       : state === "Stopped"
-        ? { tone: "warn", text: stoppedText }
+        ? {
+            tone: "warn",
+            text: unconfirmed
+              ? runtimeFollowUpWarning(t, stoppedText)
+              : stoppedText,
+          }
         : state === "Needs attention"
-          ? { tone: "warn", text: t(m.followUpUnconfirmed) }
+          ? {
+              tone: "warn",
+              text:
+                terminalOutcome === "canceled"
+                  ? runtimeFollowUpWarning(t, t(m.runCanceled))
+                  : t(m.followUpUnconfirmed),
+            }
           : stateActivity
             ? {
                 tone: "live",
                 text: stateActivityRetryMessage
                   ? t(stateActivityRetryMessage)
                   : activityStatusLine(t, stateActivity.kind).steps[0]!,
+                iconKind: stateActivity.kind,
                 runningActivityId: stateActivity.activityId,
               }
             : status === "queued" && stage === "loading_local_model"
-              ? { tone: "live", text: t(m.loadingLocalModel) }
+              ? {
+                  tone: "live",
+                  indicator: "clock",
+                  text: t(m.loadingLocalModel),
+                }
               : status === "queued"
                 ? {
                     tone: "wait",
-                    ...(runStatus?.queue_ahead && runStatus.queue_ahead > 0
-                      ? { queueAhead: runStatus.queue_ahead }
+                    ...(countAhead && countAhead > 0
+                      ? { queueAhead: countAhead }
                       : {}),
                   }
                 : status === "waiting_background"
                   ? {
                       tone: "live",
+                      indicator: "clock",
                       text: t(m.stateWaitingBackground),
                     }
                   : outputs.length > 0 && lineRunning.length === 0
@@ -594,10 +602,12 @@ function resolveAgentRuntimeStatusSegment({
     state !== "Needs attention" &&
     state !== "Recovering" &&
     state !== "Waiting for your input" &&
+    status !== "waiting_background" &&
+    stage !== "loading_local_model" &&
     (runStatus?.visibility_kind !== "starting" ||
       (status !== "thinking" &&
         activities.length === 0 &&
-        !(status === "queued" && stage === "loading_local_model")));
+        status !== "queued"));
   const line = applyVisibilityOverride ? visibilityLine : baseLine;
   const lineQueue =
     !applyVisibilityOverride &&
@@ -633,7 +643,12 @@ function statusLineQueue(
   const byId = new Map(
     activities.map((activity) => [activity.activityId, activity]),
   );
-  let items: { key: string; text: string; runningActivityId?: string }[] = [];
+  let items: {
+    key: string;
+    text: string;
+    iconKind?: string;
+    runningActivityId?: string;
+  }[] = [];
   for (const mark of marks) {
     if (mark.type === "thinking") {
       items = [
@@ -660,7 +675,12 @@ function statusLineQueue(
     );
     if (named.title) {
       items = [
-        { key: `${activity.activityId}:title`, text: named.title, ...running },
+        {
+          key: `${activity.activityId}:title`,
+          text: named.title,
+          iconKind: activity.kind,
+          ...running,
+        },
       ];
       continue;
     }
@@ -669,6 +689,7 @@ function statusLineQueue(
       const item = {
         key: `${activity.activityId}:${index}`,
         text,
+        iconKind: activity.kind,
         ...(last ? running : {}),
       };
       // The same words twice in a row stay one entry, keeping its key so the
@@ -679,11 +700,12 @@ function statusLineQueue(
       else items.push(item);
     });
   }
-  return items.map(({ key, text, runningActivityId }) => ({
+  return items.map(({ key, text, iconKind, runningActivityId }) => ({
     key,
     content: {
       tone: "live",
       text,
+      ...(iconKind === undefined ? {} : { iconKind }),
       ...(runningActivityId === undefined ? {} : { runningActivityId }),
     },
   }));
@@ -734,8 +756,10 @@ interface AgentStreamingDockEntry {
   };
   key: string;
   /** The Run the entry shows; a local typing entry has none. */
+  runKey?: string;
   runId?: string;
   runtimeStatus?: AgentRunStatusView;
+  waitingForDecision?: boolean;
 }
 
 /** An Agent the Dock shows as starting without a Run, such as paced setup. */
@@ -1071,11 +1095,16 @@ export function RoomExecutionDock({
   );
   const entries = useMemo<AgentStreamingDockEntry[]>(() => {
     const next: AgentStreamingDockEntry[] = runtimeStatuses.map(
-      (runtimeStatus) => ({
+      ({ runtimeStatus, waitingForDecision }) => ({
         agent: runtimeStatus.runStatus.agent,
         key: runtimeStatus.runStatus.agent.id,
+        runKey: JSON.stringify([
+          runtimeStatus.runStatus.id,
+          runtimeStatus.runStatus.run_id,
+        ]),
         runId: runtimeStatus.runStatus.run_id,
         runtimeStatus,
+        waitingForDecision,
       }),
     );
     if (!typingAgent) return next;
@@ -1086,15 +1115,17 @@ export function RoomExecutionDock({
       key: typingAgent.id,
     };
     if (existing < 0) next.push(typing);
-    else if (!isLiveAgentRunStatus(next[existing]!.runtimeStatus!))
+    else if (
+      !next[existing]!.waitingForDecision &&
+      !isLiveAgentRunStatus(next[existing]!.runtimeStatus!)
+    )
       next[existing] = typing;
     return next;
   }, [runtimeStatuses, typingAgent]);
   const workingEntries = entries.filter(
     (entry) =>
-      entry.runtimeStatus?.state !== "Failed" &&
-      entry.runtimeStatus?.state !== "Stopped" &&
-      entry.runtimeStatus?.state !== "Needs attention",
+      !entry.waitingForDecision &&
+      (!entry.runtimeStatus || !isTerminalDockStatus(entry.runtimeStatus)),
   );
   useRoomRenderTiming("dock", {
     result:
@@ -1161,7 +1192,6 @@ export function RoomExecutionDock({
         }
         scopeKey={scopeKey}
         t={t}
-        waitingDecisionSince={waitingDecisionSince}
       />
       {taskDialog}
     </>
@@ -1183,7 +1213,6 @@ function RoomExecutionDockBody({
   runtimePresentationEventsByRunStatusId,
   scopeKey,
   t,
-  waitingDecisionSince,
 }: {
   backgroundTaskControls?: RoomExecutionBackgroundTaskControls;
   backgroundTasks: readonly TenantRunningTask[];
@@ -1209,7 +1238,6 @@ function RoomExecutionDockBody({
   >;
   scopeKey: readonly string[];
   t: Translate;
-  waitingDecisionSince?: ReadonlyMap<string, string>;
 }) {
   const [hovered, setHovered] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -1419,7 +1447,6 @@ function RoomExecutionDockBody({
             }
             scopeKey={scopeKey}
             t={t}
-            waitingDecisionSince={waitingDecisionSince}
           />
         ) : (
           <BackgroundOnlyExecutionRow
@@ -1666,7 +1693,6 @@ function ForegroundExecutionSection({
   runtimePresentationEventsByRunStatusId,
   scopeKey,
   t,
-  waitingDecisionSince,
 }: {
   backgroundChip: ReactNode;
   cancelRoomRun?: (
@@ -1693,7 +1719,6 @@ function ForegroundExecutionSection({
   >;
   scopeKey: readonly string[];
   t: Translate;
-  waitingDecisionSince?: ReadonlyMap<string, string>;
 }) {
   // Mounted only while foreground entries exist, so dismissing the last entry
   // resets menu/selection state automatically without leaving rotation paused.
@@ -1704,9 +1729,8 @@ function ForegroundExecutionSection({
     () =>
       entries.filter(
         (entry) =>
-          entry.runtimeStatus?.state !== "Failed" &&
-          entry.runtimeStatus?.state !== "Stopped" &&
-          entry.runtimeStatus?.state !== "Needs attention",
+          !entry.waitingForDecision &&
+          (!entry.runtimeStatus || !isTerminalDockStatus(entry.runtimeStatus)),
       ),
     [entries],
   );
@@ -1737,12 +1761,13 @@ function ForegroundExecutionSection({
     () =>
       entries.map((entry) => ({
         id: entry.key,
-        content: dockEntryLine(entry, waitingDecisionSince, t),
-        ...(entry.runtimeStatus?.lineQueue
+        runKey: entry.runKey,
+        content: dockEntryLine(entry, t),
+        ...(!entry.waitingForDecision && entry.runtimeStatus?.lineQueue
           ? { queue: entry.runtimeStatus.lineQueue }
           : {}),
       })),
-    [entries, waitingDecisionSince, t],
+    [entries, t],
   );
   const activeLineTargets = useMemo(
     () =>
@@ -1756,19 +1781,15 @@ function ForegroundExecutionSection({
     menuOpen || detailsOpen || pauseRotation || Boolean(selectedEntry),
   );
 
-  const failedCount = entries.filter(
+  const openActivityLabel = t(
+    entries.some((entry) => entry.waitingForDecision)
+      ? m.openAgentStatusActivity
+      : m.openAgentsWorkingActivity,
+  );
+  const shownEntry = entries.find(
     (entry) =>
-      entry.runtimeStatus?.state === "Failed" ||
-      entry.runtimeStatus?.state === "Stopped",
-  ).length;
-  const attentionCount = entries.filter(
-    (entry) => entry.runtimeStatus?.state === "Needs attention",
-  ).length;
-  const openActivityLabel =
-    failedCount || attentionCount
-      ? t(m.openAgentStatusActivity)
-      : t(m.openAgentsWorkingActivity);
-  const shownEntry = entries.find((entry) => entry.key === line.current?.id);
+      entry.key === line.current?.id && entry.runKey === line.current.runKey,
+  );
   const shownLiveRun =
     shownEntry?.runtimeStatus && isLiveAgentRunStatus(shownEntry.runtimeStatus)
       ? shownEntry.runtimeStatus.runStatus
@@ -1812,7 +1833,7 @@ function ForegroundExecutionSection({
               size="micro"
             />
           ),
-          label: `${entry.agent.display_name}${entry.key === selectedEntry?.key ? t(m.selectedAgentSuffix) : ""} · ${statusLineText(dockEntryLine(entry, waitingDecisionSince, t), t)}`,
+          label: `${entry.agent.display_name}${entry.key === selectedEntry?.key ? t(m.selectedAgentSuffix) : ""} · ${statusLineText(dockEntryLine(entry, t), t)}`,
           onSelect: () => {
             setMenuOpen(false);
             setSelectedAgentId(entry.key);
@@ -1868,15 +1889,11 @@ function ForegroundExecutionSection({
               );
             }}
           />
-          <StatusLineRoll
-            className="h-4 min-w-0 flex-1"
+          <StatusLineTextRoll
+            className="h-[21px] min-w-0 flex-1"
             current={line.current}
             live
             previous={line.previous}
-            itemKey={(shown) => `${shown.id}:${shown.key}`}
-            render={(shown) => (
-              <StatusLineText content={shown.content} minutes={shown.minutes} />
-            )}
           />
         </button>
         <div className="flex shrink-0 items-center gap-1">
@@ -2039,18 +2056,6 @@ function isTimestampAfter(later: string, earlier: string): boolean {
   return later > earlier;
 }
 
-function isWaitingOnDecision(
-  row: AgentRunStatusView,
-  waitingDecisionSince: ReadonlyMap<string, string> | undefined,
-): boolean {
-  const cardAt = waitingDecisionSince?.get(row.runStatus.agent.id);
-  return (
-    (row.state === "Failed" || row.state === "Stopped") &&
-    cardAt !== undefined &&
-    Date.parse(cardAt) >= Date.parse(row.runStatus.created_at)
-  );
-}
-
 function latestRunStatusesByAgent(
   runStatuses: readonly TeamHubRunStatus[],
   runtimePresentationEventsByRunStatusId: Readonly<
@@ -2120,15 +2125,17 @@ function dockRuntimeStatuses(
     runtimePresentationEventsByRunStatusId,
     cache,
     t,
-  ).filter((row) => {
-    if (isLiveAgentRunStatus(row)) return true;
-    if (
-      isWaitingOnDecision(row, waitingDecisionSince) &&
-      !isHiddenByRuntimeUpdate(row, agentRuntimeUpdatedAtByActorId)
-    ) {
-      return true;
-    }
-    return false;
+  ).flatMap((runtimeStatus) => {
+    const waitingForDecision = isRunWaitingOnDecision(
+      runtimeStatus.runStatus,
+      runtimePresentationEventsByRunStatusId[runtimeStatus.runStatus.id],
+      waitingDecisionSince,
+    );
+    return isLiveAgentRunStatus(runtimeStatus) ||
+      (waitingForDecision &&
+        !isHiddenByRuntimeUpdate(runtimeStatus, agentRuntimeUpdatedAtByActorId))
+      ? [{ runtimeStatus, waitingForDecision }]
+      : [];
   });
 }
 
@@ -2151,32 +2158,31 @@ export function timelineTerminalRunStatuses(
   ).filter((row) => {
     if (isLiveAgentRunStatus(row)) return false;
     if (!isTerminalDockStatus(row)) return false;
-    if (isWaitingOnDecision(row, waitingDecisionSince)) return false;
+    if (
+      isRunWaitingOnDecision(
+        row.runStatus,
+        runtimePresentationEventsByRunStatusId[row.runStatus.id],
+        waitingDecisionSince,
+      )
+    )
+      return false;
     return !isHiddenByRuntimeUpdate(row, agentRuntimeUpdatedAtByActorId);
   });
 }
 
 function dockEntryLine(
   entry: AgentStreamingDockEntry,
-  waitingDecisionSince: ReadonlyMap<string, string> | undefined,
   t: Translate,
 ): AgentStatusLineContent {
-  const status = entry.runtimeStatus;
-  if (!status) return { tone: "wait" };
-  // A Run that ended after its Agent asked this Human for something, such as
-  // a macOS permission, is waiting on them, not broken. A card from before
-  // the Run says nothing about why this Run ended.
-  if (isWaitingOnDecision(status, waitingDecisionSince)) {
+  if (entry.waitingForDecision) {
     return { tone: "waiting", text: t(m.waitingForDecision) };
   }
-  return status.line;
+  return entry.runtimeStatus?.line ?? { tone: "wait" };
 }
 
 function statusLineText(content: AgentStatusLineContent, t: Translate) {
   return content.tone === "wait"
-    ? content.queueAhead && content.queueAhead > 0
-      ? t(m.queuedAhead, { count: content.queueAhead })
-      : t(m.starting)
+    ? runtimeQueueLabel(t, content.queueAhead)
     : content.text;
 }
 
@@ -2195,7 +2201,7 @@ function StatusLineText({
         <TypingDots className="text-app-subtle" />
         {content.queueAhead && content.queueAhead > 0 ? (
           <span className="min-w-0 truncate leading-4 text-app-subtle tabular-nums">
-            {t(m.queuedAhead, { count: content.queueAhead })}
+            {runtimeQueueLabel(t, content.queueAhead)}
           </span>
         ) : (
           <span className="sr-only">{t(m.starting)}</span>
@@ -2318,6 +2324,72 @@ function StatusLineRoll({
           {render(current)}
         </span>
       ) : null}
+    </span>
+  );
+}
+
+/** The current glyph and both text layers share one layout during a roll. */
+function StatusLineTextRoll({
+  className,
+  current,
+  live = false,
+  previous,
+}: {
+  className: string;
+  current?: AgentStatusLineShown;
+  live?: boolean;
+  previous?: AgentStatusLineShown;
+}) {
+  const currentKey = current ? `${current.id}:${current.key}` : undefined;
+  const previousKey = previous ? `${previous.id}:${previous.key}` : undefined;
+  const currentLiveIcon =
+    current?.content.tone === "live"
+      ? current.content.iconKind
+        ? toolAppearance(current.content.iconKind).glyph
+        : current.content.indicator === "clock"
+          ? Clock01Icon
+          : Loading03Icon
+      : undefined;
+
+  return (
+    <span
+      aria-live={live ? "polite" : undefined}
+      className={cn("flex min-w-0 items-center gap-[7px]", className)}
+      role={live ? "status" : undefined}
+    >
+      {currentLiveIcon ? (
+        <span
+          aria-hidden="true"
+          className="inline-flex size-[15px] shrink-0 items-center justify-center text-app-activity-muted"
+        >
+          <Icon icon={currentLiveIcon} size={14} />
+        </span>
+      ) : null}
+      <span className="grid min-w-0 flex-1 grid-cols-1 overflow-hidden">
+        {previous && previousKey !== currentKey ? (
+          <span
+            aria-hidden="true"
+            className="town-status-roll-out pointer-events-none col-start-1 row-start-1 flex min-w-0 items-center"
+            key={`out:${previousKey}`}
+          >
+            <StatusLineText
+              content={previous.content}
+              minutes={previous.minutes}
+            />
+          </span>
+        ) : null}
+        {current ? (
+          <span
+            className="town-status-roll-in col-start-1 row-start-1 flex min-w-0 items-center"
+            key={`in:${currentKey}`}
+          >
+            <StatusLineText
+              content={current.content}
+              minutes={current.minutes}
+            />
+          </span>
+        ) : null}
+      </span>
     </span>
   );
 }

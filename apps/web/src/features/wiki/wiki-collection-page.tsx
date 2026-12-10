@@ -37,6 +37,7 @@ import { type WikiEntry, wikiPreviewPages } from "./wiki-preview-pages";
 import { matchWikiPage, wikiSearchText } from "./wiki-page-search";
 import { usePersonalWikiRefresh } from "./wiki-refresh";
 import { WikiCollectionCopyList } from "./wiki-collection-copy-list";
+import { WikiCollectionIntro } from "./wiki-get-started";
 import { wikiDocumentPath, wikiPreviewPath } from "./wiki-routes";
 import { WikiWritingWalk } from "./wiki-writing-walk-page";
 import { wikiMessages as m } from "./wiki.messages";
@@ -61,13 +62,8 @@ export function WikiCollectionPage() {
   if (collection === "writing") return <WikiWritingWalk />;
   if (collection === "graph")
     return (
-      <Suspense
-        fallback={
-          <p role="status" className="p-4 text-sm text-app-muted">
-            {t(m.loadingTimeline)}
-          </p>
-        }
-      >
+      // Daily may turn out empty and show its intro, so its loading draws nothing.
+      <Suspense fallback={null}>
         <GraphPage />
       </Suspense>
     );
@@ -173,6 +169,12 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
       : wikiPreviewPath(tenantId, entry.preview.path),
     title: entryName(entry),
   }));
+  // Nothing written yet: there is nothing to search, only what will come.
+  const empty =
+    !collections.pending &&
+    !collections.error &&
+    !all.length &&
+    !hiddenPages.length;
   return (
     <div className="workspace-content mx-auto w-full px-4 py-6 md:px-8">
       <WikiBack />
@@ -189,39 +191,40 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
         </p>
       ) : null}
       {/* Same search field as the Connectors catalog. */}
-      <label className="mb-6 flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-3 text-muted-foreground transition-colors duration-150 hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40">
-        <Icon icon={Search01Icon} size={14} />
-        <input
-          aria-label={t(words.search)}
-          className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-app-placeholder"
-          onChange={(event) => setQuery(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-            if (event.key !== "Escape" || !query) return;
-            event.preventDefault();
-            setQuery("");
-          }}
-          placeholder={t(words.search)}
-          role="searchbox"
-          type="text"
-          value={query}
-        />
-        {query ? (
-          <button
-            aria-label={t(m.clearCollectionSearch, { label })}
-            className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-            onClick={() => setQuery("")}
-            type="button"
-          >
-            <Icon icon={Cancel01Icon} size={12} />
-          </button>
-        ) : null}
-      </label>
-      {collections.pending ? (
-        <p role="status" className="text-sm text-muted-foreground">
-          {t(m.loadingDocuments)}
-        </p>
-      ) : collections.error ? (
+      {empty || collections.pending ? null : (
+        <label className="mb-6 flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-3 text-muted-foreground transition-colors duration-150 hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40">
+          <Icon icon={Search01Icon} size={14} />
+          <input
+            aria-label={t(words.search)}
+            className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-app-placeholder"
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229)
+                return;
+              if (event.key !== "Escape" || !query) return;
+              event.preventDefault();
+              setQuery("");
+            }}
+            placeholder={t(words.search)}
+            role="searchbox"
+            type="text"
+            value={query}
+          />
+          {query ? (
+            <button
+              aria-label={t(m.clearCollectionSearch, { label })}
+              className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+              onClick={() => setQuery("")}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={12} />
+            </button>
+          ) : null}
+        </label>
+      )}
+      {/* Until the pages load it is unknown whether the list or the intro
+          belongs here, so neither is drawn. */}
+      {collections.pending ? null : collections.error ? (
         <div className="flex flex-col items-start gap-3" role="alert">
           <p className="text-sm text-app-danger">{t(m.documentsUnavailable)}</p>
           <Button
@@ -280,6 +283,12 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
             </WikiEntryLink>
           ))}
         </div>
+      ) : empty &&
+        (collection === "projects" ||
+          collection === "topics" ||
+          collection === "contacts" ||
+          collection === "clients") ? (
+        <WikiCollectionIntro kind={collection} tenantId={tenantId} />
       ) : (
         <p className="text-sm text-muted-foreground">
           {needle

@@ -111,6 +111,7 @@ var frozenSpawnAllowlist = map[string]spawnAllowEntry{
 	"internal/linger/localtools/cua_service.go#ensureCuaService":                     {count: 1, reason: "macOS-only /usr/bin/open for CuaDriver.app"},
 	"internal/linger/localtools/cua_service.go#RequestCuaPermissions":                {count: 1, reason: "macOS-only cua-driver permissions grant"},
 	"internal/linger/localtools/focus.go#processCommand":                             {count: 1, reason: "macOS-only /bin/ps executable lookup"},
+	"internal/runtimesetup/oauth_flows.go#startAntigravityPTYOAuth":                  {count: 1, reason: "Unix-only interactive PTY OAuth flow uses Setsid/Setctty via startPTYCommand"},
 }
 
 type spawnLayoutSummary struct {

@@ -555,10 +555,10 @@ func TestPropertySource1b268196aOverlayBYORRuntimeSupport(t *testing.T) {
 				Mode:    mode,
 				Runtime: rt,
 				RuntimePaths: map[string]string{
-					"pi":          "  " + absBin + "  ",
-					"claude":      "relative/claude",
-					"codex":       "   ",
-					"antigravity": absBin, // Not in managedRuntimeNames.
+					"pi":     "  " + absBin + "  ",
+					"claude": "relative/claude",
+					"codex":  "   ",
+					"gemini": absBin, // Not in managedRuntimeNames.
 				},
 			}
 			raw, err := json.Marshal(doc)
@@ -597,7 +597,7 @@ func TestPropertySource1b268196aOverlayBYORRuntimeSupport(t *testing.T) {
 			if _, ok := overlay.RuntimePaths["codex"]; ok {
 				t.Fatalf("blank runtime path was not ignored")
 			}
-			if _, ok := overlay.RuntimePaths["antigravity"]; ok {
+			if _, ok := overlay.RuntimePaths["gemini"]; ok {
 				t.Fatalf("non-managed runtime path key was unexpectedly loaded")
 			}
 		})

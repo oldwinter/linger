@@ -691,7 +691,7 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 			ToolName:      toolName,
 			InvocationID:  callID,
 			Input:         antigravityInput(update.RawInput),
-			ActivityKind:  antigravityActivity(update.Kind),
+			ActivityKind:  antigravityActivity(toolName, update.Kind),
 			ActivityTitle: update.Title,
 		})
 		t.emitToolResult(update, observed)

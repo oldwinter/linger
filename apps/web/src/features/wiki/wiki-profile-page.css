@@ -1,6 +1,8 @@
 /* Encyclopedia-style reading layout for the Personal Wiki Profile only. */
 
-/* No overflow clipping: Sources tooltips may extend past the box. */
+/* A Wikipedia-style infobox: a title row, the picture in its own cell, then
+   one field per row, label over value, each ruled off from the next. No
+   overflow clipping: Sources tooltips may extend past the box. */
 .wiki-profile-infobox {
   border: 1px solid hsl(var(--town-border));
   border-radius: var(--app-card-radius);
@@ -20,14 +22,14 @@
 
 .wiki-profile-infobox-row {
   display: grid;
-  grid-template-columns: 80px minmax(0, 1fr);
-  gap: 12px;
-  padding: 10px 16px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 12px 16px;
 }
 
 .wiki-profile-infobox-row dt {
-  color: hsl(var(--town-muted-foreground));
-  font-weight: 470;
+  color: hsl(var(--town-foreground));
+  font-weight: 600;
 }
 
 .wiki-profile-infobox-row dd {
@@ -36,11 +38,9 @@
   color: var(--app-body);
 }
 
-/* The logo stack outgrows the value column, so Sources takes the full card
-   width under its label and wraps when there are more sources. */
+/* Sources wraps its logos when there are more of them. */
 .wiki-profile-infobox-row:has(> dd.wiki-profile-sources) {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 6px;
+  gap: 8px;
 }
 
 .wiki-profile-infobox-row dd.wiki-profile-sources {
@@ -291,6 +291,7 @@
   .wiki-profile-infobox-avatar {
     grid-row: 1 / span 2;
     padding: 0;
+    border-top: 0;
   }
 
   .wiki-profile-infobox-avatar img {
@@ -310,7 +311,14 @@
   }
 
   .wiki-profile-infobox-row {
+    grid-template-columns: 96px minmax(0, 1fr);
+    gap: 12px;
     padding: 3px 0;
+    border-top: 0;
+  }
+
+  .wiki-profile-infobox-row:has(> dd.wiki-profile-sources) {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .wiki-profile-body {

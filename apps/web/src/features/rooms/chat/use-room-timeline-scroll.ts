@@ -92,6 +92,7 @@ export function useRoomTimelineScroll({
   const hasConversationRef = useRef(hasConversation);
   const smoothAutoFollowRef = useRef(smoothAutoFollow);
   const glidingRef = useRef(false);
+  const lastGlideTargetRef = useRef<number | null>(null);
   const lastScrollTopRef = useRef(0);
   const pendingPrependRef = useRef<PendingPrepend | null>(null);
   const readingAnchorRef = useRef<ReadingAnchor | null>(null);
@@ -110,7 +111,10 @@ export function useRoomTimelineScroll({
 
   useLayoutEffect(() => {
     smoothAutoFollowRef.current = smoothAutoFollow;
-    if (!smoothAutoFollow) glidingRef.current = false;
+    if (!smoothAutoFollow) {
+      glidingRef.current = false;
+      lastGlideTargetRef.current = null;
+    }
   }, [smoothAutoFollow]);
 
   useLayoutEffect(() => {
@@ -123,6 +127,7 @@ export function useRoomTimelineScroll({
       previousTimelineRef.current = timeline;
       initialScrollReadyRef.current = false;
       glidingRef.current = false;
+      lastGlideTargetRef.current = null;
       shouldAutoFollowRef.current = true;
       pendingPrependRef.current = null;
       linkedPositionRef.current = null;
@@ -214,13 +219,25 @@ export function useRoomTimelineScroll({
       if (
         smoothAutoFollow &&
         initialScrollReadyRef.current &&
-        target - timeline.scrollTop >= 1 &&
         canSmoothGlide(timeline)
       ) {
-        glidingRef.current = true;
-        timeline.scrollTo({ top: target, behavior: "smooth" });
+        if (target - timeline.scrollTop >= 1) {
+          if (!glidingRef.current || lastGlideTargetRef.current !== target) {
+            glidingRef.current = true;
+            lastGlideTargetRef.current = target;
+            timeline.scrollTo({ top: target, behavior: "smooth" });
+          }
+        } else {
+          // Already at or past bottom (for example after a minor height shrink
+          // during live handoff): stay settled without snapping scrollTop and
+          // fighting any browser scroll momentum.
+          glidingRef.current = false;
+          lastGlideTargetRef.current = null;
+          lastScrollTopRef.current = Math.min(timeline.scrollTop, target);
+        }
       } else {
         glidingRef.current = false;
+        lastGlideTargetRef.current = null;
         timeline.scrollTop = timeline.scrollHeight;
         lastScrollTopRef.current = Math.min(
           timeline.scrollTop,
@@ -322,12 +339,20 @@ export function useRoomTimelineScroll({
           timeline.scrollHeight - timeline.clientHeight,
         );
         if (target - timeline.scrollTop >= 1) {
-          glidingRef.current = true;
-          timeline.scrollTo({ top: target, behavior: "smooth" });
+          if (!glidingRef.current || lastGlideTargetRef.current !== target) {
+            glidingRef.current = true;
+            lastGlideTargetRef.current = target;
+            timeline.scrollTo({ top: target, behavior: "smooth" });
+          }
+        } else {
+          glidingRef.current = false;
+          lastGlideTargetRef.current = null;
+          lastScrollTopRef.current = Math.min(timeline.scrollTop, target);
         }
         return;
       }
       glidingRef.current = false;
+      lastGlideTargetRef.current = null;
       correct(timeline.scrollHeight);
       setUnreadDividerVisible(
         unreadDividerIsInView(timeline, unreadDividerRef.current),
@@ -397,8 +422,10 @@ export function useRoomTimelineScroll({
       lastScrollTopRef.current = timeline.scrollTop;
       if (nearBottom) {
         glidingRef.current = false;
+        lastGlideTargetRef.current = null;
       } else if (glidingRef.current && movingUp) {
         glidingRef.current = false;
+        lastGlideTargetRef.current = null;
       }
       setAwayFromLatest(!nearBottom && !glidingRef.current);
       if (!corrected && !glidingRef.current) {
@@ -437,6 +464,7 @@ export function useRoomTimelineScroll({
     // arrive afterwards must not pull the lane to the bottom again.
     shouldAutoFollowRef.current = false;
     glidingRef.current = false;
+    lastGlideTargetRef.current = null;
     divider.scrollIntoView({ block: "center", inline: "nearest" });
   }, []);
 
@@ -449,6 +477,7 @@ export function useRoomTimelineScroll({
     // switch following off and aim at a bottom that streaming has moved.
     shouldAutoFollowRef.current = true;
     glidingRef.current = false;
+    lastGlideTargetRef.current = null;
     timeline.scrollTop = timeline.scrollHeight;
     lastScrollTopRef.current = timeline.scrollTop;
     setAwayFromLatest(false);

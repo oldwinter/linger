@@ -3,6 +3,7 @@ import {
   FileImportIcon,
   Loading03Icon,
 } from "@hugeicons/core-free-icons";
+import type { ReactNode } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -67,6 +68,8 @@ export function RecentDocumentCards({
   const translation = useTranslation();
   const { t } = translation;
   const recentShowUnlinked = anyLinked(documents);
+  // Nothing opened yet: the row would only say so, so it stays out of the way.
+  if (!pending && !error && documents.length === 0) return null;
   return (
     <section aria-label={t(m.recent)} className="workspace-recent">
       <h3 className="workspace-recent-title">{t(m.recent)}</h3>
@@ -75,10 +78,6 @@ export function RecentDocumentCards({
       ) : error ? (
         <p className="py-6 text-sm text-app-danger" role="alert">
           {error.message || t(m.recentUnavailable)}
-        </p>
-      ) : documents.length === 0 ? (
-        <p className="rounded-lg border border-border/80 bg-muted/35 px-4 py-3 text-xs text-app-muted">
-          {t(m.noRecent)}
         </p>
       ) : (
         <div className="workspace-recent-cards">
@@ -167,6 +166,7 @@ export function LibraryDocumentResults({
   documents,
   emptyActions,
   error,
+  examples,
   folderActions,
   folders,
   isFiltered = false,
@@ -185,6 +185,8 @@ export function LibraryDocumentResults({
   documents: LibraryRowDocument[];
   emptyActions?: LibraryEmptyActions;
   error: Error | null;
+  /** Shown in place of the empty message when there is nothing at all. */
+  examples?: ReactNode;
   folderActions?: LibraryFolderRowActions;
   folders: readonly LibraryFolder[];
   isFiltered?: boolean;
@@ -231,31 +233,33 @@ export function LibraryDocumentResults({
       );
     }
     return (
-      <div className="mt-4 flex flex-col items-center justify-center gap-4 rounded-xl border border-border bg-muted/25 px-6 py-12 text-center">
-        <p className="text-sm text-app-muted">{activeView.empty}</p>
-        {emptyActions ? (
-          <div className="flex flex-wrap items-center justify-center gap-2">
-            <Button
-              disabled={emptyActions.busy}
-              onClick={emptyActions.onCreateDocument}
-              size="default"
-              tone="primary"
-            >
-              <Icon icon={FileAddIcon} size={14} />
-              {t(m.newFile)}
-            </Button>
-            <Button
-              disabled={emptyActions.busy}
-              onClick={emptyActions.onImportPick}
-              size="default"
-              tone="secondary"
-            >
-              <Icon icon={FileImportIcon} size={14} />
-              {t(m.importFile)}
-            </Button>
-          </div>
-        ) : null}
-      </div>
+      examples ?? (
+        <div className="mt-4 flex flex-col items-center justify-center gap-4 rounded-xl border border-border bg-muted/25 px-6 py-12 text-center">
+          <p className="text-sm text-app-muted">{activeView.empty}</p>
+          {emptyActions ? (
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button
+                disabled={emptyActions.busy}
+                onClick={emptyActions.onCreateDocument}
+                size="default"
+                tone="primary"
+              >
+                <Icon icon={FileAddIcon} size={14} />
+                {t(m.newFile)}
+              </Button>
+              <Button
+                disabled={emptyActions.busy}
+                onClick={emptyActions.onImportPick}
+                size="default"
+                tone="secondary"
+              >
+                <Icon icon={FileImportIcon} size={14} />
+                {t(m.importFile)}
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      )
     );
   }
   return (

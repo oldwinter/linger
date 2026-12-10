@@ -204,7 +204,11 @@ it("shows the pages a refresh has written as ordinary cards that open as pages",
     "href",
     "/t/tenant-northstar/wiki-preview?page=contacts%2Ftom.md",
   );
-  expect(screen.queryByText("No topics yet.")).toBeNull();
+  expect(
+    screen.queryByText(
+      "Topics appear as LingerX learns from your chats, meetings and Library pages.",
+    ),
+  ).toBeNull();
 });
 
 it("opens a random Wiki page from Surprise me", async () => {
@@ -242,7 +246,9 @@ it("offers no Surprise me before the Wiki has pages", async () => {
   });
   renderWikiHome(runtime);
   // The listing settles before the action's absence means anything.
-  expect(await screen.findByText("No projects yet.")).toBeVisible();
+  expect(
+    await screen.findByText("Give LingerX something to read"),
+  ).toBeVisible();
   expect(screen.queryByRole("button", { name: "Surprise me" })).toBeNull();
   expect(screen.queryByRole("link", { name: "Knowledge Graph" })).toBeNull();
 });
@@ -479,7 +485,13 @@ it("does not request the personal wiki graph before a Wiki generation is publish
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
-  expect(await screen.findByText("No projects yet.")).toBeVisible();
+  expect(
+    await screen.findByText("Give LingerX something to read"),
+  ).toBeVisible();
+  expect(screen.getByRole("link", { name: /Projects/ })).toHaveAttribute(
+    "href",
+    "/t/tenant-northstar/library/wiki/projects",
+  );
   expect(getGraph).not.toHaveBeenCalled();
 });
 

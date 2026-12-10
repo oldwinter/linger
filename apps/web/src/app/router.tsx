@@ -591,6 +591,12 @@ function createWorkItemDashboardRoute(
   };
 }
 
+async function loadLibraryGuidePage() {
+  const { LibraryGuidePage } =
+    await import("@/features/library/guides/library-guide-page");
+  return { Component: LibraryGuidePage };
+}
+
 interface RoomBootstrapData {
   initialRoomSeq: number;
 }
@@ -904,6 +910,11 @@ function createLibraryRoute(): RouteObject {
         lazy: lazyLibraryRoute("meetings-keep"),
         loader: requireMeetingEntry,
         path: "meetings/keep",
+      },
+      {
+        ErrorBoundary: PanelRouteErrorSurface,
+        lazy: loadLibraryGuidePage,
+        path: "guides/:guideId",
       },
       {
         // One meeting opens by `entry`; the list is the Workspace Meetings tab.

@@ -27,6 +27,7 @@ export type AgentToDaemonEnvelope =
   | CapabilityLocalAiControl
   | CapabilityAntigravityVault
   | CapabilityGoogleDirect
+  | CapabilityRuntimeSetup
   | OperationPrepare
   | ProviderPrepare
   | SessionCompact
@@ -60,6 +61,7 @@ export type ServiceFeature =
   | "dynamic_reasoning_efforts"
   | "herdr_core_v1"
   | "herdr_core_stream"
+  | "runtime_available_version"
   | "antigravity_history"
   | "antigravity_usage_provider"
   | "herdr_core_status_kind"
@@ -88,7 +90,8 @@ export type ServiceFeature =
   | "local_models_engine_upgrade"
   | "byok_concurrency"
   | "local_gateway_v1"
-  | "model_invoke_delta";
+  | "model_invoke_delta"
+  | "antigravity_model_source";
 export type JsonValue =
   | null
   | boolean
@@ -408,6 +411,14 @@ export type GoogleDirectAction =
   | "calendar_delete_event"
   | "drive_list_files"
   | "drive_get_file";
+export type CapabilityRuntimeSetup = LocalSkillCommandIdentity & {
+  type: "execute";
+  kind: "runtime_setup";
+  runtime: "codex" | "claude" | "antigravity";
+  action: "status" | "install" | "update" | "login" | "submit_code" | "cancel";
+  method?: "browser" | "device";
+  code?: string;
+};
 export type OperationPrepare = OperationIdentity & {
   type: "prepare";
   command_id: Id;
@@ -548,6 +559,8 @@ export type DaemonToAgentEnvelope =
   | CapabilityAntigravityVaultFailed
   | CapabilityGoogleDirectSucceeded
   | CapabilityGoogleDirectFailed
+  | CapabilityRuntimeSetupSucceeded
+  | CapabilityRuntimeSetupFailed
   | OperationPrepared
   | ProviderPrepared
   | SessionCompacted
@@ -1346,6 +1359,22 @@ export type CapabilityGoogleDirectFailed = LocalSkillCommandIdentity & {
   error: AgentRunnerError;
   token_health?: GoogleDirectTokenHealth;
 };
+export type CapabilityRuntimeSetupSucceeded = LocalSkillCommandIdentity & {
+  type: "executed";
+  kind: "runtime_setup";
+  runtime: "codex" | "claude" | "antigravity";
+  action: "status" | "install" | "update" | "login" | "submit_code" | "cancel";
+  status: RuntimeSetupStatus;
+  outcome: "succeeded";
+};
+export type CapabilityRuntimeSetupFailed = LocalSkillCommandIdentity & {
+  type: "executed";
+  kind: "runtime_setup";
+  runtime: "codex" | "claude" | "antigravity";
+  action: "status" | "install" | "update" | "login" | "submit_code" | "cancel";
+  error: AgentRunnerError;
+  outcome: "failed";
+};
 export type OperationPrepared = OperationIdentity & {
   type: "prepared";
   command_id: Id;
@@ -2136,6 +2165,7 @@ export interface RuntimeDiagnostic {
   protocol: "app-server" | "stream-json" | "rpc" | "acp";
   checked_at: Timestamp;
   version?: string;
+  available_version?: string;
   /**
    * @maxItems 100
    */
@@ -3817,6 +3847,9 @@ export interface LocalTtsActionRefusal {
 }
 export interface ModelSourceStatus {
   mode: "local" | "subscription" | "byok";
+  /**
+   * Active runtime for the model source; "antigravity" is sent only after a runner.welcome whose service_features names antigravity_model_source.
+   */
   runtime:
     | "claude"
     | "codex"
@@ -4203,6 +4236,26 @@ export interface GoogleDirectTokenHealth {
   token_expires_at?: Timestamp;
   observed_at: Timestamp;
   last_error?: string;
+}
+export interface RuntimeSetupStatus {
+  runtime: "codex" | "claude" | "antigravity";
+  phase:
+    | "idle"
+    | "installing"
+    | "installed"
+    | "awaiting_oauth"
+    | "completing"
+    | "ready"
+    | "failed";
+  auth_url?: string;
+  user_code?: string;
+  accepts_code?: boolean;
+  progress?: RuntimeSetupProgress;
+  error?: AgentRunnerError;
+}
+export interface RuntimeSetupProgress {
+  completed: number;
+  total?: number;
 }
 export interface NativeResumeMeasurement {
   duration_ms: NonNegativeInteger;

@@ -644,6 +644,7 @@ export class RunnerConnections {
               "dynamic_reasoning_efforts",
               "herdr_core_v1",
               "herdr_core_stream",
+              "runtime_available_version",
               "antigravity_history",
               "antigravity_usage_provider",
               "herdr_core_status_kind",
@@ -667,6 +668,7 @@ export class RunnerConnections {
               "byok_concurrency",
               "local_gateway_v1",
               "model_invoke_delta",
+              "antigravity_model_source",
             ],
           }
         : {}),
@@ -971,6 +973,12 @@ export class RunnerConnections {
       this.owners
         .capabilities()
         .receiveLocalAiControlOutcome(connection, envelope);
+      return;
+    }
+    if (envelope.type === "executed" && envelope.kind === "runtime_setup") {
+      this.owners
+        .capabilities()
+        .receiveRuntimeSetupOutcome(connection, envelope);
       return;
     }
     if (envelope.type === "executed" && envelope.kind === "computer_tool") {

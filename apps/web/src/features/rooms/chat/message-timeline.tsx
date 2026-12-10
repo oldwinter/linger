@@ -55,7 +55,7 @@ import {
   type VoiceLiveReply,
 } from "./voice-mode/voice-live-draft";
 import { chatMessages } from "./chat.messages";
-import { voiceTurnEventIdFromKey } from "./voice-mode/voice-turn-key";
+import { collectPendingVoiceTurnIds } from "./voice-mode/voice-turn-key";
 import type { RoomCardDecision } from "../cards/room-message-card-contract";
 import type { DocumentCardMetadata } from "../files/document-card-metadata";
 import {
@@ -369,19 +369,10 @@ export function MessageTimeline({
     terminalRunNotices.length ||
     terminalNotice,
   );
-  const pendingTurnIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const message of safePendingMessages) {
-      if (message.voiceLiveTurn?.turn_id) {
-        ids.add(message.voiceLiveTurn.turn_id);
-      }
-      const clientTurnId = voiceTurnEventIdFromKey(message.clientId);
-      if (clientTurnId) {
-        ids.add(clientTurnId);
-      }
-    }
-    return ids;
-  }, [safePendingMessages]);
+  const pendingTurnIds = useMemo(
+    () => collectPendingVoiceTurnIds(safePendingMessages),
+    [safePendingMessages],
+  );
   const {
     entries: voiceLiveEntries,
     hasLeadingReplies: hasLeadingLiveReplies,

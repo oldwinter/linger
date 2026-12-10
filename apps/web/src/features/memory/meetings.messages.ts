@@ -15,7 +15,6 @@ export const meetingsMessages = defineMessages("meetings", {
   shapeOfToday: "Shape of today",
   weekInMemory: "The week in memory",
   upNext: "Up next",
-  loading: "Loading meetings…",
   couldNotLoad: "Meetings could not be loaded.",
   calendar: "Meeting calendar",
   dayCount: {

@@ -11,9 +11,9 @@ export const desktopIMessageMessages = defineMessages("desktopIMessage", {
   signedOut: "Sign in to LingerX to use iMessage.",
   noAnotherMe: "Set up Another Me to use iMessage.",
   unreachable: "Cannot reach LingerX. Retrying…",
-  introTitle: "Use a separate Apple ID",
+  introTitle: "A second Apple ID is required",
   introBody:
-    "LingerX needs a separate Apple ID on this Mac to receive messages from your iPhone.",
+    "LingerX needs a separate Apple ID on this Mac to receive messages from your iPhone. If Messages here uses your own, switch it in <link>Messages</link> › Settings › iMessage.",
   continue: "Continue",
   setup: "Setup",
   component: "Install the iMessage component",
@@ -29,6 +29,9 @@ export const desktopIMessageMessages = defineMessages("desktopIMessage", {
   allow: "Allow",
   signInAgentAccount: "Sign in to Messages with Another Me's Apple ID",
   pairingTitle: "Scan with your iPhone and tap Send",
+  pairingAccount: "Make sure your iPhone isn't signed in with {account}.",
+  pairingSameAppleId:
+    "You are sending messages to yourself! Sign in with a separate Apple ID for LingerX in <link>Messages</link> › Settings › iMessage.",
   pairingText: "Hey LingerX! Sign code: {code}",
   qrAlt: "QR code to message Another Me",
   refreshCode: "Refresh",

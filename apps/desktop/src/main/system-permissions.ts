@@ -58,6 +58,27 @@ export const EXTENDED_SETTINGS_URL: Readonly<
   app_management: APP_MANAGEMENT_SETTINGS_URL,
 };
 
+export interface ScreenCaptureRegistrationOptions {
+  types: ("screen" | "window")[];
+  thumbnailSize: { width: number; height: number };
+}
+
+// Non-empty thumbnailSize forces Chromium's DesktopCapturer to capture a frame
+// rather than only enumerating displays, so macOS TCC registers the app under
+// Screen & System Audio Recording before System Settings opens.
+export function screenCaptureRegistrationOptions(): ScreenCaptureRegistrationOptions {
+  return {
+    types: ["screen"],
+    thumbnailSize: { width: 1, height: 1 },
+  };
+}
+
+const SCREEN_REGISTRATION_TIMEOUT_MS = 2500;
+
+export interface SystemPermissionsOptions {
+  readonly registrationTimeoutMs?: number;
+}
+
 // The Electron calls this needs; tests use fakes.
 export interface SystemPermissionApi {
   // systemPreferences.getMediaAccessStatus("screen")
@@ -90,12 +111,15 @@ const mediaAccessState = (status: string): SystemPermissionState => {
 
 export class SystemPermissions {
   readonly #api: SystemPermissionApi;
+  readonly #registrationTimeoutMs: number;
   // macOS applies a Screen Recording grant only to a new process, so once
   // this process asked, a grant still reads as missing until a relaunch.
   #screenAsked = false;
 
-  constructor(api: SystemPermissionApi) {
+  constructor(api: SystemPermissionApi, options?: SystemPermissionsOptions) {
     this.#api = api;
+    this.#registrationTimeoutMs =
+      options?.registrationTimeoutMs ?? SCREEN_REGISTRATION_TIMEOUT_MS;
   }
 
   status(): SystemPermission[] {
@@ -152,14 +176,29 @@ export class SystemPermissions {
       this.#api.screenAccessStatus() !== "granted"
     ) {
       // Ask the host to register with macOS before showing the settings list.
-      try {
-        await this.#api.captureScreens();
-      } catch {
-        // A denied capture still allows the owner to use System Settings.
-      }
+      await this.#registerScreenCapture();
     }
     await this.#api.openExternal(SYSTEM_SETTINGS_URL[id]);
     return this.status();
+  }
+
+  async #registerScreenCapture(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.resolve()
+          .then(() => this.#api.captureScreens())
+          .then(
+            () => undefined,
+            () => undefined,
+          ),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, this.#registrationTimeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 }
 

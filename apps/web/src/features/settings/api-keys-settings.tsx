@@ -18,7 +18,7 @@ import { SettingsCard } from "./settings-ui";
 /** Composio serves its own mark the same way it serves connector logos. */
 const composioLogoUrl = "https://logos.composio.dev/api/composio";
 
-/** The connector provider key embedded in Connectors (and legacy Services); voice providers are managed in Voice settings. */
+/** The connector provider key embedded in Connectors (and legacy Services / Third party); voice providers are managed in Voice settings. */
 export function ApiKeysSettings({
   embedded = false,
 }: { embedded?: boolean } = {}) {
@@ -88,7 +88,11 @@ export function ApiKeysSettings({
 }
 
 /** Where a server key comes from; a missing key needs no label beside Add key. */
-function KeySourcePill({ source }: { source: "environment" | "stored" }) {
+export function KeySourcePill({
+  source,
+}: {
+  source: "environment" | "stored";
+}) {
   const t = useT();
   return (
     <StatusPill>
@@ -98,6 +102,84 @@ function KeySourcePill({ source }: { source: "environment" | "stored" }) {
           : accountSettingsMessages.keyActive,
       )}
     </StatusPill>
+  );
+}
+
+/** Shared provider API key row used across Settings › Connectors / Third party and Settings › Voice. */
+export function ProviderKeySettingRow({
+  actionTone = "subtle",
+  canSave,
+  dataProvider,
+  detail,
+  errorMessage,
+  logoUrl,
+  name,
+  onOpen,
+  onRetry,
+  retrying = false,
+  source,
+}: {
+  actionTone?: "secondary" | "subtle";
+  canSave: boolean;
+  dataProvider?: string;
+  detail: string;
+  errorMessage?: string;
+  logoUrl?: string;
+  name: string;
+  onOpen: () => void;
+  onRetry?: () => void;
+  retrying?: boolean;
+  source?: "environment" | "stored" | "none";
+}) {
+  const t = useT();
+  return (
+    <div
+      className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:px-6 sm:py-4"
+      data-voice-provider-key={dataProvider}
+    >
+      <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
+        <AppLogoTile name={name} url={logoUrl} />
+        <div className="min-w-0 flex-1">
+          <p className="flex flex-wrap items-center gap-2 text-sm text-foreground">
+            {name}
+            {source && source !== "none" ? (
+              <KeySourcePill source={source} />
+            ) : null}
+          </p>
+          <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+            {detail}
+          </p>
+          {errorMessage ? (
+            <p
+              className="mt-1 text-xs text-(--app-status-danger-text)"
+              role="alert"
+            >
+              {errorMessage}
+            </p>
+          ) : null}
+        </div>
+      </div>
+      {errorMessage && onRetry ? (
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+          <Button
+            loading={retrying}
+            onClick={onRetry}
+            size="compact"
+            tone="secondary"
+          >
+            {t(commonMessages.retry)}
+          </Button>
+        </div>
+      ) : canSave ? (
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+          <Button onClick={onOpen} size="compact" tone={actionTone}>
+            {source === "stored"
+              ? t(accountSettingsMessages.replaceKey)
+              : t(accountSettingsMessages.addKey)}
+          </Button>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -120,53 +202,21 @@ function ComposioKeyRow({
         : accountSettingsMessages.composioDetail,
   );
   return (
-    <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:px-6 sm:py-4">
-      <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
-        <AppLogoTile name="Composio" url={composioLogoUrl} />
-        <div className="min-w-0 flex-1">
-          <p className="flex flex-wrap items-center gap-2 text-sm text-foreground">
-            Composio
-            {key && key.source !== "none" ? (
-              <KeySourcePill source={key.source} />
-            ) : null}
-          </p>
-          <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-            {detail}
-          </p>
-          {catalog.isError ? (
-            <p
-              className="mt-1 text-xs text-(--app-status-danger-text)"
-              role="alert"
-            >
-              {t(accountSettingsMessages.composioStatusLoadFailed)}
-            </p>
-          ) : null}
-        </div>
-      </div>
-      {catalog.isError ? (
-        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-          <Button
-            loading={catalog.isFetching}
-            onClick={() => void catalog.refetch()}
-            size="compact"
-            tone="secondary"
-          >
-            {t(commonMessages.retry)}
-          </Button>
-        </div>
-      ) : key?.can_save ? (
-        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-          <Button
-            onClick={onOpen}
-            size="compact"
-            tone={embedded && key.source === "stored" ? "secondary" : "subtle"}
-          >
-            {key.source === "stored"
-              ? t(accountSettingsMessages.replaceKey)
-              : t(accountSettingsMessages.addKey)}
-          </Button>
-        </div>
-      ) : null}
-    </div>
+    <ProviderKeySettingRow
+      actionTone={embedded && key?.source === "stored" ? "secondary" : "subtle"}
+      canSave={Boolean(key?.can_save)}
+      detail={detail}
+      errorMessage={
+        catalog.isError
+          ? t(accountSettingsMessages.composioStatusLoadFailed)
+          : undefined
+      }
+      logoUrl={composioLogoUrl}
+      name="Composio"
+      onOpen={onOpen}
+      onRetry={() => void catalog.refetch()}
+      retrying={catalog.isFetching}
+      source={key?.source}
+    />
   );
 }

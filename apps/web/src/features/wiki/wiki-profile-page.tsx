@@ -24,6 +24,7 @@ import type {
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { WikiProfileIntro } from "./wiki-get-started";
 import {
   useAnotherMeActorId,
   WikiWorkingCenter,
@@ -443,19 +444,17 @@ export function WikiProfilePage() {
               actorId={anotherMe}
               title={t(m.gettingToKnowYou)}
             />
+          ) : sourcePicker.pending ? null : sourcePicker.needsFirstSource ? (
+            <WikiProfileIntro
+              accounts={sourcePicker.sources.length > 0}
+              onPick={(pane) => sourcePicker.setView({ kind: "add", pane })}
+              tenantId={tenantId}
+            />
           ) : (
-            <div className="space-y-4 rounded-xl border border-border bg-muted/25 p-6">
+            <div className="rounded-xl border border-border bg-muted/25 p-6">
               <p className="text-sm leading-relaxed text-app-muted">
                 {t(m.profileEmpty)}
               </p>
-              {sourcePicker.needsFirstSource ? (
-                <Button
-                  tone="primary"
-                  onClick={() => sourcePicker.setView({ kind: "add" })}
-                >
-                  {t(m.addSource)}
-                </Button>
-              ) : null}
             </div>
           )}
         </div>

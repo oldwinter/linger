@@ -47,6 +47,7 @@ import { localModelsQueryOptions } from "@/features/local-models/local-models-qu
 import { magpieGatewayMessages } from "@/features/local-models/magpie-gateway.messages";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
+  TeamHubAgentReasoningEffort,
   TeamHubLocalRuntimeType,
   TeamHubTenantAgent,
   TeamHubTenantAgentUpdateInput,
@@ -73,10 +74,12 @@ import {
   RuntimeModelTriggerLabel,
   SettingSelect,
   StatusDot,
-  ThinkingSegmentedControl,
 } from "./runtime-setting-rows";
 import { useAgentMoveTarget } from "./use-agent-move-target";
-import { normalizeLocalPiModel } from "./use-agent-model-selection";
+import {
+  normalizeLocalPiModel,
+  reasoningEffortLabel,
+} from "./use-agent-model-selection";
 
 type Runtime = NonNullable<TeamHubTenantAgentUpdateInput["runtime"]>;
 
@@ -496,11 +499,8 @@ export function EditAgentRuntimeDialog({
               />
             </p>
           ) : null}
-          <ThinkingSegmentedControl
+          <ReasoningSelect
             allowed={selection.selectedModel?.allowed_reasoning_effort}
-            aria-label={t(agentRuntimeMessages.reasoningLabel)}
-            disabled={isPending || loading}
-            label={t(agentRuntimeMessages.reasoning)}
             onChange={selection.selectReasoningEffort}
             savedUnavailableEffort={selection.savedUnavailableEffort}
             value={selection.reasoningEffort}
@@ -874,6 +874,55 @@ function RuntimeSetupGuidance({
       {localRuntimeMessage(runtime, runtime.type, computer.display_name, t) ??
         t(agentRuntimeMessages.installAndSignIn)}
     </p>
+  );
+}
+
+/* Model and Reasoning are separate choices. While the model's options can't
+   be read, its saved Reasoning still shows, marked unavailable like the
+   model. */
+function ReasoningSelect({
+  allowed,
+  onChange,
+  savedUnavailableEffort,
+  value,
+}: {
+  allowed?: readonly TeamHubAgentReasoningEffort[];
+  onChange: (value: TeamHubAgentReasoningEffort) => void;
+  savedUnavailableEffort?: TeamHubAgentReasoningEffort;
+  value?: TeamHubAgentReasoningEffort;
+}) {
+  const t = useT();
+  if (!allowed?.length) {
+    if (!savedUnavailableEffort) return null;
+    return (
+      <SettingSelect
+        aria-label={t(agentRuntimeMessages.reasoningLabel)}
+        disabled
+        label={t(agentRuntimeMessages.reasoning)}
+        onValueChange={() => {}}
+        value={savedUnavailableEffort}
+      >
+        <SelectItem disabled value={savedUnavailableEffort}>
+          {t(agentRuntimeMessages.unavailableOption, {
+            name: reasoningEffortLabel(savedUnavailableEffort, t),
+          })}
+        </SelectItem>
+      </SettingSelect>
+    );
+  }
+  return (
+    <SettingSelect
+      aria-label={t(agentRuntimeMessages.reasoningLabel)}
+      label={t(agentRuntimeMessages.reasoning)}
+      onValueChange={(next) => onChange(next)}
+      value={value ?? ""}
+    >
+      {allowed.map((effort) => (
+        <SelectItem key={effort} value={effort}>
+          {reasoningEffortLabel(effort, t)}
+        </SelectItem>
+      ))}
+    </SettingSelect>
   );
 }
 

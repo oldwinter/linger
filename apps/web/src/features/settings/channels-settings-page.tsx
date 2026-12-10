@@ -569,7 +569,7 @@ function WeChatChannelCard({
       statusLabel={status.label}
       statusPending={status.pending}
       statusTone={status.tone}
-      subtitle={binding?.remote_user_id || t(channelsMessages.wechatSubtitle)}
+      subtitle={binding?.remote_user_id}
       switchDisabled={
         binding
           ? busy || (!binding.enabled && !available)
@@ -738,6 +738,15 @@ export function ChannelsSettingsPage() {
       </header>
 
       <div className="mt-6 flex min-w-0 flex-col gap-4">
+        {imessage && imessageStatus ? (
+          <DesktopIMessageDetail
+            defaultAdding={openIMessage}
+            defaultOpen={openIMessage}
+            imessage={imessage}
+            status={imessageStatus}
+          />
+        ) : null}
+
         {channelsQuery.isError ? (
           <FormFeedback tone="danger">
             {t(channelsMessages.loadFailed)}
@@ -764,15 +773,6 @@ export function ChannelsSettingsPage() {
           status={wechatStatus}
           statusError={wechatError}
         />
-
-        {imessage && imessageStatus ? (
-          <DesktopIMessageDetail
-            defaultAdding={openIMessage}
-            defaultOpen={openIMessage}
-            imessage={imessage}
-            status={imessageStatus}
-          />
-        ) : null}
       </div>
 
       {pairingOpen ? (

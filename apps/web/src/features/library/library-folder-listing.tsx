@@ -46,6 +46,7 @@ export function LibraryFolderListing({
   documents,
   emptyActions,
   error,
+  examples,
   failedUploads = [],
   fileType,
   folderActions,
@@ -81,6 +82,8 @@ export function LibraryFolderListing({
   documents: LibraryRowDocument[];
   emptyActions?: LibraryEmptyActions;
   error: string | null;
+  /** Shown in place of the empty message when the level holds nothing. */
+  examples?: ReactNode;
   failedUploads?: readonly UploadFailure[];
   fileType: string;
   folderActions?: LibraryFolderRowActions;
@@ -122,68 +125,72 @@ export function LibraryFolderListing({
   return (
     <>
       {bulkBar}
-      <div className="workspace-file-filters">
-        <label className="flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40 sm:w-64">
-          <Icon icon={Search01Icon} size={14} />
-          <input
-            aria-label={t(m.searchDocumentsAndFolders)}
-            className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-app-placeholder"
-            onChange={(event) => onSearchQueryChange(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing || event.keyCode === 229)
-                return;
-              if (event.key !== "Escape" || !searchQuery) return;
-              event.preventDefault();
-              onSearchQueryChange("");
-            }}
-            placeholder={t(m.searchDocumentsAndFoldersPlaceholder)}
-            role="searchbox"
-            type="text"
-            value={searchQuery}
-          />
-          {searchQuery ? (
-            <button
-              aria-label={t(m.clearSearch)}
-              className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-              onClick={() => onSearchQueryChange("")}
-              type="button"
-            >
-              <Icon icon={Cancel01Icon} size={12} />
-            </button>
+      {/* An empty My pages lists the example guides, which neither filter
+          nor sort applies to. */}
+      {examples ? null : (
+        <div className="workspace-file-filters">
+          <label className="flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40 sm:w-64">
+            <Icon icon={Search01Icon} size={14} />
+            <input
+              aria-label={t(m.searchDocumentsAndFolders)}
+              className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-app-placeholder"
+              onChange={(event) => onSearchQueryChange(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229)
+                  return;
+                if (event.key !== "Escape" || !searchQuery) return;
+                event.preventDefault();
+                onSearchQueryChange("");
+              }}
+              placeholder={t(m.searchDocumentsAndFoldersPlaceholder)}
+              role="searchbox"
+              type="text"
+              value={searchQuery}
+            />
+            {searchQuery ? (
+              <button
+                aria-label={t(m.clearSearch)}
+                className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                onClick={() => onSearchQueryChange("")}
+                type="button"
+              >
+                <Icon icon={Cancel01Icon} size={12} />
+              </button>
+            ) : null}
+          </label>
+          <Select
+            aria-label={t(m.fileType)}
+            className="h-9! min-h-9! sm:h-8! sm:min-h-8!"
+            onValueChange={onFileTypeChange}
+            value={fileType}
+            variant="pill"
+          >
+            {documentFileTypes.map(({ value, label }) => (
+              <SelectItem key={value} value={value}>
+                {t(label)}
+              </SelectItem>
+            ))}
+          </Select>
+          <Select
+            aria-label={t(m.sortDocuments)}
+            className="h-9! min-h-9! sm:h-8! sm:min-h-8!"
+            onValueChange={onSortByChange}
+            value={sortBy}
+            variant="pill"
+          >
+            <SelectItem value="updated">{t(m.sortByModified)}</SelectItem>
+            <SelectItem value="name">{t(m.sortByName)}</SelectItem>
+          </Select>
+          {visibleDocuments.length > 0 ? (
+            <FolderContentsCopyAction
+              disabled={browsedPending}
+              documents={visibleDocuments}
+              folderName={contentsHeading}
+              tenantId={tenantId}
+            />
           ) : null}
-        </label>
-        <Select
-          aria-label={t(m.fileType)}
-          className="h-9! min-h-9! sm:h-8! sm:min-h-8!"
-          onValueChange={onFileTypeChange}
-          value={fileType}
-          variant="pill"
-        >
-          {documentFileTypes.map(({ value, label }) => (
-            <SelectItem key={value} value={value}>
-              {t(label)}
-            </SelectItem>
-          ))}
-        </Select>
-        <Select
-          aria-label={t(m.sortDocuments)}
-          className="h-9! min-h-9! sm:h-8! sm:min-h-8!"
-          onValueChange={onSortByChange}
-          value={sortBy}
-          variant="pill"
-        >
-          <SelectItem value="updated">{t(m.sortByModified)}</SelectItem>
-          <SelectItem value="name">{t(m.sortByName)}</SelectItem>
-        </Select>
-        {visibleDocuments.length > 0 ? (
-          <FolderContentsCopyAction
-            disabled={browsedPending}
-            documents={visibleDocuments}
-            folderName={contentsHeading}
-            tenantId={tenantId}
-          />
-        ) : null}
-      </div>
+        </div>
+      )}
       {folderId ? (
         <LibraryFolderBreadcrumb
           onOpen={onOpenFolder}
@@ -289,6 +296,7 @@ export function LibraryFolderListing({
         documentActions={documentActions}
         emptyActions={emptyActions}
         error={browsedError}
+        examples={examples}
         folderActions={folderActions}
         folders={visibleFolders}
         isFiltered={isFiltered}

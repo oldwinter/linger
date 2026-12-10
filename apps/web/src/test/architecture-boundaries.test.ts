@@ -31,13 +31,10 @@ const LEGACY_FEATURE_CSS_FILES = new Set([
 ]);
 
 /**
- * Documented Runtime activity files that retain `lucide-react` icons per
- * apps/web/AGENTS.md. All other UI icons must use `@hugeicons/core-free-icons`.
+ * All UI icons in apps/web/src must use `@hugeicons/core-free-icons` (no
+ * `lucide-react` imports remain).
  */
-const ALLOWED_LUCIDE_FILES = new Set([
-  "features/rooms/runtime-status/runtime-tool-presentation.ts",
-  "features/rooms/task-sidebar/adapters/runtime-history-view.tsx",
-]);
+const ALLOWED_LUCIDE_FILES = new Set<string>();
 
 /**
  * Known legacy circular import clusters (identified by their sorted member

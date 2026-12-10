@@ -35,6 +35,11 @@ import {
 import { DocumentDeleteDialog } from "./document-delete-dialog";
 import { documentFileName } from "./document-display-name";
 import {
+  LibraryGetStarted,
+  LibraryGuideRecents,
+} from "./guides/library-get-started";
+import { LibraryTabIntro } from "./guides/library-tab-intro";
+import {
   libraryDocumentsTenantQueryKey,
   myDocumentTreeQueryKey,
 } from "./library-queries";
@@ -210,6 +215,24 @@ export function LibraryDocumentsPage() {
         movingFolderDisabledIds.add(folder.id);
     }
   }
+  // Nothing of one's own yet: the guides stand in as example pages, in the
+  // My pages list and, before anything was opened, in Recent.
+  const nothingOwned =
+    tree.isSuccess &&
+    treeItems.length === 0 &&
+    treeModel.pendingUploads.length === 0;
+  const ownedEmpty = tab === "owned" && !folderId && nothingOwned;
+  const guideRecents =
+    nothingOwned && recent.isSuccess && recentDocuments.length === 0;
+  const sharedEmpty =
+    tab === "shared" &&
+    !folderId &&
+    browsedTree.isSuccess &&
+    levelDocuments.length === 0 &&
+    openedFolder.folders.length === 0;
+  // Until the top level loads it is unknown whether the listing or the intro
+  // belongs there; drawing the listing's loading state first would flash.
+  const sharedLoading = tab === "shared" && !folderId && browsedTree.isPending;
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
@@ -392,11 +415,16 @@ export function LibraryDocumentsPage() {
             />
             <LibraryUploadSummary uploads={treeModel.pendingUploads} />
             {tab === "meetings" ? (
-              <MeetingsPanel tenantId={tenantId} />
+              <MeetingsPanel
+                empty={<LibraryTabIntro kind="meetings" />}
+                tenantId={tenantId}
+              />
             ) : (
               <>
                 {hasRecentlyOpened ? (
                   <RecentDocumentsStrip tenantId={tenantId} />
+                ) : guideRecents ? (
+                  <LibraryGuideRecents tenantId={tenantId} />
                 ) : (
                   <RecentDocumentCards
                     documentActions={documentActions}
@@ -406,75 +434,84 @@ export function LibraryDocumentsPage() {
                     tenantId={tenantId}
                   />
                 )}
-                <LibraryFolderListing
-                  activeView={activeView}
-                  browsedError={browsedTree.error}
-                  browsedPending={browsedTree.isPending}
-                  bulkBar={
-                    <LibraryBulkBar
-                      canCopy={copyDocuments.length > 0}
-                      canMove={bulk.canMove}
-                      canTrash={bulk.canTrash}
-                      count={bulk.count}
-                      onClear={bulk.clear}
-                      onCopyLinks={() => void bulk.copyLinks(copyDocuments)}
-                      onMove={bulk.beginMove}
-                      onTrash={bulk.beginTrash}
-                      outcome={bulk.outcome}
-                      pending={bulk.pending}
-                    />
-                  }
-                  documentActions={documentActions}
-                  documents={levelDocuments}
-                  emptyActions={
-                    tab === "owned"
-                      ? {
-                          busy: createBusy,
-                          onCreateDocument: () =>
-                            treeModel.onCreateDocument(ownedFolderId),
-                          onImportPick: () =>
-                            treeModel.onImportPick(ownedFolderId),
-                        }
-                      : undefined
-                  }
-                  error={treeModel.error}
-                  failedUploads={treeModel.failedUploads}
-                  fileType={fileType}
-                  folderActions={
-                    tab === "owned"
-                      ? {
-                          busy: Boolean(treeModel.deletingFolderId),
-                          onDelete: treeModel.onDeleteFolder,
-                          onMove: treeModel.onMoveBegin,
-                          onRename: treeModel.onBeginRename,
-                        }
-                      : undefined
-                  }
-                  folderId={folderId}
-                  folders={openedFolder.folders}
-                  onClearFilters={() => {
-                    setFileType("");
-                    setSearchQuery("");
-                  }}
-                  onCopy={copy.beginCopy}
-                  onDismissError={treeModel.onDismissError}
-                  onDismissFailedUpload={treeModel.onDismissFailedUpload}
-                  onFileTypeChange={setFileType}
-                  onOpenFolder={openFolder}
-                  onRetryAllFailedUploads={treeModel.onRetryAllFailedUploads}
-                  onRetryFailedUpload={treeModel.onRetryFailedUpload}
-                  onSearchQueryChange={setSearchQuery}
-                  onSortByChange={setSortBy}
-                  onToggleSelected={bulk.toggle}
-                  pendingUploads={treeModel.pendingUploads}
-                  searchQuery={searchQuery}
-                  selectedDocumentIds={bulk.selectedDocumentIds}
-                  sortBy={sortBy}
-                  tab={tab}
-                  tenantId={tenantId}
-                  trail={trail}
-                  uploadsActive={Boolean(treeModel.creating)}
-                />
+                {sharedLoading ? null : sharedEmpty ? (
+                  <LibraryTabIntro kind="shared" />
+                ) : (
+                  <LibraryFolderListing
+                    activeView={activeView}
+                    browsedError={browsedTree.error}
+                    browsedPending={browsedTree.isPending}
+                    bulkBar={
+                      <LibraryBulkBar
+                        canCopy={copyDocuments.length > 0}
+                        canMove={bulk.canMove}
+                        canTrash={bulk.canTrash}
+                        count={bulk.count}
+                        onClear={bulk.clear}
+                        onCopyLinks={() => void bulk.copyLinks(copyDocuments)}
+                        onMove={bulk.beginMove}
+                        onTrash={bulk.beginTrash}
+                        outcome={bulk.outcome}
+                        pending={bulk.pending}
+                      />
+                    }
+                    documentActions={documentActions}
+                    documents={levelDocuments}
+                    emptyActions={
+                      tab === "owned"
+                        ? {
+                            busy: createBusy,
+                            onCreateDocument: () =>
+                              treeModel.onCreateDocument(ownedFolderId),
+                            onImportPick: () =>
+                              treeModel.onImportPick(ownedFolderId),
+                          }
+                        : undefined
+                    }
+                    error={treeModel.error}
+                    examples={
+                      ownedEmpty ? (
+                        <LibraryGetStarted tenantId={tenantId} />
+                      ) : undefined
+                    }
+                    failedUploads={treeModel.failedUploads}
+                    fileType={fileType}
+                    folderActions={
+                      tab === "owned"
+                        ? {
+                            busy: Boolean(treeModel.deletingFolderId),
+                            onDelete: treeModel.onDeleteFolder,
+                            onMove: treeModel.onMoveBegin,
+                            onRename: treeModel.onBeginRename,
+                          }
+                        : undefined
+                    }
+                    folderId={folderId}
+                    folders={openedFolder.folders}
+                    onClearFilters={() => {
+                      setFileType("");
+                      setSearchQuery("");
+                    }}
+                    onCopy={copy.beginCopy}
+                    onDismissError={treeModel.onDismissError}
+                    onDismissFailedUpload={treeModel.onDismissFailedUpload}
+                    onFileTypeChange={setFileType}
+                    onOpenFolder={openFolder}
+                    onRetryAllFailedUploads={treeModel.onRetryAllFailedUploads}
+                    onRetryFailedUpload={treeModel.onRetryFailedUpload}
+                    onSearchQueryChange={setSearchQuery}
+                    onSortByChange={setSortBy}
+                    onToggleSelected={bulk.toggle}
+                    pendingUploads={treeModel.pendingUploads}
+                    searchQuery={searchQuery}
+                    selectedDocumentIds={bulk.selectedDocumentIds}
+                    sortBy={sortBy}
+                    tab={tab}
+                    tenantId={tenantId}
+                    trail={trail}
+                    uploadsActive={Boolean(treeModel.creating)}
+                  />
+                )}
               </>
             )}
           </div>

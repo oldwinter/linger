@@ -45,10 +45,12 @@ export interface ByokEndpoint {
   apiKey?: string;
 }
 
+export type ByokRuntime = "codex" | "claude" | "pi";
+
 export interface ByokConfiguration extends ByokEndpoint {
   modelId: string;
   contextWindow?: number;
-  runtime?: NativeRuntime;
+  runtime?: ByokRuntime;
 }
 
 export interface ByokCheckOutcome {
@@ -1244,7 +1246,7 @@ export async function readByokEnvironment(home: string): Promise<
       !parsed.mode ||
       !["local", "subscription", "byok"].includes(parsed.mode) ||
       !parsed.runtime ||
-      !["claude", "codex", "pi"].includes(parsed.runtime)
+      !["claude", "codex", "pi", "antigravity"].includes(parsed.runtime)
     )
       return undefined;
     const environment: Record<string, string> = {};

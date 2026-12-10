@@ -43,6 +43,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/runtimesetup"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/selfupdate"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
@@ -51,6 +52,12 @@ import (
 
 func main() {
 	closeInheritedFDs()
+	// On Windows, OAuth login sets BROWSER to this executable with
+	// LINGER_OAUTH_CAPTURE_FILE so CLIs invoke a native .exe without cmd.exe
+	// quoting or Node EINVAL failures.
+	if handled, code := runtimesetup.TryHandleBrowserCaptureHook(os.Args[1:], os.Environ()); handled {
+		os.Exit(code)
+	}
 	// Chrome launches the registered Native Messaging executable directly with
 	// chrome-extension://<id>/ in argv.
 	if localtools.IsNativeMessagingInvocation(os.Args[1:]) {
@@ -102,6 +109,10 @@ func main() {
 	// Stateless runtime-homes inspection and LRU pruning CLI.
 	if len(os.Args) >= 2 && os.Args[1] == "runtime-homes" {
 		os.Exit(runRuntimeHomesCLI(os.Args[2:], computerconfig.ProcessEnvironment(), os.Stdout, os.Stderr))
+	}
+	// Stateless headless runtime-setup CLI shared by the Desktop shell and installer.
+	if len(os.Args) >= 2 && os.Args[1] == "runtime-setup" {
+		os.Exit(runRuntimeSetupCLI(context.Background(), os.Args[2:], computerconfig.ProcessEnvironment(), os.Stdin, os.Stdout))
 	}
 	if handoff := recoverPendingUpgrade(os.Args[1:]); handoff != nil {
 		if execErr := handoff.Exec(); execErr != nil {
@@ -411,10 +422,15 @@ func run(args []string) (resultErr error) {
 	}
 	currentDiscoveryOptions := func() provider.DiscoveryOptions {
 		configuredPaths, managedPaths, bundledPaths := daemonDiscoveryPaths(computer.RuntimePaths, localModelsStateDir, toolInstallation)
+		var pinnedVersions map[string]string
+		if activeTool := localModelsToolHandle.Current(); activeTool != nil {
+			pinnedVersions = activeTool.PinnedRuntimeVersions()
+		}
 		return provider.DiscoveryOptions{
 			ConfiguredPaths:  configuredPaths,
 			ManagedPaths:     managedPaths,
 			BundledPaths:     bundledPaths,
+			PinnedVersions:   pinnedVersions,
 			Runtimes:         computer.EnabledRuntimes,
 			PreferredRuntime: computer.PreferredRuntime,
 			RuntimeHomeRoot:  filepath.Join(computer.StateDirectory, "runtime-homes"),
@@ -775,6 +791,56 @@ func run(args []string) (resultErr error) {
 		}
 		return nil
 	}
+	nodeExecutable := ""
+	if toolInstallation != nil {
+		nodeExecutable = toolInstallation.NodePath
+	}
+	runtimeSetup := runtimesetup.New(runtimesetup.Options{
+		ToolHandle:              localModelsToolHandle,
+		HarnessRoot:             localmodels.HarnessRoot(localModelsStateDir),
+		NodeExecutable:          nodeExecutable,
+		ResolveEnvironment:      currentProviderEnvironment,
+		ResolveDiscoveryOptions: currentDiscoveryOptions,
+		CurrentExecutable: func(runtimeKind string) string {
+			if controller == nil {
+				return ""
+			}
+			return controller.RuntimeExecutable(runtimeKind)
+		},
+		CurrentStatus: func(runtimeKind string) string {
+			if controller == nil {
+				return ""
+			}
+			return controller.RuntimeStatus(runtimeKind)
+		},
+		RefreshDiagnostics: func(refreshCtx context.Context) {
+			if next, discoverErr := discover(refreshCtx, currentDiscoveryOptions()); discoverErr == nil {
+				if pubErr := applyDiscovered(refreshCtx, next); pubErr != nil {
+					slog.Warn("runtime_setup.runtime_publish_failed", "error", pubErr)
+				}
+			}
+			select {
+			case runtimeRefresh <- struct{}{}:
+			default:
+			}
+		},
+		ProbeRuntimeReady: func(probeCtx context.Context, runtimeKind string) bool {
+			opts := currentDiscoveryOptions()
+			opts.Runtimes = []string{runtimeKind}
+			opts.SkipModelCatalog = true
+			next, discoverErr := discover(probeCtx, opts)
+			if discoverErr != nil {
+				return false
+			}
+			for _, diag := range next.Diagnostics {
+				if diag.Type == runtimeKind && diag.Status == "ready" {
+					return true
+				}
+			}
+			return false
+		},
+	})
+	defer runtimeSetup.Close()
 	codexModelSessions := &provider.CodexSessions{Root: filepath.Join(computer.StateDirectory, "model-invoke", "codex-sessions")}
 	// herdr and herdr-core are optional and coexist independently: without each
 	// binary on the terminal PATH nothing watches it and its tool reports unavailable.
@@ -869,6 +935,7 @@ func run(args []string) (resultErr error) {
 		ModelSource:              modelSource,
 		SystemTelemetry:          telemetryCollector,
 		TelemetryTracker:         telemetryCollector.Tracker(),
+		RuntimeSetup:             runtimeSetup,
 		ModelInvoker: provider.ModelInvoker{
 			TempBase:            operationTempBase,
 			StableWorkDir:       filepath.Join(computer.StateDirectory, "model-invoke", "work"),
@@ -985,6 +1052,7 @@ func run(args []string) (resultErr error) {
 		bundledLocalModelsTool,
 		localModelsStateDir,
 		resolveLingerAppVersion(environment),
+		resolveKitFeedURL(environment),
 		baseProviderEnvironment,
 		localModels,
 		localSpeech,
@@ -1218,6 +1286,31 @@ func (c *controlController) UpdateDiagnostics(diagnostics []provider.RuntimeDiag
 	c.diagnosticsMu.Unlock()
 }
 
+func (c *controlController) RuntimeStatus(runtimeKind string) string {
+	c.diagnosticsMu.RLock()
+	defer c.diagnosticsMu.RUnlock()
+	for _, diagnostic := range c.diagnostics {
+		if diagnostic.Type == runtimeKind {
+			return diagnostic.Status
+		}
+	}
+	return ""
+}
+
+func (c *controlController) RuntimeExecutable(runtimeKind string) string {
+	c.diagnosticsMu.RLock()
+	defer c.diagnosticsMu.RUnlock()
+	for _, diagnostic := range c.diagnostics {
+		if diagnostic.Type == runtimeKind {
+			if diagnostic.EntryPath != "" {
+				return diagnostic.EntryPath
+			}
+			return diagnostic.ExecutablePath
+		}
+	}
+	return ""
+}
+
 func (c *controlController) Runners(ctx context.Context) (any, error) {
 	return c.assignments.List(ctx)
 }
@@ -1378,6 +1471,7 @@ func buildDaemonKitUpdater(
 	bundledTool *localmodels.Tool,
 	localModelsStateDir string,
 	lingerVersion string,
+	feedBaseURL string,
 	environment map[string]string,
 	library *localmodels.Library,
 	speech *localmodels.SpeechLibrary,
@@ -1390,6 +1484,7 @@ func buildDaemonKitUpdater(
 		bundledTool,
 		localModelsStateDir,
 		lingerVersion,
+		feedBaseURL,
 		environment,
 		library,
 		speech,
@@ -1404,6 +1499,7 @@ func buildDaemonKitUpdaterOptions(
 	bundledTool *localmodels.Tool,
 	localModelsStateDir string,
 	lingerVersion string,
+	feedBaseURL string,
 	environment map[string]string,
 	library *localmodels.Library,
 	speech *localmodels.SpeechLibrary,
@@ -1447,8 +1543,13 @@ func buildDaemonKitUpdaterOptions(
 		Speech:               speech,
 		Tts:                  tts,
 		UpdateComputerConfig: updateConfig,
+		FeedBaseURL:          strings.TrimSpace(feedBaseURL),
 		Logger:               slog.Default(),
 	}
+}
+
+func resolveKitFeedURL(environment map[string]string) string {
+	return strings.TrimSpace(environment["LINGER_LOCALMODELS_KIT_FEED_URL"])
 }
 
 func resolveLingerAppVersion(environment map[string]string) string {

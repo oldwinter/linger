@@ -7,7 +7,14 @@ import {
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link, useSearchParams } from "react-router";
 
 import {
@@ -23,7 +30,6 @@ import {
   meetingsRanTogether,
   meetingsRanTogetherText,
 } from "./meetings-ran-together";
-import { Spinner } from "@/components/ui/spinner";
 import { useOptionalVoiceControl } from "@/features/rooms/voice-control/voice-control-context";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
@@ -90,7 +96,14 @@ function shiftDate(date: string, days: number) {
  * LeetCode-style year. Choosing a day scrolls the list to it; search narrows
  * the list by file name, date, or time.
  */
-export function MeetingsPanel({ tenantId }: { tenantId: string }) {
+export function MeetingsPanel({
+  empty,
+  tenantId,
+}: {
+  /** Shown in place of ranges and the calendar before the first meeting. */
+  empty: ReactNode;
+  tenantId: string;
+}) {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
   const meetings = useMeetings(tenantId);
@@ -223,6 +236,11 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
     );
   }
 
+  // Until the meetings load it is unknown whether the ranges or the intro
+  // belong here; with no meeting at all, they have nothing to show.
+  if (meetings.isPending) return null;
+  if (meetings.isSuccess && meetings.data.length === 0) return empty;
+
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -270,12 +288,7 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
         </nav>
       </div>
       <div>
-        {meetings.isPending ? (
-          <p className="flex items-center gap-2 text-sm text-app-muted">
-            <Spinner size={15} />
-            {t(m.loading)}
-          </p>
-        ) : meetings.isError ? (
+        {meetings.isError ? (
           <div className="flex flex-col items-start gap-2" role="alert">
             <p className="text-sm text-app-danger">{t(m.couldNotLoad)}</p>
             <Button

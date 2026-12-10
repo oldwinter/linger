@@ -622,6 +622,7 @@ function RoomSurfaceContent({
   const openPanelTabFromRoom = useDetailPanelFocusReturn({
     detailOpen,
     openPanelTab,
+    preventScroll: searchParams.has("message"),
     roomSurfaceRef,
   });
 
@@ -985,10 +986,12 @@ function useRoomMessagePresentations() {
 function useDetailPanelFocusReturn({
   detailOpen,
   openPanelTab,
+  preventScroll,
   roomSurfaceRef,
 }: {
   detailOpen: boolean;
   openPanelTab: (input: OpenPanelTabInput) => void;
+  preventScroll: boolean;
   roomSurfaceRef: RefObject<HTMLElement | null>;
 }) {
   const detailTriggerRef = useRef<HTMLElement | null>(null);
@@ -1015,14 +1018,14 @@ function useDetailPanelFocusReturn({
     } else if (!detailOpen && detailWasOpenRef.current) {
       const trigger = detailTriggerRef.current;
       if (trigger?.isConnected) {
-        trigger.focus();
+        trigger.focus({ preventScroll });
       } else {
-        roomSurfaceRef.current?.focus();
+        roomSurfaceRef.current?.focus({ preventScroll });
       }
       detailTriggerRef.current = null;
     }
     detailWasOpenRef.current = detailOpen;
-  }, [detailOpen, roomSurfaceRef]);
+  }, [detailOpen, preventScroll, roomSurfaceRef]);
 
   return openPanelTabFromRoom;
 }
