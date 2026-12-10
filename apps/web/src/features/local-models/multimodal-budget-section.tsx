@@ -116,33 +116,33 @@ function runtimePillProps(
 function enginePillProps(
   engine: LocalMultimodalEngineView,
   t: Translate,
-): { className: string; label: string } {
+): { className: string; text: string } {
   if (engine.state === "installing") {
     return {
       className:
         "bg-(--app-status-warning-surface) text-(--app-status-warning-text)",
-      label: t(m.multimodalEngineInstalling),
+      text: t(m.multimodalEngineInstalling),
     };
   }
   if (engine.state === "uninstalling") {
     return {
       className:
         "bg-(--app-status-warning-surface) text-(--app-status-warning-text)",
-      label: t(m.multimodalEngineUninstalling),
+      text: t(m.multimodalEngineUninstalling),
     };
   }
   if (engine.running) {
     return {
       className:
         "bg-(--app-status-success-surface) text-(--app-status-success-text)",
-      label: t(m.multimodalEngineRunning),
+      text: t(m.multimodalEngineRunning),
     };
   }
   if (engine.installed) {
     return {
       className:
         "bg-(--app-status-success-surface) text-(--app-status-success-text)",
-      label:
+      text:
         engine.origin === "managed"
           ? t(m.multimodalEngineInstalledManaged)
           : t(m.multimodalEngineInstalledExternal),
@@ -152,12 +152,12 @@ function enginePillProps(
     return {
       className:
         "bg-(--app-status-danger-surface) text-(--app-status-danger-text)",
-      label: t(m.multimodalEngineFailed),
+      text: t(m.multimodalEngineFailed),
     };
   }
   return {
     className: "bg-muted text-muted-foreground",
-    label: t(m.multimodalRuntimeNotInstalled),
+    text: t(m.multimodalRuntimeNotInstalled),
   };
 }
 
@@ -202,7 +202,7 @@ function EngineControlBar({
               v{engine.version}
             </span>
           ) : null}
-          <StrategyPill className={pill.className} label={pill.label} />
+          <StrategyPill className={pill.className} label={pill.text} />
         </div>
 
         {canMutate && onManageAction ? (
@@ -287,6 +287,7 @@ function EngineControlBar({
 
             {engine.installed && engine.can_uninstall ? (
               <Button
+                data-voice-risk="confirm"
                 disabled={busy}
                 loading={pending}
                 onClick={() =>
@@ -481,6 +482,7 @@ function ModelControlRow({
 
             {model.installed && model.can_remove ? (
               <Button
+                data-voice-risk="confirm"
                 disabled={busy}
                 loading={pending}
                 onClick={() =>
