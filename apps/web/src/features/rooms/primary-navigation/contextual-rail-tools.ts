@@ -121,9 +121,7 @@ export function resolveContextualRailTools({
       };
     }
 
-    case "moments":
-    case "ideas":
-    case "goals":
+    case "pulse":
     case "briefing":
     case "studio":
     case "connectors":

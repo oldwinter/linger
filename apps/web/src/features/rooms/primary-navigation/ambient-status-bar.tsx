@@ -15,6 +15,7 @@ import { cn } from "@/lib/cn";
 
 import {
   computeActionCenterSummary,
+  countNeedsYouOutsideRoom,
   type ActionCenterTab,
 } from "../action-center/action-center-summary";
 import {
@@ -30,16 +31,31 @@ function formatCompactTokens(value: number): string {
   return String(value);
 }
 
+type StatusBarNeedsYouUrgency = "high" | "ambient" | "in-room";
+
+function resolveNeedsYouUrgency(
+  externalNeedsYouCount: number,
+  actionCenterHidden: boolean,
+): StatusBarNeedsYouUrgency {
+  if (externalNeedsYouCount === 0) return "in-room";
+  if (actionCenterHidden) return "high";
+  return "ambient";
+}
+
 /**
  * 24px ambient status strip along the bottom edge of the desktop/web shell.
  * Surfaces Local Computer online status, model quota / active runtime, and
  * live running / needs-you workload without adding critical-path latency.
  */
 export function AmbientStatusBar({
+  actionCenterHidden = false,
+  activeRoomId,
   onOpenActionCenter,
   rooms,
   tenantId,
 }: {
+  readonly actionCenterHidden?: boolean;
+  readonly activeRoomId?: string;
   readonly onOpenActionCenter: (tab?: ActionCenterTab) => void;
   readonly rooms: readonly TeamHubRoomListItem[];
   readonly tenantId: string;
@@ -103,6 +119,14 @@ export function AmbientStatusBar({
         runningTasks,
       }),
     [failedRoomIds, needsYouInbox.data, rooms, runningRoomIds, runningTasks],
+  );
+  const externalNeedsYouCount = countNeedsYouOutsideRoom(
+    activitySummary,
+    activeRoomId,
+  );
+  const needsYouUrgency = resolveNeedsYouUrgency(
+    externalNeedsYouCount,
+    actionCenterHidden,
   );
 
   // Computer online status label and tone (omit while the initial probe is pending
@@ -331,9 +355,43 @@ export function AmbientStatusBar({
           </>
         )}
         {activitySummary.needsYouCount > 0 ? (
-          <span className="inline-flex h-3.5 items-center rounded-full bg-(--app-unread) px-1.5 text-[10px] font-semibold text-(--app-unread-foreground)">
-            {t(m.statusNeedsYouCount, { count: activitySummary.needsYouCount })}
-          </span>
+          needsYouUrgency === "high" ? (
+            <span
+              className="inline-flex h-4 items-center rounded-full bg-(--app-unread) px-1.5 text-[10px] font-semibold text-(--app-unread-foreground)"
+              data-testid="status-bar-needs-you"
+              data-urgency="high"
+            >
+              {t(m.statusNeedsYouCount, {
+                count: activitySummary.needsYouCount,
+              })}
+            </span>
+          ) : (
+            <span
+              className={cn(
+                "inline-flex h-4 items-center gap-1 rounded-full bg-muted px-1.5 text-[10px] font-medium",
+                needsYouUrgency === "ambient"
+                  ? "text-app-ink"
+                  : "text-app-muted",
+              )}
+              data-testid="status-bar-needs-you"
+              data-urgency={needsYouUrgency}
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  needsYouUrgency === "ambient"
+                    ? "bg-app-warning"
+                    : "bg-app-muted/60",
+                )}
+              />
+              <span>
+                {t(m.statusNeedsYouCount, {
+                  count: activitySummary.needsYouCount,
+                })}
+              </span>
+            </span>
+          )
         ) : null}
       </button>
     </footer>

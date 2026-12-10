@@ -44,6 +44,7 @@ import {
   useSecondarySidebarCollapsed,
   writeSecondarySidebarCollapsed,
 } from "@/components/ui/use-sidebar-width";
+import { workspaceSection } from "@/features/library/library-section";
 import { libraryMessages } from "@/features/library/library.messages";
 import { searchShortcutLabel } from "@/features/search/search-shortcut";
 import { useT } from "@/i18n/use-translation";
@@ -66,6 +67,7 @@ import {
 } from "./action-center/action-center-events";
 import {
   computeActionCenterSummary,
+  countNeedsYouOutsideRoom,
   type ActionCenterTab,
 } from "./action-center/action-center-summary";
 import {
@@ -158,7 +160,7 @@ export function RoomNavigation({
 }: {
   /** Scopes the away recap's dismissal and rail layout to this Account in this Tenant. */
   accountId?: string;
-  accountMenu?: ReactNode;
+  accountMenu?: ReactNode | ((options: { expanded: boolean }) => ReactNode);
   actionCenterOpen?: boolean;
   actionCenterTabRequest?: { seq: number; tab?: ActionCenterTab };
   autoListCollapsed?: boolean;
@@ -277,6 +279,8 @@ export function RoomNavigation({
     useSecondarySidebarCollapsed(tenant.id, "wiki");
   const [dashboardSidebarCollapsed, setDashboardSidebarCollapsed] =
     useSecondarySidebarCollapsed(tenant.id, "dashboard");
+  const [settingsSidebarCollapsed, setSettingsSidebarCollapsed] =
+    useSecondarySidebarCollapsed(tenant.id, "settings");
   const { roomId, documentId } = useParams();
   const { client } = useTeamHubRuntime();
   const identity = useQuery({
@@ -364,11 +368,9 @@ export function RoomNavigation({
   const mobilePrimaryOnly = mobileOpen && !secondaryNavigationVisible;
   const railExpanded = expanded || mobilePrimaryOnly;
   const wikiVisible =
-    effectivePathname.startsWith(`${tenantPrefix}/library/wiki`) ||
+    (effectivePathname.startsWith(`${tenantPrefix}/library`) &&
+      workspaceSection(effectivePathname) === "wiki") ||
     effectivePathname.startsWith(`${tenantPrefix}/wiki-preview`) ||
-    effectivePathname.startsWith(`${tenantPrefix}/library/remembered`) ||
-    effectivePathname.startsWith(`${tenantPrefix}/library/introduction`) ||
-    effectivePathname.startsWith(`${tenantPrefix}/library/life`) ||
     (Boolean(documentId) &&
       Array.isArray(document.data?.from) &&
       document.data.from.some((source) => source.binding_kind === "wiki_page"));
@@ -391,46 +393,50 @@ export function RoomNavigation({
   const goalsVisible =
     effectivePathname === `${tenantPrefix}/goals` ||
     effectivePathname.startsWith(`${tenantPrefix}/goals/`);
+  const pulseVisible = momentsVisible || ideasVisible || goalsVisible;
   const connectorsVisible = effectivePathname === `${tenantPrefix}/apps`;
+  const settingsVisible =
+    effectivePathname === `${tenantPrefix}/settings` ||
+    effectivePathname.startsWith(`${tenantPrefix}/settings/`);
   const workspaceVisible =
     !wikiVisible &&
-    (effectivePathname.startsWith(`${tenantPrefix}/library`) ||
+    (effectivePathname === `${tenantPrefix}/library` ||
+      effectivePathname.startsWith(`${tenantPrefix}/library/`) ||
       effectivePathname.startsWith(`${tenantPrefix}/documents/`));
 
   const activeRouteItemId: PrimaryNavItemId | null = roomNavigationVisible
     ? "messages"
     : workspaceVisible
       ? "library"
-      : momentsVisible
-        ? "moments"
-        : ideasVisible
-          ? "ideas"
-          : goalsVisible
-            ? "goals"
-            : wikiVisible
-              ? "wiki"
-              : dashboardVisible
-                ? "dashboard"
-                : briefingVisible
-                  ? "briefing"
-                  : studioVisible
-                    ? "studio"
-                    : connectorsVisible
-                      ? "connectors"
-                      : null;
+      : pulseVisible
+        ? "pulse"
+        : wikiVisible
+          ? "wiki"
+          : dashboardVisible
+            ? "dashboard"
+            : briefingVisible
+              ? "briefing"
+              : studioVisible
+                ? "studio"
+                : connectorsVisible
+                  ? "connectors"
+                  : null;
 
   const activeSidebarModule:
     | "messages"
     | "library"
     | "wiki"
     | "dashboard"
+    | "settings"
     | null =
     activeRouteItemId === "messages" ||
     activeRouteItemId === "library" ||
     activeRouteItemId === "wiki" ||
     activeRouteItemId === "dashboard"
       ? activeRouteItemId
-      : null;
+      : settingsVisible
+        ? "settings"
+        : null;
 
   const activeSidebarOpen =
     activeSidebarModule === "messages"
@@ -441,7 +447,9 @@ export function RoomNavigation({
           ? !wikiSidebarCollapsed
           : activeSidebarModule === "dashboard"
             ? !dashboardSidebarCollapsed
-            : false;
+            : activeSidebarModule === "settings"
+              ? !settingsSidebarCollapsed
+              : false;
 
   const showUnifiedSidebarToggle =
     activeSidebarModule !== null &&
@@ -469,6 +477,9 @@ export function RoomNavigation({
       case "dashboard":
         setDashboardSidebarCollapsed(!dashboardSidebarCollapsed);
         return;
+      case "settings":
+        setSettingsSidebarCollapsed(!settingsSidebarCollapsed);
+        return;
       case null:
         return;
     }
@@ -483,7 +494,9 @@ export function RoomNavigation({
     setDashboardSidebarCollapsed,
     setLibrarySidebarCollapsed,
     setListCollapsed,
+    setSettingsSidebarCollapsed,
     setWikiSidebarCollapsed,
+    settingsSidebarCollapsed,
     wikiSidebarCollapsed,
   ]);
 
@@ -573,6 +586,14 @@ export function RoomNavigation({
       runningTasks,
     ],
   );
+  const sidebarNeedsYouCount = useMemo(
+    () =>
+      countNeedsYouOutsideRoom(
+        actionCenterSummary,
+        roomNavigationVisible ? effectiveRoomId : undefined,
+      ),
+    [actionCenterSummary, effectiveRoomId, roomNavigationVisible],
+  );
   const recentlyCompleted = useRecentlyCompletedTasks({
     activityHealthy,
     runningTasks,
@@ -604,12 +625,8 @@ export function RoomNavigation({
             : `/t/${tenant.id}/rooms`;
         case "library":
           return `/t/${tenant.id}/library`;
-        case "moments":
+        case "pulse":
           return `/t/${tenant.id}/moments`;
-        case "ideas":
-          return `/t/${tenant.id}/ideas`;
-        case "goals":
-          return `/t/${tenant.id}/goals`;
         case "wiki":
           return `/t/${tenant.id}/library/wiki`;
         case "dashboard":
@@ -1056,6 +1073,20 @@ export function RoomNavigation({
                 shortcut: chatListShortcut,
               }),
             };
+      case "settings":
+        return activeSidebarOpen
+          ? {
+              ariaLabel: t(navigationMessages.hideSettingsSidebar),
+              title: t(navigationMessages.hideSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            }
+          : {
+              ariaLabel: t(navigationMessages.showSettingsSidebar),
+              title: t(navigationMessages.showSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            };
       case null:
         return null;
     }
@@ -1445,7 +1476,9 @@ export function RoomNavigation({
             </Suspense>
           ) : null}
           <div className="primary-navigation-footer flex shrink-0 flex-col gap-2.5">
-            {accountMenu}
+            {typeof accountMenu === "function"
+              ? accountMenu({ expanded: railExpanded })
+              : accountMenu}
           </div>
         </nav>
         {/* Marks the visual Tab position of the portaled chat-list toggle
@@ -1478,7 +1511,7 @@ export function RoomNavigation({
                 activeRoomId={effectiveRoomId}
                 activityHealthy={activityHealthy}
                 actorId={actorId}
-                needsYouCount={actionCenterSummary.needsYouCount}
+                needsYouCount={sidebarNeedsYouCount}
                 onCloseMobile={onCloseMobile}
                 onCreateRoom={onCreateRoom}
                 onOpenActionCenter={openActionCenter}

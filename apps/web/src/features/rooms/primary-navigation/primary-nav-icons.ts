@@ -3,9 +3,7 @@ import {
   BookOpen01Icon,
   Building02Icon,
   CheckListIcon,
-  Flag01Icon,
   HeadphonesIcon,
-  Idea01Icon,
   LibrariesIcon,
   Message01Icon,
   Plug01Icon,
@@ -34,17 +32,9 @@ export const PRIMARY_NAV_PRESENTATION: Readonly<
     icon: LibrariesIcon,
     label: navigationMessages.library,
   },
-  moments: {
+  pulse: {
     icon: Sun03Icon,
-    label: navigationMessages.moments,
-  },
-  ideas: {
-    icon: Idea01Icon,
-    label: navigationMessages.ideas,
-  },
-  goals: {
-    icon: Flag01Icon,
-    label: navigationMessages.goals,
+    label: navigationMessages.pulse,
   },
   wiki: {
     icon: BookOpen01Icon,
@@ -54,6 +44,10 @@ export const PRIMARY_NAV_PRESENTATION: Readonly<
     icon: CheckListIcon,
     label: navigationMessages.dashboard,
   },
+  connectors: {
+    icon: Plug01Icon,
+    label: navigationMessages.connectors,
+  },
   briefing: {
     icon: HeadphonesIcon,
     label: navigationMessages.briefing,
@@ -61,10 +55,6 @@ export const PRIMARY_NAV_PRESENTATION: Readonly<
   studio: {
     icon: Building02Icon,
     label: navigationMessages.studio,
-  },
-  connectors: {
-    icon: Plug01Icon,
-    label: navigationMessages.connectors,
   },
   "action-center": {
     icon: Activity01Icon,

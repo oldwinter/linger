@@ -339,6 +339,8 @@ describe("Room shell Account menu", () => {
 
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     fireEvent.keyDown(window, { key: "j", metaKey: true });
+    fireEvent.keyDown(window, { key: ",", metaKey: true });
+    fireEvent.keyDown(window, { ctrlKey: true, key: "," });
     expect(screen.queryByRole("dialog", { name: "Search" })).toBeNull();
     expect(router.state.location.pathname).toBe(
       "/t/tenant-northstar/settings/shortcuts",
@@ -731,7 +733,10 @@ describe("Room shell Account menu", () => {
     const { router, identity } = await renderAccountShell();
     fireEvent.click(await shellControl("Open Room navigation"));
     const trigger = screen.getByRole("button", { name: "Account menu" });
-    expect(trigger).toHaveClass("size-11");
+    expect(trigger).toHaveClass("h-11", "w-full");
+    expect(
+      within(trigger).getByTestId("account-menu-display-name"),
+    ).toHaveTextContent("Jenny Bin");
     expect(
       screen.queryByRole("link", { name: "Settings" }),
     ).not.toBeInTheDocument();
@@ -1629,6 +1634,58 @@ describe("Room shell Tenant transition", () => {
         "/t/tenant-northstar/settings/general",
       ),
     );
+  });
+
+  it("ignores Cmd/Ctrl+, inside editable fields and while a modal dialog is open", async () => {
+    const { router } = await renderAccountShell({
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+
+    const input = document.createElement("input");
+    const modal = document.createElement("div");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    document.body.append(input);
+    try {
+      input.focus();
+      fireEvent.keyDown(input, { key: ",", metaKey: true });
+      fireEvent.keyDown(input, { ctrlKey: true, key: "," });
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/rooms/room-all/chat",
+      );
+
+      input.blur();
+      document.body.append(modal);
+      fireEvent.keyDown(window, { key: ",", metaKey: true });
+      fireEvent.keyDown(window, { ctrlKey: true, key: "," });
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/rooms/room-all/chat",
+      );
+    } finally {
+      input.remove();
+      modal.remove();
+    }
+  });
+
+  it("shows the account display name beside the avatar when expanding the primary rail", async () => {
+    await renderAccountShell({
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+
+    const accountButton = screen.getByRole("button", { name: "Account menu" });
+    expect(
+      within(accountButton).queryByTestId("account-menu-display-name"),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
+    expect(
+      within(accountButton).getByTestId("account-menu-display-name"),
+    ).toHaveTextContent("Jenny Bin");
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    expect(
+      within(accountButton).queryByTestId("account-menu-display-name"),
+    ).toBeNull();
   });
 
   it("renders RoomShell safely when /v0/me returns actors: null (#668)", async () => {

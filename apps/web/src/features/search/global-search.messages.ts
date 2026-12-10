@@ -20,8 +20,6 @@ export const searchMessages = defineMessages("search", {
   placesLabel: "Places",
   placesHint: "Pages and settings",
   placesPlaceholder: "Search places",
-  placeProfileTitle: "Profile",
-  placeSecurityTitle: "Security",
   placeMyRulesTitle: "My Rules",
   placeShortcutsTitle: "Shortcuts",
   removeScope: "Remove {scope} scope",

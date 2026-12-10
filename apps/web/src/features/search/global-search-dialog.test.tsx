@@ -37,6 +37,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { GlobalSearchDialog } from "./global-search-dialog";
+import { buildSearchPlaces } from "./global-search-model";
 import {
   readGlobalSearchStore,
   type GlobalSearchStore,
@@ -1162,7 +1163,7 @@ describe("Global search dialog", () => {
     expect(readGlobalSearchStore(TENANT).queries).toEqual([]);
     expect(screen.queryByText("Recent")).toBeNull();
     const options = results().getAllByRole("option");
-    expect(options).toHaveLength(14);
+    expect(options).toHaveLength(19);
     // The highlight advances onto the next option (first quick navigation item).
     expect(input).toHaveAttribute("aria-activedescendant", options[4]!.id);
   });
@@ -1235,16 +1236,36 @@ describe("Global search dialog", () => {
   it.each([
     ["dashboard", /^Dashboard/, `/t/${TENANT}/dashboard`],
     ["library", /^Library/, `/t/${TENANT}/library`],
+    ["moments", /^Moments/, `/t/${TENANT}/moments`],
+    ["pulse", /^Moments/, `/t/${TENANT}/moments`],
+    ["ideas", /^Ideas/, `/t/${TENANT}/ideas`],
+    ["goals", /^Goals/, `/t/${TENANT}/goals`],
     ["meetings", /^Meetings/, `/t/${TENANT}/library?tab=meetings`],
     ["wiki", /^Wiki/, `/t/${TENANT}/library/wiki`],
+    ["briefing", /^Bot FM & Briefing/, `/t/${TENANT}/briefing`],
+    ["studio", /^Live Studio/, `/t/${TENANT}/studio`],
     ["connectors", /^Connectors/, `/t/${TENANT}/apps`],
-    ["settings", /^Settings/, `/t/${TENANT}/settings/account`],
-    ["profile", /^Profile/, `/t/${TENANT}/settings/account`],
-    ["security", /^Security/, `/t/${TENANT}/settings/security`],
+    ["settings", /^Settings/, `/t/${TENANT}/settings/general`],
+    ["profile", /^Settings/, `/t/${TENANT}/settings/general`],
+    ["security", /^Settings/, `/t/${TENANT}/settings/general`],
     ["rules", /^My Rules/, `/t/${TENANT}/settings/my-rules`],
     ["shortcuts", /^Shortcuts/, `/t/${TENANT}/settings/shortcuts`],
     ["computers", /^Computers/, `/t/${TENANT}/settings/computers`],
+    ["phones", /^Phones/, `/t/${TENANT}/settings/phones`],
     ["models", /^Models/, `/t/${TENANT}/settings/models`],
+    [
+      "background models",
+      /^Background models/,
+      `/t/${TENANT}/settings/system-models`,
+    ],
+    ["voice", /^Voice/, `/t/${TENANT}/settings/voice`],
+    ["services", /^Services/, `/t/${TENANT}/apps`],
+    ["composio", /^Services/, `/t/${TENANT}/apps`],
+    ["system", /^System/, `/t/${TENANT}/settings/system`],
+    ["privacy", /^Privacy & Router/, `/t/${TENANT}/settings/privacy-router`],
+    ["ambient", /^Ambient & Recall/, `/t/${TENANT}/settings/ambient-recall`],
+    ["lora", /^Arena & LoRA Forge/, `/t/${TENANT}/settings/model-arena`],
+    ["about", /^About/, `/t/${TENANT}/settings/about`],
   ])(
     "opens the %s place directly from Cmd+K",
     async (query, rowPattern, expectedPath) => {
@@ -1262,6 +1283,68 @@ describe("Global search dialog", () => {
       expect(harness.onClose).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("removes retired /settings/account, /settings/security, and /settings/services duplicate routes from search places", () => {
+    const places = buildSearchPlaces(TENANT);
+    expect(places.some((p) => p.path.endsWith("/settings/account"))).toBe(
+      false,
+    );
+    expect(places.some((p) => p.path.endsWith("/settings/security"))).toBe(
+      false,
+    );
+    expect(places.some((p) => p.path.endsWith("/settings/services"))).toBe(
+      false,
+    );
+    expect(
+      places.filter((p) => p.path.endsWith("/settings/general")),
+    ).toHaveLength(1);
+  });
+
+  it.each([
+    ["\u4efb\u52a1", /^Dashboard/, `/t/${TENANT}/dashboard`],
+    ["\u8bed\u97f3", /^Voice/, `/t/${TENANT}/settings/voice`],
+    ["\u8bb0\u5fc6", /^Wiki/, `/t/${TENANT}/library/wiki`],
+    ["\u8bbe\u7f6e", /^Settings/, `/t/${TENANT}/settings/general`],
+    ["\u76ee\u6807", /^Goals/, `/t/${TENANT}/goals`],
+    ["\u70b9\u5b50", /^Ideas/, `/t/${TENANT}/ideas`],
+    ["\u52a8\u6001", /^Moments/, `/t/${TENANT}/moments`],
+    ["\u5de5\u4f5c\u5ba4", /^Live Studio/, `/t/${TENANT}/studio`],
+    ["\u7b80\u62a5", /^Bot FM & Briefing/, `/t/${TENANT}/briefing`],
+  ])(
+    "matches bilingual Chinese query %s to its destination",
+    async (query, rowPattern, expectedPath) => {
+      const harness = await renderDialog();
+      const input = screen.getByRole("combobox", { name: INPUT_NAME });
+      fireEvent.change(input, { target: { value: query } });
+
+      const option = await results().findByRole("option", { name: rowPattern });
+      fireEvent.click(option);
+
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(expectedPath),
+      );
+      expect(harness.onClose).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("matches Chinese appearance keyword to Toggle appearance action", async () => {
+    const themeListener = vi.fn();
+    window.addEventListener("linger:cycle-theme", themeListener);
+    try {
+      const harness = await renderDialog();
+      const input = screen.getByRole("combobox", { name: INPUT_NAME });
+      fireEvent.change(input, { target: { value: "\u6df1\u8272" } });
+
+      const themeOption = await results().findByRole("option", {
+        name: /Toggle appearance \(Dark \/ Light\)/,
+      });
+      fireEvent.click(themeOption);
+      expect(themeListener).toHaveBeenCalledTimes(1);
+      expect(harness.onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("linger:cycle-theme", themeListener);
+    }
+  });
 
   it("narrows into Places with Tab or See all, clears with Backspace, and includes cached meetings", async () => {
     const queryClient = new QueryClient({
@@ -1342,7 +1425,12 @@ describe("Global search dialog", () => {
       for (const label of [
         "Library",
         "Wiki",
+        "Moments",
+        "Ideas",
+        "Goals",
         "Dashboard",
+        "Bot FM & Briefing",
+        "Live Studio",
         "Connectors",
         "Settings › Models",
         "Settings › Computers",
@@ -1353,6 +1441,7 @@ describe("Global search dialog", () => {
           within(quickNav).getByRole("option", { name: label }),
         ).toBeVisible();
       }
+      expect(screen.getByRole("listbox")).toHaveClass("pb-4", "scroll-pb-3");
 
       const quickActions = screen.getByRole("region", {
         name: "Quick actions",

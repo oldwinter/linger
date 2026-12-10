@@ -3986,11 +3986,14 @@
     "loading": "正在加载位置。",
     "noMatch": "没有匹配的结果。",
     "placeAnotherMeDetail": "你的另一个自己",
+    "placeBriefingDetail": "伴随电台与每日早报",
     "placeComputersTitle": "电脑",
     "placeConnectorsDetail": "外部应用集成",
     "placeConnectorsTitle": "连接器",
     "placeDashboardDetail": "任务与工作项",
     "placeDashboardTitle": "仪表盘",
+    "placeGoalsDetail": "目标与验证节点",
+    "placeIdeasDetail": "灵感火花与点子台",
     "placeLibraryDetail": "文件与文档",
     "placeLibraryTitle": "资料库",
     "placeMeetingsDetail": "录音与转写内容",
@@ -3998,9 +4001,11 @@
     "placeMessagesDetail": "对话",
     "placeMessagesTitle": "消息",
     "placeModelsTitle": "模型",
+    "placeMomentsDetail": "个人日报与脉搏动态",
     "placeRoomDetail": "Room",
     "placeSettingsDetail": "账号与偏好设置",
     "placeSettingsTitle": "设置",
+    "placeStudioDetail": "微缩工作室与延时回放",
     "placeWikiDetail": "个人知识",
     "placeholder": "Room、会议、Wiki、资料库",
     "placesLabel": "位置",
@@ -4756,24 +4761,21 @@
     "shieldReplyReceiptDetailMeta": {
       "other": "由本机代理实测脱敏（{count} 次云端请求）· 包含 Agent 工具读取的本地内容 · 原文仅暂存本机内存"
     },
-    "shieldReplyReceiptProtectedAndRestored": {
-      "other": "本轮发往云端前自动隐藏了 {count} 项敏感内容，并已本地还原"
-    },
-    "shieldReplyReceiptProtectedOnly": {
-      "other": "本轮发往云端前自动隐藏了 {count} 项敏感内容"
-    },
-    "shieldReplyReceiptToggleAria": "展开或收起本轮隐私保护明细",
-    "shieldSavingsBadge": "本月已省 {amount}",
     "shieldReplyReceiptEscalatedAndRestored": {
       "other": "已隐藏 {count} 项交由 {target} 处理并还原"
     },
     "shieldReplyReceiptEscalatedOnly": {
       "other": "已隐藏 {count} 项交由 {target} 处理"
     },
-    "shieldReplyReceiptRouteBadge": "本地 → {target}",
-    "shieldSilentEscalationToast": {
-      "other": "已在后台自动隐藏 {count} 项隐私 → {target}"
+    "shieldReplyReceiptProtectedAndRestored": {
+      "other": "本轮发往云端前自动隐藏了 {count} 项敏感内容，并已本地还原"
     },
+    "shieldReplyReceiptProtectedOnly": {
+      "other": "本轮发往云端前自动隐藏了 {count} 项敏感内容"
+    },
+    "shieldReplyReceiptRouteBadge": "本地 → {target}",
+    "shieldReplyReceiptToggleAria": "展开或收起本轮隐私保护明细",
+    "shieldSavingsBadge": "本月已省 {amount}",
     "shieldSendGuardBodyDirect": "{runtime} 暂不支持本机自动替换，建议先一键打码再发，避免原文直接外发。",
     "shieldSendGuardBodyProtected": "按当前保护强度直接发送会被拦截，建议一键打码后再发，或返回编辑草稿。",
     "shieldSendGuardEditDraft": "返回编辑",
@@ -4784,6 +4786,9 @@
     },
     "shieldSendGuardTitleProtected": {
       "other": "发送前拦下了 {count} 项高危敏感内容"
+    },
+    "shieldSilentEscalationToast": {
+      "other": "已在后台自动隐藏 {count} 项隐私 → {target}"
     },
     "shieldTriggerAria": "隐私保护状态与设置",
     "shieldTriggerDirectWarn": "直连 · {count} 项",
@@ -4798,11 +4803,11 @@
     "shieldTriggerTooltipProtected": "本机隐私保护已开启 · 敏感内容不会原文发往云端",
     "shieldViewCloud": "云端收到",
     "shieldViewOriginal": "我的原文",
-    "slashJuryCommand": "/jury",
     "slashCloudCommand": "/cloud",
     "slashCloudDescription": "本地隐私审查并自动隐藏敏感信息后，将复杂任务交由云端搭档处理",
     "slashCloudHint": "提示：输入 /cloud 加上任务内容，回车即可安全上云",
     "slashCloudTitle": "脱敏升级到云端模型",
+    "slashJuryCommand": "/jury",
     "slashJuryDescription": "多视角本地拍灯合议，输出单张折叠表决卡不刷屏",
     "slashJuryHint": "提示：直接输入 /jury 议题 后按 Enter 即可发起",
     "slashJuryTitle": "脑洞陪审团",
@@ -6330,6 +6335,7 @@
     "expandSidebar": "展开侧边栏",
     "goals": "目标",
     "hideInMore": "隐藏到“更多”",
+    "hideSettingsSidebar": "隐藏设置导航",
     "hideSidebarShortcut": "隐藏侧边栏（{shortcut}）",
     "historyBack": "后退",
     "historyBackShortcut": "后退（{shortcut}）",
@@ -6361,6 +6367,7 @@
     "placementPrimary": "主栏",
     "placementUtility": "底部",
     "primary": "主导航",
+    "pulse": "脉搏",
     "resetDefaultOrder": "恢复默认",
     "resizeChatList": "调整对话列表宽度",
     "retryRooms": "重新加载",
@@ -6374,6 +6381,7 @@
     "searchShortcut": "搜索（{shortcut}）",
     "showChatList": "显示对话列表",
     "showChatListShortcut": "显示对话列表（{shortcut}）",
+    "showSettingsSidebar": "显示设置导航",
     "showSidebarShortcut": "显示侧边栏（{shortcut}）",
     "sidebar": "协作侧边栏",
     "space": "{name} 的空间",
@@ -7522,9 +7530,9 @@
     "navigation": "Room 导航",
     "newMeeting": "新会议",
     "newSection": "新建分组",
+    "newSectionEllipsis": "新建分组…",
     "newSideChat": "新建旁聊",
     "newSideChatFor": "为 {name} 新建旁聊",
-    "newSectionEllipsis": "新建分组…",
     "noRunningRooms": "当前没有运行中的 Room",
     "noUnreadMentions": "没有未读提及",
     "noUnreadRooms": "没有未读 Room",
@@ -7537,7 +7545,7 @@
     "pulseJustCompleted": "刚完成",
     "pulseMoreNotices": "+{count}",
     "pulseNeedsYou": {
-      "other": "{count} 项待你处理"
+      "other": "{count} 项待处理"
     },
     "pulseRunningOnly": {
       "other": "{count} 项运行中"
@@ -8155,8 +8163,6 @@
     "openFailed": "无法打开这个对话。",
     "openFailedUnknown": "无法打开对话。",
     "placeMyRulesTitle": "我的规则",
-    "placeProfileTitle": "个人资料",
-    "placeSecurityTitle": "安全",
     "placeShortcutsTitle": "快捷键",
     "placeholderAll": "搜索消息、文档、成员和 Room",
     "placesHint": "页面与设置",
@@ -9657,13 +9663,13 @@
     "oneMonthAgo": "一个月前",
     "oneYearAgo": "一年前",
     "openComputerSettings": "打开设置 › 电脑",
-    "openSystemModelsSettings": "打开设置 › 后台模型",
     "openDaily": "打开 {day} 的日报",
     "openDailyFromOneMonthAgo": "打开一个月前的日报（{day}）",
     "openDailyFromOneYearAgo": "打开一年前的日报（{day}）",
     "openLibraryPages": "打开资料库页面",
     "openMeetings": "打开会议",
     "openPage": "打开页面",
+    "openSystemModelsSettings": "打开设置 › 后台模型",
     "openTimelineToRead": "打开时间线阅读这份报告。",
     "openWeekly": "打开 {day} 的周报",
     "organization": "组织",

@@ -82,6 +82,38 @@ export function resolveDefaultActionCenterTab(counts: {
 }
 
 /**
+ * Counts Action Center `needs-you` items outside the currently viewed Room so
+ * shell chrome can de-noise urgent indicators for items already on screen
+ * while preserving full visibility when the user is in another Room or page.
+ */
+export function countNeedsYouOutsideRoom(
+  summary: ActionCenterSummary,
+  activeRoomId: string | undefined,
+): number {
+  if (!activeRoomId) return summary.needsYouCount;
+
+  let count = 0;
+  for (const decision of summary.activeDecisions) {
+    if (decision.room_id !== activeRoomId) count += 1;
+  }
+  for (const terminal of summary.activeTerminals) {
+    if (terminal.room_id !== activeRoomId) count += 1;
+  }
+  for (const entry of summary.attentionEntries) {
+    if (
+      entry.room.id !== activeRoomId &&
+      (entry.failed || entry.mentions > 0)
+    ) {
+      count += 1;
+    }
+    for (const child of entry.threads) {
+      if (child.room.id !== activeRoomId) count += 1;
+    }
+  }
+  return count;
+}
+
+/**
  * Computes the single source of truth for Action Center sections, tab counts,
  * and rail/sidebar urgency indicators.
  *

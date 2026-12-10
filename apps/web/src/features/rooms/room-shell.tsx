@@ -84,6 +84,7 @@ import {
   VoiceModeSessionProvider,
 } from "./chat/voice-mode/voice-mode-session";
 import { registerVoiceShell } from "./chat/voice-mode/voice-shell-registry";
+import { usePrimaryNavPreferences } from "./primary-navigation/primary-nav-storage";
 import { RoomNavigation } from "./room-navigation";
 import { navigationMessages } from "./room-navigation.messages";
 import { UnifiedSidebarToggleContext } from "./primary-navigation/shell-navigation-bridge";
@@ -705,7 +706,16 @@ function RoomShellContent({
         event.altKey ||
         event.shiftKey ||
         event.isComposing ||
+        event.keyCode === 229 ||
         event.key !== ","
+      ) {
+        return;
+      }
+      if (
+        onShortcutsSettings ||
+        isEditableEventTarget(event.target) ||
+        isEditableEventTarget(document.activeElement) ||
+        hasOpenModal()
       ) {
         return;
       }
@@ -719,7 +729,7 @@ function RoomShellContent({
     }
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [closeGlobalSearch, inert, navigate, tenantId]);
+  }, [closeGlobalSearch, inert, navigate, onShortcutsSettings, tenantId]);
   // Voice page actions wait while a route is loading: lazy routes commit
   // their URL only once their code has arrived.
   const navigating = useRef(false);
@@ -753,6 +763,16 @@ function RoomShellContent({
   const currentActorId = safeIdentity.actors.find(
     (actor) => actor?.tenant_id === tenantId,
   )?.id;
+  const { roomId: currentRoomParam } = useParams();
+  const { preferences: primaryNavPrefs } = usePrimaryNavPreferences(
+    safeIdentity.account.id,
+  );
+  const statusBarActiveRoomId =
+    currentRoomParam && location.pathname.startsWith(`/t/${tenantId}/rooms/`)
+      ? currentRoomParam
+      : undefined;
+  const actionCenterHiddenInMore =
+    primaryNavPrefs.hiddenIds.includes("action-center");
 
   return (
     <ActorAvatarImageProvider identity={safeIdentity} tenantId={tenantId}>
@@ -779,10 +799,11 @@ function RoomShellContent({
                 autoListCollapsed={autoListCollapsed}
                 chatListToggleHost={chatListToggleHost}
                 username={spaceOwnerNameFor(safeIdentity, tenantId)}
-                accountMenu={
+                accountMenu={({ expanded }) => (
                   <>
                     <DesktopUpdateEntry />
                     <AccountMenu
+                      expanded={expanded}
                       hideUpdateDot={hasDesktopUpdateBridge()}
                       identity={safeIdentity}
                       tenantId={tenantId}
@@ -797,7 +818,7 @@ function RoomShellContent({
                       settingsOpen={settingsOpen}
                     />
                   </>
-                }
+                )}
                 mobileOpen={mobileNavigationOpen}
                 onActionCenterOpenChange={onActionCenterOpenChange}
                 onCloseMobile={() => setMobileNavigationOpen(false)}
@@ -914,6 +935,8 @@ function RoomShellContent({
             {showStatusBar ? (
               <Suspense fallback={null}>
                 <AmbientStatusBar
+                  actionCenterHidden={actionCenterHiddenInMore}
+                  activeRoomId={statusBarActiveRoomId}
                   onOpenActionCenter={onOpenActionCenter}
                   rooms={rooms}
                   tenantId={tenantId}

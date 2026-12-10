@@ -147,6 +147,7 @@ export function settingsShortcutLabel(): string {
 }
 
 export function AccountMenu({
+  expanded = false,
   hideUpdateDot = false,
   identity,
   tenantId,
@@ -158,6 +159,8 @@ export function AccountMenu({
   open,
   settingsOpen = false,
 }: {
+  /** Shows the display name beside the avatar when the primary rail is expanded. */
+  expanded?: boolean;
   hideUpdateDot?: boolean;
   identity: TeamHubCurrentIdentity;
   tenantId: string;
@@ -299,6 +302,25 @@ export function AccountMenu({
     });
   }
 
+  const avatarWithDot = (
+    <span className="relative flex">
+      <ActorAvatar
+        actorId={currentActor?.id}
+        kind="human"
+        name={name}
+        showTitle={!expanded}
+        size="xs"
+      />
+      {desktop && update.attention && !hideUpdateDot ? (
+        <span
+          aria-hidden="true"
+          className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-(--app-unread) ring-2 ring-app-sidebar"
+          data-testid="account-update-dot"
+        />
+      ) : null}
+    </span>
+  );
+
   return (
     <>
       <ActionMenu
@@ -307,26 +329,33 @@ export function AccountMenu({
         onOpenChange={onOpenChange}
         open={open}
         placement="top-start"
-        buttonClassName={`flex size-11 items-center justify-center rounded-full outline-none transition-colors hover:bg-sidebar-muted aria-expanded:bg-sidebar-muted focus-visible:ring-2 focus-visible:ring-ring md:size-8 ${settingsOpen ? "bg-sidebar-muted" : ""}`}
+        buttonClassName={cn(
+          "flex cursor-pointer items-center rounded-full outline-none transition-colors hover:bg-sidebar-muted aria-expanded:bg-sidebar-muted focus-visible:ring-2 focus-visible:ring-ring",
+          expanded
+            ? "h-11 w-full min-w-0 justify-start gap-2 pr-2.5 text-left text-sm leading-5 font-normal tracking-[0.02em] text-app-ink md:h-8"
+            : "size-11 justify-center md:size-8",
+          settingsOpen && "bg-sidebar-muted",
+        )}
         menuClassName="app-popover-card fixed z-[100] w-[264px] max-w-[calc(100vw-16px)] rounded-2xl p-1.5"
         headerClassName="p-0"
         separatorClassName="mx-1.5 my-1 h-px bg-border/80"
         trigger={
-          <span className="relative flex">
-            <ActorAvatar
-              actorId={currentActor?.id}
-              kind="human"
-              name={name}
-              size="xs"
-            />
-            {desktop && update.attention && !hideUpdateDot ? (
+          expanded ? (
+            <>
+              <span className="flex size-8 shrink-0 items-center justify-center">
+                {avatarWithDot}
+              </span>
               <span
-                aria-hidden="true"
-                className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-(--app-unread) ring-2 ring-app-sidebar"
-                data-testid="account-update-dot"
-              />
-            ) : null}
-          </span>
+                className="min-w-0 flex-1 truncate"
+                data-testid="account-menu-display-name"
+                title={name}
+              >
+                {name}
+              </span>
+            </>
+          ) : (
+            avatarWithDot
+          )
         }
         renderHeader={(close) => (
           <>
