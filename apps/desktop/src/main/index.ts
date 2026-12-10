@@ -1,9 +1,11 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
+  BrowserWindow,
   Menu,
   Notification,
   app,
@@ -61,6 +63,13 @@ import { HealthWatchdogModule } from "./health-watchdog.js";
 import { headlessDisplay } from "./headless.js";
 import { HerdrCoreBridgeModule } from "./herdr-core/module.js";
 import { HudIslandModule } from "./hud-island.js";
+import { IMessageModule } from "./imessage.js";
+import { IMessageChannel } from "./imessage-channel.js";
+import { IMessagePermissions } from "./imessage-permissions.js";
+import { IMessageStateStore } from "./imessage-state.js";
+import { IMessageTeamHubClient } from "./imessage-teamhub.js";
+import { IMsgRpc } from "./imsg-rpc.js";
+import { IMsgRuntime } from "./imsg-runtime.js";
 import {
   createElectronScreenCapturer,
   probeForegroundAppName,
@@ -1058,6 +1067,86 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     },
   });
   const pinnedCards = new PinnedCardsModule();
+  const imessageStateFile = path.join(userData, "imessage", "state.json");
+  const imessage =
+    process.platform === "darwin"
+      ? new IMessageModule({
+          runtime: new IMsgRuntime({
+            root: path.join(userData, "imessage", "imsg"),
+            fetch: outboundFetch,
+          }),
+          permissions: new IMessagePermissions({
+            home: app.getPath("home"),
+            asked: () => config.get().imessage.automationAsked,
+            enabled: () => config.get().imessage.enabled,
+            markAsked: () => {
+              const imessage = config.get().imessage;
+              if (!imessage.automationAsked)
+                config.update({
+                  imessage: { ...imessage, automationAsked: true },
+                });
+            },
+          }),
+          openExternal: (url) => shell.openExternal(url),
+          // Fresh stores: each reads the file the stopped bridge left.
+          channelState: {
+            clear: () => new IMessageStateStore(imessageStateFile).clear(),
+            resetTarget: () =>
+              new IMessageStateStore(imessageStateFile).resetTarget(),
+          },
+          createBridge: ({
+            handles,
+            selfHandles,
+            executable,
+            onState,
+            pairing,
+          }) =>
+            new IMessageChannel({
+              transport: new IMsgRpc({ executable, log }),
+              teamhub: new IMessageTeamHubClient({
+                serverUrl: () => config.get().serverUrl,
+                tenantId: () => config.get().tenantId,
+                cookie: webSessionCookie,
+                fetch: outboundFetch,
+              }),
+              store: new IMessageStateStore(imessageStateFile),
+              handles,
+              selfHandles,
+              pairing,
+              chatUrl: (roomId, tenantId) => {
+                const { serverUrl, tenantId: configuredTenantId } =
+                  config.get();
+                const effectiveTenantId = tenantId ?? configuredTenantId;
+                return serverUrl && effectiveTenantId
+                  ? new URL(
+                      `/t/${encodeURIComponent(effectiveTenantId)}/rooms/${encodeURIComponent(roomId)}/chat`,
+                      serverUrl,
+                    ).toString()
+                  : undefined;
+              },
+              documentUrl: (documentId, tenantId) => {
+                const { serverUrl, tenantId: configuredTenantId } =
+                  config.get();
+                const effectiveTenantId = tenantId ?? configuredTenantId;
+                return serverUrl && effectiveTenantId
+                  ? new URL(
+                      `/t/${encodeURIComponent(effectiveTenantId)}/documents/${encodeURIComponent(documentId)}`,
+                      serverUrl,
+                    ).toString()
+                  : undefined;
+              },
+              renderHtmlToPdf,
+              log,
+              // Follow Web Settings (English until explicitly changed) instead
+              // of the macOS shell's OS-locale fallback so iMessage replies
+              // match the language shown in Settings.
+              t: (message, ...values) =>
+                translator(config.get().language ?? "en")(message, ...values),
+              onState,
+              serverUrl: () => config.get().serverUrl,
+            }),
+        })
+      : undefined;
   const modules: Module[] = [
     {
       name: "Config",
@@ -1132,6 +1221,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           diagnosticsDialogs(() => windows.window(), language.t),
         ),
     }),
+    ...(imessage ? [imessage] : []),
     new DesktopIpcModule({
       defaultDisplayName,
       // Electron's count badge exists on macOS and Linux only.
@@ -1197,6 +1287,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           lifecycle.requestRestart();
         },
       },
+      imessage: imessage !== undefined,
     }),
   ];
   const host = new ModuleHost(modules, { config, log, bus });
@@ -1535,4 +1626,78 @@ async function daemonEnv(
   const toolsDir = computerToolsDirectory();
   if (existsSync(toolsDir)) env.LINGER_COMPUTER_TOOLS_DIR = toolsDir;
   return env;
+}
+
+const PDF_RENDER_TIMEOUT_MS = 15_000;
+const IMESSAGE_PDF_PARTITION = "imessage-pdf";
+let imessagePdfQueue: Promise<void> = Promise.resolve();
+
+// Renders self-contained printable HTML to A4 PDF using a single reused
+// non-persistent, network-blocked sandboxed Chromium partition with serialized
+// execution and a bounded timeout so iMessage attachments open natively on iOS
+// without leaking partitions, cookies, or unhandled rejections.
+async function renderHtmlToPdf(html: string): Promise<Uint8Array> {
+  const prev = imessagePdfQueue;
+  let release!: () => void;
+  imessagePdfQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await renderHtmlToPdfExclusive(html);
+  } finally {
+    release();
+  }
+}
+
+async function renderHtmlToPdfExclusive(html: string): Promise<Uint8Array> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "linger-imsg-pdf-"));
+  const htmlPath = path.join(dir, "document.html");
+  const expectedUrl = pathToFileURL(htmlPath).href;
+  const pdfSession = session.fromPartition(IMESSAGE_PDF_PARTITION, {
+    cache: false,
+  });
+  pdfSession.webRequest.onBeforeRequest((details, callback) => {
+    callback({ cancel: details.url !== expectedUrl });
+  });
+  let win: BrowserWindow | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await writeFile(htmlPath, html, { encoding: "utf8", mode: 0o600 });
+    win = new BrowserWindow({
+      show: false,
+      width: 794,
+      height: 1123,
+      webPreferences: {
+        partition: IMESSAGE_PDF_PARTITION,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        javascript: false,
+      },
+    });
+    const renderPromise = (async (): Promise<Uint8Array> => {
+      await win.loadFile(htmlPath);
+      const pdf = await win.webContents.printToPDF({
+        pageSize: "A4",
+        printBackground: true,
+      });
+      return new Uint8Array(pdf);
+    })();
+    // Suppress late rejections if the timeout wins and finally destroys win.
+    renderPromise.catch(() => undefined);
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () => reject(new Error("PDF render timed out")),
+        PDF_RENDER_TIMEOUT_MS,
+      );
+    });
+    return await Promise.race([renderPromise, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    pdfSession.webRequest.onBeforeRequest(null);
+    if (win && !win.isDestroyed()) win.destroy();
+    await pdfSession.clearStorageData().catch(() => undefined);
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
 }

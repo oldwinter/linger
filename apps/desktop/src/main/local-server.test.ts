@@ -38,6 +38,7 @@ import {
   privateDirectory,
 } from "@linger/local-installation/instance";
 import { writeStopCompletion } from "@linger/local-installation/stop-completion";
+import { REGION_SCHEMA, regionFile } from "@linger/local-installation/region";
 
 import { CredentialStore } from "./computer-credential.js";
 import {
@@ -8053,10 +8054,11 @@ describe("LocalServerModule after a restart", () => {
       mkdirSync(path.join(customHome, "tools", "localmodels"), {
         recursive: true,
       });
+      mkdirSync(path.dirname(regionFile(customHome)), { recursive: true });
       writeFileSync(
-        path.join(customHome, "region.json"),
+        regionFile(customHome),
         JSON.stringify({
-          schema: 1,
+          schema: REGION_SCHEMA,
           region: "global",
           resolved_at: new Date().toISOString(),
           method: "probe",
@@ -8169,10 +8171,11 @@ describe("LocalServerModule after a restart", () => {
             }),
           );
           mkdirSync(path.join(home, "desktop"), { recursive: true });
+          mkdirSync(path.dirname(regionFile(home)), { recursive: true });
           writeFileSync(
-            path.join(home, "region.json"),
+            regionFile(home),
             JSON.stringify({
-              schema: 1,
+              schema: REGION_SCHEMA,
               region: "global",
               resolved_at: new Date().toISOString(),
               method: "probe",
@@ -8283,10 +8286,11 @@ describe("LocalServerModule after a restart", () => {
             }),
           );
           mkdirSync(path.join(home, "desktop"), { recursive: true });
+          mkdirSync(path.dirname(regionFile(home)), { recursive: true });
           writeFileSync(
-            path.join(home, "region.json"),
+            regionFile(home),
             JSON.stringify({
-              schema: 1,
+              schema: REGION_SCHEMA,
               region: "global",
               resolved_at: new Date().toISOString(),
               method: "probe",
@@ -8381,10 +8385,11 @@ describe("LocalServerModule after a restart", () => {
             }),
           );
           mkdirSync(path.join(home, "desktop"), { recursive: true });
+          mkdirSync(path.dirname(regionFile(home)), { recursive: true });
           writeFileSync(
-            path.join(home, "region.json"),
+            regionFile(home),
             JSON.stringify({
-              schema: 1,
+              schema: REGION_SCHEMA,
               region: "global",
               resolved_at: new Date().toISOString(),
               method: "probe",
@@ -8480,10 +8485,11 @@ describe("LocalServerModule after a restart", () => {
       updatedAt: "2026-12-06T00:00:00Z",
     });
     writeFileSync(activeFile, activeContent, { mode: 0o600 });
+    mkdirSync(path.dirname(regionFile(customHome)), { recursive: true });
     writeFileSync(
-      path.join(customHome, "region.json"),
+      regionFile(customHome),
       JSON.stringify({
-        schema: 1,
+        schema: REGION_SCHEMA,
         region: "global",
         resolved_at: new Date().toISOString(),
         method: "probe",
@@ -8588,10 +8594,11 @@ describe("LocalServerModule after a restart", () => {
           writeFileSync(path.join(home, "resume-fails"), "");
         }
         if (options.region) {
+          mkdirSync(path.dirname(regionFile(home)), { recursive: true });
           writeFileSync(
-            path.join(home, "region.json"),
+            regionFile(home),
             JSON.stringify({
-              schema: 1,
+              schema: REGION_SCHEMA,
               region: "global",
               resolved_at: new Date().toISOString(),
               method: "probe",
@@ -9802,10 +9809,11 @@ describe("LocalServerModule after a restart", () => {
               origin: "http://localhost:3000",
             }),
           );
+          mkdirSync(path.dirname(regionFile(home)), { recursive: true });
           writeFileSync(
-            path.join(home, "region.json"),
+            regionFile(home),
             JSON.stringify({
-              schema: 1,
+              schema: REGION_SCHEMA,
               region: "global",
               resolved_at: new Date().toISOString(),
               method: "probe",

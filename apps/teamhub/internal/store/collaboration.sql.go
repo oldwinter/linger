@@ -274,7 +274,8 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
           side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
           archived_by_actor_id, quick_ask_ephemeral, reasoning_effort_override,
-          side_chat_kind, owner_human_actor_id, memory_excluded, mute_notifications
+          side_chat_kind, owner_human_actor_id, memory_excluded, mute_notifications,
+          channel_kind, channel_human_actor_id, channel_agent_actor_id
 `
 
 type CreateRoomParams struct {
@@ -328,6 +329,9 @@ func (q *Queries) CreateRoom(ctx context.Context, arg CreateRoomParams) (Room, e
 		&i.OwnerHumanActorID,
 		&i.MemoryExcluded,
 		&i.MuteNotifications,
+		&i.ChannelKind,
+		&i.ChannelHumanActorID,
+		&i.ChannelAgentActorID,
 	)
 	return i, err
 }
@@ -608,7 +612,8 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        r.team_md_revision, r.team_md_updated_at, r.team_md_updated_by_actor_id,
        r.side_chat_of_room_id, r.forked_from_message_id, r.archived_at, r.auto_title,
        r.archived_by_actor_id, r.quick_ask_ephemeral, r.reasoning_effort_override,
-       r.side_chat_kind, r.owner_human_actor_id, r.memory_excluded, r.mute_notifications
+       r.side_chat_kind, r.owner_human_actor_id, r.memory_excluded, r.mute_notifications,
+       r.channel_kind, r.channel_human_actor_id, r.channel_agent_actor_id
 FROM rooms r
 JOIN actors caller ON caller.tenant_id=r.tenant_id AND caller.account_id=$2 AND caller.kind='human'
 JOIN rooms access_room
@@ -663,6 +668,9 @@ func (q *Queries) GetRoomForAccount(ctx context.Context, arg GetRoomForAccountPa
 		&i.OwnerHumanActorID,
 		&i.MemoryExcluded,
 		&i.MuteNotifications,
+		&i.ChannelKind,
+		&i.ChannelHumanActorID,
+		&i.ChannelAgentActorID,
 	)
 	return i, err
 }
@@ -1200,6 +1208,7 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        (r.parent_room_id IS NOT NULL)::boolean AS is_thread,
        coalesce(r.parent_room_id,'')::text AS parent_room_id,
        coalesce(r.root_message_id,'')::text AS root_message_id,
+       coalesce(r.channel_kind,'')::text AS channel_kind,
        state.pinned_at,
        coalesce(r.archived_at, access_room.archived_at)::timestamptz AS archived_at,
        coalesce(preview.ids,'{}')::text[] AS member_preview_ids,
@@ -1303,6 +1312,7 @@ type ListRoomsForTenantAccountRow struct {
 	IsThread                       bool               `json:"is_thread"`
 	ParentRoomID                   string             `json:"parent_room_id"`
 	RootMessageID                  string             `json:"root_message_id"`
+	ChannelKind                    string             `json:"channel_kind"`
 	PinnedAt                       pgtype.Timestamptz `json:"pinned_at"`
 	ArchivedAt                     pgtype.Timestamptz `json:"archived_at"`
 	MemberPreviewIds               []string           `json:"member_preview_ids"`
@@ -1356,6 +1366,7 @@ func (q *Queries) ListRoomsForTenantAccount(ctx context.Context, arg ListRoomsFo
 			&i.IsThread,
 			&i.ParentRoomID,
 			&i.RootMessageID,
+			&i.ChannelKind,
 			&i.PinnedAt,
 			&i.ArchivedAt,
 			&i.MemberPreviewIds,
@@ -1535,7 +1546,8 @@ RETURNING id,tenant_id,name,description,created_by_actor_id,next_room_seq,create
           team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
           side_chat_of_room_id,forked_from_message_id,archived_at,auto_title,
           archived_by_actor_id,quick_ask_ephemeral,reasoning_effort_override,
-          side_chat_kind,owner_human_actor_id,memory_excluded,mute_notifications
+          side_chat_kind,owner_human_actor_id,memory_excluded,mute_notifications,
+          channel_kind,channel_human_actor_id,channel_agent_actor_id
 `
 
 type SetRoomArchiveParams struct {
@@ -1581,6 +1593,9 @@ func (q *Queries) SetRoomArchive(ctx context.Context, arg SetRoomArchiveParams) 
 		&i.OwnerHumanActorID,
 		&i.MemoryExcluded,
 		&i.MuteNotifications,
+		&i.ChannelKind,
+		&i.ChannelHumanActorID,
+		&i.ChannelAgentActorID,
 	)
 	return i, err
 }
@@ -1597,7 +1612,8 @@ RETURNING id,tenant_id,name,description,created_by_actor_id,next_room_seq,create
           team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
           side_chat_of_room_id,forked_from_message_id,archived_at,auto_title,
           archived_by_actor_id,quick_ask_ephemeral,reasoning_effort_override,
-          side_chat_kind,owner_human_actor_id,memory_excluded,mute_notifications
+          side_chat_kind,owner_human_actor_id,memory_excluded,mute_notifications,
+          channel_kind,channel_human_actor_id,channel_agent_actor_id
 `
 
 type UpdateRoomParams struct {
@@ -1643,6 +1659,9 @@ func (q *Queries) UpdateRoom(ctx context.Context, arg UpdateRoomParams) (Room, e
 		&i.OwnerHumanActorID,
 		&i.MemoryExcluded,
 		&i.MuteNotifications,
+		&i.ChannelKind,
+		&i.ChannelHumanActorID,
+		&i.ChannelAgentActorID,
 	)
 	return i, err
 }

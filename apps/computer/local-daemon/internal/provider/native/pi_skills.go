@@ -17,7 +17,11 @@ import (
 // full-description --skill expansion and append a compact inline skill index
 // strictly after StaticPrefixEndMarker so warmup and real runs share an
 // identical static KV prefix. Keep both constants equal.
+// Note: disabling micro_prefix on the Local Computer Daemon reverts only this
+// local Pi skill-index cutoff to 16K; Agent Service's server-side minimal
+// prompt tier remains a static cross-service baseline.
 const piMinimalSkillsMaxContextWindow = 64 * 1024
+const piLegacyMinimalSkillsMaxContextWindow = 16 * 1024
 
 const (
 	piSkillFrontmatterReadLimit = 16 * 1024
@@ -26,7 +30,11 @@ const (
 )
 
 func usesMinimalSkillIndex(spec RunSpec) bool {
-	return spec.ContextWindow > 0 && spec.ContextWindow <= piMinimalSkillsMaxContextWindow
+	limit := piMinimalSkillsMaxContextWindow
+	if spec.DisableMicroPrefix {
+		limit = piLegacyMinimalSkillsMaxContextWindow
+	}
+	return spec.ContextWindow > 0 && spec.ContextWindow <= limit
 }
 
 // piEffectiveSystemPrompt returns spec.SystemPrompt with the compact skill

@@ -2855,6 +2855,87 @@ func (e HerdrCoreWorktreeTreeEntryKind) Valid() bool {
 	}
 }
 
+// Defines values for IMChannelPairingStatus.
+const (
+	IMChannelPairingStatusConfirmed         IMChannelPairingStatus = "confirmed"
+	IMChannelPairingStatusExpired           IMChannelPairingStatus = "expired"
+	IMChannelPairingStatusFailed            IMChannelPairingStatus = "failed"
+	IMChannelPairingStatusNeedVerifyCode    IMChannelPairingStatus = "need_verify_code"
+	IMChannelPairingStatusScanned           IMChannelPairingStatus = "scanned"
+	IMChannelPairingStatusVerifyCodeBlocked IMChannelPairingStatus = "verify_code_blocked"
+	IMChannelPairingStatusWaitingScan       IMChannelPairingStatus = "waiting_scan"
+)
+
+// Valid indicates whether the value is a known member of the IMChannelPairingStatus enum.
+func (e IMChannelPairingStatus) Valid() bool {
+	switch e {
+	case IMChannelPairingStatusConfirmed:
+		return true
+	case IMChannelPairingStatusExpired:
+		return true
+	case IMChannelPairingStatusFailed:
+		return true
+	case IMChannelPairingStatusNeedVerifyCode:
+		return true
+	case IMChannelPairingStatusScanned:
+		return true
+	case IMChannelPairingStatusVerifyCodeBlocked:
+		return true
+	case IMChannelPairingStatusWaitingScan:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for IMChannelProvider.
+const (
+	IMChannelProviderWechat IMChannelProvider = "wechat"
+)
+
+// Valid indicates whether the value is a known member of the IMChannelProvider enum.
+func (e IMChannelProvider) Valid() bool {
+	switch e {
+	case IMChannelProviderWechat:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for IMChannelRuntimeStatus.
+const (
+	IMChannelRuntimeStatusAuthExpired  IMChannelRuntimeStatus = "auth_expired"
+	IMChannelRuntimeStatusConflict     IMChannelRuntimeStatus = "conflict"
+	IMChannelRuntimeStatusConnected    IMChannelRuntimeStatus = "connected"
+	IMChannelRuntimeStatusCooldown     IMChannelRuntimeStatus = "cooldown"
+	IMChannelRuntimeStatusDisconnected IMChannelRuntimeStatus = "disconnected"
+	IMChannelRuntimeStatusError        IMChannelRuntimeStatus = "error"
+	IMChannelRuntimeStatusStarting     IMChannelRuntimeStatus = "starting"
+)
+
+// Valid indicates whether the value is a known member of the IMChannelRuntimeStatus enum.
+func (e IMChannelRuntimeStatus) Valid() bool {
+	switch e {
+	case IMChannelRuntimeStatusAuthExpired:
+		return true
+	case IMChannelRuntimeStatusConflict:
+		return true
+	case IMChannelRuntimeStatusConnected:
+		return true
+	case IMChannelRuntimeStatusCooldown:
+		return true
+	case IMChannelRuntimeStatusDisconnected:
+		return true
+	case IMChannelRuntimeStatusError:
+		return true
+	case IMChannelRuntimeStatusStarting:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for JuryMode.
 const (
 	HybridLocalPlusCloud    JuryMode = "hybrid_local_plus_cloud"
@@ -7322,6 +7403,24 @@ func (e RoomBackgroundTaskCancelResultStatus) Valid() bool {
 	}
 }
 
+// Defines values for RoomChannel.
+const (
+	RoomChannelImessage RoomChannel = "imessage"
+	RoomChannelWechat   RoomChannel = "wechat"
+)
+
+// Valid indicates whether the value is a known member of the RoomChannel enum.
+func (e RoomChannel) Valid() bool {
+	switch e {
+	case RoomChannelImessage:
+		return true
+	case RoomChannelWechat:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomDocumentChangedPayloadKind.
 const (
 	RoomDocumentChangedPayloadKindDocumentCreated RoomDocumentChangedPayloadKind = "document.created"
@@ -8932,19 +9031,19 @@ func (e UnifiedDocumentStatus) Valid() bool {
 
 // Defines values for UrlPreviewFramingFraming.
 const (
-	Allowed UrlPreviewFramingFraming = "allowed"
-	Refused UrlPreviewFramingFraming = "refused"
-	Unknown UrlPreviewFramingFraming = "unknown"
+	UrlPreviewFramingFramingAllowed UrlPreviewFramingFraming = "allowed"
+	UrlPreviewFramingFramingRefused UrlPreviewFramingFraming = "refused"
+	UrlPreviewFramingFramingUnknown UrlPreviewFramingFraming = "unknown"
 )
 
 // Valid indicates whether the value is a known member of the UrlPreviewFramingFraming enum.
 func (e UrlPreviewFramingFraming) Valid() bool {
 	switch e {
-	case Allowed:
+	case UrlPreviewFramingFramingAllowed:
 		return true
-	case Refused:
+	case UrlPreviewFramingFramingRefused:
 		return true
-	case Unknown:
+	case UrlPreviewFramingFramingUnknown:
 		return true
 	default:
 		return false
@@ -10087,22 +10186,22 @@ func (e WorkItemPriority) Valid() bool {
 
 // Defines values for WorkItemResolution.
 const (
-	WorkItemResolutionCompleted  WorkItemResolution = "completed"
-	WorkItemResolutionDuplicate  WorkItemResolution = "duplicate"
-	WorkItemResolutionFailed     WorkItemResolution = "failed"
-	WorkItemResolutionNotPlanned WorkItemResolution = "not_planned"
+	Completed  WorkItemResolution = "completed"
+	Duplicate  WorkItemResolution = "duplicate"
+	Failed     WorkItemResolution = "failed"
+	NotPlanned WorkItemResolution = "not_planned"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemResolution enum.
 func (e WorkItemResolution) Valid() bool {
 	switch e {
-	case WorkItemResolutionCompleted:
+	case Completed:
 		return true
-	case WorkItemResolutionDuplicate:
+	case Duplicate:
 		return true
-	case WorkItemResolutionFailed:
+	case Failed:
 		return true
-	case WorkItemResolutionNotPlanned:
+	case NotPlanned:
 		return true
 	default:
 		return false
@@ -14259,6 +14358,78 @@ type HumanRoomCreateRequest struct {
 	Name        string  `json:"name"`
 }
 
+// IMChannelBinding defines model for IMChannelBinding.
+type IMChannelBinding struct {
+	// CooldownUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	CooldownUntil *Timestamp `json:"cooldown_until,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt    Timestamp `json:"created_at"`
+	DisplayLabel *string   `json:"display_label,omitempty"`
+	Enabled      bool      `json:"enabled"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// LastInboundAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastInboundAt *Timestamp `json:"last_inbound_at,omitempty"`
+
+	// LastOutboundAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastOutboundAt *Timestamp `json:"last_outbound_at,omitempty"`
+
+	// Provider Network IM channel provider identifier.
+	Provider         IMChannelProvider `json:"provider"`
+	RemoteUserId     *string           `json:"remote_user_id,omitempty"`
+	RuntimeErrorCode *string           `json:"runtime_error_code,omitempty"`
+
+	// RuntimeStatus Live operational state of one IM channel binding.
+	RuntimeStatus IMChannelRuntimeStatus `json:"runtime_status"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// IMChannelListResponse defines model for IMChannelListResponse.
+type IMChannelListResponse struct {
+	// Available True when secret storage and Node Services channel supervision are available.
+	Available          bool                `json:"available"`
+	Bindings           []IMChannelBinding  `json:"bindings"`
+	SupportedProviders []IMChannelProvider `json:"supported_providers"`
+}
+
+// IMChannelPairingSession defines model for IMChannelPairingSession.
+type IMChannelPairingSession struct {
+	Binding   *IMChannelBinding `json:"binding,omitempty"`
+	ErrorCode *string           `json:"error_code,omitempty"`
+	PairingId string            `json:"pairing_id"`
+
+	// Provider Network IM channel provider identifier.
+	Provider  IMChannelProvider `json:"provider"`
+	QrCodeUrl *string           `json:"qr_code_url,omitempty"`
+
+	// Status Lifecycle state of an interactive IM channel pairing session.
+	Status IMChannelPairingStatus `json:"status"`
+}
+
+// IMChannelPairingStatus Lifecycle state of an interactive IM channel pairing session.
+type IMChannelPairingStatus string
+
+// IMChannelPairingVerifyRequest defines model for IMChannelPairingVerifyRequest.
+type IMChannelPairingVerifyRequest struct {
+	VerifyCode string `json:"verify_code"`
+}
+
+// IMChannelProvider Network IM channel provider identifier.
+type IMChannelProvider string
+
+// IMChannelRuntimeStatus Live operational state of one IM channel binding.
+type IMChannelRuntimeStatus string
+
+// IMChannelUpdateRequest defines model for IMChannelUpdateRequest.
+type IMChannelUpdateRequest struct {
+	Enabled bool `json:"enabled"`
+}
+
 // Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 type Id = string
 
@@ -16907,6 +17078,9 @@ type MessageSearchRoom struct {
 	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	ArchivedAt *Timestamp `json:"archived_at,omitempty"`
 
+	// Channel External messaging channel bridged to this Room.
+	Channel *RoomChannel `json:"channel,omitempty"`
+
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id   Id       `json:"id"`
 	Kind RoomKind `json:"kind"`
@@ -18700,6 +18874,9 @@ type Room struct {
 	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	ArchivedAt *Timestamp `json:"archived_at,omitempty"`
 
+	// Channel External messaging channel bridged to this Room.
+	Channel *RoomChannel `json:"channel,omitempty"`
+
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt        Timestamp `json:"created_at"`
 	CreatedBy        ActorRef  `json:"created_by"`
@@ -18779,6 +18956,9 @@ type RoomBackgroundTaskList struct {
 	// Items Oldest first. Waiting for an approval counts as running; a Task leaves the list once it is idle, failed or canceled.
 	Items []RoomBackgroundTask `json:"items"`
 }
+
+// RoomChannel External messaging channel bridged to this Room.
+type RoomChannel string
 
 // RoomCreationDecisionView defines model for RoomCreationDecisionView.
 type RoomCreationDecisionView struct {
@@ -18947,6 +19127,9 @@ type RoomKind string
 type RoomListItem struct {
 	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	ArchivedAt *Timestamp `json:"archived_at,omitempty"`
+
+	// Channel External messaging channel bridged to this Room.
+	Channel *RoomChannel `json:"channel,omitempty"`
 
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt        Timestamp `json:"created_at"`
@@ -23359,6 +23542,12 @@ type ChangePasswordJSONRequestBody = PasswordChangeRequest
 
 // LoginJSONRequestBody defines body for Login for application/json ContentType.
 type LoginJSONRequestBody = LoginRequest
+
+// SubmitIMChannelPairingVerifyCodeJSONRequestBody defines body for SubmitIMChannelPairingVerifyCode for application/json ContentType.
+type SubmitIMChannelPairingVerifyCodeJSONRequestBody = IMChannelPairingVerifyRequest
+
+// UpdateIMChannelJSONRequestBody defines body for UpdateIMChannel for application/json ContentType.
+type UpdateIMChannelJSONRequestBody = IMChannelUpdateRequest
 
 // DecideDecisionJSONRequestBody defines body for DecideDecision for application/json ContentType.
 type DecideDecisionJSONRequestBody = DecisionRequest

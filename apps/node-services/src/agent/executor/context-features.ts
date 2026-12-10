@@ -108,6 +108,9 @@ export function composeExecutorFeatures(input: {
     ...(record.forkedFromMessageId !== undefined
       ? { forkedFromMessageId: record.forkedFromMessageId }
       : {}),
+    ...(record.roomChannel !== undefined
+      ? { roomChannel: record.roomChannel }
+      : {}),
     ...(record.taskSkills !== undefined
       ? { taskSkills: record.taskSkills }
       : {}),

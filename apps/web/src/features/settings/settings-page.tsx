@@ -4,6 +4,7 @@ import {
   AiChipIcon,
   ArrowDown01Icon,
   ArrowRight01Icon,
+  BubbleChatIcon,
   EyeIcon,
   Idea01Icon,
   InformationCircleIcon,
@@ -31,13 +32,13 @@ import {
   useSecondaryNavigationWidth,
   useSecondarySidebarCollapsed,
 } from "@/components/ui/use-sidebar-width";
-import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { teamHubSessionQueryOptions } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { desktopMobileCompanion } from "./desktop-mobile-companion";
 import {
   isLocalAiLabPath,
   setLocalAiLabEnabled,
@@ -67,12 +68,28 @@ function computeNavScrollFade(nav: HTMLElement): NavScrollFade {
   return "none";
 }
 
+const ROUTES_WITH_OWN_MAIN = new Set([
+  "general",
+  "computers",
+  "phones",
+  "channels",
+  "models",
+  "voice",
+  "services",
+]);
+
 /** Settings is a page in the Space shell: its own grouped sections beside the rail. */
 export function SettingsLayout() {
   const { pathname } = useLocation();
   const tenantId = useParams().tenantId;
   const { client } = useTeamHubRuntime();
   const t = useT();
+  const sectionSegment = pathname.match(/\/settings\/([^/]+)/u)?.[1];
+  const childProvidesMain =
+    sectionSegment !== undefined &&
+    ROUTES_WITH_OWN_MAIN.has(sectionSegment) &&
+    !(sectionSegment === "phones" && Boolean(desktopMobileCompanion()));
+  const ViewportTag = childProvidesMain ? "div" : "main";
   const navigationWidth = useSecondaryNavigationWidth(tenantId ?? "");
   const hasUnifiedToggle = useHasUnifiedSidebarToggle();
   const [sidebarCollapsed, setSidebarCollapsed] = useSecondarySidebarCollapsed(
@@ -171,11 +188,6 @@ export function SettingsLayout() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hasUnifiedToggle, pathname, setSidebarCollapsed, sidebarCollapsed]);
 
-  const computers = useQuery({
-    ...localComputersQueryOptions(client, tenantId ?? ""),
-    enabled: Boolean(tenantId),
-    retry: false,
-  });
   const session = useQuery({
     ...teamHubSessionQueryOptions(client),
     retry: false,
@@ -186,7 +198,6 @@ export function SettingsLayout() {
     retry: false,
   });
 
-  const computerCount = computers.data?.items.length;
   const phoneCount = phones.data?.items.length;
 
   return (
@@ -241,7 +252,6 @@ export function SettingsLayout() {
               {t(settingsMessages.groupDevices)}
             </div>
             <SettingsLink
-              count={computerCount}
               icon={<Icon icon={LaptopIcon} size={14} />}
               label={t(settingsMessages.computers)}
               to="computers"
@@ -251,6 +261,11 @@ export function SettingsLayout() {
               icon={<Icon icon={SmartPhone01Icon} size={14} />}
               label={t(settingsMessages.phones)}
               to="phones"
+            />
+            <SettingsLink
+              icon={<Icon icon={BubbleChatIcon} size={14} />}
+              label={t(settingsMessages.channels)}
+              to="channels"
             />
             <SettingsLink
               icon={<Icon icon={Activity01Icon} size={14} />}
@@ -351,7 +366,9 @@ export function SettingsLayout() {
           />
         </div>
       ) : null}
-      <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">
+      {/* Positioned so absolute descendants (screen-reader text) clip here instead of
+          stretching the window and letting the whole app scroll. */}
+      <ViewportTag className="workspace-content-viewport workspace-scrollbar relative min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">
         <Suspense
           fallback={
             <SettingsSectionLoading
@@ -361,7 +378,7 @@ export function SettingsLayout() {
         >
           <Outlet />
         </Suspense>
-      </main>
+      </ViewportTag>
     </div>
   );
 }
@@ -407,6 +424,13 @@ function SettingsLink({
             : "text-app-muted hover:bg-app-hover hover:text-app-ink"
         }`
       }
+      // Like native macOS, a mouse click leaves no focus on the link, so a
+      // later modifier key press cannot paint a focus ring on it; Tab still
+      // focuses. Blurring after the click keeps the previous field's blur
+      // (and its save) intact.
+      onClick={(event) => {
+        if (event.detail > 0) event.currentTarget.blur();
+      }}
       to={to}
     >
       {icon}

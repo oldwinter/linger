@@ -188,6 +188,7 @@ const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
 
 export type ContextTargetResidency = "active" | "suspended";
 export type MetaRoomKind = "direct" | "collaboration";
+export type MetaRoomChannel = "imessage" | "wechat";
 
 /**
  * TeamHub-trusted identity of the shared Task directory a Context reads
@@ -223,6 +224,7 @@ export interface ExecutionContextRecord {
   readonly roomKind?: MetaRoomKind;
   readonly sideChatOfRoomId?: string;
   readonly forkedFromMessageId?: string;
+  readonly roomChannel?: MetaRoomChannel;
   readonly taskSkills?: readonly TaskSkill[];
   readonly taskThinkingEffort?: TaskThinkingEffort;
   readonly reasoningEffortOverride?: string;

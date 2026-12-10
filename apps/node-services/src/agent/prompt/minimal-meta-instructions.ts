@@ -1,6 +1,9 @@
 import type { AgentType } from "../executor/types.js";
 import type { MetaRoomKind } from "../executor/context-ref.js";
-import type { MetaInstructionsInput } from "./meta-instructions.js";
+import {
+  EXTERNAL_CHANNEL_LABELS,
+  type MetaInstructionsInput,
+} from "./meta-instructions.js";
 import {
   isWindowsShellDialect,
   type ShellDialect,
@@ -96,6 +99,18 @@ You are a specialist Agent defined by your configured role, working for the Huma
 ${you}`;
 };
 
+const minimalExternalChannelNote = (
+  channel: MetaInstructionsInput["roomChannel"],
+): string => {
+  if (!channel) return "";
+  const label = EXTERNAL_CHANNEL_LABELS[channel];
+  const iMessageDocNote =
+    channel === "imessage"
+      ? " (iMessage delivers Document cards as PDF; uploaded files arrive unchanged.)"
+      : "";
+  return `External channel (${label}): no HTML chat cards (html_fragment) or teamhub message emoji; send plain text, Documents, or files. Question/approval cards work via text; OAuth, API keys, and computer permissions happen in Linger.${iMessageDocNote}`;
+};
+
 const currentContext = (input: MetaInstructionsInput): string => {
   const roomDescription = input.sideChatOfRoomId
     ? `a parallel Side Chat of direct chat ${input.sideChatOfRoomId}${input.forkedFromMessageId ? ` (forked from message ${input.forkedFromMessageId})` : ""}`
@@ -108,6 +123,7 @@ Room ${input.roomId}, ${roomDescription} (room_kind=${input.roomKind}). Keep fil
     input.roomKind === "direct"
       ? `In a direct chat, keep continuity and match emotion only as far as supported.`
       : `In a Room, speak only when adding an answer, correction, decision, or next step; silence is often right.`;
+  const channelNote = minimalExternalChannelNote(input.roomChannel);
   const connectable =
     input.connectableAppKeys.length > 0
       ? ` Connectable apps: ${input.connectableAppKeys.join(", ")} (run teamhub apps connect <app-key> for an auth card instead of asking for credentials or using the browser; read public pages via teamhub web or browser${input.connectableAppKeys.includes("feishu_mail") ? "; use teamhub feishu-mail, never lark-cli mail directly" : ""}).`
@@ -121,7 +137,9 @@ Room ${input.roomId}, ${roomDescription} (room_kind=${input.roomKind}). Keep fil
     input.connectedApps,
     input.connectedAppKeys,
   );
-  return [where, register, apps, sources].filter(Boolean).join("\n\n");
+  return [where, register, channelNote, apps, sources]
+    .filter(Boolean)
+    .join("\n\n");
 };
 
 const collaboration = (

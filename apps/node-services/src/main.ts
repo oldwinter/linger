@@ -118,6 +118,11 @@ const roles = {
       http: requireHttp(host),
       synthesizeLocalTts: () => host.seams.companionLocalTts,
     }),
+  channels: async (host: RoleHost) =>
+    (await import("./channels/service.js")).startChannelsService({
+      logger: host.logger,
+      http: requireHttp(host),
+    }),
   // The Document Runtime keeps its own port on its own worker thread and logs
   // from that thread; the host logger only records the thread's restarts.
   document: async (host: RoleHost) =>
@@ -134,12 +139,14 @@ const HTTP_ROLES: ReadonlySet<RoleName> = new Set([
   "llm-wiki",
   "agent",
   "voice",
+  "channels",
 ]);
 
 /** Roles that contact TeamHub during startup and wait for it when gated. */
 const TEAMHUB_DEPENDENT_ROLES: ReadonlySet<RoleName> = new Set([
   "agent",
   "voice",
+  "channels",
 ]);
 
 function defaultWaitForTeamHub(signal: AbortSignal): Promise<void> {

@@ -118,3 +118,78 @@ macOS desktop surface (ui.app / ui.window / ui.computer):
 	}
 	return strings.Join(sections, "\n\n")
 }
+
+// CodexUIExecDirectGuide is appended to Codex developer instructions when
+// guide_v2 is enabled so Codex calls tools.mcp__computer__ui_exec directly on
+// turn 1 instead of spending a turn running ALL_TOOLS.filter(...) or spinning
+// in short exec wait loops.
+const CodexUIExecDirectGuide = "Codex Code Mode direct UI call: tools.mcp__computer__ui_exec({ code, timeout_ms? }) and tools.mcp__computer__ui_reset({}) are already bound—call tools.mcp__computer__ui_exec directly on turn 1 without running ALL_TOOLS.filter(...). Inside `code`, write top-level `await` and deliver results with `return v;` (never `text(v)` inside `code`; `v` is NOT a Playwright Page, and local variables do not persist across calls): browser `let v = await ui.page(url); return v;` (or `ui.page()`), desktop `const app = await ui.app(name); let v = await app.observe(); return v;` (Linux: `return await ui.computer.get_window_state({});`). Outside `code`, print results with `for (const c of r.content) if (c.type === \"text\") text(c.text); else if (c.type === \"image\") image(c);`. Pass `yield_time_ms: 30000` on exec calls invoking ui_exec so 3-15s UI workflows return synchronously without wait polling."
+
+// buildUIPlaybookV2 returns the deduplicated OS-scoped playbook used when
+// guide_v2 is enabled, omitting prose already present in uiExecDescription
+// while preserving strict verification, routing, and blocker handoff rules.
+func buildUIPlaybookV2(targetOS string, hasBrowser, hasComputer bool) string {
+	return buildUIPlaybookV2WithAppHints(targetOS, hasBrowser, hasComputer, false)
+}
+
+// buildUIPlaybookV2WithAppHints builds the deduplicated OS-scoped playbook and,
+// when appHintsEnabled is true, omits app-specific instructions that are
+// injected lazily per canonical application ID via app_hints.go.
+func buildUIPlaybookV2WithAppHints(targetOS string, hasBrowser, hasComputer, appHintsEnabled bool) string {
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
+	var sections []string
+	sections = append(sections, strings.TrimSpace(`
+Core ui_exec workflow:
+- Batch deterministic multi-step actions and bounded stage loops into one ui_exec script; return to the model only on completion, ambiguity, or visual judgment.
+- Finish explicit local desktop workflows (slicing, exporting, saving) with app defaults instead of pausing to re-confirm intermediate steps; stop and ask only for a genuine blocker, unexpected error/warning, or missing choice.
+- Use bounded await v.waitFor(target, {timeoutMs?}) for async transitions instead of multi-turn polling.
+- After state-changing writes (save, submit, toggle, select, edit), verify post-write state with read-only await v.expect(target, {timeout?, soft?})—never replay writes on mismatch and never assume an edit succeeded without observing updated UI state or a verified file receipt.
+- Only plain values on global state persist across ui_exec calls (never store view handles); local variables (v, app) do not persist across calls.
+- Compact interactive view is delivered to the model while v.text inside the script retains full text for JS filtering (call await v.full() when uncompacted output is needed). Call ui.help('<namespace>', '<method>') for one method schema, or ui.help('guide') to reload this playbook.
+`))
+	if hasBrowser {
+		sections = append(sections, strings.TrimSpace(`
+Browser surface (ui.page / ui.humanPage):
+- Open a live page with let v = await ui.page(url) (reuses the page if already at url; {reload: true} forces reload) or read current page with let v = await ui.page(). Chain v = await v.click(refOrRole, name?), v.type(refOrRole, nameOrText, text?), v.select(refOrRole, nameOrValues, values?), v.hover(refOrRole, name?), v.press(key), v.scroll(deltaY?), v.drag(fromRef, toRef), v.fill([{type, name, value}, ...]), or v.screenshot() using ref 'e4' or exact (role, name).
+- On long pages pass {scope: 'viewport'} for fast in-page pruning; call await v.full() for full text. Open workspace HTML directly via ui.page('file:///...').
+- Watched/signed-in sites (humanlike-browse): start directly at the site home URL with await ui.humanPage(homeURL) and navigate in-page (never probe watched/signed-in sites with ui.page first or construct search/filter URLs which fail with COMPUTER_DEEPLINK_BLOCKED).
+- On any CAPTCHA, anti-bot challenge, 2FA, sign-in wall, or COMPUTER_BOT_WALL, stop immediately, call await v.reportBlocker(kind, url) (or ui.computer.report_blocker), tell the user, and end the task—never try to solve or bypass it.
+- For pixel grids or canvases, use return await v.capture({som: true}) or v.zoom(rect, {som: true}), then ui.clickAt(x, y, {visual: 'always'}).
+`))
+	}
+	if hasComputer {
+		switch targetOS {
+		case "windows":
+			sections = append(sections, strings.TrimSpace(`
+Windows desktop surface (background-only):
+- Use const app = await ui.app(name); let v = await app.observe() (or ui.computer.list_windows({}) for custom titles). Address controls by numeric [N] index, exact UIA (role, name), or logical {x, y}; batch repeated taps with v.clickMany([...]).
+- Keep all input strictly background; never retry with foreground/desktop scope. For Save As dialogs prefer await app.saveSheet(targetPath). Use ui.computer.open_url({url}) for user-visible URLs.
+- Visual click readback returns visual_status: 'unavailable' on Windows; keep confirmed click receipts and observe without replaying.
+`))
+		case "linux":
+			linuxSection := strings.TrimSpace(`
+Linux desktop surface (X11/AT-SPI):
+- Read active window with await ui.computer.get_window_state({}) or const app = await ui.app(name); let v = await app.observe(). Prefer numbered click_element({element: n}) / set_value({element: n, value}) and batch sequences via ui.computer.run_actions({actions: [{tool: 'click_element', element: n}, {tool: 'set_value', element: n, value}, ...]}) (each step sets tool).
+- Use ui.emit(await ui.computer.screenshot({})) for visual-only state; open apps with open_application and user-visible URLs with open_url.
+`)
+			if !appHintsEnabled {
+				linuxSection += "\n- In GTK Open/Save dialogs batch set_value(pathEl, fullPath) and click_element(confirmEl) in one run_actions call (never re-enter path via type_text/ctrl+a after a completed set_value)."
+			}
+			sections = append(sections, linuxSection)
+		default:
+			macSection := strings.TrimSpace(`
+macOS desktop surface:
+- Use const app = await ui.app(nameOrBundle); let v = await app.observe() ({screenshot: true} for pixels). Address controls by numeric [N] index, exact AX (role, name), or 1:1 logical window {x, y} (never ui.clickAt, which is browser-only); batch multi-clicks via v.clickMany([...]).
+- For Open/Save sheets prefer 1-call await app.openSheet(path, {openShortcut: ['cmd', 'o']}) / await app.saveSheet(path, {openShortcut: ['cmd', 's']}). Never click [window close button (AXCloseButton)] unless closing.
+- For background-only tasks avoid hotkey/press/paste/type/setValue/doubleClick/invokeMenu/bringToFront unless safe background AX write applies.
+`)
+			if !appHintsEnabled {
+				macSection += "\n- Finder: use v.openItem(nameOrIdx) (Return renames) and v.moveItem(nameOrIdx, dest). Floating panels (NEW_FLOATING_PANEL): observe via ui.window(pid, panelWid).observe() and set AXSlider values via setValue(idx, numericString)."
+			}
+			sections = append(sections, macSection)
+		}
+	}
+	return strings.Join(sections, "\n\n")
+}

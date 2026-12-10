@@ -21,6 +21,8 @@ const (
 	piDeferExternalMCPEnvKey = "LINGER_PI_DEFER_EXTERNAL_MCP"
 	// The resolved non-WSL Git Bash executable on Windows passed to Pi's bash tool.
 	piGitBashPathEnvKey = "LINGER_PI_GIT_BASH_PATH"
+	// Canonical UI rollout flags consumed once by the managed Pi extension.
+	piUIFeaturesEnvKey = "LINGER_PI_UI_FEATURES"
 )
 
 // piMCPWiring is the managed MCP set prepared for one Pi process. A zero

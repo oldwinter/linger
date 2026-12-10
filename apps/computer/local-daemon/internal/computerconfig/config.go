@@ -43,6 +43,8 @@ type Config struct {
 	// LocalModels locates the localmodels tool the installer prepared; nil
 	// when this Computer has none.
 	LocalModels *LocalModels
+	// UIFeatures holds rollout toggles parsed from LINGER_COMPUTER_UI_FEATURES.
+	UIFeatures UIFeatures
 }
 
 // LocalModels is where the installer put the localmodels tool and its state.
@@ -245,6 +247,7 @@ func Load(path string, environment map[string]string) (Config, error) {
 		EnabledRuntimes: enabledRuntimes, PreferredRuntime: value.PreferredRuntime,
 		EnvPassthrough:  slices.Clone(value.EnvPassthrough),
 		WorkspaceGrants: value.WorkspaceGrants, Owners: owners, Desktop: desktop, LocalModels: localModels,
+		UIFeatures: UIFeaturesFromEnv(environment),
 	}, nil
 }
 

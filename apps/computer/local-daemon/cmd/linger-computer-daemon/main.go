@@ -561,17 +561,22 @@ func run(args []string) (resultErr error) {
 		if computer.Desktop != nil {
 			cuaSocket = computer.Desktop.CuaSocket
 		}
+		uiFeatures := computer.UIFeatures
 		toolManager, err = localtools.New(localtools.Options{
 			StateDirectory: computer.StateDirectory, Environment: providerEnvironment,
 			NodePath: toolInstallation.NodePath, PlaywrightEntry: toolInstallation.PlaywrightEntry, CuaPath: cuaPath,
 			ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
 			NativeHostExecutable: localtools.ResolveNativeHostExecutable(executable),
 			CuaEmbedded:          cuaSocket != "", CuaSocket: cuaSocket,
+			UIFeatures: &uiFeatures,
 		})
 		if err != nil {
 			return err
 		}
 		toolBinder, piExtension = toolManager, toolInstallation.PiExtension
+		if computer.UIFeatures.GuideV2 {
+			resolver.CodexDirectGuide = localtools.CodexUIExecDirectGuide
+		}
 		if runtime.GOOS == "darwin" {
 			resolver.ToolGuide = localtools.MacToolGuide
 		} else if runtime.GOOS == "linux" {
@@ -797,8 +802,10 @@ func run(args []string) (resultErr error) {
 	piModelSessions := &provider.PiSessions{Root: filepath.Join(computer.StateDirectory, "model-invoke", "pi-sessions")}
 	antigravityHome, _ := localworkspace.AntigravitySourceHome(providerEnvironment)
 	downloadSourceFile := ""
+	legacyDownloadSourceFile := ""
 	if localModelsTool != nil {
-		downloadSourceFile = localmodels.RegionFile(localModelsTool.StateDirectory)
+		downloadSourceFile = localmodels.InstallerRegionFile(localModelsTool.StateDirectory)
+		legacyDownloadSourceFile = localmodels.LegacyRuntimeRegionFile(localModelsTool.StateDirectory)
 	}
 	var daemonWindowsGitBash *bool
 	if runtime.GOOS == "windows" {
@@ -838,27 +845,30 @@ func run(args []string) (resultErr error) {
 			WithPiSettingsSync:    withPiSettingsSync,
 			ShellTextHook:         executable,
 			SandboxHelper:         executable,
+			UIFeaturesJSON:        computer.UIFeatures.EncodeJSON(),
+			DisableMicroPrefix:    !computer.UIFeatures.MicroPrefix,
 		}, OperationResolver: resolver,
 		Ledger: daemon.NewMemoryLedger(), Registrations: registrationStore, Assignments: assignmentStore, ContextViews: views,
 		LocalSkills: localSkills, LocalTools: toolBinder,
 		BrowserConnections: browserConnections, Owners: owners,
-		ComputerPermissions: localtools.NewComputerPermissions(permissionOptions),
-		CLICredentials:      cliCredentials,
-		TeamHubCLIBin:       teamhubBin,
-		HerdrPanes:          herdrPanes,
-		HerdrCore:           herdrCore,
-		WindowsGitBash:      daemonWindowsGitBash,
-		LocalModels:         localModels,
-		LocalModelsStateDir: localModelsStateDir,
-		BasePiAgentDir:      baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
-		DownloadSourceFile:  downloadSourceFile,
-		DownloadSourceEnv:   baseProviderEnvironment,
-		AntigravityEnv:      currentProviderEnvironment,
-		LocalSpeech:         localSpeech,
-		LocalTts:            localTts,
-		ModelSource:         modelSource,
-		SystemTelemetry:     telemetryCollector,
-		TelemetryTracker:    telemetryCollector.Tracker(),
+		ComputerPermissions:      localtools.NewComputerPermissions(permissionOptions),
+		CLICredentials:           cliCredentials,
+		TeamHubCLIBin:            teamhubBin,
+		HerdrPanes:               herdrPanes,
+		HerdrCore:                herdrCore,
+		WindowsGitBash:           daemonWindowsGitBash,
+		LocalModels:              localModels,
+		LocalModelsStateDir:      localModelsStateDir,
+		BasePiAgentDir:           baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
+		DownloadSourceFile:       downloadSourceFile,
+		LegacyDownloadSourceFile: legacyDownloadSourceFile,
+		DownloadSourceEnv:        baseProviderEnvironment,
+		AntigravityEnv:           currentProviderEnvironment,
+		LocalSpeech:              localSpeech,
+		LocalTts:                 localTts,
+		ModelSource:              modelSource,
+		SystemTelemetry:          telemetryCollector,
+		TelemetryTracker:         telemetryCollector.Tracker(),
 		ModelInvoker: provider.ModelInvoker{
 			TempBase:            operationTempBase,
 			StableWorkDir:       filepath.Join(computer.StateDirectory, "model-invoke", "work"),

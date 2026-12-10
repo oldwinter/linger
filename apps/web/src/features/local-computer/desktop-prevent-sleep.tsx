@@ -15,12 +15,10 @@ export function DesktopPreventSleep({
   hint,
   leading,
   renderGroup,
-  rowClassName,
 }: {
   hint?: string | null;
   leading?: ReactNode;
   renderGroup?: (content: ReactNode) => ReactNode;
-  rowClassName?: string;
 }) {
   const t = useT();
   const { available, failed, preventSleep, saving, toggle } =
@@ -38,7 +36,6 @@ export function DesktopPreventSleep({
         className={cn(
           "flex min-h-14 w-full cursor-pointer items-center px-4 py-3 transition-colors duration-150 hover:bg-muted/45 motion-reduce:transition-none",
           leading ? "gap-3.5" : "gap-4",
-          rowClassName,
         )}
       >
         {leading}

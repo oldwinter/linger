@@ -551,7 +551,7 @@ func TestKitUpdaterAntiRollbackSequenceGuard(t *testing.T) {
 func TestKitUpdaterNpmDistTagFallbackAndMetaTarball(t *testing.T) {
 	t.Run("CN region prefers npmmirror and fetches immutable CDN manifest", func(t *testing.T) {
 		env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
-		if _, err := SetDownloadSourcePreference(nil, RegionFile(env.stateDir), "cn"); err != nil {
+		if _, err := SetDownloadSourcePreference(nil, InstallerRegionFile(env.stateDir), LegacyRuntimeRegionFile(env.stateDir), "cn"); err != nil {
 			t.Fatal(err)
 		}
 		arch := buildRunnableKitArchive(t, "0.1.0.dev120", strings.Repeat("7", 40), fakeKitPythonConfig{})
@@ -663,7 +663,7 @@ func TestKitUpdaterNpmDistTagFallbackAndMetaTarball(t *testing.T) {
 
 func TestKitUpdaterMirrorFailoverPermissionsAndBytecodeMtime(t *testing.T) {
 	env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
-	if _, err := SetDownloadSourcePreference(nil, RegionFile(env.stateDir), "cn"); err != nil {
+	if _, err := SetDownloadSourcePreference(nil, InstallerRegionFile(env.stateDir), LegacyRuntimeRegionFile(env.stateDir), "cn"); err != nil {
 		t.Fatal(err)
 	}
 	arch := buildRunnableKitArchive(t, "0.1.0.dev122", strings.Repeat("9", 40), fakeKitPythonConfig{})
@@ -2655,7 +2655,7 @@ func TestKitUpdaterLaggingNpmMirrorFallbackAndAntiRollback(t *testing.T) {
 	setupActiveDev114 := func(t *testing.T) (*kitUpdaterTestEnv, builtTestKitArchive, []byte, string, builtTestKitArchive, []byte, string) {
 		t.Helper()
 		env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
-		if _, err := SetDownloadSourcePreference(nil, RegionFile(env.stateDir), "cn"); err != nil {
+		if _, err := SetDownloadSourcePreference(nil, InstallerRegionFile(env.stateDir), LegacyRuntimeRegionFile(env.stateDir), "cn"); err != nil {
 			t.Fatal(err)
 		}
 		v113 := buildRunnableKitArchive(t, "0.1.0.dev113", strings.Repeat("3", 40), fakeKitPythonConfig{})
@@ -3184,5 +3184,79 @@ func TestKitUpdaterChannelFeedPersistsChannelSourceAndRollbackPreservesSource(t 
 	}
 	if activeRolledBack.Record.EffectiveSource() != KitManifestSourceChannel {
 		t.Fatalf("expected rolled-back source=channel, got %q", activeRolledBack.Record.EffectiveSource())
+	}
+}
+
+func TestKitUpdaterCurrentEffectiveRegionReadsInstallerCacheAndIgnoresLocalmodelsState(t *testing.T) {
+	env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+	now := time.Now().UTC()
+	writeRegion := func(path string, payload map[string]any) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	updater := NewKitUpdater(KitUpdaterOptions{
+		ToolHandle:       env.handle,
+		BundledTool:      env.bundled,
+		ToolsRoot:        env.toolsRoot,
+		StateDirectory:   env.stateDir,
+		BaseDirectory:    env.baseDir,
+		ComputerID:       "comp-1",
+		Now:              func() time.Time { return now },
+		DisableAutoCheck: true,
+	})
+	defer updater.Close()
+
+	// $LOCALMODELS_STATE/region.json and non-user legacy runtime/region.json are ignored.
+	writeRegion(filepath.Join(env.stateDir, "region.json"), map[string]any{
+		"schema":      legacyRegionSchema,
+		"region":      "cn",
+		"resolved_at": now.Format(time.RFC3339Nano),
+		"method":      "probe",
+	})
+	writeRegion(LegacyRuntimeRegionFile(env.stateDir), map[string]any{
+		"schema":      legacyRegionSchema,
+		"region":      "cn",
+		"resolved_at": now.Format(time.RFC3339Nano),
+		"method":      "probe",
+	})
+	if got := updater.currentEffectiveRegion(); got != "global" {
+		t.Fatalf("localmodels + legacy probe -> currentEffectiveRegion() = %q, want global", got)
+	}
+
+	// Linger's installer/region.json probe drives KitUpdater's mirror ordering
+	// even when Desktop injects HTTPS_PROXY into the daemon environment.
+	writeRegion(InstallerRegionFile(env.stateDir), map[string]any{
+		"schema":      installerRegionSchema,
+		"region":      "cn",
+		"resolved_at": now.Format(time.RFC3339Nano),
+		"method":      "probe",
+	})
+	if got := updater.currentEffectiveRegion(); got != "cn" {
+		t.Fatalf("installer probe -> currentEffectiveRegion() = %q, want cn", got)
+	}
+	proxiedUpdater := NewKitUpdater(KitUpdaterOptions{
+		ToolHandle:       env.handle,
+		BundledTool:      env.bundled,
+		ToolsRoot:        env.toolsRoot,
+		StateDirectory:   env.stateDir,
+		BaseDirectory:    env.baseDir,
+		ComputerID:       "comp-1",
+		Environment:      map[string]string{"HTTPS_PROXY": "http://127.0.0.1:7890"},
+		Now:              func() time.Time { return now },
+		DisableAutoCheck: true,
+	})
+	defer proxiedUpdater.Close()
+	if got := proxiedUpdater.currentEffectiveRegion(); got != "cn" {
+		t.Fatalf("proxied daemon installer probe -> currentEffectiveRegion() = %q, want cn", got)
 	}
 }

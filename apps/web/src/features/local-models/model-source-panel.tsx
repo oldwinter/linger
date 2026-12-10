@@ -568,7 +568,7 @@ function TerminateTasksDialog({
 /** Tab union for Settings → Models. */
 export type ModelsPageTab = ModelSourceMode;
 
-/** The offered model sources as a segmented control; a dot marks the one in use. */
+/** The offered model sources as a segmented control. */
 export function ModelSourceTabs({
   active,
   activeSummary,
@@ -577,7 +577,8 @@ export function ModelSourceTabs({
   showByokTab = true,
   value,
 }: {
-  active: ModelSourceMode;
+  /** The source Agents on this Computer use now, marked on its tab. */
+  active?: ModelSourceMode;
   activeSummary?: string;
   magpieActive?: boolean;
   onChange: (mode: ModelsPageTab) => void;
@@ -611,7 +612,7 @@ export function ModelSourceTabs({
                 {hasActiveDot ? (
                   <span
                     aria-label={t(m.inUse)}
-                    className="size-1.5 rounded-full bg-app-success"
+                    className="size-1.5 rounded-full bg-muted-foreground"
                     role="img"
                   />
                 ) : null}

@@ -27,6 +27,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
+import { ChannelBrandIcon } from "../channel-icon";
 import { RoomArchivedBanner } from "../room-archived-banner";
 import { useRoomOutletContext } from "../room-connectivity";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
@@ -237,7 +238,8 @@ export function RoomChatComposerSection({
   );
   const queuedMessages = useRoomQueuedMessages({
     client,
-    enabled: room.participation !== "left" && !room.archived_at,
+    enabled:
+      room.participation !== "left" && !room.archived_at && !room.channel,
     roomId,
     runStatuses: agentStreaming.runStatuses,
     tenantId,
@@ -695,13 +697,17 @@ export function RoomChatComposerSection({
       {...dock}
       backgroundTaskControls={backgroundTaskControls}
       backgroundTasks={backgroundTasks}
-      liveRunControls={{
-        client,
-        onSendSteer: sendMessage,
-        roomId,
-        roomKind: room.kind,
-        tenantId,
-      }}
+      liveRunControls={
+        room.channel
+          ? undefined
+          : {
+              client,
+              onSendSteer: sendMessage,
+              roomId,
+              roomKind: room.kind,
+              tenantId,
+            }
+      }
     />
   );
 
@@ -710,6 +716,14 @@ export function RoomChatComposerSection({
   );
 
   if (room.participation === "left") return null;
+  if (room.channel) {
+    return (
+      <div className="shrink-0">
+        {statusDock}
+        <ChannelViewOnlyBanner channel={room.channel} roomName={room.name} />
+      </div>
+    );
+  }
   if (room.archived_at) {
     return (
       <RoomArchivedBanner
@@ -718,7 +732,6 @@ export function RoomChatComposerSection({
       />
     );
   }
-
   return (
     <RoomComposerDock
       onRetry={() => void agentDirectory.refetch()}
@@ -1169,4 +1182,42 @@ async function resolveRoomDocumentLink(
       cause: error,
     });
   }
+}
+interface ChannelViewOnlyBannerProps {
+  channel: string;
+  roomName: string;
+}
+
+/** View-only footer shown in external channel Rooms instead of a composer. */
+export function ChannelViewOnlyBanner({
+  channel,
+  roomName,
+}: ChannelViewOnlyBannerProps) {
+  const t = useT();
+  const channelLabel =
+    channel === "imessage"
+      ? t(composerMessages.channelIMessage)
+      : channel === "wechat"
+        ? t(composerMessages.channelWeChat)
+        : roomName;
+  return (
+    <div className="px-4 pb-4 pt-2">
+      <div
+        className="mx-auto flex max-w-3xl items-center gap-3 rounded-2xl border border-border bg-card px-4 py-3 text-sm shadow-xs"
+        data-testid="channel-view-only-banner"
+      >
+        <ChannelBrandIcon channel={channel} size={28} />
+        <div className="min-w-0">
+          <p className="font-medium text-foreground">
+            {t(composerMessages.channelViewOnlyTitle)}
+          </p>
+          <p className="text-xs text-muted-foreground">
+            {t(composerMessages.channelViewOnlyDescription, {
+              channel: channelLabel,
+            })}
+          </p>
+        </div>
+      </div>
+    </div>
+  );
 }

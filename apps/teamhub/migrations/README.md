@@ -67,6 +67,9 @@ whitelist function that uses the resulting schema.
 | 00916            | 00927        | migrate_agent_avatars_to_curated_24       |
 | 00917            | 00933        | personal_profile_activity_sync            |
 | 00918            | 00945        | local_computer_kit_update_snapshots       |
+| 00919            | 00954        | document_publication_groups               |
+| 00920            | 00967        | room_channel_kind                         |
+| 00921            | 00968        | im_channel_bindings                       |
 
 This sequence supports an empty database and an existing fork database,
 including one at version `00869`. Goose records numeric versions without a

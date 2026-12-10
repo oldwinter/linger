@@ -7,7 +7,6 @@ import {
   Delete02Icon,
   Link01Icon,
   Logout01Icon,
-  PencilEdit02Icon,
   UserGroupIcon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -131,8 +130,10 @@ function RoomSettingsContent({
   const archive = useRoomArchive(room.tenant_id);
   const t = useT();
   const insideRouter = useInRouterContext();
-  const groupRoom = room.kind === "room";
-  const canManageLifecycle = owner && isArchivableRoom(room);
+  // A channel Room mirrors a private IM chat: it is never renamed, shared, or archived.
+  const channelRoom = Boolean(room.channel);
+  const groupRoom = room.kind === "room" && !channelRoom;
+  const canManageLifecycle = owner && !channelRoom && isArchivableRoom(room);
   const isArchived = Boolean(room.archived_at);
   const roomDisplayName =
     room.kind === "direct" && room.direct_peer
@@ -447,12 +448,7 @@ function RoomHeader({
             }}
             type="button"
           >
-            <span className="min-w-0 truncate">{room.name}</span>
-            <Icon
-              className="inline-name-pencil shrink-0"
-              icon={PencilEdit02Icon}
-              size={13}
-            />
+            {room.name}
           </button>
         </h2>
       ) : (

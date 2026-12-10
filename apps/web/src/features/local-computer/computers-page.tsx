@@ -15,16 +15,15 @@ import {
   modelSourceQueryOptions,
 } from "@/features/local-models/model-source-queries";
 import {
-  tenantAgentAvailabilityQueryOptions,
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
 } from "@/features/rooms/room-queries";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { SettingsPage } from "@/features/settings/settings-ui";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
-import { projectAgentAvailabilitySnapshots } from "./agent-availability";
 import { ComputerBrowserConnection } from "./browser-connection/computer-browser-connection";
 import { ComputerAppGrants } from "./computer-app-grants";
 import {
@@ -105,12 +104,6 @@ export function ComputersPage() {
   );
   const { data: agents } = useSuspenseQuery(
     tenantAgentsQueryOptions(client, tenantId),
-  );
-  const { data: agentAvailability } = useSuspenseQuery(
-    tenantAgentAvailabilityQueryOptions(client, tenantId),
-  );
-  const agentAvailabilities = projectAgentAvailabilitySnapshots(
-    agentAvailability.items,
   );
   const requestedComputerId = searchParams.get("computer");
   const openThisComputer = computerTheDesktopOpens(
@@ -278,13 +271,22 @@ export function ComputersPage() {
 
   return (
     <>
-      <div
+      <SettingsPage
+        actions={
+          canConnectComputer && inventory.items.length ? (
+            <Button
+              aria-label={t(computerSetupMessages.label)}
+              onClick={openSetup}
+              size="compact"
+            >
+              <Icon icon={Add01Icon} size={14} />
+              {t(computersMessages.connect)}
+            </Button>
+          ) : null
+        }
         aria-hidden={setupOpen ? true : undefined}
-        // Settings owns the scrolling and main landmark, so this page nests neither.
-        className="mx-auto flex w-full max-w-(--app-settings-width) flex-col pb-10"
-      >
-        <header className="space-y-1.5">
-          {showBackButton ? (
+        back={
+          showBackButton ? (
             <button
               aria-label={t(computersMessages.allComputers)}
               className="-ml-2 inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
@@ -294,25 +296,11 @@ export function ComputersPage() {
               <Icon icon={ArrowLeft01Icon} size={14} />
               {t(computersMessages.allComputers)}
             </button>
-          ) : null}
-          <div className="flex items-center justify-between gap-4">
-            <h1 className="text-2xl text-foreground">
-              {t(computersMessages.pageTitle)}
-            </h1>
-            {canConnectComputer && inventory.items.length ? (
-              <Button
-                aria-label={t(computerSetupMessages.label)}
-                onClick={openSetup}
-                size="compact"
-              >
-                <Icon icon={Add01Icon} size={14} />
-                {t(computersMessages.connect)}
-              </Button>
-            ) : null}
-          </div>
-        </header>
-
-        <div className="mt-6 min-w-0">
+          ) : null
+        }
+        title={t(computersMessages.pageTitle)}
+      >
+        <div className="min-w-0">
           {openAgent.error ? (
             <p
               role="alert"
@@ -328,7 +316,6 @@ export function ComputersPage() {
           ) : selectedComputer ? (
             <ComputerDetail
               activeRuntime={modelSource.data?.status?.runtime}
-              agentAvailabilities={agentAvailabilities}
               agents={selectedAgents}
               teamHubApi={client.api}
               appGrants={
@@ -397,6 +384,7 @@ export function ComputersPage() {
                 setRemoveComputerId(selectedComputer.computer_id);
               }}
               permissionSummary={permissionSummary}
+              tenantId={tenantId}
             />
           ) : requestedComputerId ? (
             <UnavailableComputer
@@ -414,7 +402,7 @@ export function ComputersPage() {
             <DesktopTailscaleMeshSection bridge={tailscaleMeshBridge} />
           ) : null}
         </div>
-      </div>
+      </SettingsPage>
 
       {setupOpen && tailscaleMeshBridge ? (
         <DesktopConnectComputerDialog

@@ -469,6 +469,7 @@ function RoomSurfaceContent({
   const canOpenBtwCabin =
     room.participation !== "left" &&
     !room.archived_at &&
+    !room.channel &&
     room.kind !== "thread" &&
     !room.side_chat_of_room_id;
   const [btwCabinState, setBtwCabinState] = useState<{
@@ -887,7 +888,7 @@ function RoomSurfaceContent({
                   onExitAnimationEnd={onPanelExitAnimationEnd}
                   onOpenProfile={openProfile}
                   onOpenRoomSettings={
-                    room.kind === "room" && currentActorIsOwner
+                    room.kind === "room" && !room.channel && currentActorIsOwner
                       ? () =>
                           openPanelTab({
                             kind: "roomSettings",
@@ -1305,72 +1306,76 @@ function RoomHeader({
         />
       </div>
       <div className="flex min-w-0 items-center gap-2">
-        {/* Avatar + name chip; the avatar button covers the whole chip and
-            opens the Agent or Room page in the side panel, collapsing only
-            when that page is already active. */}
-        <div
-          className="relative flex h-8 min-w-0 max-w-full items-center gap-2 rounded-full bg-app-surface pl-1 pr-3 shadow-outline transition-colors duration-150 hover:bg-app-hover"
-          title={room.name}
-        >
-          <button
-            type="button"
-            aria-expanded={detailsOpen}
-            aria-label={t(
-              detailsOpen
-                ? roomSurfaceMessages.closeDetails
-                : roomSurfaceMessages.openDetails,
-              { name: room.name },
-            )}
-            className="flex shrink-0 items-center justify-center rounded-full after:absolute after:inset-0 after:rounded-full after:content-[''] focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:outline-app-focus"
-            data-voice-close={detailsOpen || undefined}
-            onClick={() => {
-              if (detailsOpen) onTogglePanel();
-              else if (headerPeer) onOpenAgent(headerPeer.id);
-              else onOpenSettings();
-            }}
-          >
-            {headerPeer ? (
-              <span className="relative block">
-                <ActorAvatar
-                  actorId={headerPeer.id}
-                  kind="agent"
-                  name={room.name}
-                  size="xs"
-                />
-                {directAgent && directAgentAvailability ? (
-                  <AgentStatusDot
-                    availability={directAgentAvailability}
-                    className="absolute -right-0.5 -bottom-0.5"
+        {room.channel ? null : (
+          <>
+            {/* Avatar + name chip; the avatar button covers the whole chip and
+                opens the Agent or Room page in the side panel, collapsing only
+                when that page is already active. */}
+            <div
+              className="relative flex h-8 min-w-0 max-w-full items-center gap-2 rounded-full bg-app-surface pl-1 pr-3 shadow-outline transition-colors duration-150 hover:bg-app-hover"
+              title={room.name}
+            >
+              <button
+                type="button"
+                aria-expanded={detailsOpen}
+                aria-label={t(
+                  detailsOpen
+                    ? roomSurfaceMessages.closeDetails
+                    : roomSurfaceMessages.openDetails,
+                  { name: room.name },
+                )}
+                className="flex shrink-0 items-center justify-center rounded-full after:absolute after:inset-0 after:rounded-full after:content-[''] focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:outline-app-focus"
+                data-voice-close={detailsOpen || undefined}
+                onClick={() => {
+                  if (detailsOpen) onTogglePanel();
+                  else if (headerPeer) onOpenAgent(headerPeer.id);
+                  else onOpenSettings();
+                }}
+              >
+                {headerPeer ? (
+                  <span className="relative block">
+                    <ActorAvatar
+                      actorId={headerPeer.id}
+                      kind="agent"
+                      name={room.name}
+                      size="xs"
+                    />
+                    {directAgent && directAgentAvailability ? (
+                      <AgentStatusDot
+                        availability={directAgentAvailability}
+                        className="absolute -right-0.5 -bottom-0.5"
+                      />
+                    ) : null}
+                  </span>
+                ) : (
+                  <RoomAvatar
+                    members={members.map((member) => member.actor)}
+                    size="header"
                   />
-                ) : null}
+                )}
+              </button>
+              <h1
+                aria-label={room.name}
+                className="pointer-events-none min-w-0 max-w-80 truncate text-sm leading-[18px] font-medium text-foreground [[data-desktop-shell]_&]:max-w-56"
+              >
+                {room.name}
+              </h1>
+            </div>
+            {isDirectRoom && room.direct_peer_active === false ? (
+              <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground">
+                {t(roomSurfaceMessages.roomDeleted)}
               </span>
-            ) : (
-              <RoomAvatar
-                members={members.map((member) => member.actor)}
-                size="header"
-              />
-            )}
-          </button>
-          <h1
-            aria-label={room.name}
-            className="pointer-events-none min-w-0 max-w-80 truncate text-sm leading-[18px] font-medium text-foreground [[data-desktop-shell]_&]:max-w-56"
-          >
-            {room.name}
-          </h1>
-        </div>
-        {isDirectRoom && room.direct_peer_active === false ? (
-          <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground">
-            {t(roomSurfaceMessages.roomDeleted)}
-          </span>
-        ) : null}
-        {isArchived ? (
-          <span
-            className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground"
-            data-testid="room-header-archived-badge"
-          >
-            {t(roomSurfaceMessages.roomArchived)}
-          </span>
-        ) : null}
+            ) : null}
+            {isArchived ? (
+              <span
+                className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground"
+                data-testid="room-header-archived-badge"
+              >
+                {t(roomSurfaceMessages.roomArchived)}
+              </span>
+            ) : null}
+          </>
+        )}
       </div>
       <div
         className={cn(

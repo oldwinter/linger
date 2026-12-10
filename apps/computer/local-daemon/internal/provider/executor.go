@@ -178,6 +178,12 @@ type Executor struct {
 	// DesktopBridgeSocket is the active Desktop <-> Daemon Unix control socket
 	// path, blocked from sandboxed Runtime subprocesses.
 	DesktopBridgeSocket string
+	// UIFeaturesJSON holds the canonical JSON-encoded rollout toggles from
+	// computerconfig.UIFeatures.EncodeJSON() forwarded to the managed Pi extension.
+	UIFeaturesJSON string
+	// DisableMicroPrefix reverts the Daemon's local Pi compact skill-index
+	// cutoff back to 16K when the micro_prefix rollout flag is off.
+	DisableMicroPrefix bool
 	// QuotaCooldown tracks account-level quota cooldowns for single-account
 	// subscription runtimes so burst dispatches fail fast during cooldown.
 	QuotaCooldown *QuotaCooldownTracker
@@ -962,6 +968,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			StopHook:              stopHook,
 			CodexPermissionHook:   codexHook,
 			ShellTextHook:         e.ShellTextHook,
+			UIFeaturesJSON:        e.UIFeaturesJSON,
+			DisableMicroPrefix:    e.DisableMicroPrefix,
 			RuntimeHome:           runtimeHomePath,
 			Dir:                   spec.WorkingDirectory,
 			SharedTaskLink:        permission.CodexTaskLink{Path: spec.SharedTask.WritableTaskLink, Target: spec.SharedTask.WritableTaskRoot},

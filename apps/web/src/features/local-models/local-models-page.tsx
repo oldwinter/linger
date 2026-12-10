@@ -44,6 +44,12 @@ import {
   tenantAgentsQueryOptions,
 } from "@/features/rooms/room-queries";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import {
+  SettingsPage,
+  SettingsPageHeader,
+  settingsCardClassName,
+  settingsSurfaceClassName,
+} from "@/features/settings/settings-ui";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -278,8 +284,8 @@ export function ModelsPage() {
 
   return (
     // Keeps its content's height so the Settings viewport scrolls it instead
-    // of squeezing the cards inside; Settings owns the main landmark.
-    <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col pb-10">
+    // of squeezing the cards inside.
+    <SettingsPage>
       {sharedId ? (
         <ComputerModels
           computerId={sharedId}
@@ -312,7 +318,7 @@ export function ModelsPage() {
         />
       ) : (
         <>
-          <h1 className="text-2xl text-foreground">{t(m.title)}</h1>
+          <SettingsPageHeader title={t(m.title)} />
           <EmptyState title={t(m.noComputersTitle)}>
             <RichMessage
               message={m.noComputersBody}
@@ -325,7 +331,7 @@ export function ModelsPage() {
           </EmptyState>
         </>
       )}
-    </div>
+    </SettingsPage>
   );
 }
 
@@ -369,7 +375,10 @@ function EmptyState({
   return (
     <section
       aria-label={title}
-      className="mt-6 flex flex-col items-center rounded-2xl bg-card px-6 py-14 text-center shadow-outline"
+      className={cn(
+        settingsSurfaceClassName,
+        "mt-6 flex flex-col items-center px-6 py-14 text-center",
+      )}
     >
       <span className="flex size-12 items-center justify-center rounded-xl bg-muted/65 text-foreground/65">
         <EmptyModelMark />
@@ -431,7 +440,7 @@ function ModelsLoadingSkeleton({ label }: { label: string }) {
       role="status"
     >
       <span className="sr-only">{label}</span>
-      <div className="divide-y divide-border/55 overflow-hidden rounded-2xl bg-card shadow-outline">
+      <div className={cn(settingsCardClassName, "overflow-hidden")}>
         {[0, 1, 2].map((index) => (
           <div className="flex items-center gap-3 px-4 py-3" key={index}>
             <Skeleton className="size-8 shrink-0 rounded-lg" />
@@ -933,38 +942,38 @@ function ComputerModels({
           {null}
         </ModalDialog>
       ) : null}
-      <header className="flex flex-wrap items-start justify-between gap-3 sm:gap-4">
-        <div className="min-w-48 flex-1">
-          <h1 className="text-2xl text-foreground">{t(m.title)}</h1>
-        </div>
-        {computerPicker || showHeaderUtilities ? (
-          <div className="flex flex-wrap items-center gap-2 pt-0.5">
-            {computerPicker}
-            {showHeaderUtilities && canRecheck ? (
-              <Button
-                loading={refresh.isPending}
-                onClick={recheckMemory}
-                size="compact"
-                tone="ghost"
-              >
-                {refresh.isPending ? null : (
-                  <Icon icon={RefreshIcon} size={14} />
-                )}
-                {t(m.recheckMemory)}
-              </Button>
-            ) : null}
-            {showHeaderUtilities ? (
-              <Button
-                onClick={() => setDialog({ kind: "advanced" })}
-                size="compact"
-                tone="subtle"
-              >
-                {t(m.details)}
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
-      </header>
+      <SettingsPageHeader
+        actions={
+          computerPicker || showHeaderUtilities ? (
+            <>
+              {computerPicker}
+              {showHeaderUtilities && canRecheck ? (
+                <Button
+                  loading={refresh.isPending}
+                  onClick={recheckMemory}
+                  size="compact"
+                  tone="ghost"
+                >
+                  {refresh.isPending ? null : (
+                    <Icon icon={RefreshIcon} size={14} />
+                  )}
+                  {t(m.recheckMemory)}
+                </Button>
+              ) : null}
+              {showHeaderUtilities ? (
+                <Button
+                  onClick={() => setDialog({ kind: "advanced" })}
+                  size="compact"
+                  tone="subtle"
+                >
+                  {t(m.details)}
+                </Button>
+              ) : null}
+            </>
+          ) : null
+        }
+        title={t(m.title)}
+      />
 
       {status || showTabsSkeleton ? (
         <div
@@ -1003,267 +1012,271 @@ function ComputerModels({
           </div>
         </div>
       ) : null}
-      {source.isError && !switcher.failure && !offline ? (
-        <div className="mt-4">
-          <FormFeedback tone="danger">
-            <span className="flex flex-wrap items-center gap-2">
-              <span>
-                {modelSourceReadErrorCopy(
-                  source.error instanceof TeamHubError
-                    ? source.error.code
-                    : undefined,
-                  t,
-                )}
-              </span>
-              <button
-                className="font-medium underline underline-offset-2 disabled:opacity-50"
-                disabled={source.isFetching}
-                onClick={() => void source.refetch()}
-                type="button"
-              >
-                {t(source.isFetching ? m.retrying : commonMessages.retry)}
-              </button>
-            </span>
-          </FormFeedback>
-        </div>
-      ) : null}
-      {switcher.failure ? (
-        <div className="mt-4">
-          <FormFeedback tone="danger">{switcher.failure}</FormFeedback>
-        </div>
-      ) : null}
-      {refreshError ? (
-        <div className="mt-4">
-          <FormFeedback tone="danger">
-            {actionErrorCopy(refreshError, t)}
-          </FormFeedback>
-        </div>
-      ) : null}
-      {switching ? (
-        <p
-          className="mt-4 flex items-center gap-2 text-sm text-muted-foreground"
-          role="status"
-        >
-          <Spinner size={14} />
-          {t(m.switchingComputer, { computer: computerName })}
-        </p>
-      ) : null}
-      {feedback}
-      {gatewayRestored ? (
-        <div className="mt-4">
-          <FormFeedback tone="success">
-            {t(magpieGatewayMessages.restoredNotice)}
-          </FormFeedback>
-        </div>
-      ) : null}
-      {promoteGatewayBanner ? (
-        <MagpieGatewayCard
-          computerId={computerId}
-          computerName={computerName}
-          isLocalDesktop={isLocalDesktop}
-          offline={offline}
-          onRestored={() => setGatewayRestored(true)}
-          onSwitchToLocal={
-            shownTab === "local" ? undefined : () => changeTab("local")
-          }
-          onTakenOver={() => setGatewayRestored(false)}
-          placement="banner"
-          tenantId={tenantId}
-          view={gatewayView}
-          viewerIsOwner={hasOwnedSource}
-        />
-      ) : null}
-      {status && shownTab === "subscription" ? (
-        <>
-          {offline && view ? (
-            <Notice>
-              <OfflineMessage
-                lastSeenAt={view.computer?.last_seen_at}
-                messages={[m.offlineByok, m.offlineByokLastSeen]}
-                name={view.computer?.display_name || computerName}
-                tenantId={tenantId}
-              />
-            </Notice>
-          ) : null}
-          <SubscriptionPanel
-            agents={source.data?.agents}
-            computer={computer}
-            computerName={computerName}
-            disabled={switching || offline}
-            footerSlot={
-              showByokGatewayOnboarding ? (
-                <MagpieSubscriptionEntry
-                  disabled={switching || offline}
-                  onOpenGuide={() => changeTab("byok")}
-                />
-              ) : magpieActive && !showByokTab ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-muted-foreground">
-                  <span>{t(m.magpieDirectByokEntry)}</span>
-                  <button
-                    className="font-medium text-app-link underline-offset-2 hover:underline disabled:pointer-events-none disabled:opacity-50"
-                    disabled={switching || offline}
-                    onClick={() => changeTab("byok")}
-                    type="button"
-                  >
-                    {t(m.magpieDirectByokAction)}
-                  </button>
-                </div>
-              ) : null
-            }
-            magpieActive={magpieActive}
-            magpieTakenOverRuntimes={magpieTakenOverRuntimes}
-            offline={offline}
-            status={status}
-            switcher={switcher}
-            tenantId={tenantId}
-          />
-        </>
-      ) : null}
-      {status && (shownTab === "byok" || byokVisited) ? (
-        <div hidden={shownTab !== "byok"}>
-          {shownTab === "byok" && offline && view ? (
-            <Notice>
-              <OfflineMessage
-                lastSeenAt={view.computer?.last_seen_at}
-                messages={[m.offlineByok, m.offlineByokLastSeen]}
-                name={view.computer?.display_name || computerName}
-                tenantId={tenantId}
-              />
-            </Notice>
-          ) : null}
-          {shownTab === "byok" && magpieActive ? (
-            <div className="mt-5">
-              <FormFeedback tone="info">
-                {magpieTakenOverRuntimeLabels.length > 0
-                  ? t(m.byokMagpieActiveNotice, {
-                      runtimes: joinList(magpieTakenOverRuntimeLabels, t),
-                    })
-                  : t(m.byokMagpieActiveNoticeGeneric)}
-              </FormFeedback>
-            </div>
-          ) : shownTab === "byok" && magpieReadyNotActive ? (
-            <div className="mt-5">
-              <FormFeedback tone="info">
-                {t(m.byokMagpieReadyNotice)}
-              </FormFeedback>
-            </div>
-          ) : shownTab === "byok" && status.mode === "subscription" ? (
-            <div className="mt-6">
-              <FormFeedback tone="info">
-                {t(m.subscriptionNotice, {
-                  runtime: modelSourceRuntimeLabels[status.runtime],
-                })}
-              </FormFeedback>
-            </div>
-          ) : null}
-          {shownTab === "byok" && showByokGatewayOnboarding ? (
-            <MagpieGatewayCard
-              computerId={computerId}
-              computerName={computerName}
-              isLocalDesktop={isLocalDesktop}
-              offline={offline}
-              onRestored={() => setGatewayRestored(true)}
-              onSwitchToLocal={() => changeTab("local")}
-              onTakenOver={() => setGatewayRestored(false)}
-              placement="byok"
-              tenantId={tenantId}
-              view={gatewayView}
-              viewerIsOwner={hasOwnedSource}
-            />
-          ) : null}
-          <ByokPanel
-            collapsibleManual={gatewaySupported}
-            computerId={computerId}
-            disabled={switching || offline}
-            draft={activeByokDraft}
-            key={byokDraftKey}
-            onDraftChange={(next) =>
-              setByokDraftState(
-                next ? { draft: next, key: byokDraftKey } : null,
-              )
-            }
-            status={status}
-            switcher={switcher}
-            tenantId={tenantId}
-            visible={shownTab === "byok"}
-          />
-        </div>
-      ) : null}
-      {status &&
-      (shownTab === "byok" || shownTab === "subscription") ? null : view ? (
-        <>
-          <LocalModelsKitUpdateBanner
-            computerId={computerId}
-            offline={offline}
-            tenantId={tenantId}
-          />
-          {status?.mode === "subscription" && !magpieActive ? (
-            <div className="mt-5">
-              <FormFeedback tone="info">
-                {t(m.subscriptionNotice, {
-                  runtime: modelSourceRuntimeLabels[status.runtime],
-                })}
-              </FormFeedback>
-            </div>
-          ) : null}
-          <Library
-            blocker={blocker}
-            computer={computer}
-            dialog={dialog}
-            isLocalDesktop={isLocalDesktop}
-            modelSourceUnavailable={modelSourceUnavailable}
-            offline={offline}
-            onLocalModelIntent={() => triggerPiPrewarm("local")}
-            onRefresh={recheckMemory}
-            onSwitchToByok={status ? () => changeTab("byok") : undefined}
-            onUseForAgents={(modelId) => {
-              triggerPiPrewarm("local");
-              switcher.request({ local_model_id: modelId, mode: "local" });
-            }}
-            rechecking={refresh.isPending}
-            setDialog={setDialog}
-            status={status}
-            switching={switching}
-            switchingModelId={
-              switcher.pending?.mode === "local"
-                ? switcher.pending.local_model_id
-                : undefined
-            }
-            tenantId={tenantId}
-            view={view}
-          />
-        </>
-      ) : query.isError ? (
-        <EmptyState
-          action={
-            <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
-              {onOpenDefaultComputer ? (
-                <Button
-                  onClick={onOpenDefaultComputer}
-                  size="compact"
-                  tone="primary"
+      {/* Everything under the tabs starts at one offset and keeps one rhythm,
+          so switching tabs never moves the first block. */}
+      <div className="mt-5 flex min-w-0 flex-col gap-5 *:mt-0">
+        {source.isError && !switcher.failure && !offline ? (
+          <div className="mt-4">
+            <FormFeedback tone="danger">
+              <span className="flex flex-wrap items-center gap-2">
+                <span>
+                  {modelSourceReadErrorCopy(
+                    source.error instanceof TeamHubError
+                      ? source.error.code
+                      : undefined,
+                    t,
+                  )}
+                </span>
+                <button
+                  className="font-medium underline underline-offset-2 disabled:opacity-50"
+                  disabled={source.isFetching}
+                  onClick={() => void source.refetch()}
+                  type="button"
                 >
-                  {defaultComputerName
-                    ? t(m.openComputer, { name: defaultComputerName })
-                    : t(m.openMyComputers)}
+                  {t(source.isFetching ? m.retrying : commonMessages.retry)}
+                </button>
+              </span>
+            </FormFeedback>
+          </div>
+        ) : null}
+        {switcher.failure ? (
+          <div className="mt-4">
+            <FormFeedback tone="danger">{switcher.failure}</FormFeedback>
+          </div>
+        ) : null}
+        {refreshError ? (
+          <div className="mt-4">
+            <FormFeedback tone="danger">
+              {actionErrorCopy(refreshError, t)}
+            </FormFeedback>
+          </div>
+        ) : null}
+        {switching ? (
+          <p
+            className="mt-4 flex items-center gap-2 text-sm text-muted-foreground"
+            role="status"
+          >
+            <Spinner size={14} />
+            {t(m.switchingComputer, { computer: computerName })}
+          </p>
+        ) : null}
+        {feedback}
+        {gatewayRestored ? (
+          <div className="mt-4">
+            <FormFeedback tone="success">
+              {t(magpieGatewayMessages.restoredNotice)}
+            </FormFeedback>
+          </div>
+        ) : null}
+        {promoteGatewayBanner ? (
+          <MagpieGatewayCard
+            computerId={computerId}
+            computerName={computerName}
+            isLocalDesktop={isLocalDesktop}
+            offline={offline}
+            onRestored={() => setGatewayRestored(true)}
+            onSwitchToLocal={
+              shownTab === "local" ? undefined : () => changeTab("local")
+            }
+            onTakenOver={() => setGatewayRestored(false)}
+            placement="banner"
+            tenantId={tenantId}
+            view={gatewayView}
+            viewerIsOwner={hasOwnedSource}
+          />
+        ) : null}
+        {status && shownTab === "subscription" ? (
+          <>
+            {offline && view ? (
+              <Notice>
+                <OfflineMessage
+                  lastSeenAt={view.computer?.last_seen_at}
+                  messages={[m.offlineByok, m.offlineByokLastSeen]}
+                  name={view.computer?.display_name || computerName}
+                  tenantId={tenantId}
+                />
+              </Notice>
+            ) : null}
+            <SubscriptionPanel
+              agents={source.data?.agents}
+              computer={computer}
+              computerName={computerName}
+              disabled={switching || offline}
+              footerSlot={
+                showByokGatewayOnboarding ? (
+                  <MagpieSubscriptionEntry
+                    disabled={switching || offline}
+                    onOpenGuide={() => changeTab("byok")}
+                  />
+                ) : magpieActive && !showByokTab ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-muted-foreground">
+                    <span>{t(m.magpieDirectByokEntry)}</span>
+                    <button
+                      className="font-medium text-app-link underline-offset-2 hover:underline disabled:pointer-events-none disabled:opacity-50"
+                      disabled={switching || offline}
+                      onClick={() => changeTab("byok")}
+                      type="button"
+                    >
+                      {t(m.magpieDirectByokAction)}
+                    </button>
+                  </div>
+                ) : null
+              }
+              magpieActive={magpieActive}
+              magpieTakenOverRuntimes={magpieTakenOverRuntimes}
+              offline={offline}
+              status={status}
+              switcher={switcher}
+              tenantId={tenantId}
+            />
+          </>
+        ) : null}
+        {status && (shownTab === "byok" || byokVisited) ? (
+          <div hidden={shownTab !== "byok"}>
+            {shownTab === "byok" && offline && view ? (
+              <Notice>
+                <OfflineMessage
+                  lastSeenAt={view.computer?.last_seen_at}
+                  messages={[m.offlineByok, m.offlineByokLastSeen]}
+                  name={view.computer?.display_name || computerName}
+                  tenantId={tenantId}
+                />
+              </Notice>
+            ) : null}
+            {shownTab === "byok" && magpieActive ? (
+              <div className="mt-5">
+                <FormFeedback tone="info">
+                  {magpieTakenOverRuntimeLabels.length > 0
+                    ? t(m.byokMagpieActiveNotice, {
+                        runtimes: joinList(magpieTakenOverRuntimeLabels, t),
+                      })
+                    : t(m.byokMagpieActiveNoticeGeneric)}
+                </FormFeedback>
+              </div>
+            ) : shownTab === "byok" && magpieReadyNotActive ? (
+              <div className="mt-5">
+                <FormFeedback tone="info">
+                  {t(m.byokMagpieReadyNotice)}
+                </FormFeedback>
+              </div>
+            ) : shownTab === "byok" && status.mode === "subscription" ? (
+              <div className="mt-6">
+                <FormFeedback tone="info">
+                  {t(m.subscriptionNotice, {
+                    runtime: modelSourceRuntimeLabels[status.runtime],
+                  })}
+                </FormFeedback>
+              </div>
+            ) : null}
+            {shownTab === "byok" && showByokGatewayOnboarding ? (
+              <MagpieGatewayCard
+                computerId={computerId}
+                computerName={computerName}
+                isLocalDesktop={isLocalDesktop}
+                offline={offline}
+                onRestored={() => setGatewayRestored(true)}
+                onSwitchToLocal={() => changeTab("local")}
+                onTakenOver={() => setGatewayRestored(false)}
+                placement="byok"
+                tenantId={tenantId}
+                view={gatewayView}
+                viewerIsOwner={hasOwnedSource}
+              />
+            ) : null}
+            <ByokPanel
+              collapsibleManual={gatewaySupported}
+              computerId={computerId}
+              disabled={switching || offline}
+              draft={activeByokDraft}
+              key={byokDraftKey}
+              onDraftChange={(next) =>
+                setByokDraftState(
+                  next ? { draft: next, key: byokDraftKey } : null,
+                )
+              }
+              status={status}
+              switcher={switcher}
+              tenantId={tenantId}
+              visible={shownTab === "byok"}
+            />
+          </div>
+        ) : null}
+        {status &&
+        (shownTab === "byok" || shownTab === "subscription") ? null : view ? (
+          <>
+            <LocalModelsKitUpdateBanner
+              computerId={computerId}
+              offline={offline}
+              tenantId={tenantId}
+            />
+            {status?.mode === "subscription" && !magpieActive ? (
+              <div className="mt-5">
+                <FormFeedback tone="info">
+                  {t(m.subscriptionNotice, {
+                    runtime: modelSourceRuntimeLabels[status.runtime],
+                  })}
+                </FormFeedback>
+              </div>
+            ) : null}
+            <Library
+              blocker={blocker}
+              computer={computer}
+              dialog={dialog}
+              isLocalDesktop={isLocalDesktop}
+              modelSourceUnavailable={modelSourceUnavailable}
+              offline={offline}
+              onLocalModelIntent={() => triggerPiPrewarm("local")}
+              onRefresh={recheckMemory}
+              onSwitchToByok={status ? () => changeTab("byok") : undefined}
+              onUseForAgents={(modelId) => {
+                triggerPiPrewarm("local");
+                switcher.request({ local_model_id: modelId, mode: "local" });
+              }}
+              rechecking={refresh.isPending}
+              setDialog={setDialog}
+              status={status}
+              switching={switching}
+              switchingModelId={
+                switcher.pending?.mode === "local"
+                  ? switcher.pending.local_model_id
+                  : undefined
+              }
+              tenantId={tenantId}
+              view={view}
+            />
+          </>
+        ) : query.isError ? (
+          <EmptyState
+            action={
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
+                {onOpenDefaultComputer ? (
+                  <Button
+                    onClick={onOpenDefaultComputer}
+                    size="compact"
+                    tone="primary"
+                  >
+                    {defaultComputerName
+                      ? t(m.openComputer, { name: defaultComputerName })
+                      : t(m.openMyComputers)}
+                  </Button>
+                ) : null}
+                <Button onClick={() => void query.refetch()} size="compact">
+                  {t(commonMessages.tryAgain)}
                 </Button>
-              ) : null}
-              <Button onClick={() => void query.refetch()} size="compact">
-                {t(commonMessages.tryAgain)}
-              </Button>
-            </div>
-          }
-          title={
-            displayName === undefined
-              ? t(m.loadFailedTitleThisComputer)
-              : t(m.loadFailedTitle, { name: displayName })
-          }
-        >
-          {actionErrorCopy(queryErrorCode, t)}
-        </EmptyState>
-      ) : (
-        <ModelsLoadingSkeleton label={t(m.loadingModels)} />
-      )}
+              </div>
+            }
+            title={
+              displayName === undefined
+                ? t(m.loadFailedTitleThisComputer)
+                : t(m.loadFailedTitle, { name: displayName })
+            }
+          >
+            {actionErrorCopy(queryErrorCode, t)}
+          </EmptyState>
+        ) : (
+          <ModelsLoadingSkeleton label={t(m.loadingModels)} />
+        )}
+      </div>
     </>
   );
 }
@@ -2525,7 +2538,7 @@ function Library({
                   <h2 className="px-1 text-xs font-medium text-muted-foreground">
                     {t(m.sectionMyModels)}
                   </h2>
-                  <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card shadow-sm">
+                  <div className={cn(settingsCardClassName, "overflow-hidden")}>
                     {sections.myModels.map((group) => renderModelGroup(group))}
                   </div>
                 </div>
@@ -2539,7 +2552,9 @@ function Library({
                   </h2>
                   {spotlightNode}
                   {marketGroups.length > 0 ? (
-                    <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card shadow-sm">
+                    <div
+                      className={cn(settingsCardClassName, "overflow-hidden")}
+                    >
                       {marketGroups.map((group) => renderModelGroup(group))}
                     </div>
                   ) : null}
@@ -2564,7 +2579,12 @@ function Library({
                         })}
                       </button>
                       <AutoHeight open={blockedOpen}>
-                        <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card shadow-sm">
+                        <div
+                          className={cn(
+                            settingsCardClassName,
+                            "overflow-hidden",
+                          )}
+                        >
                           {blockedGroups.map((group) =>
                             renderModelGroup(group),
                           )}

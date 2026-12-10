@@ -82,6 +82,7 @@ export function RoomChatTimelineSection({
     voiceLiveDraft,
     voiceLiveReplies,
   } = state;
+  const isChannelRoom = Boolean(room.channel);
   const [asOf, setAsOf] = useState<string>();
   const [workItemInspection, setWorkItemInspection] = useState<{
     item: TeamHubWorkItem;
@@ -313,31 +314,33 @@ export function RoomChatTimelineSection({
         scopeKey={dock.scopeKey}
         terminalNotice={terminalNotice}
         waitingDecisionSince={dock.waitingDecisionSince}
-        mentionableActorIds={mentionableActorIds}
+        mentionableActorIds={isChannelRoom ? undefined : mentionableActorIds}
         memberActorIds={memberActorIds}
         onCancel={delivery.cancelMessage}
         onCardDecision={actions.timelineActions.onCardDecision}
         onCloseLinkedSource={navigation.closeLinkedMessage}
-        onToggleReaction={conversation.toggleReaction}
+        onToggleReaction={
+          isChannelRoom ? undefined : conversation.toggleReaction
+        }
         onTogglePin={conversation.togglePin}
         pinnedMessageIds={conversation.pinnedMessageIds}
         actorKinds={actions.actorKinds}
         onCreateIssueMessage={setCreateIssueMessage}
         onForkToSideChat={onForkToSideChat}
         onForwardMessage={setForwardMessage}
-        onMentionAuthor={interactions.mentionAuthor}
+        onMentionAuthor={isChannelRoom ? undefined : interactions.mentionAuthor}
         onOpenMessageFile={navigation.openMessageFile}
         onOpenArtifact={navigation.previewArtifact}
         onOpenProfile={actions.openActorProfile}
         onOpenAgentActivity={onOpenAgentActivity}
         onOpenDirectChat={actions.openDirectChat}
         onOpenUrl={actions.timelineActions.onOpenUrl}
-        onOpenThread={navigation.openThread}
-        onReply={interactions.replyToMessage}
+        onOpenThread={isChannelRoom ? undefined : navigation.openThread}
+        onReply={isChannelRoom ? undefined : interactions.replyToMessage}
         onReplyWithQuote={
           // A structured reply already stages the same Message as context, so
           // the quote action steps aside rather than stacking a second strip.
-          interactions.selectedContextMessages.length
+          isChannelRoom || interactions.selectedContextMessages.length
             ? undefined
             : interactions.stageQuoteReply
         }

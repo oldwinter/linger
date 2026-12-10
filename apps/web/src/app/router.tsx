@@ -1033,6 +1033,14 @@ function createSettingsRoute(): RouteObject {
       },
       { lazy: lazySettingsRoute("computers"), path: "computers" },
       {
+        lazy: async () => ({
+          Component: (
+            await import("@/features/settings/channels-settings-page")
+          ).ChannelsSettingsPage,
+        }),
+        path: "channels",
+      },
+      {
         lazy: lazySettingsRoute("models"),
         // Connector provider keys live on Connectors; a `?tab=keys` link lands there.
         loader: openServicesForKeysTab,

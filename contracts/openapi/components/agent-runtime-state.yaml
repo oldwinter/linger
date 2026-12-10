@@ -377,6 +377,8 @@ components:
           description: >-
             Origin Message ID in the parent Direct Room when this Side Chat was
             forked from a specific Message. Omitted otherwise.
+        room_channel:
+          $ref: "./domain.yaml#/components/schemas/RoomChannel"
         task_skills:
           type: array
           description: Skill pointers frozen for an AlterEgo's Task generation.
