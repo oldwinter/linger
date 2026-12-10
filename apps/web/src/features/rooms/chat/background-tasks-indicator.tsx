@@ -177,7 +177,9 @@ export function BackgroundTasksPopover({
           const subtitle =
             task.latest_summary?.trim() ||
             task.assignee_name?.trim() ||
-            (isWaiting ? t(m.taskStatusWaitingApproval) : t(m.taskRunning));
+            (isWaiting
+              ? t(m.taskStatusWaitingApproval)
+              : t(m.taskStatusRunning));
 
           return (
             <li
