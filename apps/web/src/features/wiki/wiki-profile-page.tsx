@@ -337,24 +337,28 @@ export function WikiProfilePage() {
           aria-label={t(m.profileDetails)}
           className="wiki-profile-infobox xl:sticky xl:top-6 xl:order-2"
         >
-          <h2 className="wiki-profile-infobox-title">{person.name}</h2>
-          <div className="wiki-profile-infobox-avatar flex justify-center px-4 py-4">
-            {person.avatar_image ? (
-              <img
-                alt={t(commonMessages.avatar, { name: person.name })}
-                className="size-24 rounded-lg object-cover"
-                src={person.avatar_image}
-              />
-            ) : (
-              <ActorAvatar
-                actorId={actorId}
-                kind="human"
-                name={person.name}
-                size="lg"
-              />
-            )}
+          <div className="flex items-center gap-3 border-b border-border px-4 py-3.5">
+            <div className="wiki-profile-infobox-avatar shrink-0">
+              {person.avatar_image ? (
+                <img
+                  alt={t(commonMessages.avatar, { name: person.name })}
+                  className="size-10 rounded-lg object-cover"
+                  src={person.avatar_image}
+                />
+              ) : (
+                <ActorAvatar
+                  actorId={actorId}
+                  kind="human"
+                  name={person.name}
+                  size="md"
+                />
+              )}
+            </div>
+            <h2 className="wiki-profile-infobox-title min-w-0 truncate">
+              {person.name}
+            </h2>
           </div>
-          <dl>
+          <dl className="divide-y divide-border/70">
             {details.map((detail) => (
               <div className="wiki-profile-infobox-row" key={detail.key}>
                 <dt>{t(detail.label)}</dt>
@@ -440,8 +444,10 @@ export function WikiProfilePage() {
               title={t(m.gettingToKnowYou)}
             />
           ) : (
-            <div className="space-y-3">
-              <p className="text-sm text-app-muted">{t(m.profileEmpty)}</p>
+            <div className="space-y-4 rounded-xl border border-border bg-muted/25 p-6">
+              <p className="text-sm leading-relaxed text-app-muted">
+                {t(m.profileEmpty)}
+              </p>
               {sourcePicker.needsFirstSource ? (
                 <Button
                   tone="primary"

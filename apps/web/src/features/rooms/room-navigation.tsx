@@ -1162,7 +1162,7 @@ export function RoomNavigation({
     >
       <Icon className="shrink-0 opacity-80" icon={Search01Icon} size={13} />
       <span>{t(navigationMessages.search)}</span>
-      <kbd className="hidden font-sans text-[10px] text-app-subtle sm:inline">
+      <kbd className="hidden rounded border border-border bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] leading-none text-app-muted sm:inline-flex">
         {topBarSearchShortcut}
       </kbd>
     </button>

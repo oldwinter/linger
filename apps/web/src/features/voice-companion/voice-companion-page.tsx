@@ -1,10 +1,6 @@
 import { errorMessage } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import {
-  AudioWave01Icon,
-  HeadphonesIcon,
-  Shield01Icon,
-} from "@hugeicons/core-free-icons";
+import { AudioWave01Icon, HeadphonesIcon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInRouterContext, useParams, useSearchParams } from "react-router";
@@ -682,31 +678,30 @@ function VoiceCompanionPageContent({
   }
 
   return (
-    <div
-      className={`mx-auto flex w-full flex-col gap-5 px-4 py-6 sm:px-6 ${
-        showMeetingCoach ? "max-w-6xl" : "max-w-4xl"
-      }`}
-    >
+    <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-6 py-7 sm:px-8">
       {/* Top header */}
-      <header className="flex flex-wrap items-start justify-between gap-3 border-b border-app-border pb-4">
+      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-app-border pb-5">
         <div>
-          <h1 className="text-xl font-semibold text-app-ink">
+          <h1 className="text-2xl font-medium tracking-tight text-app-ink">
             {t(m.pageTitle)}
           </h1>
-          <p className="mt-1 text-sm text-app-muted">{t(m.pageSubtitle)}</p>
+          <p className="mt-1.5 text-sm text-app-muted">{t(m.pageSubtitle)}</p>
         </div>
         {allErrored ? (
           <StatusPill tone="danger">{t(m.serviceUnavailableBadge)}</StatusPill>
         ) : (
           <div
-            className="inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-2xl border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-1.5 text-xs font-medium text-(--app-status-success-text) sm:rounded-full sm:py-1"
+            className="inline-flex max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md border border-app-border bg-app-surface-soft px-2.5 py-1.5 text-xs text-app-muted"
             data-testid="local-only-privacy-badge"
           >
-            <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
-              <Icon className="shrink-0" icon={Shield01Icon} size={14} />
+            <span className="inline-flex shrink-0 items-center gap-1.5 font-medium text-app-ink whitespace-nowrap">
+              <span
+                aria-hidden="true"
+                className="size-1.5 shrink-0 rounded-full bg-app-success"
+              />
               <span>{t(m.localPrivacyBadge)}</span>
             </span>
-            <span className="min-w-0 opacity-75 [overflow-wrap:anywhere]">
+            <span className="min-w-0 text-app-muted [overflow-wrap:anywhere]">
               {t(m.localPrivacyDetail)}
             </span>
           </div>

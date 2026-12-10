@@ -525,7 +525,7 @@ export function WikiRefreshDiagnosticsBar({
 
           {sources && sources.deferred_samples.length > 0 ? (
             <div className="space-y-1.5">
-              <h3 className="text-[11px] font-semibold tracking-wide text-foreground uppercase">
+              <h3 className="text-xs font-medium text-foreground">
                 {t(m.diagPendingListTitle, {
                   shown: sources.deferred_samples.length,
                   total: Math.max(
@@ -580,7 +580,7 @@ export function WikiRefreshDiagnosticsBar({
 
           {sources && sources.excluded_samples.length > 0 ? (
             <div className="space-y-1.5">
-              <h3 className="text-[11px] font-semibold tracking-wide text-foreground uppercase">
+              <h3 className="text-xs font-medium text-foreground">
                 {t(m.diagExcludedListTitle, {
                   shown: sources.excluded_samples.length,
                   total: Math.max(

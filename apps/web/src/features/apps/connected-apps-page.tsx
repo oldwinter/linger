@@ -376,7 +376,9 @@ export function ConnectedAppsPage() {
     <main className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-background [scrollbar-gutter:stable]">
       <div className="workspace-file-browser">
         <DesktopBarTitle>
-          <h1 className="mb-5 text-2xl text-foreground">{t(m.title)}</h1>
+          <h1 className="mb-5 text-2xl font-medium tracking-tight text-foreground">
+            {t(m.title)}
+          </h1>
         </DesktopBarTitle>
         {apps.isPending || connections.isPending ? (
           <PageMessage busy>{t(m.loadingConnectors)}</PageMessage>
@@ -399,11 +401,8 @@ export function ConnectedAppsPage() {
           </div>
         ) : (
           <>
-            <div className="mb-3 flex flex-wrap items-center gap-2">
-              <label
-                className="select-pill h-8 min-h-8 min-w-0 flex-1 cursor-text pr-1.5 focus-within:ring-2 focus-within:ring-app-focus sm:max-w-xs"
-                style={{ height: "2rem" }}
-              >
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+              <label className="flex h-9 min-w-0 flex-1 cursor-text items-center gap-2 rounded-lg border border-border bg-card px-3 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40 sm:max-w-sm">
                 <Icon icon={Search01Icon} size={14} />
                 <input
                   aria-label={t(m.searchConnectors)}
@@ -429,7 +428,7 @@ export function ConnectedAppsPage() {
                 {searchQuery ? (
                   <button
                     aria-label={t(m.clearSearch)}
-                    className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                    className="flex size-7 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                     onClick={() => setSearchQuery("")}
                     type="button"
                   >
@@ -437,28 +436,9 @@ export function ConnectedAppsPage() {
                   </button>
                 ) : null}
               </label>
-            </div>
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-              <div
-                aria-label={t(m.connectorCategories)}
-                className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-                role="group"
-              >
-                {filters.map((item) => (
-                  <button
-                    aria-pressed={item.id === effectiveFilter}
-                    className="select-pill shrink-0"
-                    key={item.id}
-                    onClick={() => setFilter(item.id)}
-                    type="button"
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
               <label
                 className={cn(
-                  "inline-flex min-h-10 shrink-0 cursor-pointer select-none items-center gap-2 text-sm transition-colors duration-150 motion-reduce:transition-none md:min-h-9",
+                  "inline-flex min-h-10 shrink-0 cursor-pointer select-none items-center gap-2 text-xs font-medium transition-colors duration-150 motion-reduce:transition-none md:min-h-9",
                   connectedOnly
                     ? "text-foreground"
                     : "text-muted-foreground hover:text-foreground",
@@ -473,6 +453,33 @@ export function ConnectedAppsPage() {
                   type="checkbox"
                 />
               </label>
+            </div>
+            <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+              <div
+                aria-label={t(m.connectorCategories)}
+                className="flex min-w-0 flex-wrap items-center gap-1.5"
+                role="group"
+              >
+                {filters.map((item) => {
+                  const active = item.id === effectiveFilter;
+                  return (
+                    <button
+                      aria-pressed={active}
+                      className={cn(
+                        "inline-flex h-8 shrink-0 items-center rounded-md border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                        active
+                          ? "border-foreground bg-foreground text-background"
+                          : "border-transparent bg-muted/55 text-muted-foreground hover:bg-muted hover:text-foreground",
+                      )}
+                      key={item.id}
+                      onClick={() => setFilter(item.id)}
+                      type="button"
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
             {!showApps ? null : filteredApps ? (
               filteredApps.length ? (
@@ -507,12 +514,17 @@ export function ConnectedAppsPage() {
                     className="mb-7 last:mb-0"
                     key={group.id}
                   >
-                    <h2
-                      className="mb-2.5 text-[14px] font-medium text-muted-foreground"
-                      id={`connector-group-${group.id}`}
-                    >
-                      {t(group.title)}
-                    </h2>
+                    <div className="mb-3 flex items-center justify-between gap-2">
+                      <h2
+                        className="text-xs font-medium text-muted-foreground"
+                        id={`connector-group-${group.id}`}
+                      >
+                        {t(group.title)}
+                      </h2>
+                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                        {groupApps.length}
+                      </span>
+                    </div>
                     <div className={APP_GRID_CLASS}>
                       {groupApps.map(renderApp)}
                     </div>
@@ -692,8 +704,10 @@ function CatalogAppCard({
     <article
       aria-current={selected ? "true" : undefined}
       className={cn(
-        "flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl px-4 py-3 transition-colors duration-150 motion-reduce:transition-none",
-        selected ? "bg-muted" : "hover:bg-accent",
+        "flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border px-3.5 py-3 transition-colors duration-150 motion-reduce:transition-none",
+        selected
+          ? "border-border-hover bg-muted"
+          : "border-border bg-card hover:border-border-hover hover:bg-muted/35",
       )}
     >
       <button
@@ -702,7 +716,7 @@ function CatalogAppCard({
         onClick={onOpen}
         type="button"
       >
-        <span className="flex size-10 shrink-0 items-center justify-center text-foreground">
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted/45 text-foreground">
           <AppLogo
             appKey={app.key}
             name={app.display_name}

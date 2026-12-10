@@ -70,6 +70,13 @@ const STATE_LABELS: Record<WorkItemDashboardState, Message<string>> = {
   resolved: m.stateResolved,
 };
 
+const STATE_DOT_CLASS: Record<WorkItemDashboardState, string> = {
+  open: "bg-app-muted/60",
+  in_progress: "bg-app-info",
+  waiting: "bg-app-warning",
+  resolved: "bg-app-success",
+};
+
 function rowButtonClass(active: boolean) {
   return cn(
     workspaceNavRowClass,
@@ -298,12 +305,12 @@ export function WorkItemsSidebar({
           </div>
         </header>
 
-        <div className="space-y-4 pt-2">
+        <div className="space-y-5 pt-2">
           <section
             aria-label={t(vm.sidebarViewsHeading)}
             className="space-y-0.5"
           >
-            <h2 className="px-2 pb-1 text-xs font-medium text-app-muted">
+            <h2 className="px-2 pb-1.5 text-xs font-medium text-app-muted">
               {t(vm.sidebarViewsHeading)}
             </h2>
             {scopeRows.map((row) => {
@@ -336,7 +343,7 @@ export function WorkItemsSidebar({
             aria-label={t(vm.sidebarFocusHeading)}
             className="space-y-0.5"
           >
-            <h2 className="px-2 pb-1 text-xs font-medium text-app-muted">
+            <h2 className="px-2 pb-1.5 text-xs font-medium text-app-muted">
               {t(vm.sidebarFocusHeading)}
             </h2>
             {focusRows.map((row) => (
@@ -368,7 +375,7 @@ export function WorkItemsSidebar({
             aria-label={t(vm.sidebarStatusHeading)}
             className="space-y-0.5"
           >
-            <h2 className="px-2 pb-1 text-xs font-medium text-app-muted">
+            <h2 className="px-2 pb-1.5 text-xs font-medium text-app-muted">
               {t(vm.sidebarStatusHeading)}
             </h2>
             {WORK_ITEM_DASHBOARD_STATES.map((state) => {
@@ -387,6 +394,14 @@ export function WorkItemsSidebar({
                   }
                   type="button"
                 >
+                  <span
+                    aria-hidden="true"
+                    className="inline-flex size-4 shrink-0 items-center justify-center"
+                  >
+                    <span
+                      className={`size-1.5 rounded-full ${STATE_DOT_CLASS[state]}`}
+                    />
+                  </span>
                   <span className="min-w-0 flex-1 truncate">
                     {t(STATE_LABELS[state])}
                   </span>
@@ -403,7 +418,7 @@ export function WorkItemsSidebar({
               aria-label={t(vm.sidebarRoomsSection)}
               className="space-y-0.5"
             >
-              <h2 className="px-2 pb-1 text-xs font-medium text-app-muted">
+              <h2 className="px-2 pb-1.5 text-xs font-medium text-app-muted">
                 {t(vm.sidebarRoomsHeading)}
               </h2>
               <button

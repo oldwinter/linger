@@ -496,7 +496,7 @@ export function StudioMicroOffice({
   return (
     <section
       aria-label={t(m.tabFloor)}
-      className="live-studio-floor p-4 sm:p-5"
+      className="live-studio-floor"
       data-lane-mode={laneMode}
       data-lighting={effectiveLighting}
       data-testid="live-studio-floor"
@@ -504,16 +504,20 @@ export function StudioMicroOffice({
     >
       {/* Top studio bar: lighting mode, quota countdown, active status pills, handoff lane toggle, and Supervisor Whip */}
       <div
-        className="relative z-10 mb-14 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-app-surface/90 px-3.5 py-2.5 backdrop-blur-sm"
+        className="relative z-10 mb-14 flex flex-wrap items-center justify-between gap-3 rounded-t-xl border-b border-border bg-app-surface px-5 py-3"
         data-testid="live-studio-top-bar"
       >
         <div className="flex flex-wrap items-center gap-2">
-          <StatusPill tone={isNightQuota ? "warning" : "neutral"}>
-            <span className="inline-flex items-center gap-1.5">
-              <Icon icon={showMoonIcon ? Moon02Icon : Sun01Icon} size={13} />
-              <span>{lightingLabel}</span>
-            </span>
-          </StatusPill>
+          <span
+            className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium ${
+              isNightQuota
+                ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
+                : "border-border bg-app-surface-soft text-app-muted"
+            }`}
+          >
+            <Icon icon={showMoonIcon ? Moon02Icon : Sun01Icon} size={13} />
+            <span>{lightingLabel}</span>
+          </span>
 
           {isNightQuota ? (
             <QuotaWallCountdownBadge
@@ -627,7 +631,7 @@ export function StudioMicroOffice({
       </div>
 
       {/* Full-roster responsive workstation card grid + native-themed interactive handoff overlay */}
-      <div className="relative" ref={gridStageRef}>
+      <div className="relative px-5 pb-5" ref={gridStageRef}>
         <div
           className={`relative z-10 grid grid-cols-1 gap-3.5 sm:grid-cols-2 ${
             selectedActorId ? "2xl:grid-cols-3" : "lg:grid-cols-3"
@@ -779,7 +783,7 @@ function StudioAgentDeskCard({
         }
         aria-pressed={whipMode ? undefined : selected}
         className={`live-studio-desk group flex h-full min-w-0 w-full cursor-pointer flex-col gap-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-          hasQuickWhip ? "px-3.5 pt-3.5 pb-12" : "p-3.5"
+          hasQuickWhip ? "px-4 pt-4 pb-12" : "p-4"
         } ${selected ? "ring-2 ring-ring" : ""}`}
         data-actor-id={agent.actor_id}
         data-compacting={agent.compacting ? "true" : "false"}
@@ -954,12 +958,12 @@ function StudioAgentDeskCard({
               <span className="min-w-0 flex-1 truncate text-app-body">
                 {agent.activity_label}
               </span>
-              <span className="shrink-0 font-medium text-app-warning">
+              <span className="shrink-0 font-medium text-app-ink underline underline-offset-2">
                 {t(m.needsYouClickHint)}
               </span>
             </div>
           ) : (
-            <p className="truncate text-xs font-medium text-app-warning">
+            <p className="truncate text-xs font-medium text-app-ink underline underline-offset-2">
               {t(m.needsYouClickHint)}
             </p>
           )
@@ -1061,7 +1065,6 @@ function StudioAgentDeskCard({
                   className="live-studio-overdrive-badge"
                   data-testid="studio-overdrive-badge"
                 >
-                  <span aria-hidden="true">🔥</span>
                   <span>
                     {comboCount > 1
                       ? t(m.whipOverdriveComboBadge, { count: comboCount })

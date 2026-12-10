@@ -14,7 +14,6 @@ import {
   Note01Icon,
   RefreshIcon,
   ShieldCheckIcon,
-  SparklesIcon,
   Sun03Icon,
   Ticket02Icon,
 } from "@hugeicons/core-free-icons";
@@ -286,25 +285,34 @@ export function MomentsPage() {
 
   return (
     <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-surface">
-      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-5 py-6 sm:px-8 sm:py-8">
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-6 py-6 sm:px-8 sm:py-8">
         <PersonalPulseNav active="moments" tenantId={tenantId} />
 
         {/* Editorial Masthead */}
-        <header className="rounded-2xl border border-border bg-card p-6 shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <span className="inline-flex items-center gap-1.5 rounded-md bg-foreground px-2.5 py-1 text-[11px] font-medium text-background">
-                <Icon icon={Sun03Icon} size={13} />
+        <header className="flex flex-col gap-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                <Icon
+                  className="text-muted-foreground"
+                  icon={Sun03Icon}
+                  size={13}
+                />
                 {t(editionLabel(localEditionSlot))}
               </span>
               {edition ? (
-                <span className="text-xs text-muted-foreground">
-                  {formatEditorialDate(
-                    edition.generated_at,
-                    edition.reference_day,
-                    locale,
-                  )}
-                </span>
+                <>
+                  <span aria-hidden="true" className="text-border-hover">
+                    ·
+                  </span>
+                  <span>
+                    {formatEditorialDate(
+                      edition.generated_at,
+                      edition.reference_day,
+                      locale,
+                    )}
+                  </span>
+                </>
               ) : null}
             </div>
 
@@ -323,15 +331,15 @@ export function MomentsPage() {
             </Button>
           </div>
 
-          <div className="mt-5 flex flex-col gap-5">
+          <div className="flex flex-col gap-5">
             <div className="max-w-3xl">
-              <p className="text-xs font-medium tracking-wide text-muted-foreground">
+              <p className="text-xs font-medium text-muted-foreground">
                 {t(m.momentsTitle)}
               </p>
               {editionQuery.isPending && !edition ? (
                 <Skeleton className="mt-2 h-8 w-3/4 rounded-lg" />
               ) : (
-                <h1 className="mt-1.5 text-2xl font-medium tracking-tight text-foreground sm:text-[28px] sm:leading-[1.24]">
+                <h1 className="mt-1.5 font-slab text-2xl font-medium tracking-[-0.015em] text-foreground sm:text-[28px] sm:leading-[1.24]">
                   {edition
                     ? localizeEditionHeadline(edition, t)
                     : t(m.momentsTitle)}
@@ -355,7 +363,7 @@ export function MomentsPage() {
 
             {/* Architectural Stationery Telemetry Ledger */}
             {edition ? (
-              <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-3 lg:grid-cols-6">
+              <dl className="grid grid-cols-2 divide-y divide-border/70 border-y border-border sm:grid-cols-3 sm:divide-x sm:divide-y-0 lg:grid-cols-6">
                 <LedgerMetric
                   label={t(m.metricActiveGoals)}
                   value={edition.metrics.active_goals}
@@ -389,7 +397,7 @@ export function MomentsPage() {
         {pendingNeedsYouCount > 0 ? (
           <section
             aria-label={t(m.needsYouSpotlightTitle)}
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-5 py-3.5"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3"
           >
             <div className="flex items-center gap-3">
               <StatusPill tone="warning">
@@ -419,7 +427,7 @@ export function MomentsPage() {
         {/* Today's Top 3 Focus Strip */}
         <section aria-label={t(m.focusEyebrow)} className="flex flex-col gap-3">
           <div className="flex items-center justify-between">
-            <h2 className="text-xs font-medium tracking-wide text-muted-foreground">
+            <h2 className="text-xs font-medium text-muted-foreground">
               {t(m.focusEyebrow)}
             </h2>
           </div>
@@ -465,12 +473,12 @@ export function MomentsPage() {
               ))}
             </div>
           ) : (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-border bg-card/60 px-5 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-muted/25 px-5 py-4">
               <div>
                 <p className="text-sm font-medium text-foreground">
                   {t(m.focusEmptyTitle)}
                 </p>
-                <p className="mt-0.5 text-xs text-muted-foreground">
+                <p className="mt-1 text-xs text-muted-foreground">
                   {t(m.focusEmptyBody)}
                 </p>
               </div>
@@ -691,23 +699,23 @@ export function MomentsPage() {
                 })}
               </ol>
             ) : (
-              <div className="flex flex-col items-start gap-3 rounded-xl border border-dashed border-border bg-card/60 p-6">
+              <div className="flex flex-col items-start gap-3 rounded-xl border border-border bg-muted/25 p-6">
                 <p className="text-sm font-medium text-foreground">
                   {t(m.momentsEmptyTitle)}
                 </p>
                 <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
                   {t(m.momentsEmptyBody)}
                 </p>
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap gap-2 pt-1">
                   <Link
                     className={buttonClassName({
                       className: "rounded-lg",
                       size: "compact",
-                      tone: "primary",
+                      tone: "secondary",
                     })}
                     to={`/t/${encodeURIComponent(tenantId)}/ideas`}
                   >
-                    <Icon icon={SparklesIcon} size={13} />
+                    <Icon icon={Idea01Icon} size={13} />
                     {t(m.momentsEmptyCtaIdeas)}
                   </Link>
                   <Link
@@ -830,9 +838,9 @@ function LedgerMetric({
   readonly value: number;
 }) {
   return (
-    <div className="flex flex-col gap-0.5 bg-card px-3.5 py-2.5">
-      <dt className="truncate text-[11px] text-muted-foreground">{label}</dt>
-      <dd className="text-lg font-medium tabular-nums text-foreground">
+    <div className="flex flex-col gap-1.5 px-4 py-3 first:pl-0">
+      <dt className="truncate text-xs text-muted-foreground">{label}</dt>
+      <dd className="text-[22px] leading-none font-medium tracking-[-0.02em] tabular-nums text-foreground">
         {value}
       </dd>
     </div>

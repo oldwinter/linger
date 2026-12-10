@@ -352,31 +352,31 @@ export function LibraryDocumentsPage() {
             />
             <nav
               aria-label={t(m.libraryTimeViews)}
-              className="mb-5 flex flex-wrap items-center gap-2"
+              className="mb-6 flex flex-wrap items-center gap-2"
             >
               <Link
-                className="inline-flex min-h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex h-8 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 to={dayReviewPath(tenantId)}
               >
                 <Icon icon={Calendar03Icon} size={14} />
                 {t(m.thisDay)}
               </Link>
               <Link
-                className="inline-flex min-h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex h-8 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 to={libraryWeekPath(tenantId)}
               >
                 <Icon icon={Clock01Icon} size={14} />
                 {t(m.whatChangedThisWeek)}
               </Link>
               <Link
-                className="inline-flex min-h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex h-8 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 to={pinnedWidgetsPath(tenantId)}
               >
                 <Icon icon={PinIcon} size={14} />
                 {t(m.pinnedLiveCards)}
               </Link>
               <Link
-                className="inline-flex min-h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex h-8 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 to={`/t/${encodeURIComponent(tenantId)}/library/life-alchemy`}
               >
                 <Icon icon={Ticket02Icon} size={14} />

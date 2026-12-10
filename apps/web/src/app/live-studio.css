@@ -8,19 +8,18 @@
 
   position: relative;
   overflow: visible;
-  border-radius: var(--radius-2xl);
+  border-radius: var(--radius-xl);
   border: 1px solid var(--app-border);
   background-color: var(--app-surface);
   background-image: radial-gradient(
     circle at 1px 1px,
-    hsl(var(--town-foreground) / 0.06) 1px,
+    hsl(var(--town-foreground) / 0.05) 1px,
     transparent 0
   );
   background-size: 24px 24px;
   transition:
-    background-color 420ms var(--ease-town),
-    border-color 420ms var(--ease-town),
-    box-shadow 420ms var(--ease-town);
+    background-color 300ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 300ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Warm night-light ambience during quota cooldown (never jarring pitch black). */
@@ -69,22 +68,22 @@
 /* Tri-state handoff lane mode toggle (>= 36x36px touch target, native semantic tokens) */
 .live-studio-lane-toggle {
   display: inline-flex;
-  min-height: 36px;
-  min-width: 36px;
+  min-height: 32px;
+  min-width: 32px;
   align-items: center;
   gap: 6px;
-  border-radius: 9999px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--app-card-info-border);
   background: var(--app-card-info-surface);
-  padding: 0 12px;
+  padding: 0 10px;
   font-size: 12px;
   font-weight: 500;
   color: var(--app-card-info-text);
   cursor: pointer;
   transition:
-    background-color 180ms var(--ease-town),
-    border-color 180ms var(--ease-town),
-    color 180ms var(--ease-town);
+    background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .live-studio-lane-toggle:hover {
@@ -142,12 +141,7 @@
 
 .live-studio-desk[data-state="needs_you"] {
   border-color: var(--app-status-warning-border);
-  background: color-mix(
-    in srgb,
-    var(--app-surface) 94%,
-    hsl(var(--town-warning) / 0.12)
-  );
-  transform: translateY(-2px);
+  background: var(--app-surface);
 }
 
 .live-studio-desk[data-state="error"] {
@@ -156,9 +150,6 @@
 
 .live-studio-desk[data-state="waiting_quota"] {
   border-color: var(--app-status-warning-border);
-  box-shadow:
-    var(--town-shadow-sm),
-    0 0 24px -6px hsl(var(--town-warning) / 0.25);
 }
 
 .live-studio-desk[data-state="done"] {
@@ -190,10 +181,10 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 9999px;
-  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  padding: 2px 6px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.25;
   white-space: nowrap;
 }
@@ -715,35 +706,34 @@
 /* Toolbar Whip Mode toggle pill (>= 36px touch target) */
 .live-studio-whip-toggle {
   display: inline-flex;
-  min-height: 36px;
-  min-width: 36px;
+  min-height: 28px;
+  min-width: 28px;
   align-items: center;
   gap: 6px;
-  border-radius: 9999px;
-  border: 1px solid var(--app-border-strong);
-  background: var(--app-surface-soft);
-  padding: 0 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--app-border);
+  background: var(--app-surface);
+  padding: 0 10px;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--app-ink);
   cursor: pointer;
   white-space: nowrap;
   transition:
-    background-color 180ms var(--ease-town),
-    border-color 180ms var(--ease-town),
-    color 180ms var(--ease-town),
-    transform 140ms var(--ease-town),
-    box-shadow 180ms var(--ease-town);
+    background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .live-studio-whip-toggle:hover {
-  border-color: var(--app-status-warning-border);
-  background: var(--app-status-warning-surface);
-  color: var(--app-status-warning-text);
+  border-color: var(--app-border-strong);
+  background: var(--app-hover);
+  color: var(--app-ink);
 }
 
 .live-studio-whip-toggle:active {
-  transform: scale(0.96);
+  transform: scale(0.97);
 }
 
 .live-studio-whip-toggle:focus-visible,
@@ -757,24 +747,23 @@
   border-color: var(--app-status-warning-border);
   background: var(--app-status-warning-surface);
   color: var(--app-status-warning-text);
-  box-shadow: 0 0 0 2px hsl(var(--town-warning) / 0.2);
 }
 
 .live-studio-whip-sound-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
-  border-radius: 9999px;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--app-border);
-  background: var(--app-surface-soft);
+  background: var(--app-surface);
   color: var(--app-muted);
   cursor: pointer;
   transition:
-    background-color 150ms var(--ease-town),
-    color 150ms var(--ease-town),
-    border-color 150ms var(--ease-town);
+    background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .live-studio-whip-sound-btn:hover {

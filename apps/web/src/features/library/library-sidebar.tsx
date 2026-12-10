@@ -273,8 +273,8 @@ export function LibrarySidebar({
             </nav>
           ) : null}
           {onLibraryOverview ? (
-            <div className="mt-1 border-t border-border/60 pt-2.5">
-              <p className="px-2 pb-1 text-xs font-medium text-app-muted">
+            <div className="mt-3 border-t border-border/70 pt-3">
+              <p className="px-2 pb-1.5 text-xs font-medium text-app-muted">
                 {t(m.librarySidebarFiles)}
               </p>
               {children}

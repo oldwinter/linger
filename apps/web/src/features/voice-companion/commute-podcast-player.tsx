@@ -1,6 +1,7 @@
 import {
   AlarmClockIcon,
   ArrowRight01Icon,
+  AudioWave01Icon,
   Cancel01Icon,
   CheckmarkCircle02Icon,
   HeadphonesIcon,
@@ -11,7 +12,6 @@ import {
   PlayIcon,
   PreviousIcon,
   RefreshIcon,
-  SparklesIcon,
   StopIcon,
   UserIcon,
   UserMultipleIcon,
@@ -976,15 +976,15 @@ export function CommutePodcastPlayer({
       />
 
       {/* Header + style toggle + generate/regenerate CTA */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 className="text-base font-semibold text-app-ink">
+      <div className="flex flex-wrap items-center justify-between gap-4 sm:flex-nowrap">
+        <div className="min-w-0">
+          <h2 className="text-base font-medium text-app-ink">
             {t(m.briefingHeading)}
           </h2>
           <p className="mt-1 text-xs text-app-muted">{t(m.briefingSubtitle)}</p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           <SegmentedTabs
             items={styleTabs}
             label={t(m.styleModeLabel)}
@@ -1018,80 +1018,102 @@ export function CommutePodcastPlayer({
       ) : null}
 
       {!manifest || !playback ? (
-        <section className="flex flex-col items-center justify-center rounded-xl border border-app-border bg-app-surface px-6 py-8 text-center shadow-sm">
-          <div className="flex h-10 w-10 items-center justify-center rounded-full bg-app-surface-soft text-app-muted">
-            <Icon icon={HeadphonesIcon} size={20} />
+        <section className="overflow-hidden rounded-xl border border-app-border bg-app-surface">
+          <div className="flex flex-col justify-between gap-4 p-6 sm:flex-row sm:items-center">
+            <div className="flex items-start gap-3.5">
+              <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-app-border bg-app-surface-soft text-app-muted">
+                <Icon icon={HeadphonesIcon} size={18} />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-medium text-app-ink">
+                  {t(m.briefingEmptyTitle)}
+                </h3>
+                <p className="mt-1 max-w-lg text-xs leading-relaxed text-app-muted">
+                  {t(m.briefingEmptyBody)}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <Button
+                data-voice-risk="confirm"
+                disabled={isHydratingContext}
+                loading={isGenerating}
+                onClick={() => {
+                  void Promise.resolve(onGenerateBriefing(selectedStyle)).catch(
+                    () => undefined,
+                  );
+                }}
+                tone="primary"
+              >
+                <Icon icon={AudioWave01Icon} size={14} />
+                {isGenerating ? t(m.generatingBriefing) : t(m.generateBriefing)}
+              </Button>
+
+              {morningRoutine?.supported && onScheduleMorningRoutine ? (
+                <Button
+                  data-voice-risk="confirm"
+                  disabled={
+                    morningRoutine.scheduled || morningRoutine.isPending
+                  }
+                  loading={morningRoutine.isPending}
+                  onClick={() => {
+                    void onScheduleMorningRoutine();
+                  }}
+                  tone="secondary"
+                >
+                  <Icon
+                    icon={
+                      morningRoutine.scheduled
+                        ? CheckmarkCircle02Icon
+                        : AlarmClockIcon
+                    }
+                    size={14}
+                  />
+                  {morningRoutine.isPending
+                    ? t(m.schedulingMorningRoutine)
+                    : morningRoutine.scheduled
+                      ? t(m.morningRoutineScheduled)
+                      : t(m.scheduleMorningRoutine)}
+                </Button>
+              ) : null}
+            </div>
           </div>
-          <h3 className="mt-3 text-sm font-semibold text-app-ink">
-            {t(m.briefingEmptyTitle)}
-          </h3>
-          <p className="mt-1 max-w-md text-xs text-app-muted">
-            {t(m.briefingEmptyBody)}
-          </p>
 
           {sourcePills ? (
             <div
-              className="mt-4 w-full max-w-lg rounded-lg border border-app-border bg-app-surface-soft px-3.5 py-3"
+              className="border-t border-app-border bg-app-surface-soft/55 px-6 py-4"
               data-testid="briefing-context-counts"
             >
-              <p className="text-xs font-medium text-app-ink">
+              <p className="text-xs font-medium text-app-muted">
                 {t(m.contextSourcesHeading)}
               </p>
-              <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5">
+              <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-5">
                 {sourcePills.map((pill) => (
-                  <StatusPill
+                  <div
+                    className="flex items-center gap-2 rounded-lg border border-app-border/80 bg-app-surface px-3 py-2 text-xs tabular-nums"
                     key={pill.id}
-                    tone={pill.active ? "info" : "neutral"}
                   >
-                    {pill.label}
-                  </StatusPill>
+                    <span
+                      aria-hidden="true"
+                      className={`size-1.5 shrink-0 rounded-full ${
+                        pill.active ? "bg-app-info" : "bg-app-muted/45"
+                      }`}
+                    />
+                    <span
+                      className={
+                        pill.active
+                          ? "truncate font-medium text-app-ink"
+                          : "truncate text-app-muted"
+                      }
+                    >
+                      {pill.label}
+                    </span>
+                  </div>
                 ))}
               </div>
             </div>
           ) : null}
-
-          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-            <Button
-              data-voice-risk="confirm"
-              disabled={isHydratingContext}
-              loading={isGenerating}
-              onClick={() => {
-                void Promise.resolve(onGenerateBriefing(selectedStyle)).catch(
-                  () => undefined,
-                );
-              }}
-              tone="primary"
-            >
-              <Icon icon={SparklesIcon} size={14} />
-              {isGenerating ? t(m.generatingBriefing) : t(m.generateBriefing)}
-            </Button>
-
-            {morningRoutine?.supported && onScheduleMorningRoutine ? (
-              <Button
-                data-voice-risk="confirm"
-                disabled={morningRoutine.scheduled || morningRoutine.isPending}
-                loading={morningRoutine.isPending}
-                onClick={() => {
-                  void onScheduleMorningRoutine();
-                }}
-                tone="secondary"
-              >
-                <Icon
-                  icon={
-                    morningRoutine.scheduled
-                      ? CheckmarkCircle02Icon
-                      : AlarmClockIcon
-                  }
-                  size={14}
-                />
-                {morningRoutine.isPending
-                  ? t(m.schedulingMorningRoutine)
-                  : morningRoutine.scheduled
-                    ? t(m.morningRoutineScheduled)
-                    : t(m.scheduleMorningRoutine)}
-              </Button>
-            ) : null}
-          </div>
         </section>
       ) : (
         <>

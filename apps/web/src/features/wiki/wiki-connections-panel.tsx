@@ -192,9 +192,7 @@ function ConnectionList({
   const shown = expanded ? entries : entries.slice(0, VISIBLE_CONNECTIONS);
   return (
     <section aria-label={title}>
-      <h3 className="text-xs font-medium tracking-wide text-app-muted uppercase">
-        {title}
-      </h3>
+      <h3 className="text-xs font-medium text-app-muted">{title}</h3>
       <ul className="mt-1.5 space-y-1">
         {shown.map((entry) => (
           <li key={entry.key}>
