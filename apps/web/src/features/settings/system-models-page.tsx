@@ -225,7 +225,7 @@ export function SystemModelsPage() {
         <>
           <section
             aria-labelledby="system-models-default-heading"
-            className="flex flex-col gap-1.5 rounded-2xl border border-border bg-background p-5"
+            className="flex flex-col gap-1.5 rounded-2xl bg-card p-4 shadow-outline"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2
@@ -235,7 +235,7 @@ export function SystemModelsPage() {
                 {t(m.defaultTargetHeading)}
               </h2>
               {anotherMeTarget ? (
-                <span className="rounded-full border border-border bg-muted/50 px-2.5 py-0.5 text-xs font-medium text-foreground">
+                <span className="rounded-md bg-muted px-2 py-0.5 font-mono text-[11px] font-medium text-foreground">
                   {anotherMeTarget}
                 </span>
               ) : null}
@@ -248,7 +248,7 @@ export function SystemModelsPage() {
           </section>
 
           {computers.length === 0 && !computersQuery.isLoading ? (
-            <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-muted/30 px-5 py-3.5 text-xs text-muted-foreground">
+            <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-muted/35 px-4 py-3 text-xs text-muted-foreground shadow-outline">
               <span>{t(m.noComputersHint)}</span>
               <Link
                 className="font-medium text-foreground underline underline-offset-2 hover:opacity-80"
@@ -261,15 +261,15 @@ export function SystemModelsPage() {
 
           <section
             aria-labelledby="system-models-workloads-heading"
-            className="flex flex-col gap-3"
+            className="flex flex-col gap-2"
           >
             <h2
-              className="text-sm font-medium text-foreground"
+              className="px-1 text-xs font-medium text-muted-foreground"
               id="system-models-workloads-heading"
             >
               {t(m.workloadsHeading)}
             </h2>
-            <div className="flex flex-col gap-3">
+            <div className="divide-y divide-border/60 overflow-hidden rounded-2xl bg-card shadow-outline">
               {(routes.data?.items ?? []).map((item) => (
                 <WorkloadRouteCard
                   computers={computers}
@@ -511,7 +511,7 @@ function WorkloadRouteCard({
 
   return (
     <article
-      className="flex flex-col gap-4 rounded-2xl border border-border bg-background p-5"
+      className="flex flex-col gap-2.5 px-4 py-4"
       data-workload-kind={item.workload_kind}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">

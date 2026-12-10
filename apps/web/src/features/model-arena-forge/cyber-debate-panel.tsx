@@ -1,10 +1,7 @@
 import {
   Cancel01Icon,
   CheckmarkCircle02Icon,
-  JudgeIcon,
-  Message01Icon,
   PlayIcon,
-  SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import { useId, useRef, useState } from "react";
 
@@ -292,9 +289,8 @@ export function CyberDebatePanel({
       <section className="rounded-xl border border-border bg-app-surface p-4 shadow-outline">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h2 className="flex items-center gap-2 text-base font-semibold text-app-ink">
-              <Icon icon={JudgeIcon} size={16} />
-              <span>{t(m.debateHeading)}</span>
+            <h2 className="text-base font-semibold text-app-ink">
+              {t(m.debateHeading)}
             </h2>
             <p className="mt-1 text-xs text-app-muted">{t(m.debateSubtitle)}</p>
           </div>
@@ -379,7 +375,7 @@ export function CyberDebatePanel({
             </Button>
           </div>
 
-          <div className="mt-2 flex flex-wrap gap-2">
+          <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
             {resolvedPersonas.map((persona) => {
               const selected = selectedIds.includes(persona.id);
               const personaName = displayPersonaName(persona);
@@ -387,7 +383,7 @@ export function CyberDebatePanel({
               return (
                 <div
                   className={cn(
-                    "flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border py-1 pl-1 pr-1.5 transition-colors",
+                    "flex max-w-full flex-wrap items-center justify-between gap-2 rounded-lg border py-1 pl-1 pr-1.5 transition-colors",
                     selected
                       ? "border-app-accent-border bg-app-accent-surface"
                       : "border-border bg-card",
@@ -585,9 +581,8 @@ export function CyberDebatePanel({
             data-debate-synthesis="true"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="flex items-center gap-2 text-sm font-semibold text-app-ink">
-                <Icon icon={SparklesIcon} size={16} />
-                <span>{t(m.debateSynthesisHeading)}</span>
+              <h3 className="text-sm font-semibold text-app-ink">
+                {t(m.debateSynthesisHeading)}
               </h3>
               <StatusPill tone="info">{result.moderatorModelId}</StatusPill>
             </div>
@@ -668,9 +663,8 @@ export function CyberDebatePanel({
           </section>
 
           <section className="rounded-xl border border-border bg-app-surface p-4 shadow-outline">
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-app-ink">
-              <Icon icon={Message01Icon} size={16} />
-              <span>{t(m.debateTranscriptHeading)}</span>
+            <h3 className="text-sm font-semibold text-app-ink">
+              {t(m.debateTranscriptHeading)}
             </h3>
             <div className="mt-3 space-y-4">
               {result.rounds.map((round) => (

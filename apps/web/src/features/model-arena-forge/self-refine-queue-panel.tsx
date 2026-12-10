@@ -3,7 +3,6 @@ import {
   Cancel01Icon,
   CheckmarkCircle02Icon,
   RefreshIcon,
-  SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import { errorMessage as formatErrorMessage } from "@linger/service-kit";
 import { useState } from "react";
@@ -110,7 +109,6 @@ export function SelfRefineQueuePanel({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="flex items-center gap-2 text-base font-semibold text-app-ink">
-              <Icon icon={SparklesIcon} size={16} />
               <span>{t(m.refineHeading)}</span>
               <StatusPill tone={pendingCount > 0 ? "warning" : "neutral"}>
                 {t(m.refinePendingCount, { count: pendingCount })}

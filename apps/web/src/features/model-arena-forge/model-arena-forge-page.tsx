@@ -1,11 +1,4 @@
-import {
-  AiBrain01Icon,
-  AiChipIcon,
-  BalanceScaleIcon,
-  InformationCircleIcon,
-  JudgeIcon,
-  SparklesIcon,
-} from "@hugeicons/core-free-icons";
+import { InformationCircleIcon } from "@hugeicons/core-free-icons";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Link, useInRouterContext, useSearchParams } from "react-router";
@@ -204,39 +197,19 @@ function ModelArenaForgePageContent({
   const tabs: readonly SegmentedTab<ModelArenaForgeTab>[] = [
     {
       id: "cyber_debate",
-      label: (
-        <>
-          <Icon icon={JudgeIcon} size={14} />
-          <span>{t(m.tabCyberDebate)}</span>
-        </>
-      ),
+      label: t(m.tabCyberDebate),
     },
     {
       id: "blind_battle",
-      label: (
-        <>
-          <Icon icon={BalanceScaleIcon} size={14} />
-          <span>{t(m.tabBlindBattle)}</span>
-        </>
-      ),
+      label: t(m.tabBlindBattle),
     },
     {
       id: "self_refine",
-      label: (
-        <>
-          <Icon icon={SparklesIcon} size={14} />
-          <span>{t(m.tabSelfRefine)}</span>
-        </>
-      ),
+      label: t(m.tabSelfRefine),
     },
     {
       id: "lora_forge",
-      label: (
-        <>
-          <Icon icon={AiChipIcon} size={14} />
-          <span>{t(m.tabLoraForge)}</span>
-        </>
-      ),
+      label: t(m.tabLoraForge),
     },
   ];
 
@@ -258,10 +231,7 @@ function ModelArenaForgePageContent({
       <header className="space-y-3">
         <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
           <div className="min-w-0 flex-1">
-            <h1 className="flex items-center gap-2 text-2xl text-foreground">
-              <Icon className="shrink-0" icon={AiBrain01Icon} size={22} />
-              <span>{t(m.pageTitle)}</span>
-            </h1>
+            <h1 className="text-2xl text-foreground">{t(m.pageTitle)}</h1>
             <p className="mt-1 text-sm text-muted-foreground">
               {t(m.pageSubtitle)}
             </p>

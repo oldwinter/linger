@@ -1,10 +1,4 @@
-import {
-  ArrowRight02Icon,
-  BookOpen01Icon,
-  Mic01Icon,
-  Note01Icon,
-  SidebarLeftIcon,
-} from "@hugeicons/core-free-icons";
+import { ArrowRight02Icon, SidebarLeftIcon } from "@hugeicons/core-free-icons";
 import {
   useInfiniteQuery,
   useMutation,
@@ -288,18 +282,13 @@ export function DayReviewPage() {
           </div>
           <section
             aria-label={t(m.pocket)}
-            className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
+            className="flex flex-col gap-3.5 rounded-2xl bg-card p-5 shadow-outline"
           >
             <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-                  <Icon icon={Note01Icon} size={16} />
-                </span>
-                <h2 className="text-sm font-semibold text-foreground">
-                  {t(m.pocket)}
-                </h2>
-              </div>
-              <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
+              <h2 className="text-sm font-semibold text-foreground">
+                {t(m.pocket)}
+              </h2>
+              <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
                 {isToday ? t(m.pocketEditable) : t(m.pocketReadOnly)}
               </span>
             </div>
@@ -340,7 +329,7 @@ export function DayReviewPage() {
                 {pastText}
               </p>
             ) : (
-              <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
+              <p className="text-sm text-muted-foreground">
                 {t(m.nothingInPocket)}
               </p>
             )}
@@ -348,19 +337,14 @@ export function DayReviewPage() {
 
           <section
             aria-label={t(m.meetings)}
-            className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
+            className="flex flex-col gap-3.5 rounded-2xl bg-card p-5 shadow-outline"
           >
             <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-                  <Icon icon={Mic01Icon} size={16} />
-                </span>
-                <h2 className="text-sm font-semibold text-foreground">
-                  {t(m.meetings)}
-                </h2>
-              </div>
+              <h2 className="text-sm font-semibold text-foreground">
+                {t(m.meetings)}
+              </h2>
               {!meetings.isPending && !meetings.isError ? (
-                <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium tabular-nums text-muted-foreground">
+                <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-medium tabular-nums text-muted-foreground">
                   {onDay.length}
                 </span>
               ) : null}
@@ -384,9 +368,7 @@ export function DayReviewPage() {
                 </Button>
               </div>
             ) : onDay.length === 0 ? (
-              <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
-                {t(m.noMeetings)}
-              </p>
+              <p className="text-sm text-muted-foreground">{t(m.noMeetings)}</p>
             ) : (
               <ul className="flex flex-col gap-2">
                 {onDay.map((meeting) => {
@@ -422,19 +404,14 @@ export function DayReviewPage() {
 
           <section
             aria-label={t(m.dailyReport)}
-            className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
+            className="flex flex-col gap-3.5 rounded-2xl bg-card p-5 shadow-outline"
           >
             <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-                  <Icon icon={BookOpen01Icon} size={16} />
-                </span>
-                <h2 className="text-sm font-semibold text-foreground">
-                  {t(m.dailyReport)}
-                </h2>
-              </div>
+              <h2 className="text-sm font-semibold text-foreground">
+                {t(m.dailyReport)}
+              </h2>
               {!reports.isPending && !reports.isError ? (
-                <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
+                <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
                   {report ? t(m.reportReady) : t(m.reportPending)}
                 </span>
               ) : null}
@@ -471,7 +448,7 @@ export function DayReviewPage() {
                 </Link>
               </div>
             ) : (
-              <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
+              <p className="text-sm text-muted-foreground">
                 {t(m.reportNotWritten)}
               </p>
             )}
@@ -513,7 +490,7 @@ function DayStepper({
         </Link>
       )}
       {day === today ? (
-        <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
+        <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
           {t(m.today)}
         </span>
       ) : null}

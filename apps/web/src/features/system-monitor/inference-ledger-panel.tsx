@@ -1,8 +1,4 @@
-import {
-  ArrowDown01Icon,
-  ArrowRight01Icon,
-  DashboardSpeed01Icon,
-} from "@hugeicons/core-free-icons";
+import { ArrowDown01Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons";
 import {
   AnimatePresence,
   m as motionElem,
@@ -99,8 +95,7 @@ export function InferenceLedgerPanel({
     >
       <div className="flex items-center justify-between gap-2">
         <div>
-          <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-foreground">
-            <Icon icon={DashboardSpeed01Icon} size={15} />
+          <h2 className="text-sm font-semibold text-foreground">
             {t(m.ledgerTitle)}
           </h2>
           <p className="text-xs text-muted-foreground">{t(m.ledgerSubtitle)}</p>
@@ -130,7 +125,7 @@ export function InferenceLedgerPanel({
           ))}
         </div>
       ) : (
-        <div className="mt-3 rounded-xl border border-border bg-background/40 px-4 py-6 text-center text-xs text-muted-foreground">
+        <div className="mt-3 border-t border-border/60 px-1 pt-5 pb-3 text-center text-xs text-muted-foreground">
           {t(m.noRequestsYet)}
         </div>
       )}
@@ -151,7 +146,7 @@ function SlotStripGrid({
 
   if (slots.length === 0) {
     return (
-      <div className="mt-3 rounded-lg border border-dashed border-border bg-muted/30 px-3 py-3 text-xs text-muted-foreground">
+      <div className="mt-3 rounded-lg bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
         {t(m.noSlotsActive)}
       </div>
     );

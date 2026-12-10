@@ -639,7 +639,7 @@ export function ModelSourceTabs({
         value={value}
       />
       {activeSummary ? (
-        <span className="inline-flex items-center gap-1.5 rounded-full bg-muted/65 px-2.5 py-1 text-xs font-medium text-muted-foreground">
+        <span className="inline-flex items-center gap-1.5 rounded-md bg-muted/65 px-2.5 py-1 text-xs font-medium text-muted-foreground">
           <span className="size-1.5 rounded-full bg-app-success" />
           {t(m.activeSourceSummary, { source: activeSummary })}
         </span>

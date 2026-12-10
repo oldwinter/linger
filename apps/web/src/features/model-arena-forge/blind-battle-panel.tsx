@@ -1,10 +1,4 @@
-import {
-  BalanceScaleIcon,
-  ChampionIcon,
-  PlayIcon,
-  ViewIcon,
-  ViewOffIcon,
-} from "@hugeicons/core-free-icons";
+import { PlayIcon, ViewIcon, ViewOffIcon } from "@hugeicons/core-free-icons";
 import { errorMessage as formatErrorMessage } from "@linger/service-kit";
 import { useId, useState } from "react";
 
@@ -167,9 +161,8 @@ export function BlindBattlePanel({
   return (
     <div className="space-y-5" data-arena-panel="blind-battle">
       <section className="rounded-xl border border-border bg-app-surface p-4 shadow-outline">
-        <h2 className="flex items-center gap-2 text-base font-semibold text-app-ink">
-          <Icon icon={BalanceScaleIcon} size={16} />
-          <span>{t(m.battleHeading)}</span>
+        <h2 className="text-base font-semibold text-app-ink">
+          {t(m.battleHeading)}
         </h2>
         <p className="mt-1 text-xs text-app-muted">{t(m.battleSubtitle)}</p>
 
@@ -338,7 +331,7 @@ export function BlindBattlePanel({
               return (
                 <article
                   className={cn(
-                    "min-w-0 rounded-xl border bg-card p-4 transition-all duration-200 motion-reduce:transition-none",
+                    "min-w-0 rounded-xl border bg-card p-4 transition-colors duration-200 motion-reduce:transition-none",
                     isWinner
                       ? "border-app-accent-border ring-1 ring-app-accent-border"
                       : "border-border",
@@ -437,9 +430,8 @@ export function BlindBattlePanel({
 
       <section className="rounded-xl border border-border bg-app-surface p-4 shadow-outline">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-app-ink">
-            <Icon icon={ChampionIcon} size={16} />
-            <span>{t(m.battleLeaderboardHeading)}</span>
+          <h3 className="text-sm font-semibold text-app-ink">
+            {t(m.battleLeaderboardHeading)}
           </h3>
           <div className="flex flex-wrap gap-1">
             {(["overall", ...BATTLE_CATEGORIES] as const).map((cat) => (

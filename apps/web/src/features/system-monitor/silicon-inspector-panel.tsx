@@ -1,13 +1,4 @@
-import {
-  AiChipIcon,
-  Alert02Icon,
-  CpuIcon,
-  FlashIcon,
-  HardDriveIcon,
-  ServerStack01Icon,
-  ThermometerIcon,
-  Timer01Icon,
-} from "@hugeicons/core-free-icons";
+import { Alert02Icon, Timer01Icon } from "@hugeicons/core-free-icons";
 import {
   AnimatePresence,
   m as motionElem,
@@ -229,8 +220,7 @@ export function SiliconInspectorPanel({
     >
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-foreground">
-            <Icon className="shrink-0" icon={CpuIcon} size={15} />
+          <h2 className="text-sm font-semibold text-foreground">
             {t(m.inspectorTitle)}
           </h2>
           <p className="truncate text-xs text-muted-foreground">
@@ -238,14 +228,14 @@ export function SiliconInspectorPanel({
           </p>
         </div>
         {hardware.thermal.throttling ? (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-app-danger/15 px-2 py-0.5 text-[11px] font-semibold text-app-danger">
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-app-danger/15 px-2 py-0.5 text-[11px] font-semibold text-app-danger">
             <Icon icon={Alert02Icon} size={12} />
             {t(m.thermalThrottled)}
           </span>
         ) : (
           <span
             className={cn(
-              "shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium",
+              "shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium",
               thermalStateTone(hardware.thermal.state),
             )}
           >
@@ -451,10 +441,7 @@ function VerboseHardwareDetails({
 
       <div className="grid grid-cols-2 gap-2 text-[11px] tabular-nums">
         <div className="min-w-0 rounded-lg border border-border bg-background/60 p-2.5">
-          <div className="inline-flex items-center gap-1 text-muted-foreground">
-            <Icon className="shrink-0" icon={FlashIcon} size={12} />
-            {t(m.powerDomainsTitle)}
-          </div>
+          <div className="text-muted-foreground">{t(m.powerDomainsTitle)}</div>
           <div
             className={cn(
               "mt-1 break-words font-medium",
@@ -470,10 +457,7 @@ function VerboseHardwareDetails({
         </div>
 
         <div className="min-w-0 rounded-lg border border-border bg-background/60 p-2.5">
-          <div className="inline-flex items-center gap-1 text-muted-foreground">
-            <Icon className="shrink-0" icon={ThermometerIcon} size={12} />
-            {t(m.gpuDetailTitle)}
-          </div>
+          <div className="text-muted-foreground">{t(m.gpuDetailTitle)}</div>
           <div
             className={cn(
               "mt-1 break-words font-medium",
@@ -489,10 +473,7 @@ function VerboseHardwareDetails({
         </div>
 
         <div className="min-w-0 rounded-lg border border-border bg-background/60 p-2.5">
-          <div className="inline-flex items-center gap-1 text-muted-foreground">
-            <Icon className="shrink-0" icon={HardDriveIcon} size={12} />
-            {t(m.diskCacheTitle)}
-          </div>
+          <div className="text-muted-foreground">{t(m.diskCacheTitle)}</div>
           <div
             className={cn(
               "mt-1 break-words font-medium",
@@ -508,10 +489,7 @@ function VerboseHardwareDetails({
         </div>
 
         <div className="min-w-0 rounded-lg border border-border bg-background/60 p-2.5">
-          <div className="inline-flex items-center gap-1 text-muted-foreground">
-            <Icon className="shrink-0" icon={AiChipIcon} size={12} />
-            {t(m.coolingTitle)}
-          </div>
+          <div className="text-muted-foreground">{t(m.coolingTitle)}</div>
           <div
             className={cn(
               "mt-1 break-words font-medium",
@@ -527,8 +505,7 @@ function VerboseHardwareDetails({
       </div>
 
       <div className="rounded-xl border border-border bg-background/60 p-3">
-        <div className="mb-2 flex items-center gap-1.5 text-xs font-medium text-foreground">
-          <Icon className="shrink-0" icon={ServerStack01Icon} size={13} />
+        <div className="mb-2 text-xs font-medium text-foreground">
           {t(m.loadedModelsTitle)}
         </div>
         {inference.loaded_models.length > 0 ? (

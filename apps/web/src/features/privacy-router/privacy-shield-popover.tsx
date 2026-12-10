@@ -534,7 +534,7 @@ export function PrivacyAirlockControls({
           >
             {glossary.map((entry) => (
               <li
-                className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-muted py-0.5 pl-2.5 pr-1 text-xs text-app-ink"
+                className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-muted py-0.5 pl-2.5 pr-1 text-xs text-app-ink"
                 key={`${entry.category}:${entry.term}`}
               >
                 <span className="truncate font-medium">{entry.term}</span>
@@ -656,7 +656,7 @@ export function PrivacyShieldPopover(props: PrivacyShieldPopoverProps) {
         aria-expanded={open}
         aria-haspopup="dialog"
         className={cn(
-          "inline-flex h-8 items-center gap-2 rounded-full border px-3 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          "inline-flex h-8 items-center gap-2 rounded-md border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
           hasPendingBlock
             ? "border-destructive/40 bg-(--app-status-danger-surface) text-destructive"
             : isOff

@@ -300,7 +300,7 @@ export function PrivacyRouterPage({
           {overview ? (
             <button
               aria-label={t(m.openAirlockTabAria)}
-              className="inline-flex min-h-11 cursor-pointer items-center rounded-full transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8 [&>.town-badge]:h-9 [&>.town-badge]:rounded-full [&>.town-badge]:px-3 sm:[&>.town-badge]:h-7"
+              className="inline-flex min-h-11 cursor-pointer items-center rounded-md transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8 [&>.town-badge]:h-9 [&>.town-badge]:rounded-md [&>.town-badge]:px-2.5 sm:[&>.town-badge]:h-7"
               data-privacy-status-shortcut="true"
               onClick={handleOpenAirlockTab}
               type="button"

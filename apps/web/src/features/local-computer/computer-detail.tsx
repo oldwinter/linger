@@ -252,13 +252,7 @@ export function ComputerDetail({
       />
 
       <SettingsSection title={t(computersMessages.aiApps)}>
-        {/* The Harness set is fixed, so its tiles always share the row evenly. */}
-        <div
-          className="grid gap-2.5"
-          style={{
-            gridTemplateColumns: `repeat(${appOrder.length}, minmax(0, 1fr))`,
-          }}
-        >
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           <HarnessRailItems
             activeReadyApp={activeReadyApp}
             cliInstallAvailable={cliInstallAvailable}
@@ -299,7 +293,7 @@ export function ComputerDetail({
               {permissionSummary ? (
                 <span
                   className={cn(
-                    "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium",
+                    "inline-flex shrink-0 items-center gap-1.5 rounded-md px-2 py-0.5 text-xs font-medium",
                     permissionSummary.relaunchRequired ||
                       permissionSummary.attention > 0
                       ? "bg-[var(--app-status-warning-surface)] text-app-warning"
@@ -787,7 +781,7 @@ function OfflineSteps({
     );
   }
   const stepClass =
-    "inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-card pr-2.5 pl-1.5 text-xs text-foreground transition-colors duration-150 hover:border-border-hover";
+    "inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card pr-2.5 pl-1.5 text-xs text-foreground transition-colors duration-150 hover:border-border-hover";
   const bubbleClass =
     "flex size-4 items-center justify-center rounded-full bg-muted text-muted-foreground";
   return (

@@ -279,7 +279,7 @@ export function MemoryPoolPanel({
           {pressureLabel ? (
             <span
               className={cn(
-                "rounded-full px-2 py-0.5 font-medium",
+                "rounded-md px-2 py-0.5 font-medium",
                 pressureToneClass(memory.memory_pressure),
               )}
             >
@@ -287,7 +287,7 @@ export function MemoryPoolPanel({
             </span>
           ) : null}
           {swapText ? (
-            <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+            <span className="rounded-md bg-muted px-2 py-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
               {swapText}
             </span>
           ) : null}

@@ -312,7 +312,7 @@ export function SettingsLayout() {
                 />
                 <span>{t(settingsMessages.localAiLab)}</span>
               </span>
-              <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium tracking-normal text-muted-foreground">
+              <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium tracking-normal text-muted-foreground">
                 {t(settingsMessages.localAiLabExperimental)}
               </span>
             </button>

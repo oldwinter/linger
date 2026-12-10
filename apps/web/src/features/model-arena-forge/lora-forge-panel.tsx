@@ -1,15 +1,12 @@
 import {
   Activity01Icon,
-  AiChipIcon,
   AiLockIcon,
   CheckmarkCircle02Icon,
   CpuIcon,
-  Database01Icon,
   FlashIcon,
   HardDriveIcon,
   PauseIcon,
   PlayIcon,
-  Rocket01Icon,
   ThermometerIcon,
   Undo02Icon,
 } from "@hugeicons/core-free-icons";
@@ -322,9 +319,8 @@ export function LoraForgePanel({
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="flex items-center gap-2 text-base font-semibold text-app-ink">
-              <Icon icon={AiChipIcon} size={16} />
-              <span>{t(m.forgeIdleGateHeading)}</span>
+            <h2 className="text-base font-semibold text-app-ink">
+              {t(m.forgeIdleGateHeading)}
             </h2>
             <p className="mt-1 text-xs text-app-muted">{t(m.forgeSubtitle)}</p>
           </div>
@@ -374,9 +370,8 @@ export function LoraForgePanel({
       {/* Dataset Sources & Privacy Scrub Summary */}
       <section className="rounded-xl border border-border bg-app-surface p-4 shadow-outline">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-app-ink">
-            <Icon icon={Database01Icon} size={16} />
-            <span>{t(m.forgeDatasetHeading)}</span>
+          <h3 className="text-sm font-semibold text-app-ink">
+            {t(m.forgeDatasetHeading)}
           </h3>
 
           <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
@@ -501,9 +496,8 @@ export function LoraForgePanel({
       {/* Training Job Progress */}
       <section className="rounded-xl border border-border bg-app-surface p-4 shadow-outline">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-app-ink">
-            <Icon icon={Rocket01Icon} size={16} />
-            <span>{t(m.forgeTrainingHeading)}</span>
+          <h3 className="text-sm font-semibold text-app-ink">
+            {t(m.forgeTrainingHeading)}
           </h3>
 
           <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">

@@ -491,7 +491,7 @@ export function SubscriptionPanel({
                 {magpieActive ? (
                   <span
                     className={cn(
-                      "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                      "rounded-md px-2 py-0.5 text-[11px] font-medium",
                       isMagpieRouted
                         ? "border border-[var(--app-card-info-border)] bg-[var(--app-card-info-surface)] text-[var(--app-card-info-text)]"
                         : "bg-muted text-muted-foreground",
@@ -506,7 +506,7 @@ export function SubscriptionPanel({
                 ) : null}
                 <span
                   className={cn(
-                    "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                    "rounded-md px-2 py-0.5 text-[11px] font-medium",
                     statusBadgeTone(runtimeStatus),
                   )}
                 >
@@ -515,7 +515,7 @@ export function SubscriptionPanel({
                     : String(runtimeStatus ?? "")}
                 </span>
                 {isCurrent ? (
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
+                  <span className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
                     <span className="size-1.5 rounded-full bg-app-success" />
                     {t(m.inUse)}
                   </span>
@@ -596,7 +596,7 @@ export function SubscriptionPanel({
           </div>
           {effectiveStatus.mode === "subscription" &&
           resolved.activeRuntimeReady ? (
-            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--app-status-success-surface)] px-2.5 py-1 text-xs font-medium text-app-success">
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-[var(--app-status-success-surface)] px-2.5 py-1 text-xs font-medium text-app-success">
               <span className="size-1.5 rounded-full bg-app-success" />
               {t(
                 magpieActive
@@ -627,11 +627,11 @@ export function SubscriptionPanel({
                   })}
                 </span>
                 <div className="flex items-center gap-2">
-                  <span className="rounded-full bg-[var(--app-status-success-surface)] px-2 py-0.5 text-[11px] font-medium text-app-success">
+                  <span className="rounded-md bg-[var(--app-status-success-surface)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-app-success">
                     {t(m.subscriptionAgentIdleBadge)} · {targetedIdleCount}
                   </span>
                   {targetedBusyAgents.length > 0 ? (
-                    <span className="rounded-full bg-[var(--app-status-warning-surface)] px-2 py-0.5 text-[11px] font-medium text-app-warning">
+                    <span className="rounded-md bg-[var(--app-status-warning-surface)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-app-warning">
                       {t(m.subscriptionAgentBusyBadge)} ·{" "}
                       {targetedBusyAgents.length}
                     </span>
@@ -658,7 +658,7 @@ export function SubscriptionPanel({
                   {pendingQueuedAgents.map((agent) => (
                     <li
                       key={agent.actor_id}
-                      className="inline-flex items-center gap-1 rounded-full bg-[var(--app-status-warning-surface)] px-2 py-0.5 text-[11px] font-medium text-app-warning"
+                      className="inline-flex items-center gap-1 rounded-md bg-[var(--app-status-warning-surface)] px-2 py-0.5 text-[11px] font-medium text-app-warning"
                     >
                       <span>{agent.name}</span>
                       <span>·</span>
@@ -724,7 +724,7 @@ export function SubscriptionPanel({
                 </label>
                 <Select
                   aria-label={t(m.subscriptionModelLabel)}
-                  className="h-9 w-full rounded-xl border border-input px-3 text-sm hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
+                  className="h-9 w-full rounded-lg border border-input px-3 text-sm hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
                   disabled={disabled || offline || isSwitching}
                   id={modelSelectId}
                   onValueChange={(next) =>
@@ -778,7 +778,7 @@ export function SubscriptionPanel({
                           key={effort}
                           aria-pressed={active}
                           className={cn(
-                            "h-9 rounded-xl border px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                            "h-9 rounded-lg border px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
                             active
                               ? "border-foreground/30 bg-foreground text-background"
                               : "border-border/70 bg-card text-foreground hover:bg-muted/70",
@@ -942,7 +942,7 @@ export function SubscriptionPanel({
                                         {agent.name}
                                       </span>
                                       {agent.agent_type === "anotherme" ? (
-                                        <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                        <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                                           {t(m.subscriptionAgentAnotherMeTag)}
                                         </span>
                                       ) : null}
@@ -954,7 +954,7 @@ export function SubscriptionPanel({
                                       </span>
                                       <span
                                         className={cn(
-                                          "rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+                                          "rounded-md px-1.5 py-0.5 text-[10px] font-medium",
                                           agent.busy
                                             ? "bg-[var(--app-status-warning-surface)] text-app-warning"
                                             : "bg-[var(--app-status-success-surface)] text-app-success",
@@ -1034,7 +1034,7 @@ export function SubscriptionPanel({
                             <span className="min-w-0 flex-1 font-medium text-foreground">
                               {policy.title}
                               {policy.recommended ? (
-                                <span className="ml-1.5 inline-flex rounded-full bg-[var(--app-status-success-surface)] px-1.5 py-0.5 text-[10px] font-medium text-app-success">
+                                <span className="ml-1.5 inline-flex rounded-md bg-[var(--app-status-success-surface)] px-1.5 py-0.5 text-[10px] font-medium text-app-success">
                                   {t(m.subscriptionRecommendedBadge)}
                                 </span>
                               ) : null}
