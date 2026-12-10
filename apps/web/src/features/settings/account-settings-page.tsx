@@ -6,7 +6,14 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useId, useState } from "react";
+import {
+  type KeyboardEvent,
+  lazy,
+  Suspense,
+  useId,
+  useRef,
+  useState,
+} from "react";
 import { useParams } from "react-router";
 
 import { useDesktopLocalWorkspaceState } from "@/app/desktop-shell";
@@ -307,6 +314,32 @@ function AppearanceSettings() {
   const t = useT();
   const headingId = useId();
   const { preference, setPreference } = useTheme();
+  const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const hasSelectedPreference = THEME_OPTIONS.some(
+    (option) => option.value === preference,
+  );
+
+  function handleRadioKeyDown(
+    event: KeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) {
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      nextIndex = (index + 1) % THEME_OPTIONS.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      nextIndex = (index - 1 + THEME_OPTIONS.length) % THEME_OPTIONS.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = THEME_OPTIONS.length - 1;
+    }
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    const next = THEME_OPTIONS[nextIndex];
+    if (!next) return;
+    setPreference(next.value);
+    radioRefs.current[nextIndex]?.focus();
+  }
 
   return (
     <section
@@ -327,8 +360,9 @@ function AppearanceSettings() {
           className="inline-flex shrink-0 flex-wrap items-center gap-1 self-start rounded-lg border border-border bg-muted p-1 sm:self-auto"
           role="radiogroup"
         >
-          {THEME_OPTIONS.map((option) => {
+          {THEME_OPTIONS.map((option, index) => {
             const active = preference === option.value;
+            const focusable = active || (!hasSelectedPreference && index === 0);
             return (
               <button
                 aria-checked={active}
@@ -340,7 +374,12 @@ function AppearanceSettings() {
                 )}
                 key={option.value}
                 onClick={() => setPreference(option.value)}
+                onKeyDown={(event) => handleRadioKeyDown(event, index)}
+                ref={(node) => {
+                  radioRefs.current[index] = node;
+                }}
                 role="radio"
+                tabIndex={focusable ? 0 : -1}
                 type="button"
               >
                 <Icon icon={option.icon} size={14} />

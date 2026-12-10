@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -164,5 +164,40 @@ describe("the meeting reader in the language on screen", () => {
       zhCN.memorySubpages.tabDayShape,
     );
     expect(zhCN.meetings.shapeOfToday).toBe(zhCN.memorySubpages.tabDayShape);
+  });
+
+  it("supports arrow, Home, and End keyboard navigation with roving tabIndex on the Summary/Transcript tablist", async () => {
+    renderMeeting();
+
+    const summaryTab = await screen.findByRole("tab", { name: "Summary" });
+    const transcriptTab = screen.getByRole("tab", { name: "Transcript" });
+
+    expect(summaryTab).toHaveAttribute("aria-selected", "true");
+    expect(summaryTab).toHaveAttribute("tabindex", "0");
+    expect(transcriptTab).toHaveAttribute("aria-selected", "false");
+    expect(transcriptTab).toHaveAttribute("tabindex", "-1");
+
+    summaryTab.focus();
+    fireEvent.keyDown(summaryTab, { key: "ArrowRight" });
+    expect(transcriptTab).toHaveAttribute("aria-selected", "true");
+    expect(transcriptTab).toHaveAttribute("tabindex", "0");
+    expect(summaryTab).toHaveAttribute("tabindex", "-1");
+    expect(transcriptTab).toHaveFocus();
+
+    fireEvent.keyDown(transcriptTab, { key: "ArrowRight" });
+    expect(summaryTab).toHaveAttribute("aria-selected", "true");
+    expect(summaryTab).toHaveFocus();
+
+    fireEvent.keyDown(summaryTab, { key: "ArrowLeft" });
+    expect(transcriptTab).toHaveAttribute("aria-selected", "true");
+    expect(transcriptTab).toHaveFocus();
+
+    fireEvent.keyDown(transcriptTab, { key: "Home" });
+    expect(summaryTab).toHaveAttribute("aria-selected", "true");
+    expect(summaryTab).toHaveFocus();
+
+    fireEvent.keyDown(summaryTab, { key: "End" });
+    expect(transcriptTab).toHaveAttribute("aria-selected", "true");
+    expect(transcriptTab).toHaveFocus();
   });
 });

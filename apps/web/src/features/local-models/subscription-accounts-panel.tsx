@@ -4,6 +4,7 @@ import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FormFeedback } from "@/components/ui/form-feedback";
+import { Select, SelectItem } from "@/components/ui/select";
 import { appNames } from "@/features/local-computer/computer-readiness";
 import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
@@ -433,20 +434,22 @@ export function SubscriptionAccountsPanel({
                 >
                   {t(m.subscriptionPoolFieldRuntime)}
                 </label>
-                <select
-                  className={inputClassName}
+                <Select
+                  aria-label={t(m.subscriptionPoolFieldRuntime)}
+                  className="h-9 w-full rounded-xl border border-input px-3 text-sm hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
                   id={runtimeFieldId}
-                  onChange={(event) =>
-                    setRuntime(event.target.value as SubscriptionAccountRuntime)
+                  onValueChange={(next) =>
+                    setRuntime(next as SubscriptionAccountRuntime)
                   }
                   value={runtime}
+                  variant="field"
                 >
                   {POOL_RUNTIMES.map((item) => (
-                    <option key={item} value={item}>
+                    <SelectItem key={item} value={item}>
                       {appNames[item]}
-                    </option>
+                    </SelectItem>
                   ))}
-                </select>
+                </Select>
               </div>
               <div>
                 <label

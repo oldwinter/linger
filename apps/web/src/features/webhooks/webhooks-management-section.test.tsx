@@ -191,12 +191,16 @@ describe("WebhooksManagementSection", () => {
     fireEvent.change(within(dialog).getByLabelText("Endpoint name"), {
       target: { value: "Linear triage" },
     });
-    fireEvent.change(within(dialog).getByLabelText("Provider adapter"), {
-      target: { value: "linear" },
-    });
-    fireEvent.change(within(dialog).getByLabelText("Target Room (optional)"), {
-      target: { value: roomId },
-    });
+    fireEvent.click(within(dialog).getByLabelText("Provider adapter"));
+    fireEvent.click(
+      await within(dialog).findByRole("option", { name: "Linear" }),
+    );
+    fireEvent.click(within(dialog).getByLabelText("Target Room (optional)"));
+    fireEvent.click(
+      await within(dialog).findByRole("option", {
+        name: runtime.seed.rooms[0]!.name,
+      }),
+    );
     fireEvent.change(
       within(dialog).getByLabelText("Rate limit (requests per hour)"),
       {
@@ -210,9 +214,10 @@ describe("WebhooksManagementSection", () => {
     fireEvent.change(within(ruleRow).getByLabelText("JSON path"), {
       target: { value: "data.priority" },
     });
-    fireEvent.change(within(ruleRow).getByLabelText("Operator"), {
-      target: { value: "in" },
-    });
+    fireEvent.click(within(ruleRow).getByLabelText("Operator"));
+    fireEvent.click(
+      await within(dialog).findByRole("option", { name: "in list" }),
+    );
     fireEvent.change(within(ruleRow).getByLabelText("Value"), {
       target: { value: "1, 2" },
     });

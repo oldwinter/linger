@@ -444,6 +444,26 @@ describe("design-system guardrail detectors", () => {
     expect(findUngatedInfiniteAnimations(sample)).toEqual([3, 4, 5]);
   });
 
+  it("forbids raw native <select> elements in production TSX in favor of Town Select", async () => {
+    const violations = await scanFiles(srcRoot, /\.tsx$/u, (file, text) =>
+      matchingLines(file, text, /<select(?:\s|>|$)/u),
+    );
+    expect(violations).toEqual([]);
+  });
+
+  it("keeps Town neutral surfaces on warm olive-gray hues rather than cool 240-deg shadcn grays", async () => {
+    const visualTheme = await readFile(
+      join(srcRoot, "app/visual-theme.css"),
+      "utf8",
+    );
+    const coolGrayViolations = matchingLines(
+      "app/visual-theme.css",
+      visualTheme,
+      /--town-(?:secondary|accent|sidebar-border)\s*:\s*240\b/u,
+    );
+    expect(coolGrayViolations).toEqual([]);
+  });
+
   it("forbids muted and subtle placeholder tokens while allowing placeholder:text-app-placeholder", () => {
     const sample = [
       '<input className="placeholder:text-app-placeholder" />',

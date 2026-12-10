@@ -411,7 +411,8 @@ describe("Shortcuts settings page", () => {
 
     // Adjust Quick Ask thinking effort.
     const effortSelect = screen.getByLabelText("Quick Ask thinking effort");
-    fireEvent.change(effortSelect, { target: { value: "minimal" } });
+    fireEvent.click(effortSelect);
+    fireEvent.click(await screen.findByRole("option", { name: "Minimal" }));
     await waitFor(() =>
       expect(set).toHaveBeenCalledWith({ quickAskReasoningEffort: "minimal" }),
     );

@@ -325,6 +325,7 @@ export function HybridRoutingMatrix({
                         aria-label={t(m.routingTierAria, {
                           workload: workloadName,
                         })}
+                        className="h-9 min-h-9 w-full rounded-lg border border-border bg-background hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring"
                         disabled={isSaving}
                         onValueChange={(value) => {
                           if (isRoutingTier(value)) {
@@ -336,6 +337,7 @@ export function HybridRoutingMatrix({
                           }
                         }}
                         value={policy.tier}
+                        variant="field"
                       >
                         {ROUTING_TIERS.map((tier) => {
                           const labelMsg = tierLabelMessage(tier);

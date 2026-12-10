@@ -6128,7 +6128,7 @@
     "forgeDetailThermalWithTemp": "温控{state}（{temp} °C）",
     "forgeDetailUserActive": "用户活跃中（已闲置 {idle} 秒，需 ≥ {required} 秒）",
     "forgeDetailUserIdle": "主机已闲置 {seconds} 秒",
-    "forgeExperimentalNotice": "24 GB Mac 实验提示：闲时硬件探针仍在加固中，本地训练启动前暂未自动卸载已加载的 oMLX 模型。开始前请先手动卸载大型本地模型。",
+    "forgeExperimentalNotice": "实验提示：闲时资源检测仍在完善中，本地训练暂未自动卸载运行中的 oMLX 模型。开始训练前请先手动卸载大型本地模型。",
     "forgeFormatDpo": "DPO（偏好对齐）",
     "forgeFormatLabel": "微调数据格式",
     "forgeFormatSft": "SFT（指令微调）",
@@ -6185,7 +6185,7 @@
     "openComputersAction": "打开电脑设置",
     "openModelsAction": "打开模型设置",
     "pageSubtitle": "零边际成本运行多 Agent 赛博辩论、匿名盲测天梯、夜间自动打磨，以及闲时个人专属 LoRA 微调。",
-    "pageTitle": "本地多模型竞技场与 LoRA 工坊",
+    "pageTitle": "模型竞技与微调",
     "personaCostControllerName": "成本控制官",
     "personaCostControllerRole": "资源分析师",
     "personaParanoidSecurityName": "偏执安全专家",
@@ -6224,7 +6224,7 @@
     "tabCyberDebate": "赛博辩论室",
     "tabLoraForge": "个人 LoRA 工坊",
     "tabSelfRefine": "夜间打磨队列",
-    "tabsLabel": "多模型竞技场与 LoRA 工坊分区"
+    "tabsLabel": "模型竞技与微调分区"
   },
   "myRules": {
     "actionNotify": "立即提醒",
@@ -9787,7 +9787,10 @@
     "workingStyle": "工作风格",
     "writingProfileSection": "Another Me 正在撰写“{section}”",
     "writingStyle": "写作风格",
-    "writingWiki": "Another Me 正在撰写你的 Wiki"
+    "writingWiki": "Another Me 正在撰写你的 Wiki",
+    "curationDeleteConfirmTitle": "移除标注？",
+    "curationDeleteConfirmDescription": "此标注将被永久移除，后续 Wiki 刷新将不再遵循它。",
+    "curationDeleteConfirmAction": "移除"
   },
   "wikiLint": {
     "allDismissed": "已全部忽略",

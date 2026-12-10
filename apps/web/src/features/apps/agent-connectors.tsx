@@ -9,6 +9,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { Select, SelectItem } from "@/components/ui/select";
 import {
   SettingsGroup,
   SettingsRow,
@@ -244,27 +245,29 @@ function AgentConnectionAccess({
       ) : (
         <div className="flex shrink-0 items-center gap-2">
           {agent?.granted ? (
-            <select
+            <Select
               aria-label={t(m.writePolicyFor, {
                 account: connection.identity_label || connection.provider,
               })}
-              className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:opacity-50"
+              className="min-h-0 h-7 shrink-0 rounded-md border border-input bg-background px-2 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
               disabled={update.isPending}
-              onChange={(event) =>
+              onValueChange={(next) =>
                 update.mutate({
                   granted: true,
-                  writePolicy: event.target
-                    .value as TeamHubExternalConnectionWritePolicy,
+                  writePolicy: next as TeamHubExternalConnectionWritePolicy,
                 })
               }
               value={agent.write_policy ?? "auto"}
+              variant="field"
             >
-              <option value="auto">{t(m.writePolicyAuto)}</option>
-              <option value="always_allow">
+              <SelectItem value="auto">{t(m.writePolicyAuto)}</SelectItem>
+              <SelectItem value="always_allow">
                 {t(m.writePolicyAlwaysAllow)}
-              </option>
-              <option value="always_ask">{t(m.writePolicyAlwaysAsk)}</option>
-            </select>
+              </SelectItem>
+              <SelectItem value="always_ask">
+                {t(m.writePolicyAlwaysAsk)}
+              </SelectItem>
+            </Select>
           ) : null}
           <input
             type="checkbox"

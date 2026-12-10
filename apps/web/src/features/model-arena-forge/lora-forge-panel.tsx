@@ -2,7 +2,6 @@ import {
   Activity01Icon,
   AiChipIcon,
   AiLockIcon,
-  ArrowDown01Icon,
   CheckmarkCircle02Icon,
   CpuIcon,
   Database01Icon,
@@ -20,6 +19,7 @@ import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
@@ -49,6 +49,19 @@ import type {
 export interface LoraForgePanelProps {
   readonly client: ModelArenaForgeClient;
   readonly availableModels: readonly string[];
+}
+
+const EMPTY_SELECT_VALUE = "__none__";
+
+const SELECT_TRIGGER_CLASS =
+  "h-8 min-h-8 max-w-full rounded-md border border-border bg-card px-2.5 py-1 text-xs hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring";
+
+function isDatasetFormat(value: string): value is DatasetFormat {
+  return value === "sft" || value === "dpo";
+}
+
+function isLoraBackendKind(value: string): value is LoraBackendKind {
+  return value === "mlx" || value === "unsloth_peft";
 }
 
 function gateCheckIcon(id: IdleGateCheckView["id"]): IconSvgElement {
@@ -373,24 +386,19 @@ export function LoraForgePanel({
             >
               {t(m.forgeFormatLabel)}
             </label>
-            <div className="relative inline-flex max-w-full min-w-0 items-center">
-              <select
-                className="max-w-full min-w-0 appearance-none rounded-md border border-border bg-card py-1 pl-2.5 pr-7 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                id={formatId}
-                onChange={(event) =>
-                  setDatasetFormat(event.target.value as DatasetFormat)
-                }
-                value={datasetFormat}
-              >
-                <option value="sft">{t(m.forgeFormatSft)}</option>
-                <option value="dpo">{t(m.forgeFormatDpo)}</option>
-              </select>
-              <Icon
-                className="pointer-events-none absolute right-2 shrink-0 text-muted-foreground"
-                icon={ArrowDown01Icon}
-                size={12}
-              />
-            </div>
+            <Select
+              aria-label={t(m.forgeFormatLabel)}
+              className={SELECT_TRIGGER_CLASS}
+              id={formatId}
+              onValueChange={(value) => {
+                if (isDatasetFormat(value)) setDatasetFormat(value);
+              }}
+              value={datasetFormat}
+              variant="field"
+            >
+              <SelectItem value="sft">{t(m.forgeFormatSft)}</SelectItem>
+              <SelectItem value="dpo">{t(m.forgeFormatDpo)}</SelectItem>
+            </Select>
             <Button
               disabled={
                 !hasSelectedDatasetSource || buildDatasetMutation.isPending
@@ -502,52 +510,48 @@ export function LoraForgePanel({
             <label className="sr-only" htmlFor={backendId}>
               {t(m.forgeBackendLabel)}
             </label>
-            <div className="relative inline-flex w-full max-w-full min-w-0 items-center sm:w-auto">
-              <select
-                className="w-full max-w-full min-w-0 appearance-none rounded-md border border-border bg-card py-1 pl-2.5 pr-7 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:w-auto"
-                id={backendId}
-                onChange={(event) =>
-                  setBackend(event.target.value as LoraBackendKind)
-                }
-                value={backend}
-              >
-                <option value="mlx">{t(m.forgeBackendMlx)}</option>
-                <option value="unsloth_peft">{t(m.forgeBackendPeft)}</option>
-              </select>
-              <Icon
-                className="pointer-events-none absolute right-2 shrink-0 text-muted-foreground"
-                icon={ArrowDown01Icon}
-                size={12}
-              />
-            </div>
+            <Select
+              aria-label={t(m.forgeBackendLabel)}
+              className={`${SELECT_TRIGGER_CLASS} w-full sm:w-auto`}
+              id={backendId}
+              onValueChange={(value) => {
+                if (isLoraBackendKind(value)) setBackend(value);
+              }}
+              value={backend}
+              variant="field"
+            >
+              <SelectItem value="mlx">{t(m.forgeBackendMlx)}</SelectItem>
+              <SelectItem value="unsloth_peft">
+                {t(m.forgeBackendPeft)}
+              </SelectItem>
+            </Select>
 
             <label className="sr-only" htmlFor={baseModelSelectId}>
               {t(m.forgeBaseModelLabel)}
             </label>
-            <div className="relative inline-flex w-full max-w-full min-w-0 items-center sm:w-auto sm:max-w-64">
-              <select
-                className="w-full max-w-full min-w-0 appearance-none rounded-md border border-border bg-card py-1 pl-2.5 pr-7 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 sm:w-auto sm:max-w-64"
-                disabled={models.length === 0}
-                id={baseModelSelectId}
-                onChange={(event) => setBaseModelId(event.target.value)}
-                value={effectiveBaseModelId}
-              >
-                {models.length === 0 ? (
-                  <option value="">{t(m.noLocalModelsOption)}</option>
-                ) : (
-                  models.map((modelId) => (
-                    <option key={modelId} value={modelId}>
-                      {modelId}
-                    </option>
-                  ))
-                )}
-              </select>
-              <Icon
-                className="pointer-events-none absolute right-2 shrink-0 text-muted-foreground"
-                icon={ArrowDown01Icon}
-                size={12}
-              />
-            </div>
+            <Select
+              aria-label={t(m.forgeBaseModelLabel)}
+              className={`${SELECT_TRIGGER_CLASS} w-full sm:w-auto sm:max-w-64`}
+              disabled={models.length === 0}
+              id={baseModelSelectId}
+              onValueChange={(value) =>
+                setBaseModelId(value === EMPTY_SELECT_VALUE ? "" : value)
+              }
+              value={effectiveBaseModelId || EMPTY_SELECT_VALUE}
+              variant="field"
+            >
+              {models.length === 0 ? (
+                <SelectItem value={EMPTY_SELECT_VALUE}>
+                  {t(m.noLocalModelsOption)}
+                </SelectItem>
+              ) : (
+                models.map((modelId) => (
+                  <SelectItem key={modelId} value={modelId}>
+                    {modelId}
+                  </SelectItem>
+                ))
+              )}
+            </Select>
 
             {jobIsRunning && activeJob ? (
               <Button
@@ -726,32 +730,31 @@ export function LoraForgePanel({
             >
               {t(m.forgeSandboxAdapterLabel)}
             </label>
-            <div className="relative flex w-full min-w-0 items-center">
-              <select
-                className="w-full max-w-full min-w-0 appearance-none rounded-md border border-border bg-card py-1.5 pl-2.5 pr-7 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                disabled={adapters.length === 0}
-                id={sandboxAdapterId}
-                onChange={(event) =>
-                  setSelectedSandboxAdapterId(event.target.value)
-                }
-                value={resolvedSandboxAdapterId}
-              >
-                {adapters.length === 0 ? (
-                  <option value="">{t(m.forgeNoAdaptersOption)}</option>
-                ) : (
-                  adapters.map((adapter) => (
-                    <option key={adapter.id} value={adapter.id}>
-                      {adapter.name} (v{String(adapter.version)})
-                    </option>
-                  ))
-                )}
-              </select>
-              <Icon
-                className="pointer-events-none absolute right-2 shrink-0 text-muted-foreground"
-                icon={ArrowDown01Icon}
-                size={12}
-              />
-            </div>
+            <Select
+              aria-label={t(m.forgeSandboxAdapterLabel)}
+              className={`${SELECT_TRIGGER_CLASS} w-full`}
+              disabled={adapters.length === 0}
+              id={sandboxAdapterId}
+              onValueChange={(value) =>
+                setSelectedSandboxAdapterId(
+                  value === EMPTY_SELECT_VALUE ? "" : value,
+                )
+              }
+              value={resolvedSandboxAdapterId || EMPTY_SELECT_VALUE}
+              variant="field"
+            >
+              {adapters.length === 0 ? (
+                <SelectItem value={EMPTY_SELECT_VALUE}>
+                  {t(m.forgeNoAdaptersOption)}
+                </SelectItem>
+              ) : (
+                adapters.map((adapter) => (
+                  <SelectItem key={adapter.id} value={adapter.id}>
+                    {`${adapter.name} (v${String(adapter.version)})`}
+                  </SelectItem>
+                ))
+              )}
+            </Select>
           </div>
           <div className="min-w-0">
             <label

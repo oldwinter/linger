@@ -10,6 +10,7 @@ import {
 import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import type {
   TeamHubWikiPageAnnotation,
@@ -52,6 +53,9 @@ export function WikiCurationPanel({
   const [targetSection, setTargetSection] = useState("");
   const [content, setContent] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
+  const [deletingAnnotation, setDeletingAnnotation] =
+    useState<TeamHubWikiPageAnnotation | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const pageState = display.decisions[pageKey];
   const hidden = isWikiPageHidden(display.decisions, pageKey);
@@ -109,10 +113,13 @@ export function WikiCurationPanel({
     }
   }
 
-  async function removeAnnotation(annotationId: string) {
-    setActionError(null);
+  async function confirmRemoveAnnotation() {
+    if (!deletingAnnotation) return;
+    const annotationId = deletingAnnotation.id;
+    setDeleteError(null);
     try {
       await annotations.deleteAnnotation(annotationId);
+      setDeletingAnnotation(null);
       if (
         composer?.mode === "edit" &&
         composer.annotation.id === annotationId
@@ -120,7 +127,7 @@ export function WikiCurationPanel({
         closeComposer();
       }
     } catch (error) {
-      setActionError(
+      setDeleteError(
         error instanceof Error ? error.message : t(m.curationDeleteFailed),
       );
     }
@@ -354,7 +361,10 @@ export function WikiCurationPanel({
                       className="flex size-8 items-center justify-center rounded-md text-app-muted hover:bg-app-hover hover:text-app-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
                       data-voice-risk="never"
                       disabled={annotations.mutating}
-                      onClick={() => void removeAnnotation(item.id)}
+                      onClick={() => {
+                        setDeleteError(null);
+                        setDeletingAnnotation(item);
+                      }}
                       type="button"
                     >
                       <Icon icon={Delete02Icon} size={14} />
@@ -370,6 +380,21 @@ export function WikiCurationPanel({
           ) : null}
         </div>
       </details>
+      {deletingAnnotation ? (
+        <ConfirmDialog
+          confirmLabel={t(m.curationDeleteConfirmAction)}
+          confirmTone="danger"
+          description={t(m.curationDeleteConfirmDescription)}
+          error={deleteError}
+          onCancel={() => {
+            setDeletingAnnotation(null);
+            setDeleteError(null);
+          }}
+          onConfirm={() => void confirmRemoveAnnotation()}
+          pending={annotations.mutating}
+          title={t(m.curationDeleteConfirmTitle)}
+        />
+      ) : null}
     </section>
   );
 }

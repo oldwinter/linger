@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 
+import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
@@ -89,22 +90,29 @@ export function HerdrCoreRoomPanel({
           >
             {t(m.computerLabel)}
           </label>
-          <select
+          <Select
             aria-label={t(m.selectComputer)}
-            className="h-7 max-w-[200px] truncate rounded-md border border-border bg-card px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="min-h-0 h-7 max-w-[200px] shrink-0 rounded-md border border-input px-2 py-0 text-xs hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
             id="herdr-room-computer-picker"
-            onChange={(event) => setChosenComputerId(event.target.value)}
+            onValueChange={setChosenComputerId}
             value={preferredComputer.computer_id}
+            variant="field"
           >
-            {computers.map((computer) => (
-              <option key={computer.computer_id} value={computer.computer_id}>
-                {computer.display_name}
-                {computer.status === "offline"
+            {computers.map((computer) => {
+              const suffix =
+                computer.status === "offline"
                   ? ` (${t(m.machineOffline)})`
-                  : ""}
-              </option>
-            ))}
-          </select>
+                  : "";
+              return (
+                <SelectItem
+                  key={computer.computer_id}
+                  value={computer.computer_id}
+                >
+                  {`${computer.display_name}${suffix}`}
+                </SelectItem>
+              );
+            })}
+          </Select>
         </div>
       ) : null}
 

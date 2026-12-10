@@ -1,5 +1,4 @@
 import {
-  ArrowDown01Icon,
   BalanceScaleIcon,
   ChampionIcon,
   PlayIcon,
@@ -12,6 +11,7 @@ import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
@@ -38,6 +38,15 @@ const BATTLE_CATEGORIES: readonly BattleCategory[] = [
   "reasoning",
   "general",
 ];
+
+const EMPTY_SELECT_VALUE = "__none__";
+
+const SELECT_TRIGGER_CLASS =
+  "h-8 min-h-8 w-full max-w-full rounded-md border border-border bg-card px-2.5 text-xs hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring";
+
+function isBattleCategory(value: string): value is BattleCategory {
+  return (BATTLE_CATEGORIES as readonly string[]).includes(value);
+}
 
 function formatDelta(delta: number | undefined): string {
   if (delta === undefined || delta === 0) return "0";
@@ -189,27 +198,22 @@ export function BlindBattlePanel({
               >
                 {t(m.battleCategoryLabel)}
               </label>
-              <div className="relative flex w-full min-w-0 items-center">
-                <select
-                  className="w-full max-w-full min-w-0 appearance-none rounded-md border border-border bg-card py-1.5 pl-2.5 pr-7 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  id={categoryId}
-                  onChange={(event) =>
-                    setCategory(event.target.value as BattleCategory)
-                  }
-                  value={category}
-                >
-                  {BATTLE_CATEGORIES.map((cat) => (
-                    <option key={cat} value={cat}>
-                      {categoryLabel(cat)}
-                    </option>
-                  ))}
-                </select>
-                <Icon
-                  className="pointer-events-none absolute right-2 shrink-0 text-muted-foreground"
-                  icon={ArrowDown01Icon}
-                  size={12}
-                />
-              </div>
+              <Select
+                aria-label={t(m.battleCategoryLabel)}
+                className={SELECT_TRIGGER_CLASS}
+                id={categoryId}
+                onValueChange={(value) => {
+                  if (isBattleCategory(value)) setCategory(value);
+                }}
+                value={category}
+                variant="field"
+              >
+                {BATTLE_CATEGORIES.map((cat) => (
+                  <SelectItem key={cat} value={cat}>
+                    {categoryLabel(cat)}
+                  </SelectItem>
+                ))}
+              </Select>
             </div>
 
             <div className="min-w-0">
@@ -219,30 +223,29 @@ export function BlindBattlePanel({
               >
                 {t(m.battleModelFirstLabel)}
               </label>
-              <div className="relative flex w-full min-w-0 items-center">
-                <select
-                  className="w-full max-w-full min-w-0 appearance-none rounded-md border border-border bg-card py-1.5 pl-2.5 pr-7 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                  disabled={models.length === 0}
-                  id={model1Id}
-                  onChange={(event) => setFirstModel(event.target.value)}
-                  value={effectiveFirstModel}
-                >
-                  {models.length === 0 ? (
-                    <option value="">{t(m.noLocalModelsOption)}</option>
-                  ) : (
-                    models.map((modelId) => (
-                      <option key={modelId} value={modelId}>
-                        {modelId}
-                      </option>
-                    ))
-                  )}
-                </select>
-                <Icon
-                  className="pointer-events-none absolute right-2 shrink-0 text-muted-foreground"
-                  icon={ArrowDown01Icon}
-                  size={12}
-                />
-              </div>
+              <Select
+                aria-label={t(m.battleModelFirstLabel)}
+                className={SELECT_TRIGGER_CLASS}
+                disabled={models.length === 0}
+                id={model1Id}
+                onValueChange={(value) =>
+                  setFirstModel(value === EMPTY_SELECT_VALUE ? "" : value)
+                }
+                value={effectiveFirstModel || EMPTY_SELECT_VALUE}
+                variant="field"
+              >
+                {models.length === 0 ? (
+                  <SelectItem value={EMPTY_SELECT_VALUE}>
+                    {t(m.noLocalModelsOption)}
+                  </SelectItem>
+                ) : (
+                  models.map((modelId) => (
+                    <SelectItem key={modelId} value={modelId}>
+                      {modelId}
+                    </SelectItem>
+                  ))
+                )}
+              </Select>
             </div>
 
             <div className="min-w-0">
@@ -252,30 +255,29 @@ export function BlindBattlePanel({
               >
                 {t(m.battleModelSecondLabel)}
               </label>
-              <div className="relative flex w-full min-w-0 items-center">
-                <select
-                  className="w-full max-w-full min-w-0 appearance-none rounded-md border border-border bg-card py-1.5 pl-2.5 pr-7 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                  disabled={models.length === 0}
-                  id={model2Id}
-                  onChange={(event) => setSecondModel(event.target.value)}
-                  value={effectiveSecondModel}
-                >
-                  {models.length === 0 ? (
-                    <option value="">{t(m.noLocalModelsOption)}</option>
-                  ) : (
-                    models.map((modelId) => (
-                      <option key={modelId} value={modelId}>
-                        {modelId}
-                      </option>
-                    ))
-                  )}
-                </select>
-                <Icon
-                  className="pointer-events-none absolute right-2 shrink-0 text-muted-foreground"
-                  icon={ArrowDown01Icon}
-                  size={12}
-                />
-              </div>
+              <Select
+                aria-label={t(m.battleModelSecondLabel)}
+                className={SELECT_TRIGGER_CLASS}
+                disabled={models.length === 0}
+                id={model2Id}
+                onValueChange={(value) =>
+                  setSecondModel(value === EMPTY_SELECT_VALUE ? "" : value)
+                }
+                value={effectiveSecondModel || EMPTY_SELECT_VALUE}
+                variant="field"
+              >
+                {models.length === 0 ? (
+                  <SelectItem value={EMPTY_SELECT_VALUE}>
+                    {t(m.noLocalModelsOption)}
+                  </SelectItem>
+                ) : (
+                  models.map((modelId) => (
+                    <SelectItem key={modelId} value={modelId}>
+                      {modelId}
+                    </SelectItem>
+                  ))
+                )}
+              </Select>
             </div>
           </div>
 

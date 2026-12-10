@@ -119,6 +119,25 @@ describe("PrivacyShieldPopover", () => {
       screen.getByRole("dialog", { name: "Session Privacy Shield" }),
     ).toBeInTheDocument();
 
+    // Native Escape / cancel event dismisses only the ConfirmDialog and keeps the popover open.
+    fireEvent.click(
+      screen.getByRole("button", { name: /Purge session vault/i }),
+    );
+    const escapeConfirm = screen.getByRole("dialog", {
+      name: "Purge session vault?",
+    });
+    fireEvent(
+      escapeConfirm,
+      new Event("cancel", { bubbles: false, cancelable: true }),
+    );
+    expect(onPurgeSession).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("dialog", { name: "Purge session vault?" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("dialog", { name: "Session Privacy Shield" }),
+    ).toBeInTheDocument();
+
     // Confirm triggers the purge callback.
     fireEvent.click(
       screen.getByRole("button", { name: /Purge session vault/i }),
@@ -126,6 +145,9 @@ describe("PrivacyShieldPopover", () => {
     const secondConfirm = screen.getByRole("dialog", {
       name: "Purge session vault?",
     });
+    expect(
+      within(secondConfirm).getByRole("button", { name: "Purge vault" }),
+    ).toHaveAttribute("data-voice-risk", "never");
     fireEvent.click(
       within(secondConfirm).getByRole("button", { name: "Purge vault" }),
     );

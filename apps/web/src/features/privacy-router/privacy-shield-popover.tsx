@@ -13,7 +13,6 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Field } from "@/components/ui/field";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
-import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { SettingsGroup, SettingsRow } from "@/components/ui/settings-group";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -352,39 +351,19 @@ export function PrivacyAirlockControls({
             </Button>
           ) : null}
           {confirmPurgeOpen ? (
-            <ModalDialog
-              closeOnBackdrop={!isPurging}
+            <ConfirmDialog
+              confirmLabel={t(m.shieldPurgeConfirmAction)}
+              confirmTone="danger"
               description={t(m.shieldPurgeConfirmDescription)}
-              footer={
-                <>
-                  <Button
-                    disabled={isPurging}
-                    onClick={() => setConfirmPurgeOpen(false)}
-                    tone="secondary"
-                  >
-                    {t(commonMessages.cancel)}
-                  </Button>
-                  <Button
-                    data-voice-risk="never"
-                    loading={isPurging}
-                    onClick={() => {
-                      setConfirmPurgeOpen(false);
-                      onPurgeSession(sessionAudit.session_id);
-                    }}
-                    tone="danger"
-                  >
-                    {t(m.shieldPurgeConfirmAction)}
-                  </Button>
-                </>
-              }
-              onClose={() => {
-                if (!isPurging) setConfirmPurgeOpen(false);
+              onCancel={() => setConfirmPurgeOpen(false)}
+              onConfirm={() => {
+                setConfirmPurgeOpen(false);
+                onPurgeSession(sessionAudit.session_id);
               }}
-              size="sm"
+              pending={isPurging}
               title={t(m.shieldPurgeConfirmTitle)}
-            >
-              {null}
-            </ModalDialog>
+              voiceRisk="never"
+            />
           ) : null}
         </div>
 

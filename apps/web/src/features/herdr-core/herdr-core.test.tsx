@@ -701,9 +701,8 @@ describe("HerdrCoreWorkbench UI", () => {
       name: /reviewer/i,
     });
     fireEvent.click(reviewerCard);
-    fireEvent.change(within(dialog).getByLabelText("Machine"), {
-      target: { value: "vps" },
-    });
+    fireEvent.click(within(dialog).getByLabelText("Machine"));
+    fireEvent.click(await within(dialog).findByRole("option", { name: "vps" }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Launch" }));
 
     await waitFor(() =>

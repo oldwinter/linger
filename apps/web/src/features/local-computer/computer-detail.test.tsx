@@ -18,7 +18,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("uses the target Computer platform for the required update", () => {
+it("uses the target Computer platform for the required update", async () => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
   const computer: TeamHubLocalComputerPage["items"][number] = {
     computer_id: "windows",
@@ -54,9 +54,8 @@ it("uses the target Computer platform for the required update", () => {
   fireEvent.click(screen.getAllByRole("button", { name: "Update" })[0]!);
   expect(screen.getByRole("combobox")).toHaveValue("");
   expect(screen.queryByText(/linger-computer.ps1/)).not.toBeInTheDocument();
-  fireEvent.change(screen.getByRole("combobox"), {
-    target: { value: "linux" },
-  });
+  fireEvent.click(screen.getByRole("combobox"));
+  fireEvent.click(await screen.findByRole("option", { name: "Linux" }));
   expect(screen.getByText(/curl -fsSL/)).toBeVisible();
 });
 

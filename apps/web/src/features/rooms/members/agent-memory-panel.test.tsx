@@ -412,4 +412,65 @@ describe("AgentMemoryPanel", () => {
     expect(screen.getByText("Migrated entries")).toBeVisible();
     expect(screen.getByText("Missing source entry")).toBeVisible();
   });
+
+  it("supports arrow, Home, and End keyboard navigation with roving tabIndex across memory subtabs", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
+      () => ({
+        agent_actor_id: "actor-codex",
+        revision: 1,
+        summary: "Summary",
+        memory: "# Facts",
+        updated_at: "2026-12-06T10:00:00Z",
+        journal_months: [],
+      }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory/history",
+      () => ({ items: [], has_more: false }),
+    );
+
+    renderPanel(runtime);
+    await screen.findByLabelText("Memory Markdown");
+
+    const editorTab = screen.getByRole("tab", { name: "Memory" });
+    const historyTab = screen.getByRole("tab", { name: "History (90d)" });
+    const journalTab = screen.getByRole("tab", { name: "Journal" });
+
+    expect(editorTab).toHaveAttribute("aria-selected", "true");
+    expect(editorTab).toHaveAttribute("tabindex", "0");
+    expect(historyTab).toHaveAttribute("tabindex", "-1");
+    expect(journalTab).toHaveAttribute("tabindex", "-1");
+
+    editorTab.focus();
+    fireEvent.keyDown(editorTab, { key: "ArrowRight" });
+    expect(historyTab).toHaveAttribute("aria-selected", "true");
+    expect(historyTab).toHaveAttribute("tabindex", "0");
+    expect(editorTab).toHaveAttribute("tabindex", "-1");
+    expect(historyTab).toHaveFocus();
+
+    fireEvent.keyDown(historyTab, { key: "ArrowRight" });
+    expect(journalTab).toHaveAttribute("aria-selected", "true");
+    expect(journalTab).toHaveAttribute("tabindex", "0");
+    expect(journalTab).toHaveFocus();
+
+    fireEvent.keyDown(journalTab, { key: "ArrowRight" });
+    expect(editorTab).toHaveAttribute("aria-selected", "true");
+    expect(editorTab).toHaveFocus();
+
+    fireEvent.keyDown(editorTab, { key: "ArrowLeft" });
+    expect(journalTab).toHaveAttribute("aria-selected", "true");
+    expect(journalTab).toHaveFocus();
+
+    fireEvent.keyDown(journalTab, { key: "Home" });
+    expect(editorTab).toHaveAttribute("aria-selected", "true");
+    expect(editorTab).toHaveFocus();
+
+    fireEvent.keyDown(editorTab, { key: "End" });
+    expect(journalTab).toHaveAttribute("aria-selected", "true");
+    expect(journalTab).toHaveFocus();
+  });
 });

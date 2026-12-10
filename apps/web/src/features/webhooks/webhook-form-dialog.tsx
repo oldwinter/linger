@@ -5,6 +5,7 @@ import { type FormEvent, useId, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Select, SelectItem } from "@/components/ui/select";
 import { teamHubData, type TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
@@ -31,6 +32,8 @@ import {
   type WhereRuleDraft,
 } from "./webhook-queries";
 import { webhooksMessages as m } from "./webhooks.messages";
+
+const NONE_VALUE = "__none__";
 
 export interface WebhookRoomOption {
   readonly id: string;
@@ -371,22 +374,22 @@ export function WebhookFormDialog({
               >
                 {t(m.adapterLabel)}
               </label>
-              <select
+              <Select
                 aria-describedby={adapterHintId}
-                className="h-9 rounded-lg border border-border bg-card px-2.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-                disabled={isEditing}
+                aria-label={t(m.adapterLabel)}
+                className="h-9 w-full rounded-lg border border-input px-2.5 text-sm hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
+                disabled={isEditing || pending}
                 id={adapterId}
-                onChange={(event) =>
-                  setAdapter(event.target.value as WebhookAdapter)
-                }
+                onValueChange={(next) => setAdapter(next as WebhookAdapter)}
                 value={adapter}
+                variant="field"
               >
                 {WEBHOOK_ADAPTERS.map((entry) => (
-                  <option key={entry} value={entry}>
+                  <SelectItem key={entry} value={entry}>
                     {t(WEBHOOK_ADAPTER_LABELS[entry])}
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
+              </Select>
               <p
                 className="text-[11px] font-normal text-muted-foreground"
                 id={adapterHintId}
@@ -399,25 +402,34 @@ export function WebhookFormDialog({
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <label
-              className="flex flex-col gap-1 text-xs font-medium text-foreground"
-              htmlFor={roomIdFieldId}
-            >
-              <span>{t(m.targetRoomLabel)}</span>
-              <select
-                className="h-9 rounded-lg border border-border bg-card px-2.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                id={roomIdFieldId}
-                onChange={(event) => handleRoomChange(event.target.value)}
-                value={targetRoomId}
+            <div className="flex flex-col gap-1">
+              <label
+                className="text-xs font-medium text-foreground"
+                htmlFor={roomIdFieldId}
               >
-                <option value="">{t(m.targetRoomNone)}</option>
+                {t(m.targetRoomLabel)}
+              </label>
+              <Select
+                aria-label={t(m.targetRoomLabel)}
+                className="h-9 w-full rounded-lg border border-input px-2.5 text-sm hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
+                disabled={pending}
+                id={roomIdFieldId}
+                onValueChange={(next) =>
+                  handleRoomChange(next === NONE_VALUE ? "" : next)
+                }
+                value={targetRoomId || NONE_VALUE}
+                variant="field"
+              >
+                <SelectItem value={NONE_VALUE}>
+                  {t(m.targetRoomNone)}
+                </SelectItem>
                 {rooms.map((room) => (
-                  <option key={room.id} value={room.id}>
+                  <SelectItem key={room.id} value={room.id}>
                     {room.name}
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
-            </label>
+              </Select>
+            </div>
 
             <div className="flex flex-col gap-1">
               <label
@@ -426,20 +438,27 @@ export function WebhookFormDialog({
               >
                 {t(m.targetAgentLabel)}
               </label>
-              <select
+              <Select
                 aria-describedby={targetRoomId ? agentHintId : undefined}
-                className="h-9 rounded-lg border border-border bg-card px-2.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                aria-label={t(m.targetAgentLabel)}
+                className="h-9 w-full rounded-lg border border-input px-2.5 text-sm hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
+                disabled={pending}
                 id={agentIdFieldId}
-                onChange={(event) => setTargetAgentId(event.target.value)}
-                value={targetAgentId}
+                onValueChange={(next) =>
+                  setTargetAgentId(next === NONE_VALUE ? "" : next)
+                }
+                value={targetAgentId || NONE_VALUE}
+                variant="field"
               >
-                <option value="">{t(m.targetAgentNone)}</option>
+                <SelectItem value={NONE_VALUE}>
+                  {t(m.targetAgentNone)}
+                </SelectItem>
                 {selectableAgents.map((agent) => (
-                  <option key={agent.id} value={agent.id}>
+                  <SelectItem key={agent.id} value={agent.id}>
                     {agent.displayName}
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
+              </Select>
               {targetRoomId ? (
                 <p
                   className="text-[11px] font-normal text-muted-foreground"
@@ -531,22 +550,24 @@ export function WebhookFormDialog({
                         type="text"
                         value={rule.path}
                       />
-                      <select
+                      <Select
                         aria-label={t(m.filterOpLabel)}
-                        className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        onChange={(event) =>
+                        className="min-h-0 h-8 w-full rounded-md border border-input bg-background px-2 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
+                        disabled={pending}
+                        onValueChange={(next) =>
                           updateWhereRule(rule.id, {
-                            op: event.target.value as WebhookWhereOp,
+                            op: next as WebhookWhereOp,
                           })
                         }
                         value={rule.op}
+                        variant="field"
                       >
                         {WEBHOOK_WHERE_OPS.map((op) => (
-                          <option key={op} value={op}>
+                          <SelectItem key={op} value={op}>
                             {t(WEBHOOK_WHERE_OP_LABELS[op])}
-                          </option>
+                          </SelectItem>
                         ))}
-                      </select>
+                      </Select>
                       {needsValue ? (
                         <input
                           aria-label={t(m.filterValueLabel)}

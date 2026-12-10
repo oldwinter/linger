@@ -6,7 +6,14 @@ import {
   RefreshIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -39,6 +46,11 @@ export interface DesktopConnectComputerDialogProps {
   readonly onResetConnected?: () => void;
 }
 
+const CONNECT_TABS = [
+  ["add", m.tabAddDevice],
+  ["join", m.tabJoinHub],
+] as const;
+
 /**
  * Guided Settings › Computers › Connect modal for LingerX Desktop:
  * - Tab 1: Enable this computer as a LAN / Tailscale Hub, copy its LAN address,
@@ -58,6 +70,7 @@ export function DesktopConnectComputerDialog({
   const allowLanHintId = useId();
   const [state, setState] = useState<DesktopTailscaleMeshState | null>(null);
   const [tab, setTab] = useState<"add" | "join">("add");
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const tabInitializedRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [joining, setJoining] = useState(false);
@@ -237,6 +250,29 @@ export function DesktopConnectComputerDialog({
     }
   }
 
+  function handleTabKeyDown(
+    event: KeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) {
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % CONNECT_TABS.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + CONNECT_TABS.length) % CONNECT_TABS.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = CONNECT_TABS.length - 1;
+    }
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    const nextEntry = CONNECT_TABS[nextIndex];
+    if (!nextEntry) return;
+    setErrorMessage(null);
+    setTab(nextEntry[0]);
+    tabRefs.current[nextIndex]?.focus();
+  }
+
   const allowLan = state ? meshAllowsLan(state) : true;
   const primaryLanIp = state?.lanAddresses?.[0];
   const inviteRemainingSec = state?.invite
@@ -264,40 +300,34 @@ export function DesktopConnectComputerDialog({
           className="grid grid-cols-2 gap-1 rounded-xl border border-border bg-muted/40 p-1"
           role="tablist"
         >
-          <button
-            aria-selected={tab === "add"}
-            className={cn(
-              "rounded-lg px-3 py-2 text-sm font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              tab === "add"
-                ? "bg-card text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-            onClick={() => {
-              setErrorMessage(null);
-              setTab("add");
-            }}
-            role="tab"
-            type="button"
-          >
-            {t(m.tabAddDevice)}
-          </button>
-          <button
-            aria-selected={tab === "join"}
-            className={cn(
-              "rounded-lg px-3 py-2 text-sm font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              tab === "join"
-                ? "bg-card text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-            onClick={() => {
-              setErrorMessage(null);
-              setTab("join");
-            }}
-            role="tab"
-            type="button"
-          >
-            {t(m.tabJoinHub)}
-          </button>
+          {CONNECT_TABS.map(([id, label], index) => {
+            const active = tab === id;
+            return (
+              <button
+                aria-selected={active}
+                className={cn(
+                  "rounded-lg px-3 py-2 text-sm font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  active
+                    ? "bg-card text-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                key={id}
+                onClick={() => {
+                  setErrorMessage(null);
+                  setTab(id);
+                }}
+                onKeyDown={(event) => handleTabKeyDown(event, index)}
+                ref={(node) => {
+                  tabRefs.current[index] = node;
+                }}
+                role="tab"
+                tabIndex={active ? 0 : -1}
+                type="button"
+              >
+                {t(label)}
+              </button>
+            );
+          })}
         </div>
 
         {state?.hubError ? (

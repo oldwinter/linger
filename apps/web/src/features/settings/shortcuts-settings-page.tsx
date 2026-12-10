@@ -11,6 +11,7 @@ import {
 } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
@@ -685,25 +686,26 @@ function DesktopGlobalShortcutsSection({
                 {t(m.desktopQuickAskEffortDescription)}
               </p>
             </div>
-            <select
+            <Select
               aria-label={t(m.desktopQuickAskEffortLabel)}
-              className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+              className="h-9 shrink-0 rounded-lg border border-input bg-background px-2.5 text-sm hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent sm:min-w-36"
               disabled={saving}
               id="quick-ask-reasoning-effort"
-              onChange={(event) => {
+              onValueChange={(next) => {
                 onRecordingTargetChange(null);
                 void applyPatch({
-                  quickAskReasoningEffort: event.target.value,
+                  quickAskReasoningEffort: next,
                 });
               }}
               value={currentEffort}
+              variant="field"
             >
               {QUICK_ASK_EFFORT_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
+                <SelectItem key={opt.value} value={opt.value}>
                   {t(opt.label)}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
           </div>
         </>
       ) : null}

@@ -1005,6 +1005,55 @@ describe("Account API keys", () => {
     expect(arenaMains[0]?.querySelector("main")).toBeNull();
     arenaView.unmount();
   });
+
+  it("supports arrow, Home, and End keyboard navigation with roving tabIndex on the Appearance radiogroup", async () => {
+    const runtime = await testRuntime();
+    renderSettings(runtime);
+
+    const group = await screen.findByRole("radiogroup", { name: "Appearance" });
+    const systemRadio = within(group).getByRole("radio", { name: "System" });
+    const lightRadio = within(group).getByRole("radio", { name: "Light" });
+    const darkRadio = within(group).getByRole("radio", { name: "Dark" });
+
+    expect(systemRadio).toHaveAttribute("aria-checked", "true");
+    expect(systemRadio).toHaveAttribute("tabindex", "0");
+    expect(lightRadio).toHaveAttribute("aria-checked", "false");
+    expect(lightRadio).toHaveAttribute("tabindex", "-1");
+    expect(darkRadio).toHaveAttribute("aria-checked", "false");
+    expect(darkRadio).toHaveAttribute("tabindex", "-1");
+
+    systemRadio.focus();
+    fireEvent.keyDown(systemRadio, { key: "ArrowRight" });
+    expect(lightRadio).toHaveAttribute("aria-checked", "true");
+    expect(lightRadio).toHaveAttribute("tabindex", "0");
+    expect(systemRadio).toHaveAttribute("tabindex", "-1");
+    expect(lightRadio).toHaveFocus();
+
+    fireEvent.keyDown(lightRadio, { key: "ArrowDown" });
+    expect(darkRadio).toHaveAttribute("aria-checked", "true");
+    expect(darkRadio).toHaveAttribute("tabindex", "0");
+    expect(darkRadio).toHaveFocus();
+
+    fireEvent.keyDown(darkRadio, { key: "ArrowRight" });
+    expect(systemRadio).toHaveAttribute("aria-checked", "true");
+    expect(systemRadio).toHaveFocus();
+
+    fireEvent.keyDown(systemRadio, { key: "ArrowUp" });
+    expect(darkRadio).toHaveAttribute("aria-checked", "true");
+    expect(darkRadio).toHaveFocus();
+
+    fireEvent.keyDown(darkRadio, { key: "ArrowLeft" });
+    expect(lightRadio).toHaveAttribute("aria-checked", "true");
+    expect(lightRadio).toHaveFocus();
+
+    fireEvent.keyDown(lightRadio, { key: "Home" });
+    expect(systemRadio).toHaveAttribute("aria-checked", "true");
+    expect(systemRadio).toHaveFocus();
+
+    fireEvent.keyDown(systemRadio, { key: "End" });
+    expect(darkRadio).toHaveAttribute("aria-checked", "true");
+    expect(darkRadio).toHaveFocus();
+  });
 });
 
 async function testRuntime() {

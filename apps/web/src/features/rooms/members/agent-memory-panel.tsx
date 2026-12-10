@@ -4,7 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { type KeyboardEvent, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -81,6 +81,12 @@ export function agentMemoryHistoryQueryOptions(
 }
 
 type MemorySubTab = "editor" | "history" | "journal";
+
+const MEMORY_SUBTABS = [
+  ["editor", agentMemoryMessages.subtabEditor],
+  ["history", agentMemoryMessages.subtabHistory],
+  ["journal", agentMemoryMessages.subtabJournal],
+] as const;
 
 const SOURCE_LABELS: Record<
   TeamHubAgentMemoryRevisionSource,
@@ -215,6 +221,7 @@ export function AgentMemoryPanel({
   const queryClient = useQueryClient();
 
   const [subTab, setSubTab] = useState<MemorySubTab>("editor");
+  const subTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [showDiffPreview, setShowDiffPreview] = useState(false);
   const [expandedRevisionId, setExpandedRevisionId] = useState<string | null>(
     null,
@@ -420,6 +427,28 @@ export function AgentMemoryPanel({
       )
     : [];
 
+  function handleSubTabKeyDown(
+    event: KeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) {
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % MEMORY_SUBTABS.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + MEMORY_SUBTABS.length) % MEMORY_SUBTABS.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = MEMORY_SUBTABS.length - 1;
+    }
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    const nextEntry = MEMORY_SUBTABS[nextIndex];
+    if (!nextEntry) return;
+    setSubTab(nextEntry[0]);
+    subTabRefs.current[nextIndex]?.focus();
+  }
+
   return (
     <div className="space-y-3 px-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -444,13 +473,7 @@ export function AgentMemoryPanel({
           className="flex items-center gap-1 rounded-full bg-muted/60 p-0.5"
           role="tablist"
         >
-          {(
-            [
-              ["editor", agentMemoryMessages.subtabEditor],
-              ["history", agentMemoryMessages.subtabHistory],
-              ["journal", agentMemoryMessages.subtabJournal],
-            ] as const
-          ).map(([id, label]) => (
+          {MEMORY_SUBTABS.map(([id, label], index) => (
             <button
               aria-selected={subTab === id}
               className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
@@ -460,7 +483,12 @@ export function AgentMemoryPanel({
               }`}
               key={id}
               onClick={() => setSubTab(id)}
+              onKeyDown={(event) => handleSubTabKeyDown(event, index)}
+              ref={(node) => {
+                subTabRefs.current[index] = node;
+              }}
               role="tab"
+              tabIndex={subTab === id ? 0 : -1}
               type="button"
             >
               {t(label)}

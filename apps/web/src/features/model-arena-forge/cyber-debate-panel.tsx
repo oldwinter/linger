@@ -1,5 +1,4 @@
 import {
-  ArrowDown01Icon,
   Cancel01Icon,
   CheckmarkCircle02Icon,
   JudgeIcon,
@@ -12,6 +11,7 @@ import { useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -68,6 +68,8 @@ export interface CyberDebatePanelProps {
   readonly client: ModelArenaForgeClient;
   readonly availableModels: readonly string[];
 }
+
+const EMPTY_SELECT_VALUE = "__none__";
 
 function createInitialPersonas(
   models: readonly string[],
@@ -410,32 +412,31 @@ export function CyberDebatePanel({
                     </span>
                   </button>
                   {selected ? (
-                    <div className="relative inline-flex max-w-full min-w-0 items-center">
-                      <select
-                        aria-label={`${personaName} ${t(m.debateModelLabel)}`}
-                        className="min-h-9 max-w-full min-w-0 appearance-none rounded-md border border-border bg-app-surface py-1 pl-2.5 pr-7 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 md:min-h-8"
-                        disabled={models.length === 0}
-                        onChange={(event) =>
-                          updatePersonaModel(persona.id, event.target.value)
-                        }
-                        value={persona.modelId}
-                      >
-                        {models.length === 0 ? (
-                          <option value="">{t(m.noLocalModelsOption)}</option>
-                        ) : (
-                          models.map((modelId) => (
-                            <option key={modelId} value={modelId}>
-                              {modelId}
-                            </option>
-                          ))
-                        )}
-                      </select>
-                      <Icon
-                        className="pointer-events-none absolute right-2 shrink-0 text-muted-foreground"
-                        icon={ArrowDown01Icon}
-                        size={12}
-                      />
-                    </div>
+                    <Select
+                      aria-label={`${personaName} ${t(m.debateModelLabel)}`}
+                      className="h-auto min-h-9 max-w-full rounded-md border border-border bg-app-surface px-2.5 py-1 text-xs hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring md:min-h-8"
+                      disabled={models.length === 0}
+                      onValueChange={(value) =>
+                        updatePersonaModel(
+                          persona.id,
+                          value === EMPTY_SELECT_VALUE ? "" : value,
+                        )
+                      }
+                      value={persona.modelId || EMPTY_SELECT_VALUE}
+                      variant="field"
+                    >
+                      {models.length === 0 ? (
+                        <SelectItem value={EMPTY_SELECT_VALUE}>
+                          {t(m.noLocalModelsOption)}
+                        </SelectItem>
+                      ) : (
+                        models.map((modelId) => (
+                          <SelectItem key={modelId} value={modelId}>
+                            {modelId}
+                          </SelectItem>
+                        ))
+                      )}
+                    </Select>
                   ) : null}
                 </div>
               );
@@ -512,30 +513,29 @@ export function CyberDebatePanel({
             >
               {t(m.debateModeratorLabel)}
             </label>
-            <div className="relative inline-flex max-w-full min-w-0 items-center">
-              <select
-                className="max-w-full min-w-0 appearance-none rounded-md border border-border bg-card py-1 pl-2.5 pr-7 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                disabled={models.length === 0}
-                id={moderatorId}
-                onChange={(event) => setModeratorModelId(event.target.value)}
-                value={effectiveModeratorModelId}
-              >
-                {models.length === 0 ? (
-                  <option value="">{t(m.noLocalModelsOption)}</option>
-                ) : (
-                  models.map((modelId) => (
-                    <option key={modelId} value={modelId}>
-                      {modelId}
-                    </option>
-                  ))
-                )}
-              </select>
-              <Icon
-                className="pointer-events-none absolute right-2 shrink-0 text-muted-foreground"
-                icon={ArrowDown01Icon}
-                size={12}
-              />
-            </div>
+            <Select
+              aria-label={t(m.debateModeratorLabel)}
+              className="h-8 min-h-8 max-w-full rounded-md border border-border bg-card px-2.5 py-1 text-xs hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring"
+              disabled={models.length === 0}
+              id={moderatorId}
+              onValueChange={(value) =>
+                setModeratorModelId(value === EMPTY_SELECT_VALUE ? "" : value)
+              }
+              value={effectiveModeratorModelId || EMPTY_SELECT_VALUE}
+              variant="field"
+            >
+              {models.length === 0 ? (
+                <SelectItem value={EMPTY_SELECT_VALUE}>
+                  {t(m.noLocalModelsOption)}
+                </SelectItem>
+              ) : (
+                models.map((modelId) => (
+                  <SelectItem key={modelId} value={modelId}>
+                    {modelId}
+                  </SelectItem>
+                ))
+              )}
+            </Select>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {activePersonas.length < 2 ? (

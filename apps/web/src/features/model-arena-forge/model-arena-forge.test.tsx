@@ -1025,10 +1025,15 @@ describe("ModelArenaForgePage", () => {
     expect(overallFilter).toHaveAttribute("aria-pressed", "true");
 
     // Selecting the same model in both contenders surfaces an inline hint.
-    const secondSelect = screen.getByLabelText(
-      zhCN.modelArenaForge.battleModelSecondLabel,
+    const secondSelect = screen.getByRole("combobox", {
+      name: zhCN.modelArenaForge.battleModelSecondLabel,
+    });
+    fireEvent.click(secondSelect);
+    fireEvent.click(
+      await waitFor(() =>
+        screen.getByRole("option", { name: "qwen3-8b-local" }),
+      ),
     );
-    fireEvent.change(secondSelect, { target: { value: "qwen3-8b-local" } });
     expect(
       screen.getByText(zhCN.modelArenaForge.battleSameModelsHint),
     ).toBeVisible();
@@ -1125,14 +1130,17 @@ describe("ModelArenaForgePage", () => {
     for (const button of personaButtons) {
       expect(button).toHaveClass("inline-flex", "min-h-9", "md:min-h-8");
     }
+    expect(
+      document.querySelectorAll('[data-arena-panel="cyber-debate"] select'),
+    ).toHaveLength(0);
     const personaSelects = Array.from(
-      document.querySelectorAll<HTMLSelectElement>(
-        '[data-arena-panel="cyber-debate"] select',
+      document.querySelectorAll<HTMLButtonElement>(
+        '[data-arena-panel="cyber-debate"] [role="combobox"]',
       ),
     );
-    expect(personaSelects.length).toBeGreaterThanOrEqual(3);
+    expect(personaSelects.length).toBeGreaterThanOrEqual(4);
     for (const select of personaSelects) {
-      expect(select).toHaveClass("appearance-none", "pl-2.5", "pr-7");
+      expect(select).toHaveClass("border", "border-border");
     }
 
     fireEvent.click(
@@ -1141,10 +1149,50 @@ describe("ModelArenaForgePage", () => {
     expect(
       await screen.findByText(zhCN.modelArenaForge.forgeSourceRules),
     ).toBeVisible();
+    expect(
+      document.querySelectorAll('[data-arena-panel="lora-forge"] select'),
+    ).toHaveLength(0);
     expect(zhCN.modelArenaForge.forgeSourceRules).toContain(
       zhCN.settings.myRules,
     );
     expect(zhCN.modelArenaForge.forgeSourceRules).not.toContain("My Rules");
+  });
+
+  it("renders Town Select comboboxes without hardcoded 24 GB Mac copy in LoRA Forge", async () => {
+    const client = createFakeClient();
+    renderPage(client, "lora_forge");
+
+    const notice = await screen.findByText(
+      /Experimental: idle resource detection is still being refined/i,
+    );
+    expect(notice).toBeVisible();
+    expect(notice.textContent).not.toContain("24 GB");
+
+    const comboboxes = screen.getAllByRole("combobox");
+    expect(comboboxes).toHaveLength(4);
+    for (const combobox of comboboxes) {
+      expect(combobox).toHaveClass("border", "border-border");
+    }
+    expect(document.querySelectorAll("select")).toHaveLength(0);
+
+    // Selecting DPO format via the Town Select updates the training dataset request.
+    const formatSelect = screen.getByRole("combobox", {
+      name: "Training Format",
+    });
+    fireEvent.click(formatSelect);
+    fireEvent.click(
+      await waitFor(() =>
+        screen.getByRole("option", { name: "DPO (Preference Pairs)" }),
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rebuild Scrubbed Dataset" }),
+    );
+    await waitFor(() => {
+      expect(client.buildPersonalDataset).toHaveBeenCalledWith(
+        expect.objectContaining({ format: "dpo" }),
+      );
+    });
   });
 
   it("maps debate divergence personaIds to localized display names in zh-CN", async () => {

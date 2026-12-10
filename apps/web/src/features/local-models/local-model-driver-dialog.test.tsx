@@ -497,6 +497,14 @@ describe("UpdateDriverDialog", () => {
     expect(fedora).toHaveAttribute("tabindex", "-1");
     expect(ubuntu).toHaveFocus();
 
+    fireEvent.keyDown(ubuntu, { key: "ArrowLeft" });
+    expect(fedora).toHaveAttribute("aria-selected", "true");
+    expect(fedora).toHaveFocus();
+
+    fireEvent.keyDown(fedora, { key: "ArrowRight" });
+    expect(ubuntu).toHaveAttribute("aria-selected", "true");
+    expect(ubuntu).toHaveFocus();
+
     fireEvent.keyDown(ubuntu, { key: "End" });
     expect(fedora).toHaveAttribute("aria-selected", "true");
     expect(fedora).toHaveFocus();

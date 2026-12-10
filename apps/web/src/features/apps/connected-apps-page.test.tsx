@@ -678,7 +678,12 @@ describe("Connected apps", () => {
     expect(scoutSelect).toHaveValue("auto");
 
     // Changing connection default saves default without mutating existing Agent grants.
-    fireEvent.change(defaultSelect, { target: { value: "always_allow" } });
+    fireEvent.click(defaultSelect);
+    fireEvent.click(
+      await within(dialog).findByRole("option", {
+        name: "Always allow writes",
+      }),
+    );
     const applyButton = within(dialog).getByRole("button", {
       name: "Apply to all authorized Agents",
     });
@@ -716,7 +721,10 @@ describe("Connected apps", () => {
     ).toBeVisible();
 
     // Individual Agent override can still be changed back to always_ask afterward.
-    fireEvent.change(scoutSelect, { target: { value: "always_ask" } });
+    fireEvent.click(scoutSelect);
+    fireEvent.click(
+      await within(dialog).findByRole("option", { name: "Always ask" }),
+    );
     await waitFor(() => expect(scoutSelect).toHaveValue("always_ask"));
     expect(setAgentAccess).toHaveBeenCalledWith(
       "external-connection-gmail",
@@ -2020,7 +2028,12 @@ describe("Connected apps", () => {
     expect(applyButton).toBeDisabled();
 
     // Switch default to always_allow, then open confirmation and cancel -> no batch write sent
-    fireEvent.change(defaultSelect, { target: { value: "always_allow" } });
+    fireEvent.click(defaultSelect);
+    fireEvent.click(
+      await within(dialog).findByRole("option", {
+        name: "Always allow writes",
+      }),
+    );
     await waitFor(() => expect(applyButton).toBeEnabled());
     expect(setDefaultPolicy).toHaveBeenCalledTimes(1);
 

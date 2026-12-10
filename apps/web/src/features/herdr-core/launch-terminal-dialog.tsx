@@ -18,6 +18,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Select, SelectItem } from "@/components/ui/select";
 import { teamHubData, type TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -386,33 +387,37 @@ export function LaunchTerminalDialog({
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
-              <span>{t(m.launchMachineLabel)}</span>
-              <select
-                className="h-9 rounded-lg border border-border bg-card px-2.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            <div className="flex flex-col gap-1 text-xs font-medium text-foreground">
+              <label htmlFor={machineFieldId}>{t(m.launchMachineLabel)}</label>
+              <Select
+                aria-label={t(m.launchMachineLabel)}
+                className="h-9 w-full rounded-lg border border-input px-2.5 text-sm font-normal hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
+                disabled={pending}
                 id={machineFieldId}
-                onChange={(event) => {
-                  const nextMachine = event.target.value;
+                onValueChange={(nextMachine) => {
                   setMachine(nextMachine);
                   if (nextMachine !== "local") {
                     setCreateWorktree(false);
                   }
                 }}
                 value={machine}
+                variant="field"
               >
-                <option value="local">{t(m.localMachine)}</option>
-                {machines.map((entry) => (
-                  <option key={entry.name} value={entry.name}>
-                    {entry.name}
-                    {isMachineNeedsLogin(entry)
-                      ? ` (${t(m.machineNeedsLogin)})`
-                      : !isMachineConnected(entry)
-                        ? ` (${t(m.machineOffline)})`
-                        : ""}
-                  </option>
-                ))}
-              </select>
-            </label>
+                <SelectItem value="local">{t(m.localMachine)}</SelectItem>
+                {machines.map((entry) => {
+                  const suffix = isMachineNeedsLogin(entry)
+                    ? ` (${t(m.machineNeedsLogin)})`
+                    : !isMachineConnected(entry)
+                      ? ` (${t(m.machineOffline)})`
+                      : "";
+                  return (
+                    <SelectItem key={entry.name} value={entry.name}>
+                      {`${entry.name}${suffix}`}
+                    </SelectItem>
+                  );
+                })}
+              </Select>
+            </div>
 
             <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
               <span>{t(m.launchNameLabel)}</span>
