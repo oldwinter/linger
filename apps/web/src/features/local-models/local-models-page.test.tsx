@@ -4220,12 +4220,10 @@ describe("Model source", () => {
       screen.getByRole("button", { name: "Save & Switch to BYOK" }),
     );
     await waitFor(() => expect(switches).toHaveLength(1));
-    expect(
-      await screen.findByRole("heading", { name: "draft/model-1" }),
-    ).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    fireEvent.click(screen.getByRole("button", { name: "Change" }));
-    expect(screen.getByLabelText("API key")).toHaveValue("");
+    await waitFor(() =>
+      expect(screen.getByLabelText("API key")).toHaveValue(""),
+    );
+    expect(screen.getByLabelText("Model")).toHaveValue("draft/model-1");
   });
 
   it("disables the Computer picker and shows a spinner during an active model-source switch", async () => {
@@ -4313,14 +4311,10 @@ describe("Model source", () => {
         /This computer currently uses Subscription \(Claude Code\)\. You can switch back anytime from the Subscription tab\./u,
       ),
     ).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     for (const label of ["List models", "Test"]) {
-      const btn = screen.getByRole("button", { name: label });
-      expect(btn).toHaveClass("h-10");
+      expect(screen.getByRole("button", { name: label })).toBeVisible();
     }
-    expect(
-      screen.getByRole("button", { name: "Save & Switch to BYOK" }),
-    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Switch" })).toBeVisible();
   });
 });
 
