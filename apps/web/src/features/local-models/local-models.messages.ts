@@ -200,21 +200,69 @@ export const localModelsMessages = defineMessages("localModels", {
   removeDescription: "Deletes its files and frees {size} of disk.",
   usedByAgents: "Agents that use it will need another model.",
   // Where the Agents of a Computer get their model.
+  modeAgentRuntimes: "Agent runtimes",
   modeByok: "BYOK",
+  modeByokPiOnly: "BYOK (Pi only)",
   modeLocal: "Local model",
   modeSubscription: "Subscription",
   activeSourceSummary: "Active: {source}",
+  byokMagpieActiveNotice:
+    "Magpie already routes {runtimes}. Only configure manual BYOK here if you want Pi to bypass Magpie and connect directly to a single custom API endpoint.",
+  byokMagpieActiveNoticeGeneric:
+    "Magpie already routes eligible runtimes. Only configure manual BYOK here if you want Pi to bypass Magpie and connect directly to a single custom API endpoint.",
+  byokMagpieReadyNotice:
+    "Magpie is ready above. Enable Magpie takeover to route multiple providers with zero manual keys, or expand below to configure a single direct endpoint for Pi.",
+  magpieDirectByokEntry:
+    "Need a single custom endpoint directly for Pi? Configure manual BYOK",
+  magpieDirectByokAction: "Manual BYOK (Pi)",
   subscriptionNotice:
     "This computer currently uses Subscription ({runtime}). You can switch back anytime from the Subscription tab.",
   subscriptionHeading: "CLI subscription runtimes",
   subscriptionDescription:
     "Use an authenticated coding CLI subscription on {computer}. Only runtimes that are signed in and ready can be selected.",
   subscriptionBatchHeading: "Batch Agent Runtime & Model",
+  subscriptionBatchHeadingMagpie: "Agent Runtime & Model",
   subscriptionBatchDescription:
     "Configure a ready coding CLI subscription, model, and thinking depth to apply across Agents on {computer}.",
+  subscriptionBatchDescriptionMagpie:
+    "Choose which runtime harness Agents use on {computer}. Model routing and account failover for Magpie-routed runtimes are managed in Magpie.",
   subscriptionSectionBatchEyebrow: "Section 1 · Runtime & Model",
   subscriptionSectionPoolEyebrow: "Section 2 · Multi-subscription Account Pool",
+  subscriptionSectionDirectPoolEyebrow:
+    "Direct runtimes · Not managed by Magpie",
   subscriptionRuntimeSectionLabel: "Target subscription runtime",
+  subscriptionRuntimeGroupMagpie: "Routed via Magpie",
+  subscriptionRuntimeGroupDirect: "Direct runtimes (not managed by Magpie)",
+  subscriptionRuntimeMagpieBadge: "Magpie",
+  subscriptionRuntimeDirectBadge: "Direct",
+  subscriptionModelMagpieHint:
+    "Upstream routing, quotas, and failover for {runtime} are managed in Magpie. Pick a model or route group exposed by Magpie here.",
+  subscriptionModelDirectHint:
+    "{runtime} uses native direct sign-in and bypasses Magpie. Manage backup accounts for it below.",
+  subscriptionBatchOptionsToggle: "Batch options",
+  subscriptionBatchOptionsSummary: "{scope} · {policy}",
+  subscriptionOnBusyDeferShort: "Busy: switch after turn",
+  subscriptionOnBusySkipShort: "Busy: keep current",
+  subscriptionOnBusyTerminateShort: "Busy: stop and switch now",
+  subscriptionMagpieAllManagedNotice:
+    "All installed runtimes on {computer} are managed by Magpie. Multi-account failover and quotas are handled in Magpie.",
+  subscriptionDirectPoolMagpieNotice:
+    "{magpieRuntimes} are managed by Magpie. Only direct runtimes ({directRuntimes}) need local accounts here.",
+  subscriptionDirectPoolMagpieNoticeGeneric:
+    "Magpie-routed runtimes handle multi-account failover in Magpie. Only direct runtimes need local accounts here.",
+  subscriptionDirectPoolHeading: "Direct account failover pool",
+  subscriptionDirectPoolDescription:
+    "Add backup accounts for direct runtimes that Magpie cannot route ({runtimes}).",
+  subscriptionDirectPoolDescriptionGeneric:
+    "Add backup accounts for direct runtimes that Magpie cannot route.",
+  subscriptionDirectPoolAddButton: "Add direct account",
+  subscriptionPoolSupersededToggle: {
+    one: "Paused while Magpie is active ({count})",
+    other: "Paused while Magpie is active ({count})",
+  },
+  subscriptionPoolSupersededHint:
+    "These runtimes are currently routed through Magpie, so LingerX skips these local profiles until Magpie takeover is turned off.",
+  subscriptionPoolSupersededBadge: "Managed by Magpie",
   subscriptionSelected: "Selected",
   subscriptionSelectRuntime: "Select {runtime}",
   subscriptionNoReadyRuntime:
@@ -386,6 +434,10 @@ export const localModelsMessages = defineMessages("localModels", {
     "Switch Pi Agents on {computer} to {target}? Native subscription runtimes stay installed, and you can switch back anytime from the Subscription tab.",
   leaveSubscriptionConfirm: "Switch model source",
   sourceByok: "BYOK · {model}",
+  sourceDirect: "Direct · {runtime}",
+  sourceDirectDetail: "Direct · {runtime} · {model}",
+  sourceMagpie: "Magpie · {runtime}",
+  sourceMagpieDetail: "Magpie · {runtime} · {model}",
   sourceSubscription: "Subscription · {runtime}",
   sourceSubscriptionDetail: "Subscription · {runtime} · {model}",
   byokExplanation:

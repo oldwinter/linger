@@ -50,17 +50,40 @@ function safeRuntimeLabel(runtime: string | null | undefined): string {
   return typeof runtime === "string" ? runtime : "";
 }
 
+export interface MagpieSourceContext {
+  readonly magpieActive?: boolean;
+  readonly magpieTakenOverRuntimes?: ReadonlySet<string>;
+}
+
 /** What the page says the Computer's Agents run on now. */
-export function activeSourceLabel(status: ModelSourceStatus, t: Translate) {
+export function activeSourceLabel(
+  status: ModelSourceStatus,
+  t: Translate,
+  magpie?: MagpieSourceContext,
+) {
   const runtime = safeRuntimeLabel(status.runtime);
   if (status.mode === "byok")
     return t(m.sourceByok, {
       model: status.byok?.model_id || runtime || t(m.modeByok),
     });
-  if (status.mode === "subscription")
+  if (status.mode === "subscription") {
+    if (magpie?.magpieActive) {
+      if (
+        status.runtime &&
+        magpie.magpieTakenOverRuntimes?.has(status.runtime)
+      ) {
+        return t(m.sourceMagpie, {
+          runtime: runtime || t(m.modeAgentRuntimes),
+        });
+      }
+      return t(m.sourceDirect, {
+        runtime: runtime || t(m.modeAgentRuntimes),
+      });
+    }
     return t(m.sourceSubscription, {
       runtime: runtime || t(m.modeSubscription),
     });
+  }
   return t(m.modeLocal);
 }
 
@@ -90,6 +113,8 @@ export function useModelSourceSwitch({
   computerId,
   computerName,
   currentStatus,
+  magpieActive = false,
+  magpieTakenOverRuntimes,
   offline = false,
   onSwitched,
   tenantId,
@@ -97,6 +122,8 @@ export function useModelSourceSwitch({
   computerId: string;
   computerName: string;
   currentStatus?: ModelSourceStatus;
+  magpieActive?: boolean;
+  magpieTakenOverRuntimes?: ReadonlySet<string>;
   offline?: boolean;
   onSwitched?: () => void;
   tenantId: string;
@@ -302,7 +329,10 @@ export function useModelSourceSwitch({
       {switched ? (
         <div className="mt-4">
           <FormFeedback tone="success">
-            {switchedNotice(switched, t)}
+            {switchedNotice(switched, t, {
+              magpieActive,
+              magpieTakenOverRuntimes,
+            })}
           </FormFeedback>
         </div>
       ) : null}
@@ -361,7 +391,11 @@ function isPiScopedSwitch(
   return directPi === true && (mode === "byok" || mode === "local");
 }
 
-function switchedNotice(view: ModelSourceView, t: Translate) {
+function switchedNotice(
+  view: ModelSourceView,
+  t: Translate,
+  magpie?: MagpieSourceContext,
+) {
   if (!view.status) return t(m.switched);
   const updated = view.updated_agent_count ?? 0;
   const deferredAgents = Array.isArray(view.deferred_agents)
@@ -374,15 +408,28 @@ function switchedNotice(view: ModelSourceView, t: Translate) {
   const skipped = view.skipped_agent_count ?? skippedAgents.length;
   const ended = view.terminated_run_count ?? 0;
   const piScoped = isPiScopedSwitch(view.status.mode, view.status.direct_pi);
-  const sourceLabel =
+  const hasExplicitModel =
     view.status.mode === "subscription" &&
-    view.status.runtime_model &&
-    !view.status.runtime_model.endsWith("-default")
-      ? t(m.sourceSubscriptionDetail, {
-          model: view.status.runtime_model,
+    Boolean(view.status.runtime_model) &&
+    !view.status.runtime_model?.endsWith("-default");
+  const isMagpieRuntime = Boolean(
+    magpie?.magpieActive &&
+    view.status.runtime &&
+    magpie.magpieTakenOverRuntimes?.has(view.status.runtime),
+  );
+  const sourceLabel = hasExplicitModel
+    ? t(
+        magpie?.magpieActive
+          ? isMagpieRuntime
+            ? m.sourceMagpieDetail
+            : m.sourceDirectDetail
+          : m.sourceSubscriptionDetail,
+        {
+          model: view.status.runtime_model ?? "",
           runtime: safeRuntimeLabel(view.status.runtime),
-        })
-      : activeSourceLabel(view.status, t);
+        },
+      )
+    : activeSourceLabel(view.status, t, magpie);
   const parts = [
     t(piScoped ? m.agentsNowUse : m.agentsNowUseAll, {
       source: sourceLabel,
@@ -525,20 +572,37 @@ export type ModelsPageTab = ModelSourceMode;
 export function ModelSourceTabs({
   active,
   activeSummary,
+  magpieActive = false,
   onChange,
+  showByokTab = true,
   value,
 }: {
   active: ModelSourceMode;
   activeSummary?: string;
+  magpieActive?: boolean;
   onChange: (mode: ModelsPageTab) => void;
+  showByokTab?: boolean;
   value: ModelsPageTab;
 }) {
   const t = useT();
+  const visibleModes = showByokTab
+    ? modes
+    : modes.filter((mode) => mode !== "byok");
+
+  function tabLabel(mode: ModelSourceMode) {
+    if (mode === "subscription" && magpieActive) {
+      return t(m.modeAgentRuntimes);
+    }
+    if (mode === "byok" && magpieActive) {
+      return t(m.modeByokPiOnly);
+    }
+    return t(modelSourceModeLabels[mode]);
+  }
 
   return (
     <div className="flex flex-wrap items-center gap-3">
       <SegmentedTabs
-        items={modes.map((mode) => {
+        items={visibleModes.map((mode) => {
           const hasActiveDot = mode === active;
           return {
             id: mode,
@@ -551,7 +615,7 @@ export function ModelSourceTabs({
                     role="img"
                   />
                 ) : null}
-                {t(modelSourceModeLabels[mode])}
+                {tabLabel(mode)}
               </>
             ),
             wrap:
