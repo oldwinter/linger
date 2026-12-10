@@ -3816,3 +3816,52 @@ operations:
     status: exempt
     exemption_reason: unfinished_or_retired_surface
     notes: "Fake voice cloning /voices CRUD retired in LF-01 (PR #559)."
+  - method: POST
+    path: /v0/tenants/{tenantId}/another-me/channels/{channel}
+    operation_id: openAnotherMeChannel
+    domain: channels
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human IM channel bridge room provisioning for personal Another Me pairing (iMessage/WeChat).
+  - method: GET
+    path: /v0/channels
+    operation_id: listIMChannels
+    domain: channels
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human IM channel bridge status and pairing management (Settings > Channels).
+  - method: PATCH
+    path: /v0/channels/{provider}
+    operation_id: updateIMChannel
+    domain: channels
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human IM channel bridge enable/disable management (Settings > Channels).
+  - method: DELETE
+    path: /v0/channels/{provider}
+    operation_id: disconnectIMChannel
+    domain: channels
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human IM channel disconnect and credential revocation (Settings > Channels).
+  - method: POST
+    path: /v0/channels/{provider}/pairings
+    operation_id: startIMChannelPairing
+    domain: channels
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human IM channel QR/link pairing session initiation (Settings > Channels).
+  - method: GET
+    path: /v0/channels/pairings/{pairingId}
+    operation_id: getIMChannelPairing
+    domain: channels
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human IM channel pairing session status polling (Settings > Channels).
+  - method: POST
+    path: /v0/channels/pairings/{pairingId}/verify-code
+    operation_id: submitIMChannelPairingVerifyCode
+    domain: channels
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human IM channel pairing verification code submission (Settings > Channels).
