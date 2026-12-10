@@ -34,8 +34,7 @@ type quotaCooldownEntry struct {
 }
 
 // QuotaCooldownTracker tracks in-memory account-level quota cooldowns for
-// single-account subscription runtimes (when SubscriptionPool has no profiles
-// configured for that runtime). Once a runtime exhausts quota, subsequent
+// subscription runtimes. Once a runtime exhausts quota, subsequent
 // run.start operations sharing the same credential scope fail fast without
 // spawning provider subprocesses until ResetsAt elapses or Clear is called.
 type QuotaCooldownTracker struct {

@@ -9,7 +9,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { AmbientStatusBar } from "./ambient-status-bar";
 
 describe("AmbientStatusBar", () => {
-  it("displays online local computer, subscription quota summary, and live running activity", async () => {
+  it("displays online local computer, active model source, and live running activity", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
       items: [
@@ -26,22 +26,19 @@ describe("AmbientStatusBar", () => {
     }));
     runtime.server.on(
       "GET",
-      "/v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/model-source",
       () => ({
-        accounts: [],
+        agents: [],
         computer_id: "comp-mac-1",
-        summary: {
-          auth_expired_profiles: 0,
-          disabled_profiles: 0,
-          rate_limited_profiles: 1,
-          ready_profiles: 2,
-          total_cache_read_tokens: 0,
-          total_input_tokens: 8_400,
-          total_output_tokens: 4_000,
-          total_profiles: 3,
-          total_requests: 19,
+        online: true,
+        status: {
+          byok: { configured: false, key_saved: false },
+          direct_pi: true,
+          mode: "subscription" as const,
+          runtime: "claude" as const,
+          runtime_model: "claude-sonnet-4-6",
         },
-        viewer_is_owner: true,
+        supported: true,
       }),
     );
     runtime.server.on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
@@ -97,8 +94,11 @@ describe("AmbientStatusBar", () => {
     );
 
     const quotaLink = await screen.findByTestId("status-bar-quota");
-    expect(quotaLink).toHaveTextContent("Quota 2/3 (1 cooling)");
-    expect(quotaLink).toHaveTextContent("12.4K tokens");
+    await waitFor(() => {
+      expect(quotaLink).toHaveTextContent(
+        "Model: Claude Code · claude-sonnet-4-6",
+      );
+    });
     expect(quotaLink).toHaveAttribute(
       "href",
       "/t/tenant-northstar/settings/models",

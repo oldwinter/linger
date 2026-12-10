@@ -379,3 +379,14 @@ WHERE item.kind='task'
   AND item.task_execution_status='idle'
 ORDER BY COALESCE(item.task_execution_updated_at, item.updated_at) ASC, item.id ASC
 LIMIT sqlc.arg(batch_limit)::int;
+
+-- name: ListQuotaWaitingWorkItemIDsForTenant :many
+SELECT id
+FROM work_items
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND state='waiting'
+  AND wake_source='quota_reset'
+  AND task_execution_status='idle'
+  AND archived_at IS NULL
+ORDER BY updated_at ASC, id ASC
+LIMIT 100;

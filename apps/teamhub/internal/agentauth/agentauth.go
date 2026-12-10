@@ -551,11 +551,6 @@ func businessCapabilityForPolicy(i Authorization, action string, policy ActionPo
 	case "get_look_around_config", "list_look_around_suggestions", "create_look_around_suggestion":
 		// Reading Look Around state and recording suggestions are allowed during read-only sweeps and Meta runs.
 		return i.Target.Kind != "document"
-	case "add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown":
-		// Mutating a Computer's subscription account pool requires a Meta context.
-		return i.ParticipantTaskID == "" && i.Target.Kind != "document"
-	case "list_subscription_accounts", "read_subscription_accounts_usage":
-		return i.Target.Kind != "document"
 	case "get_document_comment_thread", "reply_document_comment", "replace_document_comment_text":
 		return i.Target.Kind == "document"
 	case "apply_document_semantic_mutation":

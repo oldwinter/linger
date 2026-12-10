@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -100,28 +99,6 @@ attributes:
 	}
 	if (AntigravityKeychainMetadata{}).Fingerprint() != "" {
 		t.Fatal("empty metadata must have empty fingerprint")
-	}
-}
-
-func TestDecodeAntigravityKeychainSecret(t *testing.T) {
-	plain := []byte(`{"access_token":"tok-plain"}`)
-	if got := DecodeAntigravityKeychainSecret(append(plain, '\n')); string(got) != string(plain) {
-		t.Fatalf("plain JSON decode = %q, want %q", got, plain)
-	}
-
-	multiline := "{\n  \"access_token\": \"tok-multi\",\n  \"name\": \"Alice\"\n}"
-	hexEncoded := []byte(hex.EncodeToString([]byte(multiline)) + "\n")
-	if got := DecodeAntigravityKeychainSecret(hexEncoded); string(got) != multiline {
-		t.Fatalf("hex multiline decode = %q, want %q", got, multiline)
-	}
-
-	prefixedHex := []byte("0x" + hex.EncodeToString([]byte(multiline)))
-	if got := DecodeAntigravityKeychainSecret(prefixedHex); string(got) != multiline {
-		t.Fatalf("0x-prefixed hex decode = %q, want %q", got, multiline)
-	}
-
-	if got := DecodeAntigravityKeychainSecret([]byte("   \n\t  ")); got != nil {
-		t.Fatalf("whitespace secret decoded to %q, want nil", got)
 	}
 }
 
@@ -499,85 +476,28 @@ func TestAntigravityRuntimeHomeSyncsKeyringUnavailableMarker(t *testing.T) {
 	})
 }
 
-func TestAntigravityCredentialRevisionStableAcrossKeychainSwitches(t *testing.T) {
-	userHome := t.TempDir()
-	env := map[string]string{"HOME": userHome}
-	sourceDir := AntigravityUserAppDataDir(env)
-	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	currentMeta := AntigravityKeychainMetadata{
-		KeychainPath: "/Users/test/Library/Keychains/login.keychain-db",
-		Version:      "512",
-		Class:        "genp",
-		Service:      AntigravityKeychainService,
-		Account:      AntigravityKeychainAccount,
-		CreatedAt:    "20261209120000Z",
-		ModifiedAt:   "20261209120000Z",
-	}
-	withAntigravityKeychainHooks(
-		t,
-		"darwin",
-		func(context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
-			return currentMeta, AntigravityKeychainFound, nil
-		},
-		func() bool { return false },
-	)
-
-	payloadA := []byte(`{"access_token":"tok-a","refresh_token":"ref-a","email":"a@example.test"}`)
-	payloadB := []byte(`{"access_token":"tok-b","refresh_token":"ref-b","email":"b@example.test"}`)
-	store := &memoryAntigravityStore{mode: AntigravityStorageKeychain, data: payloadA, present: true}
-	switcher := NewAntigravityCredentialSwitcher(AntigravityCredentialSwitcherOptions{
-		ResolveStore: func(map[string]string) (AntigravityCredentialStore, error) { return store, nil },
-	})
-
-	revBefore := AntigravityCredentialRevision(env)
-	res, err := switcher.Switch(context.Background(), AntigravityCredentialSwitchRequest{
-		Environment:   env,
-		TargetPayload: payloadB,
-	})
-	if err != nil || !res.Changed {
-		t.Fatalf("Switch A->B = (%+v, %v), want Changed=true err=nil", res, err)
-	}
-	revAfterSameMdat := AntigravityCredentialRevision(env)
-	if revAfterSameMdat != revBefore {
-		t.Fatalf("AntigravityCredentialRevision drifted without persistent metadata change: before=%q after=%q", revBefore, revAfterSameMdat)
-	}
-	if res.Revision != revBefore {
-		t.Fatalf("switch result revision = %q, want stable persistent revision %q", res.Revision, revBefore)
-	}
-
-	// Updating persistent Keychain mdat must still produce a distinct revision.
-	currentMeta.ModifiedAt = "20261209120005Z"
-	revAfterMdatUpdate := AntigravityCredentialRevision(env)
-	if revAfterMdatUpdate == revBefore {
-		t.Fatal("AntigravityCredentialRevision did not change after Keychain mdat update")
-	}
-}
-
-func TestParseAntigravityNativeCredentialReadsIDTokenEmail(t *testing.T) {
+func TestParseAntigravityPublicIdentityReadsIDTokenEmail(t *testing.T) {
 	v1 := []byte(`{"access_token":"tok-1","refresh_token":"ref-1","id_token_email":"alice@example.com","expiry":"2026-12-09T11:00:00Z"}`)
 	v2 := []byte(`{"access_token":"tok-2","refresh_token":"ref-1","id_token_email":"alice@example.com","expiry":"2026-12-09T12:00:00Z"}`)
 	other := []byte(`{"access_token":"tok-3","refresh_token":"ref-2","id_token_email":"bob@example.com","expiry":"2026-12-09T12:00:00Z"}`)
 
-	s1, err := ParseAntigravityNativeCredential(v1)
-	if err != nil {
-		t.Fatalf("ParseAntigravityNativeCredential(v1): %v", err)
+	s1, ok := ParseAntigravityPublicIdentity(v1)
+	if !ok {
+		t.Fatal("ParseAntigravityPublicIdentity(v1) returned false")
 	}
 	if s1.Email != "alice@example.com" {
 		t.Fatalf("Email = %q, want alice@example.com", s1.Email)
 	}
-	s2, err := ParseAntigravityNativeCredential(v2)
-	if err != nil {
-		t.Fatalf("ParseAntigravityNativeCredential(v2): %v", err)
+	s2, ok := ParseAntigravityPublicIdentity(v2)
+	if !ok {
+		t.Fatal("ParseAntigravityPublicIdentity(v2) returned false")
 	}
 	if s2.AccountKeyHash != s1.AccountKeyHash {
 		t.Fatalf("AccountKeyHash changed across access_token/expiry refresh: %q vs %q", s1.AccountKeyHash, s2.AccountKeyHash)
 	}
-	sOther, err := ParseAntigravityNativeCredential(other)
-	if err != nil {
-		t.Fatalf("ParseAntigravityNativeCredential(other): %v", err)
+	sOther, ok := ParseAntigravityPublicIdentity(other)
+	if !ok {
+		t.Fatal("ParseAntigravityPublicIdentity(other) returned false")
 	}
 	if sOther.AccountKeyHash == s1.AccountKeyHash {
 		t.Fatal("AccountKeyHash did not change when id_token_email changed")

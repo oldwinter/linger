@@ -842,6 +842,38 @@ func (q *Queries) ListQuotaWaitingTasksForWatchdog(ctx context.Context, batchLim
 	return items, nil
 }
 
+const listQuotaWaitingWorkItemIDsForTenant = `-- name: ListQuotaWaitingWorkItemIDsForTenant :many
+SELECT id
+FROM work_items
+WHERE tenant_id=$1::text
+  AND state='waiting'
+  AND wake_source='quota_reset'
+  AND task_execution_status='idle'
+  AND archived_at IS NULL
+ORDER BY updated_at ASC, id ASC
+LIMIT 100
+`
+
+func (q *Queries) ListQuotaWaitingWorkItemIDsForTenant(ctx context.Context, tenantID string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listQuotaWaitingWorkItemIDsForTenant, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listTaskAttempts = `-- name: ListTaskAttempts :many
 SELECT id, task_id, tenant_id, generation, attempt_number, runtime_generation_key, status, current_input_revision, deadline_at, stop_reason_code, created_at, updated_at, finished_at FROM task_attempts
 WHERE task_id=$1 AND generation=$2

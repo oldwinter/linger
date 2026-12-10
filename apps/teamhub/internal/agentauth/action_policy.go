@@ -584,50 +584,6 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     true,
 	},
 
-	// Subscription account pools (pre-Wave-0 legacy).
-	"list_subscription_accounts": {
-		Tier:                    ActionTierLegacy,
-		ReadOnlySweepAllowed:    true,
-		TaskContextAllowed:      true,
-		ExternalNonOwnerAllowed: true,
-		GeneralAgentAllowed:     true,
-	},
-	"add_subscription_account": {
-		Tier:                    ActionTierLegacy,
-		TaskContextAllowed:      false,
-		ExternalNonOwnerAllowed: false,
-		GeneralAgentAllowed:     true,
-		Stage1SensitiveWrite:    true,
-	},
-	"update_subscription_account": {
-		Tier:                    ActionTierLegacy,
-		TaskContextAllowed:      false,
-		ExternalNonOwnerAllowed: false,
-		GeneralAgentAllowed:     true,
-		Stage1SensitiveWrite:    true,
-	},
-	"remove_subscription_account": {
-		Tier:                    ActionTierLegacy,
-		TaskContextAllowed:      false,
-		ExternalNonOwnerAllowed: false,
-		GeneralAgentAllowed:     true,
-		Stage1SensitiveWrite:    true,
-	},
-	"reset_subscription_account_cooldown": {
-		Tier:                    ActionTierLegacy,
-		TaskContextAllowed:      false,
-		ExternalNonOwnerAllowed: false,
-		GeneralAgentAllowed:     true,
-		Stage1SensitiveWrite:    true,
-	},
-	"read_subscription_accounts_usage": {
-		Tier:                    ActionTierLegacy,
-		ReadOnlySweepAllowed:    true,
-		TaskContextAllowed:      true,
-		ExternalNonOwnerAllowed: true,
-		GeneralAgentAllowed:     true,
-	},
-
 	// External channels and ACLs (pre-Wave-0 legacy).
 	"list_external_askers": {
 		Tier:                    ActionTierLegacy,

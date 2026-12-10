@@ -34,8 +34,7 @@ import type {
   ModelSourceStatus,
   ModelSourceSwitchRequest,
 } from "./model-source-queries";
-import { SubscriptionAccountsPanel } from "./subscription-accounts-panel";
-import type { SubscriptionAccountRuntime } from "./subscription-accounts-queries";
+import { AntigravityAccountsCard } from "./antigravity-accounts-card";
 
 type InventoryComputer = TeamHubLocalComputerPage["items"][number];
 type SubscriptionRuntime = Exclude<TeamHubLocalRuntimeType, "pi">;
@@ -213,15 +212,6 @@ export function SubscriptionPanel({
   const directVisibleRuntimes = magpieActive
     ? visibleRuntimes.filter((runtimeType) => !takenOverSet.has(runtimeType))
     : visibleRuntimes;
-  const installedDirectRuntimes = SUBSCRIPTION_RUNTIMES.filter(
-    (runtimeType) => {
-      if (takenOverSet.has(runtimeType)) return false;
-      if (resolved.activeRuntime === runtimeType) return true;
-      if (!safeComputer) return false;
-      const entry = runtimes.find((item) => item.type === runtimeType);
-      return Boolean(entry && entry.status !== "not_installed");
-    },
-  );
 
   const readyRuntimes = visibleRuntimes.filter((runtimeType) =>
     safeComputer ? appStatus(safeComputer, runtimeType) === "ready" : true,
@@ -379,13 +369,6 @@ export function SubscriptionPanel({
   const selectedRuntimeIsMagpie = Boolean(
     magpieActive && selectedRuntime && takenOverSet.has(selectedRuntime),
   );
-  const defaultPoolRuntime: SubscriptionAccountRuntime = magpieActive
-    ? (installedDirectRuntimes[0] ??
-      SUBSCRIPTION_RUNTIMES.find((rt) => !takenOverSet.has(rt)) ??
-      "antigravity")
-    : resolved.activeRuntime && resolved.activeRuntime !== "pi"
-      ? resolved.activeRuntime
-      : (readyRuntimes[0] ?? "claude");
   const antigravityAvailable = Boolean(
     resolved.activeRuntime === "antigravity" ||
     runtimes.some(
@@ -589,24 +572,14 @@ export function SubscriptionPanel({
       aria-label={t(magpieActive ? m.modeAgentRuntimes : m.modeSubscription)}
       className="mt-5 flex flex-col gap-6"
     >
-      {/* Section 1: Batch Agent Runtime & Model */}
+      {/* Batch Agent Runtime & Model */}
       <div
         className="rounded-2xl bg-card p-5 shadow-outline"
         data-subscription-section="batch"
       >
         <div className="flex flex-col items-start justify-between gap-2.5 sm:flex-row sm:items-start">
           <div className="min-w-0 flex-1">
-            {!magpieActive ? (
-              <span className="inline-flex items-center rounded-full bg-muted/75 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                {t(m.subscriptionSectionBatchEyebrow)}
-              </span>
-            ) : null}
-            <h2
-              className={cn(
-                "text-base font-medium text-foreground",
-                !magpieActive && "mt-2",
-              )}
-            >
+            <h2 className="text-base font-medium text-foreground">
               {t(
                 magpieActive
                   ? m.subscriptionBatchHeadingMagpie
@@ -1126,34 +1099,14 @@ export function SubscriptionPanel({
         </div>
       </div>
 
-      {/* Section 2: Direct-only accounts when Magpie is active, or full Multi-subscription pool */}
-      <div className="flex flex-col gap-2" data-subscription-section="pool">
-        {!magpieActive ||
-        installedDirectRuntimes.length > 0 ||
-        antigravityAvailable ? (
-          <div className="px-1">
-            <span className="inline-flex items-center rounded-full bg-muted/75 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-              {t(
-                magpieActive
-                  ? m.subscriptionSectionDirectPoolEyebrow
-                  : m.subscriptionSectionPoolEyebrow,
-              )}
-            </span>
-          </div>
-        ) : null}
-        <SubscriptionAccountsPanel
-          antigravityAvailable={antigravityAvailable}
-          computerId={computer?.computer_id}
-          computerName={computerName}
-          defaultRuntime={defaultPoolRuntime}
-          disabled={disabled}
-          installedDirectRuntimes={installedDirectRuntimes}
-          magpieActive={magpieActive}
-          magpieTakenOverRuntimes={takenOverSet}
+      {/* Read-only Antigravity account status (Orca accounts or single agy CLI) */}
+      {antigravityAvailable && computer?.computer_id ? (
+        <AntigravityAccountsCard
+          computerId={computer.computer_id}
           offline={offline}
           tenantId={tenantId}
         />
-      </div>
+      ) : null}
 
       {footerSlot}
 

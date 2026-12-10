@@ -31,7 +31,6 @@ import { mcpCommandDefinitions } from "./mcp-commands.js";
 import { lookAroundCommandDefinitions } from "./look-around-commands.js";
 import { agentAvatarCommandDefinitions } from "./agent-avatar-commands.js";
 import { agentPackageCommandDefinitions } from "./agent-package-commands.js";
-import { computerAccountsCommandDefinitions } from "./computer-accounts-commands.js";
 import { wikiSyncCommandDefinitions } from "./wiki-sync-commands.js";
 import { capabilitiesCommandDefinitions } from "./capabilities-commands.js";
 import { privacyCommandDefinitions } from "./privacy-commands.js";
@@ -64,7 +63,6 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...lookAroundCommandDefinitions,
   ...agentAvatarCommandDefinitions,
   ...agentPackageCommandDefinitions,
-  ...computerAccountsCommandDefinitions,
   ...wikiSyncCommandDefinitions,
   ...privacyCommandDefinitions,
   ...modelsCommandDefinitions,

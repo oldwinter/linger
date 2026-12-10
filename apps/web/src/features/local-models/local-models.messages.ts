@@ -226,10 +226,6 @@ export const localModelsMessages = defineMessages("localModels", {
     "Configure a ready coding CLI subscription, model, and thinking depth to apply across Agents on {computer}.",
   subscriptionBatchDescriptionMagpie:
     "Choose which runtime harness Agents use on {computer}. Model routing and account failover for Magpie-routed runtimes are managed in Magpie.",
-  subscriptionSectionBatchEyebrow: "Section 1 · Runtime & Model",
-  subscriptionSectionPoolEyebrow: "Section 2 · Multi-subscription Account Pool",
-  subscriptionSectionDirectPoolEyebrow:
-    "Direct runtimes · Not managed by Magpie",
   subscriptionRuntimeSectionLabel: "Target subscription runtime",
   subscriptionRuntimeGroupMagpie: "Routed via Magpie",
   subscriptionRuntimeGroupDirect: "Direct runtimes (not managed by Magpie)",
@@ -238,31 +234,12 @@ export const localModelsMessages = defineMessages("localModels", {
   subscriptionModelMagpieHint:
     "Upstream routing, quotas, and failover for {runtime} are managed in Magpie. Pick a model or route group exposed by Magpie here.",
   subscriptionModelDirectHint:
-    "{runtime} uses native direct sign-in and bypasses Magpie. Manage backup accounts for it below.",
+    "{runtime} uses native direct sign-in and bypasses Magpie.",
   subscriptionBatchOptionsToggle: "Batch options",
   subscriptionBatchOptionsSummary: "{scope} · {policy}",
   subscriptionOnBusyDeferShort: "Busy: switch after turn",
   subscriptionOnBusySkipShort: "Busy: keep current",
   subscriptionOnBusyTerminateShort: "Busy: stop and switch now",
-  subscriptionMagpieAllManagedNotice:
-    "All installed runtimes on {computer} are managed by Magpie. Multi-account failover and quotas are handled in Magpie.",
-  subscriptionDirectPoolMagpieNotice:
-    "{magpieRuntimes} are managed by Magpie. Only direct runtimes ({directRuntimes}) need local accounts here.",
-  subscriptionDirectPoolMagpieNoticeGeneric:
-    "Magpie-routed runtimes handle multi-account failover in Magpie. Only direct runtimes need local accounts here.",
-  subscriptionDirectPoolHeading: "Direct account failover pool",
-  subscriptionDirectPoolDescription:
-    "Add backup accounts for direct runtimes that Magpie cannot route ({runtimes}).",
-  subscriptionDirectPoolDescriptionGeneric:
-    "Add backup accounts for direct runtimes that Magpie cannot route.",
-  subscriptionDirectPoolAddButton: "Add direct account",
-  subscriptionPoolSupersededToggle: {
-    one: "Paused while Magpie is active ({count})",
-    other: "Paused while Magpie is active ({count})",
-  },
-  subscriptionPoolSupersededHint:
-    "These runtimes are currently routed through Magpie, so LingerX skips these local profiles until Magpie takeover is turned off.",
-  subscriptionPoolSupersededBadge: "Managed by Magpie",
   subscriptionSelected: "Selected",
   subscriptionSelectRuntime: "Select {runtime}",
   subscriptionNoReadyRuntime:
@@ -332,101 +309,38 @@ export const localModelsMessages = defineMessages("localModels", {
   subscriptionManageHint:
     "Install, sign in, or re-check runtimes in Computers settings.",
   subscriptionOpenComputers: "Open Computers settings",
-  subscriptionPoolHeading: "Multi-subscription account pool",
-  subscriptionPoolDescription:
-    "Add multiple subscription profiles per runtime for automatic failover when a plan hits its rate limit, plus automatic task resume once quota resets.",
-  subscriptionPoolAddButton: "Add account",
-  subscriptionPoolCancelAdd: "Cancel",
-  subscriptionPoolCountdownHoursMinutes: "{hours}h {minutes}m",
-  subscriptionPoolCountdownMinutesSeconds: "{minutes}m {seconds}s",
-  subscriptionPoolCountdownSeconds: "{seconds}s",
-  subscriptionPoolSaveButton: "Save account",
-  subscriptionPoolFieldRuntime: "Runtime",
-  subscriptionPoolFieldLabel: "Account label",
-  subscriptionPoolFieldLabelPlaceholder: "e.g. Claude Max — Work",
-  subscriptionPoolFieldHomeDir: "Config home (optional)",
-  subscriptionPoolFieldHomeDirPlaceholder: "e.g. ~/.claude-work",
-  subscriptionPoolStatReady: "Ready profiles",
-  subscriptionPoolStatCooling: "Rate-limited",
-  subscriptionPoolStatRequests: "Total requests",
-  subscriptionPoolStatTokens: "Tokens (in / out)",
-  subscriptionPoolStatusReady: "Ready",
-  subscriptionPoolStatusRateLimited: "Rate-limited",
-  subscriptionPoolStatusAuthExpired: "Auth expired",
-  subscriptionPoolStatusDisabled: "Disabled",
-  subscriptionPoolResetsIn: "Resets in {countdown}",
-  subscriptionPoolUsageLine: "{requests} req · {input} in / {output} out",
-  subscriptionPoolPriorityUp: "Up",
-  subscriptionPoolPriorityDown: "Down",
-  subscriptionPoolMoveUp: "Raise priority for {label}",
-  subscriptionPoolMoveDown: "Lower priority for {label}",
-  subscriptionPoolResetCooldown: "Reset cooldown",
-  subscriptionPoolResetCooldownAria: "Reset cooldown for {label}",
-  subscriptionPoolEnable: "Enable",
-  subscriptionPoolEnableAria: "Enable {label}",
-  subscriptionPoolDisable: "Disable",
-  subscriptionPoolDisableAria: "Disable {label}",
-  subscriptionPoolRemove: "Remove",
-  subscriptionPoolRemoveAria: "Remove {label}",
-  subscriptionPoolRemoveConfirmTitle: "Remove {label}?",
-  subscriptionPoolRemoveConfirmDescription:
-    "Removes {label} ({runtime}) from this computer's failover pool. Active rotation stops using this profile immediately, while local config files on disk stay untouched.",
-  subscriptionPoolRemoveConfirmAction: "Remove account",
-  subscriptionPoolRemovedNotice: "Removed {label} from the subscription pool.",
-  subscriptionPoolEmpty:
-    "No extra subscription profiles yet. Add a second account so LingerX fails over automatically before pausing tasks for quota resets.",
-  subscriptionPoolLoading: "Loading subscription account pool…",
-  subscriptionPoolLoadFailed: "Couldn't load the subscription account pool.",
-  subscriptionPoolActionFailed:
-    "Couldn't update the subscription account pool.",
-  subscriptionPoolBucketGemini: "Gemini",
-  subscriptionPoolBucketThirdParty: "3P (Claude/GPT)",
-  subscriptionPoolBucketReady: "{bucket} · Ready",
-  subscriptionPoolBucketCooling: "{bucket} · Cooling ({countdown})",
-  subscriptionPoolStorageKeychain: "macOS Keychain",
-  subscriptionPoolStorageSecretService: "Secret Service",
-  subscriptionPoolStorageFileStore: "File store",
-  subscriptionPoolStorageIsolatedHome: "Isolated home",
-  antigravityVaultHeading: "Antigravity native accounts",
-  antigravityVaultDescription:
-    "Save and switch native Antigravity logins on this computer with zero manual directory setup. Gemini and 3P (Claude/GPT) quotas cool down and fail over independently.",
-  antigravityVaultCurrentLabel: "Current active native account",
-  antigravityVaultCurrentSaved: "Saved in vault",
-  antigravityVaultCurrentUnsaved: "Not saved yet",
-  antigravityVaultCurrentUnsigned:
-    "No active native Antigravity login detected. Sign in with Antigravity CLI, then click Save current account.",
-  antigravityVaultCurrentUnknown: "Signed in on this computer",
-  antigravityVaultSaveCurrent: "Save current account",
-  antigravityVaultRefresh: "Refresh",
-  antigravityVaultActiveBadge: "Active",
-  antigravityVaultSwitchButton: "Switch to this account",
-  antigravityVaultSwitchAria: "Switch to {label}",
-  antigravityVaultSwitchedNotice:
-    "Switched to {label}. New conversations take effect immediately; active turns switch on the next message.",
-  antigravityVaultSavedNotice:
-    "Saved {label} to the host-local Antigravity vault.",
-  antigravityVaultUpdatedSnapshotNotice: "Updated saved snapshot for {label}.",
-  antigravityVaultRenamedNotice: "Renamed account to {label}.",
-  antigravityVaultRemovedNotice: "Removed {label} from the Antigravity vault.",
-  antigravityVaultRename: "Rename",
-  antigravityVaultRenameAria: "Rename {label}",
-  antigravityVaultRenamePlaceholder: "Account display name",
-  antigravityVaultRenameSave: "Save name",
-  antigravityVaultActiveRemoveHint:
-    "Switch to another account before removing the currently active account.",
-  antigravityVaultRemoveConfirmTitle: "Remove {label}?",
-  antigravityVaultRemoveConfirmDescription:
-    "Removes the saved credential snapshot for {label} from this computer's local vault. You can save it again anytime by signing into that account.",
-  antigravityVaultRemoveConfirmAction: "Remove account",
-  antigravityVaultEmpty:
-    "No saved Antigravity accounts yet. Click Save current account to store your active login locally, then sign into another account to add it for one-click switching.",
-  antigravityVaultLoading: "Loading Antigravity native accounts…",
-  antigravityVaultLoadFailed: "Couldn't load native Antigravity accounts.",
-  antigravityVaultUnsupported:
-    "Update this computer's LingerX daemon to manage native Antigravity accounts.",
-  antigravityVaultOfflineHint:
-    "This computer is offline. Account switching and saving will be available when it reconnects.",
-  antigravityVaultActionFailed: "Couldn't update Antigravity native accounts.",
+  antigravityAccountsHeading: "Antigravity accounts",
+  antigravityAccountsDescriptionOrca:
+    "Read-only view of Antigravity accounts managed by Orca on this computer. Switch or manage accounts in Orca.",
+  antigravityAccountsDescriptionNativeWithOrca:
+    "Single-account mode following the active agy CLI login on this computer. Open Orca to view all Orca-managed accounts and quotas.",
+  antigravityAccountsDescriptionNative:
+    "Single-account mode following the active agy CLI login on this computer. Switch accounts in agy CLI and LingerX follows automatically.",
+  antigravityAccountsRefresh: "Refresh",
+  antigravityAccountsLoading: "Loading Antigravity account status…",
+  antigravityAccountsLoadFailed: "Couldn't load Antigravity account status.",
+  antigravitySourceOrca: "Orca",
+  antigravitySourceAgyCli: "agy CLI",
+  antigravityActiveBadge: "Active",
+  antigravitySignedInBadge: "Signed in",
+  antigravityCurrentLabel: "Current agy CLI login",
+  antigravityCurrentUnknown: "Signed in on this computer",
+  antigravityCurrentUnsigned:
+    "No active Antigravity login detected. Sign in with agy CLI on this computer.",
+  antigravityBucketGemini: "Gemini",
+  antigravityBucketThirdParty: "3P (Claude/GPT)",
+  antigravityBucketAll: "All models",
+  antigravityWindowFiveHours: "5h",
+  antigravityWindowWeekly: "7d",
+  antigravityQuotaUsed: "{bucket} · {percent}% used",
+  antigravityQuotaExhausted: "{bucket} · Exhausted ({countdown})",
+  antigravityCountdownHoursMinutes: "{hours}h {minutes}m",
+  antigravityCountdownMinutesSeconds: "{minutes}m {seconds}s",
+  antigravityCountdownSeconds: "{seconds}s",
+  antigravityUnsupported:
+    "Update this computer's LingerX daemon to view Antigravity account status.",
+  antigravityOfflineHint:
+    "This computer is offline. Account status will refresh when it reconnects.",
   leaveSubscriptionTitle: "Switch away from Subscription?",
   leaveSubscriptionDescription:
     "Switch {computer} from Subscription ({runtime}) to {target}? You can return to Subscription anytime from the Subscription tab.",

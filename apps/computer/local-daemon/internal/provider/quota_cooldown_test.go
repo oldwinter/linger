@@ -12,6 +12,14 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
+type fakeFailoverRuntime struct {
+	onStart func(ctx context.Context, prompt string, spec native.RunSpec) (*native.Run, error)
+}
+
+func (f fakeFailoverRuntime) Start(ctx context.Context, prompt string, spec native.RunSpec) (*native.Run, error) {
+	return f.onStart(ctx, prompt, spec)
+}
+
 func TestQuotaCooldownTrackerLifecycleAndAutoRecovery(t *testing.T) {
 	var mu sync.Mutex
 	now := time.Date(2026, 12, 8, 3, 1, 26, 0, time.UTC)

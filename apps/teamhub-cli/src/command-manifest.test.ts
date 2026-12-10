@@ -153,10 +153,6 @@ describe("command manifest", () => {
       ["computer", "hc", "file-write"],
       ["computer", "hc", "ask"],
       ["computer", "herdr", "ask"],
-      ["computer", "accounts", "add"],
-      ["computer", "accounts", "update"],
-      ["computer", "accounts", "remove"],
-      ["computer", "accounts", "reset-cooldown"],
       ["webhook", "create"],
       ["webhook", "update"],
       ["webhook", "rotate-secret"],
@@ -197,8 +193,6 @@ describe("command manifest", () => {
       ["computer", "hc", "file-read"],
       ["computer", "hc", "templates"],
       ["computer", "hc", "machines"],
-      ["computer", "accounts", "list"],
-      ["computer", "accounts", "usage"],
     ]) {
       expect(
         find(...cmd)?.approval,

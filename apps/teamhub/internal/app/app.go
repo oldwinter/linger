@@ -33,6 +33,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentroomhandoff"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentsendmessage"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/antigravityaccounts"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/benchmark"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
@@ -66,7 +67,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomdocument"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/subscriptionpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskdelegation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
@@ -167,7 +167,7 @@ type App struct {
 	localSessionNonces             *localidentity.NonceCache
 	workItems                      *workitem.Service
 	reminders                      *reminder.Service
-	subscriptionAccounts           *subscriptionpool.Service
+	antigravityAccountsCaller      antigravityaccounts.Caller
 	taskExecutions                 *taskexecution.Service
 	interruptReconnectTrigger      *taskexecution.InterruptReconnectTrigger
 	readTaskProgress               func(context.Context, string) (taskexecution.CoordinatorProgress, error)
@@ -292,12 +292,10 @@ type Deps struct {
 	ReminderPrecheckRunner reminder.PrecheckRunner
 	// LookAroundRunner dispatches read-only proactive Look Around sweeps.
 	LookAroundRunner lookaround.SweepRunner
-	// SubscriptionPoolSyncPusher delivers authoritative subscription profile
-	// snapshots from TeamHub to connected Local Computer Daemons.
-	SubscriptionPoolSyncPusher subscriptionpool.SyncPusher
-	// AntigravityVaultCaller dispatches owner-authorized native Antigravity
-	// Account Vault RPCs to connected Local Computer Daemons via Node Services.
-	AntigravityVaultCaller subscriptionpool.AntigravityVaultCaller
+	// AntigravityAccountsCaller dispatches owner-authorized read-only
+	// Antigravity status inspection RPCs to connected Local Computer Daemons
+	// via Node Services.
+	AntigravityAccountsCaller antigravityaccounts.Caller
 	// LocalMedia overrides the local multimodal image generation relay service.
 	LocalMedia *localmedia.Service
 	// RealtimeBroker lets a test watch committed-event wakes.
@@ -638,7 +636,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	a.reminders.SetFeishuMailFeed(a.externalSources)
 	a.registerTasks()
 	a.registerLookAround(cfg, deps)
-	a.registerSubscriptionAccounts(cfg, deps)
+	a.registerAntigravityAccounts(cfg, deps)
 	a.registerLocalMedia(cfg, deps)
 	a.registerPersonalData(cfg, deps, core.models)
 	if err := a.registerProactive(cfg, deps); err != nil {
@@ -1257,7 +1255,6 @@ func (a *App) routes() *gin.Engine {
 	engine.GET("/readyz", a.readyz)
 	engine.GET("/v0/document-previews/:token/*previewPath", a.serveDocumentPreview)
 	engine.HEAD("/v0/document-previews/:token/*previewPath", a.headDocumentPreview)
-	a.registerInternalSubscriptionSyncRoutes(engine)
 	a.registerInternalRunTokenRoutes(engine)
 	a.registerLocalMediaRoutes(engine)
 	a.registerLocalAiLabAuxiliaryRoutes(engine)

@@ -21,7 +21,6 @@ import { AgentRunnerLifecycle } from "./agent-runner-lifecycle.js";
 import {
   FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION,
   FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
-  FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION,
   isComputerVersionAtLeast,
   LocalComputerCapabilityError,
   LocalComputerNotFoundError,
@@ -40,8 +39,6 @@ import {
   type LocalAiControlCommand,
   type LocalLookAroundSweepCommand,
   type LocalLookAroundSweepResult,
-  type LocalSubscriptionPoolSyncCommand,
-  type LocalSubscriptionPoolSyncResult,
   type LocalSystemTelemetryCommand,
   type LocalPlacementRequirement,
   type LocalReasoningEffort,
@@ -145,7 +142,6 @@ import {
 } from "./runner-model-invocation.js";
 import { RunnerSessionCompaction } from "./runner-session-compaction.js";
 import { RunnerLookAround } from "./runner-look-around.js";
-import { RunnerSubscriptionPool } from "./runner-subscription-pool.js";
 import { RunnerAntigravityVault } from "./runner-antigravity-vault.js";
 import { RunnerGoogleDirect } from "./runner-google-direct.js";
 export type {
@@ -223,7 +219,6 @@ export class RunnerGateway
   readonly #localSpeech: RunnerLocalSpeech;
   readonly #localTts: RunnerLocalTts;
   readonly #lookAround: RunnerLookAround;
-  readonly #subscriptionPool: RunnerSubscriptionPool;
   readonly #antigravityVault: RunnerAntigravityVault;
   readonly #googleDirect: RunnerGoogleDirect;
   constructor(options: RunnerGatewayOptions) {
@@ -246,7 +241,6 @@ export class RunnerGateway
       localModelsKit: () => this.#localModelsKit,
       localSpeech: () => this.#localSpeech,
       localTts: () => this.#localTts,
-      subscriptionPool: () => this.#subscriptionPool,
       antigravityVault: () => this.#antigravityVault,
       googleDirect: () => this.#googleDirect,
       contextViewContent: () => this.contextViewContent,
@@ -353,23 +347,6 @@ export class RunnerGateway
       startOperation: (target) => this.#operations.startOperation(target),
       createOfflineError: () => new LocalComputerOfflineError(),
       createNotFoundError: () => new LocalComputerNotFoundError(),
-    });
-    this.#subscriptionPool = new RunnerSubscriptionPool({
-      createId: context.createId,
-      client: context.subscriptionPoolClient,
-      getConnection: (computerId) =>
-        this.#connections.getConnection(computerId),
-      sendToCurrentRunner: (envelope) =>
-        this.#connections.sendToCurrentRunner(envelope),
-      supportsSync: (daemonVersion) =>
-        isComputerVersionAtLeast(
-          daemonVersion,
-          FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION,
-        ),
-      createOfflineError: () => new LocalComputerOfflineError(),
-      createNotFoundError: () => new LocalComputerNotFoundError(),
-      createCapabilityError: (message) =>
-        new LocalComputerCapabilityError(message),
     });
     this.#antigravityVault = new RunnerAntigravityVault({
       createId: context.createId,
@@ -661,12 +638,6 @@ export class RunnerGateway
 
   async localAiControl(command: LocalAiControlCommand) {
     return this.#capabilities.localAiControl(command);
-  }
-
-  async syncSubscriptionPool(
-    command: LocalSubscriptionPoolSyncCommand,
-  ): Promise<LocalSubscriptionPoolSyncResult> {
-    return this.#subscriptionPool.syncConfig(command);
   }
 
   async executeAntigravityVault(

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
@@ -249,91 +248,8 @@ func TestExternalGatewayHarnessInjectionIsolationAndSandboxXDG(t *testing.T) {
 	})
 }
 
-func TestExecutorExternalGatewaySkipsSubscriptionPoolAndReleasesOnEarlyReturn(t *testing.T) {
+func TestExecutorExternalGatewayReleasesOnEarlyReturn(t *testing.T) {
 	proxyA := "http://127.0.0.1:54321/p/" + strings.Repeat("cc", 32)
-
-	t.Run("coexists with SubscriptionPool without injecting profile env or double-retrying", func(t *testing.T) {
-		now := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
-		clock := func() time.Time { return now }
-		root := t.TempDir()
-		homeA := filepath.Join(root, "claude-primary")
-		homeB := filepath.Join(root, "claude-backup")
-
-		pool, err := NewSubscriptionPool(filepath.Join(root, SubscriptionAccountsFilename), clock)
-		if err != nil {
-			t.Fatalf("NewSubscriptionPool: %v", err)
-		}
-		p1, err := pool.Add(AddSubscriptionProfileInput{Runtime: "claude", Label: "Primary", HomeDir: homeA, Priority: 1})
-		if err != nil {
-			t.Fatalf("add p1: %v", err)
-		}
-		if _, err := pool.Add(AddSubscriptionProfileInput{Runtime: "claude", Label: "Backup", HomeDir: homeB, Priority: 2}); err != nil {
-			t.Fatalf("add p2: %v", err)
-		}
-
-		var backendCalls atomic.Int32
-		var releaseCount atomic.Int32
-		var seenEnv map[string]string
-		executor := Executor{
-			SubscriptionPool: pool,
-			Now:              clock,
-			NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
-				backendCalls.Add(1)
-				seenEnv = profile.Env
-				return fakeFailoverRuntime{
-					onStart: func(_ context.Context, _ string, _ native.RunSpec) (*native.Run, error) {
-						events := make(chan native.Event)
-						outcome := make(chan native.Outcome, 1)
-						close(events)
-						outcome <- native.Outcome{
-							Status: "failed",
-							Error:  "You've hit your 5-hour limit · resets at 7pm UTC",
-						}
-						close(outcome)
-						return &native.Run{Events: events, Outcome: outcome}, nil
-					},
-				}, nil
-			},
-		}
-
-		exec, err := executor.Start(context.Background(), OperationSpec{
-			OperationKind:    "run.start",
-			Provider:         "claude",
-			ExecutablePath:   "/usr/bin/fake-claude",
-			WorkingDirectory: root,
-			Prompt:           "hello",
-			TaskID:           "op_extgw_subpool_1",
-			ExternalGateway: &ExternalGatewayBinding{
-				AnthropicBaseURL: proxyA,
-				AttributionKey:   "magpie-lingerx-bot-a",
-				Release:          func() { releaseCount.Add(1) },
-			},
-		}, func(context.Context, protocol.Event) error { return nil })
-		if err != nil {
-			t.Fatalf("executor.Start: %v", err)
-		}
-		result := <-exec.Result
-		if result.Status != "failed" {
-			t.Fatalf("result.Status = %q, want failed", result.Status)
-		}
-		if got := backendCalls.Load(); got != 1 {
-			t.Fatalf("backend calls = %d, want 1 (must bypass SubscriptionPool)", got)
-		}
-		if seenEnv["CLAUDE_CONFIG_DIR"] == homeA || seenEnv["CLAUDE_CONFIG_DIR"] == homeB {
-			t.Fatalf("SubscriptionPool leaked CLAUDE_CONFIG_DIR=%q into external gateway run", seenEnv["CLAUDE_CONFIG_DIR"])
-		}
-		if seenEnv["ANTHROPIC_BASE_URL"] != proxyA || seenEnv["ANTHROPIC_API_KEY"] != "magpie-lingerx-bot-a" {
-			t.Fatalf("unexpected gateway env: %+v", seenEnv)
-		}
-		if got := releaseCount.Load(); got != 1 {
-			t.Fatalf("ExternalGateway.Release calls = %d, want 1", got)
-		}
-		selected, ok := pool.SelectHealthy("claude")
-		if !ok || selected.ID != p1.ID {
-			t.Fatalf("expected SubscriptionPool primary profile %q to remain healthy, got ok=%v profile=%+v", p1.ID, ok, selected)
-		}
-	})
-
 	t.Run("releases lease on every early error path in Start and startSingle", func(t *testing.T) {
 		root := t.TempDir()
 		noopEmit := func(context.Context, protocol.Event) error { return nil }

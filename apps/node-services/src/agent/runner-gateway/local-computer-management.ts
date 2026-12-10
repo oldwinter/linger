@@ -47,11 +47,6 @@ import {
   type LocalLookAroundSweepResult,
 } from "./runner-look-around.js";
 import {
-  LocalSubscriptionPoolSyncError,
-  type LocalSubscriptionPoolSyncCommand,
-  type LocalSubscriptionPoolSyncResult,
-} from "./runner-subscription-pool.js";
-import {
   LocalAntigravityVaultError,
   type LocalAntigravityVaultAction,
   type LocalAntigravityVaultCommand,
@@ -68,7 +63,6 @@ export {
   LocalAntigravityVaultError,
   LocalGoogleDirectError,
   LocalLookAroundSweepError,
-  LocalSubscriptionPoolSyncError,
   type LocalAntigravityVaultAction,
   type LocalAntigravityVaultCommand,
   type LocalAntigravityVaultResult,
@@ -77,8 +71,6 @@ export {
   type LocalGoogleDirectResult,
   type LocalLookAroundSweepCommand,
   type LocalLookAroundSweepResult,
-  type LocalSubscriptionPoolSyncCommand,
-  type LocalSubscriptionPoolSyncResult,
 };
 
 export { isSupportedLocalRuntimeType, type LocalRuntimeType };
@@ -205,11 +197,6 @@ export const FIRST_LOCAL_TTS_STREAM_COMPUTER_VERSION = "0.74.0";
 // closes the connection on a command kind it cannot decode.
 export const FIRST_DOWNLOAD_SOURCE_COMPUTER_VERSION = "0.75.0";
 
-// The first release that understands the `subscription_pool_sync` welcome
-// feature, handles `execute:subscription_pool_sync`, and reports runtime
-// subscription pool health/usage over `runner.subscription_pool`.
-export const FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION = "0.75.0";
-
 // The first release that understands the `google_direct` welcome feature and
 // handles `execute:google_direct` RPCs with secret-free token health telemetry.
 export const FIRST_GOOGLE_DIRECT_COMPUTER_VERSION = "0.76.0";
@@ -224,9 +211,8 @@ export const FIRST_LOCAL_MODELS_ENGINE_UPGRADE_COMPUTER_VERSION = "0.76.0";
 // welcomed with `byok_concurrency`.
 export const FIRST_BYOK_CONCURRENCY_COMPUTER_VERSION = "0.77.0";
 
-// The first release that understands the `antigravity_vault` welcome feature,
-// handles `execute:antigravity_vault` RPCs, and reports optional
-// `bucket_cooldowns` on `runner.subscription_pool`.
+// The first release that understands the `antigravity_vault` welcome feature
+// and handles read-only `execute:antigravity_vault` inspection RPCs.
 export const FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION = "0.78.0";
 
 // The first release that decodes `stream_deltas` and
@@ -419,10 +405,6 @@ export interface LocalComputerManagement {
   localAiControl?(
     command: LocalAiControlCommand,
   ): Promise<LocalAiControlResult>;
-
-  syncSubscriptionPool?(
-    command: LocalSubscriptionPoolSyncCommand,
-  ): Promise<LocalSubscriptionPoolSyncResult>;
 
   executeAntigravityVault?(
     command: LocalAntigravityVaultCommand,

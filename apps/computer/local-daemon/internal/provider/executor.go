@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
@@ -179,12 +178,6 @@ type Executor struct {
 	// DesktopBridgeSocket is the active Desktop <-> Daemon Unix control socket
 	// path, blocked from sandboxed Runtime subprocesses.
 	DesktopBridgeSocket string
-	// SubscriptionPool manages multi-subscription account failover and usage
-	// telemetry when configured; nil keeps single-account behavior.
-	SubscriptionPool *SubscriptionPool
-	// AntigravityVault manages host-local native Antigravity accounts and
-	// bucketed auto-failover (switchAntigravityAfterLimit) via CAS switching.
-	AntigravityVault *AntigravityVault
 	// QuotaCooldown tracks account-level quota cooldowns for single-account
 	// subscription runtimes so burst dispatches fail fast during cooldown.
 	QuotaCooldown *QuotaCooldownTracker
@@ -280,8 +273,6 @@ type Result struct {
 	// CooldownBlocked reports that the operation failed fast against an active
 	// provider quota cooldown without spawning a provider subprocess.
 	CooldownBlocked bool
-	// SubscriptionProfileID names the subscription pool profile used for this run.
-	SubscriptionProfileID string
 }
 
 type Execution struct {
@@ -292,7 +283,6 @@ type Execution struct {
 	mu           sync.Mutex
 	inputMu      sync.Mutex
 	session      *native.Run
-	delegate     *Execution
 	done         bool
 }
 
@@ -358,11 +348,8 @@ func (e *Execution) Respond(ctx context.Context, id string, payload json.RawMess
 		return err
 	}
 	e.mu.Lock()
-	delegate, bridge, done := e.delegate, e.interactions, e.done
+	bridge, done := e.interactions, e.done
 	e.mu.Unlock()
-	if delegate != nil {
-		return delegate.Respond(ctx, id, payload)
-	}
 	if bridge == nil || done {
 		return &native.SteerError{Effect: "definitely_not_applied", Reason: "no_active_turn", Message: "Runtime interaction is no longer pending"}
 	}
@@ -412,11 +399,8 @@ func (e *Execution) Input(ctx context.Context, request native.SteerRequest) (nat
 	case <-e.ready:
 	}
 	e.mu.Lock()
-	delegate, session, done := e.delegate, e.session, e.done
+	session, done := e.session, e.done
 	e.mu.Unlock()
-	if delegate != nil {
-		return delegate.Input(ctx, request)
-	}
 	if done || session == nil || session.Steer == nil {
 		return native.SteerAck{}, &SteerError{
 			Effect: "definitely_not_applied", Reason: "no_active_turn",
@@ -468,20 +452,6 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			return nil, err
 		}
 	}
-	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.SubscriptionPool != nil && IsSubscriptionRuntime(spec.Provider) && e.SubscriptionPool.HasProfiles(spec.Provider) {
-		exec, err := e.startWithSubscriptionPool(ctx, spec, emit)
-		if err == nil {
-			started = true
-		}
-		return exec, err
-	}
-	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && !localworkspace.AntigravityIsIsolatedHome(spec.Environment) && e.AntigravityVault != nil && e.AntigravityVault.HasEnabledAccounts() {
-		exec, err := e.startWithAntigravityVault(ctx, spec, emit)
-		if err == nil {
-			started = true
-		}
-		return exec, err
-	}
 	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
 		scopeKey, active, cooling := activeQuotaCooldownForSpec(e.QuotaCooldown, spec, e.antigravityCredentialFingerprint())
 		if cooling {
@@ -528,375 +498,6 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		started = true
 	}
 	return exec, err
-}
-
-func (e Executor) startWithSubscriptionPool(ctx context.Context, spec OperationSpec, emit EmitFunc) (*Execution, error) {
-	logger := e.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
-	targetModel := effectiveQuotaModel(spec)
-	targetBucket := QuotaModelBucket(spec.Provider, targetModel)
-	firstProfile, ok := e.SubscriptionPool.SelectHealthyForModel(spec.Provider, targetModel)
-	if !ok {
-		resultCh := make(chan Result, 1)
-		execution := &Execution{Result: resultCh, ready: make(chan struct{}), done: true}
-		execution.markReady()
-		if earliest, hasReset := e.SubscriptionPool.EarliestResetForModel(spec.Provider, targetModel); hasReset {
-			reason := FormatQuotaWaitReason(spec.Provider, *earliest)
-			resultCh <- Result{
-				Status:          "failed",
-				FailureCode:     "rate_limited",
-				Error:           reason,
-				PublicDetail:    reason,
-				CooldownBlocked: true,
-				QuotaLimit: &QuotaLimitEvent{
-					Runtime:           spec.Provider,
-					ModelBucket:       targetBucket,
-					ResetsAt:          *earliest,
-					ParsedResetTime:   true,
-					RawMessage:        reason,
-					FallbackAvailable: false,
-				},
-			}
-		} else {
-			resultCh <- Result{
-				Status:       "failed",
-				FailureCode:  "authentication_required",
-				Error:        "No healthy subscription profile is available for " + spec.Provider,
-				PublicDetail: "No healthy subscription profile is available for " + spec.Provider,
-			}
-		}
-		close(resultCh)
-		return execution, nil
-	}
-
-	resultCh := make(chan Result, 1)
-	execution := &Execution{Result: resultCh, ready: make(chan struct{})}
-	go func() {
-		defer close(resultCh)
-		defer execution.markReady()
-
-		tried := make([]string, 0, 4)
-		currentProfile := firstProfile
-		for attempt := 0; ; attempt++ {
-			attemptSpec := spec
-			attemptSpec.Environment = ApplyProfileEnvironment(spec.Provider, currentProfile, spec.Environment)
-			if attempt > 0 {
-				// Native sessions belong to the previous account; start a clean
-				// native thread on failover while keeping the workspace context.
-				attemptSpec.ResumeSessionID = ""
-				attemptSpec.CreateProviderSessionID = ""
-			}
-			var emittedText atomic.Bool
-			wrappedEmit := func(emitCtx context.Context, event protocol.Event) error {
-				if isAssistantResponseEvent(event) {
-					emittedText.Store(true)
-				}
-				return emit(emitCtx, event)
-			}
-			inner, startErr := e.startSingle(ctx, attemptSpec, wrappedEmit)
-			var result Result
-			if startErr != nil {
-				result = Result{Status: "failed", Error: startErr.Error()}
-			} else {
-				execution.mu.Lock()
-				execution.delegate = inner
-				execution.mu.Unlock()
-				select {
-				case <-inner.ready:
-					execution.markReady()
-				case <-ctx.Done():
-				}
-				var recvOK bool
-				result, recvOK = <-inner.Result
-				if !recvOK {
-					result = Result{Status: "failed", Error: "provider result channel closed without a result"}
-				}
-			}
-			result.SubscriptionProfileID = currentProfile.ID
-			if result.Status == "completed" {
-				_, _ = e.SubscriptionPool.RecordUsage(currentProfile.ID, result.Usage)
-				execution.mu.Lock()
-				execution.done = true
-				execution.mu.Unlock()
-				resultCh <- result
-				return
-			}
-			rawErr := firstNonEmpty(result.Error, result.PublicDetail)
-			var event QuotaLimitEvent
-			var isQuota bool
-			if result.QuotaLimit != nil {
-				event = *result.QuotaLimit
-				event.ProfileID = currentProfile.ID
-				isQuota = true
-			} else {
-				event, isQuota = classifyQuotaFailure(spec.Provider, currentProfile.ID, result, e.currentTime())
-			}
-			if isQuota {
-				failureModel := effectiveQuotaFailureModel(spec, result)
-				failureBucket := QuotaModelBucket(spec.Provider, failureModel)
-				if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") &&
-					failureBucket == AntigravityQuotaBucketAll &&
-					(event.ModelBucket == AntigravityQuotaBucketGemini || event.ModelBucket == AntigravityQuotaBucket3P) {
-					failureBucket = event.ModelBucket
-				}
-				event.ModelBucket = failureBucket
-				_, fallbackAvail, _ := e.SubscriptionPool.MarkRateLimitedForBucket(currentProfile.ID, failureBucket, event.ResetsAt, event.RawMessage)
-				tried = append(tried, currentProfile.ID)
-				fallbackAvailable := false
-				if fallbackAvail && ctx.Err() == nil {
-					if nextProfile, hasNext := e.SubscriptionPool.SelectHealthyForBucket(spec.Provider, failureBucket, tried...); hasNext {
-						if !emittedText.Load() {
-							logger.Info("runtime.subscription.failover",
-								"runtime", spec.Provider,
-								"model_bucket", failureBucket,
-								"from_profile_id", currentProfile.ID,
-								"to_profile_id", nextProfile.ID,
-								"resets_at", event.ResetsAt.Format(time.RFC3339),
-							)
-							currentProfile = nextProfile
-							continue
-						}
-						fallbackAvailable = true
-					}
-				}
-				if earliest, hasReset := e.SubscriptionPool.EarliestResetForBucket(spec.Provider, failureBucket); hasReset && earliest.Before(event.ResetsAt) {
-					event.ResetsAt = *earliest
-				}
-				event.FallbackAvailable = fallbackAvailable
-				result.FailureCode = "rate_limited"
-				result.QuotaLimit = &event
-				result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
-				execution.mu.Lock()
-				execution.done = true
-				execution.mu.Unlock()
-				resultCh <- result
-				return
-			}
-			classified := ClassifyExecutionFailure(spec.Provider, spec.CodexVersion, result.Status, result.FailureCode, result.Diagnostics)
-			if classified.Code == "authentication_required" {
-				_, fallbackAvail, _ := e.SubscriptionPool.MarkAuthExpired(currentProfile.ID, rawErr)
-				tried = append(tried, currentProfile.ID)
-				if fallbackAvail && !emittedText.Load() && ctx.Err() == nil {
-					if nextProfile, hasNext := e.SubscriptionPool.SelectHealthyForModel(spec.Provider, targetModel, tried...); hasNext {
-						logger.Info("runtime.subscription.auth_failover",
-							"runtime", spec.Provider,
-							"from_profile_id", currentProfile.ID,
-							"to_profile_id", nextProfile.ID,
-						)
-						currentProfile = nextProfile
-						continue
-					}
-				}
-			}
-			execution.mu.Lock()
-			execution.done = true
-			execution.mu.Unlock()
-			resultCh <- result
-			return
-		}
-	}()
-	return execution, nil
-}
-
-func (e Executor) startWithAntigravityVault(ctx context.Context, spec OperationSpec, emit EmitFunc) (*Execution, error) {
-	logger := e.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
-	targetModel := effectiveQuotaModel(spec)
-	targetBucket := AntigravityModelBucket(targetModel)
-	firstAcct, preSwitched, ok := e.AntigravityVault.ActiveOrSelectHealthyForBucket(ctx, spec.Environment, targetBucket)
-	if !ok {
-		resultCh := make(chan Result, 1)
-		execution := &Execution{Result: resultCh, ready: make(chan struct{}), done: true}
-		execution.markReady()
-		if earliest, hasReset := e.AntigravityVault.EarliestResetForBucket(targetBucket); hasReset {
-			reason := FormatQuotaWaitReason(spec.Provider, *earliest)
-			resultCh <- Result{
-				Status:          "failed",
-				FailureCode:     "rate_limited",
-				Error:           reason,
-				PublicDetail:    reason,
-				CooldownBlocked: true,
-				QuotaLimit: &QuotaLimitEvent{
-					Runtime:           spec.Provider,
-					ModelBucket:       targetBucket,
-					ResetsAt:          *earliest,
-					ParsedResetTime:   true,
-					RawMessage:        reason,
-					FallbackAvailable: false,
-				},
-			}
-		} else {
-			resultCh <- Result{
-				Status:       "failed",
-				FailureCode:  "authentication_required",
-				Error:        "No healthy Antigravity Vault account is available",
-				PublicDetail: "No healthy Antigravity Vault account is available",
-			}
-		}
-		close(resultCh)
-		return execution, nil
-	}
-
-	resultCh := make(chan Result, 1)
-	execution := &Execution{Result: resultCh, ready: make(chan struct{})}
-	go func() {
-		defer close(resultCh)
-		defer execution.markReady()
-
-		tried := make([]string, 0, 4)
-		currentAcct := firstAcct
-		accountSwitched := preSwitched
-		for attempt := 0; ; attempt++ {
-			attemptSpec := spec
-			if attempt > 0 || accountSwitched {
-				// Native threads belong to the previous account; start a clean
-				// native thread after any native account switch while keeping
-				// workspace context intact.
-				attemptSpec.ResumeSessionID = ""
-				attemptSpec.CreateProviderSessionID = ""
-			}
-			var emittedText atomic.Bool
-			wrappedEmit := func(emitCtx context.Context, event protocol.Event) error {
-				if isAssistantResponseEvent(event) {
-					emittedText.Store(true)
-				}
-				return emit(emitCtx, event)
-			}
-			inner, startErr := e.startSingle(ctx, attemptSpec, wrappedEmit)
-			var result Result
-			if startErr != nil {
-				result = Result{Status: "failed", Error: startErr.Error()}
-			} else {
-				execution.mu.Lock()
-				execution.delegate = inner
-				execution.mu.Unlock()
-				select {
-				case <-inner.ready:
-					execution.markReady()
-				case <-ctx.Done():
-				}
-				var recvOK bool
-				result, recvOK = <-inner.Result
-				if !recvOK {
-					result = Result{Status: "failed", Error: "provider result channel closed without a result"}
-				}
-			}
-			result.SubscriptionProfileID = currentAcct.ID
-			if result.Status == "completed" {
-				_, _ = e.AntigravityVault.RecordUsage(currentAcct.ID, result.Usage)
-				execution.mu.Lock()
-				execution.done = true
-				execution.mu.Unlock()
-				resultCh <- result
-				return
-			}
-			rawErr := firstNonEmpty(result.Error, result.PublicDetail)
-			var event QuotaLimitEvent
-			var isQuota bool
-			if result.QuotaLimit != nil {
-				event = *result.QuotaLimit
-				event.ProfileID = currentAcct.ID
-				isQuota = true
-			} else {
-				event, isQuota = classifyQuotaFailure(spec.Provider, currentAcct.ID, result, e.currentTime())
-			}
-			if isQuota {
-				failureModel := effectiveQuotaFailureModel(spec, result)
-				failureBucket := AntigravityModelBucket(failureModel)
-				if failureBucket == AntigravityQuotaBucketAll &&
-					(event.ModelBucket == AntigravityQuotaBucketGemini || event.ModelBucket == AntigravityQuotaBucket3P) {
-					failureBucket = event.ModelBucket
-				}
-				event.ModelBucket = failureBucket
-				_, _, _ = e.AntigravityVault.MarkRateLimitedForBucket(currentAcct.ID, failureBucket, event.ResetsAt, event.RawMessage)
-				tried = append(tried, currentAcct.ID)
-				fallbackAvailable := false
-				if ctx.Err() == nil {
-					nextAcct, switched, switchErr := e.AntigravityVault.SwitchAntigravityAfterLimit(ctx, spec.Environment, failureBucket, tried...)
-					if switchErr == nil && switched {
-						logger.Info("runtime.antigravity_vault.failover",
-							"model_bucket", failureBucket,
-							"from_account_id", currentAcct.ID,
-							"to_account_id", nextAcct.ID,
-							"resets_at", event.ResetsAt.Format(time.RFC3339),
-							"retrying_turn", !emittedText.Load(),
-						)
-						if !emittedText.Load() {
-							currentAcct = nextAcct
-							accountSwitched = true
-							continue
-						}
-						fallbackAvailable = true
-					} else if switchErr != nil {
-						logger.Warn("runtime.antigravity_vault.failover_failed",
-							"model_bucket", failureBucket,
-							"from_account_id", currentAcct.ID,
-						)
-					}
-				}
-				if earliest, hasReset := e.AntigravityVault.EarliestResetForBucket(failureBucket); hasReset && earliest.Before(event.ResetsAt) {
-					event.ResetsAt = *earliest
-				}
-				event.FallbackAvailable = fallbackAvailable
-				result.FailureCode = "rate_limited"
-				result.QuotaLimit = &event
-				result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
-				execution.mu.Lock()
-				execution.done = true
-				execution.mu.Unlock()
-				resultCh <- result
-				return
-			}
-			classified := ClassifyExecutionFailure(spec.Provider, spec.CodexVersion, result.Status, result.FailureCode, result.Diagnostics)
-			if classified.Code == "authentication_required" {
-				_, _, _ = e.AntigravityVault.MarkAuthExpired(currentAcct.ID, rawErr)
-				tried = append(tried, currentAcct.ID)
-				if ctx.Err() == nil {
-					nextAcct, switched, switchErr := e.AntigravityVault.SwitchAntigravityAfterLimit(ctx, spec.Environment, targetBucket, tried...)
-					if switchErr == nil && switched {
-						logger.Info("runtime.antigravity_vault.auth_failover",
-							"from_account_id", currentAcct.ID,
-							"to_account_id", nextAcct.ID,
-							"retrying_turn", !emittedText.Load(),
-						)
-						if !emittedText.Load() {
-							currentAcct = nextAcct
-							accountSwitched = true
-							continue
-						}
-					}
-				}
-			}
-			execution.mu.Lock()
-			execution.done = true
-			execution.mu.Unlock()
-			resultCh <- result
-			return
-		}
-	}()
-	return execution, nil
-}
-
-func isAssistantResponseEvent(event protocol.Event) bool {
-	if event.Type != protocol.EventOperationEvent || len(event.Payload) == 0 {
-		return false
-	}
-	var head struct {
-		Type string `json:"type"`
-	}
-	if json.Unmarshal(event.Payload, &head) != nil {
-		return false
-	}
-	switch head.Type {
-	case "message.delta", "message.created", "message.updated", "message.completed", "response.delta", "response.completed":
-		return true
-	default:
-		return false
-	}
 }
 
 func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit EmitFunc) (*Execution, error) {
@@ -1599,14 +1200,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			PreparedParked:     providerResult.Parked,
 		}
 		if spec.OperationKind == "run.start" && IsSubscriptionRuntime(spec.Provider) {
-			antigravityVaultManaged := strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") &&
-				!localworkspace.AntigravityIsIsolatedHome(spec.Environment) &&
-				e.AntigravityVault != nil &&
-				e.AntigravityVault.HasEnabledAccounts()
-			useSingleAccountCooldown := spec.ExternalGateway == nil &&
-				e.QuotaCooldown != nil &&
-				(e.SubscriptionPool == nil || !e.SubscriptionPool.HasProfiles(spec.Provider)) &&
-				!antigravityVaultManaged
+			useSingleAccountCooldown := spec.ExternalGateway == nil && e.QuotaCooldown != nil
 			if result.Status == "completed" {
 				if useSingleAccountCooldown {
 					credFn := e.antigravityCredentialFingerprint()

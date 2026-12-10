@@ -1722,7 +1722,7 @@ describe("CompanionGateway end-to-end", () => {
       ["POST", "/v0/documents/doc_1/collaboration-credentials"],
       ["POST", "/v0/tenants/ten_1/webhooks"],
       ["PUT", "/v0/tenants/ten_1/connectors/google-direct"],
-      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/subscription-accounts"],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/antigravity-accounts"],
       ["POST", "/v0/tenants/ten_1/agents/import-package"],
       ["POST", "/v0/tenants/ten_1/agents/ag_1/export-package"],
       [
@@ -1909,7 +1909,7 @@ describe("CompanionGateway end-to-end", () => {
       "/privacy-router/routing/",
       "/privacy-router/savings/",
       "/connectors/google-direct",
-      "/subscription-accounts",
+      "/antigravity-accounts",
       "/export-package",
       "/import-package",
     ];
