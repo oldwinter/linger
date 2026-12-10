@@ -1362,7 +1362,7 @@ export function CommutePodcastPlayer({
                   }
                   setBargeInOpen(true);
                 }}
-                tone="info"
+                tone="primary"
               >
                 <Icon icon={Message01Icon} size={16} />
                 {t(m.interruptAskButton)}

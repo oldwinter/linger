@@ -126,18 +126,61 @@ describe("Dashboard left view and filter sidebar", () => {
     expect(screen.getByText("Ship launch checklist")).toBeVisible();
 
     // Collapse and restore the sidebar.
+    const scopeTablist = screen.getByRole("tablist", {
+      name: "Work Item scope",
+    });
+    expect(scopeTablist).toHaveClass("md:hidden");
+    for (const heading of within(sidebar).getAllByRole("heading", {
+      level: 2,
+    })) {
+      expect(heading).not.toHaveClass("uppercase");
+    }
+
     fireEvent.click(
       within(sidebar).getByRole("button", { name: "Hide Dashboard sidebar" }),
     );
     expect(
       screen.queryByRole("complementary", { name: "Dashboard sidebar" }),
     ).toBeNull();
+    expect(scopeTablist).not.toHaveClass("md:hidden");
+
+    // Scope tabs support WAI-ARIA roving tabIndex and Arrow/Home/End navigation.
+    const activeTab = within(scopeTablist).getByRole("tab", {
+      name: /^Active/,
+    });
+    const completedTab = within(scopeTablist).getByRole("tab", {
+      name: /^Completed/,
+    });
+    const allTab = within(scopeTablist).getByRole("tab", { name: /^All/ });
+    expect(activeTab).toHaveAttribute("tabindex", "0");
+    expect(completedTab).toHaveAttribute("tabindex", "-1");
+    expect(allTab).toHaveAttribute("tabindex", "-1");
+
+    activeTab.focus();
+    fireEvent.keyDown(activeTab, { key: "ArrowRight" });
+    expect(completedTab).toHaveFocus();
+    expect(completedTab).toHaveAttribute("aria-selected", "true");
+    expect(completedTab).toHaveAttribute("tabindex", "0");
+
+    fireEvent.keyDown(completedTab, { key: "End" });
+    expect(allTab).toHaveFocus();
+    expect(allTab).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(allTab, { key: "Home" });
+    expect(activeTab).toHaveFocus();
+    expect(activeTab).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(activeTab, { key: "ArrowLeft" });
+    expect(allTab).toHaveFocus();
+    expect(allTab).toHaveAttribute("aria-selected", "true");
+
     fireEvent.click(
       screen.getByRole("button", { name: "Show Dashboard sidebar" }),
     );
     expect(
       screen.getByRole("complementary", { name: "Dashboard sidebar" }),
     ).toBeVisible();
+    expect(scopeTablist).toHaveClass("md:hidden");
   });
 
   it("clears status filter atomically when clicking Views (Active / All) and survives null assignee.actor (#740)", async () => {

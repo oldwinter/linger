@@ -273,16 +273,19 @@ export function WorkItemCreateDialog({
           />
         </label>
 
-        <label className="mt-3 block text-sm font-medium text-app-body">
-          {t(m.priority)}
+        <label className="mt-3 block">
+          <span className="mb-1.5 block text-sm font-medium text-app-ink">
+            {t(m.priority)}
+          </span>
           <Select
             aria-label={t(m.issuePriorityLabel)}
-            className="mt-1 w-full"
+            className="w-full border-input hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
             disabled={createIssue.isPending}
             onValueChange={(value) =>
               setPriority(value as TeamHubWorkItemPriority)
             }
             value={priority}
+            variant="field"
           >
             {workItemPriorities.map((option) => (
               <SelectItem key={option} value={option}>
@@ -292,14 +295,17 @@ export function WorkItemCreateDialog({
           </Select>
         </label>
 
-        <label className="mt-3 block text-sm font-medium text-app-body">
-          {t(m.originRoom)}
+        <label className="mt-3 block">
+          <span className="mb-1.5 block text-sm font-medium text-app-ink">
+            {t(m.originRoom)}
+          </span>
           <Select
             aria-label={t(m.originRoom)}
-            className="mt-1 w-full"
+            className="w-full border-input hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
             disabled={createIssue.isPending}
             onValueChange={setOriginRoomId}
             value={originRoomId}
+            variant="field"
           >
             <SelectItem value="">{t(m.noRoom)}</SelectItem>
             {originRooms.map((room) => (

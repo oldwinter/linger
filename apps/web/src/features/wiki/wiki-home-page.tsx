@@ -11,6 +11,7 @@ import {
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import {
+  type KeyboardEvent as ReactKeyboardEvent,
   lazy,
   type ReactNode,
   Suspense,
@@ -233,8 +234,32 @@ export function WikiHomePage() {
           ? "wiki"
           : "profile";
   const { tabRef, indicator } = useTabIndicator(tab);
+  const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const tabsId = useId();
   const t = useT();
+
+  function handleHomeTabKeyDown(
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) {
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % homeTabs.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + homeTabs.length) % homeTabs.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = homeTabs.length - 1;
+    }
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    const target = homeTabs[nextIndex];
+    if (!target) return;
+    tabButtonRefs.current[nextIndex]?.focus();
+    setSearchParams({ tab: target.id });
+  }
+
   return (
     <main className="workspace-content-viewport workspace-scrollbar wiki-landing min-w-0 flex-1 overflow-y-auto bg-app-surface [scrollbar-gutter:stable]">
       {/* Same column, heading and tabs as the Library page. */}
@@ -253,21 +278,30 @@ export function WikiHomePage() {
             className="workspace-file-tabs relative -ml-3 flex max-w-full gap-1 overflow-x-auto"
             role="tablist"
           >
-            {homeTabs.map((candidate) => (
-              <button
-                aria-controls={`${tabsId}-${candidate.id}-panel`}
-                aria-selected={candidate.id === tab}
-                className="workspace-view-tab inline-flex h-8 shrink-0 items-center rounded-md px-3 text-lg font-semibold text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                id={`${tabsId}-${candidate.id}-tab`}
-                key={candidate.id}
-                onClick={() => setSearchParams({ tab: candidate.id })}
-                ref={tabRef(candidate.id)}
-                role="tab"
-                type="button"
-              >
-                {t(candidate.label)}
-              </button>
-            ))}
+            {homeTabs.map((candidate, index) => {
+              const selected = candidate.id === tab;
+              const bindIndicator = tabRef(candidate.id);
+              return (
+                <button
+                  aria-controls={`${tabsId}-${candidate.id}-panel`}
+                  aria-selected={selected}
+                  className="workspace-view-tab inline-flex h-8 shrink-0 items-center rounded-md px-3 text-lg font-semibold text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  id={`${tabsId}-${candidate.id}-tab`}
+                  key={candidate.id}
+                  onClick={() => setSearchParams({ tab: candidate.id })}
+                  onKeyDown={(event) => handleHomeTabKeyDown(event, index)}
+                  ref={(node) => {
+                    tabButtonRefs.current[index] = node;
+                    bindIndicator(node);
+                  }}
+                  role="tab"
+                  tabIndex={selected ? 0 : -1}
+                  type="button"
+                >
+                  {t(candidate.label)}
+                </button>
+              );
+            })}
             {indicator}
           </div>
           {tab === "wiki" ? (

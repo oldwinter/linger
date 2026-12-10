@@ -442,7 +442,7 @@ export function WorkItemListView({
                           <td className="min-w-0 max-w-[11.5rem] px-2 py-2.5 align-middle sm:max-w-sm sm:px-3 md:min-w-[14rem]">
                             <Link
                               aria-current={isFocused ? "location" : undefined}
-                              className="block font-medium text-foreground [overflow-wrap:anywhere] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                              className="block rounded-sm font-medium text-foreground [overflow-wrap:anywhere] hover:underline focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                               data-keyboard-focus={
                                 isKeyboardFocused ? "true" : undefined
                               }
@@ -579,7 +579,7 @@ export function WorkItemListView({
                           <td className="whitespace-nowrap px-2 py-2.5 align-middle text-right sm:px-3">
                             <div className="inline-flex items-center justify-end gap-2">
                               <Link
-                                className="hidden text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:inline"
+                                className="hidden rounded-sm text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:inline"
                                 to={workItemStoryPath(tenantId, item.id)}
                               >
                                 {t(m.whatHappened)}
@@ -670,7 +670,7 @@ export function WorkItemListView({
                         #{item.number}
                       </span>
                       <Link
-                        className="min-w-0 truncate font-medium text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                        className="min-w-0 truncate rounded-sm font-medium text-foreground hover:underline focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         onClick={(event) => {
                           if (
                             event.button !== 0 ||

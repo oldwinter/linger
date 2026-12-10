@@ -4506,7 +4506,7 @@
     "morningBannerDismiss": "关闭横幅",
     "morningBannerTitle": "昨晚你睡着时 · 团队运转了 {hours} 小时 {mins} 分",
     "needsYouClickHint": "点击就地审核",
-    "needsYouCountLabel": "{count} 个需要你处理",
+    "needsYouCountLabel": "{count} 项待处理",
     "needsYouSignLabel": "需要你处理",
     "pageSubtitle": "Agent 团队的实时微缩工作室雷达与 10 秒夜间延时回放。",
     "pageTitle": "微缩工作室",
@@ -8894,7 +8894,7 @@
     "briefingEmptyBody": "选择单人播报或双人闲聊模式，立即离线生成今日专属音频播客。",
     "briefingEmptyTitle": "尚未生成今日通勤早报",
     "briefingHeading": "通勤每日专属早报播客",
-    "briefingScriptOnlyNotice": "已连接电脑的本地语音合成尚未就绪，当前先展示文字播报文稿。前往语音设置下载本地 TTS 模型后即可播放语音。",
+    "briefingScriptOnlyNotice": "已连接电脑的本地语音合成尚未就绪，当前先展示文字播报文稿。前往语音设置下载本地朗读模型后即可播放语音。",
     "briefingSubtitle": "离线汇总你的离开摘要、今日日程、会议待办与随手记，生成 3–5 分钟专属播客。",
     "cancelButton": "取消",
     "categoryJargon": "术语速解",
@@ -8912,11 +8912,21 @@
     "coachSubtitle": "基于本机语音识别实时提炼耳返级提示，音频绝不触网。",
     "coachToggleToActive": "恢复活跃提示",
     "coachToggleToQuiet": "切为静音模式",
-    "contextAwayRecapCount": "{count} 条过夜动态",
-    "contextCalendarCount": "{count} 项今日日程",
-    "contextFollowUpsCount": "{count} 条会议待办",
-    "contextHighlightsCount": "{count} 条重点摘录",
-    "contextPocketNotesCount": "{count} 条随手记",
+    "contextAwayRecapCount": {
+      "other": "{count} 条过夜动态"
+    },
+    "contextCalendarCount": {
+      "other": "{count} 项今日日程"
+    },
+    "contextFollowUpsCount": {
+      "other": "{count} 条会议待办"
+    },
+    "contextHighlightsCount": {
+      "other": "{count} 条重点摘录"
+    },
+    "contextPocketNotesCount": {
+      "other": "{count} 条随手记"
+    },
     "contextSourcesHeading": "今日早报已就绪素材",
     "defaultDateLabel": "今天",
     "errorLoadingState": "无法连接到本地语音伴侣服务。",
@@ -10140,7 +10150,7 @@
     "assignees": "负责人",
     "assigning": "正在指派…",
     "assignment": "负责人",
-    "assignmentAll": "全部",
+    "assignmentAll": "全部负责人",
     "assignmentMine": "我的",
     "assignmentUnassigned": "未分配",
     "backToBoard": "返回看板",

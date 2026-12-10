@@ -1,8 +1,6 @@
 import {
-  Alert02Icon,
   ArrowRight01Icon,
   Cancel01Icon,
-  Shield02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQueryClient } from "@tanstack/react-query";
@@ -303,15 +301,9 @@ export function StudioApprovalDrawer({
             <>
               <div className="flex flex-wrap items-center gap-2">
                 <StatusPill tone={showHighRiskGuard ? "danger" : "warning"}>
-                  <span className="inline-flex items-center gap-1">
-                    <Icon
-                      icon={showHighRiskGuard ? Shield02Icon : Alert02Icon}
-                      size={12}
-                    />
-                    {showHighRiskGuard
-                      ? t(m.drawerRiskHigh)
-                      : t(m.drawerRiskStandard)}
-                  </span>
+                  {showHighRiskGuard
+                    ? t(m.drawerRiskHigh)
+                    : t(m.drawerRiskStandard)}
                 </StatusPill>
                 <span className="text-xs text-app-muted">
                   {t(m.drawerDecisionRoomLabel, {

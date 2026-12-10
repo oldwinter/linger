@@ -12,15 +12,18 @@ export const workspaceTabs = [
 export type WorkspaceTab = (typeof workspaceTabs)[number]["id"];
 
 export function WorkspaceTabs({
+  className,
   onChange,
   value,
 }: {
+  className?: string;
   onChange: (tab: WorkspaceTab) => void;
   value: WorkspaceTab;
 }) {
   const t = useT();
   return (
     <UnderlineTabs
+      className={className}
       items={workspaceTabs.map(({ id, label }) => ({ id, label: t(label) }))}
       label={t(m.libraryViews)}
       onChange={onChange}

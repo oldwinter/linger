@@ -614,11 +614,11 @@ describe("VoiceCompanionPage", () => {
 
     const countsBox = await screen.findByTestId("briefing-context-counts");
     await waitFor(() => {
-      expect(countsBox).toHaveTextContent("1 overnight threads");
-      expect(countsBox).toHaveTextContent("1 schedule items");
-      expect(countsBox).toHaveTextContent("1 follow-ups");
-      expect(countsBox).toHaveTextContent("1 Pocket Notes");
-      expect(countsBox).toHaveTextContent("1 highlights");
+      expect(countsBox).toHaveTextContent("1 overnight thread");
+      expect(countsBox).toHaveTextContent("1 schedule item");
+      expect(countsBox).toHaveTextContent("1 follow-up");
+      expect(countsBox).toHaveTextContent("1 Pocket Note");
+      expect(countsBox).toHaveTextContent("1 highlight");
     });
 
     // 1-click morning routine creation.
@@ -644,9 +644,12 @@ describe("VoiceCompanionPage", () => {
     });
 
     // Interrupt & send barge-in -> verify /barge-in API, receipt card, link, and Resume (-2s).
-    fireEvent.click(
-      screen.getByRole("button", { name: "Interrupt & Ask Another Me" }),
-    );
+    const interruptButton = screen.getByRole("button", {
+      name: "Interrupt & Ask Another Me",
+    });
+    expect(interruptButton).toHaveClass("bg-primary");
+    expect(interruptButton).not.toHaveClass("bg-app-info");
+    fireEvent.click(interruptButton);
     fireEvent.change(screen.getByLabelText("Ask Another Me"), {
       target: { value: "Summarize PR-C0 changes for standup" },
     });

@@ -87,6 +87,9 @@ describe("Library Home", () => {
       name: "Library sidebar",
     });
     expect(sidebar).toBeVisible();
+    const tablist = screen.getByRole("tablist", { name: "Library views" });
+    expect(tablist).toHaveClass("sm:hidden");
+    expect(within(sidebar).getByText("Files")).not.toHaveClass("uppercase");
     expect(
       screen.getByRole("separator", { name: "Resize Library sidebar" }),
     ).toBeVisible();
@@ -100,6 +103,16 @@ describe("Library Home", () => {
     expect(
       screen.getByRole("combobox", { name: "Sort documents" }),
     ).toBeVisible();
+
+    // Collapsing the desktop sidebar reveals the inline workspace tabs.
+    fireEvent.click(
+      within(sidebar).getByRole("button", { name: "Hide Library sidebar" }),
+    );
+    expect(tablist).not.toHaveClass("sm:hidden");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Show Library sidebar" }),
+    );
+    expect(tablist).toHaveClass("sm:hidden");
 
     fireEvent.click(screen.getByRole("tab", { name: "Shared with me" }));
     expect(router.state.location.search).toBe("?tab=shared");

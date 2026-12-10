@@ -4,10 +4,16 @@ import { createContext, useContext } from "react";
 export const WORKSPACE_TREE_ID = "workspace-tree";
 
 export const WorkspaceTreeContext = createContext<{
+  desktopSidebarVisible?: boolean;
   hasList?: boolean;
   open: boolean;
   setOpen: (open: boolean, pathname?: string) => void;
-}>({ hasList: false, open: false, setOpen: () => undefined });
+}>({
+  desktopSidebarVisible: false,
+  hasList: false,
+  open: false,
+  setOpen: () => undefined,
+});
 
 export function useWorkspaceTree() {
   return useContext(WorkspaceTreeContext);

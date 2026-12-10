@@ -78,6 +78,7 @@ import {
   type MyDocumentsTreeProps,
   useMyDocumentsTreeModel,
 } from "./use-my-documents-tree-model";
+import { useWorkspaceTree } from "./workspace-tree";
 
 const UnifiedDocumentTimelineDialog = lazy(() =>
   import("@/features/rooms/documents/unified-document-timeline-dialog").then(
@@ -93,6 +94,7 @@ export function LibraryDocumentsPage() {
   const t = useT();
   const params = useParams();
   const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
+  const workspaceTree = useWorkspaceTree();
   const [searchParams, setSearchParams] = useSearchParams();
   const rename = useDocumentRename(tenantId);
   const [historyDocumentId, setHistoryDocumentId] = useState<string | null>(
@@ -373,7 +375,13 @@ export function LibraryDocumentsPage() {
               pending={recent.isPending}
               tenantId={tenantId}
             />
-            <WorkspaceTabs onChange={chooseTab} value={tab} />
+            <WorkspaceTabs
+              className={
+                workspaceTree.desktopSidebarVisible ? "sm:hidden" : undefined
+              }
+              onChange={chooseTab}
+              value={tab}
+            />
             <LibraryUploadSummary uploads={treeModel.pendingUploads} />
             {tab === "meetings" ? (
               <MeetingsPanel tenantId={tenantId} />

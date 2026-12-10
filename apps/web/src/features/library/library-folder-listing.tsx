@@ -175,12 +175,14 @@ export function LibraryFolderListing({
           <SelectItem value="updated">{t(m.sortByModified)}</SelectItem>
           <SelectItem value="name">{t(m.sortByName)}</SelectItem>
         </Select>
-        <FolderContentsCopyAction
-          disabled={browsedPending || visibleDocuments.length === 0}
-          documents={visibleDocuments}
-          folderName={contentsHeading}
-          tenantId={tenantId}
-        />
+        {visibleDocuments.length > 0 ? (
+          <FolderContentsCopyAction
+            disabled={browsedPending}
+            documents={visibleDocuments}
+            folderName={contentsHeading}
+            tenantId={tenantId}
+          />
+        ) : null}
       </div>
       {folderId ? (
         <LibraryFolderBreadcrumb

@@ -465,7 +465,9 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
 
     const drawer = await screen.findByTestId("live-studio-approval-drawer");
     expect(await within(drawer).findByText("Create launch Room")).toBeVisible();
-    expect(within(drawer).getByText("Standard check")).toBeVisible();
+    const standardBadge = within(drawer).getByText("Standard check");
+    expect(standardBadge).toBeVisible();
+    expect(standardBadge.querySelector("svg")).toBeNull();
 
     const approveBtn = within(drawer).getByRole("button", { name: "Approve" });
     fireEvent.click(approveBtn);
@@ -678,7 +680,19 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     renderStudio(runtime);
 
     expect(await screen.findByTestId("live-studio-unavailable")).toBeVisible();
-    expect(screen.getByTestId("timelapse-empty-state")).toBeVisible();
+    const emptyState = screen.getByTestId("timelapse-empty-state");
+    expect(emptyState).toBeVisible();
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Live Studio" }),
+    ).not.toHaveClass("font-slab");
+    expect(
+      within(emptyState).getByRole("button", { name: "Preview sample layout" }),
+    ).toHaveClass("rounded-lg");
+    expect(
+      within(emptyState).getByRole("link", { name: "Configure a Routine" }),
+    ).toHaveClass("rounded-lg");
+    const timelapsePanel = screen.getByTestId("studio-timelapse-panel");
+    expect(timelapsePanel.querySelector(".text-app-info")).toBeNull();
   });
 
   it("blocks blind 1-click approve for external_access_request, shell/write runtime_permission, sensitive reads, and connector_write", async () => {

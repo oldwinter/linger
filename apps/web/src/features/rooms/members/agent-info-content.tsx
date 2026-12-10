@@ -2,6 +2,7 @@
 import {
   ArrowDown01Icon,
   ArrowRight01Icon,
+  CpuIcon,
   PencilEdit02Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
@@ -115,6 +116,17 @@ export function AgentInfoContent({
   const [tab, setTab] = useState<AgentInfoTab>("basic");
   const [showRuntimeDetails, setShowRuntimeDetails] = useState(false);
   const tabId = useId();
+  const tabRefs = useRef<
+    Partial<Record<AgentInfoTab, HTMLButtonElement | null>>
+  >({});
+
+  useEffect(() => {
+    tabRefs.current[tab]?.scrollIntoView?.({
+      block: "nearest",
+      inline: "nearest",
+    });
+  }, [tab]);
+
   return (
     <div className="agent-info-content flex h-full min-h-0 min-w-0 flex-col bg-sidebar/50">
       <AgentInfoIdentity
@@ -127,21 +139,23 @@ export function AgentInfoContent({
         onSaveName={onSaveName}
         onEdit={onEditIdentity}
       />
-      <div className="shrink-0 px-4 pb-4">
+      <div className="shrink-0 border-b border-app-border/70 px-3 pb-3">
         <div
-          className="mx-auto flex w-fit max-w-full flex-wrap justify-center gap-1.5"
+          className="mx-auto flex w-fit max-w-full flex-nowrap items-center gap-1 overflow-x-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           role="tablist"
           aria-label={t(agentInfoMessages.settingsTabs)}
         >
-          {AGENT_INFO_TABS.map(([id, label]) => (
+          {AGENT_INFO_TABS.map(([id, label], index) => (
             <button
               key={id}
               type="button"
               role="tab"
               aria-selected={tab === id}
               tabIndex={tab === id ? 0 : -1}
+              ref={(node) => {
+                tabRefs.current[id] = node;
+              }}
               onKeyDown={(event) => {
-                const index = AGENT_INFO_TABS.findIndex(([key]) => key === id);
                 const next =
                   event.key === "ArrowRight"
                     ? (index + 1) % AGENT_INFO_TABS.length
@@ -157,12 +171,12 @@ export function AgentInfoContent({
                 event.preventDefault();
                 const key = AGENT_INFO_TABS[next]![0];
                 setTab(key);
-                document.getElementById(`${tabId}-tab-${key}`)?.focus();
+                tabRefs.current[key]?.focus();
               }}
               aria-controls={`${tabId}-${id}`}
               id={`${tabId}-tab-${id}`}
               onClick={() => setTab(id)}
-              className={`min-h-9 shrink-0 whitespace-nowrap rounded-full px-3 py-1.5 font-(family-name:--app-room-font) transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-8 md:py-1 [@media(pointer:coarse)]:min-h-10 ${
+              className={`min-h-9 shrink-0 whitespace-nowrap rounded-full px-2.5 py-1.5 font-(family-name:--app-room-font) transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-8 md:py-1 [@media(pointer:coarse)]:min-h-10 ${
                 tab === id
                   ? "bg-sidebar-muted text-foreground"
                   : "text-muted-foreground hover:bg-sidebar-muted/50 hover:text-foreground"
@@ -175,7 +189,7 @@ export function AgentInfoContent({
       </div>
       <div
         hidden={tab !== "basic"}
-        className={`agent-settings-column workspace-scrollbar flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto [overflow-anchor:none] [scrollbar-gutter:stable_both-edges] ${detailsActions ? "" : "pb-6"}`}
+        className={`agent-settings-column workspace-scrollbar flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto pt-4 [overflow-anchor:none] [scrollbar-gutter:stable_both-edges] ${detailsActions ? "" : "pb-6"}`}
         role="tabpanel"
         id={`${tabId}-basic`}
         aria-labelledby={`${tabId}-tab-basic`}
@@ -183,7 +197,7 @@ export function AgentInfoContent({
         {details}
         <div className="px-1.5">
           <Link
-            className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl bg-card px-4 py-3 text-left shadow-outline transition-colors duration-150 hover:bg-accent/40 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-app-focus"
+            className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-app-border bg-app-surface px-4 py-3 text-left transition-colors duration-150 hover:bg-app-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-app-focus"
             to={agentCanDoPath(tenantId, actor.id)}
           >
             <span className="flex min-w-0 flex-1 items-start gap-3">
@@ -213,18 +227,26 @@ export function AgentInfoContent({
           >
             <button
               aria-expanded={showRuntimeDetails}
-              className="flex min-h-8 w-full items-center justify-between gap-1.5 rounded-md px-1.5 text-xs font-medium text-app-muted transition-colors duration-150 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+              className="flex min-h-11 w-full items-center justify-between gap-3 rounded-xl border border-app-border bg-app-surface px-4 py-3 text-left text-xs font-medium text-app-ink transition-colors duration-150 hover:bg-app-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-app-focus"
               onClick={() => setShowRuntimeDetails((value) => !value)}
               type="button"
             >
-              <span>{t(agentInfoMessages.modelAndRuntime)}</span>
+              <span className="flex min-w-0 flex-1 items-center gap-3">
+                <span className="shrink-0 text-app-muted">
+                  <Icon icon={CpuIcon} size={16} />
+                </span>
+                <span className="truncate">
+                  {t(agentInfoMessages.modelAndRuntime)}
+                </span>
+              </span>
               <Icon
+                className="shrink-0 text-app-muted"
                 icon={showRuntimeDetails ? ArrowDown01Icon : ArrowRight01Icon}
-                size={14}
+                size={16}
               />
             </button>
             {showRuntimeDetails ? (
-              <div className="mt-1.5">{runtimeDetails}</div>
+              <div className="mt-2">{runtimeDetails}</div>
             ) : null}
           </section>
         ) : null}

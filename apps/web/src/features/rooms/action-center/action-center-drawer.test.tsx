@@ -830,13 +830,15 @@ describe("ActionCenterDrawer", () => {
       const closeButton = within(dialog).getByRole("button", {
         name: "Close action center",
       });
-      const snoozedTab = within(dialog).getByRole("tab", { name: "Snoozed" });
+      const needsYouTab = within(dialog).getByRole("tab", {
+        name: "Needs you",
+      });
 
       expect(closeButton).toHaveFocus();
 
-      // Shift+Tab on the first focusable element wraps to the last focusable element.
+      // Shift+Tab on the first focusable element wraps to the active roving tab.
       fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
-      expect(snoozedTab).toHaveFocus();
+      expect(needsYouTab).toHaveFocus();
 
       // Tab on the last focusable element wraps back to the first focusable element.
       fireEvent.keyDown(window, { key: "Tab" });
@@ -1962,5 +1964,147 @@ describe("ActionCenterDrawer", () => {
       actorId: "actor-evolver",
       kind: "agentActivity",
     });
+  });
+
+  it("supports WAI-ARIA ArrowLeft/ArrowRight/Home/End keyboard navigation and roving tabIndex on tabs", () => {
+    render(
+      <MemoryRouter>
+        <ActionCenterDrawer
+          failedRoomIds={[]}
+          onClose={vi.fn()}
+          rooms={[makeRoom("room-quiet")]}
+          runningRoomIds={[]}
+          tenantId="tenant-northstar"
+        />
+      </MemoryRouter>,
+    );
+
+    const tabs = within(
+      screen.getByRole("tablist", { name: "Inbox sections" }),
+    ).getAllByRole("tab");
+    expect(tabs).toHaveLength(4);
+    expect(tabs[0]).toHaveAttribute("aria-selected", "true");
+    expect(tabs[0]).toHaveAttribute("tabindex", "0");
+    expect(tabs[1]).toHaveAttribute("tabindex", "-1");
+    expect(tabs[2]).toHaveAttribute("tabindex", "-1");
+    expect(tabs[3]).toHaveAttribute("tabindex", "-1");
+
+    tabs[0]!.focus();
+    fireEvent.keyDown(tabs[0]!, { key: "ArrowRight" });
+    expect(tabs[1]).toHaveFocus();
+    expect(tabs[1]).toHaveAttribute("aria-selected", "true");
+    expect(tabs[1]).toHaveAttribute("tabindex", "0");
+    expect(tabs[0]).toHaveAttribute("tabindex", "-1");
+
+    fireEvent.keyDown(tabs[1]!, { key: "End" });
+    expect(tabs[3]).toHaveFocus();
+    expect(tabs[3]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(tabs[3]!, { key: "ArrowRight" });
+    expect(tabs[0]).toHaveFocus();
+    expect(tabs[0]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(tabs[0]!, { key: "ArrowLeft" });
+    expect(tabs[3]).toHaveFocus();
+    expect(tabs[3]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(tabs[3]!, { key: "Home" });
+    expect(tabs[0]).toHaveFocus();
+    expect(tabs[0]).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("does not close the drawer on Escape while an inner or portaled menu or listbox is open", () => {
+    const onClose = vi.fn();
+    render(
+      <MemoryRouter>
+        <ActionCenterDrawer
+          failedRoomIds={[]}
+          onClose={onClose}
+          rooms={[makeRoom("room-quiet")]}
+          runningRoomIds={[]}
+          tenantId="tenant-northstar"
+        />
+      </MemoryRouter>,
+    );
+
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    document.body.appendChild(menu);
+    try {
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      menu.remove();
+    }
+
+    const listbox = document.createElement("div");
+    listbox.setAttribute("role", "listbox");
+    document.body.appendChild(listbox);
+    try {
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      listbox.remove();
+    }
+
+    // Once no popup is open, Escape closes the drawer.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders calm Town sentence-case section eyebrows without ALL-CAPS uppercase styling", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActorId = runtime.seed.identity.actors[0]!.id;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () =>
+      makeSeededInbox(tenantId, ownerActorId),
+    );
+    const runningRoom = makeRoom("room-working", { name: "Release Runner" });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <ActionCenterDrawer
+              currentActorId={ownerActorId}
+              failedRoomIds={[]}
+              onClose={vi.fn()}
+              recentlyCompletedTasks={[
+                {
+                  completedAt: Date.now() - 30_000,
+                  originRoomId: runningRoom.id,
+                  taskId: "task-done-eyebrow",
+                  title: "Ship polish",
+                  workItemId: "wi-done-eyebrow",
+                },
+              ]}
+              rooms={[runningRoom]}
+              runningRoomIds={[runningRoom.id]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const decisionsHeading = await screen.findByRole("heading", {
+      name: "Decisions waiting on you",
+    });
+    expect(decisionsHeading).not.toHaveClass("uppercase");
+    expect(decisionsHeading).toHaveClass("font-medium");
+
+    fireEvent.click(screen.getByRole("tab", { name: /Running/ }));
+    const activeRunsHeading = screen.getByRole("heading", {
+      name: "Active runs",
+    });
+    expect(activeRunsHeading).not.toHaveClass("uppercase");
+
+    const recentSection = screen.getByTestId(
+      "action-center-recently-completed",
+    );
+    expect(recentSection.querySelector(".uppercase")).toBeNull();
   });
 });

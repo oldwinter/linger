@@ -3581,11 +3581,12 @@ describe("Room Message timeline cards", () => {
     ).toBe(true);
   });
 
-  it("keeps standard pb-8 bottom padding on the timeline now that execution status sits in document flow", () => {
+  it("keeps generous top clearance and standard pb-8 bottom padding on the timeline so the first date divider clears the Room header", () => {
     const message = ordinaryAgentMessage();
     const { container } = renderTimeline(message);
     const lane = container.querySelector(".room-readable");
-    expect(lane).toHaveClass("pb-8");
+    expect(lane).toHaveClass("pt-16", "pb-8");
+    expect(lane).not.toHaveClass("pt-3");
     expect(lane).not.toHaveClass("pb-12");
     expect(lane).not.toHaveClass("pb-20");
   });

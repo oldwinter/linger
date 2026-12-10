@@ -444,7 +444,7 @@ export function WorkItemDetailDrawer({
           <WorkItemSpecialistBadge item={item} />
         </header>
 
-        <div className="workspace-scrollbar min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
+        <div className="workspace-scrollbar min-h-0 flex-1 space-y-5 overflow-y-auto px-5 pt-4 pb-6">
           {closeBlocked ? (
             <p className="text-xs text-app-muted" role="status">
               {t(m.waitForDraftFinish)}

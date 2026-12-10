@@ -856,7 +856,9 @@ describe("Dashboard page", () => {
     expect(screen.queryByText("My work")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByLabelText("Assignment"));
-    fireEvent.click(await screen.findByRole("option", { name: "All" }));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "All assignees" }),
+    );
     await waitFor(() => expect(screen.getByText("Agent work")).toBeVisible());
 
     fireEvent.click(screen.getByRole("button", { name: /^More/ }));
