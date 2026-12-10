@@ -100,9 +100,9 @@ function spanHighlightClasses(source: string): string {
     case "local_llm":
       return "bg-primary/15 text-foreground ring-1 ring-primary/35";
     case "dedicated_ner":
-      return "bg-(--app-status-warning-surface) text-app-ink ring-1 ring-amber-500/35";
+      return "bg-(--app-status-warning-surface) text-app-ink ring-1 ring-(--app-status-warning-border)";
     default:
-      return "bg-(--app-status-success-surface) text-app-ink ring-1 ring-emerald-500/30";
+      return "bg-(--app-status-success-surface) text-app-ink ring-1 ring-(--app-status-success-border)";
   }
 }
 

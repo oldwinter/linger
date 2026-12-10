@@ -4,8 +4,9 @@ import {
   Attachment01Icon,
   Mail01Icon,
 } from "@hugeicons/core-free-icons";
-import { Fragment, useId, useMemo, useState } from "react";
+import { Fragment, useEffect, useId, useMemo, useState } from "react";
 
+import { useTheme } from "@/app/theme";
 import { AutoHeight } from "@/components/ui/auto-height";
 import { Icon } from "@/components/ui/icon";
 import type { Message } from "@/i18n/messages";
@@ -240,6 +241,41 @@ function MessageBody({
 const htmlBodyMinHeight = 48;
 const htmlBodyMaxHeight = 320;
 
+function useIsDarkTheme(): boolean {
+  const { resolved } = useTheme();
+  const [domTheme, setDomTheme] = useState<string | undefined>(() =>
+    typeof document === "undefined"
+      ? undefined
+      : document.documentElement.dataset.theme,
+  );
+
+  useEffect(() => {
+    if (
+      typeof document === "undefined" ||
+      typeof MutationObserver === "undefined"
+    ) {
+      return;
+    }
+    const root = document.documentElement;
+    const observer = new MutationObserver(() => {
+      setDomTheme(root.dataset.theme);
+    });
+    observer.observe(root, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+    return () => observer.disconnect();
+  }, []);
+
+  const liveTheme =
+    typeof document === "undefined"
+      ? domTheme
+      : (document.documentElement.dataset.theme ?? domTheme);
+  if (liveTheme === "dark") return true;
+  if (liveTheme === "light") return false;
+  return resolved === "dark";
+}
+
 /**
  * An HTML email in its own sandboxed document, so its styles stay inside the
  * preview. Nothing in it runs or loads: DOMPurify strips scripts, the
@@ -254,14 +290,15 @@ function HtmlMessageBody({
   html: string;
 }) {
   const t = useT();
+  const isDark = useIsDarkTheme();
   const [height, setHeight] = useState(120);
   const source = useMemo(
-    () => htmlEmailDocument(html, expanded),
-    [html, expanded],
+    () => htmlEmailDocument(html, expanded, isDark),
+    [expanded, html, isDark],
   );
   return (
     <iframe
-      className="block w-full border-0 bg-white"
+      className="block w-full border-0 bg-app-surface"
       onLoad={(event) => {
         const root = event.currentTarget.contentDocument?.documentElement;
         if (!root) return;
@@ -282,7 +319,7 @@ function HtmlMessageBody({
   );
 }
 
-function htmlEmailDocument(html: string, expanded: boolean) {
+function htmlEmailDocument(html: string, expanded: boolean, dark: boolean) {
   const root = DOMPurify.sanitize(html, {
     RETURN_DOM: true,
     WHOLE_DOCUMENT: true,
@@ -301,7 +338,11 @@ function htmlEmailDocument(html: string, expanded: boolean) {
   charset.setAttribute("charset", "utf-8");
   // The email's own styles come later and win.
   const base = owner.createElement("style");
-  base.textContent = `html{color-scheme:light}body{margin:0;padding:${expanded ? "16px 0" : "10px 12px"};background:#fff;color:#202020;font:14px/1.5 Inter,system-ui,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}`;
+  const colorScheme = dark ? "dark" : "light";
+  const background = dark ? "#1e1e1b" : "#fff";
+  const foreground = dark ? "#e8e7e2" : "#202020";
+  const linkColor = dark ? "#58b2fa" : "#0975ce";
+  base.textContent = `html{color-scheme:${colorScheme}}body{margin:0;padding:${expanded ? "16px 0" : "10px 12px"};background:${background};color:${foreground};font:14px/1.5 Inter,system-ui,sans-serif;overflow-wrap:anywhere}a{color:${linkColor}}img{max-width:100%;height:auto}`;
   head.prepend(charset, policy, base);
   for (const link of root.querySelectorAll("a[href]")) {
     link.setAttribute("target", "_blank");

@@ -420,9 +420,11 @@ export function PrivacyAirlockControls({
         </span>
         <Select
           aria-label={t(m.shieldPolicyModeAria)}
+          className="h-9 min-h-9 w-full rounded-lg border border-border bg-background hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring"
           disabled={isUpdatingPolicy}
           onValueChange={handleSelectPolicyMode}
           value={policy.mode}
+          variant="field"
         >
           <SelectItem value="standard">{t(m.policyModeStandard)}</SelectItem>
           <SelectItem value="strict">{t(m.policyModeStrict)}</SelectItem>
@@ -485,7 +487,10 @@ export function PrivacyAirlockControls({
       </div>
 
       <div className="flex flex-col gap-2">
-        <div>
+        <div
+          className="flex flex-col gap-1"
+          data-privacy-glossary-header="true"
+        >
           <p className="text-xs font-medium text-app-ink">
             {t(m.glossaryHeading)}
           </p>
@@ -509,15 +514,17 @@ export function PrivacyAirlockControls({
               value={newTerm}
             />
           </div>
-          <div className="w-full sm:w-36">
+          <div className="w-full shrink-0 sm:w-36">
             <Select
               aria-label={t(m.glossaryCategoryAria)}
+              className="h-9 min-h-9 w-full shrink-0 rounded-lg border border-border bg-background hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring"
               onValueChange={(value) => {
                 if (isEntityCategory(value)) {
                   setNewCategory(value);
                 }
               }}
               value={newCategory}
+              variant="field"
             >
               {GLOSSARY_CATEGORIES.map((cat) => (
                 <SelectItem key={cat} value={cat}>
@@ -527,6 +534,7 @@ export function PrivacyAirlockControls({
             </Select>
           </div>
           <Button
+            className="h-9 shrink-0"
             disabled={newTerm.trim().length < 2 || isUpdatingGlossary}
             loading={isUpdatingGlossary}
             onClick={handleAddGlossaryTerm}

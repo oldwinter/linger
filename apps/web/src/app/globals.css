@@ -62,6 +62,8 @@
   --color-accent: hsl(var(--town-accent));
   --color-accent-foreground: hsl(var(--town-accent-foreground));
   --color-destructive: hsl(var(--town-destructive));
+  --color-destructive-foreground: hsl(var(--town-destructive-foreground));
+  --color-warning-foreground: var(--app-status-warning-text);
   --color-border: hsl(var(--town-border));
   --color-border-hover: hsl(var(--town-border-hover));
   --color-input: hsl(var(--town-input));
@@ -7225,6 +7227,34 @@ button.question-choice:focus-visible {
 }
 .unreachable-stage[data-state="offline"] .unreachable-halo {
   opacity: 0.5;
+}
+:root[data-theme="dark"] .unreachable-halo {
+  background: radial-gradient(
+    circle,
+    rgba(232, 231, 226, 0.07) 0%,
+    rgba(163, 162, 154, 0.03) 42%,
+    rgba(22, 22, 20, 0) 70%
+  );
+}
+:root[data-theme="dark"]
+  .unreachable-stage[data-state="reconnecting"]
+  .unreachable-halo {
+  background: radial-gradient(
+    circle,
+    rgba(245, 166, 75, 0.12) 0%,
+    rgba(245, 166, 75, 0.04) 40%,
+    rgba(22, 22, 20, 0) 70%
+  );
+}
+:root[data-theme="dark"]
+  .unreachable-stage[data-state="recovered"]
+  .unreachable-halo {
+  background: radial-gradient(
+    circle,
+    rgba(245, 166, 75, 0.15) 0%,
+    rgba(245, 166, 75, 0.05) 42%,
+    rgba(22, 22, 20, 0) 72%
+  );
 }
 .unreachable-shake {
   animation: unreachable-gentle-shake 280ms var(--ease-town);

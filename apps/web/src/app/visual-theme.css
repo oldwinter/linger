@@ -365,4 +365,9 @@
   --town-acorn-700: #e3b361;
   --town-bluebell-700: #9bb9ea;
   --town-fawn-700: #d9aca4;
+  --app-sculpt-stroke-start: #6e6c63;
+  --app-sculpt-stroke-mid: #4e4d46;
+  --app-sculpt-stroke-end: #2f2f2a;
+  --app-sculpt-orb-stroke: #5c5a52;
+  --app-sculpt-orb-local-stroke: rgba(245, 166, 75, 0.72);
 }

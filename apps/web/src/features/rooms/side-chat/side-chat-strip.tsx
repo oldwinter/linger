@@ -741,7 +741,7 @@ export function SideChatStrip({
               className={cn(
                 "size-1.5 shrink-0 rounded-full",
                 mainChatRunning
-                  ? "motion-safe:animate-pulse bg-emerald-500"
+                  ? "motion-safe:animate-pulse bg-app-success"
                   : "bg-muted-foreground/40",
               )}
             />
@@ -1197,7 +1197,7 @@ function SideChatTabPill({
           className={cn(
             "size-1.5 shrink-0 rounded-full",
             running
-              ? "motion-safe:animate-pulse bg-emerald-500"
+              ? "motion-safe:animate-pulse bg-app-success"
               : "bg-muted-foreground/40",
           )}
         />

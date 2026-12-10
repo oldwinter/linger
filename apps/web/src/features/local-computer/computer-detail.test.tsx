@@ -130,6 +130,7 @@ it("shows What this Mac can do only for macOS computers", () => {
     agentAvailabilities: new Map(),
     agents: [],
     canDoHref: "/t/tenant-northstar/settings/computers/comp-1/can-do",
+    localModelsHref: "/t/tenant-northstar/settings/models?computer=comp-1",
     onOpenAgent: vi.fn(),
     onRemove: vi.fn(),
   };
@@ -157,12 +158,19 @@ it("shows What this Mac can do only for macOS computers", () => {
       <ComputerDetail {...props} computer={{ ...base, platform: "darwin" }} />
     </MemoryRouter>,
   );
-  expect(
-    screen.getByRole("link", { name: "What this Mac can do" }),
-  ).toHaveAttribute(
+  const canDoLink = screen.getByRole("link", { name: "What this Mac can do" });
+  expect(canDoLink).toHaveAttribute(
     "href",
     "/t/tenant-northstar/settings/computers/comp-1/can-do",
   );
+  const manageModelsLink = screen.getByRole("link", {
+    name: /Manage local models/,
+  });
+  expect(manageModelsLink).toHaveClass("gap-3.5");
+  expect(
+    manageModelsLink.querySelector("span.size-8.rounded-lg"),
+  ).not.toBeNull();
+  expect(canDoLink.querySelector("span.size-8.rounded-lg")).not.toBeNull();
 
   // Shows live attention status on both the System row and summary ProgressChip.
   const onOpenCanDo = vi.fn();
@@ -277,9 +285,15 @@ it("shows the desktop Prevent sleep switch only for this computer", async () => 
   const { rerender } = render(
     <ComputerDetail {...props} computer={baseComputer} />,
   );
+  const preventSleepSwitch = await screen.findByRole("switch", {
+    name: "Prevent sleep",
+  });
+  expect(preventSleepSwitch).toBeVisible();
+  const preventSleepLabel = preventSleepSwitch.closest("label");
+  expect(preventSleepLabel).toHaveClass("gap-3.5");
   expect(
-    await screen.findByRole("switch", { name: "Prevent sleep" }),
-  ).toBeVisible();
+    preventSleepLabel?.querySelector("span.size-8.rounded-lg"),
+  ).not.toBeNull();
 
   rerender(
     <ComputerDetail

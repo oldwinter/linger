@@ -1,4 +1,5 @@
 import {
+  ArrowDown01Icon,
   Cancel01Icon,
   CheckmarkCircle02Icon,
   JudgeIcon,
@@ -384,7 +385,7 @@ export function CyberDebatePanel({
               return (
                 <div
                   className={cn(
-                    "flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border p-1 transition-colors",
+                    "flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border py-1 pl-1 pr-1.5 transition-colors",
                     selected
                       ? "border-app-accent-border bg-app-accent-surface"
                       : "border-border bg-card",
@@ -409,25 +410,32 @@ export function CyberDebatePanel({
                     </span>
                   </button>
                   {selected ? (
-                    <select
-                      aria-label={`${personaName} ${t(m.debateModelLabel)}`}
-                      className="min-h-9 max-w-full min-w-0 rounded-md border border-border bg-app-surface px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 md:min-h-8"
-                      disabled={models.length === 0}
-                      onChange={(event) =>
-                        updatePersonaModel(persona.id, event.target.value)
-                      }
-                      value={persona.modelId}
-                    >
-                      {models.length === 0 ? (
-                        <option value="">{t(m.noLocalModelsOption)}</option>
-                      ) : (
-                        models.map((modelId) => (
-                          <option key={modelId} value={modelId}>
-                            {modelId}
-                          </option>
-                        ))
-                      )}
-                    </select>
+                    <div className="relative inline-flex max-w-full min-w-0 items-center">
+                      <select
+                        aria-label={`${personaName} ${t(m.debateModelLabel)}`}
+                        className="min-h-9 max-w-full min-w-0 appearance-none rounded-md border border-border bg-app-surface py-1 pl-2.5 pr-7 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 md:min-h-8"
+                        disabled={models.length === 0}
+                        onChange={(event) =>
+                          updatePersonaModel(persona.id, event.target.value)
+                        }
+                        value={persona.modelId}
+                      >
+                        {models.length === 0 ? (
+                          <option value="">{t(m.noLocalModelsOption)}</option>
+                        ) : (
+                          models.map((modelId) => (
+                            <option key={modelId} value={modelId}>
+                              {modelId}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                      <Icon
+                        className="pointer-events-none absolute right-2 shrink-0 text-muted-foreground"
+                        icon={ArrowDown01Icon}
+                        size={12}
+                      />
+                    </div>
                   ) : null}
                 </div>
               );
@@ -504,23 +512,30 @@ export function CyberDebatePanel({
             >
               {t(m.debateModeratorLabel)}
             </label>
-            <select
-              className="max-w-full min-w-0 rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-              disabled={models.length === 0}
-              id={moderatorId}
-              onChange={(event) => setModeratorModelId(event.target.value)}
-              value={effectiveModeratorModelId}
-            >
-              {models.length === 0 ? (
-                <option value="">{t(m.noLocalModelsOption)}</option>
-              ) : (
-                models.map((modelId) => (
-                  <option key={modelId} value={modelId}>
-                    {modelId}
-                  </option>
-                ))
-              )}
-            </select>
+            <div className="relative inline-flex max-w-full min-w-0 items-center">
+              <select
+                className="max-w-full min-w-0 appearance-none rounded-md border border-border bg-card py-1 pl-2.5 pr-7 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                disabled={models.length === 0}
+                id={moderatorId}
+                onChange={(event) => setModeratorModelId(event.target.value)}
+                value={effectiveModeratorModelId}
+              >
+                {models.length === 0 ? (
+                  <option value="">{t(m.noLocalModelsOption)}</option>
+                ) : (
+                  models.map((modelId) => (
+                    <option key={modelId} value={modelId}>
+                      {modelId}
+                    </option>
+                  ))
+                )}
+              </select>
+              <Icon
+                className="pointer-events-none absolute right-2 shrink-0 text-muted-foreground"
+                icon={ArrowDown01Icon}
+                size={12}
+              />
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {activePersonas.length < 2 ? (

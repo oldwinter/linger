@@ -127,8 +127,8 @@ export function MagpieCockpit({
           aria-label={t(m.ribbonRegion)}
           className="rounded-xl border border-border bg-card px-4 py-3 shadow-2xs"
         >
-          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between lg:gap-4">
-            <div className="grid w-full min-w-0 grid-cols-2 gap-3 sm:grid-cols-3 lg:flex-1 lg:grid-cols-5 lg:gap-4">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between lg:gap-3 xl:gap-4">
+            <div className="grid w-full min-w-0 grid-cols-2 gap-3 sm:grid-cols-3 lg:flex-1 lg:grid-cols-5 lg:gap-3 xl:gap-4">
               {/* Decode Speed */}
               <div className="min-w-0">
                 <div className="truncate text-[11px] font-medium text-muted-foreground">
@@ -210,11 +210,14 @@ export function MagpieCockpit({
                 <div className="truncate text-[11px] font-medium text-muted-foreground">
                   {t(m.sessionOdometer)}
                 </div>
-                <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1 font-mono tabular-nums">
+                <div
+                  className="mt-0.5 flex flex-wrap items-baseline gap-x-1 tabular-nums"
+                  data-session-odometer-value=""
+                >
                   <span className="text-xl font-semibold tracking-tight text-foreground">
                     {formatInteger(inference.total_tokens_session, language)}
                   </span>
-                  <span className="font-sans text-xs text-muted-foreground">
+                  <span className="text-xs text-muted-foreground">
                     {t(m.tokensUnit)}
                   </span>
                 </div>
@@ -319,8 +322,11 @@ function BandwidthMetricTile({
 
   return (
     <div className="min-w-0">
-      <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-        <span className="min-w-0 truncate">{t(m.memoryBandwidth)}</span>
+      <div
+        className="flex flex-wrap items-center gap-x-1 gap-y-0.5 text-[11px] font-medium text-muted-foreground"
+        data-bandwidth-label=""
+      >
+        <span className="whitespace-nowrap">{t(m.memoryBandwidth)}</span>
         {hasEffectiveBandwidth ? (
           <span
             className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"

@@ -14,6 +14,8 @@ const ARBITRARY_HEX_CLASS = /\b(?:bg|text|border)-\[#[0-9a-fA-F]{3,8}\b/u;
 const POSITION_UTILITY = /(?:^|\s)(?:[a-z0-9-]+:)*(?:absolute|fixed)(?=\s|$)/u;
 const APP_COLOR_UTILITY =
   /\b(?:bg|text|border(?:-[trblxyse])?|ring(?:-offset)?|shadow|outline|fill|stroke|from|to|via|divide|decoration|accent|caret)-(app-[a-z0-9-]+)\b/gu;
+const SEMANTIC_FOREGROUND_UTILITY =
+  /\b(?:bg|text|border(?:-[trblxyse])?|ring(?:-offset)?|shadow|outline|fill|stroke|from|to|via|divide|decoration|accent|caret)-([a-z0-9-]+-foreground)\b/gu;
 const UNGATED_INFINITE_ANIMATION =
   /(?<![:\w-])animate-(?:pulse|spin|bounce|ping)\b/u;
 const REDUCED_MOTION_DISABLE = /\bmotion-reduce:animate-none\b/u;
@@ -102,6 +104,50 @@ describe("design-system guardrails", () => {
       violations,
       "Register every Tailwind `app-*` color utility in `@theme inline` in `src/app/globals.css` so Tailwind v4 emits CSS for it.",
     ).toEqual([]);
+
+    const foregroundViolations = await scanFiles(
+      srcRoot,
+      /\.tsx?$/u,
+      (file, text) =>
+        findUndeclaredSemanticForegroundUtilities(text, themeColors).map(
+          ({ line, utility }) => `${file}:${line} (${utility})`,
+        ),
+    );
+    expect(
+      foregroundViolations,
+      "Register every Tailwind `*-foreground` semantic color utility (such as `destructive-foreground` or `warning-foreground`) in `@theme inline` in `src/app/globals.css` so Tailwind v4 emits CSS for it.",
+    ).toEqual([]);
+  });
+
+  it("overrides unreachable-surface halo and sculptural stroke tokens in Town Dark", async () => {
+    const [globals, visualTheme] = await Promise.all([
+      readFile(join(srcRoot, "app/globals.css"), "utf8"),
+      readFile(join(srcRoot, "app/visual-theme.css"), "utf8"),
+    ]);
+    const darkSplit = visualTheme.indexOf(':root[data-theme="dark"]');
+    expect(darkSplit).toBeGreaterThan(0);
+    const darkThemeCss = visualTheme.slice(darkSplit);
+    const darkDeclaredVars = parseDeclaredCssVariables(darkThemeCss);
+
+    for (const token of [
+      "--app-sculpt-stroke-start",
+      "--app-sculpt-stroke-mid",
+      "--app-sculpt-stroke-end",
+      "--app-sculpt-orb-stroke",
+    ]) {
+      expect(
+        darkDeclaredVars.has(token),
+        `missing Town Dark override for ${token}`,
+      ).toBe(true);
+    }
+
+    const darkHaloBlock = findCssRuleBody(
+      globals,
+      ':root[data-theme="dark"] .unreachable-halo',
+    );
+    expect(darkHaloBlock).not.toBeNull();
+    expect(darkHaloBlock).toMatch(/\bradial-gradient\(/u);
+    expect(darkHaloBlock).not.toContain("238, 228, 210");
   });
 
   it("styles the login wordmark via currentColor without inverting its brand dot, and inverts monochrome img logos in Town Dark", async () => {
@@ -327,6 +373,21 @@ describe("design-system guardrail detectors", () => {
       { line: 2, utility: "ring-offset-app-missing" },
       { line: 2, utility: "shadow-app-missing" },
     ]);
+  });
+
+  it("detects undeclared semantic *-foreground color utilities including opacity modifiers", () => {
+    const declared = new Set(["primary-foreground", "destructive-foreground"]);
+    const sample = [
+      'const ok = "text-primary-foreground border-primary-foreground/25 text-destructive-foreground";',
+      'const bad = "text-warning-foreground bg-info-foreground/80 border-t-success-foreground";',
+    ].join("\n");
+    expect(findUndeclaredSemanticForegroundUtilities(sample, declared)).toEqual(
+      [
+        { line: 2, utility: "text-warning-foreground" },
+        { line: 2, utility: "bg-info-foreground" },
+        { line: 2, utility: "border-t-success-foreground" },
+      ],
+    );
   });
 
   it("scopes CSS rule extraction to the target selector declaration block", () => {
@@ -591,7 +652,7 @@ function parseThemeInlineColorEntries(
   for (const entry of match[1]!.matchAll(
     /--color-([a-z0-9-]+):\s*([^;]+);/gu,
   )) {
-    const varMatch = /var\((--app-[a-z0-9-]+)\)/u.exec(entry[2]!);
+    const varMatch = /var\((--(?:app|town)-[a-z0-9-]+)\)/u.exec(entry[2]!);
     colors.set(entry[1]!, varMatch ? varMatch[1]! : null);
   }
   return colors;
@@ -625,6 +686,23 @@ function findUndeclaredAppColorUtilities(
   const lines = source.split("\n");
   for (let index = 0; index < lines.length; index += 1) {
     for (const match of lines[index]!.matchAll(APP_COLOR_UTILITY)) {
+      const token = match[1]!;
+      if (!declared.has(token)) {
+        violations.push({ line: index + 1, utility: match[0] });
+      }
+    }
+  }
+  return violations;
+}
+
+function findUndeclaredSemanticForegroundUtilities(
+  source: string,
+  declared: ReadonlySet<string>,
+): { line: number; utility: string }[] {
+  const violations: { line: number; utility: string }[] = [];
+  const lines = source.split("\n");
+  for (let index = 0; index < lines.length; index += 1) {
+    for (const match of lines[index]!.matchAll(SEMANTIC_FOREGROUND_UTILITY)) {
       const token = match[1]!;
       if (!declared.has(token)) {
         violations.push({ line: index + 1, utility: match[0] });

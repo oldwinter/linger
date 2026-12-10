@@ -538,6 +538,14 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
     expect(
       container.querySelector("[data-bandwidth-estimated]"),
     ).toHaveTextContent("est.");
+    const bandwidthLabel = container.querySelector("[data-bandwidth-label]");
+    expect(bandwidthLabel).toHaveClass("flex-wrap");
+    expect(bandwidthLabel?.firstElementChild).not.toHaveClass("truncate");
+    const odometerValue = container.querySelector(
+      "[data-session-odometer-value]",
+    );
+    expect(odometerValue).toHaveClass("tabular-nums");
+    expect(odometerValue).not.toHaveClass("font-mono");
     expect(
       container.querySelector("[data-working-set-marker]"),
     ).toBeInTheDocument();

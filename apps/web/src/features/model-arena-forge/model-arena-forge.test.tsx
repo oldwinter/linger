@@ -8,6 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
@@ -1124,6 +1125,15 @@ describe("ModelArenaForgePage", () => {
     for (const button of personaButtons) {
       expect(button).toHaveClass("inline-flex", "min-h-9", "md:min-h-8");
     }
+    const personaSelects = Array.from(
+      document.querySelectorAll<HTMLSelectElement>(
+        '[data-arena-panel="cyber-debate"] select',
+      ),
+    );
+    expect(personaSelects.length).toBeGreaterThanOrEqual(3);
+    for (const select of personaSelects) {
+      expect(select).toHaveClass("appearance-none", "pl-2.5", "pr-7");
+    }
 
     fireEvent.click(
       screen.getByRole("tab", { name: zhCN.modelArenaForge.tabLoraForge }),
@@ -1197,5 +1207,47 @@ describe("ModelArenaForgePage", () => {
         engine: "llama.cpp",
       }),
     ).toBe("qwen3-8b:Q4_K_M");
+  });
+
+  it("integrates the Open Models CTA inside the single info notice banner when no local models are installed", () => {
+    const client = createFakeClient();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/t/tenant-1/settings/model-arena"]}>
+          <Routes>
+            <Route
+              element={
+                <ModelArenaForgePage availableModels={[]} client={client} />
+              }
+              path="/t/:tenantId/settings/model-arena"
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const banner = document.querySelector<HTMLElement>(
+      '[data-arena-no-models="true"]',
+    );
+    expect(banner).not.toBeNull();
+    expect(banner).toHaveAttribute("role", "status");
+    expect(banner).toHaveClass(
+      "flex",
+      "items-center",
+      "justify-between",
+      "border-(--app-card-info-border)",
+      "bg-(--app-card-info-surface)",
+      "text-(--app-card-info-text)",
+    );
+    const openModelsLink = within(banner!).getByRole("link", {
+      name: "Open Models",
+    });
+    expect(openModelsLink).toHaveAttribute(
+      "href",
+      "/t/tenant-1/settings/models",
+    );
   });
 });

@@ -245,6 +245,16 @@ describe("PrivacyClassifierCompareLab", () => {
         ?.textContent,
     ).toContain("{{COMPANY_1}}");
 
+    // Highlighted spans use Town semantic status ring tokens, not raw palette rings.
+    const nerHighlight = document.querySelector(
+      '[data-compare-highlighted="dedicated_ner"] mark',
+    );
+    expect(nerHighlight).not.toBeNull();
+    expect(nerHighlight!.className).toContain(
+      "ring-(--app-status-warning-border)",
+    );
+    expect(nerHighlight!.className).not.toContain("ring-amber-");
+
     // Clicking "Use this engine" on the Dedicated NER card selects dedicated_ner.
     const nerTrack = document.querySelector(
       '[data-compare-track="dedicated_ner"]',

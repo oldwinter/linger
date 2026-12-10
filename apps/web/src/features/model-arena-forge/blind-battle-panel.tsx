@@ -1,4 +1,5 @@
 import {
+  ArrowDown01Icon,
   BalanceScaleIcon,
   ChampionIcon,
   PlayIcon,
@@ -188,20 +189,27 @@ export function BlindBattlePanel({
               >
                 {t(m.battleCategoryLabel)}
               </label>
-              <select
-                className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                id={categoryId}
-                onChange={(event) =>
-                  setCategory(event.target.value as BattleCategory)
-                }
-                value={category}
-              >
-                {BATTLE_CATEGORIES.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {categoryLabel(cat)}
-                  </option>
-                ))}
-              </select>
+              <div className="relative flex w-full min-w-0 items-center">
+                <select
+                  className="w-full max-w-full min-w-0 appearance-none rounded-md border border-border bg-card py-1.5 pl-2.5 pr-7 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  id={categoryId}
+                  onChange={(event) =>
+                    setCategory(event.target.value as BattleCategory)
+                  }
+                  value={category}
+                >
+                  {BATTLE_CATEGORIES.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {categoryLabel(cat)}
+                    </option>
+                  ))}
+                </select>
+                <Icon
+                  className="pointer-events-none absolute right-2 shrink-0 text-muted-foreground"
+                  icon={ArrowDown01Icon}
+                  size={12}
+                />
+              </div>
             </div>
 
             <div className="min-w-0">
@@ -211,23 +219,30 @@ export function BlindBattlePanel({
               >
                 {t(m.battleModelFirstLabel)}
               </label>
-              <select
-                className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                disabled={models.length === 0}
-                id={model1Id}
-                onChange={(event) => setFirstModel(event.target.value)}
-                value={effectiveFirstModel}
-              >
-                {models.length === 0 ? (
-                  <option value="">{t(m.noLocalModelsOption)}</option>
-                ) : (
-                  models.map((modelId) => (
-                    <option key={modelId} value={modelId}>
-                      {modelId}
-                    </option>
-                  ))
-                )}
-              </select>
+              <div className="relative flex w-full min-w-0 items-center">
+                <select
+                  className="w-full max-w-full min-w-0 appearance-none rounded-md border border-border bg-card py-1.5 pl-2.5 pr-7 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                  disabled={models.length === 0}
+                  id={model1Id}
+                  onChange={(event) => setFirstModel(event.target.value)}
+                  value={effectiveFirstModel}
+                >
+                  {models.length === 0 ? (
+                    <option value="">{t(m.noLocalModelsOption)}</option>
+                  ) : (
+                    models.map((modelId) => (
+                      <option key={modelId} value={modelId}>
+                        {modelId}
+                      </option>
+                    ))
+                  )}
+                </select>
+                <Icon
+                  className="pointer-events-none absolute right-2 shrink-0 text-muted-foreground"
+                  icon={ArrowDown01Icon}
+                  size={12}
+                />
+              </div>
             </div>
 
             <div className="min-w-0">
@@ -237,23 +252,30 @@ export function BlindBattlePanel({
               >
                 {t(m.battleModelSecondLabel)}
               </label>
-              <select
-                className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                disabled={models.length === 0}
-                id={model2Id}
-                onChange={(event) => setSecondModel(event.target.value)}
-                value={effectiveSecondModel}
-              >
-                {models.length === 0 ? (
-                  <option value="">{t(m.noLocalModelsOption)}</option>
-                ) : (
-                  models.map((modelId) => (
-                    <option key={modelId} value={modelId}>
-                      {modelId}
-                    </option>
-                  ))
-                )}
-              </select>
+              <div className="relative flex w-full min-w-0 items-center">
+                <select
+                  className="w-full max-w-full min-w-0 appearance-none rounded-md border border-border bg-card py-1.5 pl-2.5 pr-7 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                  disabled={models.length === 0}
+                  id={model2Id}
+                  onChange={(event) => setSecondModel(event.target.value)}
+                  value={effectiveSecondModel}
+                >
+                  {models.length === 0 ? (
+                    <option value="">{t(m.noLocalModelsOption)}</option>
+                  ) : (
+                    models.map((modelId) => (
+                      <option key={modelId} value={modelId}>
+                        {modelId}
+                      </option>
+                    ))
+                  )}
+                </select>
+                <Icon
+                  className="pointer-events-none absolute right-2 shrink-0 text-muted-foreground"
+                  icon={ArrowDown01Icon}
+                  size={12}
+                />
+              </div>
             </div>
           </div>
 
