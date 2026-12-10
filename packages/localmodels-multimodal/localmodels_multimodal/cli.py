@@ -1,0 +1,218 @@
+"""CLI entrypoint matching localmodels JSON/JSONL subcommand conventions."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from . import SCHEMA_ACTION, SCHEMA_EVENT, SCHEMA_STATUS, VERSION
+from .engines import (
+    MultimodalError,
+    cancel_engine,
+    install_engine,
+    probe_all_engines,
+    uninstall_engine,
+)
+from .models import (
+    cancel_model,
+    download_model,
+    probe_all_models,
+    remove_model,
+)
+from .state import RuntimePaths, detect_platform, utc_now_iso
+
+
+def _emit_json(payload: Dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def _build_paths(args: argparse.Namespace) -> RuntimePaths:
+    base_dir = Path(args.base_dir).expanduser().resolve()
+    state_dir = Path(args.state_dir).expanduser().resolve() if args.state_dir else (base_dir / "state")
+    tools_dir = Path(args.tools_dir).expanduser().resolve() if args.tools_dir else (state_dir.parent / "tools")
+    omlx_model_dir = Path(args.omlx_model_dir).expanduser().resolve() if args.omlx_model_dir else None
+    home_dir = Path(args.home_dir).expanduser().resolve() if args.home_dir else None
+    return RuntimePaths(
+        base_dir=base_dir,
+        state_dir=state_dir,
+        tools_dir=tools_dir,
+        omlx_model_dir=omlx_model_dir,
+        home_dir=home_dir,
+    )
+
+
+def build_status_document(
+    paths: RuntimePaths,
+    platform_info: Dict[str, Any],
+    extra_path_dirs: Optional[List[Path]] = None,
+) -> Dict[str, Any]:
+    return {
+        "schema": SCHEMA_STATUS,
+        "version": VERSION,
+        "observed_at": utc_now_iso(),
+        "platform": platform_info,
+        "engines": probe_all_engines(paths, platform_info, extra_path_dirs),
+        "models": probe_all_models(paths, platform_info),
+    }
+
+
+def _add_common_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--base-dir", required=True, help="Root models directory.")
+    parser.add_argument("--state-dir", default="", help="Owner-only runtime state directory.")
+    parser.add_argument("--tools-dir", default="", help="Isolated managed engine venv directory.")
+    parser.add_argument("--omlx-model-dir", default="", help="Managed oMLX model directory.")
+    parser.add_argument("--home-dir", default="", help="Override home directory (primarily for tests).")
+    parser.add_argument(
+        "--extra-path-dir",
+        action="append",
+        default=[],
+        help="Additional binary lookup directory.",
+    )
+    parser.add_argument(
+        "--allow-unsupported-platform",
+        action="store_true",
+        help="Allow running install/download flows on non-Apple-Silicon hosts (tests).",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit single JSON object.")
+    parser.add_argument("--jsonl", action="store_true", help="Emit streaming JSONL events.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="localmodels-multimodal",
+        description="Manage local non-LLM multimodal engines and models.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    status_cmd = sub.add_parser("status", help="Report engine and model status.")
+    _add_common_flags(status_cmd)
+
+    engine_cmd = sub.add_parser("engine", help="Install, uninstall, or cancel an engine.")
+    engine_sub = engine_cmd.add_subparsers(dest="action", required=True)
+    for act in ("install", "uninstall", "cancel"):
+        p = engine_sub.add_parser(act)
+        p.add_argument("engine_id")
+        _add_common_flags(p)
+        if act == "install":
+            p.add_argument("--python-bin", default="")
+            p.add_argument("--package-override", default="")
+            p.add_argument("--disable-uv", action="store_true")
+
+    model_cmd = sub.add_parser("model", help="Download, remove, or cancel a model.")
+    model_sub = model_cmd.add_subparsers(dest="action", required=True)
+    for act in ("download", "remove", "cancel"):
+        p = model_sub.add_parser(act)
+        p.add_argument("model_id")
+        _add_common_flags(p)
+        if act == "download":
+            p.add_argument("--region", default="")
+            p.add_argument("--hf-endpoint", default="")
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    paths = _build_paths(args)
+    platform_info = detect_platform(allow_unsupported=bool(args.allow_unsupported_platform))
+    extra_path_dirs = [Path(p) for p in (args.extra_path_dir or []) if p]
+
+    try:
+        if args.command == "status":
+            _emit_json(build_status_document(paths, platform_info, extra_path_dirs))
+            return 0
+
+        if args.command == "engine":
+            if args.action == "install":
+                install_engine(
+                    args.engine_id,
+                    paths,
+                    platform_info,
+                    _emit_json,
+                    python_bin=args.python_bin or None,
+                    package_override=args.package_override or None,
+                    disable_uv=bool(args.disable_uv),
+                )
+                return 0
+            if args.action == "uninstall":
+                engine_view = uninstall_engine(args.engine_id, paths, platform_info)
+                _emit_json(
+                    {
+                        "schema": SCHEMA_ACTION,
+                        "ok": True,
+                        "target_type": "engine",
+                        "target_id": args.engine_id,
+                        "action": "uninstall",
+                        "engine": engine_view,
+                    }
+                )
+                return 0
+            if args.action == "cancel":
+                engine_view = cancel_engine(args.engine_id, paths, platform_info)
+                _emit_json(
+                    {
+                        "schema": SCHEMA_ACTION,
+                        "ok": True,
+                        "target_type": "engine",
+                        "target_id": args.engine_id,
+                        "action": "cancel",
+                        "engine": engine_view,
+                    }
+                )
+                return 0
+
+        if args.command == "model":
+            if args.action == "download":
+                download_model(
+                    args.model_id,
+                    paths,
+                    platform_info,
+                    _emit_json,
+                    region=args.region or None,
+                    hf_endpoint=args.hf_endpoint or None,
+                )
+                return 0
+            if args.action == "remove":
+                model_view = remove_model(args.model_id, paths, platform_info)
+                _emit_json(
+                    {
+                        "schema": SCHEMA_ACTION,
+                        "ok": True,
+                        "target_type": "model",
+                        "target_id": args.model_id,
+                        "action": "remove",
+                        "model": model_view,
+                    }
+                )
+                return 0
+            if args.action == "cancel":
+                model_view = cancel_model(args.model_id, paths, platform_info)
+                _emit_json(
+                    {
+                        "schema": SCHEMA_ACTION,
+                        "ok": True,
+                        "target_type": "model",
+                        "target_id": args.model_id,
+                        "action": "cancel",
+                        "model": model_view,
+                    }
+                )
+                return 0
+
+        raise MultimodalError("INVALID_COMMAND", "Unsupported command.")
+    except MultimodalError as exc:
+        schema = SCHEMA_EVENT if getattr(args, "jsonl", False) else SCHEMA_ACTION
+        payload: Dict[str, Any] = {
+            "schema": schema,
+            "ok": False,
+            "event": "error",
+            "code": exc.code,
+            "message": exc.message,
+        }
+        _emit_json(payload)
+        return 1

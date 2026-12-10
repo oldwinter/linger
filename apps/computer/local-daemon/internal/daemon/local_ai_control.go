@@ -22,6 +22,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computemesh"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
@@ -1613,7 +1614,12 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 		c.mu.RLock()
 		svc := c.localMedia
 		c.mu.RUnlock()
-		return svc.StatusPayload(), nil
+		return svc.StatusPayloadContext(ctx), nil
+	case "local_media_manage":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		return svc.Manage(ctx, rawPayload)
 	case "local_gateway_status":
 		c.mu.RLock()
 		svc := c.externalGateway
@@ -2581,6 +2587,11 @@ func (d *Daemon) handleLocalAiControlCommand(ctx context.Context, stream transpo
 		if errors.As(err, &gwErr) {
 			slog.Warn("local_ai_control.execute_failed", "action", request.Action, "code", gwErr.Code)
 			return sendFailed(gwErr.Code, gwErr.Message, gwErr.Retryable)
+		}
+		var mmErr *multimodal.ManagerActionError
+		if errors.As(err, &mmErr) {
+			slog.Warn("local_ai_control.execute_failed", "action", request.Action, "code", mmErr.Code)
+			return sendFailed(mmErr.Code, mmErr.Message, false)
 		}
 		slog.Warn("local_ai_control.execute_failed", "action", request.Action, "error", err)
 		return sendFailed("LOCAL_AI_CONTROL_INVALID", err.Error(), false)

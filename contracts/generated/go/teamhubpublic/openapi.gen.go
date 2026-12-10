@@ -4490,6 +4490,258 @@ func (e LocalModelsViewUnavailableReasonCode) Valid() bool {
 	}
 }
 
+// Defines values for LocalMultimodalActionRequestAction.
+const (
+	LocalMultimodalActionRequestActionCancel    LocalMultimodalActionRequestAction = "cancel"
+	LocalMultimodalActionRequestActionDownload  LocalMultimodalActionRequestAction = "download"
+	LocalMultimodalActionRequestActionInstall   LocalMultimodalActionRequestAction = "install"
+	LocalMultimodalActionRequestActionRemove    LocalMultimodalActionRequestAction = "remove"
+	LocalMultimodalActionRequestActionStart     LocalMultimodalActionRequestAction = "start"
+	LocalMultimodalActionRequestActionStop      LocalMultimodalActionRequestAction = "stop"
+	LocalMultimodalActionRequestActionUninstall LocalMultimodalActionRequestAction = "uninstall"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalActionRequestAction enum.
+func (e LocalMultimodalActionRequestAction) Valid() bool {
+	switch e {
+	case LocalMultimodalActionRequestActionCancel:
+		return true
+	case LocalMultimodalActionRequestActionDownload:
+		return true
+	case LocalMultimodalActionRequestActionInstall:
+		return true
+	case LocalMultimodalActionRequestActionRemove:
+		return true
+	case LocalMultimodalActionRequestActionStart:
+		return true
+	case LocalMultimodalActionRequestActionStop:
+		return true
+	case LocalMultimodalActionRequestActionUninstall:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalActionRequestTargetType.
+const (
+	LocalMultimodalActionRequestTargetTypeEngine LocalMultimodalActionRequestTargetType = "engine"
+	LocalMultimodalActionRequestTargetTypeModel  LocalMultimodalActionRequestTargetType = "model"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalActionRequestTargetType enum.
+func (e LocalMultimodalActionRequestTargetType) Valid() bool {
+	switch e {
+	case LocalMultimodalActionRequestTargetTypeEngine:
+		return true
+	case LocalMultimodalActionRequestTargetTypeModel:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalEngineViewId.
+const (
+	LocalMultimodalEngineViewIdMflux    LocalMultimodalEngineViewId = "mflux"
+	LocalMultimodalEngineViewIdMlxVideo LocalMultimodalEngineViewId = "mlx-video"
+	LocalMultimodalEngineViewIdOmlx     LocalMultimodalEngineViewId = "omlx"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalEngineViewId enum.
+func (e LocalMultimodalEngineViewId) Valid() bool {
+	switch e {
+	case LocalMultimodalEngineViewIdMflux:
+		return true
+	case LocalMultimodalEngineViewIdMlxVideo:
+		return true
+	case LocalMultimodalEngineViewIdOmlx:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalEngineViewModality.
+const (
+	LocalMultimodalEngineViewModalityImage     LocalMultimodalEngineViewModality = "image"
+	LocalMultimodalEngineViewModalityRetrieval LocalMultimodalEngineViewModality = "retrieval"
+	LocalMultimodalEngineViewModalityVideo     LocalMultimodalEngineViewModality = "video"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalEngineViewModality enum.
+func (e LocalMultimodalEngineViewModality) Valid() bool {
+	switch e {
+	case LocalMultimodalEngineViewModalityImage:
+		return true
+	case LocalMultimodalEngineViewModalityRetrieval:
+		return true
+	case LocalMultimodalEngineViewModalityVideo:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalEngineViewOrigin.
+const (
+	LocalMultimodalEngineViewOriginExternal LocalMultimodalEngineViewOrigin = "external"
+	LocalMultimodalEngineViewOriginManaged  LocalMultimodalEngineViewOrigin = "managed"
+	LocalMultimodalEngineViewOriginNone     LocalMultimodalEngineViewOrigin = "none"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalEngineViewOrigin enum.
+func (e LocalMultimodalEngineViewOrigin) Valid() bool {
+	switch e {
+	case LocalMultimodalEngineViewOriginExternal:
+		return true
+	case LocalMultimodalEngineViewOriginManaged:
+		return true
+	case LocalMultimodalEngineViewOriginNone:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalEngineViewState.
+const (
+	LocalMultimodalEngineViewStateAbsent       LocalMultimodalEngineViewState = "absent"
+	LocalMultimodalEngineViewStateFailed       LocalMultimodalEngineViewState = "failed"
+	LocalMultimodalEngineViewStateInstalled    LocalMultimodalEngineViewState = "installed"
+	LocalMultimodalEngineViewStateInstalling   LocalMultimodalEngineViewState = "installing"
+	LocalMultimodalEngineViewStateUninstalling LocalMultimodalEngineViewState = "uninstalling"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalEngineViewState enum.
+func (e LocalMultimodalEngineViewState) Valid() bool {
+	switch e {
+	case LocalMultimodalEngineViewStateAbsent:
+		return true
+	case LocalMultimodalEngineViewStateFailed:
+		return true
+	case LocalMultimodalEngineViewStateInstalled:
+		return true
+	case LocalMultimodalEngineViewStateInstalling:
+		return true
+	case LocalMultimodalEngineViewStateUninstalling:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalJobStatusStatus.
+const (
+	LocalMultimodalJobStatusStatusCompleted LocalMultimodalJobStatusStatus = "completed"
+	LocalMultimodalJobStatusStatusFailed    LocalMultimodalJobStatusStatus = "failed"
+	LocalMultimodalJobStatusStatusRunning   LocalMultimodalJobStatusStatus = "running"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalJobStatusStatus enum.
+func (e LocalMultimodalJobStatusStatus) Valid() bool {
+	switch e {
+	case LocalMultimodalJobStatusStatusCompleted:
+		return true
+	case LocalMultimodalJobStatusStatusFailed:
+		return true
+	case LocalMultimodalJobStatusStatusRunning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalModelViewEngine.
+const (
+	LocalMultimodalModelViewEngineMflux    LocalMultimodalModelViewEngine = "mflux"
+	LocalMultimodalModelViewEngineMlxVideo LocalMultimodalModelViewEngine = "mlx-video"
+	LocalMultimodalModelViewEngineOmlx     LocalMultimodalModelViewEngine = "omlx"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalModelViewEngine enum.
+func (e LocalMultimodalModelViewEngine) Valid() bool {
+	switch e {
+	case LocalMultimodalModelViewEngineMflux:
+		return true
+	case LocalMultimodalModelViewEngineMlxVideo:
+		return true
+	case LocalMultimodalModelViewEngineOmlx:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalModelViewModality.
+const (
+	LocalMultimodalModelViewModalityImage     LocalMultimodalModelViewModality = "image"
+	LocalMultimodalModelViewModalityRetrieval LocalMultimodalModelViewModality = "retrieval"
+	LocalMultimodalModelViewModalityVideo     LocalMultimodalModelViewModality = "video"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalModelViewModality enum.
+func (e LocalMultimodalModelViewModality) Valid() bool {
+	switch e {
+	case LocalMultimodalModelViewModalityImage:
+		return true
+	case LocalMultimodalModelViewModalityRetrieval:
+		return true
+	case LocalMultimodalModelViewModalityVideo:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalModelViewOrigin.
+const (
+	LocalMultimodalModelViewOriginExternal LocalMultimodalModelViewOrigin = "external"
+	LocalMultimodalModelViewOriginManaged  LocalMultimodalModelViewOrigin = "managed"
+	LocalMultimodalModelViewOriginNone     LocalMultimodalModelViewOrigin = "none"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalModelViewOrigin enum.
+func (e LocalMultimodalModelViewOrigin) Valid() bool {
+	switch e {
+	case LocalMultimodalModelViewOriginExternal:
+		return true
+	case LocalMultimodalModelViewOriginManaged:
+		return true
+	case LocalMultimodalModelViewOriginNone:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalMultimodalModelViewState.
+const (
+	LocalMultimodalModelViewStateAbsent      LocalMultimodalModelViewState = "absent"
+	LocalMultimodalModelViewStateDownloading LocalMultimodalModelViewState = "downloading"
+	LocalMultimodalModelViewStateFailed      LocalMultimodalModelViewState = "failed"
+	LocalMultimodalModelViewStateInstalled   LocalMultimodalModelViewState = "installed"
+	LocalMultimodalModelViewStateRemoving    LocalMultimodalModelViewState = "removing"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalModelViewState enum.
+func (e LocalMultimodalModelViewState) Valid() bool {
+	switch e {
+	case LocalMultimodalModelViewStateAbsent:
+		return true
+	case LocalMultimodalModelViewStateDownloading:
+		return true
+	case LocalMultimodalModelViewStateFailed:
+		return true
+	case LocalMultimodalModelViewStateInstalled:
+		return true
+	case LocalMultimodalModelViewStateRemoving:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalRuntimeDiagnosticErrorCode.
 const (
 	LocalRuntimeDiagnosticErrorCodeLOCALCOMPUTEROFFLINE          LocalRuntimeDiagnosticErrorCode = "LOCAL_COMPUTER_OFFLINE"
@@ -15601,6 +15853,27 @@ type LocalModelsViewUnavailableReason struct {
 // LocalModelsViewUnavailableReasonCode NOT_REPORTED: the Computer never sent a snapshot. Otherwise the reason from its last snapshot.
 type LocalModelsViewUnavailableReasonCode string
 
+// LocalMultimodalActionRequest Owner-initiated install, uninstall, download, remove, cancel, start, or stop command for a non-LLM multimodal engine or model.
+type LocalMultimodalActionRequest struct {
+	Action     LocalMultimodalActionRequestAction     `json:"action"`
+	TargetId   string                                 `json:"target_id"`
+	TargetType LocalMultimodalActionRequestTargetType `json:"target_type"`
+}
+
+// LocalMultimodalActionRequestAction defines model for LocalMultimodalActionRequest.Action.
+type LocalMultimodalActionRequestAction string
+
+// LocalMultimodalActionRequestTargetType defines model for LocalMultimodalActionRequest.TargetType.
+type LocalMultimodalActionRequestTargetType string
+
+// LocalMultimodalActionResponse Result of a local multimodal engine or model management command along with the latest status snapshot.
+type LocalMultimodalActionResponse struct {
+	Accepted bool `json:"accepted"`
+
+	// Status Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer.
+	Status LocalMultimodalStatusView `json:"status"`
+}
+
 // LocalMultimodalArbiterStatus Live unified-memory MemoryArbiter status reported by an online Local Computer.
 type LocalMultimodalArbiterStatus struct {
 	ActiveLeases          int       `json:"active_leases"`
@@ -15615,6 +15888,46 @@ type LocalMultimodalArbiterStatus struct {
 	YieldedToModality     *string   `json:"yielded_to_modality,omitempty"`
 }
 
+// LocalMultimodalEngineView Managed or externally detected non-LLM local inference engine (oMLX, mflux, mlx-video).
+type LocalMultimodalEngineView struct {
+	CanInstall   bool `json:"can_install"`
+	CanUninstall bool `json:"can_uninstall"`
+
+	// Error Structured terminal error recorded on one multimodal engine or model.
+	Error       *LocalMultimodalError       `json:"error,omitempty"`
+	Id          LocalMultimodalEngineViewId `json:"id"`
+	InstallHint *string                     `json:"install_hint,omitempty"`
+	Installed   bool                        `json:"installed"`
+
+	// Job Live progress of one active multimodal engine install or model download job.
+	Job                    *LocalMultimodalJobStatus         `json:"job,omitempty"`
+	Modality               LocalMultimodalEngineViewModality `json:"modality"`
+	Name                   string                            `json:"name"`
+	Origin                 LocalMultimodalEngineViewOrigin   `json:"origin"`
+	Running                bool                              `json:"running"`
+	State                  LocalMultimodalEngineViewState    `json:"state"`
+	SupportsServiceControl bool                              `json:"supports_service_control"`
+	Version                *string                           `json:"version,omitempty"`
+}
+
+// LocalMultimodalEngineViewId defines model for LocalMultimodalEngineView.Id.
+type LocalMultimodalEngineViewId string
+
+// LocalMultimodalEngineViewModality defines model for LocalMultimodalEngineView.Modality.
+type LocalMultimodalEngineViewModality string
+
+// LocalMultimodalEngineViewOrigin defines model for LocalMultimodalEngineView.Origin.
+type LocalMultimodalEngineViewOrigin string
+
+// LocalMultimodalEngineViewState defines model for LocalMultimodalEngineView.State.
+type LocalMultimodalEngineViewState string
+
+// LocalMultimodalError Structured terminal error recorded on one multimodal engine or model.
+type LocalMultimodalError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
 // LocalMultimodalImageStatus Live local mflux image generation engine status.
 type LocalMultimodalImageStatus struct {
 	ActiveModel        *string          `json:"active_model,omitempty"`
@@ -15625,6 +15938,64 @@ type LocalMultimodalImageStatus struct {
 	Running            bool             `json:"running"`
 }
 
+// LocalMultimodalJobStatus Live progress of one active multimodal engine install or model download job.
+type LocalMultimodalJobStatus struct {
+	Action         string                         `json:"action"`
+	BytesPerSecond *int64                         `json:"bytes_per_second,omitempty"`
+	DoneBytes      *int64                         `json:"done_bytes,omitempty"`
+	Id             string                         `json:"id"`
+	Message        *string                        `json:"message,omitempty"`
+	Phase          string                         `json:"phase"`
+	Source         *string                        `json:"source,omitempty"`
+	StartedAt      *string                        `json:"started_at,omitempty"`
+	Status         LocalMultimodalJobStatusStatus `json:"status"`
+	TotalBytes     *int64                         `json:"total_bytes,omitempty"`
+}
+
+// LocalMultimodalJobStatusStatus defines model for LocalMultimodalJobStatus.Status.
+type LocalMultimodalJobStatusStatus string
+
+// LocalMultimodalModelView Curated non-LLM local multimodal model managed by the companion package.
+type LocalMultimodalModelView struct {
+	CanDownload bool                           `json:"can_download"`
+	CanRemove   bool                           `json:"can_remove"`
+	DiskBytes   int64                          `json:"disk_bytes"`
+	Engine      LocalMultimodalModelViewEngine `json:"engine"`
+
+	// Error Structured terminal error recorded on one multimodal engine or model.
+	Error              *LocalMultimodalError `json:"error,omitempty"`
+	EstimatedDiskBytes int64                 `json:"estimated_disk_bytes"`
+	EstimatedPeakBytes int64                 `json:"estimated_peak_bytes"`
+	Id                 string                `json:"id"`
+	Installed          bool                  `json:"installed"`
+
+	// Job Live progress of one active multimodal engine install or model download job.
+	Job                    *LocalMultimodalJobStatus        `json:"job,omitempty"`
+	License                string                           `json:"license"`
+	Modality               LocalMultimodalModelViewModality `json:"modality"`
+	Name                   string                           `json:"name"`
+	Origin                 LocalMultimodalModelViewOrigin   `json:"origin"`
+	Quantization           string                           `json:"quantization"`
+	RepoId                 string                           `json:"repo_id"`
+	RequiresExclusiveLease bool                             `json:"requires_exclusive_lease"`
+	Resident               bool                             `json:"resident"`
+	Role                   string                           `json:"role"`
+	State                  LocalMultimodalModelViewState    `json:"state"`
+	SupportsEdit           bool                             `json:"supports_edit"`
+}
+
+// LocalMultimodalModelViewEngine defines model for LocalMultimodalModelView.Engine.
+type LocalMultimodalModelViewEngine string
+
+// LocalMultimodalModelViewModality defines model for LocalMultimodalModelView.Modality.
+type LocalMultimodalModelViewModality string
+
+// LocalMultimodalModelViewOrigin defines model for LocalMultimodalModelView.Origin.
+type LocalMultimodalModelViewOrigin string
+
+// LocalMultimodalModelViewState defines model for LocalMultimodalModelView.State.
+type LocalMultimodalModelViewState string
+
 // LocalMultimodalStatusView Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer.
 type LocalMultimodalStatusView struct {
 	// Arbiter Live unified-memory MemoryArbiter status reported by an online Local Computer.
@@ -15632,11 +16003,15 @@ type LocalMultimodalStatusView struct {
 	Available bool                          `json:"available"`
 
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ComputerId Id `json:"computer_id"`
+	ComputerId Id                           `json:"computer_id"`
+	Engines    *[]LocalMultimodalEngineView `json:"engines,omitempty"`
 
 	// Image Live local mflux image generation engine status.
-	Image  *LocalMultimodalImageStatus `json:"image,omitempty"`
-	Online bool                        `json:"online"`
+	Image               *LocalMultimodalImageStatus `json:"image,omitempty"`
+	ManagementAvailable *bool                       `json:"management_available,omitempty"`
+	Models              *[]LocalMultimodalModelView `json:"models,omitempty"`
+	Online              bool                        `json:"online"`
+	PlatformSupported   *bool                       `json:"platform_supported,omitempty"`
 
 	// Video Live local Wan2.1 exclusive video generation engine status.
 	Video *LocalMultimodalVideoStatus `json:"video,omitempty"`
@@ -23452,6 +23827,9 @@ type SetLocalComputerDownloadSourceJSONRequestBody = DownloadSourcePreferenceReq
 
 // ActOnLocalComputerModelsKitUpdateJSONRequestBody defines body for ActOnLocalComputerModelsKitUpdate for application/json ContentType.
 type ActOnLocalComputerModelsKitUpdateJSONRequestBody = LocalModelsKitUpdateActionRequest
+
+// ActOnLocalComputerMultimodalJSONRequestBody defines body for ActOnLocalComputerMultimodal for application/json ContentType.
+type ActOnLocalComputerMultimodalJSONRequestBody = LocalMultimodalActionRequest
 
 // ActOnLocalComputerModelJSONRequestBody defines body for ActOnLocalComputerModel for application/json ContentType.
 type ActOnLocalComputerModelJSONRequestBody = LocalModelActionRequest

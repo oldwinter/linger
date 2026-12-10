@@ -851,6 +851,45 @@ export const localModelsMessages = defineMessages("localModels", {
   multimodalStrategyActive: "Active",
   multimodalStrategyStandby: "Standby",
   multimodalPeakSize: "{size} peak",
+  multimodalDiskSize: "{size} disk",
+  multimodalBudgetSubtitle:
+    "Install or uninstall non-LLM engines and weights on this computer; primary LLMs are managed in the model list below.",
+  multimodalGroupResidentInactiveNote:
+    "Install oMLX and retrieval models below to enable local hybrid search and /v1/systemone memory decisions (~{size} when active).",
+  multimodalGroupResidentSystemOneHint:
+    "oMLX /v1/systemone reuses the active oMLX runtime with no separate weights.",
+  multimodalEngineLabel: "{name} engine",
+  multimodalEngineInstalling: "Installing…",
+  multimodalEngineUninstalling: "Uninstalling…",
+  multimodalEngineInstalledManaged: "Installed (managed)",
+  multimodalEngineInstalledExternal: "Detected on host",
+  multimodalEngineRunning: "Running",
+  multimodalEngineFailed: "Install failed",
+  multimodalModelInstalled: "Installed",
+  multimodalModelExternal: "Local cache",
+  multimodalModelNotInstalled: "Not installed",
+  multimodalModelDownloading: "Downloading…",
+  multimodalModelDownloadingPercent: "Downloading {percent}%",
+  multimodalModelRemoving: "Removing…",
+  multimodalModelFailed: "Failed",
+  multimodalActionInstallEngine: "Install engine",
+  multimodalActionUninstallEngine: "Uninstall engine",
+  multimodalActionStartEngine: "Start",
+  multimodalActionStopEngine: "Stop",
+  multimodalActionDownloadModel: "Download",
+  multimodalActionRemoveModel: "Uninstall",
+  multimodalActionCancel: "Cancel",
+  multimodalActionRetry: "Retry",
+  multimodalEngineRequiredHint:
+    "Install the {engine} engine to run downloaded weights.",
+  multimodalPlatformUnsupportedNote:
+    "Local MLX multimodal engines require Apple Silicon macOS (arm64).",
+  multimodalManageActionFailed:
+    "Could not complete multimodal action: {reason}",
+  multimodalManageFallbackError:
+    "Could not complete the multimodal action. Try again.",
+  multimodalSpeedMbps: "{speed} MB/s",
+  multimodalDownloadProgressBytes: "{done} / {total}",
 
   // Decoupled localmodels kit updates.
   kitUpdateBannerRegion: "Local models engine update",

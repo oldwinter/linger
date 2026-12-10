@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "localmodels-multimodal"
+version = "0.1.0"
+description = "Companion non-LLM multimodal engine and model manager aligned with localmodels CLI contracts."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+localmodels-multimodal = "localmodels_multimodal.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["localmodels_multimodal*"]

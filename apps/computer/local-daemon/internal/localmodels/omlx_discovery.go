@@ -64,6 +64,7 @@ type OMLXDiscoveryOptions struct {
 	ModelDir         string
 	HomeDir          string
 	AppBundleCLIPath string
+	ExtraBinDirs     []string
 	TotalMemoryBytes uint64
 	ProbeTimeout     time.Duration
 	HTTPClient       *http.Client
@@ -223,7 +224,19 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 	if appBundleCLI == "" && runtime.GOOS == "darwin" {
 		appBundleCLI = omlxAppBundleCLIPath
 	}
-	binary := resolveOMLXBinaryPathWithApp(configuredBin, homeDir, appBundleCLI, omlxEnvValue(env, "PATH"))
+	pathEnv := omlxEnvValue(env, "PATH")
+	extraDirs := append([]string(nil), opts.ExtraBinDirs...)
+	if stateDir != "" {
+		extraDirs = append(extraDirs, filepath.Join(filepath.Clean(stateDir), "tools", "multimodal", "omlx", "venv", "bin"))
+	}
+	if len(extraDirs) > 0 {
+		if strings.TrimSpace(pathEnv) != "" {
+			pathEnv = strings.Join(extraDirs, string(os.PathListSeparator)) + string(os.PathListSeparator) + pathEnv
+		} else {
+			pathEnv = strings.Join(extraDirs, string(os.PathListSeparator))
+		}
+	}
+	binary := resolveOMLXBinaryPathWithApp(configuredBin, homeDir, appBundleCLI, pathEnv)
 	if binary == "" {
 		return OMLXDiscoveryResult{Mode: OMLXDiscoveryNone}, nil
 	}

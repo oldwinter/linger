@@ -960,6 +960,9 @@ const (
 	LocalGatewayRestore  LocalAiControlRequestAction = "local_gateway_restore"
 	LocalGatewayStatus   LocalAiControlRequestAction = "local_gateway_status"
 	LocalGatewayTakeover LocalAiControlRequestAction = "local_gateway_takeover"
+	LocalMediaManage     LocalAiControlRequestAction = "local_media_manage"
+	LocalMediaModels     LocalAiControlRequestAction = "local_media_models"
+	LocalMediaStatus     LocalAiControlRequestAction = "local_media_status"
 	MeshStatus           LocalAiControlRequestAction = "mesh_status"
 	PrivacyCompare       LocalAiControlRequestAction = "privacy_compare"
 	PurgeVault           LocalAiControlRequestAction = "purge_vault"
@@ -987,6 +990,12 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case LocalGatewayStatus:
 		return true
 	case LocalGatewayTakeover:
+		return true
+	case LocalMediaManage:
+		return true
+	case LocalMediaModels:
+		return true
+	case LocalMediaStatus:
 		return true
 	case MeshStatus:
 		return true
