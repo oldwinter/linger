@@ -702,9 +702,6 @@ describe("Wiki directory", () => {
     const main = screen.getByRole("main");
 
     expect(
-      await within(main).findByText("Loading Wiki Documents…"),
-    ).toBeVisible();
-    expect(
       within(main).getByRole("button", { name: "Copy list" }),
     ).toBeDisabled();
   });
@@ -716,7 +713,9 @@ describe("Wiki directory", () => {
     const main = screen.getByRole("main");
 
     expect(
-      await within(main).findByText("No generated projects yet."),
+      await within(main).findByRole("heading", {
+        name: "Projects fill in as you work",
+      }),
     ).toBeVisible();
     expect(
       within(main).getByRole("button", { name: "Copy list" }),
@@ -730,7 +729,9 @@ describe("Wiki directory", () => {
     );
     const firstMain = screen.getByRole("main");
     expect(
-      await within(firstMain).findByText("No generated people yet."),
+      await within(firstMain).findByRole("heading", {
+        name: "People fill in as you work",
+      }),
     ).toBeVisible();
     expect(
       within(firstMain).queryByText("No generated contacts yet."),
@@ -743,7 +744,9 @@ describe("Wiki directory", () => {
     });
     const secondMain = screen.getByRole("main");
     expect(
-      await within(secondMain).findByText("No generated companies yet."),
+      await within(secondMain).findByRole("heading", {
+        name: "Companies fill in as you work",
+      }),
     ).toBeVisible();
     expect(
       within(secondMain).queryByText("No generated clients yet."),
@@ -814,7 +817,7 @@ describe("Wiki directory", () => {
       "href",
       "/t/tenant-northstar/documents/alpha",
     );
-    const daily = screen.getByRole("heading", { name: /Daily report/ });
+    const daily = await screen.findByText("Daily report");
     expect(
       strip.compareDocumentPosition(daily) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();

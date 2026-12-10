@@ -415,18 +415,18 @@ describe("Library Home", () => {
     expect(search).toHaveValue("");
   });
 
-  it("offers New file and Import CTAs in a genuine empty My pages state", async () => {
+  it("offers onboarding guides and add-first-page guidance in a genuine empty My pages state", async () => {
     const runtime = createDocumentTestRuntime();
     documentSeeds(runtime).tree.items = [];
 
     renderHome(runtime);
 
-    expect(await screen.findByText(translate(m.ownedEmpty))).toBeVisible();
+    expect(await screen.findByText("Add your first page")).toBeVisible();
     expect(
-      screen.getByRole("button", { name: translate(m.newFile) }),
+      screen.getByRole("link", { name: /Getting started with LingerX/ }),
     ).toBeVisible();
     expect(
-      screen.getByRole("button", { name: translate(m.importFile) }),
+      screen.getByRole("link", { name: /How your Wiki learns/ }),
     ).toBeVisible();
   });
 

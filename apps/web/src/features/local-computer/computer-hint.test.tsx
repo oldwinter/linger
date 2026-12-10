@@ -206,19 +206,19 @@ describe("computer-hint viewport clamping, resize/scroll tracking, and Escape di
     expect(document.activeElement).toBe(trigger);
     expect(card).toHaveClass("pointer-events-none");
     expect(card).not.toHaveClass("visible");
-    expect(card).not.toHaveClass("group-focus-within/card:visible");
-    expect(card).not.toHaveClass("group-hover/card:visible");
+    expect(card).not.toHaveClass("group-focus-within/hint-card:visible");
+    expect(card).not.toHaveClass("group-hover/hint-card:visible");
 
     // Leaving focus restores reveal classes cleanly.
     fireEvent.blur(trigger, { relatedTarget: document.body });
-    expect(card).toHaveClass("group-focus-within/card:visible");
-    expect(card).toHaveClass("group-hover/card:visible");
+    expect(card).toHaveClass("group-focus-within/hint-card:visible");
+    expect(card).toHaveClass("group-hover/hint-card:visible");
 
     // Unpinned keyboard focus also dismisses cleanly on Escape.
     trigger.focus();
     fireEvent.focus(trigger);
     fireEvent.keyDown(trigger, { key: "Escape" });
-    expect(card).not.toHaveClass("group-focus-within/card:visible");
+    expect(card).not.toHaveClass("group-focus-within/hint-card:visible");
     expect(card).toHaveClass("pointer-events-none");
 
     // Explicit trigger tap re-opens after dismissal.
@@ -241,7 +241,7 @@ describe("computer-hint viewport clamping, resize/scroll tracking, and Escape di
     fireEvent.focus(btn);
     fireEvent.keyDown(btn, { key: "Escape" });
     expect(document.activeElement).toBe(btn);
-    expect(wrappedCard).not.toHaveClass("group-focus-within/card:visible");
+    expect(wrappedCard).not.toHaveClass("group-focus-within/hint-card:visible");
     expect(wrappedCard).toHaveClass("pointer-events-none");
   });
 
@@ -265,40 +265,40 @@ describe("computer-hint viewport clamping, resize/scroll tracking, and Escape di
     // Escape hides the card even though hover and focus are still active.
     fireEvent.keyDown(trigger, { key: "Escape" });
     expect(card).not.toHaveClass("visible");
-    expect(card).not.toHaveClass("group-focus-within/card:visible");
-    expect(card).not.toHaveClass("group-hover/card:visible");
+    expect(card).not.toHaveClass("group-focus-within/hint-card:visible");
+    expect(card).not.toHaveClass("group-hover/hint-card:visible");
 
     // Moving the pointer away first must not resurrect it while focus remains.
     fireEvent.pointerLeave(trigger);
-    expect(card).not.toHaveClass("group-focus-within/card:visible");
-    expect(card).not.toHaveClass("group-hover/card:visible");
+    expect(card).not.toHaveClass("group-focus-within/hint-card:visible");
+    expect(card).not.toHaveClass("group-hover/hint-card:visible");
     expect(card).toHaveClass("pointer-events-none");
 
     // Only when focus leaves too does the dismissal clear.
     fireEvent.blur(trigger, { relatedTarget: document.body });
-    expect(card).toHaveClass("group-focus-within/card:visible");
-    expect(card).toHaveClass("group-hover/card:visible");
+    expect(card).toHaveClass("group-focus-within/hint-card:visible");
+    expect(card).toHaveClass("group-hover/hint-card:visible");
 
     // Re-focusing reopens the card, so Escape dismisses it again.
     trigger.focus();
     fireEvent.focus(trigger);
     fireEvent.keyDown(trigger, { key: "Escape" });
-    expect(card).not.toHaveClass("group-focus-within/card:visible");
+    expect(card).not.toHaveClass("group-focus-within/hint-card:visible");
 
     // The symmetric order: tabbing away first must not resurrect it while the pointer still hovers.
     fireEvent.pointerEnter(trigger);
     fireEvent.focus(trigger);
     fireEvent.keyDown(trigger, { key: "Escape" });
-    expect(card).not.toHaveClass("group-hover/card:visible");
+    expect(card).not.toHaveClass("group-hover/hint-card:visible");
     fireEvent.blur(trigger, { relatedTarget: document.body });
-    expect(card).not.toHaveClass("group-hover/card:visible");
-    expect(card).not.toHaveClass("group-focus-within/card:visible");
+    expect(card).not.toHaveClass("group-hover/hint-card:visible");
+    expect(card).not.toHaveClass("group-focus-within/hint-card:visible");
 
     // Leaving hover too clears the dismissal, and re-entering reopens.
     fireEvent.pointerLeave(trigger);
-    expect(card).toHaveClass("group-hover/card:visible");
+    expect(card).toHaveClass("group-hover/hint-card:visible");
     fireEvent.pointerEnter(trigger);
-    expect(card).toHaveClass("group-hover/card:visible");
+    expect(card).toHaveClass("group-hover/hint-card:visible");
   });
 
   it("keeps a dismissed Hint hidden until both hover and focus have left, then reopens cleanly", () => {
@@ -380,7 +380,7 @@ describe("computer-hint viewport clamping, resize/scroll tracking, and Escape di
     expect(firstEscape.defaultPrevented).toBe(true);
     expect(onClose).not.toHaveBeenCalled();
     expect(card).not.toHaveClass("visible");
-    expect(card).not.toHaveClass("group-focus-within/card:visible");
+    expect(card).not.toHaveClass("group-focus-within/hint-card:visible");
 
     // Second Escape is not prevented by HintCard and reaches the dialog.
     const secondEscape = new KeyboardEvent("keydown", {

@@ -246,7 +246,9 @@ it("offers no Surprise me before the Wiki has pages", async () => {
   });
   renderWikiHome(runtime);
   // The listing settles before the action's absence means anything.
-  expect(await screen.findByText("No projects yet.")).toBeVisible();
+  expect(
+    await screen.findByText("Give LingerX something to read"),
+  ).toBeVisible();
   expect(screen.queryByRole("button", { name: "Surprise me" })).toBeNull();
   expect(screen.queryByRole("link", { name: "Knowledge Graph" })).toBeNull();
 });
@@ -484,7 +486,7 @@ it("does not request the personal wiki graph before a Wiki generation is publish
     </QueryClientProvider>,
   );
   expect(
-    await screen.findByText("Give Linger something to read"),
+    await screen.findByText("Give LingerX something to read"),
   ).toBeVisible();
   expect(screen.getByRole("link", { name: /Projects/ })).toHaveAttribute(
     "href",

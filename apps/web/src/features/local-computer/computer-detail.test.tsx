@@ -5,6 +5,7 @@ import {
   fireEvent,
   render as renderUi,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import type { ReactElement, ReactNode } from "react";
@@ -241,9 +242,9 @@ it("keeps Hint wrappers free of competing display classes and double tab stops o
   expect(rowClasses).toContain("flex");
   expect(rowClasses).not.toContain("inline-flex");
 
-  // HarnessTile Hint wrapping an interactive Sign in button does not add tabindex="0".
+  // HarnessTile renders the interactive Sign in button without a nested Hint wrapper.
   const signInButton = screen.getByRole("button", { name: "Sign in" });
-  expect(signInButton.closest(".group\\/hint")).not.toHaveAttribute("tabindex");
+  expect(signInButton.closest(".group\\/hint")).toBeNull();
 });
 
 it("shows the desktop Prevent sleep switch only for this computer", async () => {
@@ -627,7 +628,13 @@ it("shows an outdated Computer that cannot connect as offline", () => {
   expect(statuses.join(" ")).not.toContain("Online");
 });
 
-it("wraps all 8 BYOR runtime choices and stacks setup steps on mobile viewports", () => {
+it("wraps all 8 BYOR runtime choices and stacks setup steps on mobile viewports", async () => {
+  const runtime = createTestTeamHubRuntime();
+  runtime.server.on(
+    "POST",
+    "/v0/tenants/{tenantId}/local-computers/{computerId}/runtime-setup",
+    () => teamHubErrorResponse(409, "RUNTIME_SETUP_UNSUPPORTED"),
+  );
   const computer = {
     active_operations: 0,
     computer_id: "mac-empty",
@@ -665,14 +672,20 @@ it("wraps all 8 BYOR runtime choices and stacks setup steps on mobile viewports"
       onRemove={vi.fn()}
       tenantId="tenant-1"
     />,
+    runtime,
   );
 
   fireEvent.click(screen.getByRole("button", { name: "Set up Claude Code" }));
   const dialog = screen.getByRole("dialog");
-  const hermesOption = within(dialog).getByRole("button", { name: "Hermes" });
+  const hermesOption = await within(dialog).findByRole("button", {
+    name: "Hermes",
+  });
   expect(hermesOption.parentElement).toHaveClass("flex-wrap", "max-w-full");
-  const stepsList = dialog.querySelector("ol");
-  expect(stepsList).toHaveClass("grid-cols-1", "sm:grid-cols-3");
+  await waitFor(() => {
+    const stepsList = dialog.querySelector("ol");
+    expect(stepsList).not.toBeNull();
+    expect(stepsList).toHaveClass("grid-cols-1", "sm:grid-cols-3");
+  });
 });
 
 it("offers an optional Update button on a ready harness only when available_version is present", () => {

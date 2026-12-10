@@ -2835,7 +2835,7 @@ describe("Room Message timeline cards", () => {
       expect(notice).toHaveTextContent(expected);
       expect(notice).not.toHaveTextContent("Claude:");
       expect(notice.querySelector(`.bg-app-${dotTone}`)).toBeInTheDocument();
-      expect(notice.querySelector("svg")).toBeNull();
+      expect(notice.firstElementChild?.querySelector("svg")).toBeNull();
       expect(screen.queryByTestId("agent-streaming-status-dock")).toBeNull();
     },
   );

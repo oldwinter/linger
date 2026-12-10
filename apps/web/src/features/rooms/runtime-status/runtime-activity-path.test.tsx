@@ -2263,33 +2263,30 @@ describe("Runtime activity path", () => {
   });
 
   it("keeps tool-call chevrons touch-visible and distinguishes completed plan steps from pending ones", () => {
-    render(
-      <RuntimeActivityPath
-        embedded
-        lifecycle="ended"
-        records={[
-          record("1", {
-            type: "plan.updated",
-            steps: [
-              { content: "Gather context", status: "completed" },
-              { content: "Draft summary", status: "in_progress" },
-              { content: "Send update", status: "pending" },
-            ],
-          }),
-          record("2", {
-            type: "activity.started",
-            activity_id: "read-1",
-            kind: "read",
-            title: "Read",
-          }),
-          record("3", {
-            type: "activity.started",
-            activity_id: "search-1",
-            kind: "search",
-            title: "Search",
-          }),
-        ]}
-      />,
+    const records = [
+      record("1", {
+        type: "plan.updated",
+        steps: [
+          { content: "Gather context", status: "completed" },
+          { content: "Draft summary", status: "in_progress" },
+          { content: "Send update", status: "pending" },
+        ],
+      }),
+      record("2", {
+        type: "activity.started",
+        activity_id: "read-1",
+        kind: "read",
+        title: "Read",
+      }),
+      record("3", {
+        type: "activity.started",
+        activity_id: "search-1",
+        kind: "search",
+        title: "Search",
+      }),
+    ];
+    const { rerender } = render(
+      <RuntimeActivityPath embedded lifecycle="active" records={records} />,
     );
 
     const plan = screen.getByRole("list", { name: "Run plan" });
@@ -2305,6 +2302,9 @@ describe("Runtime activity path", () => {
       pendingRow?.querySelector(".bg-app-activity-dot-pending"),
     ).not.toBeNull();
 
+    rerender(
+      <RuntimeActivityPath embedded lifecycle="ended" records={records} />,
+    );
     const toggle = screen.getByRole("button", { name: /2 steps/ });
     const icons = toggle.querySelectorAll("svg");
     expect(icons).toHaveLength(2);
