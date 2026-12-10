@@ -91,9 +91,9 @@ describe("SavingsCockpitCard", () => {
     );
 
     expect(screen.getByText("$42.75")).toBeInTheDocument();
-    expect(
-      screen.getByText("6.45M tokens offloaded locally"),
-    ).toBeInTheDocument();
+    const tokensBadge = screen.getByText("6.45M tokens offloaded locally");
+    expect(tokensBadge).toBeInTheDocument();
+    expect(tokensBadge).toHaveClass("town-badge", "town-badge-success");
     expect(screen.getByText("Local 82.5%")).toBeInTheDocument();
     expect(screen.getByText("Cloud 17.5%")).toBeInTheDocument();
 

@@ -1008,6 +1008,7 @@ function WorkItemsLoadedView({
                 viewMode={viewMode}
               />
               <Button
+                className="rounded-lg"
                 onClick={() => setCreateDialogOpen(true)}
                 size="compact"
                 tone="primary"
@@ -1398,6 +1399,7 @@ function WorkItemsLoadedView({
                       ) : null}
                       {effectiveScope === "active" ? (
                         <Button
+                          className="rounded-lg"
                           onClick={() => setCreateDialogOpen(true)}
                           size="compact"
                           tone="ghost"
@@ -1506,6 +1508,7 @@ function WorkItemsLoadedView({
                   </p>
                   <div className="mt-4 flex justify-center">
                     <Button
+                      className="rounded-lg"
                       onClick={() => setCreateDialogOpen(true)}
                       size="compact"
                       tone="primary"
@@ -2456,7 +2459,7 @@ function WorkItemColumn({
               </span>
               {column.id === "todo" && !(dragOver && canAcceptDrop) ? (
                 <Button
-                  className="mt-2.5"
+                  className="mt-2.5 rounded-lg"
                   onClick={onQuickCreate}
                   size="compact"
                   tone="secondary"

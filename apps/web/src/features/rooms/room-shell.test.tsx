@@ -855,11 +855,41 @@ describe("Room shell mention notifications", () => {
 });
 
 describe("Room shell document title", () => {
-  it("names the tab after the Space owner and its unread activity", async () => {
+  it("names the tab after the active section or Room, the Space owner, and unread activity", async () => {
     document.title = "Linger";
-    await renderAccountShell();
+    const { router } = await renderAccountShell();
 
-    await waitFor(() => expect(document.title).toBe("(2) Jenny Bin's space"));
+    await waitFor(() =>
+      expect(document.title).toBe("(2) Connectors · Jenny Bin's space"),
+    );
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-all/chat");
+    });
+    await waitFor(() =>
+      expect(document.title).toBe("(2) all · Jenny Bin's space"),
+    );
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/library/wiki");
+    });
+    await waitFor(() =>
+      expect(document.title).toBe("(2) Wiki · Jenny Bin's space"),
+    );
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/settings/general");
+    });
+    await waitFor(() =>
+      expect(document.title).toBe("(2) Settings · Jenny Bin's space"),
+    );
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/briefing");
+    });
+    await waitFor(() =>
+      expect(document.title).toBe("(2) Bot FM & Briefing · Jenny Bin's space"),
+    );
   });
 });
 
@@ -1601,7 +1631,22 @@ describe("Room shell Tenant transition", () => {
       });
       expect(await screen.findByText("Rooms index")).toBeVisible();
       expect(document.querySelector(".desktop-frame-bar")).not.toBeNull();
-      assertToggleFollowsAllDragRegions(screen.getByTestId("chat-list-toggle"));
+      const roomsToggle = screen.getByTestId("chat-list-toggle");
+      const backButton = screen.getByTestId("nav-history-back");
+      assertToggleFollowsAllDragRegions(roomsToggle);
+      expect(backButton).toBeEnabled();
+      expect(backButton).toHaveAttribute("tabindex", "-1");
+
+      // Forward and reverse Tab traverse the portaled toggle -> Back group cleanly.
+      accountMenuButton.focus();
+      fireEvent.keyDown(accountMenuButton, { key: "Tab" });
+      expect(document.activeElement).toBe(roomsToggle);
+      fireEvent.keyDown(roomsToggle, { key: "Tab" });
+      expect(document.activeElement).toBe(backButton);
+      fireEvent.keyDown(backButton, { key: "Tab", shiftKey: true });
+      expect(document.activeElement).toBe(roomsToggle);
+      fireEvent.keyDown(roomsToggle, { key: "Tab", shiftKey: true });
+      expect(document.activeElement).toBe(accountMenuButton);
     } finally {
       localStorage.removeItem(storageKey);
       document.documentElement.removeAttribute("data-desktop-shell");

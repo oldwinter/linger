@@ -601,11 +601,16 @@ export function RoomNavigation({
     ttlMs: ACTION_CENTER_COMPLETED_TTL_MS,
   });
   const chatListToggleRef = useRef<HTMLButtonElement>(null);
+  const historyBackRef = useRef<HTMLButtonElement>(null);
+  const historyForwardRef = useRef<HTMLButtonElement>(null);
   const chatListToggleAnchorRef = useRef<HTMLSpanElement>(null);
+  const renderInWebTopBar = !desktopShell && Boolean(webTopBarHost);
   const usesDesktopOverlayHost = desktopShell && Boolean(chatListToggleHost);
+  const usesPortaledTopControls = usesDesktopOverlayHost || renderInWebTopBar;
   useChatListToggleFocusBridge({
     anchorRef: chatListToggleAnchorRef,
-    enabled: Boolean(showUnifiedSidebarToggle && usesDesktopOverlayHost),
+    controlRefs: [chatListToggleRef, historyBackRef, historyForwardRef],
+    enabled: usesPortaledTopControls,
     toggleRef: chatListToggleRef,
   });
   useChatListToggleShortcut(handleToggleActiveSidebar, {
@@ -1092,8 +1097,6 @@ export function RoomNavigation({
     }
   }, [activeSidebarModule, activeSidebarOpen, chatListShortcut, t]);
 
-  const renderInWebTopBar = !desktopShell && Boolean(webTopBarHost);
-
   const unifiedSidebarToggle =
     showUnifiedSidebarToggle && sidebarToggleCopy ? (
       <button
@@ -1123,7 +1126,7 @@ export function RoomNavigation({
         data-voice-close={activeSidebarOpen || undefined}
         onClick={handleToggleActiveSidebar}
         ref={chatListToggleRef}
-        tabIndex={usesDesktopOverlayHost ? -1 : undefined}
+        tabIndex={usesPortaledTopControls ? -1 : undefined}
         title={sidebarToggleCopy.title}
         type="button"
       >
@@ -1148,7 +1151,8 @@ export function RoomNavigation({
         data-testid="nav-history-back"
         disabled={!navHistory.canGoBack}
         onClick={navHistory.goBack}
-        tabIndex={usesDesktopOverlayHost ? -1 : undefined}
+        ref={historyBackRef}
+        tabIndex={usesPortaledTopControls ? -1 : undefined}
         title={t(navigationMessages.historyBackShortcut, {
           shortcut: backShortcut,
         })}
@@ -1163,7 +1167,8 @@ export function RoomNavigation({
         data-testid="nav-history-forward"
         disabled={!navHistory.canGoForward}
         onClick={navHistory.goForward}
-        tabIndex={usesDesktopOverlayHost ? -1 : undefined}
+        ref={historyForwardRef}
+        tabIndex={usesPortaledTopControls ? -1 : undefined}
         title={t(navigationMessages.historyForwardShortcut, {
           shortcut: forwardShortcut,
         })}

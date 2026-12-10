@@ -52,7 +52,12 @@ function isElementVisibleInShell(
   element: HTMLElement,
   shell: HTMLElement,
 ): boolean {
-  if (element.hasAttribute("disabled") || element.hasAttribute("hidden")) {
+  if (
+    element.hasAttribute("disabled") ||
+    ("disabled" in element &&
+      Boolean((element as HTMLButtonElement).disabled)) ||
+    element.hasAttribute("hidden")
+  ) {
     return false;
   }
   let current: HTMLElement | null = element;
@@ -77,20 +82,21 @@ function isElementVisibleInShell(
 /**
  * Partitions visible tabbable elements inside `.app-shell` around the visual
  * focus anchor (immediately after `.app-primary-navigation`), excluding the
- * portaled toggle itself.
+ * portaled topbar control(s) themselves.
  */
 export function partitionShellTabbablesAroundAnchor(
   shell: HTMLElement,
   anchor: HTMLElement,
-  toggle: HTMLElement,
+  excluded: HTMLElement | readonly HTMLElement[],
 ): { afterAnchor: HTMLElement[]; beforeAnchor: HTMLElement[] } {
+  const excludedSet = new Set(Array.isArray(excluded) ? excluded : [excluded]);
   const beforeAnchor: HTMLElement[] = [];
   const afterAnchor: HTMLElement[] = [];
   const candidates = Array.from(
     shell.querySelectorAll<HTMLElement>(TABBABLE_SELECTOR),
   );
   for (const candidate of candidates) {
-    if (candidate === toggle || candidate === anchor) continue;
+    if (excludedSet.has(candidate) || candidate === anchor) continue;
     if (candidate.tabIndex < 0) continue;
     if (
       candidate.closest(
@@ -118,20 +124,38 @@ export function partitionShellTabbablesAroundAnchor(
 }
 
 /**
- * Restores WCAG 2.1 SC 2.4.3 visual keyboard Tab order for the portaled
- * `[data-testid="chat-list-toggle"]` button while keeping its DOM node inside
- * `.app-shell > .app-shell-top-controls` (after all drag bars so Chromium's
- * DOM-order `-webkit-app-region: drag` pass never covers it).
+ * Restores WCAG 2.1 SC 2.4.3 visual keyboard Tab order for portaled topbar
+ * controls (sidebar toggle + Back/Forward navigation buttons) right after
+ * `.app-primary-navigation` while keeping their DOM nodes in `.app-shell`'s
+ * trailing overlay or browser topbar container.
  */
 export function useChatListToggleFocusBridge({
   anchorRef,
+  controlRefs,
   enabled,
   toggleRef,
 }: {
   anchorRef: RefObject<HTMLElement | null>;
+  /**
+   * Ordered refs for the portaled topbar control group bridged at `anchorRef`.
+   * Defaults to `[toggleRef]` when omitted so single-toggle callers stay intact.
+   */
+  controlRefs?: readonly RefObject<HTMLElement | null>[];
   enabled: boolean;
-  toggleRef: RefObject<HTMLButtonElement | null>;
+  toggleRef?: RefObject<HTMLButtonElement | null>;
 }): void {
+  const readBridgeTargets = useEffectEvent(() => {
+    const refs = controlRefs ?? (toggleRef ? [toggleRef] : []);
+    const unique: HTMLElement[] = [];
+    for (const ref of refs) {
+      const node = ref.current;
+      if (node && !unique.includes(node)) {
+        unique.push(node);
+      }
+    }
+    return { anchor: anchorRef.current, rawControls: unique };
+  });
+
   useEffect(() => {
     if (!enabled) return;
 
@@ -147,23 +171,27 @@ export function useChatListToggleFocusBridge({
         return;
       }
 
-      const anchor = anchorRef.current;
-      const toggle = toggleRef.current;
-      if (!anchor || !toggle) return;
+      const { anchor, rawControls } = readBridgeTargets();
+      if (!anchor || rawControls.length === 0) return;
 
       const shell =
         anchor.closest<HTMLElement>(".app-shell") ??
-        toggle.closest<HTMLElement>(".app-shell");
+        rawControls[0]!.closest<HTMLElement>(".app-shell");
       if (!shell || shell.inert || shell.hasAttribute("inert")) return;
-      if (!isElementVisibleInShell(toggle, shell)) return;
+
+      const controls = rawControls.filter((control) =>
+        isElementVisibleInShell(control, shell),
+      );
+      if (controls.length === 0) return;
 
       const active =
         document.activeElement instanceof HTMLElement
           ? document.activeElement
           : null;
       if (!active || !shell.contains(active)) return;
+      const activeIndex = controls.indexOf(active);
       if (
-        active !== toggle &&
+        activeIndex === -1 &&
         active.closest('[role="dialog"], [role="menu"], dialog[open]')
       ) {
         return;
@@ -172,7 +200,7 @@ export function useChatListToggleFocusBridge({
       const { afterAnchor, beforeAnchor } = partitionShellTabbablesAroundAnchor(
         shell,
         anchor,
-        toggle,
+        rawControls,
       );
       const lastBefore = beforeAnchor.at(-1);
       const firstAfter = afterAnchor[0];
@@ -180,30 +208,44 @@ export function useChatListToggleFocusBridge({
       if (!event.shiftKey) {
         if (lastBefore && active === lastBefore) {
           event.preventDefault();
-          toggle.focus();
+          controls[0]!.focus();
           return;
         }
-        if (active === toggle && firstAfter) {
-          event.preventDefault();
-          firstAfter.focus();
+        if (activeIndex >= 0) {
+          if (activeIndex < controls.length - 1) {
+            event.preventDefault();
+            controls[activeIndex + 1]!.focus();
+            return;
+          }
+          if (firstAfter) {
+            event.preventDefault();
+            firstAfter.focus();
+          }
         }
         return;
       }
 
       if (firstAfter && active === firstAfter) {
         event.preventDefault();
-        toggle.focus();
+        controls.at(-1)!.focus();
         return;
       }
-      if (active === toggle && lastBefore) {
-        event.preventDefault();
-        lastBefore.focus();
+      if (activeIndex >= 0) {
+        if (activeIndex > 0) {
+          event.preventDefault();
+          controls[activeIndex - 1]!.focus();
+          return;
+        }
+        if (lastBefore) {
+          event.preventDefault();
+          lastBefore.focus();
+        }
       }
     }
 
     document.addEventListener("keydown", onKeyDown, true);
     return () => document.removeEventListener("keydown", onKeyDown, true);
-  }, [anchorRef, enabled, toggleRef]);
+  }, [enabled]);
 }
 
 /**

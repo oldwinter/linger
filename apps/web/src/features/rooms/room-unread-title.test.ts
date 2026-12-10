@@ -3,8 +3,11 @@ import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { translate } from "@/i18n/language";
 
 import {
+  composeWindowTitle,
+  resolveShellPageTitle,
   roomWindowTitle,
   unreadTitleLabel,
   useRoomWindowTitle,
@@ -67,26 +70,128 @@ describe("unread title label", () => {
   });
 });
 
+describe("route-aware window title resolution", () => {
+  const sampleRooms: TeamHubRoomListItem[] = [
+    room({ id: "room-all", name: "all" }),
+    room({
+      direct_peer: {
+        display_name: "Codex",
+        id: "actor-codex",
+        kind: "agent",
+        tenant_id: "tenant-northstar",
+      },
+      id: "room-dm-codex",
+      kind: "direct",
+      name: "dm-codex",
+    }),
+  ];
+
+  it("resolves active group and direct Room names and falls back while loading", () => {
+    expect(
+      resolveShellPageTitle({
+        activeRoomId: "room-all",
+        pathname: "/t/tenant-northstar/rooms/room-all/chat",
+        rooms: sampleRooms,
+        t: translate,
+      }),
+    ).toBe("all");
+    expect(
+      resolveShellPageTitle({
+        activeRoomId: "room-dm-codex",
+        pathname: "/t/tenant-northstar/rooms/room-dm-codex/chat",
+        rooms: sampleRooms,
+        t: translate,
+      }),
+    ).toBe("Codex");
+    expect(
+      resolveShellPageTitle({
+        activeRoomId: "room-unknown",
+        pathname: "/t/tenant-northstar/rooms/room-unknown/chat",
+        rooms: undefined,
+        t: translate,
+      }),
+    ).toBe("Messages");
+    expect(
+      resolveShellPageTitle({
+        pathname: "/t/tenant-northstar/rooms",
+        rooms: sampleRooms,
+        t: translate,
+      }),
+    ).toBe("Messages");
+    expect(
+      resolveShellPageTitle({
+        activeRoomId: "catch-up",
+        pathname: "/t/tenant-northstar/rooms/catch-up",
+        rooms: sampleRooms,
+        t: translate,
+      }),
+    ).toBe("Catch up");
+  });
+
+  it.each([
+    ["/t/tenant-northstar/library", "Library"],
+    ["/t/tenant-northstar/library/life-alchemy", "Library"],
+    ["/t/tenant-northstar/library/wiki", "Wiki"],
+    ["/t/tenant-northstar/library/wiki/projects", "Wiki"],
+    ["/t/tenant-northstar/wiki-preview", "Wiki"],
+    ["/t/tenant-northstar/documents/doc-1", "Document"],
+    ["/t/tenant-northstar/moments", "Moments"],
+    ["/t/tenant-northstar/ideas", "Ideas"],
+    ["/t/tenant-northstar/goals", "Goals"],
+    ["/t/tenant-northstar/dashboard", "Dashboard"],
+    ["/t/tenant-northstar/dashboard/wi-1", "Dashboard"],
+    ["/t/tenant-northstar/apps", "Connectors"],
+    ["/t/tenant-northstar/settings/general", "Settings"],
+    ["/t/tenant-northstar/briefing", "Bot FM & Briefing"],
+    ["/t/tenant-northstar/studio", "Live Studio"],
+    ["/t/tenant-northstar", null],
+  ])("maps %s to %s", (pathname, expected) => {
+    expect(
+      resolveShellPageTitle({ pathname, rooms: sampleRooms, t: translate }),
+    ).toBe(expected);
+  });
+
+  it("composes page and space titles cleanly", () => {
+    expect(composeWindowTitle("all", "Jenny's space")).toBe(
+      "all · Jenny's space",
+    );
+    expect(composeWindowTitle(null, "Jenny's space")).toBe("Jenny's space");
+    expect(composeWindowTitle("   ", "Jenny's space")).toBe("Jenny's space");
+    expect(composeWindowTitle("Jenny's space", "Jenny's space")).toBe(
+      "Jenny's space",
+    );
+  });
+});
+
 describe("useRoomWindowTitle", () => {
-  it("prefixes unread activity and restores the mount-time title", () => {
+  it("prefixes unread activity, updates with pageTitle, and restores the mount-time title", () => {
     const initialProps: {
+      pageTitle?: string | null;
       rooms: readonly TeamHubRoomListItem[] | undefined;
-    } = { rooms: undefined };
+    } = { pageTitle: undefined, rooms: undefined };
     const { rerender, unmount } = renderHook(
-      ({ rooms }: { rooms: readonly TeamHubRoomListItem[] | undefined }) =>
-        useRoomWindowTitle({ baseTitle: "Jenny's space", rooms }),
+      ({
+        pageTitle,
+        rooms,
+      }: {
+        pageTitle?: string | null;
+        rooms: readonly TeamHubRoomListItem[] | undefined;
+      }) =>
+        useRoomWindowTitle({ baseTitle: "Jenny's space", pageTitle, rooms }),
       { initialProps },
     );
 
     expect(document.title).toBe("Jenny's space");
 
-    rerender({ rooms: [room({ unread_message_count: 2 })] });
-    expect(document.title).toBe("(2) Jenny's space");
+    rerender({ pageTitle: "all", rooms: [room({ unread_message_count: 2 })] });
+    expect(document.title).toBe("(2) all · Jenny's space");
 
-    rerender({ rooms: [room({ unread_message_count: 0 })] });
-    expect(document.title).toBe("Jenny's space");
+    rerender({ pageTitle: "Wiki", rooms: [room({ unread_message_count: 0 })] });
+    expect(document.title).toBe("Wiki · Jenny's space");
 
-    rerender({ rooms: [room({ unread_message_count: 1 })] });
+    rerender({ pageTitle: null, rooms: [room({ unread_message_count: 1 })] });
+    expect(document.title).toBe("(1) Jenny's space");
+
     unmount();
     expect(document.title).toBe("Linger");
   });

@@ -1,7 +1,8 @@
-import { CoinsDollarIcon, CpuIcon } from "@hugeicons/core-free-icons";
+import { CoinsDollarIcon } from "@hugeicons/core-free-icons";
 
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
+import { StatusPill } from "@/components/ui/status-pill";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
@@ -121,16 +122,17 @@ export function SavingsCockpitCard({
               {formatUsdAmount(snapshot?.month_saved_usd ?? 0)}
             </span>
             <span
-              className="inline-flex items-center gap-1 rounded-full bg-(--app-status-success-surface) px-2.5 py-0.5 text-xs font-medium tabular-nums text-app-success"
+              className="inline-flex tabular-nums"
               data-savings-tokens="true"
             >
-              <Icon icon={CpuIcon} size={12} />
-              {t(m.savingsTokensOffloaded, {
-                tokens: formatTokenVolume(
-                  snapshot?.total_saved_tokens ?? 0,
-                  tokenUnit,
-                ),
-              })}
+              <StatusPill tone="success">
+                {t(m.savingsTokensOffloaded, {
+                  tokens: formatTokenVolume(
+                    snapshot?.total_saved_tokens ?? 0,
+                    tokenUnit,
+                  ),
+                })}
+              </StatusPill>
             </span>
           </div>
         </div>

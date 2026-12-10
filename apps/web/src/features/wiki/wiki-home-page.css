@@ -251,21 +251,25 @@
   justify-content: space-between;
   gap: 12px;
   padding: 10px 14px;
-  border: 1px dashed #cbbba1;
+  border: 1px dashed var(--app-border-strong);
   border-radius: var(--app-card-radius);
-  background: #faf6ee;
-  color: #1a1816;
+  background: color-mix(
+    in srgb,
+    var(--app-surface) 60%,
+    var(--app-surface-soft)
+  );
+  color: var(--app-ink);
   text-decoration: none;
   transition:
     background-color 0.15s ease,
     border-color 0.15s ease;
 }
 .wiki-alchemy-teaser:hover {
-  background: #f4ede0;
-  border-color: #b4a184;
+  background: var(--app-surface-soft);
+  border-color: var(--app-border-interactive);
 }
 .wiki-alchemy-teaser:focus-visible {
-  outline: 2px solid var(--app-focus, #8a5a10);
+  outline: 2px solid var(--app-focus);
   outline-offset: 2px;
 }
 .wiki-alchemy-teaser-title {
@@ -273,61 +277,55 @@
   font-size: 13px;
   font-weight: 600;
   line-height: 1.35;
-  color: #1a1816;
+  color: var(--app-ink);
 }
 .wiki-alchemy-teaser-sub {
   display: block;
   margin-top: 2px;
   font-size: 12px;
   line-height: 1.4;
-  color: #5c5347;
+  color: var(--app-muted);
 }
 [data-theme="dark"] .wiki-alchemy-teaser {
-  border-color: #4a4239;
-  background: #1e1c1a;
-  color: #f2efe9;
+  background: var(--app-surface);
 }
 [data-theme="dark"] .wiki-alchemy-teaser:hover {
-  background: #262320;
-  border-color: #63584c;
-}
-[data-theme="dark"] .wiki-alchemy-teaser-title {
-  color: #f2efe9;
-}
-[data-theme="dark"] .wiki-alchemy-teaser-sub {
-  color: #b5aca0;
+  background: var(--app-surface-soft);
 }
 
-/* Warm archival paper (Light: #FAF6EE / #1A1816 = 16.4:1)
-   Warm charcoal letterpress (Town Dark: #1E1C1A / #F2EFE9 = 14.8:1) */
+/* Warm archival paper surfaces delegating to Town semantic tokens so Light
+   (editorial ivory paper) and Town Dark (warm obsidian letterpress) stay in sync. */
 .life-alchemy-page {
-  --la-paper: #faf6ee;
-  --la-paper-back: #f3ecdf;
-  --la-desk-notch: var(--app-canvas, #fcfcf9);
-  --la-ink: #1a1816;
-  --la-muted: #5c5347;
-  --la-border: #cbbba1;
-  --la-border-strong: #a7967a;
-  --la-pill-bg: #efe8da;
-  --la-pill-ink: #383128;
-  --la-accent-bg: #f1e3cc;
-  --la-accent-ink: #6a4208;
-  --la-btn-primary-bg: #1a1816;
-  --la-btn-primary-ink: #faf6ee;
-  --la-btn-primary-hover: #302c28;
-  --la-warn-bg: #fdf1df;
-  --la-warn-border: #c58a2d;
-  --la-warn-ink: #6e4406;
-  --la-danger-ink: #a61f16;
-  --la-success-ink: #1c5737;
-  --la-shadow:
-    0 8px 22px rgba(26, 24, 22, 0.08), 0 1px 2px rgba(26, 24, 22, 0.06);
-  --la-stamp-paper: #5c5347;
-  --la-stamp-compass: #2b4b7c;
-  --la-stamp-lantern: #8a5a10;
-  --la-stamp-sprout: #255b3d;
-  --la-stamp-archive: #47525e;
-  --la-stamp-spark: #9a3b26;
+  --la-paper: color-mix(
+    in srgb,
+    var(--app-surface) 60%,
+    var(--app-surface-soft)
+  );
+  --la-paper-back: var(--app-surface-soft);
+  --la-desk-notch: var(--app-canvas);
+  --la-ink: var(--app-ink);
+  --la-muted: var(--app-muted);
+  --la-border: var(--app-border-strong);
+  --la-border-strong: var(--app-border-interactive);
+  --la-pill-bg: var(--app-status-neutral-surface);
+  --la-pill-ink: var(--app-status-neutral-text);
+  --la-accent-bg: var(--app-status-warning-surface);
+  --la-accent-ink: var(--app-status-warning-text);
+  --la-btn-primary-bg: var(--app-action);
+  --la-btn-primary-ink: var(--app-action-foreground);
+  --la-btn-primary-hover: var(--app-action-hover);
+  --la-warn-bg: var(--app-status-warning-surface);
+  --la-warn-border: var(--app-status-warning-border);
+  --la-warn-ink: var(--app-status-warning-text);
+  --la-danger-ink: var(--app-status-danger-text);
+  --la-success-ink: var(--app-status-success-text);
+  --la-shadow: var(--town-shadow-md);
+  --la-stamp-paper: var(--app-muted);
+  --la-stamp-compass: var(--town-bluebell-700);
+  --la-stamp-lantern: var(--town-acorn-700);
+  --la-stamp-sprout: var(--town-lake-700);
+  --la-stamp-archive: var(--town-rain-700);
+  --la-stamp-spark: var(--town-sun-700);
   display: flex;
   flex-direction: column;
   gap: 22px;
@@ -335,32 +333,8 @@
 }
 
 [data-theme="dark"] .life-alchemy-page {
-  --la-paper: #1e1c1a;
-  --la-paper-back: #25221f;
-  --la-desk-notch: var(--app-canvas, #161614);
-  --la-ink: #f2efe9;
-  --la-muted: #b5aca0;
-  --la-border: #474038;
-  --la-border-strong: #685e52;
-  --la-pill-bg: #2c2824;
-  --la-pill-ink: #e2dbd0;
-  --la-accent-bg: #362d20;
-  --la-accent-ink: #e7be77;
-  --la-btn-primary-bg: #f2efe9;
-  --la-btn-primary-ink: #1a1816;
-  --la-btn-primary-hover: #dfd9ce;
-  --la-warn-bg: #332818;
-  --la-warn-border: #9a6c24;
-  --la-warn-ink: #f0c97e;
-  --la-danger-ink: #f5958c;
-  --la-success-ink: #82cca2;
-  --la-shadow: 0 10px 26px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.28);
-  --la-stamp-paper: #b5aca0;
-  --la-stamp-compass: #8eb4e6;
-  --la-stamp-lantern: #e2b565;
-  --la-stamp-sprout: #7bc49a;
-  --la-stamp-archive: #a9b4c0;
-  --la-stamp-spark: #e68f75;
+  --la-paper: var(--app-surface);
+  --la-paper-back: var(--app-surface-soft);
 }
 
 .life-alchemy-toolbar {

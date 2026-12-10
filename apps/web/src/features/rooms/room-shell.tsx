@@ -97,7 +97,7 @@ import { TeamHubEventSync } from "./event-sync";
 import { useAnotherMeArrival } from "./another-me-arrived";
 import { useAnotherMeNotifications } from "./another-me-notifications";
 import { useRoomMentionNotifications } from "./room-mention-notifications";
-import { useRoomWindowTitle } from "./room-unread-title";
+import { resolveShellPageTitle, useRoomWindowTitle } from "./room-unread-title";
 import { useReturnToArrivedRoom } from "./use-return-to-arrived-room";
 import { clearDismissedBackgroundFailure } from "./chat/chat-notice-dismissal";
 import { requireRoomRouteParam } from "./room-route-params";
@@ -163,6 +163,7 @@ function RoomShellReady({
 }) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const location = useLocation();
   const t = useT();
   const roomsQuery = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const { data: identity } = useSuspenseQuery(
@@ -289,8 +290,16 @@ function RoomShellReady({
       }),
     [queryClient, tenantId],
   );
+  const spaceTitle = t(navigationMessages.space, { name: spaceOwnerName });
+  const pageTitle = resolveShellPageTitle({
+    activeRoomId,
+    pathname: location.pathname,
+    rooms: roomsQuery.data?.items,
+    t,
+  });
   useRoomWindowTitle({
-    baseTitle: t(navigationMessages.space, { name: spaceOwnerName }),
+    baseTitle: spaceTitle,
+    pageTitle,
     rooms: roomsQuery.data?.items,
   });
   useReturnToArrivedRoom({

@@ -139,6 +139,7 @@ export function PrimaryNavCustomizerDialog({
       footer={
         <div className="flex w-full items-center justify-between gap-2">
           <Button
+            className="rounded-lg"
             data-voice-risk="confirm"
             disabled={isDefault}
             onClick={onReset}
@@ -148,7 +149,12 @@ export function PrimaryNavCustomizerDialog({
             <Icon icon={RefreshIcon} size={14} />
             <span>{t(m.resetDefaultOrder)}</span>
           </Button>
-          <Button onClick={onClose} size="compact" tone="primary">
+          <Button
+            className="rounded-lg"
+            onClick={onClose}
+            size="compact"
+            tone="primary"
+          >
             {t(m.done)}
           </Button>
         </div>

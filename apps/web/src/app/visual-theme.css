@@ -8,11 +8,11 @@
   --town-popover: 0 0% 100%;
   --town-primary: 60 8% 9.4%;
   --town-primary-foreground: 0 0% 100%;
-  --town-secondary: 240 4.8% 95.9%;
+  --town-secondary: 60 16% 95%;
   --town-secondary-foreground: 53 7% 23.7%;
   --town-muted: 60 16% 95%;
   --town-muted-foreground: 55 6% 42.5%;
-  --town-accent: 240 4.8% 95.9%;
+  --town-accent: 60 16% 95%;
   --town-accent-foreground: 60 8% 9.4%;
   --town-destructive: 14 89% 41%;
   --town-destructive-foreground: 0 0% 100%;
@@ -27,7 +27,7 @@
   --town-sidebar: 75 23% 96.5%;
   --town-sidebar-foreground: 60 8% 9.4%;
   --town-sidebar-muted: 70 15% 92%;
-  --town-sidebar-border: 240 6% 90%;
+  --town-sidebar-border: 72 10% 90%;
   --town-highlight: 207 95% 40%;
   --town-button-accent: 208 54% 35%;
   --town-comment-amber: 45 93% 47%;
