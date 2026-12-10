@@ -977,6 +977,29 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-actions": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Install, uninstall, download, remove, cancel, start, or stop a local non-LLM multimodal engine or model.
+     * @description Only the Computer owner may manage non-LLM multimodal engines (oMLX, mflux, mlx-video) and weights (Qwen3-Embedding-0.6B, Qwen3-Reranker-0.6B, FLUX.2 Klein 4B, Z-Image-Turbo, Wan2.1-T2V-1.3B) on an online Local Computer.
+     */
+    post: operations["actOnLocalComputerMultimodal"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models": {
     parameters: {
       query?: never;
@@ -9130,14 +9153,112 @@ export interface components {
       exclusive_active: boolean;
       queued_waiters: number;
     };
+    /** @description Live progress of one active multimodal engine install or model download job. */
+    LocalMultimodalJobStatus: {
+      id: string;
+      action: string;
+      /** @enum {string} */
+      status: "running" | "completed" | "failed";
+      phase: string;
+      message?: string;
+      /** Format: int64 */
+      done_bytes?: number;
+      /** Format: int64 */
+      total_bytes?: number;
+      /** Format: int64 */
+      bytes_per_second?: number;
+      source?: string;
+      started_at?: string;
+    };
+    /** @description Structured terminal error recorded on one multimodal engine or model. */
+    LocalMultimodalError: {
+      code: string;
+      message: string;
+    };
+    /** @description Managed or externally detected non-LLM local inference engine (oMLX, mflux, mlx-video). */
+    LocalMultimodalEngineView: {
+      /** @enum {string} */
+      id: "omlx" | "mflux" | "mlx-video";
+      name: string;
+      /** @enum {string} */
+      modality: "retrieval" | "image" | "video";
+      /** @enum {string} */
+      state: "absent" | "installing" | "installed" | "uninstalling" | "failed";
+      /** @enum {string} */
+      origin: "none" | "managed" | "external";
+      installed: boolean;
+      running: boolean;
+      can_install: boolean;
+      can_uninstall: boolean;
+      supports_service_control: boolean;
+      version?: string;
+      install_hint?: string;
+      job?: components["schemas"]["LocalMultimodalJobStatus"];
+      error?: components["schemas"]["LocalMultimodalError"];
+    };
+    /** @description Curated non-LLM local multimodal model managed by the companion package. */
+    LocalMultimodalModelView: {
+      id: string;
+      name: string;
+      /** @enum {string} */
+      engine: "omlx" | "mflux" | "mlx-video";
+      /** @enum {string} */
+      modality: "retrieval" | "image" | "video";
+      role: string;
+      license: string;
+      quantization: string;
+      repo_id: string;
+      /** Format: int64 */
+      estimated_disk_bytes: number;
+      /** Format: int64 */
+      estimated_peak_bytes: number;
+      /** Format: int64 */
+      disk_bytes: number;
+      /** @enum {string} */
+      state: "absent" | "downloading" | "installed" | "removing" | "failed";
+      /** @enum {string} */
+      origin: "none" | "managed" | "external";
+      installed: boolean;
+      can_download: boolean;
+      can_remove: boolean;
+      resident: boolean;
+      supports_edit: boolean;
+      requires_exclusive_lease: boolean;
+      job?: components["schemas"]["LocalMultimodalJobStatus"];
+      error?: components["schemas"]["LocalMultimodalError"];
+    };
     /** @description Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer. */
     LocalMultimodalStatusView: {
       computer_id: components["schemas"]["Id"];
       online: boolean;
       available: boolean;
+      management_available?: boolean;
+      platform_supported?: boolean;
       image?: components["schemas"]["LocalMultimodalImageStatus"];
       video?: components["schemas"]["LocalMultimodalVideoStatus"];
       arbiter?: components["schemas"]["LocalMultimodalArbiterStatus"];
+      engines?: components["schemas"]["LocalMultimodalEngineView"][];
+      models?: components["schemas"]["LocalMultimodalModelView"][];
+    };
+    /** @description Owner-initiated install, uninstall, download, remove, cancel, start, or stop command for a non-LLM multimodal engine or model. */
+    LocalMultimodalActionRequest: {
+      /** @enum {string} */
+      target_type: "engine" | "model";
+      target_id: string;
+      /** @enum {string} */
+      action:
+        | "install"
+        | "uninstall"
+        | "download"
+        | "remove"
+        | "cancel"
+        | "start"
+        | "stop";
+    };
+    /** @description Result of a local multimodal engine or model management command along with the latest status snapshot. */
+    LocalMultimodalActionResponse: {
+      accepted: boolean;
+      status: components["schemas"]["LocalMultimodalStatusView"];
     };
     LocalModelGpu: {
       index: number;
@@ -19946,6 +20067,40 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  actOnLocalComputerMultimodal: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalMultimodalActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Action accepted or completed with refreshed multimodal status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalMultimodalActionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
     };
   };

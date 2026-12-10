@@ -1621,6 +1621,290 @@ components:
         active_model:
           type: string
           maxLength: 128
+    LocalMultimodalJobStatus:
+      description: Live progress of one active multimodal engine install or model download job.
+      type: object
+      additionalProperties: false
+      required: [id, action, status, phase]
+      properties:
+        id:
+          type: string
+          maxLength: 64
+        action:
+          type: string
+          maxLength: 32
+        status:
+          type: string
+          enum: [running, completed, failed]
+          x-enum-varnames:
+            [
+              LocalMultimodalJobStatusStatusRunning,
+              LocalMultimodalJobStatusStatusCompleted,
+              LocalMultimodalJobStatusStatusFailed,
+            ]
+        phase:
+          type: string
+          maxLength: 64
+        message:
+          type: string
+          maxLength: 256
+        done_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        total_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        bytes_per_second:
+          type: integer
+          format: int64
+          minimum: 0
+        source:
+          type: string
+          maxLength: 64
+        started_at:
+          type: string
+          maxLength: 64
+    LocalMultimodalError:
+      description: Structured terminal error recorded on one multimodal engine or model.
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          maxLength: 64
+        message:
+          type: string
+          maxLength: 512
+    LocalMultimodalEngineView:
+      description: Managed or externally detected non-LLM local inference engine (oMLX, mflux, mlx-video).
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - modality
+        - state
+        - origin
+        - installed
+        - running
+        - can_install
+        - can_uninstall
+        - supports_service_control
+      properties:
+        id:
+          type: string
+          enum: [omlx, mflux, mlx-video]
+          x-enum-varnames:
+            [
+              LocalMultimodalEngineViewIdOmlx,
+              LocalMultimodalEngineViewIdMflux,
+              LocalMultimodalEngineViewIdMlxVideo,
+            ]
+        name:
+          type: string
+          maxLength: 64
+        modality:
+          type: string
+          enum: [retrieval, image, video]
+          x-enum-varnames:
+            [
+              LocalMultimodalEngineViewModalityRetrieval,
+              LocalMultimodalEngineViewModalityImage,
+              LocalMultimodalEngineViewModalityVideo,
+            ]
+        state:
+          type: string
+          enum: [absent, installing, installed, uninstalling, failed]
+          x-enum-varnames:
+            [
+              LocalMultimodalEngineViewStateAbsent,
+              LocalMultimodalEngineViewStateInstalling,
+              LocalMultimodalEngineViewStateInstalled,
+              LocalMultimodalEngineViewStateUninstalling,
+              LocalMultimodalEngineViewStateFailed,
+            ]
+        origin:
+          type: string
+          enum: [none, managed, external]
+          x-enum-varnames:
+            [
+              LocalMultimodalEngineViewOriginNone,
+              LocalMultimodalEngineViewOriginManaged,
+              LocalMultimodalEngineViewOriginExternal,
+            ]
+        installed:
+          type: boolean
+        running:
+          type: boolean
+        can_install:
+          type: boolean
+        can_uninstall:
+          type: boolean
+        supports_service_control:
+          type: boolean
+        version:
+          type: string
+          maxLength: 64
+        install_hint:
+          type: string
+          maxLength: 512
+        job:
+          $ref: "#/components/schemas/LocalMultimodalJobStatus"
+        error:
+          $ref: "#/components/schemas/LocalMultimodalError"
+    LocalMultimodalModelView:
+      description: Curated non-LLM local multimodal model managed by the companion package.
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - engine
+        - modality
+        - role
+        - license
+        - quantization
+        - repo_id
+        - estimated_disk_bytes
+        - estimated_peak_bytes
+        - disk_bytes
+        - state
+        - origin
+        - installed
+        - can_download
+        - can_remove
+        - resident
+        - supports_edit
+        - requires_exclusive_lease
+      properties:
+        id:
+          type: string
+          maxLength: 64
+        name:
+          type: string
+          maxLength: 128
+        engine:
+          type: string
+          enum: [omlx, mflux, mlx-video]
+          x-enum-varnames:
+            [
+              LocalMultimodalModelViewEngineOmlx,
+              LocalMultimodalModelViewEngineMflux,
+              LocalMultimodalModelViewEngineMlxVideo,
+            ]
+        modality:
+          type: string
+          enum: [retrieval, image, video]
+          x-enum-varnames:
+            [
+              LocalMultimodalModelViewModalityRetrieval,
+              LocalMultimodalModelViewModalityImage,
+              LocalMultimodalModelViewModalityVideo,
+            ]
+        role:
+          type: string
+          maxLength: 64
+        license:
+          type: string
+          maxLength: 64
+        quantization:
+          type: string
+          maxLength: 64
+        repo_id:
+          type: string
+          maxLength: 256
+        estimated_disk_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        estimated_peak_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        disk_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        state:
+          type: string
+          enum: [absent, downloading, installed, removing, failed]
+          x-enum-varnames:
+            [
+              LocalMultimodalModelViewStateAbsent,
+              LocalMultimodalModelViewStateDownloading,
+              LocalMultimodalModelViewStateInstalled,
+              LocalMultimodalModelViewStateRemoving,
+              LocalMultimodalModelViewStateFailed,
+            ]
+        origin:
+          type: string
+          enum: [none, managed, external]
+          x-enum-varnames:
+            [
+              LocalMultimodalModelViewOriginNone,
+              LocalMultimodalModelViewOriginManaged,
+              LocalMultimodalModelViewOriginExternal,
+            ]
+        installed:
+          type: boolean
+        can_download:
+          type: boolean
+        can_remove:
+          type: boolean
+        resident:
+          type: boolean
+        supports_edit:
+          type: boolean
+        requires_exclusive_lease:
+          type: boolean
+        job:
+          $ref: "#/components/schemas/LocalMultimodalJobStatus"
+        error:
+          $ref: "#/components/schemas/LocalMultimodalError"
+    LocalMultimodalActionRequest:
+      description: Owner-initiated install, uninstall, download, remove, cancel, start, or stop command for a non-LLM multimodal engine or model.
+      type: object
+      additionalProperties: false
+      required: [target_type, target_id, action]
+      properties:
+        target_type:
+          type: string
+          enum: [engine, model]
+          x-enum-varnames:
+            [
+              LocalMultimodalActionRequestTargetTypeEngine,
+              LocalMultimodalActionRequestTargetTypeModel,
+            ]
+        target_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        action:
+          type: string
+          enum: [install, uninstall, download, remove, cancel, start, stop]
+          x-enum-varnames:
+            [
+              LocalMultimodalActionRequestActionInstall,
+              LocalMultimodalActionRequestActionUninstall,
+              LocalMultimodalActionRequestActionDownload,
+              LocalMultimodalActionRequestActionRemove,
+              LocalMultimodalActionRequestActionCancel,
+              LocalMultimodalActionRequestActionStart,
+              LocalMultimodalActionRequestActionStop,
+            ]
+    LocalMultimodalActionResponse:
+      description: Result of a local multimodal engine or model management command along with the latest status snapshot.
+      type: object
+      additionalProperties: false
+      required: [accepted, status]
+      properties:
+        accepted:
+          type: boolean
+        status:
+          $ref: "#/components/schemas/LocalMultimodalStatusView"
     LocalMultimodalStatusView:
       description: >-
         Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter
@@ -1635,9 +1919,23 @@ components:
           type: boolean
         available:
           type: boolean
+        management_available:
+          type: boolean
+        platform_supported:
+          type: boolean
         image:
           $ref: "#/components/schemas/LocalMultimodalImageStatus"
         video:
           $ref: "#/components/schemas/LocalMultimodalVideoStatus"
         arbiter:
           $ref: "#/components/schemas/LocalMultimodalArbiterStatus"
+        engines:
+          type: array
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/LocalMultimodalEngineView"
+        models:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/LocalMultimodalModelView"

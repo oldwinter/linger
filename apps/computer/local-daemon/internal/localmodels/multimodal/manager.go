@@ -1,0 +1,727 @@
+package multimodal
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	localmodelsmultimodal "github.com/simplexai-labs/linger/localmodels-multimodal"
+)
+
+const (
+	defaultManagerStatusTimeout      = 10 * time.Second
+	defaultManagerSyncActionTimeout  = 30 * time.Second
+	defaultManagerAsyncAckTimeout    = 15 * time.Second
+	maxManagerStdoutBytes            = 1 << 20
+	maxManagerEventLineBytes         = 256 << 10
+	defaultManagerGracefulStopPeriod = 3 * time.Second
+)
+
+// ManagerActionError represents a structured refusal or failure from the
+// companion multimodal engine/model manager.
+type ManagerActionError struct {
+	Code    string
+	Message string
+}
+
+func (e *ManagerActionError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if strings.TrimSpace(e.Message) != "" {
+		return e.Message
+	}
+	return e.Code
+}
+
+// ManagerPlatform describes host platform capability for Apple Silicon MLX workloads.
+type ManagerPlatform struct {
+	OS           string `json:"os"`
+	Arch         string `json:"arch"`
+	AppleSilicon bool   `json:"apple_silicon"`
+	Supported    bool   `json:"supported"`
+}
+
+// ManagerJobInfo describes an active install or download background job.
+type ManagerJobInfo struct {
+	ID             string `json:"id"`
+	Action         string `json:"action"`
+	Status         string `json:"status"`
+	Phase          string `json:"phase"`
+	Message        string `json:"message,omitempty"`
+	DoneBytes      int64  `json:"done_bytes,omitempty"`
+	TotalBytes     int64  `json:"total_bytes,omitempty"`
+	BytesPerSecond int64  `json:"bytes_per_second,omitempty"`
+	Source         string `json:"source,omitempty"`
+	StartedAt      string `json:"started_at,omitempty"`
+}
+
+// ManagerErrorInfo describes a structured terminal failure on an engine or model.
+type ManagerErrorInfo struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// ManagedEngineStatus reports the installation and runtime status of one non-LLM engine.
+type ManagedEngineStatus struct {
+	ID                     string            `json:"id"`
+	Name                   string            `json:"name"`
+	Modality               string            `json:"modality"`
+	State                  string            `json:"state"`
+	Origin                 string            `json:"origin"`
+	Installed              bool              `json:"installed"`
+	Running                bool              `json:"running"`
+	CanInstall             bool              `json:"can_install"`
+	CanUninstall           bool              `json:"can_uninstall"`
+	SupportsServiceControl bool              `json:"supports_service_control"`
+	BinaryPath             string            `json:"binary_path,omitempty"`
+	ManagedBinDir          string            `json:"managed_bin_dir,omitempty"`
+	Version                string            `json:"version,omitempty"`
+	PackageSpec            string            `json:"package_spec,omitempty"`
+	InstallHint            string            `json:"install_hint,omitempty"`
+	Description            string            `json:"description,omitempty"`
+	Job                    *ManagerJobInfo   `json:"job,omitempty"`
+	Error                  *ManagerErrorInfo `json:"error,omitempty"`
+}
+
+// ManagedModelStatus reports the download and storage status of one non-LLM model.
+type ManagedModelStatus struct {
+	ID                     string            `json:"id"`
+	Name                   string            `json:"name"`
+	Engine                 string            `json:"engine"`
+	Modality               string            `json:"modality"`
+	Role                   string            `json:"role"`
+	License                string            `json:"license"`
+	Quantization           string            `json:"quantization"`
+	RepoID                 string            `json:"repo_id"`
+	EstimatedDiskBytes     int64             `json:"estimated_disk_bytes"`
+	EstimatedPeakBytes     int64             `json:"estimated_peak_bytes"`
+	DiskBytes              int64             `json:"disk_bytes"`
+	LocalPath              string            `json:"local_path,omitempty"`
+	State                  string            `json:"state"`
+	Origin                 string            `json:"origin"`
+	Installed              bool              `json:"installed"`
+	CanDownload            bool              `json:"can_download"`
+	CanRemove              bool              `json:"can_remove"`
+	Resident               bool              `json:"resident"`
+	SupportsEdit           bool              `json:"supports_edit"`
+	RequiresExclusiveLease bool              `json:"requires_exclusive_lease"`
+	Description            string            `json:"description,omitempty"`
+	Job                    *ManagerJobInfo   `json:"job,omitempty"`
+	Error                  *ManagerErrorInfo `json:"error,omitempty"`
+}
+
+// ManagerStatus is the JSON document returned by `localmodels_multimodal status --json`.
+type ManagerStatus struct {
+	Schema     string                `json:"schema"`
+	Version    string                `json:"version"`
+	ObservedAt string                `json:"observed_at"`
+	Platform   ManagerPlatform       `json:"platform"`
+	Engines    []ManagedEngineStatus `json:"engines"`
+	Models     []ManagedModelStatus  `json:"models"`
+}
+
+// ManagerActionRequest describes one owner-initiated non-LLM engine or model mutation.
+type ManagerActionRequest struct {
+	TargetType string `json:"target_type"`
+	TargetID   string `json:"target_id"`
+	Action     string `json:"action"`
+}
+
+// ManagerConfig configures the Go wrapper around the embedded companion Python package.
+type ManagerConfig struct {
+	StateDirectory           string
+	BaseDirectory            string
+	ToolsDirectory           string
+	OMLXModelDir             string
+	PythonPath               string
+	ModuleDirectory          string
+	HomeDirectory            string
+	ExtraPathDirs            []string
+	Region                   string
+	HFEndpoint               string
+	AllowUnsupportedPlatform bool
+	OnOMLXServiceControl     func(ctx context.Context, action string) error
+	OMLXRunningProbe         func() bool
+}
+
+// Manager executes non-LLM multimodal engine and model management commands via
+// the companion `localmodels_multimodal` package.
+type Manager struct {
+	cfg            ManagerConfig
+	stateDir       string
+	baseDir        string
+	toolsDir       string
+	omlxModelDir   string
+	extraPathDirs  []string
+	pythonPath     string
+	moduleDir      string
+	extractOnce    sync.Once
+	extractErr     error
+	mu             sync.Mutex
+	closed         bool
+	activeChildren map[*exec.Cmd]struct{}
+}
+
+// NewManager constructs a multimodal package manager rooted under cfg.StateDirectory.
+func NewManager(cfg ManagerConfig) (*Manager, error) {
+	stateDir := strings.TrimSpace(cfg.StateDirectory)
+	if stateDir == "" {
+		return nil, errors.New("multimodal manager requires state directory")
+	}
+	cleanState := filepath.Clean(stateDir)
+	baseDir := strings.TrimSpace(cfg.BaseDirectory)
+	if baseDir == "" {
+		baseDir = filepath.Join(cleanState, "local-models", "models")
+	} else {
+		baseDir = filepath.Clean(baseDir)
+	}
+	toolsDir := strings.TrimSpace(cfg.ToolsDirectory)
+	if toolsDir == "" {
+		toolsDir = filepath.Join(cleanState, "local-models", "tools")
+	} else {
+		toolsDir = filepath.Clean(toolsDir)
+	}
+	omlxModelDir := strings.TrimSpace(cfg.OMLXModelDir)
+	if omlxModelDir == "" {
+		omlxModelDir = filepath.Join(cleanState, "local-models", "omlx", "models")
+	} else {
+		omlxModelDir = filepath.Clean(omlxModelDir)
+	}
+	return &Manager{
+		cfg:            cfg,
+		stateDir:       cleanState,
+		baseDir:        baseDir,
+		toolsDir:       toolsDir,
+		omlxModelDir:   omlxModelDir,
+		extraPathDirs:  dedupeCleanDirs(append(append([]string(nil), cfg.ExtraPathDirs...), DefaultUserBinDirs()...)),
+		pythonPath:     strings.TrimSpace(cfg.PythonPath),
+		moduleDir:      strings.TrimSpace(cfg.ModuleDirectory),
+		activeChildren: make(map[*exec.Cmd]struct{}),
+	}, nil
+}
+
+// BaseDirectory returns the root directory where managed multimodal weights live.
+func (m *Manager) BaseDirectory() string {
+	if m == nil {
+		return ""
+	}
+	return m.baseDir
+}
+
+// ToolsDirectory returns the root directory where isolated engine venvs live.
+func (m *Manager) ToolsDirectory() string {
+	if m == nil {
+		return ""
+	}
+	return m.toolsDir
+}
+
+// OMLXModelDirectory returns the managed oMLX model directory.
+func (m *Manager) OMLXModelDirectory() string {
+	if m == nil {
+		return ""
+	}
+	return m.omlxModelDir
+}
+
+// ManagedBinDirs returns the isolated bin directories for all supported engines
+// so MFluxAdapter, WanVideoAdapter, and oMLX discovery find newly installed
+// engines immediately without restarting the Daemon.
+func (m *Manager) ManagedBinDirs() []string {
+	if m == nil || m.toolsDir == "" {
+		return nil
+	}
+	binSubdir := "bin"
+	if runtime.GOOS == "windows" {
+		binSubdir = "Scripts"
+	}
+	return []string{
+		filepath.Join(m.toolsDir, "multimodal", "omlx", "venv", binSubdir),
+		filepath.Join(m.toolsDir, "multimodal", "mflux", "venv", binSubdir),
+		filepath.Join(m.toolsDir, "multimodal", "mlx-video", "venv", binSubdir),
+	}
+}
+
+func (m *Manager) resolvePython() (string, error) {
+	if m.pythonPath != "" {
+		if isExecutableFile(m.pythonPath) {
+			return m.pythonPath, nil
+		}
+		if resolved, err := LookPathWithFallback(m.pythonPath, m.extraPathDirs); err == nil {
+			return resolved, nil
+		}
+	}
+	for _, candidate := range []string{"python3", "python"} {
+		if resolved, err := LookPathWithFallback(candidate, m.extraPathDirs); err == nil {
+			return resolved, nil
+		}
+	}
+	return "", &ManagerActionError{
+		Code:    "PYTHON_NOT_FOUND",
+		Message: "Python 3 is required to manage local multimodal engines and models.",
+	}
+}
+
+func (m *Manager) resolveModuleDir() (string, error) {
+	if m.moduleDir != "" {
+		return m.moduleDir, nil
+	}
+	m.extractOnce.Do(func() {
+		extracted, err := localmodelsmultimodal.EnsureExtracted(m.stateDir)
+		if err != nil {
+			m.extractErr = err
+			return
+		}
+		m.moduleDir = extracted
+	})
+	if m.extractErr != nil {
+		return "", m.extractErr
+	}
+	return m.moduleDir, nil
+}
+
+func (m *Manager) commonArgs() []string {
+	args := []string{
+		"--base-dir", m.baseDir,
+		"--state-dir", m.stateDir,
+		"--tools-dir", m.toolsDir,
+		"--omlx-model-dir", m.omlxModelDir,
+	}
+	if home := strings.TrimSpace(m.cfg.HomeDirectory); home != "" {
+		args = append(args, "--home-dir", home)
+	}
+	for _, dir := range m.extraPathDirs {
+		if strings.TrimSpace(dir) != "" {
+			args = append(args, "--extra-path-dir", dir)
+		}
+	}
+	if m.cfg.AllowUnsupportedPlatform {
+		args = append(args, "--allow-unsupported-platform")
+	}
+	return args
+}
+
+func (m *Manager) buildCommand(ctx context.Context, subArgs []string) (*exec.Cmd, error) {
+	py, err := m.resolvePython()
+	if err != nil {
+		return nil, err
+	}
+	modDir, err := m.resolveModuleDir()
+	if err != nil {
+		return nil, err
+	}
+	argv := make([]string, 0, 5+len(subArgs))
+	argv = append(argv, "-P", "-s", "-m", "localmodels_multimodal")
+	argv = append(argv, subArgs...)
+	cmd := exec.CommandContext(ctx, py, argv...)
+	cmd.Dir = modDir
+	extraEnv := []string{
+		"PYTHONNOUSERSITE=1",
+		"PYTHONDONTWRITEBYTECODE=1",
+		"PYTHONUTF8=1",
+		"PYTHONIOENCODING=utf-8",
+	}
+	if region := strings.TrimSpace(m.cfg.Region); region != "" {
+		extraEnv = append(extraEnv, "SIMPLEX_REGION="+region)
+	}
+	for _, key := range []string{
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
+		"SIMPLEX_REGION", "SIMPLEX_REGION_FILE", "UV_DEFAULT_INDEX", "PIP_INDEX_URL",
+	} {
+		if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+			extraEnv = append(extraEnv, key+"="+val)
+		}
+	}
+	env := buildIsolatedCLIEnv(os.Environ(), extraEnv, py, m.extraPathDirs)
+	// Append PYTHONPATH explicitly after buildIsolatedCLIEnv (which strips
+	// untrusted host PYTHONPATH) pointing strictly at our extracted package dir.
+	env = append(env, "PYTHONPATH="+modDir)
+	cmd.Env = env
+	process.Prepare(cmd)
+	return cmd, nil
+}
+
+// Status probes all non-LLM multimodal engines and models via the companion package.
+func (m *Manager) Status(ctx context.Context) (ManagerStatus, error) {
+	if m == nil {
+		return ManagerStatus{}, errors.New("multimodal manager is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	callCtx, cancel := context.WithTimeout(ctx, defaultManagerStatusTimeout)
+	defer cancel()
+
+	args := append([]string{"status"}, m.commonArgs()...)
+	args = append(args, "--json")
+	cmd, err := m.buildCommand(callCtx, args)
+	if err != nil {
+		return ManagerStatus{}, err
+	}
+	var stdout bytes.Buffer
+	var stderr boundedOutputBuffer
+	stderr.limit = maxCapturedCLIOutputBytes
+	cmd.Stdout = &limitedWriter{buf: &stdout, limit: maxManagerStdoutBytes}
+	cmd.Stderr = &stderr
+
+	if err := process.Start(cmd); err != nil {
+		return ManagerStatus{}, fmt.Errorf("start multimodal status: %w", err)
+	}
+	waitErr := cmd.Wait()
+	process.Release(cmd)
+	if waitErr != nil {
+		return ManagerStatus{}, fmt.Errorf("multimodal status failed: %s", formatCLIExitError(waitErr, stderr.String()))
+	}
+
+	var doc ManagerStatus
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		return ManagerStatus{}, fmt.Errorf("decode multimodal status: %w", err)
+	}
+	if m.cfg.OMLXRunningProbe != nil {
+		running := m.cfg.OMLXRunningProbe()
+		for i := range doc.Engines {
+			if doc.Engines[i].ID == "omlx" {
+				doc.Engines[i].Running = running
+			}
+		}
+	}
+	return doc, nil
+}
+
+// ValidateActionRequest verifies target_type, target_id, and action against the allowlist.
+func ValidateActionRequest(req ManagerActionRequest) (ManagerActionRequest, error) {
+	norm := ManagerActionRequest{
+		TargetType: strings.ToLower(strings.TrimSpace(req.TargetType)),
+		TargetID:   strings.TrimSpace(req.TargetID),
+		Action:     strings.ToLower(strings.TrimSpace(req.Action)),
+	}
+	switch norm.TargetType {
+	case "engine":
+		switch norm.TargetID {
+		case "omlx", "mflux", "mlx-video":
+		default:
+			return ManagerActionRequest{}, &ManagerActionError{
+				Code:    "ENGINE_UNKNOWN",
+				Message: fmt.Sprintf("Unsupported multimodal engine: %q", norm.TargetID),
+			}
+		}
+		switch norm.Action {
+		case "install", "uninstall", "cancel":
+		case "start", "stop":
+			if norm.TargetID != "omlx" {
+				return ManagerActionRequest{}, &ManagerActionError{
+					Code:    "ACTION_UNSUPPORTED",
+					Message: fmt.Sprintf("Engine %q runs on demand and does not support %s", norm.TargetID, norm.Action),
+				}
+			}
+		default:
+			return ManagerActionRequest{}, &ManagerActionError{
+				Code:    "ACTION_UNSUPPORTED",
+				Message: fmt.Sprintf("Unsupported engine action: %q", norm.Action),
+			}
+		}
+	case "model":
+		switch norm.TargetID {
+		case "qwen3-embedding-0.6b", "qwen3-reranker-0.6b", "flux2-klein-4b", "z-image-turbo", "wan2.1-t2v-1.3b":
+		default:
+			return ManagerActionRequest{}, &ManagerActionError{
+				Code:    "MODEL_UNKNOWN",
+				Message: fmt.Sprintf("Unsupported multimodal model: %q", norm.TargetID),
+			}
+		}
+		switch norm.Action {
+		case "download", "remove", "cancel":
+		default:
+			return ManagerActionRequest{}, &ManagerActionError{
+				Code:    "ACTION_UNSUPPORTED",
+				Message: fmt.Sprintf("Unsupported model action: %q", norm.Action),
+			}
+		}
+	default:
+		return ManagerActionRequest{}, &ManagerActionError{
+			Code:    "INVALID_TARGET",
+			Message: "target_type must be \"engine\" or \"model\"",
+		}
+	}
+	return norm, nil
+}
+
+// Act validates and executes one engine or model management action. Long-running
+// actions (`engine install`, `model download`) start in the background and return
+// as soon as the companion tool emits its first progress or result event.
+func (m *Manager) Act(ctx context.Context, rawReq ManagerActionRequest) (ManagerStatus, error) {
+	if m == nil {
+		return ManagerStatus{}, &ManagerActionError{
+			Code:    "MANAGER_UNAVAILABLE",
+			Message: "Multimodal package manager is not configured on this computer.",
+		}
+	}
+	req, err := ValidateActionRequest(rawReq)
+	if err != nil {
+		return ManagerStatus{}, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	if req.TargetType == "engine" && (req.Action == "start" || req.Action == "stop") {
+		if m.cfg.OnOMLXServiceControl == nil {
+			return ManagerStatus{}, &ManagerActionError{
+				Code:    "SERVICE_CONTROL_UNAVAILABLE",
+				Message: "oMLX lifecycle control is not wired on this computer.",
+			}
+		}
+		if err := m.cfg.OnOMLXServiceControl(ctx, req.Action); err != nil {
+			var actionErr *ManagerActionError
+			if errors.As(err, &actionErr) {
+				return ManagerStatus{}, actionErr
+			}
+			return ManagerStatus{}, &ManagerActionError{
+				Code:    "ENGINE_CONTROL_FAILED",
+				Message: err.Error(),
+			}
+		}
+		return m.Status(ctx)
+	}
+
+	isAsync := (req.TargetType == "engine" && req.Action == "install") ||
+		(req.TargetType == "model" && req.Action == "download")
+	if isAsync {
+		if err := m.startAsyncAction(ctx, req); err != nil {
+			return ManagerStatus{}, err
+		}
+		return m.Status(ctx)
+	}
+	if err := m.runSyncAction(ctx, req); err != nil {
+		return ManagerStatus{}, err
+	}
+	return m.Status(ctx)
+}
+
+func (m *Manager) runSyncAction(ctx context.Context, req ManagerActionRequest) error {
+	callCtx, cancel := context.WithTimeout(ctx, defaultManagerSyncActionTimeout)
+	defer cancel()
+
+	args := []string{req.TargetType, req.Action, req.TargetID}
+	args = append(args, m.commonArgs()...)
+	args = append(args, "--json")
+
+	cmd, err := m.buildCommand(callCtx, args)
+	if err != nil {
+		return err
+	}
+	var stdout bytes.Buffer
+	var stderr boundedOutputBuffer
+	stderr.limit = maxCapturedCLIOutputBytes
+	cmd.Stdout = &limitedWriter{buf: &stdout, limit: maxManagerStdoutBytes}
+	cmd.Stderr = &stderr
+
+	if err := process.Start(cmd); err != nil {
+		return &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
+	}
+	waitErr := cmd.Wait()
+	process.Release(cmd)
+
+	var resp struct {
+		OK      bool   `json:"ok"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if jsonErr := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &resp); jsonErr == nil && !resp.OK && resp.Code != "" {
+		return &ManagerActionError{Code: resp.Code, Message: resp.Message}
+	}
+	if waitErr != nil {
+		return &ManagerActionError{
+			Code:    "ACTION_FAILED",
+			Message: formatCLIExitError(waitErr, stderr.String()),
+		}
+	}
+	return nil
+}
+
+func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest) error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Multimodal manager is shutting down."}
+	}
+	m.mu.Unlock()
+
+	args := []string{req.TargetType, req.Action, req.TargetID}
+	args = append(args, m.commonArgs()...)
+	if req.TargetType == "model" && req.Action == "download" {
+		if region := strings.TrimSpace(m.cfg.Region); region != "" {
+			args = append(args, "--region", region)
+		}
+		if endpoint := strings.TrimSpace(m.cfg.HFEndpoint); endpoint != "" {
+			args = append(args, "--hf-endpoint", endpoint)
+		}
+	}
+	args = append(args, "--jsonl")
+
+	cmd, err := m.buildCommand(context.Background(), args)
+	if err != nil {
+		return err
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
+	}
+	var stderr boundedOutputBuffer
+	stderr.limit = maxCapturedCLIOutputBytes
+	cmd.Stderr = &stderr
+
+	if err := process.Start(cmd); err != nil {
+		return &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = process.Signal(cmd, syscall.SIGTERM)
+		_ = cmd.Wait()
+		process.Release(cmd)
+		return &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Multimodal manager is shutting down."}
+	}
+	m.activeChildren[cmd] = struct{}{}
+	m.mu.Unlock()
+
+	type firstEvent struct {
+		event   string
+		code    string
+		message string
+		eof     bool
+	}
+	ackCh := make(chan firstEvent, 1)
+
+	go func() {
+		scanner := bufio.NewScanner(stdoutPipe)
+		scanner.Buffer(make([]byte, 4096), maxManagerEventLineBytes)
+		sentAck := false
+		for scanner.Scan() {
+			line := bytes.TrimSpace(scanner.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			var ev struct {
+				Event   string `json:"event"`
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			}
+			if jsonErr := json.Unmarshal(line, &ev); jsonErr == nil && !sentAck {
+				sentAck = true
+				ackCh <- firstEvent{event: ev.Event, code: ev.Code, message: ev.Message}
+			}
+		}
+		if !sentAck {
+			ackCh <- firstEvent{eof: true}
+		}
+		_, _ = io.Copy(io.Discard, stdoutPipe)
+		waitErr := cmd.Wait()
+		process.Release(cmd)
+		m.mu.Lock()
+		delete(m.activeChildren, cmd)
+		m.mu.Unlock()
+		if waitErr != nil {
+			slog.Debug("local_media.multimodal_job_exited", "target_type", req.TargetType, "target_id", req.TargetID, "action", req.Action, "error", waitErr)
+		}
+	}()
+
+	ackTimer := time.NewTimer(defaultManagerAsyncAckTimeout)
+	defer ackTimer.Stop()
+
+	select {
+	case ev := <-ackCh:
+		if ev.eof {
+			msg := strings.TrimSpace(stderr.String())
+			if msg == "" {
+				msg = "Multimodal worker exited before reporting status."
+			}
+			return &ManagerActionError{Code: "ACTION_FAILED", Message: msg}
+		}
+		if ev.event == "error" {
+			code := strings.TrimSpace(ev.code)
+			if code == "" {
+				code = "ACTION_FAILED"
+			}
+			return &ManagerActionError{Code: code, Message: ev.message}
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-ackTimer.C:
+		// Worker is running in background (e.g. slow venv creation); let status polling observe it.
+		return nil
+	}
+}
+
+// Close terminates any active background install/download subprocesses launched by this Manager.
+func (m *Manager) Close(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	m.closed = true
+	children := make([]*exec.Cmd, 0, len(m.activeChildren))
+	for cmd := range m.activeChildren {
+		children = append(children, cmd)
+	}
+	m.mu.Unlock()
+
+	for _, cmd := range children {
+		_ = process.Signal(cmd, syscall.SIGTERM)
+	}
+	deadline := time.Now().Add(defaultManagerGracefulStopPeriod)
+	if ctx != nil {
+		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+			deadline = d
+		}
+	}
+	for time.Now().Before(deadline) {
+		m.mu.Lock()
+		remaining := len(m.activeChildren)
+		m.mu.Unlock()
+		if remaining == 0 {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	m.mu.Lock()
+	for cmd := range m.activeChildren {
+		_ = process.Signal(cmd, syscall.SIGKILL)
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+type limitedWriter struct {
+	buf   *bytes.Buffer
+	limit int
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	rem := w.limit - w.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			_, _ = w.buf.Write(p)
+		} else {
+			_, _ = w.buf.Write(p[:rem])
+		}
+	}
+	return len(p), nil
+}

@@ -23,6 +23,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 func newLocalAiLabTestApp(nodeServicesURL, token string) *App {
@@ -1051,6 +1052,192 @@ func TestGetLocalComputerMultimodalStatusLiveOfflineAndAuth(t *testing.T) {
 	bobSession := localAiTestSessionFor("account_bob", "actor_bob", "tenant_space")
 	c, rec = localAiTestContextWithSession(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_online/local-models/multimodal-status", nil, params, bobSession)
 	application.getLocalComputerMultimodalStatus(c)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-owner status=%d want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestActOnLocalComputerMultimodalAndManagedProjection(t *testing.T) {
+	var lastAction string
+	var lastPayload map[string]any
+	var returnConflict atomic.Bool
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		lastAction, _ = req["action"].(string)
+		lastPayload, _ = req["payload"].(map[string]any)
+
+		if returnConflict.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "EXTERNAL_ENGINE_UNMANAGED",
+					"message": "oMLX is installed externally.",
+				},
+			})
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"result": map[string]any{
+				"accepted": true,
+				"status": map[string]any{
+					"available":            true,
+					"installed":            false,
+					"running":              false,
+					"attached":             false,
+					"management_available": true,
+					"platform_supported":   true,
+					"managed_engines": []map[string]any{
+						{
+							"id":                       "mflux",
+							"name":                     "mflux",
+							"modality":                 "image",
+							"state":                    "installing",
+							"origin":                   "none",
+							"installed":                false,
+							"running":                  false,
+							"can_install":              false,
+							"can_uninstall":            false,
+							"supports_service_control": false,
+							"job": map[string]any{
+								"id":      "eng-1",
+								"action":  "install",
+								"status":  "running",
+								"phase":   "install",
+								"message": "Installing mflux via uv",
+							},
+						},
+					},
+					"managed_models": []map[string]any{
+						{
+							"id":                       "flux2-klein-4b",
+							"name":                     "FLUX.2 Klein 4B",
+							"engine":                   "mflux",
+							"modality":                 "image",
+							"role":                     "image_generation",
+							"license":                  "Apache-2.0",
+							"quantization":             "4-bit MLX",
+							"repo_id":                  "mflux-community/flux2-klein-4b-mflux-q4",
+							"estimated_disk_bytes":     4617089843,
+							"estimated_peak_bytes":     11274289152,
+							"disk_bytes":               0,
+							"state":                    "absent",
+							"origin":                   "none",
+							"installed":                false,
+							"can_download":             true,
+							"can_remove":               false,
+							"resident":                 false,
+							"supports_edit":            true,
+							"requires_exclusive_lease": false,
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "secret-token")
+	now := time.Now().UTC()
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_online": {
+			ComputerID: "comp_online",
+			Status:     "online",
+			LastSeenAt: &now,
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+		"comp_offline": {
+			ComputerID: "comp_offline",
+			Status:     "offline",
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+	}, "account_alice")
+
+	params := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_online"}}
+
+	// 1. Valid engine install dispatches local_media_manage and projects managed engines/models.
+	c, rec := localAiTestContext(
+		http.MethodPost,
+		"/v0/tenants/tenant_space/local-computers/comp_online/local-models/multimodal-actions",
+		map[string]any{"target_type": "engine", "target_id": "mflux", "action": "install"},
+		params,
+	)
+	application.actOnLocalComputerMultimodal(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("install status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if lastAction != "local_media_manage" || lastPayload["target_id"] != "mflux" {
+		t.Fatalf("unexpected upstream dispatch action=%q payload=%+v", lastAction, lastPayload)
+	}
+	var resp httpapi.LocalMultimodalActionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if !resp.Accepted || resp.Status.ManagementAvailable == nil || !*resp.Status.ManagementAvailable {
+		t.Fatalf("expected accepted=true management_available=true, got %+v", resp)
+	}
+	if resp.Status.Engines == nil || len(*resp.Status.Engines) != 1 || (*resp.Status.Engines)[0].State != httpapi.LocalMultimodalEngineViewStateInstalling {
+		t.Fatalf("unexpected projected engines: %+v", resp.Status.Engines)
+	}
+	if resp.Status.Models == nil || len(*resp.Status.Models) != 1 || (*resp.Status.Models)[0].Id != "flux2-klein-4b" {
+		t.Fatalf("unexpected projected models: %+v", resp.Status.Models)
+	}
+
+	// 2. Invalid target or action returns 400 without calling upstream.
+	c, rec = localAiTestContext(
+		http.MethodPost,
+		"/v0/tenants/tenant_space/local-computers/comp_online/local-models/multimodal-actions",
+		map[string]any{"target_type": "model", "target_id": "wan2.1-14b", "action": "download"},
+		params,
+	)
+	application.actOnLocalComputerMultimodal(c)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid target status=%d want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 3. Upstream conflict maps cleanly to 409.
+	returnConflict.Store(true)
+	c, rec = localAiTestContext(
+		http.MethodPost,
+		"/v0/tenants/tenant_space/local-computers/comp_online/local-models/multimodal-actions",
+		map[string]any{"target_type": "engine", "target_id": "omlx", "action": "uninstall"},
+		params,
+	)
+	application.actOnLocalComputerMultimodal(c)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("conflict status=%d want 409 (body=%s)", rec.Code, rec.Body.String())
+	}
+	returnConflict.Store(false)
+
+	// 4. Offline computer returns 503.
+	offlineParams := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_offline"}}
+	c, rec = localAiTestContext(
+		http.MethodPost,
+		"/v0/tenants/tenant_space/local-computers/comp_offline/local-models/multimodal-actions",
+		map[string]any{"target_type": "engine", "target_id": "mflux", "action": "install"},
+		offlineParams,
+	)
+	application.actOnLocalComputerMultimodal(c)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("offline status=%d want 503 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 5. Non-owner is forbidden (403).
+	bobSession := localAiTestSessionFor("account_bob", "actor_bob", "tenant_space")
+	c, rec = localAiTestContextWithSession(
+		http.MethodPost,
+		"/v0/tenants/tenant_space/local-computers/comp_online/local-models/multimodal-actions",
+		map[string]any{"target_type": "engine", "target_id": "mflux", "action": "install"},
+		params,
+		bobSession,
+	)
+	application.actOnLocalComputerMultimodal(c)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("non-owner status=%d want 403 (body=%s)", rec.Code, rec.Body.String())
 	}

@@ -94,8 +94,14 @@ type LocalMediaOptions struct {
 	Arbiter             *multimodal.MemoryArbiter
 	MFlux               *multimodal.MFluxAdapter
 	WanVideo            *multimodal.WanVideoAdapter
+	Manager             *multimodal.Manager
 	ExtraPathDirs       []string
 	StateDirectory      string
+	BaseDirectory       string
+	ToolsDirectory      string
+	PythonPath          string
+	OMLXRunningProbe    func() bool
+	OnOMLXControl       func(ctx context.Context, action string) error
 	ListenAddress       string
 	BearerToken         string
 	MaxCachedBytes      int
@@ -105,12 +111,16 @@ type LocalMediaOptions struct {
 }
 
 // LocalMediaService owns 24 GiB multimodal arbitration, on-demand mflux image
-// generation, exclusive Wan2.1 local video generation, bounded artifact
-// caching, and an owner-authenticated loopback HTTP gateway.
+// generation, exclusive Wan2.1 local video generation, companion non-LLM
+// engine/model package management, bounded artifact caching, and an
+// owner-authenticated loopback HTTP gateway.
 type LocalMediaService struct {
 	arbiter             *multimodal.MemoryArbiter
 	mflux               *multimodal.MFluxAdapter
 	wanVideo            *multimodal.WanVideoAdapter
+	manager             *multimodal.Manager
+	omlxRunningProbe    func() bool
+	onOMLXControl       func(ctx context.Context, action string) error
 	stateDirectory      string
 	listenAddress       string
 	bearerToken         string
@@ -153,12 +163,37 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 		})
 	}
 	extraPathDirs := append(slices.Clone(opts.ExtraPathDirs), multimodal.DefaultUserBinDirs()...)
+	manager := opts.Manager
+	if manager == nil && strings.TrimSpace(opts.StateDirectory) != "" {
+		mgr, mgrErr := multimodal.NewManager(multimodal.ManagerConfig{
+			StateDirectory:       opts.StateDirectory,
+			BaseDirectory:        opts.BaseDirectory,
+			ToolsDirectory:       opts.ToolsDirectory,
+			PythonPath:           opts.PythonPath,
+			ExtraPathDirs:        extraPathDirs,
+			OMLXRunningProbe:     opts.OMLXRunningProbe,
+			OnOMLXServiceControl: opts.OnOMLXControl,
+		})
+		if mgrErr != nil {
+			slog.Warn("local_media.manager_init_failed", "error", mgrErr)
+		} else {
+			manager = mgr
+		}
+	}
+	modelBaseDir := strings.TrimSpace(opts.BaseDirectory)
+	if manager != nil {
+		extraPathDirs = append(slices.Clone(manager.ManagedBinDirs()), extraPathDirs...)
+		if modelBaseDir == "" {
+			modelBaseDir = manager.BaseDirectory()
+		}
+	}
 	mflux := opts.MFlux
 	if mflux == nil {
 		var err error
 		mflux, err = multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
 			BinaryPath:    strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_MFLUX_BIN")),
 			ExtraPathDirs: extraPathDirs,
+			ModelBaseDir:  modelBaseDir,
 			Arbiter:       arbiter,
 		})
 		if err != nil {
@@ -171,6 +206,7 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 		wanVideo, err = multimodal.NewWanVideoAdapter(multimodal.WanVideoConfig{
 			BinaryPath:    strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_WAN_BIN")),
 			ModelDir:      strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_WAN_MODEL_DIR")),
+			ModelBaseDir:  modelBaseDir,
 			ExtraPathDirs: extraPathDirs,
 			Arbiter:       arbiter,
 		})
@@ -217,6 +253,9 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 		arbiter:             arbiter,
 		mflux:               mflux,
 		wanVideo:            wanVideo,
+		manager:             manager,
+		omlxRunningProbe:    opts.OMLXRunningProbe,
+		onOMLXControl:       opts.OnOMLXControl,
 		stateDirectory:      strings.TrimSpace(opts.StateDirectory),
 		listenAddress:       listenAddr,
 		bearerToken:         token,
@@ -349,33 +388,57 @@ func (s *LocalMediaService) BearerToken() string {
 	return s.bearerToken
 }
 
+// SetOMLXController wires live oMLX running status and start/stop control after
+// daemon startup initializes both LocalMediaService and OMLXBackend.
+func (s *LocalMediaService) SetOMLXController(
+	runningProbe func() bool,
+	controlFn func(ctx context.Context, action string) error,
+) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.omlxRunningProbe = runningProbe
+	s.onOMLXControl = controlFn
+	s.mu.Unlock()
+}
+
 // StatusPayload returns a lightweight JSON-friendly summary of local media
-// presets, mflux/Wan2.1 installation state, and 24 GiB MemoryArbiter state
-// suitable for control-plane frames (< 4 KiB).
+// presets, mflux/Wan2.1 installation state, companion package engine/model
+// status, and 24 GiB MemoryArbiter state suitable for control-plane frames.
 func (s *LocalMediaService) StatusPayload() map[string]any {
+	return s.StatusPayloadContext(context.Background())
+}
+
+// StatusPayloadContext returns the live local multimodal status payload using ctx.
+func (s *LocalMediaService) StatusPayloadContext(ctx context.Context) map[string]any {
 	if s == nil {
 		return map[string]any{
-			"available":    false,
-			"installed":    false,
-			"models":       multimodal.BuiltinImagePresets(),
-			"video_models": multimodal.BuiltinVideoPresets(),
+			"available":            false,
+			"installed":            false,
+			"management_available": false,
+			"platform_supported":   false,
+			"models":               multimodal.BuiltinImagePresets(),
+			"video_models":         multimodal.BuiltinVideoPresets(),
 		}
 	}
 	mf := s.mflux.Status()
 	wv := s.wanVideo.Status()
 	arb := s.arbiter.Status()
-	return map[string]any{
-		"available":           true,
-		"installed":           mf.Installed,
-		"install_hint":        mf.InstallHint,
-		"running":             mf.Running,
-		"attached":            mf.Attached,
-		"active_model":        mf.ActiveModel,
-		"idle_ttl_seconds":    mf.IdleTTLSeconds,
-		"preset_availability": mf.PresetAvailability,
-		"gateway_url":         s.GatewayURL(),
-		"arbiter":             arb,
-		"models":              mf.Presets,
+	payload := map[string]any{
+		"available":            true,
+		"installed":            mf.Installed,
+		"install_hint":         mf.InstallHint,
+		"running":              mf.Running,
+		"attached":             mf.Attached,
+		"active_model":         mf.ActiveModel,
+		"idle_ttl_seconds":     mf.IdleTTLSeconds,
+		"preset_availability":  mf.PresetAvailability,
+		"gateway_url":          s.GatewayURL(),
+		"arbiter":              arb,
+		"models":               mf.Presets,
+		"management_available": false,
+		"platform_supported":   runtime.GOOS == "darwin" && runtime.GOARCH == "arm64",
 		"video": map[string]any{
 			"installed":    wv.Installed,
 			"install_hint": wv.InstallHint,
@@ -386,6 +449,95 @@ func (s *LocalMediaService) StatusPayload() map[string]any {
 		},
 		"video_models": wv.Presets,
 	}
+	if s.manager != nil {
+		if mgrStatus, err := s.manager.Status(ctx); err == nil {
+			s.overlayLiveEngineStates(&mgrStatus, mf.Running, wv.Running)
+			payload["management_available"] = true
+			payload["platform_supported"] = mgrStatus.Platform.Supported
+			payload["managed_engines"] = mgrStatus.Engines
+			payload["managed_models"] = mgrStatus.Models
+		} else {
+			slog.Debug("local_media.manager_status_failed", "error", err)
+		}
+	}
+	return payload
+}
+
+func (s *LocalMediaService) overlayLiveEngineStates(
+	status *multimodal.ManagerStatus,
+	mfluxRunning bool,
+	wanRunning bool,
+) {
+	if status == nil {
+		return
+	}
+	s.mu.Lock()
+	omlxProbe := s.omlxRunningProbe
+	s.mu.Unlock()
+	omlxRunning := false
+	if omlxProbe != nil {
+		omlxRunning = omlxProbe()
+	}
+	for i := range status.Engines {
+		switch status.Engines[i].ID {
+		case "omlx":
+			status.Engines[i].Running = omlxRunning
+		case "mflux":
+			status.Engines[i].Running = mfluxRunning
+		case "mlx-video":
+			status.Engines[i].Running = wanRunning
+		}
+	}
+}
+
+// Manage executes one owner-initiated non-LLM multimodal engine or model action
+// (install/uninstall/start/stop/download/remove/cancel) via the companion manager.
+func (s *LocalMediaService) Manage(ctx context.Context, rawPayload json.RawMessage) (map[string]any, error) {
+	if s == nil || s.manager == nil {
+		return nil, &multimodal.ManagerActionError{
+			Code:    "MANAGER_UNAVAILABLE",
+			Message: "Local multimodal management is not available on this computer.",
+		}
+	}
+	var req multimodal.ManagerActionRequest
+	if err := json.Unmarshal(rawPayload, &req); err != nil {
+		return nil, &multimodal.ManagerActionError{
+			Code:    "INVALID_REQUEST",
+			Message: "Invalid multimodal management payload.",
+		}
+	}
+	norm, err := multimodal.ValidateActionRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	if norm.TargetType == "engine" && (norm.Action == "start" || norm.Action == "stop") {
+		s.mu.Lock()
+		ctrlFn := s.onOMLXControl
+		s.mu.Unlock()
+		if ctrlFn != nil {
+			if err := ctrlFn(ctx, norm.Action); err != nil {
+				var mmErr *multimodal.ManagerActionError
+				if errors.As(err, &mmErr) {
+					return nil, mmErr
+				}
+				return nil, &multimodal.ManagerActionError{
+					Code:    "ENGINE_CONTROL_FAILED",
+					Message: err.Error(),
+				}
+			}
+			return map[string]any{
+				"accepted": true,
+				"status":   s.StatusPayloadContext(ctx),
+			}, nil
+		}
+	}
+	if _, err := s.manager.Act(ctx, norm); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"accepted": true,
+		"status":   s.StatusPayloadContext(ctx),
+	}, nil
 }
 
 // Close shuts down the HTTP gateway, removes the descriptor file, stops any
@@ -425,6 +577,11 @@ func (s *LocalMediaService) Close(ctx context.Context) error {
 	}
 	if s.mflux != nil {
 		if err := s.mflux.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.manager != nil {
+		if err := s.manager.Close(ctx); err != nil {
 			errs = append(errs, err)
 		}
 	}

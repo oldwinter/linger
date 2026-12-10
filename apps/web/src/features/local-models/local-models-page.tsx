@@ -107,17 +107,21 @@ import {
 import { localModelsMessages as m } from "./local-models.messages";
 import {
   actOnLocalComputerModel,
+  actOnLocalComputerMultimodal,
   invalidateOfflineComputer,
   localModelActionMutationKey,
   localModelsQueryKey,
   localModelsQueryOptions,
   localModelsRefreshMutationKey,
+  localMultimodalActionMutationKey,
+  localMultimodalStatusQueryKey,
   localMultimodalStatusQueryOptions,
   refreshLocalComputerModels,
   type LocalModelAction,
   type LocalModelActionInput,
   type LocalModelsRefreshAccepted,
   type LocalModelsView,
+  type LocalMultimodalActionRequest,
 } from "./local-models-queries";
 import {
   blockedReason,
@@ -1455,6 +1459,42 @@ function Library({
     ...localMultimodalStatusQueryOptions(client, tenantId, computerId),
     enabled: Boolean(view.available && hasUnifiedMultimodalHost(view)),
   });
+  const [multimodalError, setMultimodalError] = useState<string | null>(null);
+  const [multimodalPendingKey, setMultimodalPendingKey] = useState<
+    string | null
+  >(null);
+  const multimodalAction = useMutation({
+    mutationFn: (request: LocalMultimodalActionRequest) =>
+      actOnLocalComputerMultimodal(client, tenantId, computerId, request),
+    mutationKey: localMultimodalActionMutationKey(tenantId, computerId),
+    onError: (error) => {
+      const reason =
+        error instanceof TeamHubError && error.message.trim()
+          ? error.message.trim()
+          : null;
+      setMultimodalError(
+        reason
+          ? t(m.multimodalManageActionFailed, { reason })
+          : t(m.multimodalManageFallbackError),
+      );
+    },
+    onMutate: (request) => {
+      setMultimodalError(null);
+      setMultimodalPendingKey(`${request.target_type}:${request.target_id}`);
+    },
+    onSettled: () => {
+      setMultimodalPendingKey(null);
+      void queryClient.invalidateQueries({
+        queryKey: localMultimodalStatusQueryKey(tenantId, computerId),
+      });
+    },
+    onSuccess: (response) => {
+      queryClient.setQueryData(
+        localMultimodalStatusQueryKey(tenantId, computerId),
+        response.status,
+      );
+    },
+  });
   const find = (modelId: string) =>
     entries.find((entry) => entry.model.id === modelId);
   const mutationKey = localModelActionMutationKey(tenantId, computerId);
@@ -2201,7 +2241,12 @@ function Library({
             </section>
           ) : null}
           <MultimodalBudgetSection
+            actionError={multimodalError}
             liveStatus={multimodalStatusQuery.data}
+            offline={offline}
+            onManageAction={(request) => multimodalAction.mutate(request)}
+            pendingTargetKey={multimodalPendingKey}
+            readOnly={readOnly}
             view={view}
           />
           <div className="mt-6">

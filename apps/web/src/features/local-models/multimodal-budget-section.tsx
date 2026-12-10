@@ -1,5 +1,7 @@
 import { useMemo } from "react";
 
+import { Button } from "@/components/ui/button";
+import { FormFeedback } from "@/components/ui/form-feedback";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -7,6 +9,9 @@ import { cn } from "@/lib/cn";
 import { localModelsMessages as m } from "./local-models.messages";
 import type {
   LocalModelsView,
+  LocalMultimodalActionRequest,
+  LocalMultimodalEngineView,
+  LocalMultimodalModelView,
   LocalMultimodalStatusView,
 } from "./local-models-queries";
 import { formatGigabytes } from "./local-models-rules";
@@ -15,6 +20,8 @@ import {
   type MultimodalRuntimeLiveState,
   type MultimodalSchedulingStrategy,
 } from "./multimodal-budget";
+
+const MB = 1024 * 1024;
 
 function strategyBadgeTone(strategy: MultimodalSchedulingStrategy): string {
   switch (strategy) {
@@ -106,15 +113,449 @@ function runtimePillProps(
   };
 }
 
+function enginePillProps(
+  engine: LocalMultimodalEngineView,
+  t: Translate,
+): { className: string; label: string } {
+  if (engine.state === "installing") {
+    return {
+      className:
+        "bg-(--app-status-warning-surface) text-(--app-status-warning-text)",
+      label: t(m.multimodalEngineInstalling),
+    };
+  }
+  if (engine.state === "uninstalling") {
+    return {
+      className:
+        "bg-(--app-status-warning-surface) text-(--app-status-warning-text)",
+      label: t(m.multimodalEngineUninstalling),
+    };
+  }
+  if (engine.running) {
+    return {
+      className:
+        "bg-(--app-status-success-surface) text-(--app-status-success-text)",
+      label: t(m.multimodalEngineRunning),
+    };
+  }
+  if (engine.installed) {
+    return {
+      className:
+        "bg-(--app-status-success-surface) text-(--app-status-success-text)",
+      label:
+        engine.origin === "managed"
+          ? t(m.multimodalEngineInstalledManaged)
+          : t(m.multimodalEngineInstalledExternal),
+    };
+  }
+  if (engine.state === "failed") {
+    return {
+      className:
+        "bg-(--app-status-danger-surface) text-(--app-status-danger-text)",
+      label: t(m.multimodalEngineFailed),
+    };
+  }
+  return {
+    className: "bg-muted text-muted-foreground",
+    label: t(m.multimodalRuntimeNotInstalled),
+  };
+}
+
+function targetActionKey(
+  targetType: LocalMultimodalActionRequest["target_type"],
+  targetId: string,
+): string {
+  return `${targetType}:${targetId}`;
+}
+
+function EngineControlBar({
+  canMutate,
+  engine,
+  onManageAction,
+  pendingTargetKey,
+  t,
+}: {
+  canMutate: boolean;
+  engine: LocalMultimodalEngineView;
+  onManageAction?: (request: LocalMultimodalActionRequest) => void;
+  pendingTargetKey?: string | null;
+  t: Translate;
+}) {
+  const pill = enginePillProps(engine, t);
+  const key = targetActionKey("engine", engine.id);
+  const pending = pendingTargetKey === key;
+  const busy =
+    pending || engine.state === "installing" || engine.state === "uninstalling";
+
+  return (
+    <div
+      className="mt-2 rounded-lg border border-border/60 bg-background/60 px-2.5 py-2"
+      data-multimodal-engine={engine.id}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-medium text-foreground/90">
+            {t(m.multimodalEngineLabel, { name: engine.name })}
+          </span>
+          {engine.version ? (
+            <span className="text-[10px] tabular-nums text-muted-foreground">
+              v{engine.version}
+            </span>
+          ) : null}
+          <StrategyPill className={pill.className} label={pill.label} />
+        </div>
+
+        {canMutate && onManageAction ? (
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {engine.state === "installing" ? (
+              <Button
+                disabled={pending}
+                loading={pending}
+                onClick={() =>
+                  onManageAction({
+                    action: "cancel",
+                    target_id: engine.id,
+                    target_type: "engine",
+                  })
+                }
+                size="compact"
+                tone="subtle"
+              >
+                {t(m.multimodalActionCancel)}
+              </Button>
+            ) : null}
+
+            {!engine.installed &&
+            engine.state !== "installing" &&
+            engine.can_install ? (
+              <Button
+                disabled={busy}
+                loading={pending}
+                onClick={() =>
+                  onManageAction({
+                    action: "install",
+                    target_id: engine.id,
+                    target_type: "engine",
+                  })
+                }
+                size="compact"
+                tone="primary"
+              >
+                {engine.state === "failed"
+                  ? t(m.multimodalActionRetry)
+                  : t(m.multimodalActionInstallEngine)}
+              </Button>
+            ) : null}
+
+            {engine.installed && engine.supports_service_control ? (
+              engine.running ? (
+                engine.origin === "managed" ? (
+                  <Button
+                    disabled={busy}
+                    loading={pending}
+                    onClick={() =>
+                      onManageAction({
+                        action: "stop",
+                        target_id: engine.id,
+                        target_type: "engine",
+                      })
+                    }
+                    size="compact"
+                    tone="subtle"
+                  >
+                    {t(m.multimodalActionStopEngine)}
+                  </Button>
+                ) : null
+              ) : (
+                <Button
+                  disabled={busy}
+                  loading={pending}
+                  onClick={() =>
+                    onManageAction({
+                      action: "start",
+                      target_id: engine.id,
+                      target_type: "engine",
+                    })
+                  }
+                  size="compact"
+                  tone="secondary"
+                >
+                  {t(m.multimodalActionStartEngine)}
+                </Button>
+              )
+            ) : null}
+
+            {engine.installed && engine.can_uninstall ? (
+              <Button
+                disabled={busy}
+                loading={pending}
+                onClick={() =>
+                  onManageAction({
+                    action: "uninstall",
+                    target_id: engine.id,
+                    target_type: "engine",
+                  })
+                }
+                size="compact"
+                tone="danger"
+              >
+                {t(m.multimodalActionUninstallEngine)}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      {engine.state === "installing" && engine.job?.message ? (
+        <p className="mt-1 text-[11px] text-muted-foreground">
+          {engine.job.message}
+        </p>
+      ) : null}
+      {engine.state === "failed" && engine.error?.message ? (
+        <p className="mt-1 text-[11px] text-(--app-status-danger-text)">
+          {engine.error.message}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function ModelControlRow({
+  canMutate,
+  model,
+  onManageAction,
+  peakBytes,
+  pendingTargetKey,
+  strategy,
+  t,
+}: {
+  canMutate: boolean;
+  model: LocalMultimodalModelView;
+  onManageAction?: (request: LocalMultimodalActionRequest) => void;
+  peakBytes?: number;
+  pendingTargetKey?: string | null;
+  strategy?: MultimodalSchedulingStrategy;
+  t: Translate;
+}) {
+  const key = targetActionKey("model", model.id);
+  const pending = pendingTargetKey === key;
+  const downloading = model.state === "downloading";
+  const removing = model.state === "removing";
+  const busy = pending || downloading || removing;
+
+  const doneBytes = model.job?.done_bytes ?? 0;
+  const totalBytes = model.job?.total_bytes ?? model.estimated_disk_bytes;
+  const progressPct =
+    downloading && totalBytes > 0
+      ? Math.min(100, Math.max(0, Math.round((doneBytes / totalBytes) * 100)))
+      : 0;
+  const speedBps = model.job?.bytes_per_second ?? 0;
+  const displayDiskBytes =
+    model.installed && model.disk_bytes > 0
+      ? model.disk_bytes
+      : model.estimated_disk_bytes;
+
+  const statusPill = (() => {
+    if (downloading) {
+      return {
+        className:
+          "bg-(--app-status-warning-surface) text-(--app-status-warning-text)",
+        label:
+          progressPct > 0
+            ? t(m.multimodalModelDownloadingPercent, { percent: progressPct })
+            : t(m.multimodalModelDownloading),
+      };
+    }
+    if (removing) {
+      return {
+        className:
+          "bg-(--app-status-warning-surface) text-(--app-status-warning-text)",
+        label: t(m.multimodalModelRemoving),
+      };
+    }
+    if (model.installed) {
+      return {
+        className:
+          "bg-(--app-status-success-surface) text-(--app-status-success-text)",
+        label:
+          model.origin === "external"
+            ? t(m.multimodalModelExternal)
+            : t(m.multimodalModelInstalled),
+      };
+    }
+    if (model.state === "failed") {
+      return {
+        className:
+          "bg-(--app-status-danger-surface) text-(--app-status-danger-text)",
+        label: t(m.multimodalModelFailed),
+      };
+    }
+    return {
+      className: "bg-muted text-muted-foreground",
+      label: t(m.multimodalModelNotInstalled),
+    };
+  })();
+
+  return (
+    <li
+      className="rounded-lg border border-border/50 bg-background/40 px-2.5 py-2"
+      data-multimodal-model={model.id}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="truncate font-medium text-foreground/90">
+              {model.name}
+            </span>
+            <StrategyPill
+              className={statusPill.className}
+              label={statusPill.label}
+            />
+            {strategy ? (
+              <StrategyPill
+                className={strategyBadgeTone(strategy)}
+                label={strategyLabel(strategy, t)}
+              />
+            ) : null}
+          </div>
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[10px] tabular-nums text-muted-foreground">
+            <span>{model.quantization}</span>
+            <span aria-hidden>·</span>
+            <span>
+              {t(m.multimodalDiskSize, {
+                size: formatGigabytes(displayDiskBytes, t),
+              })}
+            </span>
+            {peakBytes ? (
+              <>
+                <span aria-hidden>·</span>
+                <span>
+                  {t(m.multimodalPeakSize, {
+                    size: formatGigabytes(peakBytes, t),
+                  })}
+                </span>
+              </>
+            ) : null}
+          </div>
+        </div>
+
+        {canMutate && onManageAction ? (
+          <div className="flex shrink-0 items-center gap-1.5">
+            {downloading ? (
+              <Button
+                disabled={pending}
+                loading={pending}
+                onClick={() =>
+                  onManageAction({
+                    action: "cancel",
+                    target_id: model.id,
+                    target_type: "model",
+                  })
+                }
+                size="compact"
+                tone="subtle"
+              >
+                {t(m.multimodalActionCancel)}
+              </Button>
+            ) : null}
+
+            {!model.installed && !downloading && model.can_download ? (
+              <Button
+                disabled={busy}
+                loading={pending}
+                onClick={() =>
+                  onManageAction({
+                    action: "download",
+                    target_id: model.id,
+                    target_type: "model",
+                  })
+                }
+                size="compact"
+                tone="secondary"
+              >
+                {model.state === "failed"
+                  ? t(m.multimodalActionRetry)
+                  : t(m.multimodalActionDownloadModel)}
+              </Button>
+            ) : null}
+
+            {model.installed && model.can_remove ? (
+              <Button
+                disabled={busy}
+                loading={pending}
+                onClick={() =>
+                  onManageAction({
+                    action: "remove",
+                    target_id: model.id,
+                    target_type: "model",
+                  })
+                }
+                size="compact"
+                tone="danger"
+              >
+                {t(m.multimodalActionRemoveModel)}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      {downloading ? (
+        <div className="mt-1.5">
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+            <div
+              className="h-full w-full origin-left rounded-full bg-primary transition-transform duration-200 motion-reduce:transition-none"
+              style={{
+                transform: `scaleX(${Math.max(0.04, progressPct / 100)})`,
+              }}
+            />
+          </div>
+          <div className="mt-1 flex items-center justify-between gap-2 text-[10px] tabular-nums text-muted-foreground">
+            <span>
+              {t(m.multimodalDownloadProgressBytes, {
+                done: formatGigabytes(doneBytes, t),
+                total: formatGigabytes(totalBytes, t),
+              })}
+            </span>
+            {speedBps > 0 ? (
+              <span>
+                {t(m.multimodalSpeedMbps, {
+                  speed: (speedBps / MB).toFixed(1),
+                })}
+              </span>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {model.state === "failed" && model.error?.message ? (
+        <p className="mt-1 text-[11px] text-(--app-status-danger-text)">
+          {model.error.message}
+        </p>
+      ) : null}
+    </li>
+  );
+}
+
 /**
- * Compact real-time unified memory multimodal budget bar and modality group
- * cards for Apple Silicon / unified-memory Computers.
+ * Real-time unified memory multimodal budget bar and interactive non-LLM
+ * engine/model management cards for Apple Silicon / unified-memory Computers.
  */
 export function MultimodalBudgetSection({
+  actionError,
   liveStatus,
+  offline = false,
+  onManageAction,
+  pendingTargetKey,
+  readOnly = false,
   view,
 }: {
+  actionError?: string | null;
   liveStatus?: LocalMultimodalStatusView | null;
+  offline?: boolean;
+  onManageAction?: (request: LocalMultimodalActionRequest) => void;
+  pendingTargetKey?: string | null;
+  readOnly?: boolean;
   view: LocalModelsView;
 }) {
   const t = useT();
@@ -129,10 +570,22 @@ export function MultimodalBudgetSection({
   const ceilingText = formatGigabytes(budget.safeCeilingBytes, t);
   const totalText = formatGigabytes(budget.totalBytes, t);
   const pinnedText = formatGigabytes(budget.pinnedBytes, t);
+  const retrievalEstText = formatGigabytes(budget.retrievalEstimatedBytes, t);
   const llmText = formatGigabytes(budget.loadedLlmBytes, t);
   const activeBurstText = formatGigabytes(budget.activeMultimodalBytes, t);
   const reserveText = formatGigabytes(budget.hostReserveBytes, t);
   const headroomText = formatGigabytes(budget.headroomBytes, t);
+
+  const canMutate = Boolean(
+    budget.managementAvailable && !offline && !readOnly && onManageAction,
+  );
+  const omlxEngine = budget.enginesById.omlx;
+  const mfluxEngine = budget.enginesById.mflux;
+  const mlxVideoEngine = budget.enginesById["mlx-video"];
+  const hasAnyInstalledImageModel = budget.imagePresets.some(
+    (preset) => budget.modelsById[preset.id]?.installed,
+  );
+  const videoModel = budget.modelsById[budget.videoPreset.id];
 
   const yieldedLabel = budget.yieldedToModality
     ? budget.yieldedModels.length > 0
@@ -144,12 +597,14 @@ export function MultimodalBudgetSection({
           modality: modalityLabel(budget.yieldedToModality, t),
         })
     : null;
-  const imageRuntimePill = budget.imageRuntime
-    ? runtimePillProps(budget.imageRuntime, t)
-    : null;
-  const videoRuntimePill = budget.videoRuntime
-    ? runtimePillProps(budget.videoRuntime, t)
-    : null;
+  const imageRuntimePill =
+    !mfluxEngine && budget.imageRuntime
+      ? runtimePillProps(budget.imageRuntime, t)
+      : null;
+  const videoRuntimePill =
+    !mlxVideoEngine && budget.videoRuntime
+      ? runtimePillProps(budget.videoRuntime, t)
+      : null;
 
   const statusTone = budget.overSafeCeiling
     ? "bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
@@ -217,6 +672,20 @@ export function MultimodalBudgetSection({
           </span>
         </div>
       </div>
+
+      {budget.managementAvailable ? (
+        <p className="mt-1 text-xs text-muted-foreground">
+          {budget.platformSupported
+            ? t(m.multimodalBudgetSubtitle)
+            : t(m.multimodalPlatformUnsupportedNote)}
+        </p>
+      ) : null}
+
+      {actionError ? (
+        <div className="mt-2.5">
+          <FormFeedback tone="danger">{actionError}</FormFeedback>
+        </div>
+      ) : null}
 
       <div className="relative mt-3">
         <div
@@ -311,16 +780,61 @@ export function MultimodalBudgetSection({
               {t(m.multimodalGroupResidentTitle)}
             </span>
             <StrategyPill
-              className={strategyBadgeTone("coexist")}
-              label={strategyLabel("coexist", t)}
+              className={
+                budget.retrievalActive
+                  ? strategyBadgeTone("coexist")
+                  : "bg-muted text-muted-foreground"
+              }
+              label={
+                budget.retrievalActive
+                  ? strategyLabel("coexist", t)
+                  : t(m.multimodalStrategyStandby)
+              }
             />
           </div>
-          <p className="mt-1 break-words text-[11px] leading-snug font-medium text-foreground/85">
-            {t(m.multimodalGroupResidentModels)}
-          </p>
-          <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-            {t(m.multimodalGroupResidentNote, { size: pinnedText })}
-          </p>
+
+          {omlxEngine ? (
+            <>
+              <EngineControlBar
+                canMutate={canMutate}
+                engine={omlxEngine}
+                onManageAction={onManageAction}
+                pendingTargetKey={pendingTargetKey}
+                t={t}
+              />
+              {budget.retrievalModels.length > 0 ? (
+                <ul className="mt-2 space-y-1.5">
+                  {budget.retrievalModels.map((model) => (
+                    <ModelControlRow
+                      canMutate={canMutate}
+                      key={model.id}
+                      model={model}
+                      onManageAction={onManageAction}
+                      peakBytes={model.estimated_peak_bytes}
+                      pendingTargetKey={pendingTargetKey}
+                      t={t}
+                    />
+                  ))}
+                </ul>
+              ) : null}
+              <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
+                {budget.retrievalActive
+                  ? t(m.multimodalGroupResidentSystemOneHint)
+                  : t(m.multimodalGroupResidentInactiveNote, {
+                      size: retrievalEstText,
+                    })}
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="mt-1 break-words text-[11px] leading-snug font-medium text-foreground/85">
+                {t(m.multimodalGroupResidentModels)}
+              </p>
+              <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                {t(m.multimodalGroupResidentNote, { size: pinnedText })}
+              </p>
+            </>
+          )}
         </div>
 
         <div className="min-w-0 rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
@@ -368,27 +882,86 @@ export function MultimodalBudgetSection({
               />
             ) : null}
           </div>
-          <ul className="mt-1.5 space-y-1">
-            {budget.imagePresets.map((preset) => (
-              <li
-                className="flex items-center justify-between gap-2 text-[11px]"
-                key={preset.id}
-              >
-                <span className="min-w-0 truncate font-medium text-foreground/90">
-                  {preset.name}
-                  <span className="ml-1.5 font-normal tabular-nums text-muted-foreground">
-                    {t(m.multimodalPeakSize, {
-                      size: formatGigabytes(preset.peakBytes, t),
-                    })}
+
+          {mfluxEngine ? (
+            <>
+              <EngineControlBar
+                canMutate={canMutate}
+                engine={mfluxEngine}
+                onManageAction={onManageAction}
+                pendingTargetKey={pendingTargetKey}
+                t={t}
+              />
+              <ul className="mt-2 space-y-1.5">
+                {budget.imagePresets.map((preset) => {
+                  const managed = budget.modelsById[preset.id];
+                  if (managed) {
+                    return (
+                      <ModelControlRow
+                        canMutate={canMutate}
+                        key={preset.id}
+                        model={managed}
+                        onManageAction={onManageAction}
+                        peakBytes={preset.peakBytes}
+                        pendingTargetKey={pendingTargetKey}
+                        strategy={preset.strategy}
+                        t={t}
+                      />
+                    );
+                  }
+                  return (
+                    <li
+                      className="flex items-center justify-between gap-2 text-[11px]"
+                      key={preset.id}
+                    >
+                      <span className="min-w-0 truncate font-medium text-foreground/90">
+                        {preset.name}
+                        <span className="ml-1.5 font-normal tabular-nums text-muted-foreground">
+                          {t(m.multimodalPeakSize, {
+                            size: formatGigabytes(preset.peakBytes, t),
+                          })}
+                        </span>
+                      </span>
+                      <StrategyPill
+                        className={strategyBadgeTone(preset.strategy)}
+                        label={strategyLabel(preset.strategy, t)}
+                      />
+                    </li>
+                  );
+                })}
+              </ul>
+              {!mfluxEngine.installed && hasAnyInstalledImageModel ? (
+                <p className="mt-1.5 text-[11px] text-(--app-status-warning-text)">
+                  {t(m.multimodalEngineRequiredHint, {
+                    engine: mfluxEngine.name,
+                  })}
+                </p>
+              ) : null}
+            </>
+          ) : (
+            <ul className="mt-1.5 space-y-1">
+              {budget.imagePresets.map((preset) => (
+                <li
+                  className="flex items-center justify-between gap-2 text-[11px]"
+                  key={preset.id}
+                >
+                  <span className="min-w-0 truncate font-medium text-foreground/90">
+                    {preset.name}
+                    <span className="ml-1.5 font-normal tabular-nums text-muted-foreground">
+                      {t(m.multimodalPeakSize, {
+                        size: formatGigabytes(preset.peakBytes, t),
+                      })}
+                    </span>
                   </span>
-                </span>
-                <StrategyPill
-                  className={strategyBadgeTone(preset.strategy)}
-                  label={strategyLabel(preset.strategy, t)}
-                />
-              </li>
-            ))}
-          </ul>
+                  <StrategyPill
+                    className={strategyBadgeTone(preset.strategy)}
+                    label={strategyLabel(preset.strategy, t)}
+                  />
+                </li>
+              ))}
+            </ul>
+          )}
+
           <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
             {t(m.multimodalGroupImageNote)}
           </p>
@@ -412,15 +985,61 @@ export function MultimodalBudgetSection({
               />
             </div>
           </div>
-          <p className="mt-1 flex items-center justify-between gap-2 text-[11px] font-medium text-foreground/85">
-            <span className="min-w-0 truncate">{budget.videoPreset.name}</span>
-            <span className="shrink-0 tabular-nums text-muted-foreground">
-              {t(m.multimodalPeakSize, {
-                size: formatGigabytes(budget.videoPreset.peakBytes, t),
-              })}
-            </span>
-          </p>
-          <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+
+          {mlxVideoEngine ? (
+            <>
+              <EngineControlBar
+                canMutate={canMutate}
+                engine={mlxVideoEngine}
+                onManageAction={onManageAction}
+                pendingTargetKey={pendingTargetKey}
+                t={t}
+              />
+              {videoModel ? (
+                <ul className="mt-2 space-y-1.5">
+                  <ModelControlRow
+                    canMutate={canMutate}
+                    model={videoModel}
+                    onManageAction={onManageAction}
+                    peakBytes={budget.videoPreset.peakBytes}
+                    pendingTargetKey={pendingTargetKey}
+                    t={t}
+                  />
+                </ul>
+              ) : (
+                <p className="mt-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-foreground/85">
+                  <span className="min-w-0 truncate">
+                    {budget.videoPreset.name}
+                  </span>
+                  <span className="shrink-0 tabular-nums text-muted-foreground">
+                    {t(m.multimodalPeakSize, {
+                      size: formatGigabytes(budget.videoPreset.peakBytes, t),
+                    })}
+                  </span>
+                </p>
+              )}
+              {!mlxVideoEngine.installed && videoModel?.installed ? (
+                <p className="mt-1.5 text-[11px] text-(--app-status-warning-text)">
+                  {t(m.multimodalEngineRequiredHint, {
+                    engine: mlxVideoEngine.name,
+                  })}
+                </p>
+              ) : null}
+            </>
+          ) : (
+            <p className="mt-1 flex items-center justify-between gap-2 text-[11px] font-medium text-foreground/85">
+              <span className="min-w-0 truncate">
+                {budget.videoPreset.name}
+              </span>
+              <span className="shrink-0 tabular-nums text-muted-foreground">
+                {t(m.multimodalPeakSize, {
+                  size: formatGigabytes(budget.videoPreset.peakBytes, t),
+                })}
+              </span>
+            </p>
+          )}
+
+          <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
             {t(m.multimodalGroupVideoNote)}
           </p>
         </div>

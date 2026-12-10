@@ -113,6 +113,7 @@ COPY --from=golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e4756
 ENV PATH="/usr/local/go/bin:$PATH"
 COPY apps/computer/local-daemon/go.mod apps/computer/local-daemon/go.sum ./apps/computer/local-daemon/
 COPY contracts/generated/go/runnergateway ./contracts/generated/go/runnergateway
+COPY packages/localmodels-multimodal ./packages/localmodels-multimodal
 COPY packages/secguard-go ./packages/secguard-go
 RUN --mount=type=cache,id=computer-go-modules,target=/root/go/pkg/mod \
     cd apps/computer/local-daemon && for attempt in 1 2 3 4 5; do \
@@ -142,6 +143,7 @@ COPY --from=golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e4756
 ENV PATH="/usr/local/go/bin:$PATH"
 COPY apps/computer/local-daemon/go.mod apps/computer/local-daemon/go.sum ./apps/computer/local-daemon/
 COPY contracts/generated/go/runnergateway ./contracts/generated/go/runnergateway
+COPY packages/localmodels-multimodal ./packages/localmodels-multimodal
 COPY packages/secguard-go ./packages/secguard-go
 RUN --mount=type=cache,id=computer-go-modules,target=/root/go/pkg/mod \
     cd apps/computer/local-daemon && for attempt in 1 2 3 4 5; do \

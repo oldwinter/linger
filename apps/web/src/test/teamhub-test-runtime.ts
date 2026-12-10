@@ -1408,6 +1408,26 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
       },
     )
     .on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-actions",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        return {
+          accepted: true,
+          status: {
+            available: true,
+            computer_id: computer.computer_id,
+            management_available: true,
+            online: computer.status === "online",
+            platform_supported: true,
+          },
+        };
+      },
+    )
+    .on(
       "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech",
       ({ params }) => {
