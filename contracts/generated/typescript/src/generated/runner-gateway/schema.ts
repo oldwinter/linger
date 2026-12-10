@@ -79,9 +79,6 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/CapabilityLocalAiControl",
         },
         {
-          $ref: "#/$defs/CapabilitySubscriptionPoolSync",
-        },
-        {
           $ref: "#/$defs/CapabilityAntigravityVault",
         },
         {
@@ -150,9 +147,6 @@ export const runnerGatewayEnvelopeSchema = {
         },
         {
           $ref: "#/$defs/RunnerLocalTts",
-        },
-        {
-          $ref: "#/$defs/RunnerSubscriptionPool",
         },
         {
           $ref: "#/$defs/RuntimeRegistrationObserved",
@@ -263,12 +257,6 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/CapabilityLocalAiControlFailed",
         },
         {
-          $ref: "#/$defs/CapabilitySubscriptionPoolSyncSucceeded",
-        },
-        {
-          $ref: "#/$defs/CapabilitySubscriptionPoolSyncFailed",
-        },
-        {
           $ref: "#/$defs/CapabilityAntigravityVaultSucceeded",
         },
         {
@@ -373,7 +361,6 @@ export const runnerGatewayEnvelopeSchema = {
         "local_models_best_for_tier",
         "local_models_download_source",
         "quota_limit_metadata",
-        "subscription_pool_sync",
         "antigravity_vault",
         "google_direct",
         "local_models_forward_compat",
@@ -3257,294 +3244,68 @@ export const runnerGatewayEnvelopeSchema = {
         },
       ],
     },
-    SubscriptionRuntime: {
+    AntigravityAccountSource: {
       description:
-        "Subscription-backed runtime identifier eligible for multi-account pooling.",
-      enum: [
-        "claude",
-        "codex",
-        "antigravity",
-        "gemini",
-        "cursor",
-        "opencode",
-        "hermes",
-      ],
-    },
-    SubscriptionProfileStatus: {
-      description:
-        "Operational health state of one subscription account profile.",
-      enum: ["ready", "rate_limited", "auth_expired", "disabled"],
-    },
-    SubscriptionProfileUsage: {
-      description:
-        "Cumulative token and request telemetry observed for one subscription profile.",
-      type: "object",
-      additionalProperties: false,
-      required: ["input_tokens", "output_tokens", "requests"],
-      properties: {
-        input_tokens: {
-          $ref: "#/$defs/NonNegativeInteger",
-        },
-        output_tokens: {
-          $ref: "#/$defs/NonNegativeInteger",
-        },
-        cache_read_tokens: {
-          $ref: "#/$defs/NonNegativeInteger",
-        },
-        requests: {
-          $ref: "#/$defs/NonNegativeInteger",
-        },
-        window_reset_at: {
-          $ref: "#/$defs/Timestamp",
-        },
-        updated_at: {
-          $ref: "#/$defs/Timestamp",
-        },
-      },
-    },
-    SubscriptionProfileConfig: {
-      description:
-        "Authoritative subscription account profile configuration pushed from TeamHub to the Local Computer Daemon without exposing raw host credential files.",
-      type: "object",
-      additionalProperties: false,
-      required: ["id", "runtime", "label", "priority", "enabled"],
-      properties: {
-        id: {
-          $ref: "#/$defs/Id",
-        },
-        runtime: {
-          $ref: "#/$defs/SubscriptionRuntime",
-        },
-        label: {
-          type: "string",
-          minLength: 1,
-          maxLength: 120,
-        },
-        home_dir: {
-          type: "string",
-          maxLength: 1024,
-        },
-        config_ref: {
-          type: "string",
-          maxLength: 256,
-        },
-        priority: {
-          type: "integer",
-          minimum: 1,
-          maximum: 1000,
-        },
-        enabled: {
-          type: "boolean",
-        },
-      },
-    },
-    SubscriptionProfileRuntimeState: {
-      description:
-        "Daemon-observed runtime health, cooldown, and usage telemetry for one subscription profile.",
-      type: "object",
-      additionalProperties: false,
-      required: ["id", "runtime", "status", "usage"],
-      properties: {
-        id: {
-          $ref: "#/$defs/Id",
-        },
-        runtime: {
-          $ref: "#/$defs/SubscriptionRuntime",
-        },
-        status: {
-          $ref: "#/$defs/SubscriptionProfileStatus",
-        },
-        cooldown_until: {
-          $ref: "#/$defs/Timestamp",
-        },
-        bucket_cooldowns: {
-          type: "object",
-          maxProperties: 8,
-          additionalProperties: {
-            $ref: "#/$defs/Timestamp",
-          },
-        },
-        last_error: {
-          type: "string",
-          maxLength: 1000,
-        },
-        usage: {
-          $ref: "#/$defs/SubscriptionProfileUsage",
-        },
-        updated_at: {
-          $ref: "#/$defs/Timestamp",
-        },
-      },
-    },
-    CapabilitySubscriptionPoolSync: {
-      description:
-        "Pushes TeamHub's authoritative subscription account profile configuration to the Local Computer Daemon for atomic reconciliation.",
-      type: "object",
-      unevaluatedProperties: false,
-      allOf: [
-        {
-          $ref: "#/$defs/LocalSkillCommandIdentity",
-        },
-        {
-          type: "object",
-          required: ["type", "kind", "profiles"],
-          properties: {
-            type: {
-              const: "execute",
-            },
-            kind: {
-              const: "subscription_pool_sync",
-            },
-            profiles: {
-              type: "array",
-              maxItems: 64,
-              items: {
-                $ref: "#/$defs/SubscriptionProfileConfig",
-              },
-            },
-            reset_profile_ids: {
-              type: "array",
-              maxItems: 64,
-              uniqueItems: true,
-              items: {
-                $ref: "#/$defs/Id",
-              },
-            },
-          },
-        },
-      ],
-    },
-    CapabilitySubscriptionPoolSyncSucceeded: {
-      description:
-        "Confirms that the Daemon reconciled TeamHub's subscription account profile configuration and returns the resulting runtime health and usage snapshot.",
-      type: "object",
-      unevaluatedProperties: false,
-      allOf: [
-        {
-          $ref: "#/$defs/LocalSkillCommandIdentity",
-        },
-        {
-          type: "object",
-          required: ["type", "kind", "outcome", "profiles"],
-          properties: {
-            type: {
-              const: "executed",
-            },
-            kind: {
-              const: "subscription_pool_sync",
-            },
-            outcome: {
-              const: "succeeded",
-            },
-            profiles: {
-              type: "array",
-              maxItems: 64,
-              items: {
-                $ref: "#/$defs/SubscriptionProfileRuntimeState",
-              },
-            },
-          },
-        },
-      ],
-    },
-    CapabilitySubscriptionPoolSyncFailed: {
-      description:
-        "Reports why the Daemon could not apply a subscription_pool_sync command.",
-      type: "object",
-      unevaluatedProperties: false,
-      allOf: [
-        {
-          $ref: "#/$defs/LocalSkillCommandIdentity",
-        },
-        {
-          type: "object",
-          required: ["type", "kind", "outcome", "error"],
-          properties: {
-            type: {
-              const: "executed",
-            },
-            kind: {
-              const: "subscription_pool_sync",
-            },
-            outcome: {
-              const: "failed",
-            },
-            error: {
-              $ref: "#/$defs/AgentRunnerError",
-            },
-          },
-        },
-      ],
-    },
-    RunnerSubscriptionPool: {
-      description:
-        "The Computer's observed subscription account pool runtime health, cooldown, and usage telemetry snapshot. Sent only after a runner.welcome whose service_features names subscription_pool_sync.",
-      type: "object",
-      additionalProperties: false,
-      required: [
-        "type",
-        "protocol_version",
-        "runner_id",
-        "sent_at",
-        "revision",
-        "profiles",
-      ],
-      properties: {
-        type: {
-          const: "runner.subscription_pool",
-        },
-        protocol_version: {
-          $ref: "#/$defs/ProtocolVersion",
-        },
-        runner_id: {
-          $ref: "#/$defs/Id",
-        },
-        sent_at: {
-          $ref: "#/$defs/Timestamp",
-        },
-        revision: {
-          $ref: "#/$defs/PositiveInteger",
-        },
-        profiles: {
-          type: "array",
-          maxItems: 64,
-          items: {
-            $ref: "#/$defs/SubscriptionProfileRuntimeState",
-          },
-        },
-      },
+        "Backing source providing read-only Antigravity account status on the host Computer.",
+      type: "string",
+      enum: ["orca", "native_single"],
     },
     AntigravityStorageMode: {
       description:
-        "Native Antigravity credential backing store detected or used on the host Computer.",
+        "Antigravity credential backing store detected on the host Computer.",
       type: "string",
-      enum: ["keychain", "secret_service", "file_store", "isolated_home"],
+      enum: [
+        "orca",
+        "keychain",
+        "secret_service",
+        "file_store",
+        "isolated_home",
+      ],
+    },
+    AntigravityQuotaBucket: {
+      description:
+        "Read-only quota utilization and reset window for one Antigravity model bucket.",
+      type: "object",
+      additionalProperties: false,
+      required: ["id", "bucket", "window", "used_percent"],
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+        },
+        bucket: {
+          type: "string",
+          enum: ["gemini", "3p", "all"],
+        },
+        window: {
+          type: "string",
+          enum: ["5h", "weekly", "other"],
+        },
+        used_percent: {
+          type: "integer",
+          minimum: 0,
+          maximum: 100,
+        },
+        resets_at: {
+          $ref: "#/$defs/Timestamp",
+        },
+      },
     },
     AntigravityVaultAction: {
       description:
-        "Owner-authorized native Antigravity Account Vault command executed locally on the Computer.",
+        "Owner-authorized read-only Antigravity inspection command executed locally on the Computer.",
       type: "string",
-      enum: [
-        "list",
-        "save_current",
-        "select",
-        "update",
-        "reorder",
-        "remove",
-        "reset_cooldown",
-      ],
+      enum: ["list"],
     },
     AntigravityVaultCurrentAccount: {
       description:
-        "Strictly secret-free metadata describing the currently active native Antigravity login on the host Computer.",
+        "Strictly secret-free metadata describing the currently active Antigravity login on the host Computer.",
       type: "object",
       additionalProperties: false,
-      required: ["present", "saved", "storage_mode"],
+      required: ["present", "storage_mode"],
       properties: {
         present: {
-          type: "boolean",
-        },
-        saved: {
           type: "boolean",
         },
         account_id: {
@@ -3566,37 +3327,17 @@ export const runnerGatewayEnvelopeSchema = {
           type: "string",
           maxLength: 64,
         },
-        account_key_hash: {
-          type: "string",
-          maxLength: 128,
-        },
         storage_mode: {
           $ref: "#/$defs/AntigravityStorageMode",
-        },
-        revision: {
-          type: "string",
-          maxLength: 128,
         },
       },
     },
     AntigravityVaultAccount: {
       description:
-        "Strictly secret-free metadata for one saved account inside the Computer's host-local Antigravity Account Vault. Raw OAuth tokens never leave the host.",
+        "Strictly secret-free read-only metadata for one Orca-managed Antigravity account on the host Computer.",
       type: "object",
       additionalProperties: false,
-      required: [
-        "id",
-        "display_name",
-        "account_key_hash",
-        "is_active",
-        "storage_mode",
-        "priority",
-        "enabled",
-        "status",
-        "usage",
-        "created_at",
-        "updated_at",
-      ],
+      required: ["id", "display_name", "is_active"],
       properties: {
         id: {
           $ref: "#/$defs/Id",
@@ -3618,44 +3359,18 @@ export const runnerGatewayEnvelopeSchema = {
           type: "string",
           maxLength: 64,
         },
-        account_key_hash: {
-          type: "string",
-          minLength: 1,
-          maxLength: 128,
-        },
         is_active: {
           type: "boolean",
         },
-        storage_mode: {
-          $ref: "#/$defs/AntigravityStorageMode",
-        },
-        priority: {
-          type: "integer",
-          minimum: 1,
-          maximum: 1000,
-        },
-        enabled: {
+        is_selected: {
           type: "boolean",
         },
-        status: {
-          $ref: "#/$defs/SubscriptionProfileStatus",
-        },
-        cooldown_until: {
-          $ref: "#/$defs/Timestamp",
-        },
-        bucket_cooldowns: {
-          type: "object",
-          maxProperties: 8,
-          additionalProperties: {
-            $ref: "#/$defs/Timestamp",
+        quota_buckets: {
+          type: "array",
+          maxItems: 8,
+          items: {
+            $ref: "#/$defs/AntigravityQuotaBucket",
           },
-        },
-        last_error: {
-          type: "string",
-          maxLength: 1000,
-        },
-        usage: {
-          $ref: "#/$defs/SubscriptionProfileUsage",
         },
         created_at: {
           $ref: "#/$defs/Timestamp",
@@ -3667,17 +3382,25 @@ export const runnerGatewayEnvelopeSchema = {
     },
     AntigravityVaultSnapshot: {
       description:
-        "Secret-free snapshot of the Computer's native Antigravity Account Vault and current active login detection.",
+        "Secret-free read-only snapshot of Antigravity accounts (via Orca when running, or native agy CLI single-account state otherwise).",
       type: "object",
       additionalProperties: false,
-      required: ["storage_mode", "current_account", "accounts"],
+      required: [
+        "source",
+        "orca_installed",
+        "storage_mode",
+        "current_account",
+        "accounts",
+      ],
       properties: {
+        source: {
+          $ref: "#/$defs/AntigravityAccountSource",
+        },
+        orca_installed: {
+          type: "boolean",
+        },
         storage_mode: {
           $ref: "#/$defs/AntigravityStorageMode",
-        },
-        revision: {
-          type: "string",
-          maxLength: 128,
         },
         current_account: {
           $ref: "#/$defs/AntigravityVaultCurrentAccount",
@@ -3689,23 +3412,11 @@ export const runnerGatewayEnvelopeSchema = {
             $ref: "#/$defs/AntigravityVaultAccount",
           },
         },
-        changed: {
-          type: "boolean",
-        },
-        deduplicated: {
-          type: "boolean",
-        },
-        target_account_id: {
-          $ref: "#/$defs/Id",
-        },
-        invalidated_ok: {
-          type: "boolean",
-        },
       },
     },
     CapabilityAntigravityVault: {
       description:
-        "Runs one Computer-Owner-authorized native Antigravity Account Vault command on the host Computer without transmitting raw OAuth credentials.",
+        "Runs a Computer-Owner-authorized read-only Antigravity status inspection on the host Computer without transmitting raw OAuth credentials.",
       type: "object",
       unevaluatedProperties: false,
       allOf: [
@@ -3725,42 +3436,13 @@ export const runnerGatewayEnvelopeSchema = {
             action: {
               $ref: "#/$defs/AntigravityVaultAction",
             },
-            account_id: {
-              $ref: "#/$defs/Id",
-            },
-            display_name: {
-              type: "string",
-              minLength: 1,
-              maxLength: 120,
-            },
-            priority: {
-              type: "integer",
-              minimum: 1,
-              maximum: 1000,
-            },
-            enabled: {
-              type: "boolean",
-            },
-            account_ids: {
-              type: "array",
-              minItems: 1,
-              maxItems: 64,
-              uniqueItems: true,
-              items: {
-                $ref: "#/$defs/Id",
-              },
-            },
-            expected_revision: {
-              type: "string",
-              maxLength: 128,
-            },
           },
         },
       ],
     },
     CapabilityAntigravityVaultSucceeded: {
       description:
-        "Returns the strictly secret-free Antigravity Account Vault snapshot after an owner-authorized Vault command.",
+        "Returns the strictly secret-free read-only Antigravity status snapshot.",
       type: "object",
       unevaluatedProperties: false,
       allOf: [
@@ -3792,7 +3474,7 @@ export const runnerGatewayEnvelopeSchema = {
     },
     CapabilityAntigravityVaultFailed: {
       description:
-        "Reports why the Daemon could not execute an Antigravity Account Vault command.",
+        "Reports why the Daemon could not inspect Antigravity account status.",
       type: "object",
       unevaluatedProperties: false,
       allOf: [

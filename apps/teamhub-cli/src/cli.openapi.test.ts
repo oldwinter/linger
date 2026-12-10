@@ -620,58 +620,6 @@ async function respond(request: Request): Promise<Response> {
       message_id: "message_card",
       interaction_id: "interaction_one",
     });
-  if (endpoint.includes("/computer/accounts/")) {
-    const account = {
-      id: "subacct_0123456789abcdef0123456789abcdef",
-      computer_id: "computer_one",
-      runtime: "claude",
-      label: "Work Max",
-      home_dir: "~/.claude-work",
-      priority: 1,
-      enabled: true,
-      status: "ready",
-      usage: {
-        input_tokens: 1000,
-        output_tokens: 500,
-        cache_read_tokens: 200,
-        requests: 2,
-      },
-      created_at: "2026-12-01T00:00:00Z",
-      updated_at: "2026-12-04T00:00:00Z",
-    };
-    const summary = {
-      total_profiles: 1,
-      ready_profiles: 1,
-      rate_limited_profiles: 0,
-      auth_expired_profiles: 0,
-      disabled_profiles: 0,
-      total_input_tokens: 1000,
-      total_output_tokens: 500,
-      total_cache_read_tokens: 200,
-      total_requests: 2,
-    };
-    if (endpoint.endsWith("/computer/accounts/list"))
-      return Response.json({
-        computer_id: "computer_one",
-        viewer_is_owner: true,
-        accounts: [account],
-        summary,
-      });
-    if (endpoint.endsWith("/computer/accounts/add"))
-      return Response.json(account, { status: 201 });
-    if (endpoint.endsWith("/computer/accounts/update"))
-      return Response.json({ ...account, priority: 2 });
-    if (endpoint.endsWith("/computer/accounts/remove"))
-      return Response.json({ account_id: account.id, removed: true });
-    if (endpoint.endsWith("/computer/accounts/reset-cooldown"))
-      return Response.json(account);
-    if (endpoint.endsWith("/computer/accounts/usage"))
-      return Response.json({
-        computer_id: "computer_one",
-        accounts: [account],
-        summary,
-      });
-  }
   if (endpoint.endsWith("/apps/account"))
     return Response.json({
       status: "ready",

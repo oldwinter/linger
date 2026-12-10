@@ -1473,18 +1473,6 @@ paths:
     $ref: "../paths/agent-computer-permissions.yaml#/status"
   /api/agent/v1/computer/permissions/request:
     $ref: "../paths/agent-computer-permissions.yaml#/request"
-  /api/agent/v1/computer/accounts/list:
-    $ref: "../paths/agent-subscription-accounts.yaml#/list"
-  /api/agent/v1/computer/accounts/add:
-    $ref: "../paths/agent-subscription-accounts.yaml#/add"
-  /api/agent/v1/computer/accounts/update:
-    $ref: "../paths/agent-subscription-accounts.yaml#/update"
-  /api/agent/v1/computer/accounts/remove:
-    $ref: "../paths/agent-subscription-accounts.yaml#/remove"
-  /api/agent/v1/computer/accounts/reset-cooldown:
-    $ref: "../paths/agent-subscription-accounts.yaml#/resetCooldown"
-  /api/agent/v1/computer/accounts/usage:
-    $ref: "../paths/agent-subscription-accounts.yaml#/usage"
   /api/agent/v1/computer/herdr/ask:
     $ref: "../paths/agent-herdr.yaml#/ask"
   /api/agent/v1/computer/herdr-core/ask:

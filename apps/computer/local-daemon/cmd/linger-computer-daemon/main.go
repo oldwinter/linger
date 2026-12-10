@@ -854,20 +854,11 @@ func run(args []string) (resultErr error) {
 		DownloadSourceFile:  downloadSourceFile,
 		DownloadSourceEnv:   baseProviderEnvironment,
 		AntigravityEnv:      currentProviderEnvironment,
-		OnAntigravityAccountSwitched: func() {
-			if inventory.rejected != nil && inventory.rejected.Expire() {
-				go inventory.republish()
-			}
-			select {
-			case runtimeRefresh <- struct{}{}:
-			default:
-			}
-		},
-		LocalSpeech:      localSpeech,
-		LocalTts:         localTts,
-		ModelSource:      modelSource,
-		SystemTelemetry:  telemetryCollector,
-		TelemetryTracker: telemetryCollector.Tracker(),
+		LocalSpeech:         localSpeech,
+		LocalTts:            localTts,
+		ModelSource:         modelSource,
+		SystemTelemetry:     telemetryCollector,
+		TelemetryTracker:    telemetryCollector.Tracker(),
 		ModelInvoker: provider.ModelInvoker{
 			TempBase:            operationTempBase,
 			StableWorkDir:       filepath.Join(computer.StateDirectory, "model-invoke", "work"),

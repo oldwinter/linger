@@ -312,10 +312,10 @@ describe("design-system guardrails", () => {
     ).toBeGreaterThanOrEqual(4.5);
   });
 
-  it("uses data-theme status tokens instead of OS-media dark: utilities across Look Around, Subscription Pool, Agent Package, and Live Topology", async () => {
+  it("uses data-theme status tokens instead of OS-media dark: utilities across Look Around, Antigravity Accounts, Agent Package, and Live Topology", async () => {
     const guardedFiles = [
       "features/look-around/agent-look-around-section.tsx",
-      "features/local-models/subscription-accounts-panel.tsx",
+      "features/local-models/antigravity-accounts-card.tsx",
       "features/agents/package/agent-package-panel.tsx",
       "features/rooms/collaboration/live-topology-view.tsx",
     ];

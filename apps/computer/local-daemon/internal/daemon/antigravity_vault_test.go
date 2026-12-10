@@ -2,9 +2,7 @@ package daemon
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,118 +13,99 @@ import (
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
-type testKeychainStore struct {
-	mu       sync.Mutex
-	payload  []byte
-	present  bool
-	revision string
-	seq      int
+type lockedTestStream struct {
+	mu     sync.Mutex
+	events []protocol.Event
 }
 
-func (s *testKeychainStore) StorageMode() localworkspace.AntigravityCredentialStorageMode {
-	return localworkspace.AntigravityStorageKeychain
-}
-
-func (s *testKeychainStore) Read(_ context.Context) ([]byte, bool, error) {
+func (s *lockedTestStream) Send(_ context.Context, event protocol.Event) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.present {
-		return nil, false, nil
-	}
-	return append([]byte(nil), s.payload...), true, nil
-}
-
-func (s *testKeychainStore) Write(_ context.Context, payload []byte) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.payload = append([]byte(nil), payload...)
-	s.present = true
-	s.seq++
-	s.revision = "rev-write-" + string(rune('a'+s.seq))
+	s.events = append(s.events, event)
 	return nil
 }
 
-func (s *testKeychainStore) Delete(_ context.Context) error {
+func (s *lockedTestStream) Receive(ctx context.Context) (protocol.Command, error) {
+	<-ctx.Done()
+	return protocol.Command{}, ctx.Err()
+}
+
+func (s *lockedTestStream) Close() error { return nil }
+
+func (s *lockedTestStream) snapshot() []protocol.Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.payload = nil
-	s.present = false
-	s.revision = "rev-empty"
-	return nil
+	out := make([]protocol.Event, len(s.events))
+	copy(out, s.events)
+	return out
 }
 
-func (s *testKeychainStore) Probe(_ map[string]string) (localworkspace.AntigravityCredentialStorageMode, string, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return localworkspace.AntigravityStorageKeychain, s.revision, s.present
-}
+func TestHandleAntigravityVaultCommandReadOnlyAuthAndOrcaStatus(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	orcaOutput := []byte(`{
+		"ok": true,
+		"result": {
+			"antigravity": {
+				"accounts": [
+					{
+						"id": "acct-1",
+						"email": "alice@example.test",
+						"subject": "sub-alice",
+						"authMethod": "consumer",
+						"createdAt": 1796060186941,
+						"updatedAt": 1796843766513
+					}
+				],
+				"activeAccountId": "acct-1",
+				"selectedAccountId": "acct-1",
+				"currentAccount": {
+					"email": "alice@example.test",
+					"subject": "sub-alice",
+					"authMethod": "consumer"
+				}
+			},
+			"rateLimits": {
+				"antigravityAccounts": [
+					{
+						"accountId": "acct-1",
+						"active": true,
+						"rateLimits": {
+							"buckets": [
+								{"id": "gemini-5h", "usedPercent": 15, "windowMinutes": 300, "resetsAt": 1796858501000},
+								{"id": "3p-5h", "usedPercent": 100, "windowMinutes": 300, "resetsAt": 1796859999000}
+							]
+						}
+					}
+				]
+			}
+		}
+	}`)
 
-func (s *testKeychainStore) Revision(_ map[string]string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.revision
-}
-
-func makeDaemonTestJWT(t *testing.T, sub, email, name string) string {
-	t.Helper()
-	h := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`))
-	b, _ := json.Marshal(map[string]string{"sub": sub, "email": email, "name": name})
-	return h + "." + base64.RawURLEncoding.EncodeToString(b) + ".sig-secret-daemon"
-}
-
-func TestHandleAntigravityVaultCommandAuthActionsAndZeroSecretWire(t *testing.T) {
-	fixedNow := time.Date(2026, 12, 9, 4, 0, 0, 0, time.UTC)
-	aliceTok := "ya29.daemon-wire-alice-secret-111"
-	aliceRef := "1//daemon-wire-alice-refresh-222"
-	aliceJWT := makeDaemonTestJWT(t, "sub-1", "alice@linger.test", "Alice")
-	aliceCred, _ := json.Marshal(map[string]string{
-		"access_token":  aliceTok,
-		"refresh_token": aliceRef,
-		"id_token":      aliceJWT,
+	inspector := provider.NewAntigravityAccountInspector(provider.AntigravityAccountInspectorOptions{
+		GOOS:        func() string { return "darwin" },
+		ResolveOrca: func(string, map[string]string) string { return "/Applications/Orca.app/Contents/Resources/bin/orca" },
+		RunOrcaList: func(context.Context, string, map[string]string) ([]byte, error) { return orcaOutput, nil },
+		ProbeNative: func(map[string]string) (localworkspace.AntigravityCredentialStorageMode, string, bool) {
+			return localworkspace.AntigravityStorageKeychain, "", true
+		},
 	})
-
-	bobTok := "ya29.daemon-wire-bob-secret-333"
-	bobRef := "1//daemon-wire-bob-refresh-444"
-	bobJWT := makeDaemonTestJWT(t, "sub-2", "bob@linger.test", "Bob")
-	bobCred, _ := json.Marshal(map[string]string{
-		"access_token":  bobTok,
-		"refresh_token": bobRef,
-		"id_token":      bobJWT,
-	})
-
-	store := &testKeychainStore{payload: aliceCred, present: true, revision: "rev-initial-alice"}
-	switcher := provider.NewAntigravityAccountSwitcher(provider.AntigravityAccountSwitcherOptions{
-		ResolveStore:   func(_ map[string]string) (localworkspace.AntigravityCredentialStore, error) { return store, nil },
-		Revision:       store.Revision,
-		EvictResidents: func() error { return nil },
-	})
-	vault, err := provider.NewAntigravityVault(provider.AntigravityVaultOptions{
-		Dir:      t.TempDir(),
-		Switcher: switcher,
-		Probe:    store.Probe,
-		Now:      func() time.Time { return fixedNow },
-	})
-	if err != nil {
-		t.Fatalf("NewAntigravityVault: %v", err)
-	}
 
 	d := &Daemon{
-		computerID:          "comp-1",
-		protocolVersion:     protocol.Version,
-		owners:              []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},
-		antigravityVaultSvc: vault,
-		now:                 func() time.Time { return fixedNow },
+		computerID:           "comp-1",
+		protocolVersion:      protocol.Version,
+		owners:               []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},
+		antigravityInspector: inspector,
+		now:                  func() time.Time { return now },
 	}
 
-	var allRawEvents []string
 	stream := &lockedTestStream{}
 	sendCmd := func(frame wire.CapabilityAntigravityVault) protocol.Event {
 		t.Helper()
-		raw, marshalErr := json.Marshal(frame)
-		if marshalErr != nil {
-			t.Fatalf("marshal command: %v", marshalErr)
-		}
 		before := len(stream.snapshot())
+		payload, err := json.Marshal(frame)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
 		if err := d.handleAntigravityVaultCommand(context.Background(), stream, protocol.Command{
 			Type:            protocol.CommandCapabilityAntigravityVault,
 			ProtocolVersion: protocol.Version,
@@ -135,17 +114,15 @@ func TestHandleAntigravityVaultCommandAuthActionsAndZeroSecretWire(t *testing.T)
 			TenantID:        frame.TenantID,
 			OwnerActorID:    frame.OwnerActorID,
 			ConnectionEpoch: frame.ConnectionEpoch,
-			Payload:         raw,
+			Payload:         payload,
 		}); err != nil {
 			t.Fatalf("handleAntigravityVaultCommand(%s): %v", frame.CommandID, err)
 		}
 		events := stream.snapshot()
 		if len(events) != before+1 {
-			t.Fatalf("expected 1 event, got %d", len(events)-before)
+			t.Fatalf("expected 1 event for %s, got %d", frame.CommandID, len(events)-before)
 		}
-		ev := events[len(events)-1]
-		allRawEvents = append(allRawEvents, string(ev.Payload))
-		return ev
+		return events[len(events)-1]
 	}
 
 	baseFrame := func(cmdID, action string) wire.CapabilityAntigravityVault {
@@ -156,99 +133,62 @@ func TestHandleAntigravityVaultCommandAuthActionsAndZeroSecretWire(t *testing.T)
 			TenantID:        "tenant-1",
 			OwnerActorID:    "owner-1",
 			ConnectionEpoch: 1,
-			ExpiresAt:       fixedNow.Add(30 * time.Second).Format(time.RFC3339Nano),
+			ExpiresAt:       now.Add(30 * time.Second).Format(time.RFC3339Nano),
 			Type:            wire.TypeExecute,
 			Kind:            wire.KindAntigravityVault,
 			Action:          action,
 		}
 	}
 
-	// Owner-only authorization enforcement.
+	// Owner/tenant/runner mismatches are strictly rejected.
 	for name, mutate := range map[string]func(*wire.CapabilityAntigravityVault){
 		"wrong_owner":  func(f *wire.CapabilityAntigravityVault) { f.OwnerActorID = "intruder" },
 		"wrong_tenant": func(f *wire.CapabilityAntigravityVault) { f.TenantID = "tenant-other" },
 		"wrong_runner": func(f *wire.CapabilityAntigravityVault) { f.RunnerID = "comp-other" },
 	} {
-		f := baseFrame("cmd-"+name, "list")
+		f := baseFrame("cmd-auth-"+name, "list")
 		mutate(&f)
 		ev := sendCmd(f)
 		if ev.Type != protocol.EventCapabilityAntigravityVaultFailed {
-			t.Fatalf("%s: expected failed event, got %s", name, ev.Type)
+			t.Fatalf("%s: event type = %s, want failed", name, ev.Type)
 		}
 		var failed wire.CapabilityAntigravityVaultFailed
-		if err := wire.Decode(ev.Payload, &failed); err != nil {
-			t.Fatalf("%s: decode failed frame: %v", name, err)
-		}
-		if failed.Error.Code != "ANTIGRAVITY_VAULT_FORBIDDEN" {
-			t.Fatalf("%s: expected ANTIGRAVITY_VAULT_FORBIDDEN, got %s", name, failed.Error.Code)
+		if err := wire.Decode(ev.Payload, &failed); err != nil || failed.Error.Code != "ANTIGRAVITY_VAULT_FORBIDDEN" {
+			t.Fatalf("%s: expected ANTIGRAVITY_VAULT_FORBIDDEN, got %+v err=%v", name, failed, err)
 		}
 	}
 
-	// Expiry enforcement.
+	// Expired command fails fast.
 	expired := baseFrame("cmd-expired", "list")
-	expired.ExpiresAt = fixedNow.Add(-1 * time.Second).Format(time.RFC3339Nano)
-	expEv := sendCmd(expired)
+	expired.ExpiresAt = now.Add(-time.Second).Format(time.RFC3339Nano)
+	evExp := sendCmd(expired)
 	var expFailed wire.CapabilityAntigravityVaultFailed
-	if err := wire.Decode(expEv.Payload, &expFailed); err != nil || expFailed.Error.Code != "ANTIGRAVITY_VAULT_EXPIRED" {
+	if err := wire.Decode(evExp.Payload, &expFailed); err != nil || expFailed.Error.Code != "ANTIGRAVITY_VAULT_EXPIRED" {
 		t.Fatalf("expected ANTIGRAVITY_VAULT_EXPIRED, got %+v err=%v", expFailed, err)
 	}
 
-	// Save Alice.
-	evAlice := sendCmd(baseFrame("cmd-save-alice", "save_current"))
-	if evAlice.Type != protocol.EventCapabilityAntigravityVaultSucceeded {
-		t.Fatalf("save_current Alice failed: %s", string(evAlice.Payload))
-	}
-	var respAlice wire.CapabilityAntigravityVaultSucceeded
-	if err := wire.Decode(evAlice.Payload, &respAlice); err != nil {
-		t.Fatalf("decode save_current Alice: %v", err)
-	}
-	aliceID := respAlice.Snapshot.TargetAccountID
-
-	// Save Bob.
-	store.mu.Lock()
-	store.payload = bobCred
-	store.revision = "rev-initial-bob"
-	store.mu.Unlock()
-	evBob := sendCmd(baseFrame("cmd-save-bob", "save_current"))
-	var respBob wire.CapabilityAntigravityVaultSucceeded
-	if err := wire.Decode(evBob.Payload, &respBob); err != nil {
-		t.Fatalf("decode save_current Bob: %v", err)
-	}
-	bobID := respBob.Snapshot.TargetAccountID
-
-	// Remove active Bob -> refused with ANTIGRAVITY_ACCOUNT_ACTIVE.
-	rmBob := baseFrame("cmd-rm-active", "remove")
-	rmBob.AccountID = bobID
-	evRmActive := sendCmd(rmBob)
-	if evRmActive.Type != protocol.EventCapabilityAntigravityVaultFailed {
-		t.Fatalf("expected remove active to fail, got %s", evRmActive.Type)
-	}
-	var rmActiveFailed wire.CapabilityAntigravityVaultFailed
-	if err := wire.Decode(evRmActive.Payload, &rmActiveFailed); err != nil || rmActiveFailed.Error.Code != "ANTIGRAVITY_ACCOUNT_ACTIVE" {
-		t.Fatalf("expected ANTIGRAVITY_ACCOUNT_ACTIVE, got %+v err=%v", rmActiveFailed, err)
+	// Non-list mutating action is rejected as read-only.
+	evMutate := sendCmd(baseFrame("cmd-mutate", "save_current"))
+	if evMutate.Type != protocol.EventCapabilityAntigravityVaultFailed {
+		t.Fatalf("mutating action event = %s, want failed", evMutate.Type)
 	}
 
-	// Select Alice -> succeeds.
-	selAlice := baseFrame("cmd-sel-alice", "select")
-	selAlice.AccountID = aliceID
-	evSel := sendCmd(selAlice)
-	if evSel.Type != protocol.EventCapabilityAntigravityVaultSucceeded {
-		t.Fatalf("select Alice failed: %s", string(evSel.Payload))
+	// Read-only list returns Orca accounts and quota buckets.
+	evList := sendCmd(baseFrame("cmd-list", "list"))
+	if evList.Type != protocol.EventCapabilityAntigravityVaultSucceeded {
+		t.Fatalf("list event = %s, want succeeded", evList.Type)
 	}
-
-	// Remove inactive Bob -> succeeds.
-	rmBob2 := baseFrame("cmd-rm-bob", "remove")
-	rmBob2.AccountID = bobID
-	evRmBob := sendCmd(rmBob2)
-	if evRmBob.Type != protocol.EventCapabilityAntigravityVaultSucceeded {
-		t.Fatalf("remove Bob failed: %s", string(evRmBob.Payload))
+	var resp wire.CapabilityAntigravityVaultSucceeded
+	if err := wire.Decode(evList.Payload, &resp); err != nil {
+		t.Fatalf("decode succeeded response: %v", err)
 	}
-
-	// Wire secret leak assertion across ALL emitted frames!
-	joined := strings.Join(allRawEvents, "\n")
-	for _, secret := range []string{aliceTok, aliceRef, aliceJWT, bobTok, bobRef, bobJWT, "sig-secret-daemon"} {
-		if strings.Contains(joined, secret) {
-			t.Fatalf("WIRE SECRET LEAK DETECTED: %q appeared in Runner Gateway frames", secret)
-		}
+	if resp.Snapshot.Source != "orca" || !resp.Snapshot.OrcaInstalled || resp.Snapshot.StorageMode != "orca" {
+		t.Fatalf("unexpected snapshot source: %+v", resp.Snapshot)
+	}
+	if !resp.Snapshot.CurrentAccount.Present || resp.Snapshot.CurrentAccount.Email != "alice@example.test" {
+		t.Fatalf("unexpected current account: %+v", resp.Snapshot.CurrentAccount)
+	}
+	if len(resp.Snapshot.Accounts) != 1 || len(resp.Snapshot.Accounts[0].QuotaBuckets) != 2 {
+		t.Fatalf("unexpected accounts/buckets: %+v", resp.Snapshot.Accounts)
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,6 +39,7 @@ type AntigravityCredentialStorageMode string
 
 // Active Antigravity credential storage modes.
 const (
+	AntigravityStorageOrca          AntigravityCredentialStorageMode = "orca"
 	AntigravityStorageKeychain      AntigravityCredentialStorageMode = "keychain"
 	AntigravityStorageSecretService AntigravityCredentialStorageMode = "secret_service"
 	AntigravityStorageFileStore     AntigravityCredentialStorageMode = "file_store"
@@ -239,64 +239,12 @@ func unquoteKeychainDisplayString(quoted string) (string, error) {
 	return strings.TrimRight(inner, "\x00"), nil
 }
 
-// DecodeAntigravityKeychainSecret normalizes stdout from
-// `security find-generic-password -w`. On macOS, `security -w` emits raw text
-// for single-line ASCII secrets and lowercase hex when the stored secret
-// contains newlines, control bytes, or non-ASCII UTF-8 characters.
-func DecodeAntigravityKeychainSecret(raw []byte) []byte {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	if trimmed[0] == '{' || trimmed[0] == '[' {
-		return append([]byte(nil), trimmed...)
-	}
-	candidate := trimmed
-	if bytes.HasPrefix(candidate, []byte("0x")) || bytes.HasPrefix(candidate, []byte("0X")) {
-		candidate = candidate[2:]
-	}
-	if len(candidate) >= 2 && len(candidate)%2 == 0 && isAllHexBytes(candidate) {
-		decoded := make([]byte, hex.DecodedLen(len(candidate)))
-		if _, err := hex.Decode(decoded, candidate); err == nil && utf8.Valid(decoded) {
-			trimmedDecoded := bytes.TrimSpace(decoded)
-			if json.Valid(trimmedDecoded) ||
-				bytes.HasPrefix(trimmedDecoded, []byte("{")) ||
-				bytes.ContainsAny(decoded, "\n\r") ||
-				containsNonASCII(decoded) {
-				return append([]byte(nil), decoded...)
-			}
-		}
-	}
-	return append([]byte(nil), trimmed...)
-}
-
-func isAllHexBytes(data []byte) bool {
-	for _, b := range data {
-		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
-			return false
-		}
-	}
-	return true
-}
-
-func containsNonASCII(data []byte) bool {
-	for _, b := range data {
-		if b >= 0x80 {
-			return true
-		}
-	}
-	return false
-}
-
 // antigravityKeychainHooks allows deterministic, race-safe test overrides of
-// platform Keychain and container checks.
+// platform zero-prompt Keychain metadata probes and container checks.
 var (
 	antigravityKeychainHooksMu  sync.RWMutex
 	antigravityGOOS             = func() string { return runtime.GOOS }
 	antigravityKeychainMetaFn   = probeAntigravityKeychainMetadataPlatform
-	antigravityKeychainReadFn   = readAntigravityKeychainSecretPlatform
-	antigravityKeychainWriteFn  = writeAntigravityKeychainSecretPlatform
-	antigravityKeychainDeleteFn = deleteAntigravityKeychainSecretPlatform
 	antigravityContainerCheckFn = detectContainerMarkerFiles
 )
 
@@ -335,36 +283,6 @@ func probeAntigravityKeychainMetadata(ctx context.Context) (AntigravityKeychainM
 	antigravityKeychainHooksMu.RUnlock()
 	if fn == nil {
 		return AntigravityKeychainMetadata{}, AntigravityKeychainUnavailable, nil
-	}
-	return fn(ctx)
-}
-
-func readAntigravityKeychainSecret(ctx context.Context) ([]byte, bool, error) {
-	antigravityKeychainHooksMu.RLock()
-	fn := antigravityKeychainReadFn
-	antigravityKeychainHooksMu.RUnlock()
-	if fn == nil {
-		return nil, false, fmt.Errorf("antigravity keychain backend is unavailable on this platform")
-	}
-	return fn(ctx)
-}
-
-func writeAntigravityKeychainSecret(ctx context.Context, payload []byte) error {
-	antigravityKeychainHooksMu.RLock()
-	fn := antigravityKeychainWriteFn
-	antigravityKeychainHooksMu.RUnlock()
-	if fn == nil {
-		return fmt.Errorf("antigravity keychain backend is unavailable on this platform")
-	}
-	return fn(ctx, payload)
-}
-
-func deleteAntigravityKeychainSecret(ctx context.Context) error {
-	antigravityKeychainHooksMu.RLock()
-	fn := antigravityKeychainDeleteFn
-	antigravityKeychainHooksMu.RUnlock()
-	if fn == nil {
-		return fmt.Errorf("antigravity keychain backend is unavailable on this platform")
 	}
 	return fn(ctx)
 }

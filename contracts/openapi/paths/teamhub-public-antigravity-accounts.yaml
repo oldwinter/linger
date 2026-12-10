@@ -1,0 +1,35 @@
+collection:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Computers]
+    operationId: listLocalComputerAntigravityAccounts
+    summary: Read-only inspection of Antigravity accounts (via Orca when available, or native agy single-account status) for a Local Computer (owner only).
+    responses:
+      "200":
+        description: Read-only Antigravity accounts view.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/antigravity-accounts.yaml#/components/schemas/AntigravityNativeVaultView"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

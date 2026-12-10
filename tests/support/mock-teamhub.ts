@@ -1995,22 +1995,18 @@ export class MockTeamHub {
           status: 200,
         };
       }
-      if (suffix === "subscription-accounts") {
+      if (suffix === "antigravity-accounts") {
         return {
           json: {
             accounts: [],
             computer_id: MOCK_COMPUTER_ID,
-            summary: {
-              auth_expired_profiles: 0,
-              disabled_profiles: 0,
-              rate_limited_profiles: 0,
-              ready_profiles: 0,
-              total_cache_read_tokens: 0,
-              total_input_tokens: 0,
-              total_output_tokens: 0,
-              total_profiles: 0,
-              total_requests: 0,
+            current_account: {
+              present: false,
+              storage_mode: "file_store",
             },
+            orca_installed: false,
+            source: "native_single",
+            storage_mode: "file_store",
             viewer_is_owner: true,
           },
           status: 200,

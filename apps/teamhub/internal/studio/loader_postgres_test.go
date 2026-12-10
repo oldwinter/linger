@@ -59,7 +59,6 @@ func TestStudioMultiHumanIsolationAndOptimizedQueriesPostgres(t *testing.T) {
 		_, _ = pool.Exec(context.Background(), `DELETE FROM work_items WHERE tenant_id = $1`, tenantID)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM agent_suggestions WHERE tenant_id = $1`, tenantID)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM agent_look_around_configs WHERE tenant_id = $1`, tenantID)
-		_, _ = pool.Exec(context.Background(), `DELETE FROM local_computer_subscription_accounts WHERE tenant_id = $1`, tenantID)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM local_computers WHERE computer_id IN ($1, $2)`, aliceCompID, bobCompID)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM room_members WHERE tenant_id = $1`, tenantID)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM rooms WHERE tenant_id = $1`, tenantID)
@@ -135,14 +134,7 @@ func TestStudioMultiHumanIsolationAndOptimizedQueriesPostgres(t *testing.T) {
 		('sugg_studio_iso_shared', $1, $3, 'SHARED_WORKSPACE_LOOKAROUND', 'Workspace finding', 'dedupe_shared', $4, $4)`,
 		tenantID, aliceAgentID, sharedAgentID, now.Add(-20*time.Minute))
 
-	// 5. Subscription pool cooldown on Alice's computer (must NOT leak to Bob!).
-	cooldownUntil := now.Add(45 * time.Minute)
-	mustExec(`INSERT INTO local_computer_subscription_accounts (
-			id, computer_id, tenant_id, owner_actor_id, runtime, label, status, cooldown_until, enabled, updated_at
-		) VALUES ('subacct_0123456789abcdef', $1, $2, $3, 'claude', 'Alice Pro', 'rate_limited', $4, true, $5)`,
-		aliceCompID, tenantID, aliceActorID, cooldownUntil, now.Add(-1*time.Minute))
-
-	// 6. Seed WorkItems:
+	// 5. Seed WorkItems:
 	//    - wi_shared (in sharedRoomID): visible to BOTH Alice & Bob
 	//    - wi_alice_priv (in alicePrivRoomID): MUST be hidden from Bob!
 	//    - wi_alice_unlinked (no room links, created by Alice for aliceAgentID): MUST be hidden from Bob!
@@ -256,19 +248,19 @@ func TestStudioMultiHumanIsolationAndOptimizedQueriesPostgres(t *testing.T) {
 		t.Fatalf("Bob Timelapse should include shared collaboration room WorkItem:\n%s", bobTlStr)
 	}
 
-	// Verify Alice DOES see her own private room, own computer quota wait, and own Look Around.
+	// Verify Alice DOES see her own private room, private running task, and own Look Around.
 	aliceSnap, err := svc.Snapshot(ctx, aliceAccountID, tenantID, aliceActorID)
 	if err != nil {
 		t.Fatalf("Alice Snapshot failed: %v", err)
 	}
-	var sawAliceQuota bool
+	var sawAliceWorking bool
 	for _, agent := range aliceSnap.Agents {
-		if agent.ActorId == aliceAgentID && agent.State == httpapi.StudioAgentStateWaitingQuota {
-			sawAliceQuota = true
+		if agent.ActorId == aliceAgentID && agent.State == httpapi.StudioAgentStateWorking {
+			sawAliceWorking = true
 		}
 	}
-	if !sawAliceQuota {
-		t.Fatalf("Alice should see her own computer's waiting_quota state on %s; got %+v", aliceAgentID, aliceSnap.Agents)
+	if !sawAliceWorking {
+		t.Fatalf("Alice should see her own private task run as working on %s; got %+v", aliceAgentID, aliceSnap.Agents)
 	}
 
 	aliceTimelapse, err := svc.Timelapse(ctx, aliceAccountID, tenantID, aliceActorID, windowStart, windowEnd, false)

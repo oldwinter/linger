@@ -25,7 +25,6 @@ import { runtimeModelGateway } from "./runner-gateway/runtime-model-gateway.js";
 import { createTeamHubAgentCliCredentialIssuer } from "./runner-gateway/agent-cli-credential-issuer.js";
 import { createComputerDaemonIdentityVerifier } from "./runner-gateway/daemon-identity-verifier.js";
 import { createTeamHubLocalComputerRegistry } from "./runner-gateway/local-computer-registry.js";
-import { createTeamHubSubscriptionPoolClient } from "./runner-gateway/teamhub-subscription-pool-client.js";
 import { createTeamHubRuntimeStateClient } from "./executor/teamhub-runtime-state-client.js";
 
 import {
@@ -144,11 +143,6 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
                 }
               : {}),
             computerRegistry: localComputerRegistry,
-            subscriptionPoolClient: createTeamHubSubscriptionPoolClient({
-              baseUrl: roomBaseUrl,
-              serviceToken,
-              requestTimeoutMs: roomRequestTimeoutMs,
-            }),
             localSpeech: config.localSpeech,
             onModelInvokeUsage: (report) => {
               teamHubModelInvokeUsage(report);

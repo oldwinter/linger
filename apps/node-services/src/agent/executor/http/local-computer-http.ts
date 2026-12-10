@@ -1,10 +1,6 @@
 import { type Context, Hono } from "hono";
 import * as AgentManagementRoutes from "@linger/wire-contracts/node-services-internal/server";
-import type {
-  ByokConfigInput,
-  SubscriptionProfileConfig,
-  SubscriptionRuntime,
-} from "@linger/wire-contracts/runner-gateway/types";
+import type { ByokConfigInput } from "@linger/wire-contracts/runner-gateway/types";
 import { RuntimeExecutionError } from "../provider.js";
 import {
   isSupportedLocalRuntimeType,
@@ -23,7 +19,6 @@ import {
   LocalLookAroundSweepError,
   LocalModelSourceError,
   LocalSkillOperationError,
-  LocalSubscriptionPoolSyncError,
   LocalSystemTelemetryError,
   type LocalAiControlActionName,
   type LocalAntigravityVaultAction,
@@ -139,9 +134,6 @@ export interface LocalComputerRouteHandlers {
     context: Context,
   ): Promise<Response> | Response;
   executeLocalComputerAiControl(context: Context): Promise<Response> | Response;
-  syncLocalComputerSubscriptionPool(
-    context: Context,
-  ): Promise<Response> | Response;
   executeLocalComputerAntigravityVault(
     context: Context,
   ): Promise<Response> | Response;
@@ -883,37 +875,6 @@ export const createLocalComputerRouteHandlers = (options: {
       throw localAiControlRequestError(error);
     }
   },
-  syncLocalComputerSubscriptionPool: async (context) => {
-    const available = requireLocalComputerManagement(
-      options.localComputerManagement,
-    );
-    if (!available.syncSubscriptionPool) {
-      throw new LocalComputerHttpError(
-        503,
-        "SUBSCRIPTION_POOL_SYNC_UNAVAILABLE",
-        "Subscription pool sync is unavailable",
-      );
-    }
-    const body = parseSubscriptionPoolSyncRequest(
-      await options.readJsonBody(context),
-    );
-    try {
-      const result = await available.syncSubscriptionPool({
-        tenantId: options.pathId(context, "tenantId"),
-        ownerActorId: options.pathId(context, "ownerActorId"),
-        computerId: options.pathId(context, "computerId"),
-        profiles: body.profiles,
-        ...(body.reset_profile_ids
-          ? { resetProfileIds: body.reset_profile_ids }
-          : {}),
-        ...(body.expires_at ? { expiresAt: body.expires_at } : {}),
-        signal: context.req.raw.signal,
-      });
-      return writeJson(context, 200, { profiles: result.profiles });
-    } catch (error) {
-      throw subscriptionPoolSyncRequestError(error);
-    }
-  },
   executeLocalComputerAntigravityVault: async (context) => {
     const available = requireLocalComputerManagement(
       options.localComputerManagement,
@@ -922,7 +883,7 @@ export const createLocalComputerRouteHandlers = (options: {
       throw new LocalComputerHttpError(
         503,
         "ANTIGRAVITY_VAULT_UNAVAILABLE",
-        "Native Antigravity Account Vault bridge is unavailable",
+        "Antigravity status inspection bridge is unavailable",
       );
     }
     const body = parseAntigravityVaultRequest(
@@ -934,14 +895,6 @@ export const createLocalComputerRouteHandlers = (options: {
         ownerActorId: options.pathId(context, "ownerActorId"),
         computerId: options.pathId(context, "computerId"),
         action: body.action,
-        ...(body.account_id ? { accountId: body.account_id } : {}),
-        ...(body.display_name ? { displayName: body.display_name } : {}),
-        ...(body.priority !== undefined ? { priority: body.priority } : {}),
-        ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
-        ...(body.account_ids ? { accountIds: body.account_ids } : {}),
-        ...(body.expected_revision
-          ? { expectedRevision: body.expected_revision }
-          : {}),
         ...(body.expires_at ? { expiresAt: body.expires_at } : {}),
         signal: context.req.raw.signal,
       });
@@ -1555,183 +1508,8 @@ export function registerLocalComputerAiControlRoutes(
   app.all(path, (context) => methodNotAllowed(context, "POST"));
 }
 
-const VALID_SUBSCRIPTION_RUNTIMES = new Set<SubscriptionRuntime>([
-  "claude",
-  "codex",
-  "gemini",
-  "cursor",
-  "opencode",
-  "hermes",
-  "antigravity",
-]);
-
-const isSubscriptionRuntime = (value: unknown): value is SubscriptionRuntime =>
-  typeof value === "string" &&
-  VALID_SUBSCRIPTION_RUNTIMES.has(value as SubscriptionRuntime);
-
-const parseSubscriptionPoolSyncRequest = (value: unknown) => {
-  if (
-    !isRecord(value) ||
-    Object.keys(value).some(
-      (key) =>
-        key !== "profiles" &&
-        key !== "reset_profile_ids" &&
-        key !== "expires_at",
-    ) ||
-    !Array.isArray(value.profiles) ||
-    value.profiles.length > 64 ||
-    (value.expires_at !== undefined && !isTimestamp(value.expires_at))
-  ) {
-    throw new LocalComputerHttpError(
-      400,
-      "SUBSCRIPTION_POOL_SYNC_INVALID",
-      "Subscription pool sync request is invalid",
-    );
-  }
-  const profiles: SubscriptionProfileConfig[] = [];
-  for (const item of value.profiles) {
-    if (
-      !isRecord(item) ||
-      Object.keys(item).some(
-        (key) =>
-          ![
-            "id",
-            "runtime",
-            "label",
-            "home_dir",
-            "config_ref",
-            "priority",
-            "enabled",
-          ].includes(key),
-      ) ||
-      !isProtocolId(item.id) ||
-      !isSubscriptionRuntime(item.runtime) ||
-      typeof item.label !== "string" ||
-      item.label.trim().length === 0 ||
-      item.label.length > 120 ||
-      (item.home_dir !== undefined &&
-        (typeof item.home_dir !== "string" || item.home_dir.length > 1024)) ||
-      (item.config_ref !== undefined &&
-        (typeof item.config_ref !== "string" ||
-          item.config_ref.length > 256)) ||
-      !Number.isInteger(item.priority) ||
-      (item.priority as number) < 1 ||
-      (item.priority as number) > 1000 ||
-      typeof item.enabled !== "boolean"
-    ) {
-      throw new LocalComputerHttpError(
-        400,
-        "SUBSCRIPTION_POOL_SYNC_INVALID",
-        "Subscription profile entry is invalid",
-      );
-    }
-    profiles.push({
-      id: item.id,
-      runtime: item.runtime,
-      label: item.label,
-      ...(typeof item.home_dir === "string" && item.home_dir.length > 0
-        ? { home_dir: item.home_dir }
-        : {}),
-      ...(typeof item.config_ref === "string" && item.config_ref.length > 0
-        ? { config_ref: item.config_ref }
-        : {}),
-      priority: item.priority as number,
-      enabled: item.enabled,
-    });
-  }
-  let resetProfileIds: string[] | undefined;
-  if (value.reset_profile_ids !== undefined) {
-    if (
-      !Array.isArray(value.reset_profile_ids) ||
-      value.reset_profile_ids.length > 64 ||
-      value.reset_profile_ids.some((id) => !isProtocolId(id))
-    ) {
-      throw new LocalComputerHttpError(
-        400,
-        "SUBSCRIPTION_POOL_SYNC_INVALID",
-        "reset_profile_ids is invalid",
-      );
-    }
-    resetProfileIds = value.reset_profile_ids as string[];
-  }
-  return {
-    profiles,
-    ...(resetProfileIds ? { reset_profile_ids: resetProfileIds } : {}),
-    ...(typeof value.expires_at === "string"
-      ? { expires_at: value.expires_at }
-      : {}),
-  };
-};
-
-const subscriptionPoolSyncRequestError = (error: unknown): Error => {
-  if (error instanceof LocalComputerHttpError) return error;
-  if (error instanceof LocalComputerOfflineError) {
-    return new LocalComputerHttpError(
-      503,
-      "LOCAL_COMPUTER_OFFLINE",
-      "Local Computer is offline",
-    );
-  }
-  if (error instanceof LocalComputerNotFoundError) {
-    return new LocalComputerHttpError(
-      404,
-      "LOCAL_COMPUTER_NOT_FOUND",
-      "Local Computer was not found",
-    );
-  }
-  if (error instanceof LocalComputerCapabilityError) {
-    return new LocalComputerHttpError(
-      409,
-      "SUBSCRIPTION_POOL_SYNC_UNSUPPORTED",
-      error.message,
-    );
-  }
-  if (error instanceof LocalSubscriptionPoolSyncError) {
-    if (error.code === "SUBSCRIPTION_POOL_SYNC_UNSUPPORTED") {
-      return new LocalComputerHttpError(409, error.code, error.message);
-    }
-    if (error.code === "SUBSCRIPTION_POOL_SYNC_FORBIDDEN") {
-      return new LocalComputerHttpError(403, error.code, error.message);
-    }
-    if (error.code === "SUBSCRIPTION_POOL_SYNC_INVALID") {
-      return new LocalComputerHttpError(400, error.code, error.message);
-    }
-    if (
-      error.code === "SUBSCRIPTION_POOL_SYNC_TIMEOUT" ||
-      error.code === "SUBSCRIPTION_POOL_SYNC_EXPIRED"
-    ) {
-      return new LocalComputerHttpError(504, error.code, error.message);
-    }
-    return new LocalComputerHttpError(502, error.code, error.message);
-  }
-  return error instanceof Error
-    ? error
-    : new Error("Subscription pool sync failed");
-};
-
-export function registerLocalComputerSubscriptionPoolRoutes(
-  app: Hono,
-  handlers: Pick<
-    LocalComputerRouteHandlers,
-    "syncLocalComputerSubscriptionPool"
-  >,
-): void {
-  const path =
-    "/v1/tenants/:tenantId/owners/:ownerActorId/local-computers/:computerId/subscription-accounts:sync";
-  app.post(path, handlers.syncLocalComputerSubscriptionPool);
-  app.all(path, (context) => methodNotAllowed(context, "POST"));
-}
-
 const VALID_ANTIGRAVITY_VAULT_ACTIONS: ReadonlySet<LocalAntigravityVaultAction> =
-  new Set([
-    "list",
-    "save_current",
-    "select",
-    "update",
-    "reorder",
-    "remove",
-    "reset_cooldown",
-  ]);
+  new Set(["list"]);
 
 const isAntigravityVaultAction = (
   value: unknown,
@@ -1740,63 +1518,21 @@ const isAntigravityVaultAction = (
   VALID_ANTIGRAVITY_VAULT_ACTIONS.has(value as LocalAntigravityVaultAction);
 
 const parseAntigravityVaultRequest = (value: unknown) => {
-  const allowedKeys = new Set([
-    "action",
-    "account_id",
-    "display_name",
-    "priority",
-    "enabled",
-    "account_ids",
-    "expected_revision",
-    "expires_at",
-  ]);
+  const allowedKeys = new Set(["action", "expires_at"]);
   if (
     !isRecord(value) ||
     Object.keys(value).some((key) => !allowedKeys.has(key)) ||
     !isAntigravityVaultAction(value.action) ||
-    (value.account_id !== undefined && !isProtocolId(value.account_id)) ||
-    (value.display_name !== undefined &&
-      (typeof value.display_name !== "string" ||
-        value.display_name.trim().length === 0 ||
-        value.display_name.length > 120)) ||
-    (value.priority !== undefined &&
-      (!Number.isInteger(value.priority) ||
-        (value.priority as number) < 1 ||
-        (value.priority as number) > 1000)) ||
-    (value.enabled !== undefined && typeof value.enabled !== "boolean") ||
-    (value.account_ids !== undefined &&
-      (!Array.isArray(value.account_ids) ||
-        value.account_ids.length === 0 ||
-        value.account_ids.length > 64 ||
-        value.account_ids.some((id) => !isProtocolId(id)) ||
-        new Set(value.account_ids).size !== value.account_ids.length)) ||
-    (value.expected_revision !== undefined &&
-      (typeof value.expected_revision !== "string" ||
-        value.expected_revision.length > 128)) ||
     (value.expires_at !== undefined && !isTimestamp(value.expires_at))
   ) {
     throw new LocalComputerHttpError(
       400,
       "ANTIGRAVITY_VAULT_INVALID",
-      "Native Antigravity Account Vault request is invalid",
+      "Antigravity status inspection request is invalid",
     );
   }
   return {
     action: value.action,
-    ...(typeof value.account_id === "string"
-      ? { account_id: value.account_id }
-      : {}),
-    ...(typeof value.display_name === "string"
-      ? { display_name: value.display_name }
-      : {}),
-    ...(typeof value.priority === "number" ? { priority: value.priority } : {}),
-    ...(typeof value.enabled === "boolean" ? { enabled: value.enabled } : {}),
-    ...(Array.isArray(value.account_ids)
-      ? { account_ids: value.account_ids as string[] }
-      : {}),
-    ...(typeof value.expected_revision === "string"
-      ? { expected_revision: value.expected_revision }
-      : {}),
     ...(typeof value.expires_at === "string"
       ? { expires_at: value.expires_at }
       : {}),
@@ -1809,16 +1545,7 @@ const antigravityVaultHttpStatus = (code: string): LocalComputerHttpStatus => {
       return 403;
     case "ANTIGRAVITY_VAULT_INVALID":
       return 400;
-    case "ANTIGRAVITY_VAULT_NOT_FOUND":
-      return 404;
-    case "ANTIGRAVITY_VAULT_CONFLICT":
-    case "ANTIGRAVITY_VAULT_FULL":
     case "ANTIGRAVITY_VAULT_UNSUPPORTED":
-    case "ANTIGRAVITY_NOT_SIGNED_IN":
-    case "ANTIGRAVITY_ACCOUNT_ACTIVE":
-    case "ANTIGRAVITY_CAS_CONFLICT":
-    case "ANTIGRAVITY_CREDENTIAL_MISSING":
-    case "ANTIGRAVITY_CREDENTIAL_INVALID":
       return 409;
     case "ANTIGRAVITY_VAULT_TIMEOUT":
     case "ANTIGRAVITY_VAULT_EXPIRED":

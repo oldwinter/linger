@@ -1,0 +1,242 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import { AntigravityAccountsCard } from "./antigravity-accounts-card";
+import type { AntigravityNativeVaultView } from "./antigravity-accounts-queries";
+
+const tenantId = "tenant-northstar";
+const computerId = "comp-studio";
+
+function renderCard(options?: {
+  offline?: boolean;
+  response?:
+    | AntigravityNativeVaultView
+    | (() => AntigravityNativeVaultView | Response);
+}) {
+  const runtime = createTestTeamHubRuntime();
+  let calls = 0;
+  if (options?.response !== undefined) {
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts",
+      () => {
+        calls += 1;
+        return typeof options.response === "function"
+          ? options.response()
+          : options.response!;
+      },
+    );
+  }
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <AntigravityAccountsCard
+          computerId={computerId}
+          offline={options?.offline ?? false}
+          tenantId={tenantId}
+        />
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+  return { ...view, getCalls: () => calls };
+}
+
+afterEach(() => {
+  cleanup();
+  resetLanguageForTest();
+});
+
+describe("AntigravityAccountsCard", () => {
+  it("renders Orca-managed accounts and quota buckets strictly read-only", async () => {
+    const resetAt = new Date(Date.now() + 90 * 60_000).toISOString();
+    const { container, getCalls } = renderCard({
+      response: {
+        accounts: [
+          {
+            display_name: "Work Pro",
+            email: "work@example.com",
+            id: "orca-1",
+            is_active: true,
+            is_selected: true,
+            quota_buckets: [
+              {
+                bucket: "gemini",
+                id: "gemini-5h",
+                used_percent: 25,
+                window: "5h",
+              },
+              {
+                bucket: "3p",
+                id: "3p-5h",
+                resets_at: resetAt,
+                used_percent: 100,
+                window: "5h",
+              },
+            ],
+          },
+          {
+            display_name: "Personal",
+            email: "personal@example.com",
+            id: "orca-2",
+            is_active: false,
+            is_selected: false,
+            quota_buckets: [
+              {
+                bucket: "gemini",
+                id: "gemini-weekly",
+                used_percent: 85,
+                window: "weekly",
+              },
+            ],
+          },
+        ],
+        computer_id: computerId,
+        current_account: {
+          account_id: "orca-1",
+          display_name: "Work Pro",
+          email: "work@example.com",
+          present: true,
+          storage_mode: "orca",
+        },
+        orca_installed: true,
+        source: "orca",
+        storage_mode: "orca",
+        viewer_is_owner: true,
+      },
+    });
+
+    expect(await screen.findByText("Work Pro")).toBeVisible();
+    expect(screen.getByText("work@example.com")).toBeVisible();
+    expect(screen.getByText("Personal")).toBeVisible();
+    expect(screen.getByText("Orca")).toBeVisible();
+    expect(screen.getByText("Active")).toBeVisible();
+    expect(screen.getByText("Gemini · 5h · 25% used")).toBeVisible();
+    expect(
+      screen.getByText(/3P \(Claude\/GPT\) · 5h · Exhausted/u),
+    ).toBeVisible();
+    expect(screen.getByText("Gemini · 7d · 85% used")).toBeVisible();
+
+    // Only a read-only Refresh button exists; zero mutation controls.
+    const buttons = screen.getAllByRole("button");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toHaveAccessibleName("Refresh");
+
+    fireEvent.click(buttons[0]!);
+    await waitFor(() => {
+      expect(getCalls()).toBe(2);
+    });
+
+    // Uses data-theme status tokens without OS-media dark: classes.
+    expect(container.innerHTML).not.toMatch(/\bdark:/u);
+  });
+
+  it("renders native single-account agy CLI fallback when Orca is not running", async () => {
+    renderCard({
+      response: {
+        accounts: [],
+        computer_id: computerId,
+        current_account: {
+          email: "solo@example.com",
+          present: true,
+          storage_mode: "keychain",
+        },
+        orca_installed: false,
+        source: "native_single",
+        storage_mode: "keychain",
+        viewer_is_owner: true,
+      },
+    });
+
+    expect(await screen.findByText("solo@example.com")).toBeVisible();
+    expect(screen.getByText("agy CLI")).toBeVisible();
+    expect(screen.getByText("Signed in")).toBeVisible();
+    expect(screen.getByText(/follows automatically/u)).toBeVisible();
+  });
+
+  it("handles signed-out native state, offline computer, and forbidden owner check cleanly", async () => {
+    const first = renderCard({
+      response: {
+        accounts: [],
+        computer_id: computerId,
+        current_account: {
+          present: false,
+          storage_mode: "file_store",
+        },
+        orca_installed: true,
+        source: "native_single",
+        storage_mode: "file_store",
+        viewer_is_owner: true,
+      },
+    });
+
+    expect(
+      await screen.findByText(/No active Antigravity login detected/u),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/Open Orca to view all Orca-managed accounts/u),
+    ).toBeVisible();
+    first.unmount();
+
+    const offlineView = renderCard({
+      offline: true,
+      response: () => {
+        throw new Error("should not query while offline");
+      },
+    });
+    expect(screen.getByText(/This computer is offline/u)).toBeVisible();
+    expect(offlineView.getCalls()).toBe(0);
+    offlineView.unmount();
+
+    const forbiddenView = renderCard({
+      response: () =>
+        Response.json(
+          { error: { code: "FORBIDDEN", message: "Owner only" } },
+          { status: 403 },
+        ),
+    });
+    await waitFor(() => {
+      expect(forbiddenView.container.firstChild).toBeNull();
+    });
+  });
+
+  it("renders clean zh-CN copy with zero forbidden terms or exclamation marks", async () => {
+    await setLanguage("zh-CN");
+    const { container } = renderCard({
+      response: {
+        accounts: [],
+        computer_id: computerId,
+        current_account: {
+          email: "dev@example.com",
+          present: true,
+          storage_mode: "keychain",
+        },
+        orca_installed: false,
+        source: "native_single",
+        storage_mode: "keychain",
+        viewer_is_owner: true,
+      },
+    });
+
+    expect(await screen.findByText("dev@example.com")).toBeVisible();
+    const text = container.textContent ?? "";
+    expect(text).toContain(zhCN.localModels.antigravityAccountsHeading);
+    expect(text).toContain(zhCN.localModels.antigravityCurrentLabel);
+    expect(text).not.toContain("\u667a\u80fd\u4f53");
+    expect(text).not.toMatch(/[!！]/u);
+  });
+});

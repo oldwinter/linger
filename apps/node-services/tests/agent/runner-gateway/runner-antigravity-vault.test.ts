@@ -39,41 +39,36 @@ const target = {
 } as const;
 
 const sampleSnapshot: AntigravityVaultSnapshot = {
-  storage_mode: "keychain",
-  revision: "rev-keychain-1",
+  source: "orca",
+  orca_installed: true,
+  storage_mode: "orca",
   current_account: {
     present: true,
-    saved: true,
-    account_id: "agvacct_0123456789abcdef01234567",
+    account_id: "acct-alice-1",
     email: "alice@example.test",
-    display_name: "Alice Primary",
+    display_name: "alice@example.test",
     subject: "sub-alice-1",
-    auth_method: "oauth",
-    account_key_hash: "hash-alice-1",
-    storage_mode: "keychain",
-    revision: "rev-keychain-1",
+    auth_method: "consumer",
+    storage_mode: "orca",
   },
   accounts: [
     {
-      id: "agvacct_0123456789abcdef01234567",
+      id: "acct-alice-1",
       email: "alice@example.test",
-      display_name: "Alice Primary",
+      display_name: "alice@example.test",
       subject: "sub-alice-1",
-      auth_method: "oauth",
-      account_key_hash: "hash-alice-1",
+      auth_method: "consumer",
       is_active: true,
-      storage_mode: "keychain",
-      priority: 1,
-      enabled: true,
-      status: "ready",
-      bucket_cooldowns: {
-        gemini: "2026-12-09T06:00:00Z",
-      },
-      usage: {
-        input_tokens: 1200,
-        output_tokens: 300,
-        requests: 4,
-      },
+      is_selected: true,
+      quota_buckets: [
+        {
+          id: "gemini-5h",
+          bucket: "gemini",
+          window: "5h",
+          used_percent: 13,
+          resets_at: "2026-12-09T06:00:00Z",
+        },
+      ],
       created_at: "2026-12-09T01:00:00Z",
       updated_at: "2026-12-09T04:00:00Z",
     },
@@ -145,8 +140,8 @@ const connectComputer = async (options?: {
   return { gateway, connection, sent, close };
 };
 
-describe("RunnerAntigravityVault RPC bridge", () => {
-  it("advertises antigravity_vault service_feature and executes Vault commands end-to-end", async () => {
+describe("RunnerAntigravityVault read-only RPC bridge", () => {
+  it("advertises antigravity_vault service_feature and executes read-only list end-to-end", async () => {
     const { gateway, sent } = await connectComputer({
       onCommand: (cmd, connection) => {
         void connection.receive({
@@ -175,17 +170,13 @@ describe("RunnerAntigravityVault RPC bridge", () => {
       tenantId: target.tenantId,
       ownerActorId: target.ownerActorId,
       computerId: target.computerId,
-      action: "select",
-      accountId: "agvacct_0123456789abcdef01234567",
-      expectedRevision: "rev-keychain-1",
+      action: "list",
     });
 
     const command = sent.find(isAntigravityVaultCommand);
-    expect(command?.action).toBe("select");
-    expect(command?.account_id).toBe("agvacct_0123456789abcdef01234567");
-    expect(command?.expected_revision).toBe("rev-keychain-1");
+    expect(command?.action).toBe("list");
     expect(outcome).toEqual({
-      action: "select",
+      action: "list",
       snapshot: sampleSnapshot,
     });
   });
@@ -227,9 +218,9 @@ describe("RunnerAntigravityVault RPC bridge", () => {
           connection_epoch: cmd.connection_epoch,
           expires_at: cmd.expires_at,
           error: {
-            code: "ANTIGRAVITY_ACCOUNT_ACTIVE",
-            message: "Switch to another account first.",
-            retryable: false,
+            code: "ANTIGRAVITY_VAULT_TIMEOUT",
+            message: "Timed out.",
+            retryable: true,
           },
         });
       },
@@ -249,16 +240,15 @@ describe("RunnerAntigravityVault RPC bridge", () => {
         tenantId: target.tenantId,
         ownerActorId: target.ownerActorId,
         computerId: target.computerId,
-        action: "remove",
-        accountId: "agvacct_0123456789abcdef01234567",
+        action: "list",
       }),
     ).rejects.toMatchObject({
       name: "LocalAntigravityVaultError",
-      code: "ANTIGRAVITY_ACCOUNT_ACTIVE",
+      code: "ANTIGRAVITY_VAULT_TIMEOUT",
     });
   });
 
-  it("rejects any Vault wire frame attempting to smuggle raw token fields", () => {
+  it("rejects any snapshot wire frame attempting to smuggle raw token fields", () => {
     expect(() =>
       parseDaemonToAgentEnvelope({
         type: "executed",
@@ -285,7 +275,7 @@ describe("RunnerAntigravityVault RPC bridge", () => {
     ).toThrow();
   });
 
-  it("routes HTTP antigravity-vault:execute requests and maps error codes cleanly", async () => {
+  it("routes HTTP antigravity-vault:execute read-only requests and rejects mutations", async () => {
     const executeAntigravityVault = vi.fn();
     const handlers = createLocalComputerRouteHandlers({
       localComputerManagement: {
@@ -323,20 +313,24 @@ describe("RunnerAntigravityVault RPC bridge", () => {
       snapshot: sampleSnapshot,
     });
 
+    const invalidRes = await app.request(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "save_current" }),
+    });
+    expect(invalidRes.status).toBe(400);
+
     executeAntigravityVault.mockRejectedValueOnce(
       new LocalAntigravityVaultError(
-        "ANTIGRAVITY_ACCOUNT_ACTIVE",
-        "Active account cannot be removed",
+        "ANTIGRAVITY_VAULT_UNSUPPORTED",
+        "Unsupported",
         false,
       ),
     );
     const conflictRes = await app.request(path, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        action: "remove",
-        account_id: "agvacct_0123456789abcdef01234567",
-      }),
+      body: JSON.stringify({ action: "list" }),
     });
     expect(conflictRes.status).toBe(409);
 
