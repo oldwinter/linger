@@ -2,6 +2,7 @@ import { defineMessages } from "@/i18n/messages";
 
 export const personalPulseMessages = defineMessages("personalPulse", {
   // Navigation & Shared
+  pulseNavigation: "Pulse navigation",
   navMoments: "Moments",
   navIdeas: "Ideas",
   navGoals: "Goals",
@@ -37,8 +38,11 @@ export const personalPulseMessages = defineMessages("personalPulse", {
     "1 active goal moving forward with 1 host-verified checkpoint.",
   headlineSparksReady:
     "{sparks} fresh local sparks ready on your desk alongside {goals} active goals.",
-  headlineEditionUpdates:
-    "Your edition brings {count} verified updates across your local workspace.",
+  headlineEditionUpdates: {
+    one: "Your edition brings 1 verified update across your local workspace.",
+    other:
+      "Your edition brings {count} verified updates across your local workspace.",
+  },
   narrationSummary:
     "{edition}. You have {goals} active goals, {contracts} locked contracts, {sparks} fresh sparks, and {rules} active rules.",
   narrationFocusLead: "Top focus right now: {title}.",
@@ -71,6 +75,7 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   focusEmptyBody:
     "Capture a spark in Ideas or lock a Goal contract to anchor your daily edition.",
   needsYouSpotlightTitle: "Waiting on your call",
+  needsYouSpotlightCountSingle: "1 item needs approval or a decision",
   needsYouSpotlightCount: "{count} items need approval or a decision",
   needsYouOpenActionCenter: "Review in Action Center",
   streamTitle: "Verified pulse",
@@ -161,6 +166,14 @@ export const personalPulseMessages = defineMessages("personalPulse", {
     "Define the outcome, lock acceptance checkpoints on the host side, and set guardrails before Another Me executes.",
   promoteConfirm: "Create Goal & link spark",
   promoteFailed: "Could not promote spark into a Goal.",
+  promoteDefaultFirstCheckpoint:
+    "Complete baseline research and link supporting Wiki notes",
+  promoteDefaultFinalCheckpoint:
+    "Verify final deliverable with local host-side proof",
+  ideaDeleteTitle: "Delete spark",
+  ideaDeleteDescription: "Permanently delete “{title}”? This cannot be undone.",
+  ideaDeleteFailed: "Could not delete spark.",
+  ideaUpdateFailed: "Could not update spark.",
   ideaRunPromptPrefix:
     "Explore this local Idea spark and propose concrete next steps without making external side effects first:",
 
@@ -185,6 +198,7 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   goalCadenceManual: "Manual",
   contractLockedBadge: "Host-locked · rev #{revision}",
   contractDraftBadge: "Editable · rev #{revision}",
+  contractRevisionShort: "rev #{revision}",
   contractLockTitle: "Host-owned acceptance contract",
   contractLockedExplainer:
     "Acceptance criteria are sealed on the host side. Agents can inspect checkpoints and submit proof, but cannot weaken or delete criteria.",
@@ -219,6 +233,7 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   goalLinkedWorkEmpty:
     "No Work Items spawned yet. Spawn one directly from a checkpoint or below to put Another Me to work.",
   goalSpawnWorkButton: "Spawn Work Item for Goal",
+  goalSpawnWorkTitle: "Advance goal: {title}",
   goalSpawnSuccess: "Spawned and linked Work Item",
   goalSteerTitle: "Steer Another Me",
   goalSteerPlaceholder:
@@ -232,6 +247,9 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   goalStatusAchieve: "Mark achieved",
   goalStatusArchive: "Archive",
   goalDeleteConfirm: "Delete Goal",
+  goalDeleteDescription:
+    "Permanently delete “{title}”? Its acceptance contract and checkpoint history will be removed.",
+  goalDeleteFailed: "Could not delete Goal.",
   goalsEmptyTitle: "No goals in this view",
   goalsEmptyBody:
     "Start from a local-first Goal template or promote a spark from Ideas to build your autonomous command deck.",
@@ -242,12 +260,18 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   templateResearchTitle: "Weekly Local Research & Wiki Synthesis",
   templateResearchOutcome:
     "Every Sunday night, synthesize local readings, meetings, and Pocket Notes into structured Personal Wiki pages with zero cloud token spend.",
+  templateResearchCheckpoints:
+    "Audit local Wiki & Pocket Notes sources\nGenerate first zero-token Sunday digest\nVerify 3 consecutive weekly editions",
   templateFollowupTitle: "Zero-Drop Client & Team Follow-ups",
   templateFollowupOutcome:
     "Detect unanswered commitments over 48 hours, stage polite drafts locally, and never send externally without explicit tap-to-approve.",
+  templateFollowupCheckpoints:
+    "Identify open commitments older than 48h\nDraft local reply templates awaiting approval\nVerify zero dropped replies for 2 weeks",
   templateDeepWorkTitle: "Protected Deep-Work & Shipping Cadence",
   templateDeepWorkOutcome:
     "Protect two uninterrupted morning build blocks daily, defer routine updates to Midday Moments, and close 3 scoped Work Items per week.",
+  templateDeepWorkCheckpoints:
+    "Configure quiet-hours rule in Proactive Rules\nProtect 10 morning deep-work blocks\nShip 3 linked Work Items with proof",
   fieldTitleLabel: "Goal title",
   fieldTitlePlaceholder:
     "e.g. Ship LingerX v0.4 local pulse with zero regressions",

@@ -6,10 +6,15 @@ import {
 } from "@tanstack/react-query";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
-import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
+import {
+  idempotencyHeader,
+  teamHubData,
+  teamHubDone,
+} from "@/features/teamhub/teamhub-api";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { createTeamHubMessageContent } from "@/features/teamhub/teamhub-message-content";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { dayKey } from "@/lib/date-format";
 
 export type PersonalMomentsEdition =
   components["schemas"]["PersonalMomentsEditionResponse"];
@@ -88,7 +93,7 @@ export function useMomentsEdition(
           {
             params: {
               path: { tenantId },
-              query: { category },
+              query: { category, day: dayKey(new Date()) },
             },
           },
         ),
@@ -263,15 +268,14 @@ export function useDeletePersonalIdea(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      const res = await runtime.client.api.DELETE(
-        "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
-        {
-          params: { path: { ideaId, tenantId } },
-        },
+      await teamHubDone(
+        runtime.client.api.DELETE(
+          "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
+          {
+            params: { path: { ideaId, tenantId } },
+          },
+        ),
       );
-      if (res.error) {
-        throw new Error("Failed to delete idea");
-      }
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({
@@ -413,15 +417,14 @@ export function useDeletePersonalGoal(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      const res = await runtime.client.api.DELETE(
-        "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
-        {
-          params: { path: { goalId, tenantId } },
-        },
+      await teamHubDone(
+        runtime.client.api.DELETE(
+          "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+          {
+            params: { path: { goalId, tenantId } },
+          },
+        ),
       );
-      if (res.error) {
-        throw new Error("Failed to delete goal");
-      }
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({

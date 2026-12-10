@@ -3,6 +3,7 @@ import {
   Archive02Icon,
   ArrowRight01Icon,
   Calendar03Icon,
+  Cancel01Icon,
   CheckmarkCircle02Icon,
   Delete02Icon,
   Flag01Icon,
@@ -19,15 +20,20 @@ import { useMemo, useState, type FormEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { StatusPill } from "@/components/ui/status-pill";
+import { showToast } from "@/components/ui/toast-store";
 import { UnderlineTabs } from "@/components/ui/underline-tabs";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTranslation } from "@/i18n/use-translation";
 
 import { personalPulseMessages as m } from "./personal-pulse.messages";
+import { PersonalPulseNav } from "./personal-pulse-nav";
 import {
   useCreatePersonalGoal,
   useDeletePersonalGoal,
@@ -42,17 +48,28 @@ import {
   type PersonalGoalHealth,
 } from "./queries";
 
-function healthBadgeClass(health: PersonalGoalHealth): string {
+type PillTone = "danger" | "info" | "neutral" | "success" | "warning";
+
+function isPersonalGoalCadence(value: string): value is PersonalGoalCadence {
+  return (
+    value === "daily" ||
+    value === "weekly" ||
+    value === "on_change" ||
+    value === "manual"
+  );
+}
+
+function healthBadgeTone(health: PersonalGoalHealth): PillTone {
   switch (health) {
     case "on_track":
     case "achieved":
-      return "town-badge-success";
+      return "success";
     case "drifting":
-      return "town-badge-warning";
+      return "warning";
     case "waiting_on_you":
-      return "town-badge-danger";
+      return "danger";
     case "paused":
-      return "town-badge-neutral";
+      return "neutral";
   }
 }
 
@@ -109,6 +126,8 @@ export function GoalsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [statusFilter, setStatusFilter] = useState<GoalStatusFilter>("active");
   const [createOpen, setCreateOpen] = useState(false);
+  const [deletingGoal, setDeletingGoal] = useState<PersonalGoal | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [banner, setBanner] = useState<{
     text: string;
     isError?: boolean;
@@ -168,26 +187,34 @@ export function GoalsPage() {
   }
 
   function handleGoalMutationError(error: unknown) {
-    if (
-      error instanceof TeamHubError &&
-      error.code === "GOAL_CONTRACT_LOCKED"
-    ) {
-      setBanner({ isError: true, text: t(m.goalContractLockedError) });
-      return;
+    const message =
+      error instanceof TeamHubError && error.code === "GOAL_CONTRACT_LOCKED"
+        ? t(m.goalContractLockedError)
+        : t(m.goalSaveFailed);
+    setBanner({ isError: true, text: message });
+    showToast({ message, tone: "danger" });
+  }
+
+  async function handleConfirmDeleteGoal() {
+    if (!deletingGoal) return;
+    setDeleteError(null);
+    try {
+      await deleteGoal.mutateAsync(deletingGoal.id);
+      setDeletingGoal(null);
+    } catch {
+      setDeleteError(t(m.goalDeleteFailed));
     }
-    setBanner({ isError: true, text: t(m.goalSaveFailed) });
   }
 
   return (
     <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-surface">
-      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-5 py-7 sm:px-8 sm:py-9">
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-5 py-6 sm:px-8 sm:py-8">
+        <PersonalPulseNav active="goals" tenantId={tenantId} />
+
         {/* Header */}
         <header className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
           <div className="max-w-2xl">
-            <span className="town-badge town-badge-neutral">
-              {t(m.localFirstBadge)}
-            </span>
-            <h1 className="mt-2 text-2xl font-medium tracking-tight text-foreground sm:text-[26px]">
+            <h1 className="text-2xl font-medium tracking-tight text-foreground sm:text-[26px]">
               {t(m.goalsTitle)}
             </h1>
             <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
@@ -233,7 +260,7 @@ export function GoalsPage() {
                 ? "border-destructive/30 bg-destructive/5 text-destructive"
                 : "border-border bg-card text-foreground"
             }`}
-            role="status"
+            role={banner.isError ? "alert" : "status"}
           >
             <span className="inline-flex items-center gap-1.5">
               <Icon
@@ -242,15 +269,26 @@ export function GoalsPage() {
               />
               {banner.text}
             </span>
-            {banner.linkTo && banner.linkLabel ? (
-              <Link
-                className="inline-flex items-center gap-1 font-medium underline underline-offset-2"
-                to={banner.linkTo}
+            <div className="flex items-center gap-2">
+              {banner.linkTo && banner.linkLabel ? (
+                <Link
+                  className="inline-flex items-center gap-1 rounded font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  to={banner.linkTo}
+                >
+                  {banner.linkLabel}
+                  <Icon icon={ArrowRight01Icon} size={12} />
+                </Link>
+              ) : null}
+              <button
+                aria-label={t(m.close)}
+                className="inline-flex size-6 items-center justify-center rounded-md text-current opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-voice-close
+                onClick={() => setBanner(null)}
+                type="button"
               >
-                {banner.linkLabel}
-                <Icon icon={ArrowRight01Icon} size={12} />
-              </Link>
-            ) : null}
+                <Icon icon={Cancel01Icon} size={13} />
+              </button>
+            </div>
           </div>
         ) : null}
 
@@ -304,19 +342,21 @@ export function GoalsPage() {
                     type="button"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span
-                        className={`town-badge ${healthBadgeClass(goal.health)}`}
-                      >
+                      <StatusPill tone={healthBadgeTone(goal.health)}>
                         {t(healthMessage(goal.health))}
-                      </span>
+                      </StatusPill>
                       {goal.contract_locked ? (
                         <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground">
-                          <Icon icon={LockIcon} size={11} />v
-                          {goal.contract_revision}
+                          <Icon icon={LockIcon} size={11} />
+                          {t(m.contractRevisionShort, {
+                            revision: goal.contract_revision,
+                          })}
                         </span>
                       ) : (
                         <span className="font-mono text-[10px] text-muted-foreground">
-                          rev #{goal.contract_revision}
+                          {t(m.contractRevisionShort, {
+                            revision: goal.contract_revision,
+                          })}
                         </span>
                       )}
                     </div>
@@ -361,17 +401,14 @@ export function GoalsPage() {
             {/* Right Command Deck Inspector */}
             <GoalInspectorPanel
               goal={selectedGoal}
+              isDeleting={deleteGoal.isPending}
               isSaving={updateGoal.isPending}
               isSpawning={spawnWorkItem.isPending}
               isSteering={sendToAnotherMe.isPending}
               key={selectedGoal.id}
-              onDelete={async () => {
-                setBanner(null);
-                try {
-                  await deleteGoal.mutateAsync(selectedGoal.id);
-                } catch (err) {
-                  handleGoalMutationError(err);
-                }
+              onRequestDelete={() => {
+                setDeleteError(null);
+                setDeletingGoal(selectedGoal);
               }}
               onSpawnWorkItem={async (title, description, checkpointId) => {
                 setBanner(null);
@@ -394,32 +431,41 @@ export function GoalsPage() {
               }}
               onSteer={async (directive) => {
                 setBanner(null);
+                const prompt = [
+                  `[Goal Steer · ${selectedGoal.title} · Contract rev #${selectedGoal.contract_revision}]`,
+                  selectedGoal.outcome
+                    ? `Outcome: ${selectedGoal.outcome}`
+                    : "",
+                  selectedGoal.boundaries.write_policy
+                    ? `Write policy guardrail: ${selectedGoal.boundaries.write_policy}`
+                    : "",
+                  `Directive: ${directive}`,
+                ]
+                  .filter(Boolean)
+                  .join("\n");
+                let roomId: string;
                 try {
-                  const prompt = [
-                    `[Goal Steer · ${selectedGoal.title} · Contract rev #${selectedGoal.contract_revision}]`,
-                    selectedGoal.outcome
-                      ? `Outcome: ${selectedGoal.outcome}`
-                      : "",
-                    selectedGoal.boundaries.write_policy
-                      ? `Write policy guardrail: ${selectedGoal.boundaries.write_policy}`
-                      : "",
-                    `Directive: ${directive}`,
-                  ]
-                    .filter(Boolean)
-                    .join("\n");
-                  const { roomId } = await sendToAnotherMe.mutateAsync(prompt);
+                  ({ roomId } = await sendToAnotherMe.mutateAsync(prompt));
+                } catch {
+                  const message = t(m.anotherMeUnavailable);
+                  setBanner({ isError: true, text: message });
+                  showToast({ message, tone: "danger" });
+                  return false;
+                }
+                try {
                   await updateGoal.mutateAsync({
                     body: { record_checkin: true },
                     goalId: selectedGoal.id,
                   });
-                  setBanner({
-                    linkLabel: t(m.openAnotherMeChat),
-                    linkTo: `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`,
-                    text: t(m.goalSteerSent),
-                  });
                 } catch {
-                  setBanner({ isError: true, text: t(m.anotherMeUnavailable) });
+                  // Steering directive was already delivered to Another Me.
                 }
+                setBanner({
+                  linkLabel: t(m.openAnotherMeChat),
+                  linkTo: `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`,
+                  text: t(m.goalSteerSent),
+                });
+                return true;
               }}
               onUpdate={async (body) => {
                 setBanner(null);
@@ -428,8 +474,10 @@ export function GoalsPage() {
                     body,
                     goalId: selectedGoal.id,
                   });
+                  return true;
                 } catch (err) {
                   handleGoalMutationError(err);
+                  return false;
                 }
               }}
               tenantId={tenantId}
@@ -473,37 +521,57 @@ export function GoalsPage() {
           }}
         />
       ) : null}
+
+      {deletingGoal ? (
+        <ConfirmDialog
+          confirmLabel={t(m.goalDeleteConfirm)}
+          confirmTone="danger"
+          description={t(m.goalDeleteDescription, {
+            title: deletingGoal.title,
+          })}
+          error={deleteError}
+          onCancel={() => {
+            setDeletingGoal(null);
+            setDeleteError(null);
+          }}
+          onConfirm={() => void handleConfirmDeleteGoal()}
+          pending={deleteGoal.isPending}
+          title={t(m.goalDeleteConfirm)}
+        />
+      ) : null}
     </main>
   );
 }
 
 function GoalInspectorPanel({
   goal,
+  isDeleting,
   isSaving,
   isSpawning,
   isSteering,
-  onDelete,
+  onRequestDelete,
   onSpawnWorkItem,
   onSteer,
   onUpdate,
   tenantId,
 }: {
   readonly goal: PersonalGoal;
+  readonly isDeleting: boolean;
   readonly isSaving: boolean;
   readonly isSpawning: boolean;
   readonly isSteering: boolean;
-  readonly onDelete: () => Promise<void>;
+  readonly onRequestDelete: () => void;
   readonly onSpawnWorkItem: (
     title: string,
     description: string,
     checkpointId?: string,
   ) => Promise<void>;
-  readonly onSteer: (directive: string) => Promise<void>;
+  readonly onSteer: (directive: string) => Promise<boolean>;
   readonly onUpdate: (
     body: Parameters<
       ReturnType<typeof useUpdatePersonalGoal>["mutateAsync"]
     >[0]["body"],
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   readonly tenantId: string;
 }) {
   const { t } = useTranslation();
@@ -511,12 +579,13 @@ function GoalInspectorPanel({
   const [evidenceInput, setEvidenceInput] = useState("");
   const [newCheckpointTitle, setNewCheckpointTitle] = useState("");
   const [steerInput, setSteerInput] = useState("");
+  const isMutating = isSaving || isDeleting;
 
   async function handleAddCheckpoint(event: FormEvent) {
     event.preventDefault();
     const cleaned = newCheckpointTitle.trim();
-    if (!cleaned || goal.contract_locked) return;
-    await onUpdate({
+    if (!cleaned || goal.contract_locked || isMutating) return;
+    const saved = await onUpdate({
       checkpoints: [
         ...goal.checkpoints.map((cp) => ({
           evidence_note: cp.evidence_note,
@@ -530,15 +599,33 @@ function GoalInspectorPanel({
       ],
       expected_contract_revision: goal.contract_revision,
     });
-    setNewCheckpointTitle("");
+    if (saved) {
+      setNewCheckpointTitle("");
+    }
+  }
+
+  async function handleConfirmVerify(checkpointId: string) {
+    const saved = await onUpdate({
+      checkpoint_verification: {
+        checkpoint_id: checkpointId,
+        evidence_note: evidenceInput.trim() || undefined,
+        verified: true,
+      },
+    });
+    if (saved) {
+      setVerifyingCpId(null);
+      setEvidenceInput("");
+    }
   }
 
   async function handleSteerSubmit(event: FormEvent) {
     event.preventDefault();
     const text = steerInput.trim();
-    if (!text) return;
-    await onSteer(text);
-    setSteerInput("");
+    if (!text || isSteering || isDeleting) return;
+    const sent = await onSteer(text);
+    if (sent) {
+      setSteerInput("");
+    }
   }
 
   return (
@@ -547,9 +634,9 @@ function GoalInspectorPanel({
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-4">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className={`town-badge ${healthBadgeClass(goal.health)}`}>
+            <StatusPill tone={healthBadgeTone(goal.health)}>
               {t(healthMessage(goal.health))}
-            </span>
+            </StatusPill>
             <span className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
               <Icon icon={Calendar03Icon} size={12} />
               {t(cadenceMessage(goal.cadence))}
@@ -561,7 +648,7 @@ function GoalInspectorPanel({
             ) : null}
             {goal.source_idea_id ? (
               <Link
-                className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground hover:underline"
+                className="inline-flex items-center gap-1 rounded text-xs text-muted-foreground hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 to={`/t/${encodeURIComponent(tenantId)}/ideas`}
               >
                 <Icon icon={Idea01Icon} size={12} />
@@ -579,7 +666,7 @@ function GoalInspectorPanel({
           {goal.status === "active" ? (
             <>
               <Button
-                disabled={isSaving}
+                disabled={isMutating}
                 onClick={() => void onUpdate({ status: "paused" })}
                 size="compact"
                 tone="secondary"
@@ -588,7 +675,7 @@ function GoalInspectorPanel({
                 {t(m.goalStatusPause)}
               </Button>
               <Button
-                disabled={isSaving}
+                disabled={isMutating}
                 onClick={() => void onUpdate({ status: "achieved" })}
                 size="compact"
                 tone="secondary"
@@ -600,7 +687,7 @@ function GoalInspectorPanel({
             </>
           ) : (
             <Button
-              disabled={isSaving}
+              disabled={isMutating}
               onClick={() =>
                 void onUpdate({ health: "on_track", status: "active" })
               }
@@ -613,8 +700,9 @@ function GoalInspectorPanel({
           )}
           <button
             aria-label={t(m.goalStatusArchive)}
-            className="rounded-lg border border-border p-1.5 text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground"
+            className="rounded-lg border border-border p-1.5 text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
             data-voice-risk="never"
+            disabled={isMutating}
             onClick={() => void onUpdate({ status: "archived" })}
             title={t(m.goalStatusArchive)}
             type="button"
@@ -623,9 +711,10 @@ function GoalInspectorPanel({
           </button>
           <button
             aria-label={t(m.goalDeleteConfirm)}
-            className="rounded-lg border border-border p-1.5 text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive"
+            className="rounded-lg border border-border p-1.5 text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
             data-voice-risk="never"
-            onClick={() => void onDelete()}
+            disabled={isMutating}
+            onClick={onRequestDelete}
             title={t(m.goalDeleteConfirm)}
             type="button"
           >
@@ -686,7 +775,7 @@ function GoalInspectorPanel({
 
           <Button
             className="shrink-0"
-            disabled={isSaving}
+            disabled={isMutating}
             onClick={() =>
               void onUpdate({
                 contract_locked: !goal.contract_locked,
@@ -733,12 +822,12 @@ function GoalInspectorPanel({
                             ? t(m.checkpointUnverify)
                             : t(m.checkpointVerify)
                         }
-                        className={`mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                        className={`mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
                           cp.verified
                             ? "border-foreground bg-foreground text-background"
                             : "border-border-hover bg-card text-transparent hover:border-foreground"
                         }`}
-                        disabled={isSaving}
+                        disabled={isMutating}
                         onClick={() => {
                           if (cp.verified) {
                             void onUpdate({
@@ -797,8 +886,8 @@ function GoalInspectorPanel({
                     <div className="flex shrink-0 items-center gap-1.5">
                       {!cp.work_item_id ? (
                         <button
-                          className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground disabled:opacity-50"
-                          disabled={isSpawning}
+                          className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                          disabled={isSpawning || isDeleting}
                           onClick={() =>
                             void onSpawnWorkItem(
                               cp.title,
@@ -814,7 +903,8 @@ function GoalInspectorPanel({
                       ) : null}
                       {!cp.verified && !isVerifying ? (
                         <button
-                          className="rounded-md border border-border bg-card px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-foreground"
+                          className="rounded-md border border-border bg-card px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                          disabled={isMutating}
                           onClick={() => {
                             setVerifyingCpId(cp.id);
                             setEvidenceInput(cp.evidence_note ?? "");
@@ -839,6 +929,7 @@ function GoalInspectorPanel({
                       />
                       <div className="flex justify-end gap-1.5">
                         <Button
+                          disabled={isSaving}
                           onClick={() => setVerifyingCpId(null)}
                           size="compact"
                           tone="secondary"
@@ -847,25 +938,16 @@ function GoalInspectorPanel({
                           {t(m.cancel)}
                         </Button>
                         <Button
+                          disabled={isDeleting}
                           loading={isSaving}
-                          onClick={() => {
-                            void onUpdate({
-                              checkpoint_verification: {
-                                checkpoint_id: cp.id,
-                                evidence_note:
-                                  evidenceInput.trim() || undefined,
-                                verified: true,
-                              },
-                            }).then(() => {
-                              setVerifyingCpId(null);
-                              setEvidenceInput("");
-                            });
-                          }}
+                          onClick={() => void handleConfirmVerify(cp.id)}
                           size="compact"
                           tone="primary"
                           type="button"
                         >
-                          <Icon icon={ShieldCheckIcon} size={12} />
+                          {isSaving ? null : (
+                            <Icon icon={ShieldCheckIcon} size={12} />
+                          )}
                           {t(m.checkpointVerifyConfirm)}
                         </Button>
                       </div>
@@ -890,7 +972,7 @@ function GoalInspectorPanel({
                 value={newCheckpointTitle}
               />
               <Button
-                disabled={!newCheckpointTitle.trim() || isSaving}
+                disabled={!newCheckpointTitle.trim() || isMutating}
                 size="compact"
                 tone="secondary"
                 type="submit"
@@ -970,10 +1052,11 @@ function GoalInspectorPanel({
           </div>
 
           <Button
+            disabled={isDeleting}
             loading={isSpawning}
             onClick={() =>
               void onSpawnWorkItem(
-                `Advance goal: ${goal.title}`,
+                t(m.goalSpawnWorkTitle, { title: goal.title }),
                 goal.outcome || goal.title,
               )
             }
@@ -981,7 +1064,7 @@ function GoalInspectorPanel({
             tone="secondary"
             type="button"
           >
-            <Icon icon={TaskAdd01Icon} size={13} />
+            {isSpawning ? null : <Icon icon={TaskAdd01Icon} size={13} />}
             {t(m.goalSpawnWorkButton)}
           </Button>
         </div>
@@ -1002,13 +1085,13 @@ function GoalInspectorPanel({
         />
         <Button
           data-voice-risk="never"
-          disabled={!steerInput.trim()}
+          disabled={!steerInput.trim() || isDeleting}
           loading={isSteering}
           size="compact"
           tone="primary"
           type="submit"
         >
-          <Icon icon={SentIcon} size={13} />
+          {isSteering ? null : <Icon icon={SentIcon} size={13} />}
           {t(m.goalSteerButton)}
         </Button>
       </form>
@@ -1044,20 +1127,17 @@ function CreateGoalModal({
 
   const templates = [
     {
-      checkpoints:
-        "Audit local Wiki & Pocket Notes sources\nGenerate first zero-token Sunday digest\nVerify 3 consecutive weekly editions",
+      checkpoints: t(m.templateResearchCheckpoints),
       outcome: t(m.templateResearchOutcome),
       title: t(m.templateResearchTitle),
     },
     {
-      checkpoints:
-        "Identify open commitments older than 48h\nDraft local reply templates awaiting approval\nVerify zero dropped replies for 2 weeks",
+      checkpoints: t(m.templateFollowupCheckpoints),
       outcome: t(m.templateFollowupOutcome),
       title: t(m.templateFollowupTitle),
     },
     {
-      checkpoints:
-        "Configure quiet-hours rule in Proactive Rules\nProtect 10 morning deep-work blocks\nShip 3 linked Work Items with proof",
+      checkpoints: t(m.templateDeepWorkCheckpoints),
       outcome: t(m.templateDeepWorkOutcome),
       title: t(m.templateDeepWorkTitle),
     },
@@ -1094,12 +1174,15 @@ function CreateGoalModal({
 
   return (
     <ModalDialog
-      closeOnBackdrop
+      closeOnBackdrop={!isSubmitting}
       description={t(m.goalModalSubtitle)}
       footer={
         <>
           <Button
-            onClick={onClose}
+            disabled={isSubmitting}
+            onClick={() => {
+              if (!isSubmitting) onClose();
+            }}
             size="compact"
             tone="secondary"
             type="button"
@@ -1114,17 +1197,19 @@ function CreateGoalModal({
             tone="primary"
             type="submit"
           >
-            <Icon icon={Flag01Icon} size={13} />
+            {isSubmitting ? null : <Icon icon={Flag01Icon} size={13} />}
             {t(m.createGoalSubmit)}
           </Button>
         </>
       }
-      onClose={onClose}
+      onClose={() => {
+        if (!isSubmitting) onClose();
+      }}
       size="lg"
       title={t(m.goalModalTitle)}
     >
       <form
-        className="flex flex-col gap-4"
+        className="flex flex-col gap-4 border-y border-border/70 px-5 py-4"
         id="create-goal-form"
         onSubmit={(event) => void handleFormSubmit(event)}
       >
@@ -1135,7 +1220,7 @@ function CreateGoalModal({
           <div className="mt-2 grid gap-2 sm:grid-cols-3">
             {templates.map((tpl) => (
               <button
-                className="rounded-lg border border-border bg-app-surface p-2.5 text-left text-xs font-medium text-foreground transition-colors hover:border-foreground"
+                className="rounded-lg border border-border bg-app-surface p-2.5 text-left text-xs font-medium text-foreground transition-colors hover:border-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 key={tpl.title}
                 onClick={() => {
                   setTitle(tpl.title);
@@ -1153,7 +1238,7 @@ function CreateGoalModal({
         <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
           {t(m.fieldTitleLabel)}
           <input
-            className="rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
+            className="ui-field-control w-full text-sm text-foreground placeholder:text-app-placeholder"
             maxLength={140}
             onChange={(e) => setTitle(e.target.value)}
             placeholder={t(m.fieldTitlePlaceholder)}
@@ -1166,7 +1251,7 @@ function CreateGoalModal({
         <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
           {t(m.fieldOutcomeLabel)}
           <textarea
-            className="min-h-20 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
+            className="ui-field-control min-h-20 w-full text-sm text-foreground placeholder:text-app-placeholder"
             maxLength={800}
             onChange={(e) => setOutcome(e.target.value)}
             placeholder={t(m.fieldOutcomePlaceholder)}
@@ -1177,7 +1262,7 @@ function CreateGoalModal({
         <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
           {t(m.fieldCheckpointsLabel)}
           <textarea
-            className="min-h-20 rounded-lg border border-border bg-card px-3 py-2 text-xs leading-relaxed text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
+            className="ui-field-control min-h-20 w-full text-xs leading-relaxed text-foreground placeholder:text-app-placeholder"
             onChange={(e) => setCheckpointsText(e.target.value)}
             placeholder={t(m.fieldCheckpointsPlaceholder)}
             value={checkpointsText}
@@ -1187,24 +1272,28 @@ function CreateGoalModal({
         <div className="grid gap-3 sm:grid-cols-3">
           <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
             {t(m.fieldCadenceLabel)}
-            <select
-              className="rounded-lg border border-border bg-card px-2.5 py-2 text-xs text-foreground focus:border-foreground focus:outline-none"
-              onChange={(e) =>
-                setCadence(e.target.value as PersonalGoalCadence)
-              }
+            <Select
+              aria-label={t(m.fieldCadenceLabel)}
+              className="w-full !border-border bg-card text-xs"
+              disabled={isSubmitting}
+              onValueChange={(value) => {
+                if (isPersonalGoalCadence(value)) setCadence(value);
+              }}
               value={cadence}
             >
-              <option value="daily">{t(m.goalCadenceDaily)}</option>
-              <option value="weekly">{t(m.goalCadenceWeekly)}</option>
-              <option value="on_change">{t(m.goalCadenceOnChange)}</option>
-              <option value="manual">{t(m.goalCadenceManual)}</option>
-            </select>
+              <SelectItem value="daily">{t(m.goalCadenceDaily)}</SelectItem>
+              <SelectItem value="weekly">{t(m.goalCadenceWeekly)}</SelectItem>
+              <SelectItem value="on_change">
+                {t(m.goalCadenceOnChange)}
+              </SelectItem>
+              <SelectItem value="manual">{t(m.goalCadenceManual)}</SelectItem>
+            </Select>
           </label>
 
           <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
             {t(m.fieldTargetDateLabel)}
             <input
-              className="rounded-lg border border-border bg-card px-2.5 py-2 text-xs text-foreground focus:border-foreground focus:outline-none"
+              className="ui-field-control w-full text-xs text-foreground"
               onChange={(e) => setTargetDate(e.target.value)}
               type="date"
               value={targetDate}
@@ -1214,7 +1303,7 @@ function CreateGoalModal({
           <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
             {t(m.fieldQuietHoursLabel)}
             <input
-              className="rounded-lg border border-border bg-card px-2.5 py-2 text-xs text-foreground focus:border-foreground focus:outline-none"
+              className="ui-field-control w-full text-xs text-foreground"
               maxLength={80}
               onChange={(e) => setQuietHours(e.target.value)}
               type="text"
@@ -1227,7 +1316,7 @@ function CreateGoalModal({
           <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
             {t(m.fieldWritePolicyLabel)}
             <input
-              className="rounded-lg border border-border bg-card px-3 py-2 text-xs text-foreground focus:border-foreground focus:outline-none"
+              className="ui-field-control w-full text-xs text-foreground"
               maxLength={120}
               onChange={(e) => setWritePolicy(e.target.value)}
               type="text"
@@ -1238,7 +1327,7 @@ function CreateGoalModal({
           <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
             {t(m.fieldBudgetCapLabel)}
             <input
-              className="rounded-lg border border-border bg-card px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
+              className="ui-field-control w-full text-xs text-foreground placeholder:text-app-placeholder"
               maxLength={120}
               onChange={(e) => setBudgetCap(e.target.value)}
               placeholder={t(m.fieldBudgetCapPlaceholder)}
