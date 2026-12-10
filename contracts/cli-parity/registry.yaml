@@ -3865,3 +3865,17 @@ operations:
     status: exempt
     exemption_reason: human_device_pairing
     notes: Human IM channel pairing verification code submission (Settings > Channels).
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/runtime-setup
+    operation_id: actOnLocalComputerRuntimeSetup
+    domain: computer
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Interactive managed runtime install, update, and browser OAuth sign-in flow on an owned Local Computer.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/runtime-setup/{runtimeType}
+    operation_id: getLocalComputerRuntimeSetup
+    domain: computer
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Interactive managed runtime setup and browser OAuth sign-in status polling on an owned Local Computer.
