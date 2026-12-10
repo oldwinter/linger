@@ -223,6 +223,7 @@ export function GoalsPage() {
           </div>
 
           <Button
+            className="rounded-lg"
             onClick={() => setCreateOpen(true)}
             size="compact"
             tone="primary"
@@ -307,6 +308,7 @@ export function GoalsPage() {
           >
             <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
             <Button
+              className="rounded-lg"
               onClick={() => void goalsQuery.refetch()}
               size="compact"
               tone="secondary"
@@ -432,14 +434,21 @@ export function GoalsPage() {
               onSteer={async (directive) => {
                 setBanner(null);
                 const prompt = [
-                  `[Goal Steer · ${selectedGoal.title} · Contract rev #${selectedGoal.contract_revision}]`,
+                  t(m.goalSteerPromptHeader, {
+                    revision: selectedGoal.contract_revision,
+                    title: selectedGoal.title,
+                  }),
                   selectedGoal.outcome
-                    ? `Outcome: ${selectedGoal.outcome}`
+                    ? t(m.goalSteerPromptOutcome, {
+                        outcome: selectedGoal.outcome,
+                      })
                     : "",
                   selectedGoal.boundaries.write_policy
-                    ? `Write policy guardrail: ${selectedGoal.boundaries.write_policy}`
+                    ? t(m.goalSteerPromptWritePolicy, {
+                        policy: selectedGoal.boundaries.write_policy,
+                      })
                     : "",
-                  `Directive: ${directive}`,
+                  t(m.goalSteerPromptDirective, { directive }),
                 ]
                   .filter(Boolean)
                   .join("\n");
@@ -492,6 +501,7 @@ export function GoalsPage() {
               {t(m.goalsEmptyBody)}
             </p>
             <Button
+              className="rounded-lg"
               onClick={() => setCreateOpen(true)}
               size="compact"
               tone="primary"
@@ -666,6 +676,7 @@ function GoalInspectorPanel({
           {goal.status === "active" ? (
             <>
               <Button
+                className="rounded-lg"
                 disabled={isMutating}
                 onClick={() => void onUpdate({ status: "paused" })}
                 size="compact"
@@ -675,6 +686,7 @@ function GoalInspectorPanel({
                 {t(m.goalStatusPause)}
               </Button>
               <Button
+                className="rounded-lg"
                 disabled={isMutating}
                 onClick={() => void onUpdate({ status: "achieved" })}
                 size="compact"
@@ -687,6 +699,7 @@ function GoalInspectorPanel({
             </>
           ) : (
             <Button
+              className="rounded-lg"
               disabled={isMutating}
               onClick={() =>
                 void onUpdate({ health: "on_track", status: "active" })
@@ -733,7 +746,7 @@ function GoalInspectorPanel({
         </p>
       </div>
 
-      {/* Host-Owned Acceptance Contract Panel */}
+      {/* Acceptance Criteria Panel */}
       <div className="flex flex-col gap-3 rounded-xl border border-border p-4">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex min-w-0 flex-1 items-start gap-2.5">
@@ -774,7 +787,7 @@ function GoalInspectorPanel({
           </div>
 
           <Button
-            className="shrink-0"
+            className="shrink-0 rounded-lg"
             disabled={isMutating}
             onClick={() =>
               void onUpdate({
@@ -929,6 +942,7 @@ function GoalInspectorPanel({
                       />
                       <div className="flex justify-end gap-1.5">
                         <Button
+                          className="rounded-lg"
                           disabled={isSaving}
                           onClick={() => setVerifyingCpId(null)}
                           size="compact"
@@ -938,6 +952,7 @@ function GoalInspectorPanel({
                           {t(m.cancel)}
                         </Button>
                         <Button
+                          className="rounded-lg"
                           disabled={isDeleting}
                           loading={isSaving}
                           onClick={() => void handleConfirmVerify(cp.id)}
@@ -972,6 +987,7 @@ function GoalInspectorPanel({
                 value={newCheckpointTitle}
               />
               <Button
+                className="rounded-lg"
                 disabled={!newCheckpointTitle.trim() || isMutating}
                 size="compact"
                 tone="secondary"
@@ -1052,6 +1068,7 @@ function GoalInspectorPanel({
           </div>
 
           <Button
+            className="rounded-lg"
             disabled={isDeleting}
             loading={isSpawning}
             onClick={() =>
@@ -1084,6 +1101,7 @@ function GoalInspectorPanel({
           value={steerInput}
         />
         <Button
+          className="rounded-lg"
           data-voice-risk="never"
           disabled={!steerInput.trim() || isDeleting}
           loading={isSteering}
@@ -1179,6 +1197,7 @@ function CreateGoalModal({
       footer={
         <>
           <Button
+            className="rounded-lg"
             disabled={isSubmitting}
             onClick={() => {
               if (!isSubmitting) onClose();
@@ -1190,6 +1209,7 @@ function CreateGoalModal({
             {t(m.cancel)}
           </Button>
           <Button
+            className="rounded-lg"
             disabled={!title.trim()}
             form="create-goal-form"
             loading={isSubmitting}

@@ -309,6 +309,7 @@ export function MomentsPage() {
             </div>
 
             <Button
+              className="rounded-lg"
               loading={editionQuery.isFetching}
               onClick={() => void editionQuery.refetch()}
               size="compact"
@@ -403,6 +404,7 @@ export function MomentsPage() {
               </p>
             </div>
             <Button
+              className="rounded-lg"
               onClick={() => dispatchOpenActionCenter("needs-you")}
               size="compact"
               tone="primary"
@@ -475,6 +477,7 @@ export function MomentsPage() {
               <div className="flex items-center gap-2">
                 <Link
                   className={buttonClassName({
+                    className: "rounded-lg",
                     size: "compact",
                     tone: "secondary",
                   })}
@@ -485,6 +488,7 @@ export function MomentsPage() {
                 </Link>
                 <Link
                   className={buttonClassName({
+                    className: "rounded-lg",
                     size: "compact",
                     tone: "primary",
                   })}
@@ -521,6 +525,7 @@ export function MomentsPage() {
               >
                 <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
                 <Button
+                  className="rounded-lg"
                   onClick={() => void editionQuery.refetch()}
                   size="compact"
                   tone="secondary"
@@ -696,6 +701,7 @@ export function MomentsPage() {
                 <div className="flex flex-wrap gap-2">
                   <Link
                     className={buttonClassName({
+                      className: "rounded-lg",
                       size: "compact",
                       tone: "primary",
                     })}
@@ -706,6 +712,7 @@ export function MomentsPage() {
                   </Link>
                   <Link
                     className={buttonClassName({
+                      className: "rounded-lg",
                       size: "compact",
                       tone: "secondary",
                     })}

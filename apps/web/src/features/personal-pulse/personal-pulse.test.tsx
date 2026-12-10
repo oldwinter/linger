@@ -287,7 +287,16 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Tell sooner" }));
     await waitFor(() => expect(feedbackSpy).toHaveBeenCalledTimes(1));
     const status = await screen.findByRole("status");
-    expect(status).toHaveTextContent(/Tuned Dreaming rule:/i);
+    expect(status).toHaveTextContent(/Updated preference:/i);
+    expect(screen.getByRole("button", { name: "Refresh" })).toHaveClass(
+      "rounded-lg",
+    );
+    expect(
+      screen.getByRole("button", { name: "Listen to edition" }),
+    ).toHaveClass("rounded-lg");
+    expect(screen.getByRole("link", { name: "Open Bot FM" })).toHaveClass(
+      "rounded-lg",
+    );
   });
 
   it("uses singular grammar for 1 pending Needs You item and renders error alert on failed Moments feedback", async () => {
@@ -319,6 +328,9 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     expect(
       await screen.findByText("1 item needs approval or a decision"),
     ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Review in Action Center" }),
+    ).toHaveClass("rounded-lg");
 
     fireEvent.click(screen.getByRole("button", { name: "Tell sooner" }));
 
@@ -406,6 +418,15 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     renderPulseRoute(runtime, `/t/${tenantId}/ideas`);
 
     expect(await screen.findByText("Weekly Local Wiki Digest")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Distill local signals" }),
+    ).toHaveClass("rounded-lg");
+    expect(screen.getByRole("button", { name: "Capture spark" })).toHaveClass(
+      "rounded-lg",
+    );
+    expect(
+      screen.getByRole("button", { name: "Wiki connection" }),
+    ).toBeVisible();
 
     fireEvent.click(
       screen.getByRole("button", { name: "Why now & local evidence" }),
@@ -427,16 +448,16 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
       name: "Promote to Goal",
     });
     fireEvent.click(promoteButtons[0]!);
-    expect(
-      await screen.findByText("Promote spark into a Host-Verified Goal"),
-    ).toBeVisible();
+    expect(await screen.findByText("Promote spark into a Goal")).toBeVisible();
     // Town Select replaces raw <select> for cadence
     expect(
       screen.getByRole("combobox", { name: "Review cadence" }),
     ).toBeVisible();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Create Goal & link spark" }),
-    );
+    const promoteConfirmButton = screen.getByRole("button", {
+      name: "Create Goal & link spark",
+    });
+    expect(promoteConfirmButton).toHaveClass("rounded-lg");
+    fireEvent.click(promoteConfirmButton);
     await waitFor(() => expect(promoteSpy).toHaveBeenCalledTimes(1));
   });
 
@@ -485,14 +506,17 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
       () => teamHubErrorResponse(500, "INTERNAL_ERROR", "Update failed"),
     );
 
+    const sentPrompts: string[] = [];
     runtime.server.on(
       "GET",
       "/v0/tenants/{tenantId}/another-me",
       () => deferredAnotherMe,
     );
-    runtime.server.on("POST", "/v0/rooms/{roomId}/messages", () => ({
-      id: "msg_1",
-    }));
+    runtime.server.on("POST", "/v0/rooms/{roomId}/messages", (request) => {
+      const body = request.body as { raw_message?: string };
+      sentPrompts.push(body.raw_message ?? "");
+      return { id: "msg_1" };
+    });
 
     renderPulseRoute(runtime, `/t/${tenantId}/ideas`);
 
@@ -523,6 +547,11 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     resolveAnotherMe({ room_id: "room_another_me" });
     await waitFor(() =>
       expect(runButtons[0]!).not.toHaveAttribute("aria-busy", "true"),
+    );
+    expect(sentPrompts[0]).toContain("Title: First local spark");
+    expect(sentPrompts[0]).toContain("Context: Synthesize local Wiki notes");
+    expect(sentPrompts[0]).toContain(
+      "Suggested first step: Promote to a weekly locked Goal",
     );
 
     // 3. Failed Incubate mutation surfaces dismissible role="alert" banner
@@ -600,7 +629,10 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
 
     renderPulseRoute(runtime, `/t/${tenantId}/goals`);
 
-    expect(await screen.findByText("Host-locked · rev #2")).toBeVisible();
+    expect(await screen.findByText("Locked criteria · rev #2")).toBeVisible();
+    expect(screen.getByRole("button", { name: "New Goal brief" })).toHaveClass(
+      "rounded-lg",
+    );
 
     fireEvent.click(screen.getAllByRole("button", { name: "Verify" })[0]!);
     const proofInput = screen.getByPlaceholderText(
@@ -799,6 +831,15 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     // Clicking Ideas switches cleanly with updated aria-current and single badge.
     fireEvent.click(ideasLink);
     expect(await screen.findByText("Weekly Local Wiki Digest")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Distill local signals" }),
+    ).toHaveClass("rounded-lg");
+    expect(screen.getByRole("button", { name: "Capture spark" })).toHaveClass(
+      "rounded-lg",
+    );
+    expect(
+      screen.getByRole("button", { name: "Wiki connection" }),
+    ).toBeVisible();
     const ideasNav = screen.getByRole("navigation", {
       name: "Pulse navigation",
     });
@@ -812,7 +853,7 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
 
     // Clicking Goals switches cleanly with updated aria-current and single badge.
     fireEvent.click(within(ideasNav).getByRole("link", { name: "Goals" }));
-    expect(await screen.findByText("Host-locked · rev #2")).toBeVisible();
+    expect(await screen.findByText("Locked criteria · rev #2")).toBeVisible();
     const goalsNav = screen.getByRole("navigation", {
       name: "Pulse navigation",
     });

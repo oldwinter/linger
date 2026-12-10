@@ -11,5 +11,5 @@ export const shellExtrasMessages = defineMessages("shellExtras", {
   loadingContent: "Loading content",
   loadingContentStatus: "Loading content...",
   // An avatar whose Actor has no display name.
-  unknownActor: "Unknown Actor",
+  unknownActor: "Unknown member",
 });

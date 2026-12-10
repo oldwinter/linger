@@ -1069,7 +1069,7 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
       runtime,
     });
 
-    expect(await screen.findByText("herdr-core Terminals")).toBeVisible();
+    expect(await screen.findByText("Live terminals")).toBeVisible();
     expect(await screen.findByTestId("herdr-core-identity")).toHaveTextContent(
       "herdr-core 0.1.21 · mac-mini",
     );

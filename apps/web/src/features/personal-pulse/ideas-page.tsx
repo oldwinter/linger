@@ -235,10 +235,10 @@ export function IdeasPage() {
     });
     const promptLines = [
       t(m.ideaRunPromptPrefix),
-      `Title: ${idea.title}`,
-      idea.summary ? `Context: ${idea.summary}` : "",
+      t(m.ideaRunPromptTitle, { title: idea.title }),
+      idea.summary ? t(m.ideaRunPromptContext, { summary: idea.summary }) : "",
       idea.suggested_first_step
-        ? `Suggested first step: ${idea.suggested_first_step}`
+        ? t(m.ideaRunPromptFirstStep, { step: idea.suggested_first_step })
         : "",
     ].filter(Boolean);
     try {
@@ -338,6 +338,7 @@ export function IdeasPage() {
           </div>
 
           <Button
+            className="rounded-lg"
             loading={distillIdeas.isPending}
             onClick={() => void handleDistill()}
             size="compact"
@@ -381,6 +382,7 @@ export function IdeasPage() {
                 {t(m.captureDetailsToggle)}
               </button>
               <Button
+                className="rounded-lg"
                 disabled={!captureTitle.trim()}
                 loading={createIdea.isPending}
                 size="compact"
@@ -509,6 +511,7 @@ export function IdeasPage() {
           >
             <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
             <Button
+              className="rounded-lg"
               onClick={() => void ideasQuery.refetch()}
               size="compact"
               tone="secondary"
@@ -666,6 +669,7 @@ export function IdeasPage() {
                         </StatusPill>
                         <Link
                           className={buttonClassName({
+                            className: "rounded-lg",
                             size: "compact",
                             tone: "primary",
                           })}
@@ -680,6 +684,7 @@ export function IdeasPage() {
                       <>
                         <div className="flex flex-wrap items-center gap-2">
                           <Button
+                            className="rounded-lg"
                             disabled={isCardBusy}
                             onClick={() => setPromotingIdea(idea)}
                             size="compact"
@@ -690,6 +695,7 @@ export function IdeasPage() {
                             {t(m.promoteToGoal)}
                           </Button>
                           <Button
+                            className="rounded-lg"
                             disabled={isUpdating || isDeleting}
                             loading={isRunning}
                             onClick={() => void handleRunWithAnotherMe(idea)}
@@ -761,6 +767,7 @@ export function IdeasPage() {
               {t(m.ideasEmptyBody)}
             </p>
             <Button
+              className="rounded-lg"
               loading={distillIdeas.isPending}
               onClick={() => void handleDistill()}
               size="compact"
@@ -776,7 +783,7 @@ export function IdeasPage() {
         )}
       </div>
 
-      {/* Promote Spark to Host-Verified Goal Modal */}
+      {/* Promote Spark to Goal Modal */}
       {promotingIdea ? (
         <PromoteIdeaModal
           idea={promotingIdea}
@@ -895,6 +902,7 @@ function PromoteIdeaModal({
       footer={
         <>
           <Button
+            className="rounded-lg"
             disabled={isSubmitting}
             onClick={() => {
               if (!isSubmitting) onClose();
@@ -906,6 +914,7 @@ function PromoteIdeaModal({
             {t(m.cancel)}
           </Button>
           <Button
+            className="rounded-lg"
             form="promote-idea-form"
             loading={isSubmitting}
             size="compact"

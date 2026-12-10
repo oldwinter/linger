@@ -61,6 +61,7 @@ export function EditionAudioStrip({
       <div className="flex min-w-0 flex-1 items-center gap-3">
         <Button
           aria-pressed={speaking}
+          className="rounded-lg"
           onClick={handleToggleListen}
           size="compact"
           tone={speaking ? "secondary" : "primary"}
@@ -100,7 +101,11 @@ export function EditionAudioStrip({
       </div>
 
       <Link
-        className={buttonClassName({ size: "compact", tone: "secondary" })}
+        className={buttonClassName({
+          className: "rounded-lg",
+          size: "compact",
+          tone: "secondary",
+        })}
         to={`/t/${encodeURIComponent(tenantId)}/briefing`}
       >
         <Icon icon={HeadphonesIcon} size={13} />

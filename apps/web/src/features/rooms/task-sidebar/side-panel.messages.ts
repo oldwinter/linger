@@ -35,7 +35,7 @@ export const sidePanelMessages = defineMessages("sidePanel", {
   browseSharedFiles: "Browse files shared in this conversation",
   collaborationHint: "Agent responsibilities and relationships",
   routinesHint: "Scheduled reminders and recurring tasks in this room",
-  terminalsHint: "Live herdr-core terminals and coding agents",
+  terminalsHint: "Live local terminals and coding agents",
   // Loading and error states around a panel.
   loadingTask: "Loading task",
   loadingCollaboration: "Loading collaboration",

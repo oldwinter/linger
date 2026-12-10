@@ -198,7 +198,7 @@ export const localJuryMessages = defineMessages("localJury", {
   juryErrorSensitiveBlocked:
     "Verdict card contained a potential secret and was blocked from posting. Redact credentials and rerun.",
   juryErrorMissingCard:
-    "Debate completed without a structured verdict_card payload.",
+    "Debate finished, but no structured verdict was returned.",
 
   // Built-in persona display strings
   personaSharpPmName: "Sharp PM",

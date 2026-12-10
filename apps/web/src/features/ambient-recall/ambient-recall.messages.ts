@@ -44,7 +44,7 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
   sourceDownloadsTitle: "Downloads Directory",
   sourceDownloadsDescription:
     "Detects new PDFs, invoices, research papers, and archives with bounded metadata.",
-  sourceTerminalTitle: "Terminal Errors (herdr-core)",
+  sourceTerminalTitle: "Terminal errors",
   sourceTerminalDescription:
     "Watches local terminal error, blocked, and non-zero exit transitions.",
   sourceBrowserTitle: "Browser Context",
