@@ -35,6 +35,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	localprocess "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
@@ -304,6 +305,9 @@ func run(args []string) (resultErr error) {
 	hostUnifiedBytes, hostMetalWorkingSetBytes := localmodels.DetectHostUnifiedMemory()
 	idleUnloadTTL := resolveLocalModelsIdleUnloadTTL(baseProviderEnvironment, hostUnifiedBytes, runtime.GOOS)
 	var localBackends []localmodels.LocalModelBackend
+	var omlxMu sync.Mutex
+	var omlxBackend *localmodels.OMLXBackend
+	var omlxMode localmodels.OMLXDiscoveryMode
 	if omlxRes, omlxErr := localmodels.DiscoverOrCreateOMLXBackend(context.Background(), localmodels.OMLXDiscoveryOptions{
 		Environment:      baseProviderEnvironment,
 		StateDirectory:   localModelsDir,
@@ -311,6 +315,8 @@ func run(args []string) (resultErr error) {
 	}); omlxErr != nil {
 		slog.Warn("local_models.omlx_discovery_failed", "error", omlxErr)
 	} else if omlxRes.Backend != nil {
+		omlxBackend = omlxRes.Backend
+		omlxMode = omlxRes.Mode
 		localBackends = append(localBackends, omlxRes.Backend)
 		slog.Info("local_models.omlx_backend_registered", "mode", omlxRes.Mode, "base_url", omlxRes.BaseURL)
 	}
@@ -874,6 +880,83 @@ func run(args []string) (resultErr error) {
 	})
 	if err != nil {
 		return err
+	}
+	if localMediaSvc := localDaemon.LocalMedia(); localMediaSvc != nil {
+		localMediaSvc.SetOMLXController(
+			func() bool {
+				omlxMu.Lock()
+				b := omlxBackend
+				omlxMu.Unlock()
+				if b != nil {
+					if b.Running() {
+						return true
+					}
+					probeCtx, cancelProbe := context.WithTimeout(context.Background(), 600*time.Millisecond)
+					defer cancelProbe()
+					return b.Healthy(probeCtx)
+				}
+				return false
+			},
+			func(ctrlCtx context.Context, action string) error {
+				omlxMu.Lock()
+				defer omlxMu.Unlock()
+				switch action {
+				case "start":
+					if omlxBackend != nil {
+						if omlxBackend.Running() {
+							return nil
+						}
+						probeCtx, cancelProbe := context.WithTimeout(ctrlCtx, 600*time.Millisecond)
+						healthy := omlxBackend.Healthy(probeCtx)
+						cancelProbe()
+						if healthy {
+							return nil
+						}
+						if omlxMode == localmodels.OMLXDiscoveryManaged {
+							return omlxBackend.Start(ctrlCtx, baseProviderEnvironment)
+						}
+					}
+					startEnv := maps.Clone(baseProviderEnvironment)
+					if startEnv == nil {
+						startEnv = make(map[string]string)
+					}
+					startEnv[localmodels.OMLXAutoStartEnvKey] = "1"
+					res, discErr := localmodels.DiscoverOrCreateOMLXBackend(ctrlCtx, localmodels.OMLXDiscoveryOptions{
+						Environment:      startEnv,
+						StateDirectory:   localModelsDir,
+						TotalMemoryBytes: hostUnifiedBytes,
+					})
+					if discErr != nil {
+						return discErr
+					}
+					if res.Backend == nil {
+						return &multimodal.ManagerActionError{
+							Code:    "ENGINE_NOT_INSTALLED",
+							Message: "oMLX binary is not installed yet. Install oMLX first.",
+						}
+					}
+					omlxBackend = res.Backend
+					omlxMode = res.Mode
+					return nil
+				case "stop":
+					if omlxBackend == nil {
+						return nil
+					}
+					if omlxMode != localmodels.OMLXDiscoveryManaged {
+						return &multimodal.ManagerActionError{
+							Code:    "EXTERNAL_ENGINE_UNMANAGED",
+							Message: "oMLX is running as an external application; stop it from the oMLX app.",
+						}
+					}
+					return omlxBackend.Stop(ctrlCtx)
+				default:
+					return &multimodal.ManagerActionError{
+						Code:    "ACTION_UNSUPPORTED",
+						Message: fmt.Sprintf("Unsupported oMLX action: %s", action),
+					}
+				}
+			},
+		)
 	}
 	handleLocalModelUnloaded := func(modelID string) {
 		env := currentProviderEnvironment()

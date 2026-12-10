@@ -1,0 +1,481 @@
+"""Isolated engine installation, uninstallation, and detection for non-LLM runtimes."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from . import SCHEMA_EVENT
+from .catalog import ENGINES, ENGINES_BY_ID, EngineSpec
+from .state import (
+    RuntimePaths,
+    TargetLock,
+    atomic_write_json,
+    clear_job_record,
+    default_user_bin_dirs,
+    ensure_private_dir,
+    read_active_job,
+    read_json_bounded,
+    safe_rmtree,
+    sanitized_subprocess_env,
+    terminate_process_group,
+    utc_now_iso,
+    write_job_record,
+)
+
+EmitFn = Callable[[Dict[str, Any]], None]
+
+
+class MultimodalError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _is_executable(path: Path) -> bool:
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if path.is_dir():
+        return False
+    if os.name == "nt":
+        return True
+    return bool(st.st_mode & 0o111)
+
+
+def _find_in_dir(directory: Path, names: Tuple[str, ...]) -> Optional[Path]:
+    if not directory.is_dir():
+        return None
+    for name in names:
+        candidate = directory / name
+        if _is_executable(candidate):
+            return candidate
+        if os.name == "nt":
+            for suffix in (".exe", ".cmd", ".bat"):
+                win_cand = directory / f"{name}{suffix}"
+                if _is_executable(win_cand):
+                    return win_cand
+    return None
+
+
+def _resolve_external_binary(spec: EngineSpec, home: Path, extra_path_dirs: Optional[List[Path]] = None) -> Optional[Path]:
+    for raw in spec.external_paths:
+        expanded = Path(raw.replace("~", str(home), 1)) if raw.startswith("~") else Path(raw)
+        if _is_executable(expanded):
+            return expanded
+
+    search_dirs: List[Path] = []
+    if extra_path_dirs:
+        search_dirs.extend(extra_path_dirs)
+    env_path = os.environ.get("PATH", "")
+    for item in env_path.split(os.pathsep):
+        if item:
+            search_dirs.append(Path(item))
+    search_dirs.extend(default_user_bin_dirs(home))
+
+    seen = set()
+    for directory in search_dirs:
+        key = str(directory)
+        if key in seen:
+            continue
+        seen.add(key)
+        found = _find_in_dir(directory, spec.executables)
+        if found is not None:
+            return found
+    return None
+
+
+def _probe_managed_binary(spec: EngineSpec, paths: RuntimePaths) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
+    bin_dir = paths.engine_bin_dir(spec.id)
+    found = _find_in_dir(bin_dir, spec.executables)
+    if found is None:
+        return None, None
+    manifest = read_json_bounded(paths.engine_manifest(spec.id))
+    return found, manifest
+
+
+def probe_engine(
+    spec: EngineSpec,
+    paths: RuntimePaths,
+    platform_info: Dict[str, Any],
+    extra_path_dirs: Optional[List[Path]] = None,
+) -> Dict[str, Any]:
+    home = paths.resolved_home()
+    managed_bin, manifest = _probe_managed_binary(spec, paths)
+    external_bin = None if managed_bin is not None else _resolve_external_binary(spec, home, extra_path_dirs)
+    job = read_active_job(paths, "engine", spec.id)
+
+    origin = "none"
+    binary_path = ""
+    version = ""
+    if managed_bin is not None:
+        origin = "managed"
+        binary_path = str(managed_bin)
+        if manifest and isinstance(manifest.get("version"), str):
+            version = manifest["version"]
+    elif external_bin is not None:
+        origin = "external"
+        binary_path = str(external_bin)
+
+    installed = origin != "none"
+    active_job_status = job.get("status") if isinstance(job, dict) else None
+    active_job_action = job.get("action") if isinstance(job, dict) else None
+
+    if active_job_status == "running":
+        state = "uninstalling" if active_job_action == "uninstall" else "installing"
+    elif installed:
+        state = "installed"
+    elif active_job_status == "failed":
+        state = "failed"
+    else:
+        state = "absent"
+
+    error_obj = None
+    if state == "failed" and isinstance(job, dict) and isinstance(job.get("error"), dict):
+        error_obj = {
+            "code": str(job["error"].get("code") or "INSTALL_FAILED"),
+            "message": str(job["error"].get("message") or "Engine installation failed."),
+        }
+
+    job_view = None
+    if active_job_status == "running" and isinstance(job, dict):
+        job_view = {
+            "id": str(job.get("id") or ""),
+            "action": str(job.get("action") or "install"),
+            "status": "running",
+            "phase": str(job.get("phase") or "install"),
+            "message": str(job.get("message") or ""),
+            "started_at": str(job.get("started_at") or ""),
+        }
+
+    busy = state in ("installing", "uninstalling")
+    supported = bool(platform_info.get("supported"))
+    return {
+        "id": spec.id,
+        "name": spec.name,
+        "modality": spec.modality,
+        "state": state,
+        "origin": origin,
+        "installed": installed,
+        "running": False,
+        "can_install": supported and not installed and not busy,
+        "can_uninstall": origin == "managed" and not busy,
+        "supports_service_control": spec.supports_service_control,
+        "binary_path": binary_path,
+        "managed_bin_dir": str(paths.engine_bin_dir(spec.id)),
+        "version": version,
+        "package_spec": spec.package_spec,
+        "install_hint": spec.install_hint,
+        "description": spec.description,
+        "job": job_view,
+        "error": error_obj,
+    }
+
+
+def probe_all_engines(
+    paths: RuntimePaths,
+    platform_info: Dict[str, Any],
+    extra_path_dirs: Optional[List[Path]] = None,
+) -> List[Dict[str, Any]]:
+    return [probe_engine(spec, paths, platform_info, extra_path_dirs) for spec in ENGINES]
+
+
+def _find_uv(home: Path) -> Optional[str]:
+    found = shutil.which("uv")
+    if found:
+        return found
+    for directory in default_user_bin_dirs(home):
+        candidate = _find_in_dir(directory, ("uv",))
+        if candidate is not None:
+            return str(candidate)
+    return None
+
+
+def _run_checked(argv: List[str], env: Dict[str, str]) -> str:
+    proc = subprocess.run(
+        argv,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    output = (proc.stdout or "").strip()
+    if proc.returncode != 0:
+        tail = output[-600:] if len(output) > 600 else output
+        raise MultimodalError(
+            "INSTALL_FAILED",
+            f"Command `{' '.join(argv[:3])}` failed (exit {proc.returncode}): {tail or 'no output'}",
+        )
+    return output
+
+
+def _probe_installed_package_version(venv_python: Path, package_name: str, env: Dict[str, str]) -> str:
+    probe_name = package_name.split("==")[0].split(">=")[0].strip()
+    if probe_name.startswith("git+"):
+        probe_name = "mlx-video"
+    try:
+        proc = subprocess.run(
+            [
+                str(venv_python),
+                "-c",
+                f"import importlib.metadata as m; print(m.version({probe_name!r}))",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return (proc.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def install_engine(
+    engine_id: str,
+    paths: RuntimePaths,
+    platform_info: Dict[str, Any],
+    emit: EmitFn,
+    *,
+    python_bin: Optional[str] = None,
+    package_override: Optional[str] = None,
+    disable_uv: bool = False,
+) -> Dict[str, Any]:
+    spec = ENGINES_BY_ID.get(engine_id)
+    if spec is None:
+        raise MultimodalError("ENGINE_UNKNOWN", f"Unknown engine: {engine_id}")
+    if not platform_info.get("supported"):
+        raise MultimodalError(
+            "PLATFORM_UNSUPPORTED",
+            f"Engine {spec.name} requires Apple Silicon macOS (arm64).",
+        )
+
+    existing_managed, _ = _probe_managed_binary(spec, paths)
+    if existing_managed is not None:
+        status = probe_engine(spec, paths, platform_info)
+        emit({"schema": SCHEMA_EVENT, "event": "result", "target_type": "engine", "target_id": spec.id, "engine": status})
+        return status
+
+    lock = TargetLock(paths, "engine", spec.id)
+    if not lock.acquire():
+        raise MultimodalError("JOB_RUNNING", f"Engine {spec.name} already has an active operation.")
+
+    job_id = f"eng-{uuid.uuid4().hex[:12]}"
+    started_at = utc_now_iso()
+    ensure_private_dir(paths.multimodal_tools_root)
+    staging_root = paths.multimodal_tools_root / f".{spec.id}.tmp-{job_id}"
+    final_root = paths.engine_root(spec.id)
+
+    def record_progress(phase: str, message: str) -> None:
+        write_job_record(
+            paths,
+            "engine",
+            spec.id,
+            {
+                "id": job_id,
+                "pid": os.getpid(),
+                "target_type": "engine",
+                "target_id": spec.id,
+                "action": "install",
+                "status": "running",
+                "phase": phase,
+                "message": message,
+                "started_at": started_at,
+            },
+        )
+        emit(
+            {
+                "schema": SCHEMA_EVENT,
+                "event": "progress",
+                "target_type": "engine",
+                "target_id": spec.id,
+                "job_id": job_id,
+                "step": phase,
+                "message": message,
+            }
+        )
+
+    cancelled = False
+
+    def handle_term(_signum: int, _frame: Any) -> None:
+        nonlocal cancelled
+        cancelled = True
+        raise KeyboardInterrupt("cancelled")
+
+    prev_term = signal.signal(signal.SIGTERM, handle_term)
+    try:
+        record_progress("venv", f"Creating isolated Python environment for {spec.name}")
+        ensure_private_dir(staging_root)
+        staging_venv = staging_root / "venv"
+        venv_bin = staging_venv / ("Scripts" if os.name == "nt" else "bin")
+        venv_python = venv_bin / ("python.exe" if os.name == "nt" else "python")
+
+        env = sanitized_subprocess_env()
+        uv_path = None if disable_uv else _find_uv(paths.resolved_home())
+        base_python = python_bin or sys.executable
+        pkg_spec = package_override or spec.package_spec
+
+        if uv_path:
+            _run_checked([uv_path, "venv", "--python", base_python, str(staging_venv)], env)
+            record_progress("install", f"Installing {spec.name} via uv")
+            _run_checked([uv_path, "pip", "install", "--python", str(venv_python), pkg_spec], env)
+        else:
+            _run_checked([base_python, "-m", "venv", str(staging_venv)], env)
+            pip_bin = venv_bin / ("pip.exe" if os.name == "nt" else "pip")
+            record_progress("install", f"Installing {spec.name} via pip")
+            _run_checked([str(pip_bin), "install", "--no-cache-dir", pkg_spec], env)
+
+        record_progress("verify", f"Verifying {spec.name} CLI executables")
+        found_bin = _find_in_dir(venv_bin, spec.executables)
+        if found_bin is None:
+            raise MultimodalError(
+                "INSTALL_VERIFY_FAILED",
+                f"Installed {spec.name}, but none of the expected executables ({', '.join(spec.executables)}) were found.",
+            )
+
+        version = _probe_installed_package_version(venv_python, pkg_spec, env)
+        atomic_write_json(
+            staging_root / ".installed.json",
+            {
+                "engine_id": spec.id,
+                "package_spec": pkg_spec,
+                "version": version,
+                "installer": "uv" if uv_path else "pip",
+                "installed_at": utc_now_iso(),
+            },
+        )
+
+        if final_root.exists():
+            safe_rmtree(final_root, paths.multimodal_tools_root)
+        os.replace(staging_root, final_root)
+        clear_job_record(paths, "engine", spec.id)
+
+        status = probe_engine(spec, paths, platform_info)
+        emit(
+            {
+                "schema": SCHEMA_EVENT,
+                "event": "result",
+                "target_type": "engine",
+                "target_id": spec.id,
+                "job_id": job_id,
+                "engine": status,
+            }
+        )
+        return status
+    except KeyboardInterrupt:
+        safe_rmtree(staging_root, paths.multimodal_tools_root)
+        clear_job_record(paths, "engine", spec.id)
+        code = "CANCELLED" if cancelled else "INTERRUPTED"
+        raise MultimodalError(code, f"Engine {spec.name} installation cancelled.")
+    except MultimodalError as exc:
+        safe_rmtree(staging_root, paths.multimodal_tools_root)
+        write_job_record(
+            paths,
+            "engine",
+            spec.id,
+            {
+                "id": job_id,
+                "pid": 0,
+                "target_type": "engine",
+                "target_id": spec.id,
+                "action": "install",
+                "status": "failed",
+                "phase": "failed",
+                "error": {"code": exc.code, "message": exc.message},
+                "started_at": started_at,
+            },
+        )
+        raise
+    except Exception as exc:
+        safe_rmtree(staging_root, paths.multimodal_tools_root)
+        write_job_record(
+            paths,
+            "engine",
+            spec.id,
+            {
+                "id": job_id,
+                "pid": 0,
+                "target_type": "engine",
+                "target_id": spec.id,
+                "action": "install",
+                "status": "failed",
+                "phase": "failed",
+                "error": {"code": "INSTALL_FAILED", "message": str(exc)},
+                "started_at": started_at,
+            },
+        )
+        raise MultimodalError("INSTALL_FAILED", str(exc)) from exc
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        lock.release()
+
+
+def uninstall_engine(
+    engine_id: str,
+    paths: RuntimePaths,
+    platform_info: Dict[str, Any],
+) -> Dict[str, Any]:
+    spec = ENGINES_BY_ID.get(engine_id)
+    if spec is None:
+        raise MultimodalError("ENGINE_UNKNOWN", f"Unknown engine: {engine_id}")
+
+    lock = TargetLock(paths, "engine", spec.id)
+    if not lock.acquire():
+        raise MultimodalError("JOB_RUNNING", f"Engine {spec.name} already has an active operation.")
+
+    try:
+        managed_root = paths.engine_root(spec.id)
+        if not managed_root.exists():
+            status = probe_engine(spec, paths, platform_info)
+            if status["origin"] == "external":
+                raise MultimodalError(
+                    "EXTERNAL_ENGINE_UNMANAGED",
+                    f"{spec.name} is installed externally ({status['binary_path']}) and is not managed by LingerX.",
+                )
+            clear_job_record(paths, "engine", spec.id)
+            return probe_engine(spec, paths, platform_info)
+
+        safe_rmtree(managed_root, paths.multimodal_tools_root)
+        clear_job_record(paths, "engine", spec.id)
+        return probe_engine(spec, paths, platform_info)
+    finally:
+        lock.release()
+
+
+def cancel_engine(
+    engine_id: str,
+    paths: RuntimePaths,
+    platform_info: Dict[str, Any],
+) -> Dict[str, Any]:
+    spec = ENGINES_BY_ID.get(engine_id)
+    if spec is None:
+        raise MultimodalError("ENGINE_UNKNOWN", f"Unknown engine: {engine_id}")
+
+    job = read_active_job(paths, "engine", spec.id)
+    if isinstance(job, dict) and job.get("status") == "running":
+        pid = job.get("pid")
+        if isinstance(pid, int) and pid > 0 and pid != os.getpid():
+            terminate_process_group(pid)
+    # Remove any abandoned staging directories for this engine.
+    if paths.multimodal_tools_root.is_dir():
+        prefix = f".{spec.id}.tmp-"
+        for entry in paths.multimodal_tools_root.iterdir():
+            if entry.name.startswith(prefix):
+                try:
+                    safe_rmtree(entry, paths.multimodal_tools_root)
+                except (OSError, ValueError):
+                    pass
+    clear_job_record(paths, "engine", spec.id)
+    return probe_engine(spec, paths, platform_info)

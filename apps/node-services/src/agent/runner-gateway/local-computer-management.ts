@@ -774,7 +774,8 @@ export type LocalAiControlActionName =
   | "local_gateway_takeover"
   | "local_gateway_restore"
   | "local_media_status"
-  | "local_media_models";
+  | "local_media_models"
+  | "local_media_manage";
 
 export interface LocalAiControlCommand {
   readonly tenantId: string;

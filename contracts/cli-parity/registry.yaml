@@ -2386,6 +2386,19 @@ operations:
       Folded into models status summary; local image/video generation reuses image-gen/video-gen
       --provider local.
   - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-actions
+    operation_id: actOnLocalComputerMultimodal
+    domain: models
+    status: mapped
+    tier: C
+    mapped_cli:
+      - models
+      - download
+    server_action: models_download
+    notes:
+      Manages non-LLM local multimodal engines (oMLX, mflux, mlx-video) and weights from the
+      Models management surface.
+  - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/{modelId}/actions
     operation_id: actOnLocalComputerModel
     domain: models

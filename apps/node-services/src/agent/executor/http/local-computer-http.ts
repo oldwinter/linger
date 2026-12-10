@@ -1416,6 +1416,7 @@ const VALID_LOCAL_AI_CONTROL_ACTIONS = new Set<LocalAiControlActionName>([
   "local_gateway_restore",
   "local_media_status",
   "local_media_models",
+  "local_media_manage",
 ]);
 
 function isLocalAiControlAction(
@@ -1464,7 +1465,12 @@ const localAiControlRequestError = (error: unknown): Error => {
       error.code === "LOCAL_AI_CONTROL_INVALID" ||
       error.code === "EXTGW_INVALID_REQUEST" ||
       error.code === "EXTGW_INVALID_PORT" ||
-      error.code === "EXTGW_INVALID_RUNTIME"
+      error.code === "EXTGW_INVALID_RUNTIME" ||
+      error.code === "INVALID_REQUEST" ||
+      error.code === "INVALID_TARGET" ||
+      error.code === "ENGINE_UNKNOWN" ||
+      error.code === "MODEL_UNKNOWN" ||
+      error.code === "ACTION_UNSUPPORTED"
     ) {
       return new LocalComputerHttpError(400, error.code, error.message);
     }
@@ -1473,7 +1479,15 @@ const localAiControlRequestError = (error: unknown): Error => {
       error.code === "PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL" ||
       error.code === "EXTGW_HERMES_IGNORE_USER_CONFIG" ||
       error.code === "EXTGW_UPSTREAM_UNAVAILABLE" ||
-      error.code === "EXTGW_AIRLOCK_PROXY_REQUIRED"
+      error.code === "EXTGW_AIRLOCK_PROXY_REQUIRED" ||
+      error.code === "JOB_RUNNING" ||
+      error.code === "EXTERNAL_ENGINE_UNMANAGED" ||
+      error.code === "EXTERNAL_MODEL_UNMANAGED" ||
+      error.code === "PLATFORM_UNSUPPORTED" ||
+      error.code === "DISK_INSUFFICIENT" ||
+      error.code === "ENGINE_NOT_INSTALLED" ||
+      error.code === "MANAGER_UNAVAILABLE" ||
+      error.code === "PYTHON_NOT_FOUND"
     ) {
       return new LocalComputerHttpError(409, error.code, error.message);
     }

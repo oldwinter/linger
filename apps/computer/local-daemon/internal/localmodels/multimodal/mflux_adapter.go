@@ -217,6 +217,11 @@ type MFluxConfig struct {
 	// ExtraPathDirs optionally lists extra directories searched before
 	// DefaultUserBinDirs when LookPath is nil (for example macOS login-shell PATH).
 	ExtraPathDirs []string
+	// ModelBaseDir optionally names the root directory where managed mflux
+	// weights live (<ModelBaseDir>/multimodal/mflux/<preset-id>). When a preset's
+	// local quantized weights exist there, mflux receives `--path <dir>` instead
+	// of downloading from Hugging Face on demand.
+	ModelBaseDir string
 	// ExtraArgs appends validated non-network CLI arguments to the mflux CLI.
 	ExtraArgs []string
 	// Env optionally appends validated KEY=VALUE environment entries to the
@@ -663,7 +668,8 @@ func (a *MFluxAdapter) runOneShotCLI(
 	}
 	outputPath := filepath.Join(tmpDir, "output.png")
 
-	args := buildMFluxCLIArgs(preset, req, outputPath, refImagePath, a.cfg.ExtraArgs)
+	localModelPath := a.resolveLocalModelPath(preset)
+	args := buildMFluxCLIArgsWithPath(preset, req, outputPath, refImagePath, localModelPath, a.cfg.ExtraArgs)
 	outputBuf := newBoundedOutputBuffer(maxCapturedCLIOutputBytes)
 	cmd := exec.Command(bin, args...)
 	cmd.Env = buildIsolatedCLIEnv(os.Environ(), a.cfg.Env, bin, a.extraPathDirs)
@@ -854,6 +860,22 @@ func (a *MFluxAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited <-
 //     on any guidance != 1.0).
 //   - Z-Image-Turbo (`mflux-generate-z-image-turbo`): omits both
 //     `--negative-prompt` and `--guidance` (ignored/unsupported by upstream).
+func (a *MFluxAdapter) resolveLocalModelPath(preset ImagePreset) string {
+	baseDir := strings.TrimSpace(a.cfg.ModelBaseDir)
+	if baseDir == "" {
+		return ""
+	}
+	candidate := filepath.Join(filepath.Clean(baseDir), "multimodal", "mflux", preset.ID)
+	info, err := os.Lstat(candidate)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return ""
+	}
+	if _, err := os.Stat(filepath.Join(candidate, ".complete.json")); err == nil {
+		return candidate
+	}
+	return ""
+}
+
 func buildMFluxCLIArgs(
 	preset ImagePreset,
 	req ImageGenerateRequest,
@@ -861,10 +883,25 @@ func buildMFluxCLIArgs(
 	refImagePath string,
 	extra []string,
 ) []string {
-	args := make([]string, 0, 20+len(extra))
+	return buildMFluxCLIArgsWithPath(preset, req, outputPath, refImagePath, "", extra)
+}
+
+func buildMFluxCLIArgsWithPath(
+	preset ImagePreset,
+	req ImageGenerateRequest,
+	outputPath string,
+	refImagePath string,
+	localModelPath string,
+	extra []string,
+) []string {
+	args := make([]string, 0, 22+len(extra))
+	hasLocalPath := strings.TrimSpace(localModelPath) != ""
 	switch preset.ID {
 	case PresetFlux2Klein4BID:
 		args = append(args, "--model", preset.UpstreamModel)
+		if hasLocalPath {
+			args = append(args, "--path", localModelPath)
+		}
 		if refImagePath != "" {
 			args = append(args, "--image-paths", refImagePath)
 		}
@@ -873,9 +910,11 @@ func buildMFluxCLIArgs(
 			"--width", strconv.Itoa(req.Width),
 			"--height", strconv.Itoa(req.Height),
 			"--steps", strconv.Itoa(req.Steps),
-			"-q", "4",
-			"--output", outputPath,
 		)
+		if !hasLocalPath {
+			args = append(args, "-q", "4")
+		}
+		args = append(args, "--output", outputPath)
 		if req.Seed != nil {
 			args = append(args, "--seed", strconv.FormatInt(*req.Seed, 10))
 		}
@@ -884,27 +923,37 @@ func buildMFluxCLIArgs(
 			args = append(args, "--guidance", "1.0")
 		}
 	case PresetZImageTurboID:
+		if hasLocalPath {
+			args = append(args, "--path", localModelPath)
+		}
 		args = append(args,
 			"--prompt", req.Prompt,
 			"--width", strconv.Itoa(req.Width),
 			"--height", strconv.Itoa(req.Height),
 			"--steps", strconv.Itoa(req.Steps),
-			"-q", "4",
-			"--output", outputPath,
 		)
+		if !hasLocalPath {
+			args = append(args, "-q", "4")
+		}
+		args = append(args, "--output", outputPath)
 		if req.Seed != nil {
 			args = append(args, "--seed", strconv.FormatInt(*req.Seed, 10))
 		}
 	default:
+		args = append(args, "--model", preset.UpstreamModel)
+		if hasLocalPath {
+			args = append(args, "--path", localModelPath)
+		}
 		args = append(args,
-			"--model", preset.UpstreamModel,
 			"--prompt", req.Prompt,
 			"--width", strconv.Itoa(req.Width),
 			"--height", strconv.Itoa(req.Height),
 			"--steps", strconv.Itoa(req.Steps),
-			"-q", "4",
-			"--output", outputPath,
 		)
+		if !hasLocalPath {
+			args = append(args, "-q", "4")
+		}
+		args = append(args, "--output", outputPath)
 		if req.Seed != nil {
 			args = append(args, "--seed", strconv.FormatInt(*req.Seed, 10))
 		}

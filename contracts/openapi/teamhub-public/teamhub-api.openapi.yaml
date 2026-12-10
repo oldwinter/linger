@@ -1263,6 +1263,45 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-actions:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: actOnLocalComputerMultimodal
+      summary: Install, uninstall, download, remove, cancel, start, or stop a local non-LLM multimodal engine or model.
+      description: >-
+        Only the Computer owner may manage non-LLM multimodal engines (oMLX, mflux, mlx-video)
+        and weights (Qwen3-Embedding-0.6B, Qwen3-Reranker-0.6B, FLUX.2 Klein 4B, Z-Image-Turbo,
+        Wan2.1-T2V-1.3B) on an online Local Computer.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-models.yaml#/components/schemas/LocalMultimodalActionRequest'
+      responses:
+        '200':
+          description: Action accepted or completed with refreshed multimodal status.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-models.yaml#/components/schemas/LocalMultimodalActionResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/local-computers/{computerId}/local-models:
     parameters:
       - $ref: '#/components/parameters/TenantId'

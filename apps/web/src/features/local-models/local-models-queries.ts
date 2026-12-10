@@ -24,11 +24,21 @@ export type LocalMultimodalArbiterStatus =
   Schemas["LocalMultimodalArbiterStatus"];
 export type LocalMultimodalImageStatus = Schemas["LocalMultimodalImageStatus"];
 export type LocalMultimodalVideoStatus = Schemas["LocalMultimodalVideoStatus"];
+export type LocalMultimodalEngineView = Schemas["LocalMultimodalEngineView"];
+export type LocalMultimodalModelView = Schemas["LocalMultimodalModelView"];
+export type LocalMultimodalJobStatus = Schemas["LocalMultimodalJobStatus"];
+export type LocalMultimodalError = Schemas["LocalMultimodalError"];
+export type LocalMultimodalActionRequest =
+  Schemas["LocalMultimodalActionRequest"];
+export type LocalMultimodalActionResponse =
+  Schemas["LocalMultimodalActionResponse"];
 
 const localModelsPath =
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models";
 const localMultimodalStatusPath =
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status";
+const localMultimodalActionPath =
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-actions";
 const localModelActionPath =
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/{modelId}/actions";
 
@@ -94,9 +104,29 @@ export function localModelsQueryOptions(
   });
 }
 
+export function hasActiveMultimodalJob(
+  status: LocalMultimodalStatusView | undefined,
+): boolean {
+  if (!status?.available) return false;
+  const engineBusy = (status.engines ?? []).some(
+    (eng) =>
+      eng.state === "installing" ||
+      eng.state === "uninstalling" ||
+      eng.job?.status === "running",
+  );
+  if (engineBusy) return true;
+  return (status.models ?? []).some(
+    (mdl) =>
+      mdl.state === "downloading" ||
+      mdl.state === "removing" ||
+      mdl.job?.status === "running",
+  );
+}
+
 /**
  * Live local multimodal engine and 24 GiB unified-memory MemoryArbiter status
- * from an online owned Local Computer.
+ * from an online owned Local Computer. Polls faster while an engine install or
+ * model download is running.
  */
 export function localMultimodalStatusQueryOptions(
   client: TeamHubClient,
@@ -112,12 +142,35 @@ export function localMultimodalStatusQueryOptions(
         }),
       ),
     queryKey: localMultimodalStatusQueryKey(tenantId, computerId),
-    refetchInterval: 10_000,
+    refetchInterval: (query) =>
+      hasActiveMultimodalJob(query.state.data) ? 1_500 : 10_000,
     refetchOnMount: "always",
     refetchOnWindowFocus: true,
     retry: false,
-    staleTime: 5_000,
+    staleTime: 1_000,
   });
+}
+
+export function localMultimodalActionMutationKey(
+  tenantId: string,
+  computerId: string,
+) {
+  return ["teamhub", tenantId, "local-multimodal-action", computerId] as const;
+}
+
+/** Installs/uninstalls a non-LLM engine or downloads/removes a non-LLM model. */
+export function actOnLocalComputerMultimodal(
+  client: TeamHubClient,
+  tenantId: string,
+  computerId: string,
+  body: LocalMultimodalActionRequest,
+) {
+  return teamHubData(
+    client.api.POST(localMultimodalActionPath, {
+      body,
+      params: { path: { computerId, tenantId } },
+    }),
+  );
 }
 
 /** Identifies pending memory/model refreshes for one Computer. */

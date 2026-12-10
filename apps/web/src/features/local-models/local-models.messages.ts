@@ -200,19 +200,46 @@ export const localModelsMessages = defineMessages("localModels", {
   removeDescription: "Deletes its files and frees {size} of disk.",
   usedByAgents: "Agents that use it will need another model.",
   // Where the Agents of a Computer get their model.
+  modeAgentRuntimes: "Agent runtimes",
   modeByok: "BYOK",
+  modeByokPiOnly: "BYOK (Pi only)",
   modeLocal: "Local model",
   modeSubscription: "Subscription",
   activeSourceSummary: "Active: {source}",
+  byokMagpieActiveNotice:
+    "Magpie already routes {runtimes}. Only configure manual BYOK here if you want Pi to bypass Magpie and connect directly to a single custom API endpoint.",
+  byokMagpieActiveNoticeGeneric:
+    "Magpie already routes eligible runtimes. Only configure manual BYOK here if you want Pi to bypass Magpie and connect directly to a single custom API endpoint.",
+  byokMagpieReadyNotice:
+    "Magpie is ready above. Enable Magpie takeover to route multiple providers with zero manual keys, or expand below to configure a single direct endpoint for Pi.",
+  magpieDirectByokEntry:
+    "Need a single custom endpoint directly for Pi? Configure manual BYOK",
+  magpieDirectByokAction: "Manual BYOK (Pi)",
   subscriptionNotice:
     "This computer currently uses Subscription ({runtime}). You can switch back anytime from the Subscription tab.",
   subscriptionHeading: "CLI subscription runtimes",
   subscriptionDescription:
     "Use an authenticated coding CLI subscription on {computer}. Only runtimes that are signed in and ready can be selected.",
   subscriptionBatchHeading: "Batch Agent Runtime & Model",
+  subscriptionBatchHeadingMagpie: "Agent Runtime & Model",
   subscriptionBatchDescription:
     "Configure a ready coding CLI subscription, model, and thinking depth to apply across Agents on {computer}.",
+  subscriptionBatchDescriptionMagpie:
+    "Choose which runtime harness Agents use on {computer}. Model routing and account failover for Magpie-routed runtimes are managed in Magpie.",
   subscriptionRuntimeSectionLabel: "Target subscription runtime",
+  subscriptionRuntimeGroupMagpie: "Routed via Magpie",
+  subscriptionRuntimeGroupDirect: "Direct runtimes (not managed by Magpie)",
+  subscriptionRuntimeMagpieBadge: "Magpie",
+  subscriptionRuntimeDirectBadge: "Direct",
+  subscriptionModelMagpieHint:
+    "Upstream routing, quotas, and failover for {runtime} are managed in Magpie. Pick a model or route group exposed by Magpie here.",
+  subscriptionModelDirectHint:
+    "{runtime} uses native direct sign-in and bypasses Magpie.",
+  subscriptionBatchOptionsToggle: "Batch options",
+  subscriptionBatchOptionsSummary: "{scope} · {policy}",
+  subscriptionOnBusyDeferShort: "Busy: switch after turn",
+  subscriptionOnBusySkipShort: "Busy: keep current",
+  subscriptionOnBusyTerminateShort: "Busy: stop and switch now",
   subscriptionSelected: "Selected",
   subscriptionSelectRuntime: "Select {runtime}",
   subscriptionNoReadyRuntime:
@@ -321,6 +348,10 @@ export const localModelsMessages = defineMessages("localModels", {
     "Switch Pi Agents on {computer} to {target}? Native subscription runtimes stay installed, and you can switch back anytime from the Subscription tab.",
   leaveSubscriptionConfirm: "Switch model source",
   sourceByok: "BYOK · {model}",
+  sourceDirect: "Direct · {runtime}",
+  sourceDirectDetail: "Direct · {runtime} · {model}",
+  sourceMagpie: "Magpie · {runtime}",
+  sourceMagpieDetail: "Magpie · {runtime} · {model}",
   sourceSubscription: "Subscription · {runtime}",
   sourceSubscriptionDetail: "Subscription · {runtime} · {model}",
   byokExplanation:
@@ -734,6 +765,45 @@ export const localModelsMessages = defineMessages("localModels", {
   multimodalStrategyActive: "Active",
   multimodalStrategyStandby: "Standby",
   multimodalPeakSize: "{size} peak",
+  multimodalDiskSize: "{size} disk",
+  multimodalBudgetSubtitle:
+    "Install or uninstall non-LLM engines and weights on this computer; primary LLMs are managed in the model list below.",
+  multimodalGroupResidentInactiveNote:
+    "Install oMLX and retrieval models below to enable local hybrid search and /v1/systemone memory decisions (~{size} when active).",
+  multimodalGroupResidentSystemOneHint:
+    "oMLX /v1/systemone reuses the active oMLX runtime with no separate weights.",
+  multimodalEngineLabel: "{name} engine",
+  multimodalEngineInstalling: "Installing…",
+  multimodalEngineUninstalling: "Uninstalling…",
+  multimodalEngineInstalledManaged: "Installed (managed)",
+  multimodalEngineInstalledExternal: "Detected on host",
+  multimodalEngineRunning: "Running",
+  multimodalEngineFailed: "Install failed",
+  multimodalModelInstalled: "Installed",
+  multimodalModelExternal: "Local cache",
+  multimodalModelNotInstalled: "Not installed",
+  multimodalModelDownloading: "Downloading…",
+  multimodalModelDownloadingPercent: "Downloading {percent}%",
+  multimodalModelRemoving: "Removing…",
+  multimodalModelFailed: "Failed",
+  multimodalActionInstallEngine: "Install engine",
+  multimodalActionUninstallEngine: "Uninstall engine",
+  multimodalActionStartEngine: "Start",
+  multimodalActionStopEngine: "Stop",
+  multimodalActionDownloadModel: "Download",
+  multimodalActionRemoveModel: "Uninstall",
+  multimodalActionCancel: "Cancel",
+  multimodalActionRetry: "Retry",
+  multimodalEngineRequiredHint:
+    "Install the {engine} engine to run downloaded weights.",
+  multimodalPlatformUnsupportedNote:
+    "Local MLX multimodal engines require Apple Silicon macOS (arm64).",
+  multimodalManageActionFailed:
+    "Could not complete multimodal action: {reason}",
+  multimodalManageFallbackError:
+    "Could not complete the multimodal action. Try again.",
+  multimodalSpeedMbps: "{speed} MB/s",
+  multimodalDownloadProgressBytes: "{done} / {total}",
 
   // Decoupled localmodels kit updates.
   kitUpdateBannerRegion: "Local models engine update",

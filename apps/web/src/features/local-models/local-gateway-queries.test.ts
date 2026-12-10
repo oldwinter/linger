@@ -15,10 +15,13 @@ import {
   countMagpieRouteGroups,
   deriveMagpieCardState,
   formatMagpieAttributionId,
+  getTakenOverRuntimes,
   handshakeDelayForAttempt,
   isExternalGatewayPiModel,
   isLocalLibraryPiModel,
+  isMagpieActive,
   isMagpieRouteGroupModel,
+  isRuntimeManagedByMagpie,
   type LocalGatewayStatus,
   type LocalGatewayView,
   MAGPIE_HANDSHAKE_MAX_ATTEMPTS,
@@ -371,5 +374,47 @@ describe("local-gateway-queries helpers", () => {
     ).toBe("offline");
     expect(shouldPromoteMagpieBanner(disabledNullProbe)).toBe(false);
     expect(shouldPromoteMagpieBanner(enabledNullProbe)).toBe(true);
+  });
+
+  it("derives active state and taken-over runtime set cleanly from gateway status", () => {
+    expect(isMagpieActive(undefined)).toBe(false);
+    expect(
+      isMagpieActive(makeView({ supported: false }, { enabled: true })),
+    ).toBe(false);
+    expect(isMagpieActive(makeView({}, { enabled: false }))).toBe(false);
+    expect(isMagpieActive(makeView({}, { enabled: true }))).toBe(true);
+
+    const disabledStatus = makeStatus({
+      enabled: false,
+      taken_over_runtimes: ["claude"],
+    });
+    expect(Array.from(getTakenOverRuntimes(disabledStatus))).toEqual([]);
+    expect(isRuntimeManagedByMagpie(disabledStatus, "claude")).toBe(false);
+
+    const activeStatus = makeStatus({
+      capabilities: [
+        {
+          protocol: "anthropic",
+          runtime: "claude",
+          status: "taken_over",
+          takeover_eligible: true,
+          taken_over: true,
+          tier: "tier1",
+        },
+        {
+          protocol: "acp",
+          runtime: "antigravity",
+          status: "direct_only",
+          takeover_eligible: false,
+          taken_over: false,
+          tier: "tier2",
+        },
+      ],
+      enabled: true,
+      taken_over_runtimes: ["codex"],
+    });
+    expect(isRuntimeManagedByMagpie(activeStatus, "claude")).toBe(true);
+    expect(isRuntimeManagedByMagpie(activeStatus, "codex")).toBe(true);
+    expect(isRuntimeManagedByMagpie(activeStatus, "antigravity")).toBe(false);
   });
 });

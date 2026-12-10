@@ -142,6 +142,8 @@ const defaultStatus: ModelSourceStatus = {
 function renderPanel(options?: {
   agents?: ModelSourceComputerAgent[];
   computer?: InventoryComputer;
+  magpieActive?: boolean;
+  magpieTakenOverRuntimes?: ReadonlySet<string>;
   requestSpy?: (body: ModelSourceSwitchRequest) => void;
   status?: ModelSourceStatus;
 }) {
@@ -166,6 +168,8 @@ function renderPanel(options?: {
             computer={options?.computer ?? createComputer()}
             computerName="Studio Mac"
             disabled={false}
+            magpieActive={options?.magpieActive}
+            magpieTakenOverRuntimes={options?.magpieTakenOverRuntimes}
             offline={false}
             status={options?.status ?? defaultStatus}
             switcher={switcher}
@@ -252,7 +256,14 @@ describe("SubscriptionPanel batch refactor", () => {
     fireEvent.click(xhighButton);
     expect(xhighButton).toHaveAttribute("aria-pressed", "true");
 
-    // Default busy policy is defer.
+    // Batch scope & busy policy default to All Agents + defer in a compact collapsed summary.
+    expect(
+      screen.getByText("All Agents (3) · Busy: switch after turn"),
+    ).toBeVisible();
+    const optionsToggle = screen.getByRole("button", { name: "Batch options" });
+    expect(optionsToggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(optionsToggle);
+
     const deferRadio = screen.getByRole("radio", {
       name: /Switch idle now; apply to busy Agents after their current turn/u,
     });
@@ -278,6 +289,7 @@ describe("SubscriptionPanel batch refactor", () => {
     const { request } = renderPanel();
 
     fireEvent.click(screen.getByRole("button", { name: "Select Antigravity" }));
+    fireEvent.click(screen.getByRole("button", { name: "Batch options" }));
 
     // Switch to Selected Agents scope and narrow to Coder (busy) only.
     fireEvent.click(
@@ -345,9 +357,19 @@ describe("SubscriptionPanel batch refactor", () => {
     expect(text).toContain(zhCN.localModels.subscriptionBatchHeading);
     expect(text).toContain(zhCN.localModels.antigravityAccountsHeading);
     expect(text).toContain(zhCN.localModels.subscriptionEffortLabel);
-    expect(text).toContain(zhCN.localModels.subscriptionOnBusyDeferTitle);
+    expect(text).toContain(zhCN.localModels.subscriptionOnBusyDeferShort);
     expect(text).not.toContain("\u667a\u80fd\u4f53");
     expect(text).not.toMatch(/[!！]/u);
+
+    // Expanding batch options also renders clean zh-CN copy.
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: zhCN.localModels.subscriptionBatchOptionsToggle,
+      }),
+    );
+    expect(container.textContent ?? "").toContain(
+      zhCN.localModels.subscriptionOnBusyDeferTitle,
+    );
   });
 
   it("omits on_busy (server reject probe) instead of blind terminate when cached targeted Agents show none busy", () => {
@@ -367,6 +389,7 @@ describe("SubscriptionPanel batch refactor", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Select Antigravity" }));
+    fireEvent.click(screen.getByRole("button", { name: "Batch options" }));
     fireEvent.click(
       screen.getByRole("radio", {
         name: /Stop running tasks and switch all immediately/u,
@@ -381,5 +404,78 @@ describe("SubscriptionPanel batch refactor", () => {
       runtime: "antigravity",
     });
     expect(payload).not.toHaveProperty("on_busy");
+  });
+
+  it("splits Magpie-routed vs Direct runtimes and keeps read-only Antigravity card when Magpie is active", () => {
+    const { container } = renderPanel({
+      magpieActive: true,
+      magpieTakenOverRuntimes: new Set(["claude", "codex", "opencode", "pi"]),
+    });
+
+    const batchSection = container.querySelector(
+      '[data-subscription-section="batch"]',
+    ) as HTMLElement;
+    const antigravitySection = container.querySelector(
+      "[data-antigravity-accounts]",
+    ) as HTMLElement;
+
+    expect(
+      within(batchSection).getByRole("heading", {
+        name: "Agent Runtime & Model",
+      }),
+    ).toBeVisible();
+    expect(
+      within(batchSection).getByText("Magpie · Claude Code"),
+    ).toBeVisible();
+
+    const magpieGroup = batchSection.querySelector(
+      '[data-runtime-group="magpie"]',
+    ) as HTMLElement;
+    const directGroup = batchSection.querySelector(
+      '[data-runtime-group="direct"]',
+    ) as HTMLElement;
+    expect(magpieGroup).not.toBeNull();
+    expect(directGroup).not.toBeNull();
+    expect(within(magpieGroup).getByText("Claude Code")).toBeVisible();
+    expect(within(magpieGroup).getByText("Codex")).toBeVisible();
+    expect(within(magpieGroup).queryByText("Antigravity")).toBeNull();
+    expect(within(directGroup).getByText("Antigravity")).toBeVisible();
+    expect(within(directGroup).queryByText("Claude Code")).toBeNull();
+
+    // Contextual hint switches cleanly between Magpie-routed and direct runtimes.
+    expect(
+      within(batchSection).getByText(
+        /Upstream routing, quotas, and failover for Claude Code are managed in Magpie/u,
+      ),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Select Antigravity" }));
+    expect(
+      within(batchSection).getByText(
+        /Antigravity uses native direct sign-in and bypasses Magpie/u,
+      ),
+    ).toBeVisible();
+
+    expect(antigravitySection).not.toBeNull();
+    expect(
+      within(antigravitySection).getByRole("heading", {
+        name: "Antigravity accounts",
+      }),
+    ).toBeVisible();
+  });
+
+  it("renders clean zh-CN Magpie-active copy with zero forbidden terms or exclamation marks", async () => {
+    await setLanguage("zh-CN");
+    const { container } = renderPanel({
+      magpieActive: true,
+      magpieTakenOverRuntimes: new Set(["claude", "codex", "opencode", "pi"]),
+    });
+
+    const text = container.textContent ?? "";
+    expect(text).toContain(zhCN.localModels.subscriptionBatchHeadingMagpie);
+    expect(text).toContain(zhCN.localModels.subscriptionRuntimeGroupMagpie);
+    expect(text).toContain(zhCN.localModels.subscriptionRuntimeGroupDirect);
+    expect(text).toContain(zhCN.localModels.antigravityAccountsHeading);
+    expect(text).not.toContain("\u667a\u80fd\u4f53");
+    expect(text).not.toMatch(/[!！]/u);
   });
 });
